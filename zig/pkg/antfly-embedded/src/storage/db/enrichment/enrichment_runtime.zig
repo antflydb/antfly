@@ -16979,6 +16979,9 @@ const DocumentPreparationPipeline = struct {
             if (self.inspected_pages == 8) return error.PrefetchWindowFull;
             self.inspected_pages += 1;
             if (!std.mem.eql(u8, unit.extraction_status orelse "", "pending_ocr")) return;
+            // The speculative slot holds one page. A second candidate is
+            // enough to leave the whole batch to the foreground planner.
+            if (self.units.items.len != 0) return error.PrefetchWindowFull;
             var owned = try cloneDocumentExtractionUnit(self.allocator(), unit.*);
             errdefer owned.deinit(self.allocator());
             try self.units.append(self.allocator(), owned);
@@ -17033,7 +17036,11 @@ const DocumentPreparationPipeline = struct {
             const coordinator = try RuntimePdfOcrCoordinator.createFromPrepared(a, platform.allocator.concurrentFallback(), self.context.config.resource_manager orelse self.context.index_manager.resource_manager, self.context.timeout_ms, self.config, self.pdf.?.session());
             defer coordinator.destroy();
             coordinator.session.setCancellationProbe(.{ .context = self, .is_cancelled_fn = probeCancelled });
-            document_extraction_mod.extractPreparedPdfStreaming(a, &coordinator.session, "application/pdf", self.config.native_text, self.config.ocr_mode, .{ .ptr = self, .on_begin = begin, .on_unit = collect, .on_end = end }) catch |err| if (err != error.PrefetchWindowFull) return err;
+            var complete = true;
+            document_extraction_mod.extractPreparedPdfStreaming(a, &coordinator.session, "application/pdf", self.config.native_text, self.config.ocr_mode, .{ .ptr = self, .on_begin = begin, .on_unit = collect, .on_end = end }) catch |err| switch (err) {
+                error.PrefetchWindowFull => complete = false,
+                else => return err,
+            };
             // Avoid model discovery/activation entirely for born-digital pages.
             if (self.units.items.len == 0) return;
             const prototype = asset_producer_mod.Request{ .producer_type = document_extraction_mod.ocrProducerType(self.config), .require_complete_generation = self.config.ocr_mode == .visual_descriptions and self.config.ocr_executor == .generator, .config_json = document_extraction_mod.effectiveOcrConfigJson(self.config), .source_text = "", .content_type = "image/png", .inline_media_trusted = true, .media = &.{.{ .bytes = "", .mime_type = "image/png" }} };
@@ -17053,6 +17060,13 @@ const DocumentPreparationPipeline = struct {
                     self.policy.preferred_image_width = transform.target_width;
                     self.policy.preferred_image_height = transform.target_height;
                 }
+            }
+            // A clipped inspection cannot prove the first page is alone.
+            // Preserve the fetched source and parsed PDF, but avoid a partial
+            // render or speculative call that would split a reader batch.
+            if (!complete and self.policy.max_items > 1) {
+                self.clearPrepared();
+                return;
             }
             try self.checkInvocation(producer, &.{prototype});
             self.policy.render_items = 1;
@@ -17333,6 +17347,12 @@ const DocumentPreparationPipeline = struct {
                 !Job.samePolicy(job.config, config)) continue;
             const w = &job.window.?;
             if (w.unit_indices.len == 0 or w.unit_indices[0] < start) continue;
+            // The owner's pending set is authoritative at handoff.
+            if (policy.max_items > 1 and w.unit_indices.len == 1 and start < units.len) {
+                for (units[start + 1 ..]) |unit| {
+                    if (std.mem.eql(u8, unit.extraction_status orelse "", "pending_ocr")) return null;
+                }
+            }
             var matches = true;
             for (w.unit_indices) |i| {
                 if (i >= units.len or i >= job.units.items.len or !std.mem.eql(u8, units[i].unit_id, job.units.items[i].unit_id) or units[i].page_number != job.units.items[i].page_number or
@@ -62142,6 +62162,15 @@ test "document preparation only consumes joined windows with matching source ren
     changed.ocr_render_dpi += 1;
     try std.testing.expect(pipeline.takeWindow("source-fingerprint", "{}", job.policy, changed, bytes, &units, 0, false) == null);
     try std.testing.expect(pipeline.takeWindow("source-fingerprint", "{}", job.policy, job.config, bytes, &units, 0, true) == null);
+    // An optional first-page render must not displace a full reader batch.
+    var pair = [_]document_extraction_mod.Unit{ units[0], units[0] };
+    pair[1].unit_id = @constCast("page:000002");
+    pair[1].page_number = 2;
+    if (pipeline.takeWindow("source-fingerprint", "{}", job.policy, job.config, bytes, &pair, 0, false)) |split| {
+        var unexpected = split;
+        unexpected.deinit();
+        return error.PrefetchSplitReaderBatch;
+    }
     var consumed = pipeline.takeWindow("source-fingerprint", "{}", job.policy, job.config, bytes, &units, 0, false) orelse return error.TestUnexpectedResult;
     defer consumed.deinit();
     try std.testing.expect(job.window == null);
@@ -62284,6 +62313,30 @@ test "document preparation computed reuse requires exact source policy and live 
     try std.testing.expectEqualStrings("selected OCR text", units[0].text);
     try std.testing.expect(units[0].ocr_attempted and job.consumed);
     try std.testing.expect(!try pipeline.restoreComputed(a, producer, foreground, job.requested_policy, "fingerprint", bytes, &units));
+}
+
+test "document preparation stops at a second OCR candidate without buffering a batch" {
+    const a = std.testing.allocator;
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(a);
+    var job: DocumentPreparationPipeline.Job = undefined;
+    job.budgeted = resource_manager_mod.BudgetedAllocator.init(&manager, .document_extraction_working_set, a, 1);
+    defer job.budgeted.?.deinit();
+    job.inspected_pages = 0;
+    job.units = .empty;
+    defer {
+        for (job.units.items) |*unit| unit.deinit(job.allocator());
+        job.units.deinit(job.allocator());
+    }
+    var page = document_extraction_mod.Unit{ .unit_id = @constCast("page:000001"), .unit_type = @constCast("page"), .text = @constCast(""), .method = @constCast("pdf_ocr_pending"), .page_number = 1, .extraction_status = @constCast("pending_ocr") };
+    try DocumentPreparationPipeline.Job.collect(&job, &page);
+    page.extraction_status = null;
+    try DocumentPreparationPipeline.Job.collect(&job, &page);
+    page.extraction_status = @constCast("pending_ocr");
+    page.page_number = 3;
+    try std.testing.expectError(error.PrefetchWindowFull, DocumentPreparationPipeline.Job.collect(&job, &page));
+    try std.testing.expectEqual(@as(usize, 1), job.units.items.len);
+    try std.testing.expectEqual(@as(usize, 3), job.inspected_pages);
 }
 
 test "document preparation keeps born digital pages out of speculative model work" {
