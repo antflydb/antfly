@@ -67011,10 +67011,6 @@ pub const DB = struct {
             const reader = &statement.reader;
             try reader.db.enforcePortableRuntimeGate();
             const req = reader.request;
-            if (shards == null and try doc_identity.hasOutsideRangeFromTxn(a, reader.db.core.store, &reader.txn, statement.owner_range, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns })) {
-                try statement.validateCurrent();
-                return std.json.Stringify.valueAlloc(a, @import("../../api/query_execution_contract.zig").TemporalDecline.scan_temporal_materialization_declined, .{});
-            }
             // The projection borrows the journal keys and loaded bodies
             // through execute(). Charge the entire arena until its last use,
             // including the touched-key map, without nesting reservations.
@@ -67026,15 +67022,32 @@ pub const DB = struct {
                 const decline = @import("../../api/query_execution_contract.zig").TemporalDecline.scan_temporal_materialization_declined;
                 if (statement.scope_bound or statement.scope != null or statement.graph_authority != null)
                     return std.json.Stringify.valueAlloc(a, decline, .{});
+                // An empty user namespace and the absence of identity mappings
+                // on this pin also exclude mappings outside the owner range.
+                const proof: doc_identity.VisibilityProof = if (reader.needs_visibility)
+                    try doc_identity.readVisibilityProofTxn(&reader.txn)
+                else
+                    .{};
+                if (proof.pristine) {
+                    try statement.validateCurrent();
+                } else if (try doc_identity.hasOutsideRangeFromTxn(a, reader.db.core.store, &reader.txn, statement.owner_range, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns })) {
+                    try statement.validateCurrent();
+                    return std.json.Stringify.valueAlloc(a, decline, .{});
+                }
                 const unfiltered = statement.constraints.len == 0;
                 projection.require_matched_total = !unfiltered and aggregations_mod.contract.needsTemporalMatchCount(statement.aggregates);
                 // Filtering a materialized time range does not filter identity
                 // generations. Prove coverage for both replayed and corrected
                 // rows before computing a partial, even without a hit total.
                 if (unfiltered or reader.needs_visibility) {
-                    const total = try range_cardinality.loadOrProveEmptyFromTxn(&reader.txn) orelse
-                        return std.json.Stringify.valueAlloc(a, decline, .{});
-                    if (reader.needs_visibility and !temporalPrimaryVisible(try doc_identity.readOrProvePristineVisibilitySummaryTxn(&reader.txn), reader.generation, total))
+                    // The proof replaces only the missing-counter probe.
+                    // A malformed or nonzero stored counter must still fail.
+                    const total = if (proof.pristine)
+                        (try range_cardinality.loadFromTxn(&reader.txn)) orelse @as(u64, 0)
+                    else
+                        (try range_cardinality.loadOrProveEmptyFromTxn(&reader.txn)) orelse
+                            return std.json.Stringify.valueAlloc(a, decline, .{});
+                    if (reader.needs_visibility and !temporalPrimaryVisible(proof.summary, reader.generation, total))
                         return std.json.Stringify.valueAlloc(a, decline, .{});
                     if (unfiltered) projection.primary_total = total;
                 }
@@ -148804,6 +148817,7 @@ fn checkUntouchedTemporalOwner(comptime lite: bool) !void {
     defer window.deinit();
     try std.testing.expect(full.reader.needs_visibility and window.reader.needs_visibility);
     try std.testing.expect(try doc_identity.readVisibilitySummaryTxn(&window.reader.txn) == null);
+    try std.testing.expect((try doc_identity.readVisibilityProofTxn(&window.reader.txn)).pristine);
     try db.batch(.{ .writes = &.{.{ .key = "first", .value = T.late }}, .sync_level = .full_index });
 
     const body = try std.json.Stringify.valueAlloc(T.a, .{ .exact_histograms = T.request.aggregations_json }, .{});
@@ -148845,6 +148859,64 @@ fn checkUntouchedTemporalOwner(comptime lite: bool) !void {
     try std.testing.expectEqual(1, rows.value.histograms[0].len);
     try std.testing.expectEqual(1, rows.value.histograms[0][0].count);
     try std.testing.expectEqual(@import("../../datetime.zig").parseRfc3339ToSignedNs(T.late_hour).?, rows.value.histograms[0][0].instant);
+}
+
+test "statement repair keeps range counts and exterior mappings authoritative on empty temporal owners" {
+    const T = StatementTemporalCoverageTest;
+    const Check = struct {
+        fn declined(target: *DB, pristine: bool) !void {
+            var pin = try T.capture(target, T.request);
+            defer pin.deinit();
+            try std.testing.expect(pin.reader.needs_visibility);
+            try std.testing.expectEqualStrings("b", pin.owner_range.start);
+            try std.testing.expectEqualStrings("y", pin.owner_range.end);
+            try std.testing.expectEqual(pristine, (try doc_identity.readVisibilityProofTxn(&pin.reader.txn)).pristine);
+            const reply = try pin.temporalReduce(T.a, null);
+            defer T.a.free(reply);
+            const reason = try std.json.parseFromSlice(T.wire.TemporalDecline, T.a, reply, .{});
+            defer reason.deinit();
+            try std.testing.expectEqual(T.wire.TemporalDecline.scan_temporal_materialization_declined, reason.value);
+        }
+    };
+    var tmp = try TestDirectory.init("statement-temporal-empty-coverage");
+    defer tmp.cleanup();
+    var db = try DB.open(T.a, tmp.path(), .{
+        .ttl_cleanup = .{ .enabled = false },
+        .initial_owner_range = .{ .range = .{ .start = "b", .end = "y" }, .namespace = doc_identity.default_namespace },
+    });
+    defer db.close();
+    try db.addIndex(T.cfg);
+
+    // Even a proven-empty owner cannot override a corrupt counter.
+    try db.core.store.put(&internal_keys.range_document_count_key, "invalid");
+    {
+        var pin = try T.capture(&db, T.request);
+        defer pin.deinit();
+        try std.testing.expectError(error.InvalidRangeDocumentCount, pin.temporalReduce(T.a, null));
+    }
+
+    // A contradictory count must fail even when the namespaces are empty.
+    var count: [8]u8 = undefined;
+    std.mem.writeInt(u64, &count, 1, .little);
+    try db.core.store.put(&internal_keys.range_document_count_key, &count);
+    try Check.declined(&db, true);
+
+    // A split can leave mappings outside this owner. Even a stored zero
+    // summary and zero count do not justify skipping the exterior probe.
+    const foreign = try internal_keys.identityDocToOrdinalKeyAlloc(T.a, "z");
+    defer T.a.free(foreign);
+    {
+        var writer = try db.core.store.beginWriteTxn();
+        errdefer writer.abort();
+        _ = (try doc_identity.initializePristineVisibilitySummaryTxn(&writer, db.core.identity_namespace)) orelse return error.TestUnexpectedResult;
+        const zero: [8]u8 = @splat(0);
+        try writer.put(&internal_keys.range_document_count_key, &zero);
+        try writer.put(foreign, &.{ 0, 0, 0, 1 });
+        try writer.commit();
+    }
+    try Check.declined(&db, false);
+    try db.core.store.delete(&internal_keys.identity_visibility_summary_key);
+    try Check.declined(&db, false);
 }
 
 test "statement repair rejects incomplete temporal live coverage and older identity generations" {

@@ -407,6 +407,7 @@ for required in \
     "statement repair retires deferred progress before an index name can be reused" \
     "statement repair reuses decoded histogram plans without bypassing filters or authority" \
     "statement repair checks typed source paths even when a JSON conjunct supplies the temporal range" \
+    "statement repair keeps range counts and exterior mappings authoritative on empty temporal owners" \
     "statement repair folds untouched temporal owners on their original empty cut" \
     "statement repair folds untouched temporal owners on their original empty cut on Lite" \
     "time series RFC3339 fields preserve signed instants and reject nondecimal bytes" \

@@ -672,8 +672,21 @@ pub fn readVisibilitySummaryTxn(txn: anytype) !?VisibilitySummary {
 /// write. Use the caller's read transaction because that first write can
 /// commit after this statement has acquired its reader.
 pub fn readOrProvePristineVisibilitySummaryTxn(txn: *docstore_mod.DocStore.Txn) !?VisibilitySummary {
-    if (try readVisibilitySummaryTxn(txn)) |stored| return stored;
-    return pristineVisibilitySummaryTxn(txn);
+    return (try readVisibilityProofTxn(txn)).summary;
+}
+
+/// Only a successful absent-summary proof also certifies that the pinned
+/// store has no user keys or identity mappings. A persisted zero count
+/// alone does not exclude residual mappings after a split.
+pub const VisibilityProof = struct {
+    summary: ?VisibilitySummary = null,
+    pristine: bool = false,
+};
+
+pub fn readVisibilityProofTxn(txn: *docstore_mod.DocStore.Txn) !VisibilityProof {
+    if (try readVisibilitySummaryTxn(txn)) |stored| return .{ .summary = stored };
+    const empty = (try pristineVisibilitySummaryTxn(txn)) orelse return .{};
+    return .{ .summary = empty, .pristine = true };
 }
 
 /// Schema/source lifecycle admission may persist the namespace before the
