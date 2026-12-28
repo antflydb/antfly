@@ -229,6 +229,9 @@ flags=(--prefix "$prefix" -Dstatement-timeline=fresh -Dstatement-terminal-trace=
     -Dtest-filter="data raft immutable image prefix" \
     -Dtest-filter="data raft ordered history local submission" \
     2>&1 | tee -a "$reports/component.log"
+"${build[@]}" antfly-api-storage-authority-test "${flags[@]}" \
+    -Dtest-filter="system catalog NDJSON reuses one query definition without administrative snapshots" \
+    2>&1 | tee -a "$reports/component.log"
 "${build[@]}" "${targets[@]}" "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
 if [[ "$stage" == release ]]; then
     cat "$reports/maintenance.log" >> "$reports/component.log"
@@ -299,6 +302,7 @@ for required in \
     "statement repair rebuilds algebraic facts and ordinals at the pinned cut before replay" \
     "algebraic storage accounting reuses transaction reads for updates" \
     "execution separates queue and retains correlatable slow events on profile overflow" \
+    "system catalog NDJSON reuses one query definition without administrative snapshots" \
     "execution separates queue and coordinator policy from worker and fold time" \
     "execution separates queue and disjoint page costs across repair yields" \
     "statement repair admits ranked captures during drain and teardown and yields before publication" \

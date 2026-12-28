@@ -1209,7 +1209,7 @@ pub const TableReadSource = struct {
         const clock = @import("antfly_platform").time;
         const policy_start = clock.monotonicNs();
         fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, req, req.privacy_policy_version);
-        fenced.telemetry_preparation = .{ .ingress_policy_ns = clock.monotonicNs() -| policy_start };
+        fenced.telemetry_preparation = req.telemetry_preparation.withIngress(clock.monotonicNs() -| policy_start);
         if (req.remote_snapshot != null) if (fenced.privacy_policy_version) |version| if (!std.mem.allEqual(u8, &version, 0)) return error.UnsupportedQueryRequest;
 
         if (try visuals.companion(fenced)) |name| return self.queryVisuals(alloc, table_name, fenced, consistency, name);

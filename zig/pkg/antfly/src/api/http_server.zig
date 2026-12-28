@@ -19605,6 +19605,7 @@ pub const ApiHttpServer = struct {
         query_req.req.public_query_started_ns = query_started_ns;
         query_req.req.public_query_clock = if (query_clock.io) |*clock| clock else null;
         query_req.req.telemetry_statement_id = resolver.telemetry_statement_id;
+        query_req.req.telemetry_preparation = resolver.public_preparation;
         if (query_req.req.usesInferenceBinding()) {
             if (self.cfg.node_config) |config| query_req.req.inference_binding = .{
                 .connections = &config.connections,
@@ -28359,6 +28360,7 @@ pub const ApiHttpServer = struct {
 
     const CatalogQueryResolver = struct {
         telemetry_statement_id: u128 = 0,
+        public_preparation: query_contract.operation_trace.Preparation = .{},
         joined_statement: bool = false,
         // Borrowed only by the synchronous delivery resolver. Foreign graph
         // targets and their projected artifact producers use one snapshot.
@@ -28396,6 +28398,9 @@ pub const ApiHttpServer = struct {
             try keys.append(a, key);
         }
         if (missing.items.len > 0) {
+            // Only the root HTTP binding owns this interval. Later graph
+            // lookups and multi-query siblings may share the resolver.
+            const started = if (resolver.query_started_ns != null and resolver.public_preparation.public_binding_ns == null) platform_time.monotonicNs() else null;
             const bytes = try self.source.systemCatalog(a, context, .{ .resolve_many = .{ .targets = missing.items, .expected_revision = resolver.revision, .include_query_definitions = include_definitions and self.source.supports(.query_definitions) } });
             const result = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, a, bytes, .{});
             if (result.tables.len != missing.items.len) return error.InvalidCatalogRecord;
@@ -28406,6 +28411,10 @@ pub const ApiHttpServer = struct {
                     try resolver.definitions.put(a, value.name, definition);
             }
             resolver.revision = result.revision;
+            if (started) |start| {
+                const ns = &resolver.public_preparation.catalog_resolve_ns;
+                ns.* = (ns.* orelse 0) +| (platform_time.monotonicNs() -| start);
+            }
         }
         const tables = try a.alloc(?system_catalog.ResolvedTable, targets.len);
         for (targets, tables) |target, *table| table.* = (resolver.tables.getEntry(try target.resourceNameAlloc(a)) orelse return error.InvalidCatalogRecord).value_ptr.*;
@@ -29617,7 +29626,9 @@ pub const ApiHttpServer = struct {
         var binding = bind: {
             const started = platform_time.monotonicNs();
             defer public_profile.record(&self.lake_query_metrics, .public_binding, started);
-            break :bind self.bindCatalogQuery(self.alloc, .{ .deadline_ns = deadline, .cancellation = if (cancellation) |value| value.token() else .none }, table_name, body, &identity, &resolver) catch |err| return self.publicQueryOperationErrorResponse(table_name, body, err);
+            const result = self.bindCatalogQuery(self.alloc, .{ .deadline_ns = deadline, .cancellation = if (cancellation) |value| value.token() else .none }, table_name, body, &identity, &resolver) catch |err| return self.publicQueryOperationErrorResponse(table_name, body, err);
+            resolver.public_preparation.public_binding_ns = platform_time.monotonicNs() -| started;
+            break :bind result;
         };
         defer binding.deinit();
         defer public_active.enter(.cleanup);
@@ -30403,10 +30414,21 @@ pub const ApiHttpServer = struct {
         // `/query` selects its table from the body, so path middleware cannot
         // establish this authorization boundary. Keep the check in the query
         // service so every transport and direct caller is covered.
+        const authorization_start = platform_time.monotonicNs();
         if (!admittedTablePermissionAllowed(authenticated_identity, table_name, .read))
             return try contextual_operations.jsonErrorAlloc(self.alloc, 403, "forbidden");
         const row_filter_json = try resolveEffectiveRowFilterJson(self.alloc, authenticated_identity, table_name);
         defer if (row_filter_json) |value| self.alloc.free(value);
+        if (catalog_resolver) |resolver| {
+            // Batched queries may have a per-leaf clock but share the
+            // enclosing binding. Never charge that work to each sibling.
+            if (resolver.public_preparation.public_binding_ns != null) {
+                const started = resolver.query_started_ns.?;
+                const now = platform_time.monotonicNs();
+                resolver.public_preparation.authorization_ns = now -| authorization_start;
+                resolver.public_preparation.before_dispatch_ns = now -| started;
+            }
+        }
 
         const source = self.table_reads orelse return try contextual_operations.textAlloc(self.alloc, 404, "not found");
         db_mod.resetLastSortRejectionDiagnostic();
@@ -70271,6 +70293,7 @@ test "system catalog NDJSON reuses one query definition without administrative s
     const Fake = struct {
         bindings: usize = 0,
         queries: usize = 0,
+        single: ?query_contract.operation_trace.Preparation = null,
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{} };
         }
@@ -70291,9 +70314,10 @@ test "system catalog NDJSON reuses one query definition without administrative s
         fn scan(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, _: db_mod.types.ScanOptions, _: raft_mod.ReadConsistency) !?table_reads.ScanResponse {
             return null;
         }
-        fn query(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, _: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?query_api.QueryResponse {
+        fn query(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, req: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.queries += 1;
+            if (req.telemetry_preparation.before_dispatch_ns != null) self.single = req.telemetry_preparation;
             try std.testing.expectEqualStrings("table:docs", table);
             return .{ .json = try a.dupe(u8, "{\"responses\":[{\"hits\":{\"hits\":[]}}]}") };
         }
@@ -70308,6 +70332,18 @@ test "system catalog NDJSON reuses one query definition without administrative s
     try std.testing.expectEqual(@as(u16, 200), response.status);
     try std.testing.expectEqual(@as(usize, 20), fake.queries);
     try std.testing.expectEqual(@as(usize, 1), fake.bindings);
+    try std.testing.expect(fake.single == null);
+
+    // A fresh single-table request owns one binding. Zero durations are
+    // valid, but each sampled child must fit within its enclosing interval.
+    var single = try server.handlePublicTableQuery("docs", "{\"full_text_search\":{\"match_all\":{}}}", null);
+    defer single.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 200), single.status);
+    try std.testing.expectEqual(@as(usize, 2), fake.bindings);
+    const stages = fake.single orelse return error.MissingPublicPreparation;
+    try std.testing.expect(stages.ingress_policy_ns != null);
+    try std.testing.expect(stages.catalog_resolve_ns.? <= stages.public_binding_ns.?);
+    try std.testing.expect(stages.public_binding_ns.? + stages.authorization_ns.? <= stages.before_dispatch_ns.?);
 }
 
 test "cold serving catalog lists a routed table while storage is recovering" {

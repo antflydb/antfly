@@ -713,7 +713,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 100 reports the committed row time through the caller's batch options.
 /// Version 101 keeps model replay selection and ordered admission in the storage owner.
 /// Version 102 adds the synchronous failed-prefix cursor to RankedInput.
-pub const descriptor_version: u32 = 102;
+/// Version 103 carries per-request catalog timing in the native SearchRequest.
+pub const descriptor_version: u32 = 103;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

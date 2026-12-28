@@ -377,13 +377,13 @@ const RoutedQueryTimer = struct {
     fn record(self: RoutedQueryTimer, req: *db_mod.types.SearchRequest, identity: ?u64) void {
         const route = self.route_end.?;
         const prepared = self.prepare_end.?;
-        req.telemetry_preparation = .{
-            .ingress_policy_ns = req.telemetry_preparation.ingress_policy_ns,
-            .routing_session_ns = route -| self.start,
-            .routed_span_ns = prepared -| route,
-            .preflight_ns = platform_time.monotonicNs() -| prepared,
-            .identity_ns = identity,
-        };
+        // Only replace the selected attempt. Ingress and public dispatch
+        // already completed outside the routing retry loop.
+        const stages = &req.telemetry_preparation;
+        stages.routing_session_ns = route -| self.start;
+        stages.routed_span_ns = prepared -| route;
+        stages.preflight_ns = platform_time.monotonicNs() -| prepared;
+        stages.identity_ns = identity;
     }
 
     fn finish(self: RoutedQueryTimer) void {

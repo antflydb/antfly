@@ -3139,6 +3139,10 @@ class NativePhases:
             *(f"admission_{kind}_backoff_ns" for kind in CAPTURE_WAITS),
             "admission_unattributed_backoff_ns",
             "before_execution_ns",
+            "preparation_before_dispatch_ns",
+            "preparation_public_binding_ns",
+            "preparation_catalog_resolve_ns",
+            "preparation_authorization_ns",
             "preparation_ingress_policy_ns",
             "preparation_routing_session_ns",
             "preparation_routed_span_ns",
@@ -3304,7 +3308,13 @@ def test_delivery_residual_pairs_disjoint_clocks_and_excludes_validation():
         worker_calls=2,
         before_execution_ns=25 * ms,
         preparation=dict(
-            ingress_policy_ns=2 * ms, preflight_ns=3 * ms, identity_ns=1 * ms
+            before_dispatch_ns=2 * ms,
+            public_binding_ns=ms,
+            catalog_resolve_ns=ms,
+            authorization_ns=0,
+            ingress_policy_ns=2 * ms,
+            preflight_ns=ms,
+            identity_ns=ms,
         ),
         admission=dict(elapsed_ns=20 * ms),
         execution_ns=10 * ms,
@@ -3320,7 +3330,11 @@ def test_delivery_residual_pairs_disjoint_clocks_and_excludes_validation():
     times = phases.report()["milliseconds"]
     assert times["before_execution"]["samples"] == 5
     assert times["preparation_ingress_policy"]["p99_ms"] == 2
-    assert times["preparation_preflight"]["p99_ms"] == 3
+    assert times["preparation_preflight"]["p99_ms"] == 1
+    assert times["preparation_before_dispatch"]["p99_ms"] == 2
+    assert times["preparation_public_binding"]["p99_ms"] == 1
+    assert times["preparation_catalog_resolve"]["p99_ms"] == 1
+    assert times["preparation_authorization"]["p99_ms"] == 0
     assert times["preparation_identity"]["p99_ms"] == 1
     assert "preparation_routing_session" not in times
     # Include a measured zero. Exclude absent and contradictory clocks.

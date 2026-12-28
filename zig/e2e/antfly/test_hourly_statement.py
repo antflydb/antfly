@@ -2126,9 +2126,25 @@ def check_execution_clocks(record):
     handoff = observed_fields(stats["handoff"])
     assert {"readers_ns", "release_ns"} <= handoff.keys()
     assert prep.get("identity_ns", 0) <= prep["preflight_ns"]
+    # Catalog resolution is nested in binding. Both binding and physical
+    # authorization finish before native dispatch. Count their parent once.
+    if "before_dispatch_ns" in prep:
+        assert (
+            prep["public_binding_ns"] + prep["authorization_ns"]
+            <= prep["before_dispatch_ns"]
+        )
+        assert prep.get("catalog_resolve_ns", 0) <= prep["public_binding_ns"]
+        for name in ("public_binding_ns", "authorization_ns", "catalog_resolve_ns"):
+            assert type(prep.get(name, 0)) is int and prep.get(name, 0) >= 0
+    else:
+        assert (
+            not {"public_binding_ns", "catalog_resolve_ns", "authorization_ns"}
+            & prep.keys()
+        )
     phases = {
         k: prep[k]
         for k in (
+            "before_dispatch_ns",
             "ingress_policy_ns",
             "routing_session_ns",
             "routed_span_ns",
@@ -2179,6 +2195,15 @@ def test_coordinator_stage_clocks_are_disjoint_in_compact_and_explicit_logs():
     )
     record = dict(execution=sample, wall_ns=13, inclusive_wall_ns=39)
     check_execution_clocks(record)
+    sample["preparation"].update(
+        before_dispatch_ns=15,
+        public_binding_ns=10,
+        catalog_resolve_ns=9,
+        authorization_ns=4,
+    )
+    sample["before_execution_ns"] += 15
+    record["inclusive_wall_ns"] += 15
+    check_execution_clocks(record)
     for field in ("admission", "preparation", "handoff"):
         sample[field] = observed_fields(sample[field])
     check_execution_clocks(record)
@@ -2186,6 +2211,9 @@ def test_coordinator_stage_clocks_are_disjoint_in_compact_and_explicit_logs():
     for section, key in (
         (sample, "merge_ns"),
         (sample["preparation"], "identity_ns"),
+        (sample["preparation"], "public_binding_ns"),
+        (sample["preparation"], "catalog_resolve_ns"),
+        (sample["preparation"], "authorization_ns"),
         (sample["admission"], "elapsed_ns"),
         (sample["handoff"], "readers_ns"),
     ):
@@ -2458,6 +2486,10 @@ def execution_timings(result):
         (
             "preparation",
             (
+                "before_dispatch_ns",
+                "public_binding_ns",
+                "catalog_resolve_ns",
+                "authorization_ns",
                 "ingress_policy_ns",
                 "routing_session_ns",
                 "routed_span_ns",

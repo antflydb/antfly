@@ -214,6 +214,13 @@ pub const TemporalCoverage = struct {
 /// describe the selected routing attempt, including policy at ingress.
 /// A missing stage was not measured. No absolute clocks cross an RPC.
 pub const Preparation = struct {
+    // One HTTP table request, frozen before native dispatch and its retry
+    // loop. Catalog resolution is nested inside public binding. The physical
+    // permission and row-filter check follows binding, before dispatch.
+    before_dispatch_ns: ?u64 = null,
+    public_binding_ns: ?u64 = null,
+    catalog_resolve_ns: ?u64 = null,
+    authorization_ns: ?u64 = null,
     ingress_policy_ns: ?u64 = null,
     routing_session_ns: ?u64 = null,
     routed_span_ns: ?u64 = null,
@@ -221,8 +228,21 @@ pub const Preparation = struct {
     // Subset of preflight_ns, absent for a single range.
     identity_ns: ?u64 = null,
 
+    pub fn withIngress(self: Preparation, ns: u64) Preparation {
+        // A nested source call starts a new ingress. Do not carry a parent
+        // routing attempt or attribute a shared dispatch to another reader.
+        if (self.before_dispatch_ns == null or self.ingress_policy_ns != null) return .{ .ingress_policy_ns = ns };
+        return .{
+            .before_dispatch_ns = self.before_dispatch_ns,
+            .public_binding_ns = self.public_binding_ns,
+            .catalog_resolve_ns = self.catalog_resolve_ns,
+            .authorization_ns = self.authorization_ns,
+            .ingress_policy_ns = ns,
+        };
+    }
+
     pub fn elapsed(self: Preparation) u64 {
-        return (self.ingress_policy_ns orelse 0) +| (self.routing_session_ns orelse 0) +| (self.routed_span_ns orelse 0) +| (self.preflight_ns orelse 0);
+        return (self.before_dispatch_ns orelse 0) +| (self.ingress_policy_ns orelse 0) +| (self.routing_session_ns orelse 0) +| (self.routed_span_ns orelse 0) +| (self.preflight_ns orelse 0);
     }
 };
 
@@ -724,9 +744,15 @@ pub const Repair = struct {
 };
 
 test "execution separates queue and coordinator policy from worker and fold time" {
-    const stages = Preparation{ .ingress_policy_ns = 11, .routing_session_ns = 13, .routed_span_ns = 17, .preflight_ns = 19, .identity_ns = 7 };
-    try std.testing.expectEqual(60, stages.elapsed());
-    const stats = Execution{ .preparation = stages, .admission = .{ .elapsed_ns = 41 }, .before_execution_ns = 101, .execution_ns = 29, .merge_ns = 5 };
+    const dispatch = Preparation{ .before_dispatch_ns = 30, .public_binding_ns = 21, .catalog_resolve_ns = 15, .authorization_ns = 6 };
+    var stages = dispatch.withIngress(11);
+    stages.routing_session_ns = 13;
+    stages.routed_span_ns = 17;
+    stages.preflight_ns = 19;
+    stages.identity_ns = 7;
+    try std.testing.expectEqual(90, stages.elapsed());
+    try std.testing.expectEqualDeep(Preparation{ .ingress_policy_ns = 0 }, stages.withIngress(0));
+    const stats = Execution{ .preparation = stages, .admission = .{ .elapsed_ns = 41 }, .before_execution_ns = 131, .execution_ns = 29, .merge_ns = 5 };
     var finished = stats;
     finished.observeMerge(13, 7);
     finished.observeMerge(4, 9);
@@ -743,11 +769,13 @@ test "execution separates queue and coordinator policy from worker and fold time
         .clock_offset_ns = 45,
         .start_ns = 2,
         .wall_ns = 38,
-        .inclusive_wall_ns = 139,
+        .inclusive_wall_ns = 169,
         .thread_cpu_ns = 21,
         .cause = null,
         .execution = finished,
     });
+    try std.testing.expect(std.mem.indexOf(u8, line, "\"before_dispatch_ns\":30") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "\"catalog_resolve_ns\":15") != null);
     try std.testing.expect(std.mem.indexOf(u8, line, "\"ingress_policy_ns\":11") != null);
     try std.testing.expect(std.mem.indexOf(u8, line, "\"release_ns\":4") != null);
     try std.testing.expect(std.mem.indexOf(u8, line, "detail_truncated") == null);
