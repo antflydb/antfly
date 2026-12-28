@@ -458,6 +458,7 @@ for required in \
     "time series projected scalar rows agree with stored predicates on unique payloads" \
     "time series projected scalar rows borrow strings and decline invalid documents atomically" \
     "time series projected batches check cancellation and owner order on repeated timestamps" \
+    "time series projected timestamps preserve hourly bins on repeated and unique pages" \
     "time series projected timestamp reuse owns page keys and bypasses high cardinality" \
     "time series projected timestamps never reuse a key-dependent inclusion or exclusion" \
     "time series projected timestamps agree with ordinary rows on hourly filters and JSON boundaries" \

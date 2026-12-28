@@ -691,3 +691,54 @@ test "time series projected timestamps never reuse a key-dependent inclusion or 
         try std.testing.expectEqual(1, batch.used);
     }
 }
+
+test "time series projected timestamps preserve hourly bins on repeated and unique pages" {
+    const Matcher = @import("graph_exec.zig").PreparedPatternFilter;
+    const Fold = @import("../aggregations.zig").ExactDateHistograms;
+    const dt = @import("../../../datetime.zig");
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const aa = arena.allocator();
+    var include = try Matcher.init(a,
+        \\{"bool":{"must":[{"date_range":{"path":"/at","start_ns":1796083200000000000,"end_ns":1796169600000000000}},
+        \\{"term":{"path":"/other","value":"2026-12-01T00:00:00Z"}}]}}
+    );
+    defer include.deinit();
+    var exclude = try Matcher.init(a,
+        \\{"term":{"path":"/other","value":"2026-12-01T01:00:00Z"}}
+    );
+    defer exclude.deinit();
+    const filters = try Matcher.RowFilters.init(aa, &include, &exclude);
+    const hours = [_][]const u8{ "2026-12-01T04:00:00Z", "2026-12-01T16:00:00Z" };
+    for ([_]bool{ false, true }) |unique| {
+        var fold = try Fold.init(aa, &.{.{ .name = "h", .type = "date_histogram", .field = "at", .calendar_interval = "hour", .min_doc_count = 1 }}, .{});
+        var batch = (try Fold.ProjectedBatch.init(a, &fold, &filters)).?;
+        defer batch.deinit();
+
+        // #2164's K prefix advances by 12 IDs, alternating hours 04 and 16.
+        // The high-cardinality control encodes each ID in centiseconds.
+        for (0..64) |i| {
+            const temp = scratch.allocator();
+            const id = 1204 + 12 * i;
+            const key = try std.fmt.allocPrint(temp, "K{d}", .{id});
+            const seconds: []const u8 = if (unique) try std.fmt.allocPrint(temp, "{d:0>2}.{d:0>2}", .{ id / 100, id % 100 }) else "00";
+            const row = try std.fmt.allocPrint(temp,
+                \\{{"at":"2026-12-01T{d:0>2}:00:{s}Z","other":"2026-12-01T00:00:00Z"}}
+            , .{ id % 24, seconds });
+            try std.testing.expect((try batch.project(&fold, &filters, temp, key, row)).?);
+            _ = scratch.reset(.retain_capacity);
+        }
+        try batch.drain(&fold);
+        try std.testing.expectEqual(@as(u64, if (unique) 0 else 62), batch.rows.dictionary.hits);
+        try std.testing.expectEqual(@as(u64, @intFromBool(unique)), batch.rows.dictionary.saturated_pages);
+        const bins = (try fold.finish())[0];
+        try std.testing.expectEqual(hours.len, bins.len);
+        for (hours, bins) |hour, bin| {
+            try std.testing.expectEqual(dt.parseRfc3339ToSignedNs(hour).?, bin.instant);
+            try std.testing.expectEqual(32, bin.count);
+        }
+    }
+}
