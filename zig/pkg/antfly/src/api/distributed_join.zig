@@ -269,6 +269,14 @@ pub const JoinContext = struct {
         return response;
     }
 
+    // Worker JSON borrows the reply. Clone once into the caller's accumulator
+    // so a failed clone or a late reply uses its normal cleanup path.
+    fn appendWorkerHits(self: JoinContext, alloc: std.mem.Allocator, out: *std.json.Array, hits: []const std.json.Value) !void {
+        try self.ensureExecutionDeadline();
+        try appendClonedJsonHitsToArray(alloc, out, hits);
+        try self.ensureExecutionDeadline();
+    }
+
     /// One retained observation per synchronous join, including all planning,
     /// lookup/broadcast selection, and shuffle worker selection. Background
     /// jobs deliberately acquire a fresh observation in their own scope.
@@ -3893,18 +3901,19 @@ pub fn executeJoinRowsLocalTyped(
     if (!try appendGroupLocalJoinHits(worker_ctx, alloc, source, group_id, req.join.right_table, owned_req.req, false, &hits)) return error.UnknownGroup;
     try worker_ctx.ensureExecutionDeadline();
 
-    var partition_hits = std.json.Array.init(alloc);
-    errdefer {
-        for (partition_hits.items) |*item| deinitJsonValue(alloc, item);
-        partition_hits.deinit();
-    }
-    for (hits.items) |hit| {
+    // Keep every row owned by hits until the partition is complete, even
+    // when cancellation interrupts the scan. Only the selected prefix moves.
+    var kept: usize = 0;
+    for (hits.items, 0..) |*hit, i| {
         try worker_ctx.ensureExecutionDeadline();
-        const right_value = extractJoinValueFromHit(hit, req.join.right_field) orelse continue;
+        const right_value = extractJoinValueFromHit(hit.*, req.join.right_field) orelse continue;
         if (partitionForJoinValue(right_value, req.partition_count) != req.partition_index) continue;
-        try partition_hits.append(try cloneJsonValue(alloc, hit));
+        if (i != kept) std.mem.swap(std.json.Value, hit, &hits.items[kept]);
+        kept += 1;
     }
-    return try partition_hits.toOwnedSlice();
+    for (hits.items[kept..]) |*item| deinitJsonValue(alloc, item);
+    hits.items.len = kept;
+    return try hits.toOwnedSlice();
 }
 
 fn executeJoinUnmatchedLocal(
@@ -4159,18 +4168,7 @@ fn collectJoinPartitionRightRows(
             try ctx.remainingExecutionBudgetMs(),
         );
         defer alloc.free(body);
-        if (target_group_id == worker_group_id) {
-            const local_hits = try executeJoinRowsLocal(ctx, alloc, source, target_group_id, req.join.right_table, body);
-            defer {
-                for (local_hits) |*hit| deinitJsonValue(alloc, hit);
-                if (local_hits.len > 0) alloc.free(local_hits);
-            }
-            try ctx.ensureExecutionDeadline();
-            try appendClonedJsonHitsToArray(alloc, &out, local_hits);
-            continue;
-        }
-
-        const response_opt = ctx.checkedWorkerReply(alloc, source.joinRowsGroupLocalWithTimeout(
+        const response_opt = if (target_group_id == worker_group_id) null else ctx.checkedWorkerReply(alloc, source.joinRowsGroupLocalWithTimeout(
             alloc,
             target_group_id,
             req.join.right_table,
@@ -4183,23 +4181,16 @@ fn collectJoinPartitionRightRows(
         if (response_opt) |response_value| {
             var response = response_value;
             defer response.deinit(alloc);
-            const remote_hits = try parseJoinRowsResponse(alloc, response.json);
-            defer {
-                for (remote_hits) |*hit| deinitJsonValue(alloc, hit);
-                if (remote_hits.len > 0) alloc.free(remote_hits);
-            }
+            var parsed = try std.json.parseFromSlice(EncodedJoinRowsResponse, alloc, response.json, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            try ctx.appendWorkerHits(alloc, &out, parsed.value.hits);
+        } else {
+            const hits = try executeJoinRowsLocal(ctx, alloc, source, target_group_id, req.join.right_table, body);
+            defer alloc.free(hits);
+            errdefer for (hits) |*hit| deinitJsonValue(alloc, hit);
             try ctx.ensureExecutionDeadline();
-            try appendClonedJsonHitsToArray(alloc, &out, remote_hits);
-            continue;
+            try out.appendSlice(hits);
         }
-
-        const local_fallback_hits = try executeJoinRowsLocal(ctx, alloc, source, target_group_id, req.join.right_table, body);
-        defer {
-            for (local_fallback_hits) |*hit| deinitJsonValue(alloc, hit);
-            if (local_fallback_hits.len > 0) alloc.free(local_fallback_hits);
-        }
-        try ctx.ensureExecutionDeadline();
-        try appendClonedJsonHitsToArray(alloc, &out, local_fallback_hits);
     }
 
     return try out.toOwnedSlice();
@@ -4385,12 +4376,11 @@ fn buildDistributedRightJoinUnmatchedCompletionAcrossGroupsAlloc(
     var groups = (try DistributedRightJoinGroups.init(ctx, alloc, join.right_table, 2)) orelse return null;
     defer groups.deinit();
 
-    var appended_hits = std.ArrayListUnmanaged(std.json.Value).empty;
-    var completed = false;
-    defer if (!completed) {
+    var appended_hits = std.json.Array.init(alloc);
+    defer {
         for (appended_hits.items) |*item| deinitJsonValue(alloc, item);
-        appended_hits.deinit(alloc);
-    };
+        appended_hits.deinit();
+    }
 
     var groups_queried: usize = 0;
     var right_rows_scanned: usize = 0;
@@ -4428,23 +4418,15 @@ fn buildDistributedRightJoinUnmatchedCompletionAcrossGroupsAlloc(
         var response = response_value;
         defer response.deinit(alloc);
         try ctx.ensureExecutionDeadline();
-        var group_result = try parseJoinUnmatchedResponse(alloc, response.json);
-        defer {
-            for (group_result.hits) |*item| deinitJsonValue(alloc, @constCast(item));
-            if (group_result.hits.len > 0) alloc.free(group_result.hits);
-        }
-        try ctx.ensureExecutionDeadline();
-        try appended_hits.appendSlice(alloc, group_result.hits);
-        if (group_result.hits.len > 0) alloc.free(group_result.hits);
-        group_result.hits = &.{};
+        var parsed = try std.json.parseFromSlice(EncodedJoinUnmatchedResponse, alloc, response.json, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try ctx.appendWorkerHits(alloc, &appended_hits, parsed.value.hits);
         groups_queried += 1;
-        right_rows_scanned += @intCast(group_result.right_rows_scanned);
+        right_rows_scanned += @intCast(parsed.value.right_rows_scanned);
     }
 
-    const owned_hits = try appended_hits.toOwnedSlice(alloc);
-    completed = true;
     return .{
-        .hits = owned_hits,
+        .hits = try appended_hits.toOwnedSlice(),
         .groups_queried = groups_queried,
         .right_rows_scanned = right_rows_scanned,
     };
@@ -5727,41 +5709,6 @@ pub fn encodeJoinUnmatchedResponse(
     try putOwnedJsonField(alloc, &root.object, "hits", hits_value);
     try putOwnedJsonField(alloc, &root.object, "right_rows_scanned", .{ .integer = @intCast(right_rows_scanned) });
     return try stringifyJsonValueAlloc(alloc, root);
-}
-
-fn parseJoinUnmatchedResponse(
-    alloc: std.mem.Allocator,
-    body: []const u8,
-) !EncodedJoinUnmatchedResponse {
-    var parsed = try std.json.parseFromSlice(EncodedJoinUnmatchedResponse, alloc, body, .{
-        .ignore_unknown_fields = true,
-    });
-    defer parsed.deinit();
-    const owned_hits = try alloc.alloc(std.json.Value, parsed.value.hits.len);
-    errdefer alloc.free(owned_hits);
-    for (parsed.value.hits, 0..) |item, i| {
-        owned_hits[i] = try cloneJsonValue(alloc, item);
-    }
-    return .{
-        .hits = owned_hits,
-        .right_rows_scanned = parsed.value.right_rows_scanned,
-    };
-}
-
-fn parseJoinRowsResponse(
-    alloc: std.mem.Allocator,
-    body: []const u8,
-) ![]std.json.Value {
-    var parsed = try std.json.parseFromSlice(EncodedJoinRowsResponse, alloc, body, .{
-        .ignore_unknown_fields = true,
-    });
-    defer parsed.deinit();
-    const owned_hits = try alloc.alloc(std.json.Value, parsed.value.hits.len);
-    errdefer alloc.free(owned_hits);
-    for (parsed.value.hits, 0..) |item, i| {
-        owned_hits[i] = try cloneJsonValue(alloc, item);
-    }
-    return owned_hits;
 }
 
 pub fn encodeJoinJobState(alloc: std.mem.Allocator, job_id: u64, state: JoinShuffleJobState) ![]u8 {
@@ -10749,9 +10696,11 @@ test "distributed join rejects a delayed partition and finalizer before recordin
     const Fixture = struct {
         cancel: std.atomic.Value(bool) = .init(false),
         calls: usize = 0,
-        fn reply(raw: *anyopaque, alloc: std.mem.Allocator, _: u64, _: []const u8, _: []const u8, _: ?u32) !?query_api.QueryResponse {
+        accept_group: ?u64 = null,
+        fn reply(raw: *anyopaque, alloc: std.mem.Allocator, group_id: u64, _: []const u8, _: []const u8, _: ?u32) !?query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
+            if (self.accept_group == group_id) return .{ .json = try alloc.dupe(u8, "{\"hits\":[{\"name\":\"Ada\"}]}") };
             self.cancel.store(true, .release);
             return .{ .json = try alloc.dupe(u8, "{}") };
         }
@@ -10783,8 +10732,33 @@ test "distributed join rejects a delayed partition and finalizer before recordin
     try std.testing.expectError(error.Cancelled, engine.tryRemoteFinalizerAlloc(&coordinator, 1, &.{1}, &.{}));
     try std.testing.expectEqual(@as(usize, 0), coordinator.finalizer_attempts.items.len);
     fixture.cancel.store(false, .release);
-    try std.testing.expectError(error.Cancelled, collectJoinPartitionRightRows(engine.ctx, &store, a, engine.source, 1, .{ .join = engine.join, .left_hits = &.{}, .right_group_ids = &.{2}, .parsed = undefined }));
-    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    fixture.accept_group = 2;
+    // Group 2 succeeds first. A late reply from group 3 must also release
+    // all rows already transferred into the accumulator.
+    try std.testing.expectError(error.Cancelled, collectJoinPartitionRightRows(engine.ctx, &store, a, engine.source, 1, .{ .join = engine.join, .left_hits = &.{}, .right_group_ids = &.{ 2, 3 }, .parsed = undefined }));
+    try std.testing.expectEqual(@as(usize, 4), fixture.calls);
+    fixture.cancel.store(false, .release);
+    const rows = try collectJoinPartitionRightRows(engine.ctx, &store, a, engine.source, 1, .{ .join = engine.join, .left_hits = &.{}, .right_group_ids = &.{2}, .parsed = undefined });
+    defer {
+        for (rows) |*row| deinitJsonValue(a, row);
+        a.free(rows);
+    }
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqualStrings("Ada", rows[0].object.get("name").?.string);
+
+    const Clone = struct {
+        fn run(alloc: std.mem.Allocator, ctx: JoinContext, borrowed: []const std.json.Value) !void {
+            var out = std.json.Array.init(alloc);
+            defer {
+                for (out.items) |*item| deinitJsonValue(alloc, item);
+                out.deinit();
+            }
+            try ctx.appendWorkerHits(alloc, &out, borrowed);
+            try ctx.appendWorkerHits(alloc, &out, borrowed);
+            try std.testing.expectEqual(2 * borrowed.len, out.items.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Clone.run, .{ engine.ctx, @as([]const std.json.Value, rows) });
 }
 
 test "artifact graph expansion shuffle admission travels through finalizer partition rows and unmatched workers" {
