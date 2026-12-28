@@ -7775,6 +7775,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "runtime lease watchdog prefers a DNS-verified Kubernetes API host and retains the injected port",
             "Lease executor rejects unscoped request shapes",
             "Lease executor accepts optional CertificateRequest with projected CA and verified hostname",
+            "Lease executor requires hybrid key exchange even with optional CertificateRequest",
             "Lease executor accepts TLS 1.2 optional CertificateRequest",
             "Lease executor rejects optional CertificateRequest hostname mismatch",
         }),

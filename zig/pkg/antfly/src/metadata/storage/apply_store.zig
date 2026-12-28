@@ -23349,12 +23349,15 @@ pub const ApplyStore = struct {
         }
         if (update.import_catalog) |state| {
             if (!bootstrap or update.logical != null) return error.InvalidStandaloneCatalog;
+            // Catalog-only import rejects active/pending publications before
+            // inspecting physical owner rows that may not exist in this seed.
+            // The graph checks below are part of the same uncommitted txn.
+            try system_catalog_storage.importState(self.alloc, &txn, group_id, state);
             for (state.policy_publications) |publication| {
                 const bytes = try std.json.Stringify.valueAlloc(self.alloc, publication, .{});
                 defer self.alloc.free(bytes);
                 try requireGraphPolicyFloor(self.alloc, &txn, .{ .group = group_id, .table = publication.table_id }, bytes);
             }
-            try system_catalog_storage.importState(self.alloc, &txn, group_id, state);
             try relation_reconciliation.advanceTrackedSource(&txn, group_id);
         }
         if (update.auxiliary_json) |auxiliary| {
