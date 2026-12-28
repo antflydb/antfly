@@ -506,6 +506,7 @@ pub const HistoryPreflight = struct {
 
     pub const Local = struct {
         attempts: u64 = 0,
+        resident_borrows: u64 = 0,
         catalog_ns: u64 = 0,
         read_index_ns: u64 = 0,
         proof_ns: u64 = 0,
@@ -513,7 +514,7 @@ pub const HistoryPreflight = struct {
         storage_ns: u64 = 0,
         retry_wait_ns: u64 = 0,
     };
-    const Worker = @import("operation_state.zig").shared("antfly_operation_history_io_v1", Local, .{}, true);
+    const Worker = @import("operation_state.zig").shared("antfly_operation_history_io_v2", Local, .{}, true);
 
     pub const Sample = struct {
         shard: u64,
@@ -571,6 +572,10 @@ pub const HistoryPreflight = struct {
         phase: ?std.meta.FieldEnum(Local) = null,
         start: u64 = 0,
 
+        pub fn residentBorrow() void {
+            Worker.get().resident_borrows +%= 1;
+        }
+
         pub fn beginAttempt() Timer {
             Worker.get().attempts +%= 1;
             return .{ .phase = .catalog_ns, .start = time.monotonicNs() };
@@ -600,6 +605,7 @@ test "history preflight pairs the latest completion with its own attempts" {
     const watch = Profile.Watch.begin();
     sample_io.catalog_ns +%= 11;
     sample_io.attempts +%= 2;
+    Profile.Timer.residentBorrow();
     sample_io.retry_wait_ns +%= 7;
     var sample = watch.finishAt(watch.start, 4, watch.start + 25);
     try std.testing.expectEqual(11, sample.local.?.catalog_ns);
@@ -614,6 +620,7 @@ test "history preflight pairs the latest completion with its own attempts" {
     try std.testing.expectEqual(2, stats.waves);
     try std.testing.expectEqual(4, stats.tail.?.shard);
     try std.testing.expectEqual(2, stats.tail.?.local.?.attempts);
+    try std.testing.expectEqual(1, stats.tail.?.local.?.resident_borrows);
     try std.testing.expectEqual(7, stats.tail.?.local.?.retry_wait_ns);
     const remote = Profile.Watch.begin();
     try std.testing.expect(remote.finish(remote.start, 9).local == null);

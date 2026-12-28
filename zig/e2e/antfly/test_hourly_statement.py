@@ -2075,6 +2075,7 @@ def slow_operation_summary(
                                     key: local[key]
                                     for key in (
                                         "attempts",
+                                        "resident_borrows",
                                         "catalog_ns",
                                         "read_index_ns",
                                         "proof_ns",
@@ -2933,6 +2934,7 @@ def test_write_phases_distinguish_delegation_and_background_retirement():
 def test_preflight_diagnostics_keep_one_owner_and_ignore_untrusted_fields():
     attempt = dict(
         attempts=2,
+        resident_borrows=1,
         catalog_ns=13,
         read_index_ns=30,
         storage_ns=8,
@@ -2959,6 +2961,7 @@ def test_preflight_diagnostics_keep_one_owner_and_ignore_untrusted_fields():
         wall_ns=58,
         start_delay_ns=9,
         attempts=2,
+        resident_borrows=1,
         catalog_ns=13,
         read_index_ns=30,
         storage_ns=8,

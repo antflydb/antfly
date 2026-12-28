@@ -5504,7 +5504,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             // borrowed owner qualification from the caller or the wire.
             .admission => struct {
                 query: completion_admission.Query,
-                descriptor: descriptor_contract.Descriptor,
+                descriptor: *const LoadedDescriptor,
             },
             .decision => completion_decision.Query,
         };
@@ -5615,10 +5615,51 @@ pub const ProvisionedKernelOwnerSource = struct {
         qualification.finish();
         const observation = try self.historyReadRouted(alloc, bounded, table_name, .admission, .{
             .query = .{ .owner = owner },
-            .descriptor = descriptor.view(),
+            .descriptor = &descriptor,
         });
         try context.ensureActive();
         return .{ .owner = owner, .observation = observation };
+    }
+
+    /// The local preflight already fetched this physical definition. Reuse it
+    /// only for an exact resident borrow between the two frozen proof checks.
+    /// Never open, update or retire an owner from this preliminary observation.
+    fn acquireHistoryProbe(self: *ProvisionedKernelOwnerSource, fence: metadata_api.CatalogRouteFence, table: []const u8, loaded: *const LoadedDescriptor, controls: ReadControls) !Lease {
+        const group = fence.route.group_id;
+        try controls.check();
+        if (StatementPoint.bind(self, table, fence, loaded)) |point| {
+            if (self.visibleRootGeneration(group) != loaded.generation) return error.StorageReadTemporarilyUnavailable;
+            if (self.borrowHistoryProbe(point, loaded.view())) |held| {
+                var lease = held;
+                errdefer lease.deinit();
+                if (self.visibleRootGeneration(group) != loaded.generation) return error.StorageReadTemporarilyUnavailable;
+                try controls.check();
+                @import("antfly_local_sources").api_query_contract.operation_trace.HistoryPreflight.Timer.residentBorrow();
+                return lease;
+            }
+        }
+        return self.acquireWithControls(group, table, controls);
+    }
+
+    fn borrowHistoryProbe(self: *ProvisionedKernelOwnerSource, point: StatementPoint, raw: descriptor_contract.Descriptor) ?Lease {
+        var physical = self.lookupApplyOwnerCatalog(point.group, raw) orelse return null;
+        defer physical.deinit();
+        var descriptor = raw;
+        descriptor.indexes_json = physical.bytes;
+        // The full registry guard also excludes cold reservations. Misses
+        // follow normal admission with its original cancellation and deadline.
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        if (self.quiescing or self.publicationPendingLocked(point.group, point.table)) return null;
+        const current = self.catalog_observations.get(point.group) orelse return null;
+        if (!point.token.eql(current)) return null;
+        for (self.entries.items) |entry| {
+            if (entry.frozen_population_scope != null or entry.group_id != point.group or !std.mem.eql(u8, entry.table_name, point.table)) continue;
+            if (!entry.resident or entry.opened_for_historical_apply or entry.catalog_deferred or
+                entry.close_failure_reported or !exactApplyDescriptor(entry, descriptor)) return null;
+            return self.borrowEntryLocked(entry) catch return null;
+        }
+        return null;
     }
 
     /// This returns a candidate only. Neither path allows an owner read
@@ -5698,7 +5739,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer if (publication_descriptor) |*owned| owned.deinit(alloc);
         const owner_descriptor = switch (kind) {
             .publication, .decision => publication_descriptor.?.view(),
-            .admission => input.descriptor,
+            .admission => input.descriptor.view(),
             else => {},
         };
         if (comptime kind == .publication or kind == .admission or kind == .decision) {
@@ -5741,7 +5782,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         var owner_controls: ReadControls = .from(opts);
         owner_controls.historical_raft_apply = true;
         if (comptime kind == .admission) timing.enter(.owner_ns);
-        var lease = try self.acquireWithControls(group, table_name, owner_controls);
+        var lease = if (comptime kind == .admission)
+            try self.acquireHistoryProbe(fence, table_name, input.descriptor, owner_controls)
+        else
+            try self.acquireWithControls(group, table_name, owner_controls);
         defer lease.deinit();
         if (lease.entry.identity.table_id != identity.table_id or lease.entry.identity.shard_id != identity.shard_id or lease.entry.identity.range_id != identity.range_id) return error.HistoryResynchronizationRequired;
         if (comptime kind == .admission) timing.enter(.catalog_ns);
@@ -20180,6 +20224,18 @@ test "owner descriptor admission refreshes stale point captures once before exec
             }
             const other = Source.init(a, "/unused", source.catalog, read_gate.alreadyReadSafeBarrier());
             try std.testing.expect(current.borrow(&other, 2, "docs", &fresh) == null);
+
+            // A qualified history probe must not round-trip for the same point
+            // inside the frozen proof window. Reading requires a shared lease.
+            var history_controls = controls;
+            history_controls.historical_raft_apply = true;
+            {
+                var probe = try source.acquireHistoryProbe(route, "docs", &fresh, history_controls);
+                defer probe.deinit();
+                try std.testing.expect(probe.entry == &entry);
+                try std.testing.expectEqual(@as(usize, 2), entry.active_users);
+                try std.testing.expectEqual(@as(usize, 2), fixture.captures);
+            }
             // A replacement may complete between the initial generation
             // check and acquiring the owner. Discard the lease in that case.
             const Swap = struct {
@@ -20195,12 +20251,26 @@ test "owner descriptor admission refreshes stale point captures once before exec
             source.group_visible_root_generation = .{ .ptr = &swap, .visible_root_generation_for_group = Swap.visible };
             try std.testing.expectError(error.InvalidTimelineOwner, source.acquireStatementOwner(2, "docs", fresh, controls, current));
             try std.testing.expectEqual(@as(usize, 2), swap.samples);
+            swap.samples = 0;
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, source.acquireHistoryProbe(route, "docs", &fresh, history_controls));
+            try std.testing.expectEqual(@as(usize, 2), swap.samples);
+            try std.testing.expectEqual(@as(usize, 1), entry.active_users);
             fixture.canceled.store(true, .release);
             try std.testing.expectError(error.Cancelled, source.acquireStatementOwner(2, "docs", fresh, controls, current));
+            try std.testing.expectError(error.Cancelled, source.acquireHistoryProbe(route, "docs", &fresh, history_controls));
             const verifier = source.statementVerifier(2, "docs", fresh, std.math.maxInt(u64));
             try std.testing.expectError(error.Cancelled, verifier.statementBindingWithCancellation(controls.cancellation));
             try std.testing.expectEqual(@as(usize, 2), fixture.captures);
             try std.testing.expectEqual(@as(usize, 0), fixture.confirmations);
+            // A newer catalog observation, even with identical resident bytes,
+            // must force the normal lookup under the original request budget.
+            source.group_visible_root_generation = null;
+            try source.catalog_observations.put(a, 2, .{ .metadata_group_id = 11, .revision = 43 });
+            fixture.canceled.store(false, .release);
+            fixture.cancel = true;
+            try std.testing.expectError(error.Canceled, source.acquireHistoryProbe(route, "docs", &fresh, history_controls));
+            try std.testing.expectEqual(@as(usize, 3), fixture.captures);
+            try std.testing.expect(fixture.observed_cancel);
             try std.testing.expectEqual(@as(usize, 1), entry.active_users);
             continue;
         }
