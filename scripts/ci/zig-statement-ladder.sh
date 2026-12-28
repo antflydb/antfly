@@ -41,12 +41,12 @@ fi
 # Keep the broad storage suite out of the short feedback stages.
 release_checks=()
 if [[ "$stage" == release ]]; then
-    targets+=(grepaf antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test
+    targets+=(grepaf antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         runtime-error-identities-test api-kernel-abi-test antfly-api-artifact-http-test
         common-http-retained-io-test antfly-api-execution-budget-test
         history-control-entry-test changefeed-http-test antfly-usermgr-test
-        "-Dstorage-owner-test-filter=selected owner readiness compiled statement base owns the whole route"
+        "-Dstorage-owner-test-filter=selected owner readiness compiled"
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
@@ -80,6 +80,9 @@ if [[ "$stage" == release ]]; then
         "statement recovery requires timeline preparation and preserves activation across service rounds"
         "dense query bundle preserves serving owners on denied replacement until slow readers release"
         "selected owner readiness compiled statement base owns the whole route"
+        "selected owner readiness compiled timeline preparation survives store replacement"
+        "distributed join rejects a delayed partition and finalizer before recording success"
+        "metadata table topology protocol requires one exact statement decoder vote"
         "time series pinned pending replacements rank scalar terms by text and preserve typed composite keys"
         "external lake native protected first page uses chunked retention without link markers"
         "external lake native repository opens retained vector storage after local cache loss"
