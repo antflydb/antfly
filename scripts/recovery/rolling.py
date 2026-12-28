@@ -907,8 +907,10 @@ def prepare_restart(
     """Collect a live restart sample between the file audit and its final recheck.
 
     The first scan can hash large snapshots. After that scan, call observe
-    twice for fresh process, readiness, membership and keyring observations
-    surrounding the mounted inventory and operator approval checks.
+    at least twice for fresh process, readiness, membership and keyring
+    observations surrounding the mounted inventory and approval checks.
+    Reconfirm up to twice if an active QuePaxa cursor advances before
+    the last approval check. Immutable file pins span all observations.
     As for checkpoint publication, check_current must raise if the operator
     cancelled the rollout or its approval expired. Retry from the verified
     step with fresh file and quorum observations.
@@ -962,10 +964,14 @@ def prepare_restart(
     # A controller normally returns a detached snapshot. Its first response
     # can still look valid after the mounted reads or a lease renewal outlast
     # a peer. Sample again before returning and keep the same inventory pins
-    # across both calls. A cancellation or changed quorum forces a fresh retry.
-    for confirming in (False, True):
+    # across all calls. Allow up to two new confirmations if a serving
+    # checkpoint advances during the final inventory walk. Keep every
+    # witnessed prefix and position, including in a discarded observation.
+    for attempt in range(4):
+        confirming = attempt > 0
+        cursors = []
         sample = observe()
-        # Either observation can wait on quorum. Check for withdrawn approval
+        # Any observation can wait on quorum. Check for withdrawn approval
         # before using even an incomplete reply or reading mounted cursors.
         observed = digest(sample) if isinstance(sample, dict) else None
         if check_current is not None:
@@ -999,15 +1005,14 @@ def prepare_restart(
             positions = {}
             if "data_checkpoints" in sample:
                 positions = controller.sample(sample["data_checkpoints"], members)
-            # Keep immutable inventory and selector pins across both passes.
-            # Serving cursors may advance during the second live read. Retain
-            # the first cut as a floor and pin the final physical generation.
+            # Never release inventory or WAL selector pins on a retry. Only
+            # the active application cursor may be replaced by a later cut.
             mounted = restart_files.data_checkpoints(
                 cluster,
                 key_index,
                 members,
                 sources=files,
-                cursor_sources=None if confirming else [],
+                cursor_sources=cursors,
             )
             if confirming:
                 mounted = deepcopy(mounted)
@@ -1016,10 +1021,16 @@ def prepare_restart(
                 raise ValueError("mounted QuePaxa checkpoint trails live progress")
         if not current_generations(files):
             raise ValueError("restart files changed during live observation")
+        confirm_cursors = confirming and bool(cursors)
+        cursor_changed = confirm_cursors and not current_generations(cursors)
         if check_current is not None:
             check_current()
             # The operator may have refreshed mounts while checking its lease.
-            if not current_generations(files):
+            if not current_generations(files) or (
+                confirm_cursors
+                and not cursor_changed
+                and not current_generations(cursors)
+            ):
                 raise ValueError("restart files changed during approval")
         # Keep the receipt independent of mutable controller caches, including
         # nested process and keyring observations.
@@ -1031,6 +1042,10 @@ def prepare_restart(
             or digest(receipt) != observed
         ):
             raise ValueError("restart inputs changed during live observation")
+        if confirming and not cursor_changed:
+            break
+    else:
+        raise ValueError("QuePaxa application checkpoint changed during confirmation")
     capture = None
     if data:
         receipt["data_checkpoints"] = mounted

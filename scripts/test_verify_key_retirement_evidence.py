@@ -20222,7 +20222,7 @@ def test_rolling_quepaxa_catalog_binds_live_owners_to_cut(voter_plan, rolling_pl
 @pytest.mark.parametrize("between", [True, False])
 @pytest.mark.parametrize("after_handoff", [False, True])
 def test_rolling_gate_replays_approved_placement_floor(
-    voter_plan, rolling_plan, backend, between, after_handoff
+    voter_plan, rolling_plan, backend, between, after_handoff, tmp_path
 ):
     from recovery.rolling import prepare_restart
     from types import SimpleNamespace
@@ -20256,7 +20256,12 @@ def test_rolling_gate_replays_approved_placement_floor(
     mounted = deepcopy(live.get("data_checkpoints"))
 
     def prepare(
-        prior, data_receipt=voters[count - 1], *, observe=lambda: live, read_mount=None
+        prior,
+        data_receipt=voters[count - 1],
+        *,
+        observe=lambda: live,
+        read_mount=None,
+        check_current=None,
     ):
         return prepare_restart(
             step,
@@ -20270,6 +20275,7 @@ def test_rolling_gate_replays_approved_placement_floor(
                 or (lambda *_, sources, cursor_sources: deepcopy(mounted)),
             ),
             observe=observe,
+            check_current=check_current,
             prior_evidence=prior,
             prior_data_receipt=data_receipt
             if backend == "quepaxa" and not after_handoff
@@ -20299,15 +20305,79 @@ def test_rolling_gate_replays_approved_placement_floor(
             return second if mount_reads else live
 
         def read_mount(*_, sources, cursor_sources):
-            mount_reads.append(cursor_sources is None)
+            mount_reads.append(len(mount_reads) + 1)
             result = deepcopy(mounted)
             result["2"]["17"] = _checkpoint(boundary + len(mount_reads))
             return result
 
         fresh, captured = prepare(prior, observe=observe, read_mount=read_mount)
-        assert mount_reads == [False, True]
+        assert mount_reads == [1, 2]
         assert fresh["data_checkpoints"]["2"]["17"] == _checkpoint(boundary + 2)
         assert captured.before["2", "17"] == boundary + 2
+        # The last cursor can advance while the retained file set is
+        # checked. Only a new roster observation and a fully checked new
+        # sample may replace it. Neither the floor nor the pins may reset.
+        from recovery.evidence import file_generation
+
+        cursor = tmp_path / "quepaxa-applied.v1"
+        selector = tmp_path / "selector"
+        calls = []
+
+        def live_observation():
+            calls.append(True)
+            if len(calls) == 3 and fault == "roster":
+                return dict(observe(), ready=[])
+            return observe()
+
+        def still_approved():
+            if len(calls) == 3 and fault == "withdrawn":
+                raise ValueError("approval withdrawn")
+
+        def moving_mount(*args, sources, cursor_sources):
+            batch = read_mount(*args, sources=sources, cursor_sources=cursor_sources)
+            attempt = len(mount_reads)
+            if attempt == 3 and fault == "regression":
+                batch["2"]["17"] = _checkpoint(boundary + 1)
+            cursor.write_bytes(bytes.fromhex(batch["2"]["17"]))
+            pins = sources if cursor_sources is None else cursor_sources
+            pins.append((cursor, file_generation(cursor.stat())))
+            if attempt == 2 or fault == "continuous":
+                successor = tmp_path / "successor"
+                successor.write_bytes(
+                    bytes.fromhex(_checkpoint(boundary + attempt + 1))
+                )
+                successor.replace(cursor)
+            if attempt == 2 and fault == "selector":
+                selector.write_bytes(b"generation")
+                sources.append((selector, file_generation(selector.stat())))
+                selector.write_bytes(b"replacement")
+            return batch
+
+        for fault, error, observations, reads in (
+            ("advance", None, 3, 3),
+            ("selector", "restart files changed", 2, 2),
+            ("regression", "progress", 3, 3),
+            ("continuous", "checkpoint changed", 4, 4),
+            ("roster", "live roster", 3, 2),
+            ("withdrawn", "approval withdrawn", 3, 2),
+        ):
+            mount_reads.clear()
+            calls.clear()
+            if error:
+                with pytest.raises(ValueError, match=error):
+                    prepare(
+                        prior,
+                        observe=live_observation,
+                        read_mount=moving_mount,
+                        check_current=still_approved,
+                    )
+            else:
+                newer, new_capture = prepare(
+                    prior, observe=live_observation, read_mount=moving_mount
+                )
+                assert newer["data_checkpoints"]["2"]["17"] == _checkpoint(boundary + 3)
+                assert new_capture.before["2", "17"] == boundary + 3
+            assert (len(calls), len(mount_reads)) == (observations, reads)
         mount_reads.clear()
         second["data_checkpoints"]["2"]["17"] = _checkpoint(boundary + 1, prefix=b"x")
         with pytest.raises(ValueError, match="prefix"):
