@@ -25927,6 +25927,13 @@ pub const ApplyStore = struct {
             else => return err,
         };
         if (Result == RoutingIdentity) return try routingIdentity(bytes, id, name);
+        if (Result == system_catalog.QueryDefinition) {
+            // Validate the same physical record that supplies the definition.
+            // Own its query fields before any subsequent transaction lookup.
+            const view = try borrowTableProjection(bytes, .query);
+            if (view.table_id != id or !std.mem.eql(u8, view.name, name)) return error.InvalidDerivedCatalogIndex;
+            return try view.query_definition.?.clone(alloc);
+        }
         const table: Result = if (Result == metadata.TableRecord) try decodeTableRecord(alloc, bytes) else try decodeTableIdentity(alloc, bytes);
         errdefer if (Result == metadata.TableRecord) metadata_table_manager.freeTable(alloc, table) else table.deinit(alloc);
         if (table.table_id != id or !std.mem.eql(u8, table.name, name)) return error.InvalidDerivedCatalogIndex;
@@ -41269,20 +41276,13 @@ pub const ApplyStore = struct {
     }
 
     fn queryTableDefinitionTxn(self: *ApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, name: []const u8) !?system_catalog.QueryDefinition {
-        const identity = (try self.getTableByNameResultTxn(system_catalog.ResolvedTable, alloc, txn, group_id, name)) orelse return null;
-        defer identity.deinit(alloc);
-        if (identity.sql_persistence) |descriptor| _ = try self.requireReadySqlRelationTxn(txn, group_id, descriptor);
-        var key_buf: [160]u8 = undefined;
-        const bytes = try txn.get(try tableKeyForGroup(&key_buf, group_id, identity.table_id));
-        const projection = try decodeTableQueryProjection(alloc, bytes, true);
-        defer alloc.free(projection.name);
-        var definition = projection.query_definition;
-        if (definition) |*value| {
-            try self.expandExecutionIndexesTxn(alloc, txn, group_id, value.table_id, &value.indexes_json);
-            var binding = try system_catalog_storage.getById(alloc, txn, group_id, .table, identity.table_id);
-            defer if (binding) |*owned| owned.deinit();
-            if (binding) |owned| value.native_service = owned.value.native_service;
-        }
+        var definition = (try self.getTableByNameResultTxn(system_catalog.QueryDefinition, alloc, txn, group_id, name)) orelse return null;
+        errdefer definition.deinit(alloc);
+        if (definition.sql_persistence) |descriptor| _ = try self.requireReadySqlRelationTxn(txn, group_id, descriptor);
+        try self.expandExecutionIndexesTxn(alloc, txn, group_id, definition.table_id, &definition.indexes_json);
+        var binding = try system_catalog_storage.getById(alloc, txn, group_id, .table, definition.table_id);
+        defer if (binding) |*owned| owned.deinit();
+        if (binding) |owned| definition.native_service = owned.value.native_service;
         return definition;
     }
 
@@ -95084,6 +95084,42 @@ test "resolver curation namespace propagation rejects source edits racing adopti
     try std.testing.expect(identities.identities[0].namespace_owned);
     try std.testing.expectEqualStrings("concept/c", identities.identities[0].merges[0].target);
     try std.testing.expectEqualStrings(ordinary.schema_json, current.schema_json);
+}
+
+test "metadata raft apply store query definition validates the physical record and releases failed projections" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/query-definition", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try ApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    const group = 21;
+    try store.ensureDerivedCatalogIndexes(group);
+    var txn = try store.store.beginWriteTxn();
+    defer txn.abort();
+    var key_buf: [160]u8 = undefined;
+    const key = try tableKeyForGroup(&key_buf, group, 7);
+    try store.putTableNameIndexTxn(&txn, group, "events", 7);
+
+    // Keep the name index fixed while substituting the physical record.
+    for ([_]metadata.TableRecord{
+        .{ .table_id = 8, .name = "events" },
+        .{ .table_id = 7, .name = "other" },
+    }) |record| {
+        const bytes = try encodeTableRecord(a, record);
+        defer a.free(bytes);
+        try txn.put(key, bytes);
+        try std.testing.expectError(error.InvalidDerivedCatalogIndex, store.queryTableDefinitionTxn(a, &txn, group, "events"));
+    }
+
+    // The framing is valid. Resolver expansion fails after the query fields
+    // are owned, so the testing allocator checks that they are all released.
+    var corrupt = std.ArrayListUnmanaged(u8).empty;
+    defer corrupt.deinit(a);
+    try appendTableRecord(a, &corrupt, .{ .table_id = 7, .name = "events", .schema_json = "{}", .indexes_json = "!" }, false);
+    try txn.put(key, corrupt.items);
+    try std.testing.expectError(error.SyntaxError, store.queryTableDefinitionTxn(a, &txn, group, "events"));
 }
 
 test "system catalog native memory ownership survives raft replay and reopen" {
