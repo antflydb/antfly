@@ -108,6 +108,11 @@ POSTING_CASES = {
         "RETAIN_TABLE_PAGES",
     ),
 }
+for control in ("keep_with_directory", "keep_with_reserve"):
+    POSTING_CASES[control + "_batched"] = (
+        *POSTING_CASES[control],
+        "COVERAGE_BATCH_READS",
+    )
 POSTING_SWITCHES = sorted({s for arm in POSTING_CASES.values() for s in arm})
 
 

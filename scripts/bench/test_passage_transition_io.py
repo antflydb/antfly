@@ -263,16 +263,16 @@ class PhaseTests(unittest.TestCase):
             dict(rows[0], phase=name, start_unix_ns=t, end_unix_ns=t + 20)
             for name, t in zip(("update", "ack_sample", "full_index"), (10, 40, 70))
         ]
-        stage = dict(
-            kind="dense_vector",
-            stage="apply",
-            start_unix_ns=24,
-            end_unix_ns=80,
-            thread_read_bytes=512,
-            thread_written_bytes=1024,
-            thread_cpu_us=2,
-            extra="private",
-        )
+        stage = {
+            "kind": "dense_vector",
+            "stage": "apply",
+            "start_unix_ns": 24,
+            "end_unix_ns": 80,
+            "thread_read_bytes": 512,
+            "thread_written_bytes": 1024,
+            "thread_cpu_us": 2,
+            "extra": "private",
+        }
         wait = dict(stage, kind="client", stage="derived", start_unix_ns=71)
         seen = verify_intervals(
             rows, truth, 4, progress=progress, stages=[stage, wait]
