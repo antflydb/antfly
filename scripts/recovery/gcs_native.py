@@ -23,7 +23,7 @@ from bisect import bisect_right
 from .retirement_targets import KMS_KEY, NUMBER
 
 from .authority import pin_file, read_verified_document
-from .evidence import timestamp
+from .evidence import audit_interval, timestamp
 from .gcs_inventory import valid_bucket_revision
 from .key_dependency import BACKUP_FORMATS
 from .object_inventory import valid_object_text
@@ -204,18 +204,18 @@ def match_copies(pins, audit, scan, sources, now, *, observations=pin_file):
             status="verified",
             inventory_sha256=pin["inventory_sha256"],
         )
-        if (
-            not isinstance(report, dict)
-            or any(
-                type(report.get(k)) is not type(v) or report[k] != v
-                for k, v in expected.items()
-            )
-            or not timestamp(audit["completed_at"])
-            <= timestamp(report["started_at"])
-            <= timestamp(report["completed_at"])
-            <= now
+        error = "missing, inconsistent or stale native GCS copy check"
+        audit_interval(
+            report,
+            not_before=timestamp(audit["completed_at"]),
+            not_after=now,
+            error=error,
+        )
+        if any(
+            type(report.get(k)) is not type(v) or report[k] != v
+            for k, v in expected.items()
         ):
-            raise ValueError("missing, inconsistent or stale native GCS copy check")
+            raise ValueError(error)
         # ZIP metadata authenticates the source backup ID as well as the
         # record path. Overlapping audits must describe the same source.
         scan.envelope_bindings.append(

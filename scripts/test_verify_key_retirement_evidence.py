@@ -254,6 +254,20 @@ def test_missing_or_mismatched_evidence_fails_closed(retirement, audit, change):
     assert rejected == ({"view"} if audit == "vaults" else {audit})
 
 
+def test_audit_window_includes_endpoints_but_requires_canonical_utc(retirement):
+    plan, reports, write, now = retirement
+    local = reports["local"]
+    local.update(
+        started_at=plan["not_before"], completed_at=now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    # A non-ASCII year can parse as the same instant but sort after a newer receipt.
+    year = local["started_at"][:4]
+    non_ascii_year = year.translate(str.maketrans("0123456789", "０１２３４５６７８９"))
+    local["started_at"] = non_ascii_year + local["started_at"][4:]
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+
+
 @pytest.mark.parametrize(
     "change", ("missing", "duplicate", "ordinary", "unkeyed", "plain", "unknown")
 )
@@ -7228,6 +7242,21 @@ def test_snapshot_recovery_gap_blocks_fleet(snapshot_plan, change):
     assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
 
 
+@pytest.mark.parametrize("field", ["started_at", "completed_at"])
+def test_mounted_audit_must_fit_inside_snapshot_recovery(snapshot_plan, field):
+    plan, reports, report, publish, now = snapshot_plan
+    mounted = reports[report["copies"][0]["local_scope_id"]]
+    # Still valid for the fleet audit, but outside this snapshot's restore.
+    mounted[field] = (
+        plan["not_before"]
+        if field == "started_at"
+        else now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["fleet"]["snapshot_recovery"]["status"] == evidence.UNVERIFIED
+    assert result["status"] == evidence.UNVERIFIED
+
+
 def test_snapshot_audit_cannot_be_replaced_by_live_store(snapshot_plan):
     _, reports, report, publish, now = snapshot_plan
     report["copies"][0].update(
@@ -8575,6 +8604,8 @@ def pin_gcs_lite_recovery(tmp_path, entry, audit, source):
         "unrequested",
         "duplicate_generation",
         "extra_generation",
+        "before_audit",
+        "after_restore",
         "outside",
         "late",
         "stale",
@@ -8654,6 +8685,10 @@ def test_gcs_fleet_matches_actual_download_to_deployed_route(
                 server_request=paired,
             )
         )
+    elif fault == "before_audit":
+        restore["started_at"] = plan["not_before"]
+    elif fault == "after_restore":
+        media["completed_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     elif fault == "outside":
         media["started_at"] = audit["bucket_created_at"]
     elif fault == "late":
@@ -11903,6 +11938,8 @@ def pinned_s3_versions(inventories, tmp_path):
         "retry_cipher",
         "different_version",
         "conflicting_export",
+        "before_audit",
+        "after_restore",
         "late",
         "stale",
         "log_digest",
@@ -12004,6 +12041,12 @@ def test_s3_fleet_requires_exact_tls_receipts_for_identical_versions(
         b["requestParameters"]["versionId"] = a["requestParameters"]["versionId"]
     elif fault == "conflicting_export":
         records[1][-1]["extra"] = "changed"
+    elif fault == "before_audit":
+        receipts[0]["started_at"] = plan["not_before"]
+    elif fault == "after_restore":
+        receipts[0]["media_request"]["completed_at"] = now.strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
     elif fault == "late":
         b["eventTime"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     elif fault == "stale":

@@ -64,7 +64,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .authority import pin_file, read_bytes
-from .evidence import string_set, timestamp, unique_fields
+from .evidence import fresh_observation, string_set, timestamp, unique_fields
 from .generations import current_generations
 from .key_dependency import valid_nonempty_pin
 
@@ -566,8 +566,7 @@ def verify(plan, evidence, now=None):
             raise ValueError(f"missing or reused connection for {name}")
         connections.add(connection)
         observed = timestamp(row.get("observed_at"))
-        elapsed = (now - observed).total_seconds()
-        if not 0 <= elapsed <= age:
+        if not fresh_observation(observed, now, age):
             raise ValueError(f"stale or future evidence for {name}")
         # A weaker minimum can omit the stricter controls, but evidence
         # supplied for this hop must still describe a consistent experiment.
@@ -670,9 +669,8 @@ def main():
             raise ValueError("transport inputs changed during verification")
         finished = datetime.now(UTC)
         oldest = timestamp(min(hop["observed_at"] for hop in result["verified_hops"]))
-        if (
-            finished < started
-            or (finished - oldest).total_seconds() > inventory["max_age_seconds"]
+        if finished < started or not fresh_observation(
+            oldest, finished, inventory["max_age_seconds"]
         ):
             raise ValueError("transport clock moved backwards or evidence expired")
     except (ValueError, OSError) as error:

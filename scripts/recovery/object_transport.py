@@ -29,7 +29,12 @@ from collections import defaultdict
 
 from . import transport
 from .authority import read_verified_document
-from .evidence import canonical_json_sha256, timestamp
+from .evidence import (
+    audit_interval,
+    canonical_json_sha256,
+    fresh_observation,
+    timestamp,
+)
 
 
 def require_scope(deployment, run_id):
@@ -146,14 +151,14 @@ def transfer_interval(verified, request, report, now, *, request_id_sha256=None)
         or media.get("request_id_sha256") != request_id_sha256
     ):
         raise ValueError("media request differs from recovery transport")
-    first, last = timestamp(media["started_at"]), timestamp(media["completed_at"])
-    if not timestamp(report["started_at"]) <= first <= last <= timestamp(
-        report["completed_at"]
-    ) <= now or any(
+    error = "recovery request outside media download interval"
+    start, end = audit_interval(report, not_after=now, error=error)
+    first, last = audit_interval(media, not_before=start, not_after=end, error=error)
+    if any(
         not first <= timestamp(request[side + "_observed_at"]) <= last
         for side in ("client", "server")
     ):
-        raise ValueError("recovery request outside media download interval")
+        raise ValueError(error)
     return first, last
 
 
@@ -190,8 +195,8 @@ def recovery_record(routes, request, report, event_sha256=None):
 
 
 def check_freshness(receipt, now):
-    elapsed = (now - timestamp(receipt["oldest_observation"])).total_seconds()
-    if not 0 <= elapsed <= receipt["max_age_seconds"]:
+    oldest = timestamp(receipt["oldest_observation"])
+    if not fresh_observation(oldest, now, receipt["max_age_seconds"]):
         raise ValueError("recovery transport evidence expired")
 
 

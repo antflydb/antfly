@@ -320,11 +320,33 @@ def unique_fields(pairs):
 
 
 def timestamp(value):
+    # Some receipts select the earliest observation by sorting UTC strings.
+    # Accept only the canonical ASCII spelling so that order is chronological.
     if not isinstance(value, str) or not re.fullmatch(
-        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value, re.ASCII
     ):
         raise ValueError("expected a UTC audit timestamp")
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+
+
+def audit_interval(report, *, not_after, not_before=None, error):
+    """Require the entire run inside the inclusive evidence window."""
+    if not isinstance(report, dict):
+        raise ValueError(error)
+    start = timestamp(report.get("started_at"))
+    end = timestamp(report.get("completed_at"))
+    if not start <= end <= not_after or (not_before is not None and start < not_before):
+        raise ValueError(error)
+    return start, end
+
+
+def fresh_observation(observed, now, max_age_seconds):
+    """Age the earliest observation against the verifier's current clock."""
+    return (
+        type(max_age_seconds) is int
+        and max_age_seconds > 0
+        and 0 <= (now - observed).total_seconds() <= max_age_seconds
+    )
 
 
 def string_set(values):

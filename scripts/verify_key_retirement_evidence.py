@@ -111,6 +111,7 @@ from recovery.authority import (
 )
 from recovery.ebs import ebs_retirement_inventory, validate_default_key
 from recovery.evidence import (
+    audit_interval,
     auth_root_id,
     RecoveryReceiptIndex,
     archive_cipher_index,
@@ -1521,13 +1522,12 @@ def match_report(entry, report, start, end, now, fleet):
         or report["inventory_sha256"] != entry["inventory_sha256"]
     ):
         raise ValueError("audit type or inventory digest differs from plan")
-    if (
-        not start
-        <= timestamp(report["started_at"])
-        <= timestamp(report["completed_at"])
-        <= min(now, end)
-    ):
-        raise ValueError("audit is outside the evidence window")
+    audit_interval(
+        report,
+        not_before=start,
+        not_after=min(now, end),
+        error="audit is outside the evidence window",
+    )
     keys = string_set(entry["retiring_keys"])
     ciphers = string_set(entry["retiring_archive_ciphers"])
     # The local auditor retains its original singular spelling for one key.
@@ -2721,15 +2721,15 @@ def read_restore_receipt(pin, audit, sources, now, roster=None):
     if hashlib.sha256(raw).hexdigest() != pin["report_sha256"]:
         raise ValueError("restore report digest differs from plan")
     report = json.loads(raw, object_pairs_hook=unique_fields)
-    if (
-        not isinstance(report, dict)
-        or report.get("status") != "verified"
-        or not timestamp(audit["completed_at"])
-        <= timestamp(report["started_at"])
-        <= timestamp(report["completed_at"])
-        <= now
-    ):
-        raise ValueError("missing or stale successful archive restore")
+    error = "missing or stale successful archive restore"
+    audit_interval(
+        report,
+        not_before=timestamp(audit["completed_at"]),
+        not_after=now,
+        error=error,
+    )
+    if report.get("status") != "verified":
+        raise ValueError(error)
     return report
 
 
@@ -3033,18 +3033,19 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now, *, generation
         # audit contributes its inner key dependencies to the fleet decision.
         local = row["local_scope_id"]
         local_entry, local_audit, scan = reports[local]
+        restored = timestamp(row["restored_at"])
+        recovered = timestamp(row["recovered_at"])
+        error = "missing, reused or stale restored directory audit"
         if (
             local in used
             or local_entry["audit"] != LOCAL
             or row["local_inventory_sha256"] != local_entry["inventory_sha256"]
-            or not timestamp(audit["completed_at"])
-            <= timestamp(row["restored_at"])
-            <= timestamp(local_audit["started_at"])
-            <= timestamp(local_audit["completed_at"])
-            <= timestamp(row["recovered_at"])
-            <= now
+            or not timestamp(audit["completed_at"]) <= restored <= recovered <= now
         ):
-            raise ValueError("missing, reused or stale restored directory audit")
+            raise ValueError(error)
+        audit_interval(
+            local_audit, not_before=restored, not_after=recovered, error=error
+        )
         stores = audited_directory_stores(local_entry, local_audit, scan)
         if (
             not stores

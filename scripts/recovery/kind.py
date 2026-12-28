@@ -38,10 +38,11 @@ from recovery.authority import PinnedInventory
 from recovery.envelope_rotation import rewrap_command, verification_command
 from recovery.generations import current_generations
 from recovery.evidence import (
-    canonical_json_sha256,
+    audit_interval,
     audit_timestamp,
+    canonical_json_sha256,
+    fresh_observation,
     string_set,
-    timestamp,
     unique_fields,
 )
 from recovery.key_dependency import (
@@ -613,16 +614,11 @@ def _check_run(report, *, cluster=None, max_age=None):
         )
     ):
         raise ValueError("unexpected kind cluster or environment")
-    start, end = (
-        timestamp(report.get("started_at")),
-        timestamp(report.get("completed_at")),
-    )
     now = datetime.now(UTC)
-    if not start <= end <= now or (
-        max_age is not None
-        and (max_age <= 0 or (now - start).total_seconds() > max_age)
-    ):
-        raise ValueError("unexpected kind drill time interval")
+    error = "unexpected kind drill time interval"
+    start, _ = audit_interval(report, not_after=now, error=error)
+    if max_age is not None and not fresh_observation(start, now, max_age):
+        raise ValueError(error)
 
 
 def qualify_report(report, expected, *, shards=None):
