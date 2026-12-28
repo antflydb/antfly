@@ -117,9 +117,8 @@ pub fn serializeCatalog(alloc: Allocator, enrichments: []const EnrichmentConfig)
 }
 
 pub fn deserializeCatalog(alloc: Allocator, data: []const u8) ![]EnrichmentConfig {
-    const parsed = try std.json.parseFromSlice([]EnrichmentConfig, alloc, data, .{
-        .allocate = .alloc_always,
-    });
+    // Unescaped strings may borrow the input through the owning clone below.
+    const parsed = try std.json.parseFromSlice([]EnrichmentConfig, alloc, data, .{});
     defer parsed.deinit();
 
     const out = try alloc.alloc(EnrichmentConfig, parsed.value.len);

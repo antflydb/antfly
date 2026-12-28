@@ -58502,6 +58502,8 @@ fn filterVisibleSearchHitsMany(self: *DB, alloc: Allocator, hits: []const types.
             parent.* = ref.document_id;
         } else if (try artifact_ids.memberDocumentIdAlloc(parents, hit.id)) |id| {
             parent.* = id;
+        } else if (hit.native_text_doc_id != null) {
+            parent.* = hit.id;
         } else if (hit.stored_data) |stored| {
             parent.* = try storedSearchParentOrId(scratch, parents, stored, hit.id);
         } else {
@@ -110532,13 +110534,22 @@ test "db shared chunk-backed index checks an artifact-shaped document key under 
         .sync_level = .full_index,
     });
     try db.batch(.{
-        .writes = &.{.{ .key = shaped_key, .value = "{\"title\":\"zebracorn\"}" }},
+        .writes = &.{.{ .key = shaped_key, .value = "{\"title\":\"zebracorn\",\"parent_doc_key\":\"doc:old\"}" }},
         .timestamp_ns = now_ns,
         .sync_level = .full_index,
     });
     try db.enrichment_runtime.?.waitForApplied(2);
     try waitForDerivedReplayTarget(&db);
     try std.testing.expect(try db.core.textIndexIsChunkBacked(alloc, "full_text_index_v0"));
+    // A primary document may use parent_doc_key as an ordinary field.
+    // Neither a stored projection nor a fallback load can redirect its TTL.
+    const primary: types.SearchHit = .{ .id = shaped_key, .native_text_doc_id = 0 };
+    var projected = primary;
+    projected.stored_data = @constCast("{\"_parent_doc_key\":\"doc:old\"}");
+    const mask = try filterVisibleSearchHitsMany(&db, alloc, &.{ primary, projected }, null);
+    defer alloc.free(mask);
+    try std.testing.expectEqualSlices(bool, &.{ true, true }, mask);
+    try std.testing.expect(try isVisibleSearchHit(&db, alloc, projected));
     var result = try waitForSearchResult(alloc, &db, .{
         .index_name = "full_text_index_v0",
         .full_text = .{ .match = .{ .field = "title", .text = "zebracorn" } },
