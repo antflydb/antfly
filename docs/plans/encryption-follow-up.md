@@ -21,7 +21,7 @@ selects 68 encrypted replica cases. This record combines focused reruns.
 | Packaged signed restore | All six client variants preserved the original document version across cold recovery and reuse of the old table name. | [Signed SDK recovery](#december-28-utc-cold-rejoin-signed-sdk-recovery-and-standby) on `242a44a92a32` |
 | QuePaxa recovery | Same-generation quorum loss, per-shard roster verification and all five voters reopening passed in 55 seconds. | [Three restore cases](../../zig/e2e/antfly/test_backup_restore.py) on `fbd96d0bebe2` |
 | Managed checkpoint replacement | Both Raft and QuePaxa replaced a voter, reopened twice and retained four rows and the revoked field grant. | [Four physical roots on an encrypted volume](../../zig/e2e/antfly/test_managed_checkpoint_replacement.py) on `16f4e28430b5` |
-| Remote grants | Both backends denied withdrawn document, graph and shuffled join permissions. | [Remote reads](../../zig/e2e/antfly/test_remote_document_revocation.py) on `98a17de3b49a` and [graph and joins](../../zig/e2e/antfly/test_context_sources_auth.py) on `afa57497c2ff` |
+| Remote grants | Both backends withheld a completed ranked page, highlights and buckets after revocation. They also denied withdrawn document, graph and shuffled join permissions. | [Remote reads](../../zig/e2e/antfly/test_remote_document_revocation.py) on `f1fe2bfcedd1` and [graph and joins](../../zig/e2e/antfly/test_context_sources_auth.py) on `afa57497c2ff` |
 | Derived data | Readers lost protected vector access during summarization and retained the expected policy on standby promotion. | [Summary and promotion reruns](#december-27-vector-grants-rewrap-and-merge-checks) on `2cef84ac806a` |
 | Managed columns | Both role layouts, a 256-row sparse join, failover and prepared reads after revocation passed in 793 seconds. | [Managed SQL on the checkpoint build](#december-27-managed-sql-on-the-checkpoint-build) on `16f4e28430b5` |
 | File lifecycle | Stopping a migration verifies the published prefix. Cancelling a verified retirement preserves the files and excludes reclaim under the cancelled receipts. | [Migration](../../scripts/managed_fleet.py) at `003695ad2a` and [retirement](../operations/managed-retirement.md) at `d889e35706` |
@@ -3829,3 +3829,39 @@ Raft lost-commit, QuePaxa session and protected tenant fixtures. The
 tenant report includes 51 live stores. Removing one of its three
 independently keyed metadata account observations withheld clearance.
 This fixture keeps the retired catalog copy separate from live account stores.
+
+### December 28 UTC session limits, split visibility and retained files
+
+The cluster results below used stripped Debug CLI `f1fe2bfcedd1` on
+macOS arm64. The session, rotation and split fixtures used encrypted
+APFS volumes. Each timing covers its named run.
+
+| Check | Result |
+|---|---|
+| [Grant withdrawal](../../zig/e2e/antfly/test_remote_document_revocation.py) at `ed4100a5ea` | Raft and QuePaxa passed in 60 seconds. Each owner produced a 200 response for filtered and unfiltered ranked searches. Replacing the row policy or withdrawing the key before gateway release returned 403. Retrying with the withdrawn key returned 401. No hits, snippets, scores or bucket counts escaped. |
+| [Cold session limits](../../zig/e2e/antfly/test_backup_restore.py) at `686ceeb854` | The QuePaxa expiry test passed in 194 seconds. The persistent client obtained a slot at 121.93 seconds and a fresh client at 186.19 seconds. Both continuity cases passed together in 408 seconds. The first successful Raft and QuePaxa admissions occurred on different voters from the original issuers. |
+| Rolling catalog rotation | Both backends passed in 213 seconds. The three Raft cut positions were 314, 461 and 610. QuePaxa recorded 322, 516 and 710. Each returning voter had to catch up through its recorded position. |
+| [Mixed index splits](../../zig/e2e/antfly/test_encrypted_mixed_split.py) | Both cold splits and both rejoin cases passed in 369 seconds. The [QuePaxa row grant case](../../zig/e2e/antfly/test_encrypted_split_access.py) passed separately in 159 seconds. An earlier run reported matching counts with an unhealthy voter. The health assertion remains required. |
+
+The session test retries only explicit startup contention before SQL.
+Earlier runs on the busier Mac included a failed admission, a startup
+timeout, a startup rejection and a cancelled terminal rollback. The
+successful rerun on the second Mac does not establish a latency bound
+under contention. Neither probe replays an uncertain terminal command.
+
+At `acf6016b24`, the stripped Debug storage DB test run completed all
+71 build steps. Its seven test executables reported 6,042 passes,
+19 skips and no leaks. At `801aa56ca0` five [snapshot and transport
+tests](../../zig/pkg/antfly/src/replication/file_snapshot_artifact.zig)
+passed, including a replacement during streaming. Each artifact holds
+one open file until release. Cleanup checks the original generation and
+still relies on exclusive ownership of the scratch directory between the
+final check and unlink.
+
+The [kind account changes](../../scripts/kind_encrypted_voters.py) at
+`be1935737d` passed 458 offline checks. The three-shard drill now
+requires 54 envelopes including a separate account store on each of
+six voters. Earlier live receipts cover the earlier layout. At
+`259e4d4845`, 118 focused [staging tests](../../scripts/test_verify_retained_backup_keys.py)
+passed, including interrupted publication with the original donor
+payloads unavailable. These tests use a simulated native verifier.
