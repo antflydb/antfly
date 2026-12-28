@@ -141,6 +141,7 @@ const Mock = struct {
     namespace_checks: usize = 0,
     track_sql_connection_start: bool = false,
     setting_load_error: ?anyerror = null,
+    setting_load_error_once: bool = false,
     connection_start_error: ?anyerror = null,
     sql_connection_starts: usize = 0,
     sql_connection_start_delay_ms: u32 = 0,
@@ -321,7 +322,10 @@ const Mock = struct {
     fn loadSettings(raw: *anyopaque, alloc: std.mem.Allocator, _: backend.Identity, request: backend.Request) !@import("antfly_local_sources").sql_setting_catalog.RawSnapshot {
         const self: *Mock = @ptrCast(@alignCast(raw));
         self.setting_snapshots += 1;
-        if (self.setting_load_error) |err| return err;
+        if (self.setting_load_error) |err| {
+            if (self.setting_load_error_once) self.setting_load_error = null;
+            return err;
+        }
         const definitions = try alloc.alloc(@import("antfly_local_sources").sql_setting_catalog.Definition, if (self.role_timeout_default != null) 4 else 3);
         definitions[0] = .{ .identity = .{ .id = 1, .generation = self.setting_generation }, .name = "app.limit", .kind = .integer, .session_writable = true, .default = .{ .integer = 3 } };
         definitions[1] = .{ .identity = .{ .id = 2, .generation = 1 }, .name = "app.tenant", .kind = .string, .policy_sensitive = true, .default = .{ .string = "owner" } };
@@ -3279,6 +3283,42 @@ test "pgwire allocation failures release prepared portal and result owners" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationFailureTranscript, .{input.written()});
 }
 
+test "pgwire startup read retry preserves cancellation deadline and unknown outcomes" {
+    var canceled: std.atomic.Value(bool) = .init(false);
+    var request: backend.Request = .{
+        .statement = "",
+        .io = std.testing.io,
+        .limit = 1,
+        .parameter_types = &.{},
+        .deadline = .{ .raw = std.Io.Clock.awake.now(std.testing.io), .clock = .awake },
+        .cancel_requested = &canceled,
+    };
+    try std.testing.expectError(error.QueryCanceled, request.waitForCatalogReadRetry(error.QuorumUnavailable, 0));
+    request.deadline.raw.nanoseconds += std.time.ns_per_min;
+    canceled.store(true, .release);
+    try std.testing.expectError(error.QueryCanceled, request.waitForCatalogReadRetry(error.MetadataSnapshotHeadMismatch, 0));
+    try std.testing.expectError(error.SqlMutationOutcomeUnknown, request.waitForCatalogReadRetry(error.SessionWriteOutcomeUnknown, 0));
+    try std.testing.expectError(error.Forbidden, request.waitForCatalogReadRetry(error.Forbidden, 0));
+}
+
+test "pgwire startup retries only the login settings read before connection enrollment" {
+    var input = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer input.deinit();
+    try startup(&input.writer);
+    try frame(&input.writer, 'X', "");
+    var mock: Mock = .{
+        .track_sql_connection_start = true,
+        .setting_load_error = error.MetadataSnapshotUnavailable,
+        .setting_load_error_once = true,
+    };
+    var output = try run(&mock, input.written(), .{});
+    defer output.deinit();
+    try std.testing.expectEqual(@as(usize, 1), mock.authentications);
+    try std.testing.expectEqual(@as(usize, 2), mock.setting_snapshots);
+    try std.testing.expectEqual(@as(usize, 1), mock.sql_connection_starts);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "53300") == null);
+}
+
 test "pgwire startup separates catalog read refusals from uncertain connection enrollment" {
     for ([_]struct { settings: ?anyerror = null, enrollment: ?anyerror = null, expected: anyerror, code: []const u8, retryable: bool }{
         .{ .settings = error.MetadataSnapshotUnavailable, .expected = error.SqlStatementReadUnavailable, .code = "53300", .retryable = true },
@@ -3298,6 +3338,7 @@ test "pgwire startup separates catalog read refusals from uncertain connection e
         defer session.deinit();
         try std.testing.expectError(case.expected, session.run());
         try std.testing.expectEqual(@as(usize, 1), mock.authentications);
+        try std.testing.expectEqual(@as(usize, if (case.expected == error.SqlStatementReadUnavailable) 3 else 1), mock.setting_snapshots);
         try std.testing.expectEqual(@as(usize, @intFromBool(case.enrollment != null)), mock.sql_connection_starts);
         try std.testing.expect(std.mem.indexOf(u8, output.written(), case.code) != null);
         try std.testing.expectEqual(case.retryable, std.mem.indexOf(u8, output.written(), "\"retryable\":true") != null);

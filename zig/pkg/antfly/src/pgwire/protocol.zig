@@ -1439,7 +1439,15 @@ pub const Session = struct {
         const identity = self.identity orelse return error.AuthenticationFailed;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
-        const raw = try load(self.source.context, scratch.allocator(), identity, self.request("", &.{}, &.{}));
+        const login = self.request("", &.{}, &.{});
+        var retries: u8 = 0;
+        const raw = while (true) : (retries += 1) {
+            break load(self.source.context, scratch.allocator(), identity, login) catch |err| {
+                _ = scratch.reset(.free_all);
+                try login.waitForCatalogReadRetry(err, retries);
+                continue;
+            };
+        };
         var baseline = try settings_catalog.Baseline.init(self.alloc, raw);
         errdefer baseline.deinit();
         var timeout: ?u32 = null;

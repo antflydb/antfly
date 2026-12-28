@@ -3503,7 +3503,6 @@ const StreamJob = struct {
     // read, with the original policy cut, incarnation and statement deadline.
     // RETURNING uses RetainedMutation and never enters this path.
     fn recheckBuffered(self: *StreamJob, buffered: *RetainedRead) !void {
-        const pause_ns = 10 * std.time.ns_per_ms;
         var retries: u8 = 0;
         while (true) {
             try self.request.check();
@@ -3513,13 +3512,8 @@ const StreamJob = struct {
                 buffered.check(self.alloc, self.credential, self.request, self.materialized) catch |err| break :check err;
                 return;
             };
-            const mapped = @import("antfly_local_sources").sql_errors.catalogReadError(failure);
-            if (mapped != error.SqlStatementReadUnavailable or retries == 2) return mapped;
-            try self.request.check();
-            const deadline = self.request.deadline;
-            if (deadline.raw.nanoseconds -| deadline.clock.now(self.request.io).nanoseconds <= pause_ns) return mapped;
+            try self.request.waitForCatalogReadRetry(failure, retries);
             retries += 1;
-            try self.request.io.sleep(.fromNanoseconds(pause_ns), .awake);
         }
     }
 
@@ -4067,8 +4061,15 @@ const Job = struct {
         const locks = @import("../../../system_catalog/lock_authority.zig");
         var native_port: @import("../session/command_producer.zig").NativePort = .{ .server = server, .context = context };
         const actor = try @import("../recovery/authorization_recovery.zig").actor(server, user);
-        const bytes = native_port.port().call(native_port.port().ptr, self.alloc, .{ .sql_lock_read = .{ .incarnation = @splat(0), .standalone = server.cfg.deployment_mode == .standalone, .actor = actor, .database = 0, .discovery = self.request.database orelse "default" } }) catch |err|
-            return @import("antfly_local_sources").sql_errors.catalogReadError(err);
+        const port = native_port.port();
+        const query: locks.Query = .{ .incarnation = @splat(0), .standalone = server.cfg.deployment_mode == .standalone, .actor = actor, .database = 0, .discovery = self.request.database orelse "default" };
+        var retries: u8 = 0;
+        const bytes = while (true) : (retries += 1) {
+            break port.call(port.ptr, self.alloc, .{ .sql_lock_read = query }) catch |err| {
+                try self.request.waitForCatalogReadRetry(err, retries);
+                continue;
+            };
+        };
         defer self.alloc.free(bytes);
         var cut = try std.json.parseFromSlice(locks.Snapshot, self.alloc, bytes, .{});
         defer cut.deinit();
