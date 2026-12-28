@@ -110,6 +110,13 @@ pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const retry = retryUnapplied;
     pub const retryAtPrefix = retryAtCut;
 
+    pub fn definitionAt(group: anytype, name: []const u8, cut: *Catalog.ReadCut) !api.AdminSnapshot {
+        var mutation = AdapterFor(@TypeOf(group.*)).CatalogMutation.init(group, .{});
+        const result = try mutation.tableDefinitionSnapshot(name);
+        cut.* = mutation.cut.?;
+        return result;
+    }
+
     pub fn journaledAt(group: anytype, request: operation.RequestContext, cut: Catalog.ReadCut, command: storage.TransitionCommand) !Catalog.CommittedReceipt {
         var mutation = AdapterFor(@TypeOf(group.*)).CatalogMutation.init(group, request);
         mutation.cut = cut;
@@ -780,6 +787,13 @@ fn AdapterFor(comptime Group: type) type {
             pub fn tableRecord(self: *@This(), a: std.mem.Allocator, name: []const u8) !?manager.TableRecord {
                 try self.ensureCatalogMutationReadWithContext(self.request);
                 return self.group.store.tableByName(a, self.metadata_group_id, name);
+            }
+
+            /// Capture the full physical definition and its ownership evidence at
+            /// one applied prefix. Do not spend its lifetime finishing an admin
+            /// snapshot while store reports compete for the next catalog slot.
+            pub fn tableDefinitionSnapshot(self: *@This(), name: []const u8) !api.AdminSnapshot {
+                return captureSnapshot(self.group, self.request, &self.cut, .{ .definition = name });
             }
 
             pub fn adminSnapshotWithBudget(self: *@This(), limit: RoutingBudget) !api.AdminSnapshot {
@@ -2038,9 +2052,15 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         const AdminCapture = struct {
+            const View = union(enum) {
+                full,
+                compact: compact_snapshot.View,
+                definition: []const u8,
+            };
+
             group: *Group,
             budget: RoutingBudget,
-            compact: ?compact_snapshot.View = null,
+            view: View,
             inputs: ?compact_snapshot.Inputs = null,
             result: ?api.AdminSnapshot = null,
 
@@ -2054,10 +2074,31 @@ fn AdapterFor(comptime Group: type) type {
                 capture_budget.cancellation = .none;
                 const source = try activatedSnapshotSource(self.group, index);
                 const a = self.group.peer.alloc;
-                const view = self.compact orelse {
+                if (self.view == .definition) {
+                    try capture_budget.checkpoint();
+                    const table = (try source.store.tableByName(a, cfg.group, self.view.definition)) orelse return error.TableNotFound;
+                    errdefer manager.freeTable(a, table);
+                    const owned_tables = try a.alloc(manager.TableRecord, 1);
+                    errdefer a.free(owned_tables);
+                    owned_tables[0] = table;
+                    try capture_budget.checkpoint();
+                    self.result = .{
+                        .status = source.snapshot_status,
+                        .tables = owned_tables,
+                        .extension_members = try source.listProjectedExtensionMembers(a),
+                        .ranges = &.{},
+                        .stores = &.{},
+                        .placement_intents = &.{},
+                        .split_transitions = &.{},
+                        .merge_transitions = &.{},
+                    };
+                    return;
+                }
+                if (self.view == .full) {
                     self.result = try api.captureSnapshotProjection(a, source, capture_budget);
                     return;
-                };
+                }
+                const view = self.view.compact;
                 try capture_budget.checkpoint();
                 self.result = compact_snapshot.init(view, try source.status());
                 const intents = try source.listProjectedPlacementIntents(a);
@@ -2092,21 +2133,25 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn adminSnapshotAtCut(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut) !api.AdminSnapshot {
-            return captureSnapshot(self, request, cut, null);
+            return captureSnapshot(self, request, cut, .full);
         }
 
         fn compactSnapshot(raw: *anyopaque, request: operation.RequestContext, view: compact_snapshot.View) !api.AdminSnapshot {
             const self: *Group = @ptrCast(@alignCast(raw));
-            return captureSnapshot(self, request, null, view);
+            return captureSnapshot(self, request, null, .{ .compact = view });
         }
 
-        fn captureSnapshot(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut, compact: ?compact_snapshot.View) !api.AdminSnapshot {
-            var capture: AdminCapture = .{ .group = self, .budget = try budget(request), .compact = compact };
+        fn captureSnapshot(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut, view: AdminCapture.View) !api.AdminSnapshot {
+            var capture: AdminCapture = .{ .group = self, .budget = try budget(request), .view = view };
             defer if (capture.inputs) |*inputs| inputs.deinit(self.peer.alloc);
             errdefer if (capture.result) |*owned| freeAdminSnapshot(self, owned);
             const observed = try runRequest(Catalog.ReadCut, self, request, captureCatalog, .{ self, &capture });
             const result = &capture.result.?;
-            if (capture.inputs) |*inputs| {
+            if (view == .definition) {
+                // The point read has no deferred projections. Check the
+                // original cancellation hook now that the mutex is free.
+                try capture.budget.checkpoint();
+            } else if (capture.inputs) |*inputs| {
                 try capture.budget.checkpoint();
                 try inputs.finish(self.peer.alloc, result);
                 try capture.budget.checkpoint();

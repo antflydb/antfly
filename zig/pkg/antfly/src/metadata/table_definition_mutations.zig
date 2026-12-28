@@ -29,6 +29,14 @@ const indexes_api = @import("../api/indexes.zig");
 const managed_embedder = @import("antfly_local_sources").inference_managed_embedder;
 const tables_api = @import("../api/tables.zig");
 
+// These checks consume only the named definition and extension ownership.
+// A conditional prefix must not pay to assemble unrelated placement reports.
+fn definitionSnapshot(svc: anytype, name: []const u8) !metadata_api.AdminSnapshot {
+    if (comptime @hasDecl(@TypeOf(svc.*), "tableDefinitionSnapshot"))
+        return svc.tableDefinitionSnapshot(name);
+    return svc.adminSnapshot();
+}
+
 pub fn validateReplacement(
     svc: anytype,
     expected: metadata_table_manager.TableRecord,
@@ -38,7 +46,7 @@ pub fn validateReplacement(
     // floor. The guarded writer activates the retirement decoder, then
     // checks the normalized transition against the current membership.
     if (try metadata_service.admitPrivacyProgressOnService(svc, expected, replacement)) return true;
-    var snapshot = try svc.adminSnapshot();
+    var snapshot = try definitionSnapshot(svc, replacement.name);
     defer svc.freeAdminSnapshot(&snapshot);
     try metadata_service.validateCurrentTableDefinitionOnService(svc, &snapshot, expected, replacement);
     try metadata_table_manager.validateObjectTableMutation(std.heap.page_allocator, expected, replacement);
@@ -107,7 +115,7 @@ pub fn mutateSchema(
     return error.TableGenerationChanged;
 }
 pub fn createIndex(svc: anytype, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, index_json: []const u8) !void {
-    var snapshot = try svc.adminSnapshot();
+    var snapshot = try definitionSnapshot(svc, table_name);
     defer svc.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
     if (extension_table_ownership.ownsIndex(&snapshot, table_name, index_name)) return error.ExtensionOwnedObject;
@@ -130,7 +138,7 @@ pub fn createIndex(svc: anytype, alloc: std.mem.Allocator, table_name: []const u
     try svc.replaceTableDefinition(table.*, updated_record);
 }
 pub fn dropIndexStamped(svc: anytype, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) !metadata_api.CatalogMutationStamp {
-    var snapshot = try svc.adminSnapshot();
+    var snapshot = try definitionSnapshot(svc, table_name);
     defer svc.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
     if (extension_table_ownership.ownsIndex(&snapshot, table_name, index_name)) return error.ExtensionOwnedObject;
@@ -155,7 +163,7 @@ pub fn mutateIndex(svc: anytype, alloc: std.mem.Allocator, table: []const u8, in
     _ = try dropIndexStamped(svc, alloc, table, index);
 }
 pub fn mutateArtifactEnrichment(svc: anytype, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: ?[]const u8) !void {
-    var snapshot = try svc.adminSnapshot();
+    var snapshot = try definitionSnapshot(svc, table_name);
     defer svc.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
     if (extension_table_ownership.ownsEnrichment(&snapshot, table_name, enrichment_name)) return error.ExtensionOwnedObject;

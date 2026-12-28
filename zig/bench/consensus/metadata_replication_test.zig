@@ -1457,6 +1457,20 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
         try std.testing.expectEqualStrings("", plan.tables[0].schema_json);
         try std.testing.expectEqual(1, plan.ranges.len);
         try std.testing.expectEqual(range_id, plan.ranges[0].range_id);
+
+        // Definition admission needs the physical table and owner records,
+        // never the range list or the derived administrative projections.
+        const driver = antfly.metadata.quepaxa_catalog_http.TestDriver;
+        var definition_cut: catalog.ReadCut = undefined;
+        var definition = try driver.definitionAt(&mounted, table.name, &definition_cut);
+        defer source.freeAdminSnapshot(&definition);
+        try std.testing.expectEqualDeep(cut, definition_cut);
+        try std.testing.expectEqualDeep(incarnation, definition.status.metadata_incarnation.?);
+        try std.testing.expectEqual(1, definition.tables.len);
+        try std.testing.expectEqualDeep(created, definition.tables[0]);
+        try std.testing.expectEqual(0, definition.ranges.len);
+        try std.testing.expectError(error.TableNotFound, driver.definitionAt(&mounted, "absent", &definition_cut));
+
         var watch: antfly.metadata.CatalogRoutingWatch = undefined;
         try watch.attach(group, &store);
         mounted.routing_watch = &watch;
@@ -1600,20 +1614,34 @@ test "QuePaxa HTTP native restore admission fences the worker and pins signed ma
     const owner = try mounted.claimWork(0);
     const jobs = antfly.metadata.quepaxa_restore_jobs.Store(@TypeOf(mounted)).persistence(&mounted);
     const encode = struct {
-        fn job(alloc: std.mem.Allocator, id: u64, signed: bool) ![]u8 {
-            var binding = antfly.public_api.restore_jobs.NativeBackupBinding{
+        fn job(alloc: std.mem.Allocator, id: u64, generation: u64) ![]u8 {
+            const restore = antfly.public_api.restore_jobs;
+            const binding = restore.NativeBackupBinding{
                 .source = .{ .table_id = 12, .manifest_sha256 = @splat(2) },
                 .destination_policy_id = @splat(3),
+                .manifest_policy = .{
+                    .repository_id = @splat(4),
+                    .generation = generation,
+                    .mldsa_key_sha256 = @splat(5),
+                    .slhdsa_key_sha256 = @splat(6),
+                },
             };
-            if (signed) binding.manifest_policy = .{ .repository_id = @splat(4), .generation = 1, .mldsa_key_sha256 = @splat(5), .slhdsa_key_sha256 = @splat(6) };
-            return std.json.Stringify.valueAlloc(alloc, .{ .format_version = binding.formatVersion(), .job_id = id, .scope = "table", .table_name = "target", .source_kind = "native_encrypted_table", .phase = "queued", .native_backup = binding }, .{});
+            return std.json.Stringify.valueAlloc(alloc, .{
+                .format_version = restore.native_backup_restore_job_format_version,
+                .job_id = id,
+                .scope = "table",
+                .table_name = "target",
+                .source_kind = "native_encrypted_table",
+                .phase = "queued",
+                .native_backup = binding,
+            }, .{});
         }
     }.job;
     const key = "\x00\x00__api_restore_jobs__:0000000000000001";
     const next = "\x00\x00__api_restore_jobs__:0000000000000002";
     const fresh = "\x00\x00__api_restore_jobs__:0000000000000003";
-    const first_job = try encode(tmp, 1, false);
-    const signed_job = try encode(tmp, 2, true);
+    const first_job = try encode(tmp, 1, 1);
+    const signed_job = try encode(tmp, 2, 2);
     try std.testing.expectError(error.NotLeader, mounted.proposeAfter(try mounted.readCut(), 19, .{ .create_restore_job = .{ .key = key, .value = first_job } }));
     try std.testing.expectError(error.NotLeader, jobs.create(tmp, key, first_job, owner.generation + 1));
     for (&cluster.peers, 0..) |*peer, i| {
@@ -1621,9 +1649,9 @@ test "QuePaxa HTTP native restore admission fences the worker and pins signed ma
         defer peer.mutex.unlock(peer.io);
         peer.config.decoder_version = if (i == 2) topology.signed_native_backup_restore_version else topology.current_version;
     }
-    try std.testing.expectEqualStrings(first_job, try jobs.create(tmp, key, first_job, owner.generation));
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, jobs.create(tmp, next, signed_job, owner.generation));
-    try std.testing.expectEqual(null, try jobs.get(tmp, next));
+    // The first job already needs the manifest floor on every voter.
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, jobs.create(tmp, key, first_job, owner.generation));
+    try std.testing.expectEqual(null, try jobs.get(tmp, key));
     try std.testing.expect(!try store.nativeRestoreManifestRequired(group));
     {
         const last = &cluster.peers[2];
@@ -1631,10 +1659,16 @@ test "QuePaxa HTTP native restore admission fences the worker and pins signed ma
         defer last.mutex.unlock(last.io);
         last.config.decoder_version = topology.current_version;
     }
-    try std.testing.expectEqualStrings(signed_job, try jobs.create(tmp, next, signed_job, owner.generation));
-    try std.testing.expect(try store.nativeRestoreManifestRequired(group));
+    const invalid = try encode(tmp, 3, 0);
+    try std.testing.expectError(error.RestoreJobCommitNotApplied, jobs.create(tmp, fresh, invalid, owner.generation));
+    try std.testing.expectEqual(null, try jobs.get(tmp, fresh));
+    try std.testing.expect(!try store.nativeRestoreManifestRequired(group));
     try std.testing.expectEqualStrings(first_job, try jobs.create(tmp, key, first_job, owner.generation));
-    try std.testing.expectError(error.NativeRestoreManifestRequired, jobs.create(tmp, fresh, try encode(tmp, 3, false), owner.generation));
+    try std.testing.expect(try store.nativeRestoreManifestRequired(group));
+    try std.testing.expectEqualStrings(signed_job, try jobs.create(tmp, next, signed_job, owner.generation));
+    // A replay of an old key cannot replace its original policy pin.
+    try std.testing.expectEqualStrings(first_job, try jobs.create(tmp, key, try encode(tmp, 1, 2), owner.generation));
+    try std.testing.expectError(error.RestoreJobCommitNotApplied, jobs.create(tmp, fresh, invalid, owner.generation));
     try std.testing.expectEqual(null, try jobs.get(tmp, fresh));
 }
 
@@ -5679,7 +5713,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         defer recovered_voter.peer.mutex.unlock(io);
         recovered_voter.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_placement_decoder_version;
     }
-    phase.* = "restore placement";
+    phase.* = "restore placement reservation fence";
     var retained_restore = (try survivor.store.loadRestoreStaging(tmp, group, restore_id)) orelse return error.RestoreAuthorityFixtureNotAdmitted;
     defer retained_restore.deinit();
     var forged_placements: [3]antfly.raft.reconciler.PlacementIntent = undefined;
@@ -5704,6 +5738,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     _ = try restore_peer.waitForApplied(forged_receipt);
     _ = try survivor.readCut();
     try std.testing.expect((try survivor.store.quepaxaPlacementGenesis(tmp, group, restore_group)) == null);
+    phase.* = "restore placement full enrollment";
     try survivor.ensureRestorePlacementReady();
     servers[0].?.deinit(shutdown.afterMilliseconds(5000));
     servers[0] = null;
@@ -5713,12 +5748,14 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         restore_peer.peer.config.decoder_version = restore_decoder;
     }
     try std.testing.expectError(error.ApplicationDecoderUnavailable, survivor.ensureRestorePlacementReady());
+    phase.* = "restore placement surviving quorum";
     {
         restore_peer.peer.mutex.lockUncancelable(io);
         defer restore_peer.peer.mutex.unlock(io);
         restore_peer.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_placement_decoder_version;
     }
     try survivor.ensureRestorePlacementReady();
+    phase.* = "restore placement publication";
     for (0..8) |_| {
         _ = try restore_peer.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = restore_owner });
         _ = try survivor.readCut();
@@ -5731,6 +5768,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
             break;
         }
     } else return error.RestorePlacementMissing;
+    phase.* = "restore placement admission";
     const replica_admission = try survivor.store.quepaxaReplicaAdmissionJson(tmp, group, .{
         .group_id = restore_group,
         .node_id = restore_node,
@@ -5812,6 +5850,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const restore_placement = for (assigned_placements) |intent| {
         if (intent.record.group_id == restore_group) break intent;
     } else return error.RestorePlacementMissing;
+    phase.* = "restore placement withdrawal";
     const removed_restore_owner = try survivor.propose(1303, .{ .remove_replica_intent = .{
         .group_id = restore_group,
         .local_node_id = restore_node,
@@ -5869,6 +5908,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
             try std.testing.expectEqual(after_receipt, restore_epoch.load(.acquire));
         }
     }
+    phase.* = "restore placement cancellation";
     const canceled_restore = (try survivor.store.loadRestoreStagingProgress(tmp, group, restore_id)) orelse
         return error.RestoreAuthorityFixtureNotAdmitted;
     try std.testing.expectEqual(.canceled, canceled_restore.state);
@@ -5888,6 +5928,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     var destination = source_table;
     destination.table_id = 903;
     const destination_range: antfly.metadata.RangeRecord = .{ .group_id = 904, .table_id = destination.table_id, .range_id = 904, .doc_identity_shard_id = 904, .doc_identity_range_id = 904, .start_key = "" };
+    phase.* = "restore donor source placement";
     const source_create = try survivor.propose(1310, .{ .apply_table_topology = .{ .create = .{
         .expected_transition_generation = 0,
         .table = source_table,

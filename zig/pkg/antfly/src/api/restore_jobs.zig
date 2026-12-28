@@ -55,7 +55,7 @@ const max_cluster_failure_details: usize = 8;
 const max_cluster_failure_table_name_bytes: usize = 256;
 const max_cluster_failure_error_bytes: usize = 256;
 const restore_job_format_version: u32 = 4;
-const native_backup_restore_job_format_version = immutable_inputs.native_backup_job_version;
+pub const native_backup_restore_job_format_version = immutable_inputs.native_backup_job_version;
 
 // Temporary bounded Debug evidence: each exact guard reports once, without
 // request contents or identifiers. Storage/admission limits remain unchanged.
