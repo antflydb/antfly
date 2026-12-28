@@ -654,8 +654,8 @@ fn statementReadbackFixture(epoch: u64) !StatementParticipantRequest {
 fn testOwnerDispatch(comptime Owner: type) Owner.Boundary.Dispatch {
     const abi = @import("kernel_abi.zig");
     return struct {
-        fn dispatch(contract: *const abi.native_abi.CallContract, callback: *const anyopaque, args: *const anyopaque, output: ?*anyopaque) callconv(.c) abi.Status {
-            return Owner.Boundary.local_dispatch(contract, callback, args, output);
+        fn dispatch(call_contract: *const abi.native_abi.CallContract, callback: *const anyopaque, args: *const anyopaque, output: ?*anyopaque) callconv(.c) abi.Status {
+            return Owner.Boundary.local_dispatch(call_contract, callback, args, output);
         }
     }.dispatch;
 }

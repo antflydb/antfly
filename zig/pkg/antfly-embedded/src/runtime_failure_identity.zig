@@ -1513,7 +1513,8 @@ test "seed replica policy mismatch survives compiled runtime boundaries" {
 test "registered storage-kernel errors are unique and round trip without losing identity" {
     const capacity = failureFromError(error.CapacityUnavailable, .storage_owner, abi.abi_version, 23);
     try validateFailureEnvelope(capacity.status, &capacity, abi.abi_version);
-    try std.testing.expectEqual(@as(u32, 1179), @backingInt(capacity.status));
+    try std.testing.expectEqual(@as(u32, 1179), @backingInt(abi.Status.checkpoint_policy_already_activated));
+    try std.testing.expectEqual(@as(u32, 1218), @backingInt(capacity.status));
     const inference = failureFromError(error.InferenceCapacityUnavailable, .storage_owner, abi.abi_version, 23);
     try validateFailureEnvelope(inference.status, &inference, abi.abi_version);
     try std.testing.expectEqual(@as(u32, 1161), @backingInt(inference.status));
@@ -1756,7 +1757,7 @@ test "SQL extension lifecycle boundary identities retain exact rejections" {
 }
 
 test "document job failures retain distinct semantic identities at the compiled boundary" {
-    try std.testing.expectEqual(@as(u32, 96), abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 98), abi.abi_version);
     try std.testing.expectEqual(@as(u32, 839), @backingInt(statusFromError(error.InvalidDocumentCheckpoint)));
     try std.testing.expectEqual(@as(u32, 840), @backingInt(statusFromError(error.TooManyActiveJobs)));
     try std.testing.expectEqual(@as(u32, 842), @backingInt(statusFromError(error.ReadTransientFailure)));
