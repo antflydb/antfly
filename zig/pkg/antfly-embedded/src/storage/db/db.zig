@@ -83383,6 +83383,7 @@ fn replayPendingDerivedBatches(
         progress_ctx: ?*anyopaque,
         progress_hook: ?ReplayProgressHook,
         track_dense: bool = false,
+        track_text: bool = false,
         persisted_sequence: ?u64 = null,
         target_sequence: u64 = 0,
         scanned_entries: u64 = 0,
@@ -83414,6 +83415,9 @@ fn replayPendingDerivedBatches(
             defer wal_trace_scope.end();
             const progress: *PersistReplayProgressContext = @ptrCast(@alignCast(ctx));
             try progress.db.core.advanceAppliedSequence(index_name, sequence);
+            // The cursor is durable now. Cancellation or a throwing
+            // observer must not erase its only publication opportunity.
+            if (progress.track_text) publishCallerTextCut(progress.db.async_context, index_name, sequence);
             progress.persisted_sequence = sequence;
             try progress.publish(index_name);
         }
@@ -83603,6 +83607,7 @@ fn replayPendingDerivedBatches(
             persist_progress_ctx.scanned_entries = 0;
             persist_progress_ctx.applied_entries = 0;
             persist_progress_ctx.track_dense = use_dense_catch_up;
+            persist_progress_ctx.track_text = index_ref.kind == .full_text;
             persist_progress_ctx.active = use_dense_catch_up and target_sequence > applied;
             errdefer if (lease.executor != null and persist_progress_ctx.active) {
                 // This caller still owns the lane. A cancelled window or
@@ -83717,8 +83722,8 @@ fn replayPendingDerivedBatches(
                     try resources.index_manager.checkpointLsmWalForManagedIndex(index_ref);
                     try finishReplayCapture(&replay_ctx, index_ref, sequence);
                     try self.core.advanceAppliedSequence(index_ref.name, sequence);
+                    if (index_ref.kind == .full_text) publishCallerTextCut(self.async_context, index_ref.name, sequence);
                 }
-                if (index_ref.kind == .full_text) publishCallerTextCut(self.async_context, index_ref.name, sequence);
                 applied = sequence;
             } else try abortReplayCapture(&replay_ctx, index_ref);
             if (options.bounded_replay)
@@ -142654,6 +142659,44 @@ test "statement repair publishes a cold overwrite at the retained boundary while
     try std.testing.expectEqual(latest, try db.core.loadAppliedSequence(a, "ft"));
     try check(&db, "changed");
     try std.testing.expectEqual(@as(?u64, null), entry.pendingRevision());
+}
+
+test "statement repair publishes its sealed text window before an observer can fail" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("observer-cut");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"content\":\"sealed\"}" }}, .sync_level = .write });
+    const first = db.core.nextDerivedSequence();
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"content\":\"future\"}" }}, .sync_level = .write });
+    const Observer = struct {
+        db: *DB,
+        target: u64,
+        fn run(ptr: *anyopaque, name: []const u8, _: ReplayProgress) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (try self.db.core.loadAppliedSequence(self.db.alloc, name) == self.target)
+                return error.InjectedProgressFailure;
+        }
+    };
+    var observer = Observer{ .db = &db, .target = first };
+    const opts = DB.ReplayDrainOptions{ .visibility_cut = .{ .through = first, .wait = .{} } };
+    try std.testing.expectError(error.InjectedProgressFailure, replayPendingDerivedBatches(&db, &observer, Observer.run, opts));
+    try std.testing.expectEqual(first, try db.core.loadAppliedSequence(a, "ft"));
+    try replayPendingDerivedBatches(&db, null, null, opts);
+    const pinned = db.core.textIndexEntry("ft").?.acquireCut() orelse return error.MissingSealedWindow;
+    defer pinned.release();
+    try std.testing.expectEqual(first, pinned.revision);
+    var results = try db.search(a, .{
+        .index_name = "ft",
+        .full_text = .{ .match = .{ .field = "content", .text = "sealed" } },
+        .include_stored = true,
+        .limit = 1,
+    });
+    defer results.deinit();
+    try std.testing.expectEqual(@as(usize, 1), results.hits.len);
+    try std.testing.expect(std.mem.indexOf(u8, results.hits[0].stored_data.?, "sealed") != null);
 }
 
 test "db full_index delete waits for full text visibility" {
