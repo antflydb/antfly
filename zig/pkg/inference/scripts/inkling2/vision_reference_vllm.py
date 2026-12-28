@@ -19,7 +19,9 @@
     vision_reference_vllm.py <checkpoint dir> <reference dir> <image>...
 
 Runs vLLM 0.35's `Inkling2VisionEncoder` (flash attention, BF16, its Triton
-ops) on the images `vision_reference.py` dumped (`fixture:<x>x<y>` or PNG
+ops, with `vllm_sdpa_launch.py`'s BF16 SDPA in place of varlen flash
+attention, as on GB10 everywhere vLLM runs the tower) on the images
+`vision_reference.py` dumped (`fixture:<x>x<y>` or PNG
 paths), through vLLM's own `Inkling2ImageProcessor`, and prints, per layer
 and for the projected rows, the same agreement figures the released-weight
 test "Inkling 2 ops vision tower layers follow the F32 reference" prints for
@@ -50,6 +52,9 @@ def agreement(reference, ours, width):
 def main():
     if len(sys.argv) < 4:
         sys.exit(__doc__)
+    # GB10: vllm_flash_attn's FA2 kernels do not load there; the vision
+    # attention takes the same BF16 SDPA shim the served comparisons use.
+    import vllm_sdpa_launch  # noqa: F401
     from vllm.models.inkling2.nvidia import vision as vision_mod
     from vllm.models.inkling2.processing import Inkling2ImageProcessor
 
