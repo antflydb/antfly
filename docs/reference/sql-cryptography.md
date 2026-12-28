@@ -35,10 +35,12 @@ describes the function signatures. Antfly implements the following subset.
 
 | Operation | Antfly behavior |
 |---|---|
-| Symmetric OpenPGP | `pgp_sym_encrypt` and `pgp_sym_decrypt` and their `_bytea` variants exchange integrity-protected AES messages. New messages use iterated, salted key derivation. ZIP and ZLIB are supported. |
-| Recipient OpenPGP | `pgp_pub_encrypt` and `pgp_pub_encrypt_bytea` accept a trusted binary certificate with a supported RSA encryption subkey. Authenticate the certificate in the application. The recipient decrypts outside Antfly. This compatibility path uses classical cryptography. |
-| Message handling | `armor`, `dearmor`, `pgp_armor_headers` and `pgp_key_id` convert or inspect messages. Header and key ID inspection alone cannot establish authenticity. |
-| Hashes and MACs | `digest` and `hmac` accept text or binary data and return `bytea`. See [algorithm names](../../zig/pkg/antfly-embedded/src/sql/pgcrypto_hash.zig). |
+| Symmetric OpenPGP | `pgp_sym_encrypt` and `pgp_sym_decrypt` and their `_bytea` variants exchange integrity-protected messages using AES-128 (default), AES-192 or AES-256. New messages use iterated, salted key derivation. ZIP and ZLIB are supported. |
+| Recipient OpenPGP | `pgp_pub_encrypt` and `pgp_pub_encrypt_bytea` accept a trusted version 4 binary certificate with one RSA encryption subkey (3,072, 4,096, 6,144 or 8,192 bits, exponent 65,537). Authenticate the certificate in the application. The recipient decrypts outside Antfly. This compatibility path uses classical cryptography. |
+| Message handling | `armor` wraps bytes in ASCII, optionally with paired arrays of header names and values. `dearmor` checks the CRC and returns `bytea`. `pgp_armor_headers` and `pgp_key_id` inspect metadata without authenticating the message. |
+| Binary encodings | `encode(bytea, format)` and `decode(text, format)` convert between bytes and the `hex`, `base64` and `escape` formats. |
+| Character sets | `convert_to(text, encoding)` returns `bytea`. `convert_from(bytea, encoding)` returns text. Supported names include `UTF8`, `LATIN1`, `WIN1252` and `SQL_ASCII`. |
+| Hashes and MACs | `digest` and `hmac` accept text or binary data and return `bytea`. For `hmac`, bind the data and key with the same type. See [algorithm names](../../zig/pkg/antfly-embedded/src/sql/pgcrypto_hash.zig). |
 | Random bytes | `gen_random_bytes(n)` returns 1 through 1,024 bytes per call. |
 | Password compatibility | `crypt` and `gen_salt` support bcrypt costs 4 through 12 and SHA-256-crypt and SHA-512-crypt settings from 1,000 through 1,000,000 rounds. `crypt` also accepts existing MD5-crypt settings. |
 | Raw ciphers | `encrypt`, `decrypt`, `encrypt_iv` and `decrypt_iv` support binary AES inputs with CBC, ECB and CFB modes. These operations lack message authentication. Reserve them for interoperability with existing values. |
@@ -47,6 +49,21 @@ describes the function signatures. Antfly implements the following subset.
 The [PostgreSQL binary string functions](https://www.postgresql.org/docs/18/functions-binarystring.html)
 `sha224`, `sha256`, `sha384` and `sha512` take a single `bytea` argument
 and return `bytea`. Use `digest(text, algorithm)` for text input.
+
+## Match the bytes before hashing
+
+When an application hashes text in a specific encoding, use that same
+encoding in SQL. For example, this query returns a hex digest of the
+Windows-1252 bytes of a bound text value.
+
+```sql
+SELECT encode(digest(convert_to($1::text, 'WIN1252'), 'sha256'), 'hex');
+```
+
+`WIN1252` maps the euro sign to byte `80` in hex. `LATIN1` cannot
+represent that character and returns SQLSTATE `22P05`. Antfly checks
+UTF-8 when using either `UTF8` or `SQL_ASCII`. Keep arbitrary bytes,
+including zero bytes, in `bytea`.
 
 ## Joining on protected columns
 

@@ -43,6 +43,27 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
                 decode, (expected, fmt), prepare=True, binary=True
             ).fetchone() == (payload,)
 
+    # The same byte 0x80 denotes a C1 control in LATIN1 and a euro
+    # sign in WIN1252. Hash the converted bytes, including in binary mode.
+    convert = (
+        "SELECT convert_to(%s::text, %s), convert_from(%s::bytea, %s), "
+        "digest(convert_to(%s::text, %s), 'sha256')"
+    )
+    for label, text, payload in (
+        ("ISO 8859-1", "\u0080é", b"\x80\xe9"),
+        ("Windows 1252", "€é", b"\x80\xe9"),
+        ("u.t.f 8", "雪", "雪".encode()),
+        ("SQL ASCII", "é", "é".encode()),
+        ("unknown", None, None),
+    ):
+        args = (text, label, payload, label, text, label)
+        expected = reference.execute(convert, args).fetchone()
+        assert expected[:2] == (payload, text)
+        for binary in (True, False):
+            cursor = antfly.execute(convert, args, prepare=True, binary=binary)
+            assert [column.type_code for column in cursor.description] == [17, 25, 17]
+            assert cursor.fetchone() == expected
+
     # Binary substring must preserve arbitrary octets, not the bytea display
     # encoding. Start and length are int4 even for a bound NULL.
     statement = "SELECT substring(%s::bytea FROM %s::int FOR %s::int)"
@@ -123,6 +144,10 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
         ("SELECT get_byte('abc'::text, 1)", (), "42883"),
         ("SELECT get_byte('abc', 1::bigint)", (), "42883"),
         ("SELECT set_byte('abc', 1, 0::bigint)", (), "42883"),
+        ("SELECT convert_from(%s::bytea, %s)", (b"\xff", "UTF.8"), "22021"),
+        ("SELECT convert_from(%s::bytea, %s)", (b"\x81", "Windows 1252"), "22P05"),
+        ("SELECT convert_to(%s::text, %s)", ("€", "ISO 8859-1"), "22P05"),
+        ("SELECT convert_from(%s::bytea, %s)", (b"", "UTF.8x"), "22023"),
         (encode, (b"x", " hex"), "22023"),
         (decode, ("0 F", "hex"), "22023"),
         (decode, ("abc", "hex"), "22023"),

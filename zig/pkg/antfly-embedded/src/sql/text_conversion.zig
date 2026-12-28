@@ -22,10 +22,14 @@ const Encoding = enum { utf8, latin1, win1252, sql_ascii };
 const windows = [_]u21{ 0x20ac, 0, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017d, 0, 0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178 };
 fn encoding(label: []const u8) !Encoding {
     var buffer: [64]u8 = undefined;
+    // PostgreSQL's pg_char_to_encoding compares the ASCII letters and
+    // digits of a bounded charset name, e.g. "ISO 8859-1" and "ISO88591".
+    // Keep this normalization local to text conversion.
+    if (label.len >= buffer.len) return error.SqlInvalidParameterValue;
     var len: usize = 0;
     for (label) |byte| {
-        if (byte == '-' or byte == '_') continue;
-        if (len == buffer.len) return error.SqlInvalidParameterValue;
+        if (byte == 0 or !std.ascii.isAscii(byte)) return error.SqlInvalidParameterValue;
+        if (!std.ascii.isAlphanumeric(byte)) continue;
         buffer[len] = std.ascii.toUpper(byte);
         len += 1;
     }
@@ -125,6 +129,19 @@ pub fn convertAlloc(a: A, bytes: []const u8, label: []const u8, to_utf8: bool, l
         }
     }
     return result;
+}
+
+test "SQL bytea charset names match PostgreSQL ASCII separator rules" {
+    try std.testing.expectEqual(Encoding.latin1, try encoding("ISO 8859-1"));
+    try std.testing.expectEqual(Encoding.win1252, try encoding("Windows 1252"));
+    try std.testing.expectEqual(Encoding.utf8, try encoding("u.t.f 8"));
+    try std.testing.expectEqual(Encoding.sql_ascii, try encoding("SQL ASCII"));
+    for ([_][]const u8{ "UTF.8x", "UTF\x008", "utf雪8", ".- _" }) |invalid|
+        try std.testing.expectError(error.SqlInvalidParameterValue, encoding(invalid));
+    var label: [64]u8 = @splat(' ');
+    @memcpy(label[0..4], "UTF8");
+    try std.testing.expectEqual(Encoding.utf8, try encoding(label[0..63]));
+    try std.testing.expectError(error.SqlInvalidParameterValue, encoding(&label));
 }
 
 test "SQL bytea charset conversion is strict bounded and preserves BOMs and LATIN1 C1 bytes" {
