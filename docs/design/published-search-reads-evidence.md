@@ -9,6 +9,33 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- The Raft and QuePaxa `test_statement_delivery` cases passed in
+  runs 2118remoteR and 2118remoteQ on `265a293f58`. In 2118backfillA
+  the first population completed, but all 180 queries in the second
+  cycle used the pinned exact scan. The aggregate replay counter showed
+  8/8 across four shards. Group 7926155223354391450 logged a cancelled
+  repair before the first checkpoint and two subsequent `FileNotFound`
+  failures during preparation, 31.74 seconds apart. The last trace
+  showed one exact shard. Disk headroom exceeded 42 GiB. This is a
+  replacement failure even though reads were exact.
+- `f6290da117` handles a missing shadow directory after verifying
+  that its candidate is inactive. The regression exercises persisted
+  building state without a resume cursor. Replay also checks snapshot
+  admission deadlines, keeps ordinary progress monotonic and preserves
+  deliberate repair resets. `b88313ae02` checks the worker cursor
+  before contributing inline graph or vector mutations.
+- `e042264c5b` can derive the initial history probe from a matching
+  physical descriptor and routing generation. A new authoritative
+  observation, frozen proof and route are required for both positive
+  and negative results. `3ce2af7cdf` measures the owning catalog session
+  and last completed participant of the slowest preflight wave.
+  Do not sum nested clocks with the enclosing phase. Raw clocks and
+  identity checks are independent of transaction success.
+- Run 2118clock4 checked nested clock filtering, paired client and
+  server clocks, replacement readiness fields and comparison coverage.
+  A repeat that misses an offered stream's p99 rank retains measurements
+  for requests issued but loses matched-load comparison eligibility.
+
 - Run 2117 rejected optional unwrapping of resolved storage settings.
   After `a5cfafe9b6`, run 2118 built a stripped Debug server from
   `265a293f58`. Run `2118graphA` passed the replicated

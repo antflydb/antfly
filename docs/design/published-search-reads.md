@@ -64,19 +64,24 @@ workloads and report outliers separately from correctness failures.
 - [ ] Verify revoked delivery in the component suite and confirm split
   recovery retains the unconsumed suffix. A new indexed batch must
   advance the full-text cursor past it.
-- [ ] Test workerless replay and catalog reuse on `b5d655829c` or
-  later. Require ordered replay on cancellation, no duplicate
-  aggregates, no stale graph edges or erased replacement vectors,
-  and a fresh routed descriptor after schema or authority changes.
+- [x] Runs `2118remoteR` and `2118remoteQ` passed the Raft and QuePaxa
+  delivery checks. A local decision proof stays on its own node.
+- [ ] On `3ce2af7cdf` or later verify bounded replay, release of
+  cancelled admissions and monotonic progress across inline publication.
+  A paused worker must retain the older graph and vector mutations.
+  A fresh catalog check must reject replaced owners after a probe.
+- [ ] Repeat `2118backfillA` with the inactive cleanup fix. The second
+  replacement must materialize after a cancelled scan, even when the
+  first checkpoint was never written and cleanup collected its directory.
 - [ ] Qualify the integrated repair, prefix and scheduling fixes.
   Require the old rows and ordinals throughout a pinned page, then the
   new hourly count after replay. Both builds of a replacement must
   converge while queries succeed. Verify zero backend acquisitions
   for unpinned LSM mutations and successful local prefix reuse on both
   engines. Run all of these on the same binary as the recovery checks.
-- [x] Run 2116clock on the integration branch passed 177 offline checks
-  with six skipped and 36 live cases excluded. Convergence checks under
-  compiler load remain ineligible for release timing.
+- [x] Run 2118clock4 on the integration branch passed 182 offline
+  checks with six skipped and 36 live cases excluded. Convergence
+  checks under compiler load remain ineligible for release timing.
 - [x] Run 2115py2 at `3726578532` passed 159 offline checks on
   progress, deadlines, cadence, failure accounting and timing windows.
   Six were skipped and 36 live cases excluded. The joined OpenAPI and
