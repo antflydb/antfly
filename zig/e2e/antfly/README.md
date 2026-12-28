@@ -678,16 +678,28 @@ When these envs are absent, the remote backup tests skip cleanly.
 
 With MinIO and the AWS CLI on PATH, run the self-contained test from
 `zig/`. It uses disposable credentials, a loopback bucket and a fresh
-test CA. Each rejected proxy must receive a ClientHello and no HTTP
-request. The controls cover P-384, X25519MLKEM768 and an ECDSA leaf
-under the same CA. The successful proxy uses SecP384r1MLKEM1024 and
-ML-DSA-87. Its upstream to MinIO is local HTTP.
+test CA. Each rejected proxy must report the expected handshake error
+for every ClientHello and receive no HTTP requests. The controls cover
+P-384, X25519MLKEM768 and an ECDSA P-384 leaf under the same CA. The
+successful proxy uses SecP384r1MLKEM1024 and an ML-DSA-87 leaf. Its
+upstream to MinIO is local HTTP.
 
 ```sh
 go build -o zig-out/s3-tls-proxy e2e/fixtures/s3_tls_proxy/main.go
 export ANTFLY_S3_TEST_TLS_PROXY="$PWD/zig-out/s3-tls-proxy"
 export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
 uv run --project e2e/antfly pytest -q -rs e2e/antfly/test_local_s3_transport.py
+```
+
+To run just this drill and emit a JSON receipt, build the same proxy
+and run the following command from `zig/`. The `loopback_s3_tls` section
+records TLS 1.3, negotiated groups and cipher suites for the local
+Antfly-to-proxy requests. It identifies the generated fixture leaf and
+each rejected offer. Hosted S3 requires separate deployment evidence.
+
+```sh
+PYTHONPATH="$PWD/../scripts" e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus s3-loopback-tls --binary zig-out/bin/antfly --proxy zig-out/s3-tls-proxy
 ```
 
 For a manual key exchange check, run the loopback MinIO fixture through

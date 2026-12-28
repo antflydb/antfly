@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 
 from recovery import local_transport as local
+from recovery import loopback_s3
 
 
 TIMINGS = {
@@ -66,6 +67,28 @@ REMOTE_DOCUMENT_STATUS = {
     "join_source": 200,
     "join_unfiltered": 200,
 }
+
+
+def s3_traces():
+    failure = "http: TLS handshake error from 127.0.0.1:41234: tls: "
+    group = failure + "no key exchanges supported by both client and server"
+    signature = (
+        failure + "peer doesn't support any of the certificate's signature algorithms"
+    )
+    return {
+        "strict": (
+            "ClientHello for SecP384r1MLKEM1024\n"
+            "s3 PUT TLS 1.3 SecP384r1MLKEM1024 TLS_AES_128_GCM_SHA256\n"
+            "s3 GET TLS 1.3 SecP384r1MLKEM1024 TLS_AES_128_GCM_SHA256\n"
+        ),
+        "classical": f"ClientHello for CurveP384\n{group}\n",
+        "mlkem768": f"ClientHello for X25519MLKEM768\n{group}\n" * 2,
+        "classical-auth": f"ClientHello for SecP384r1MLKEM1024\n{signature}\n",
+    }
+
+
+def s3_events():
+    return {k: loopback_s3.events(trace) for k, trace in s3_traces().items()}
 
 
 def expiry_metrics(backend):
@@ -343,6 +366,11 @@ def results(path, names, *, volume=False):
                 name=f"query_revocation.{step}",
                 value=f"{test}:{outcomes[-1]}",
             )
+        if name == loopback_s3.CASE:
+            props = ET.SubElement(case, "properties")
+            ET.SubElement(
+                props, "property", name="loopback_s3_tls", value=json.dumps(s3_events())
+            )
         if name in local.ISSUER_TESTS:
             mode, policy, group, leaf, accepted = local.ISSUER_VARIANTS[
                 local.ISSUER_TESTS[name]
@@ -398,6 +426,84 @@ def test_require_historical_verifier_evidence(tmp_path, missing):
         results(path, names - {missing})
         with pytest.raises(ValueError, match="missing"):
             local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "reason", ["EOF", "timeout", "unknown certificate", "bad signature"]
+)
+def test_s3_tls_unknown_failure_cannot_prove_a_rejection(reason):
+    trace = s3_traces()["mlkem768"]
+    with pytest.raises(ValueError, match="S3 TLS"):
+        loopback_s3.events(
+            trace + "http: TLS handshake error from 127.0.0.1:41234: tls: " + reason
+        )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "absent",
+        "duplicate",
+        "misplaced",
+        "suite",
+        "profile",
+        "group",
+        "reason",
+        "missing-retry",
+        "bad-count",
+        "control-request",
+        "weak-get",
+        "read-only",
+        "wrong-cipher",
+        "tls12",
+        "unknown-control",
+    ],
+)
+def test_loopback_s3_requires_observed_requests_and_rejections(tmp_path, fault):
+    path = tmp_path / "report.xml"
+    matrix = {"test_local_s3_transport": {"test_local_strict_s3_transport": (None,)}}
+    suite = results(path, local.expected_cases(matrix))
+    props = suite[0].find("properties")
+    item = props[0]
+    events = json.loads(item.get("value"))
+    if fault == "absent":
+        props.remove(item)
+    elif fault == "duplicate":
+        props.append(item)
+    elif fault == "misplaced":
+        item.set("name", "loopback_s3_other")
+    elif fault == "suite":
+        props.remove(item)
+        ET.SubElement(suite, "properties").append(item)
+    elif fault == "profile":
+        del events["classical-auth"]
+    elif fault == "unknown-control":
+        events["default"] = events["strict"]
+    elif fault == "group":
+        events["classical"] = events["mlkem768"]
+    elif fault == "reason":
+        auth = events["classical-auth"]
+        auth["rejected group"] = auth.pop("rejected signature")
+    elif fault in ("missing-retry", "bad-count"):
+        events["mlkem768"]["rejected group"] = 1 if fault == "missing-retry" else True
+    else:
+        strict = events["strict"]
+        get = next(k for k in strict if k.startswith("s3 GET "))
+        if fault == "control-request":
+            events["classical"][get] = 1
+        elif fault == "read-only":
+            del strict[next(k for k in strict if k.startswith("s3 PUT "))]
+        else:
+            field, weak = {
+                "weak-get": ("SecP384r1MLKEM1024", "X25519MLKEM768"),
+                "wrong-cipher": ("TLS_AES_128_GCM_SHA256", "-"),
+                "tls12": ("TLS 1.3", "TLS 1.2"),
+            }[fault]
+            strict[get.replace(field, weak)] = strict.pop(get)
+    item.set("value", json.dumps(events))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="S3 TLS"):
+        local.verify_results(path, matrix)
 
 
 @pytest.mark.parametrize("channel", ["api", "pgwire"])
@@ -695,6 +801,7 @@ def test_exact_inventory(tmp_path):
         if matrix in (local.SERVER, local.SIGNED_SERVER):
             assert len(metrics.pop("relay_sessions")) == 15
             assert len(metrics.pop("issuer_tls")) == 18
+            assert metrics.pop("loopback_s3_tls") == loopback_s3.verify(s3_events())
             assert metrics.pop("managed_checkpoint_replacement") == {
                 catalog: replacement_evidence(catalog)
                 for catalog in ("raft", "quepaxa")
@@ -755,6 +862,7 @@ def test_cutover_measurements_ignore_unrelated_properties(tmp_path):
     _, measurements = local.verify_results(path, local.SIGNED_SERVER)
     assert len(measurements.pop("relay_sessions")) == 15
     assert len(measurements.pop("issuer_tls")) == 18
+    assert measurements.pop("loopback_s3_tls") == loopback_s3.verify(s3_events())
     assert measurements.pop("managed_checkpoint_replacement") == {
         catalog: replacement_evidence(catalog) for catalog in ("raft", "quepaxa")
     }
@@ -1062,6 +1170,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("ranked-grant-revocation", 2, {"antfly", "go"}),
         ("remote-document-grants", 2, {"antfly"}),
         ("oauth-issuer-tls", 18, {"antfly", "proxy", "go", "openssl"}),
+        ("s3-loopback-tls", 1, {"antfly", "proxy", "minio", "aws"}),
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("encrypted-native-archives", 4, {"antfly"}),
         ("encrypted-managed-rotation", 1, {"antfly"}),
@@ -1126,8 +1235,10 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             "AWS_PROFILE",
             "PYTEST_ADDOPTS",
             "ANTFLY_RELEASED_LAKE_BIN",
-            "ANTFLY_S3_TEST_TLS_PROXY",
         }.intersection(env)
+        assert env.get("ANTFLY_S3_TEST_TLS_PROXY") == (
+            str(tools[2]) if focus == local.S3_FOCUS else None
+        )
         assert ("ANTFLY_ISSUER_GO" in env) == ("go" in expected_tools)
         if focus == local.ISSUER_FOCUS:
             assert env["ANTFLY_ISSUER_PROXY"] == str(tools[2])
@@ -1222,8 +1333,22 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
 
     monkeypatch.setattr(local.subprocess, "run", run)
     report = local.qualify_focused(
-        tools[0], focus, proxy=tools[2] if focus == local.ISSUER_FOCUS else None
+        tools[0], focus, proxy=tools[2] if "proxy" in expected_tools else None
     )
+    if focus == local.S3_FOCUS:
+        tls = report["loopback_s3_tls"]
+        assert tls["leg"] == "antfly-to-loopback-proxy"
+        assert tls["policy"] == "require_mlkem1024_mldsa87"
+        assert tls["fixture_leaf"] == "ML-DSA-87"
+        assert tls["key_exchange"] == "SecP384r1MLKEM1024"
+        assert tls["tls_version"] == "TLSv1.3"
+        assert tls["requests"] == [
+            dict(method=method, cipher_suite="TLS_AES_128_GCM_SHA256", count=1)
+            for method in ("GET", "PUT")
+        ]
+        assert tls["rejections"]["mlkem768"]["attempts"] == 2
+        assert tls["rejections"]["classical-auth"]["reason"] == "signature"
+        assert "127.0.0.1" not in json.dumps(tls)
     if focus == local.ISSUER_FOCUS:
         assert set(report["issuer_tls"]) == set(local.ISSUER_VARIANTS)
         assert (

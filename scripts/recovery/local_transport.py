@@ -28,6 +28,7 @@ import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import loopback_s3
 from .authority import digest_pinned, pin_file
 from .evidence import file_generation, unique_fields
 
@@ -231,6 +232,9 @@ TENANT_VOLUME_FOCUS = "mounted-tenant-recovery"
 OWNER_FOCUS = "encrypted-sql-owners"
 GO_TLS_FOCUS = "go-sdk-ingress"
 ISSUER_FOCUS = "oauth-issuer-tls"
+S3_FOCUS = "s3-loopback-tls"
+S3_CASES = {"test_local_s3_transport": {"test_local_strict_s3_transport": (None,)}}
+PROXY_FOCUSES = (ISSUER_FOCUS, S3_FOCUS)
 RANKED_FOCUS = "ranked-grant-revocation"
 RANKED_PROOFS = {"local": "mapped-token-expired", "lite": "encrypted-lite-key-revoked"}
 RANKED_CASE = "test_standalone_ranked_grant_revocation"
@@ -536,6 +540,7 @@ FOCUSED = {
     OWNER_FOCUS: {"test_sql_boot_enrollment": OWNER_CASES},
     GO_TLS_FOCUS: {"test_post_quantum_ingress": GO_TLS_CASES},
     ISSUER_FOCUS: {"test_auth": ISSUER_CASES},
+    S3_FOCUS: S3_CASES,
     RANKED_FOCUS: {"test_auth": {RANKED_CASE: tuple(RANKED_PROOFS)}},
     REMOTE_DOCUMENT_FOCUS: {
         "test_remote_document_revocation": {
@@ -727,7 +732,7 @@ SERVER = {
             "hybrid-mldsa87",
         ),
     },
-    "test_local_s3_transport": {"test_local_strict_s3_transport": (None,)},
+    **S3_CASES,
     "test_lake_sql": {
         "test_lake_kms_mount_reuses_authenticated_unwrap": ("https", "strict-pq"),
         "test_lake_cache_kms_rotation": tuple(
@@ -1597,6 +1602,11 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
     seen = set()
     timings = {}
     report = ET.parse(path)
+    unmatched_s3 = {
+        prop
+        for prop in report.iter("property")
+        if prop.get("name", "").startswith("loopback_s3_")
+    }
     # The ordinary managed-grants run shares the column selectors. Consume
     # evidence only from the three mounted SQL cases, never at suite scope.
     unmatched_sql = {
@@ -1792,11 +1802,21 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             for prop in case.findall("./properties/property")
         ):
             raise ValueError(f"misplaced remote document grant evidence: {name}")
+        if name == loopback_s3.CASE:
+            prop = case.find("./properties/property[@name='loopback_s3_tls']")
+            if prop is None:
+                raise ValueError("missing loopback S3 TLS evidence")
+            unmatched_s3.remove(prop)
+            timings["loopback_s3_tls"] = loopback_s3.verify(
+                json.loads(prop.get("value", ""), object_pairs_hook=unique_fields)
+            )
         if issuer := issuer_measurements(case, name):
             timings.setdefault("issuer_tls", {})[ISSUER_TESTS[name]] = issuer
         timings.update(relay_measurements(case, name))
         timings.update(recovery_timings(case, name))
         seen.add(name)
+    if unmatched_s3:
+        raise ValueError("duplicate or misplaced loopback S3 TLS evidence")
     if unmatched_sql:
         raise ValueError("misplaced managed SQL grant evidence")
     if unmatched_mixed:
@@ -1977,9 +1997,13 @@ def qualify_focused(
         )
     if focus == RANKED_FOCUS:
         required = (("go", "ANTFLY_ISSUER_GO"),)
-    if focus == ISSUER_FOCUS:
+    if focus in PROXY_FOCUSES:
         tools["proxy"] = (proxy or OUT / "s3-tls-proxy").resolve(strict=True)
-        required = (("go", "ANTFLY_ISSUER_GO"), ("openssl", "ANTFLY_PQ_OPENSSL"))
+        required = (
+            (("go", "ANTFLY_ISSUER_GO"), ("openssl", "ANTFLY_PQ_OPENSSL"))
+            if focus == ISSUER_FOCUS
+            else (("minio", None), ("aws", None))
+        )
     elif proxy is not None:
         raise ValueError("unexpected proxy for this focus")
     env = local_environment(tools, required)
@@ -1987,6 +2011,8 @@ def qualify_focused(
         env["ANTFLY_TLS_CLIENT_BIN"] = str(tools["antfly_client"])
     if focus == ISSUER_FOCUS:
         env["ANTFLY_ISSUER_PROXY"] = str(tools["proxy"])
+    if focus == S3_FOCUS:
+        env["ANTFLY_S3_TEST_TLS_PROXY"] = str(tools["proxy"])
     if matrix is MANAGED_CHECKPOINTS or focus in (
         REPLICA_FOCUS,
         SECONDARY_FOCUS,
@@ -2183,13 +2209,13 @@ def main():
         if args.focus:
             if any(
                 (
-                    args.proxy and args.focus != ISSUER_FOCUS,
+                    args.proxy and args.focus not in PROXY_FOCUSES,
                     args.openssl_library,
                     args.embedded_library,
                 )
             ):
                 parser.error("focused checks cannot qualify full-suite inputs")
-            writer = {"proxy": args.proxy} if args.focus == ISSUER_FOCUS else {}
+            writer = {"proxy": args.proxy} if args.focus in PROXY_FOCUSES else {}
             if args.focus in RELEASE_FOCUSES:
                 if not args.released or not args.released_sha256:
                     parser.error("upgrade requires --released and --released-sha256")
