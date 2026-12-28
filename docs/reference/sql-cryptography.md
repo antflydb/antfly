@@ -50,6 +50,14 @@ The [PostgreSQL binary string functions](https://www.postgresql.org/docs/18/func
 `sha224`, `sha256`, `sha384` and `sha512` take a single `bytea` argument
 and return `bytea`. Use `digest(text, algorithm)` for text input.
 
+Use `get_byte` and `set_byte` for zero-based byte offsets. For individual
+bits, use `get_bit($1::bytea, $2::bigint)` and
+`set_bit($1::bytea, $2::bigint, $3::integer)`. Bit zero is the low bit
+of the first byte. `set_bit` returns a copy and accepts only 0 or 1.
+`bit_count($1::bytea)` returns the number of set bits as `bigint`.
+Cast the input to `bytea` to select the supported overload. PostgreSQL's
+separate `bit` and `bit varying` types are unsupported.
+
 ## Match the bytes before hashing
 
 When an application hashes text in a specific encoding, use that same

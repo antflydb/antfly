@@ -101,6 +101,7 @@ const ScalarInputs = struct {
         .{ "array_to_string", .array_to_string },
         .{ "array_upper", .array_upper },
         .{ "ascii", .ascii },
+        .{ "bit_count", .bit_count },
         .{ "bit_length", .bit_length },
         .{ "btrim", .trim },
         .{ "cardinality", .cardinality },
@@ -125,6 +126,7 @@ const ScalarInputs = struct {
         .{ "encrypt", .encrypt },
         .{ "encrypt_iv", .encrypt_iv },
         .{ "floor", .floor },
+        .{ "get_bit", .get_bit },
         .{ "get_byte", .get_byte },
         .{ "greatest", .greatest },
         .{ "hmac", .hmac },
@@ -148,7 +150,10 @@ const ScalarInputs = struct {
         .{ "nullif", .nullif },
         .{ "octet_length", .octet_length },
         .{ "overlay", .overlay },
+        .{ "pg_catalog\x00bit_count", .bit_count },
+        .{ "pg_catalog\x00get_bit", .get_bit },
         .{ "pg_catalog\x00get_byte", .get_byte },
+        .{ "pg_catalog\x00set_bit", .set_bit },
         .{ "pg_catalog\x00set_byte", .set_byte },
         .{ "pg_catalog\x00sha224", .sha224 },
         .{ "pg_catalog\x00sha256", .sha256 },
@@ -171,6 +176,7 @@ const ScalarInputs = struct {
         .{ "round", .round },
         .{ "rpad", .rpad },
         .{ "rtrim", .rtrim },
+        .{ "set_bit", .set_bit },
         .{ "set_byte", .set_byte },
         .{ "sha224", .sha224 },
         .{ "sha256", .sha256 },
@@ -2374,14 +2380,23 @@ test "managed pgcrypto byte access requires source, both offsets and replacement
         .selected = &selected,
     };
     inline for (.{ "", "pg_catalog\x00" }) |prefix| {
-        selected = .empty;
-        const write: Scalar = .{ .call = .{ .name = prefix ++ "set_byte", .args = &.{ &data, &write_at, &replacement } } };
-        const read: Scalar = .{ .call = .{ .name = prefix ++ "get_byte", .args = &.{ &write, &read_at } } };
-        try ScalarInputs.visitProjection(inputs, &read);
-        try std.testing.expect(selected.count() == 4 and !selected.isSet(4));
+        inline for (.{ "byte", "bit" }) |unit| {
+            selected = .empty;
+            const write: Scalar = .{ .call = .{ .name = prefix ++ "set_" ++ unit, .args = &.{ &data, &write_at, &replacement } } };
+            const read: Scalar = .{ .call = .{ .name = prefix ++ "get_" ++ unit, .args = &.{ &write, &read_at } } };
+            try ScalarInputs.visitProjection(inputs, &read);
+            try std.testing.expect(selected.count() == 4 and !selected.isSet(4));
+
+            selected = .empty;
+            const count: Scalar = .{ .call = .{ .name = prefix ++ "bit_count", .args = &.{&write} } };
+            try ScalarInputs.visitProjection(inputs, &count);
+            try std.testing.expect(selected.count() == 3 and !selected.isSet(3) and !selected.isSet(4));
+            const malformed: Scalar = .{ .call = .{ .name = prefix ++ "set_" ++ unit, .args = &.{ &data, &write_at } } };
+            try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
+        }
     }
-    const malformed: Scalar = .{ .call = .{ .name = "set_byte", .args = &.{ &data, &write_at } } };
-    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
+    const misplaced: Scalar = .{ .call = .{ .name = "bit_count", .args = &.{ &data, &read_at } } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &misplaced));
 }
 
 test "managed pgcrypto armor binds optional header arrays and skips unrelated columns" {

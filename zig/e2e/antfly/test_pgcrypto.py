@@ -105,6 +105,33 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
             assert cursor.description[0].type_code == (23 if query == read_byte else 17)
             assert cursor.fetchone() == expected
 
+    read_bit = "SELECT get_bit(%s::bytea, %s::bigint)"
+    write_bit = "SELECT set_bit(%s::bytea, %s::bigint, %s::int)"
+    count_bits = "SELECT bit_count(%s::bytea)"
+    for query, args, oid in (
+        (read_bit, (raw, 0), 23),
+        (read_bit, (raw, 7), 23),
+        (read_bit, (raw, 8), 23),
+        (read_bit, (raw, 39), 23),
+        (read_bit, (raw, None), 23),
+        (read_bit, (None, -1), 23),
+        (write_bit, (raw, 7, 1), 17),
+        (write_bit, (raw, 8, 0), 17),
+        (write_bit, (raw, 39, 0), 17),
+        (write_bit, (raw, -1, None), 17),
+        (write_bit, (raw, None, 2), 17),
+        (write_bit, (None, -1, 2), 17),
+        (count_bits, (None,), 20),
+        (count_bits, (b"",), 20),
+        (count_bits, (raw,), 20),
+        (count_bits, (bytes(range(256)) * 16 + raw,), 20),
+    ):
+        expected = reference.execute(query, args).fetchone()
+        for binary in (True, False):
+            cursor = antfly.execute(query, args, prepare=True, binary=binary)
+            assert cursor.description[0].type_code == oid
+            assert cursor.fetchone() == expected
+
     for value, fmt in (
         (" 0F\t12\r\nab ", "hex"),
         ("Y Q\t=\r=\n", "base64"),
@@ -126,6 +153,8 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
         "SELECT encode(digest(decode('00ff', 'hex'), 'sha256'), 'hex')",
         "SELECT encode(substr(decode('00ff80', 'hex'), 2), 'hex')",
         "SELECT get_byte(digest('abc', 'sha256'), 0)",
+        "SELECT pg_catalog.get_bit(pg_catalog.set_bit('a'::bytea, 7, 1), 7)",
+        "SELECT pg_catalog.bit_count(digest('abc', 'sha256'))",
         "SELECT pg_catalog.get_byte(pg_catalog.set_byte('abc', 1::smallint, 200::smallint), '1')",
         "SELECT substring(convert_to('é', 'UTF8') FOR 1), substring('é' FOR 1)",
         (
@@ -141,6 +170,16 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
         (read_byte, (raw, len(raw)), "2202E"),
         (write_byte, (b"", 0, 0), "2202E"),
         (write_byte, (raw, len(raw), 0), "2202E"),
+        (read_bit, (raw, -1), "2202E"),
+        (read_bit, (raw, 2**63 - 1), "2202E"),
+        (write_bit, (b"", 0, 1), "2202E"),
+        (write_bit, (raw, len(raw) * 8, 2), "2202E"),
+        (write_bit, (raw, 0, 2), "22023"),
+        (write_bit, (raw, 0, -1), "22023"),
+        ("SELECT bit_count(NULL)", (), "42725"),
+        ("SELECT bit_count('a')", (), "42725"),
+        ("SELECT get_bit('abc'::text, 1)", (), "42883"),
+        ("SELECT set_bit('a'::bytea, 1, 0::bigint)", (), "42883"),
         ("SELECT get_byte('abc'::text, 1)", (), "42883"),
         ("SELECT get_byte('abc', 1::bigint)", (), "42883"),
         ("SELECT set_byte('abc', 1, 0::bigint)", (), "42883"),
