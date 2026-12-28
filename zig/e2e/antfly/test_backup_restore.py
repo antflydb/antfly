@@ -913,6 +913,90 @@ def test_routed_document_reads_preserve_budget_on_every_gateway(
             assert actual == expected, cluster.debug_logs()
 
 
+def _enroll_internal_store_root(proof, authorities, debug_logs):
+    # Keep the CLI representation intact. Internal identity and Ed25519
+    # fields are byte arrays, while the ML-DSA binding stays hexadecimal.
+    assert proof.get("replaces_root") is None
+    identity = dict(proof["identity"])
+    identity["root_incarnation"] = int(identity["root_incarnation"])
+    identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
+    if "pq_key_id" in identity:
+        identity["pq_key_id"] = list(bytes.fromhex(identity["pq_key_id"]))
+    proof = dict(
+        proof, identity=identity, signature=list(bytes.fromhex(proof["signature"]))
+    )
+    deadline = time.monotonic() + 45
+
+    def call(voter, query):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise requests.Timeout("store root enrollment deadline expired")
+        body = json.dumps(query).encode()
+        return requests.post(
+            f"{voter}/internal/v1/system-catalog",
+            data=body,
+            headers={
+                **internal_service_headers(),
+                **setting_authority_header(body, "admin"),
+                "Content-Type": "application/json",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": str(
+                    max(1, min(5000, int(remaining * 1000)))
+                ),
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            },
+            timeout=min(6, remaining),
+        )
+
+    def confirmed():
+        voters = authorities()
+        if not voters:
+            return False
+        for voter in voters:
+            try:
+                response = call(voter, {"store_root_enrollment_status": identity})
+            except (requests.ConnectionError, requests.Timeout):
+                return False
+            if response.status_code in (404, 503):
+                return False
+            assert _check_response(response) == identity
+        return True
+
+    # Only explicit non-application permits a new submission. After
+    # transport loss or an unknown outcome, observe the exact identity.
+    attempt = 0
+    while time.monotonic() < deadline:
+        voters = authorities()
+        if not voters:
+            time.sleep(0.2)
+            continue
+        voter = voters[attempt % len(voters)]
+        attempt += 1
+        try:
+            response = call(voter, {"store_root_enroll": proof})
+        except (requests.ConnectionError, requests.Timeout):
+            response = None
+        if response is not None:
+            outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
+            if response.ok:
+                assert response.json() == identity
+            elif response.status_code == 503 and outcome == "not-applied-v1":
+                if wait_until(
+                    confirmed, timeout_s=max(0, min(2, deadline - time.monotonic()))
+                ):
+                    return
+                continue
+            elif response.status_code != 503 or outcome != "unknown-v1":
+                _check_response(response)
+        assert wait_until(confirmed, timeout_s=max(0, deadline - time.monotonic())), (
+            debug_logs()
+        )
+        return
+    pytest.fail(
+        f"store root enrollment {identity['store_id']} did not converge\n{debug_logs()}"
+    )
+
+
 def _store_root_proof(binary, volume, node_id, incarnation):
     proof = subprocess.run(
         [
@@ -3144,93 +3228,13 @@ class ThreeByThreeBackupCluster:
         )
 
     def _enroll_root_internally(self, proof: dict) -> None:
-        # Keep the CLI representation intact. Internal identity and Ed25519
-        # fields are byte arrays, while the ML-DSA binding stays hexadecimal.
-        assert proof.get("replaces_root") is None
-        identity = dict(proof["identity"])
-        identity["root_incarnation"] = int(identity["root_incarnation"])
-        identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
-        if "pq_key_id" in identity:
-            identity["pq_key_id"] = list(bytes.fromhex(identity["pq_key_id"]))
-        proof = dict(
-            proof, identity=identity, signature=list(bytes.fromhex(proof["signature"]))
-        )
-        deadline = time.monotonic() + 45
-
-        def call(voter, query):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise requests.Timeout("store root enrollment deadline expired")
-            body = json.dumps(query).encode()
-            return requests.post(
-                f"{voter}/internal/v1/system-catalog",
-                data=body,
-                headers={
-                    **internal_service_headers(),
-                    **setting_authority_header(body, "admin"),
-                    "Content-Type": "application/json",
-                    "X-Antfly-Raft-Mutation-Remaining-Ms": str(
-                        max(1, min(5000, int(remaining * 1000)))
-                    ),
-                    "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
-                    "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
-                },
-                timeout=min(6, remaining),
-            )
-
         def authorities():
             if self.backend == "quepaxa":
                 return self.metadata_admin_urls
             leader = self.metadata_leader_id_once(request_timeout_s=1)
             return [] if leader is None else [self.metadata_admin_urls[leader - 1]]
 
-        def confirmed():
-            voters = authorities()
-            if not voters:
-                return False
-            for voter in voters:
-                try:
-                    response = call(voter, {"store_root_enrollment_status": identity})
-                except (requests.ConnectionError, requests.Timeout):
-                    return False
-                if response.status_code in (404, 503):
-                    return False
-                assert _check_response(response) == identity
-            return True
-
-        # Only explicit non-application permits a new submission. After
-        # transport loss or an unknown outcome, observe the exact identity.
-        attempt = 0
-        while time.monotonic() < deadline:
-            voters = authorities()
-            if not voters:
-                time.sleep(0.2)
-                continue
-            voter = voters[attempt % len(voters)]
-            attempt += 1
-            try:
-                response = call(voter, {"store_root_enroll": proof})
-            except (requests.ConnectionError, requests.Timeout):
-                response = None
-            if response is not None:
-                outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
-                if response.ok:
-                    assert response.json() == identity
-                elif response.status_code == 503 and outcome == "not-applied-v1":
-                    if wait_until(
-                        confirmed, timeout_s=max(0, min(2, deadline - time.monotonic()))
-                    ):
-                        return
-                    continue
-                elif response.status_code != 503 or outcome != "unknown-v1":
-                    _check_response(response)
-            assert wait_until(
-                confirmed, timeout_s=max(0, deadline - time.monotonic())
-            ), self.debug_logs()
-            return
-        pytest.fail(
-            f"store root enrollment {identity['store_id']} did not converge\n{self.debug_logs()}"
-        )
+        _enroll_internal_store_root(proof, authorities, self.debug_logs)
 
     def metadata_snapshot_response(
         self, index: int, *, request_timeout_s: float
@@ -3305,6 +3309,11 @@ class ThreeByThreeBackupCluster:
             if not expected_node_ids.issubset(registered):
                 return False
         return True
+
+    @property
+    def supports_identified_document_batches(self) -> bool:
+        # The data voters own the receipt, including in mixed deployments.
+        return self.data_backend == "quepaxa"
 
     def refresh_table_identity(
         self, table_name: str, session: requests.Session | None = None
@@ -3624,6 +3633,7 @@ class ThreeByThreeBackupCluster:
                 + json.dumps(
                     {
                         "ranges": snapshot.get("ranges", []),
+                        "split_transitions": snapshot.get("split_transitions", []),
                         "restore_progresses": snapshot.get("restore_progresses", []),
                     },
                     sort_keys=True,
@@ -5407,6 +5417,7 @@ def _admit_metadata_transition(
     deadline = clock() + timeout_s
     observation_only = False
     last = None
+    observation_error = None
     while (remaining := deadline - clock()) > 0:
         if observation_only:
             try:
@@ -5416,7 +5427,7 @@ def _admit_metadata_transition(
                     )
                     return
             except (requests.Timeout, requests.ConnectionError) as error:
-                last = str(error)
+                observation_error = str(error)
         else:
             try:
                 response = submit(remaining)
@@ -5449,7 +5460,117 @@ def _admit_metadata_transition(
                 or (outcome == "not-proposed-v1" and not_admitted)
             ), last
         sleep(min(0.1, max(0, deadline - clock())))
-    raise AssertionError(f"metadata transition admission deadline exceeded: {last}")
+    raise AssertionError(
+        f"metadata transition admission deadline exceeded: {last}; "
+        f"{observation_only=} {observation_error=}"
+    )
+
+
+def _admit_table_split(
+    client,
+    urls,
+    snapshot_response,
+    snapshot,
+    table_id,
+    split_key,
+    *,
+    route=0,
+):
+    """Resolve a lost split reply using the exact source and new attempt."""
+    physical = next(
+        record["name"]
+        for record in snapshot["tables"]
+        if int(record["table_id"]) == table_id
+    )
+    source = next(
+        row
+        for row in snapshot["ranges"]
+        if int(row["table_id"]) == table_id
+        and row["start_key"] < split_key
+        and (not row.get("end_key") or split_key < row["end_key"])
+    )
+    source_group = int(source["group_id"])
+    attempt = int(source.get("split_attempt_epoch", 0)) + 1
+
+    def submit_split(remaining):
+        nonlocal route
+        base_uri = urls[route]
+        route = (route + 1) % len(urls)
+        return client.post(
+            f"{base_uri}/internal/v1/tables/{quote(physical, safe='')}/split",
+            headers=internal_service_headers(),
+            json={"split_key": split_key},
+            timeout=min(10, remaining),
+        )
+
+    def observe_split(remaining):
+        nonlocal route
+        response = snapshot_response(route, request_timeout_s=min(2, remaining))
+        route = (route + 1) % len(urls)
+        if response.status_code in (503, 504):
+            return False
+        current = _check_response(response)
+        return any(
+            int(record["source_group_id"]) == source_group
+            and int(record["attempt_epoch"]) == attempt
+            and int(record["table_contract"]["table_id"]) == table_id
+            and record["split_key"] == split_key
+            for record in current.get("split_transitions", [])
+        )
+
+    _admit_metadata_transition(submit_split, observe_split)
+
+
+def test_manual_split_lost_reply_observes_the_next_attempt_only(monkeypatch):
+    snapshot = {
+        "tables": [{"table_id": 7, "name": "table:7"}],
+        "ranges": [
+            {
+                "table_id": 7,
+                "group_id": 13,
+                "start_key": "",
+                "end_key": None,
+                "split_attempt_epoch": 1,
+            }
+        ],
+    }
+    transition = {
+        "source_group_id": 13,
+        "table_contract": {"table_id": 7},
+        "split_key": "doc:m",
+        "attempt_epoch": 2,
+    }
+    calls = []
+
+    def submit(url, **kwargs):
+        assert url.endswith("/tables/table%3A7/split")
+        assert kwargs["json"] == {"split_key": "doc:m"}
+        calls.append("submit")
+        raise requests.Timeout("lost reply")
+
+    observations = iter(
+        [
+            {**transition, "attempt_epoch": 1},
+            {**transition, "table_contract": {"table_id": 8}},
+            transition,
+        ]
+    )
+
+    def observe(route, *, request_timeout_s):
+        calls.append(route)
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(
+            {"split_transitions": [next(observations)]}
+        ).encode()
+        return response
+
+    monkeypatch.setitem(globals(), "internal_service_headers", dict)
+    monkeypatch.setattr(requests, "post", submit)
+    _admit_table_split(
+        requests, ["http://a", "http://b"], observe, snapshot, 7, "doc:m"
+    )
+    assert calls == ["submit", 1, 0, 1]
 
 
 def _exercise_online_document_merge(
@@ -5466,14 +5587,14 @@ def _exercise_online_document_merge(
     indexes=None,
     documents=None,
     timings=None,
-    request_headers=None,
+    request_auth=None,
     offline_data_after_accept: tuple[int, ...] = (),
 ) -> str:
     table_name = table_name or f"online_merge_{time.time_ns()}"
     session = requests.Session()
     session.headers.update({"Content-Type": "application/json", "Connection": "close"})
-    if request_headers is not None:
-        session.headers.update(request_headers)
+    if request_auth is not None:
+        session.auth = request_auth
     table_config = {
         "num_shards": 3,
         "description": "online merge admission and receiver receipts",
@@ -5822,6 +5943,60 @@ def _replication_backends(**options):
 
 
 both_replication_backends = _replication_backends()
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+def test_manual_split_requires_enrolled_quorum_before_reservation(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    name = f"enrolled_split_{time.time_ns()}"
+    with requests.Session() as client:
+        _create_cluster_table_when_admitted(cluster, client, name, {"num_shards": 1})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(name, shard_count=1), timeout_s=90
+        )
+        assert topology, cluster.debug_logs()
+        table_id, (source,) = topology
+        snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+        physical = next(
+            row["name"] for row in snapshot["tables"] if row["table_id"] == table_id
+        )
+        response = client.post(
+            f"{cluster.metadata_admin_urls[0]}/internal/v1/tables/"
+            f"{quote(physical, safe='')}/split",
+            headers=internal_service_headers(),
+            json={"split_key": "doc:m"},
+            timeout=10,
+        )
+        assert response.status_code == 409, (response.text, cluster.debug_logs())
+        assert response.headers["X-Antfly-Raft-Mutation-Outcome"] == "not-proposed-v1"
+        assert response.headers["X-Antfly-Metadata-Mutation-Not-Admitted"] == "true"
+        for current in cluster.metadata_snapshots(request_timeout_s=5):
+            assert current is not None, cluster.debug_logs()
+            assert not any(
+                row["source_group_id"] == source for row in current["split_transitions"]
+            )
+        cluster._enroll_store_roots()
+        _admit_table_split(
+            client,
+            cluster.metadata_admin_urls,
+            cluster.metadata_snapshot_response,
+            snapshot,
+            table_id,
+            "doc:m",
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(name, shard_count=2), timeout_s=90
+        ), cluster.debug_logs()
+        final = cluster.metadata_snapshot(0, request_timeout_s=5)
+        transition = next(
+            r for r in final["split_transitions"] if r["source_group_id"] == source
+        )
+        assert transition["attempt_epoch"] == 1
+        assert transition["phase"] == "finalized"
 
 
 @_replication_backends(auth_enabled=True, metadata_auth_enabled=False)

@@ -3750,6 +3750,11 @@ pub const MetadataHttpServer = struct {
                 error.TableNotFound, error.RangeNotFound => ctx.status(404).text("not found"),
                 error.DocIdentityNamespaceMismatch => ctx.status(409).text("doc identity namespace mismatch"),
                 error.SplitInProgress, error.ConflictingSplitTransition => ctx.status(409).text("split already in progress"),
+                error.SplitQuorumEnrollmentRequired => blk: {
+                    try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
+                    try ctx.setHeader(http_common.metadata_mutation_not_admitted_header, "true");
+                    break :blk ctx.status(409).text("split requires store root enrollment for a voter quorum");
+                },
                 error.UnsupportedOperation => ctx.status(405).text("unsupported operation"),
                 error.Canceled, error.DeadlineExceeded => metadataReadError(ctx, err),
                 else => ctx.status(400).text("invalid split request"),
@@ -8427,6 +8432,12 @@ test "metadata http server maps source split merge doc identity conflicts" {
             try std.testing.expectEqual(failure == error.NotLeader, response.headers.get(http_common.metadata_mutation_not_admitted_header) != null);
         }
     }
+    source.failure = error.SplitQuorumEnrollmentRequired;
+    var unenrolled = try server.executeTypedHandlerWithBodyForTest(.POST, "/internal/v1/tables/docs/split", &table_params, "{\"split_key\":\"doc:m\"}", MetadataHttpServer.metadataRequestTableSplit);
+    defer unenrolled.deinit();
+    try std.testing.expectEqual(@as(u16, 409), unenrolled.status.code);
+    try std.testing.expectEqualStrings(routes.Routes.raft_mutation_outcome_not_proposed, unenrolled.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+    try std.testing.expectEqualStrings("true", unenrolled.headers.get(http_common.metadata_mutation_not_admitted_header).?);
 }
 
 test "metadata merge request validation rejects incompatible doc identity namespaces" {

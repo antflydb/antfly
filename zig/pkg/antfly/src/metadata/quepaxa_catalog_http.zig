@@ -1641,6 +1641,13 @@ fn AdapterFor(comptime Group: type) type {
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
             const source = (try split_reconciliation.admittedAssignment(arena.allocator(), store, session.metadata_group_id, intent.source_group_id, null, admin_view.placement_intents)) orelse return error.MetadataSnapshotUnavailable;
+            // Automatic planning probes the enrolled voters before choosing
+            // a split key. A caller-supplied key must not bypass enrollment
+            // and leave a hidden destination waiting for impossible receipts.
+            // The live readiness and signed quorum checks still run at cutover.
+            const incarnation = (try session.metadataIncarnation()) orelse return error.MetadataSnapshotUnavailable;
+            if (!try store.consensusQuorumEnrolled(session.metadata_group_id, incarnation, source.genesis.members))
+                return error.SplitQuorumEnrollmentRequired;
 
             var planner = manager.TableManager.init(a);
             defer planner.deinit();

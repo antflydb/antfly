@@ -2308,13 +2308,14 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
         try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = source, .table_id = table_id, .start_key = "" } });
         var reports = [_]metadata.table_manager.GroupStatusReport{.{ .group_id = source, .raft_term = 1 }};
         for (data_voters) |node| {
+            const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(@intCast(node)));
             try Fixture.apply(&mounted, .{ .register_node = .{ .node_id = node, .role = "data" } });
             try Fixture.apply(&mounted, .{ .register_store = .{
                 .node_id = node,
                 .store_id = node + 100,
                 .reporter_incarnation = node,
                 .replica_root_incarnation = node + 200,
-                .replica_root_public_key = @splat(@intCast(node)),
+                .replica_root_public_key = pair.public_key.toBytes(),
                 .api_url = "http://data.local:10001",
                 .raft_url = "http://data.local:10000",
                 .group_statuses = &reports,
@@ -2325,8 +2326,28 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
         const assignment = try mounted.claimWork(0);
         placement_generation = assignment.generation;
         try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = assignment }));
-        try std.testing.expect((try store.quepaxaPlacementGenesis(temp, group, source)) != null);
+        const parent = (try store.quepaxaPlacementGenesis(temp, group, source)) orelse return error.MissingSplitSourcePlacement;
         for (&cluster.peers) |*peer| Fixture.advertise(peer, metadata.topology_protocol.consensus_proof_version);
+        try Fixture.apply(&mounted, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(temp, mounted.topologyActivation(metadata.topology_protocol.sql_binding_pq_version), .{}) });
+        // Zero or one pin cannot authorize a three-voter split. Neither
+        // rejection consumes a transition attempt or reserves a destination.
+        for (parent.value.members[0..2]) |member| {
+            const prior = try mounted.readCut();
+            try std.testing.expectError(error.SplitQuorumEnrollmentRequired, metadata.quepaxa_catalog_http.adminSource(&mounted).requestSplit(a, "docs", request));
+            try std.testing.expectEqualDeep(prior, try mounted.readCut());
+            try std.testing.expect((try store.nextActiveSplitTransition(temp, group, 0)) == null);
+            const signer: metadata.consensus_proof_fixture.State = .{
+                .root_incarnation = member.root_incarnation,
+                .public_key = member.root_public_key,
+                .seed = @splat(@intCast(member.node_id)),
+            };
+            for ([_]bool{ false, true }) |hybrid| {
+                const enrollment = try metadata.consensus_proof_fixture.enrollment(temp, incarnation, member.node_id, member.store_id, signer, hybrid);
+                try Fixture.apply(&mounted, .{ .apply_store_root_enrollment = enrollment });
+            }
+            try std.testing.expect(try store.consensusMemberPin(group, incarnation, member) != null);
+        }
+        try std.testing.expect(try store.consensusQuorumEnrolled(group, incarnation, parent.value.members));
         try metadata.quepaxa_catalog_http.adminSource(&mounted).requestSplit(a, "docs", request);
         record = (try store.nextActiveSplitTransition(temp, group, 0)).?;
         try std.testing.expectEqual(@as(u64, 1), record.attempt_epoch);

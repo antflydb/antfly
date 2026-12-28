@@ -385,7 +385,7 @@ def test_constraint_probe_honors_precommit_backoff_and_original_deadline(
 
     cluster = SimpleNamespace(
         data_api_urls=["http://fixture"],
-        assert_processes_alive=lambda: None,
+        assert_processes_alive=lambda *, offline_data: None,
         debug_logs=lambda: "fixture logs",
     )
 
@@ -420,8 +420,8 @@ def test_constraint_probe_does_not_replay_lost_responses(failure):
         data_api_urls = ("http://unused.invalid",)
 
         @staticmethod
-        def assert_processes_alive():
-            pass
+        def assert_processes_alive(*, offline_data):
+            assert not offline_data
 
         @staticmethod
         def debug_logs():

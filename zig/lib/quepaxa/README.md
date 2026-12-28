@@ -2344,6 +2344,11 @@ cannot release a newer attempt's fence.
 
 For a requested split, QuePaxa derives the default destination from the table,
 source, split key, and attempt. Retrying an active request reuses its assignment.
+Before reserving a destination, the catalog checks that a quorum of the
+source voters has enrolled its store roots. A missing quorum returns HTTP
+409 with a pre-proposal rejection. Enroll the current roots before requesting
+the split again. A lost reply requires checking the source group, table ID,
+split key and attempt epoch in the catalog.
 After rollback the next attempt gets a new group. A request that explicitly
 names a reserved group fails before proposal. The [catalog test](../../bench/consensus/metadata_replication_test.zig)
 checks these outcomes after reopening a surviving majority.
