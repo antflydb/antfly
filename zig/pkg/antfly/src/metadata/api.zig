@@ -36,169 +36,48 @@ pub const MetadataRaftVoterSetFingerprint = [table_manager.voter_set_fingerprint
 /// replaced metadata group from superseding current control-plane work.
 pub const CatalogMutationStamp = @import("antfly_local_sources").metadata_catalog_mutation_stamp.CatalogMutationStamp;
 
-pub const timeline_decoder_header = "X-Antfly-Statement-Timeline-Decoder";
-pub const statement_split_decoder_header = "X-Antfly-Statement-Split-Decoder-V5";
-pub const statement_parents_decoder_header = "X-Antfly-Statement-Split-Parents-V1";
-pub const mounted_split_decoder_header = "X-Antfly-Mounted-Split-Decoder-V2";
-pub const mounted_timeline_decoder_header = "X-Antfly-Mounted-Timeline-Decoder-V1";
-/// Enable only with prepare and activate decoders, snapshot support, and
-/// durable downgrade protection.
-// The dedicated live-voter test root exercises the decoder before
-// advertising it from any shipping binary.
-pub const timeline_decoder_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
+/// Version 1 covers timeline activation, complete split parents, and both
+/// Raft and mounted split formats. It never enables data-plane activation.
+pub const statement_decoder_header = "X-Antfly-Statement-Decoder";
+pub const statement_decoder_version = "1";
+pub const statement_decoder_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
     (@hasDecl(@import("root"), "statement_decoder") and @import("root").statement_decoder);
-// Older timeline-capable voters cannot decode split decisions.
-pub const statement_split_decoder_ready = timeline_decoder_ready;
-// Decoder support alone never enables the data-plane activation driver.
-pub const mounted_timeline_decoder_ready = statement_split_decoder_ready;
-pub const statement_parents_decoder_ready = mounted_timeline_decoder_ready;
 
-// SSF2 and SSD2 carry voter configurations and signed parent prefixes.
-// Decoder readiness never opens the split reservation gate.
-pub const mounted_split_decoder_ready = statement_parents_decoder_ready;
-
-pub fn observedMountedSplitDecoder(headers: anytype) bool {
-    return observedDecoder(headers, mounted_split_decoder_header);
-}
-
-pub fn observedStatementParentsDecoder(headers: anytype) bool {
-    return observedDecoder(headers, statement_parents_decoder_header);
-}
-
-pub fn observedMountedTimelineDecoder(headers: anytype) bool {
-    return observedDecoder(headers, mounted_timeline_decoder_header);
-}
-
-pub fn observedTimelineDecoder(headers: anytype) bool {
-    return observedDecoder(headers, timeline_decoder_header);
-}
-
-pub fn observedStatementSplitDecoder(headers: anytype) bool {
-    return observedDecoder(headers, statement_split_decoder_header);
-}
-
-fn observedDecoder(headers: anytype, name: []const u8) bool {
+pub fn observedStatementDecoder(headers: anytype) bool {
     var seen = false;
     for (headers) |header| {
-        if (!std.ascii.eqlIgnoreCase(header.name, name)) continue;
-        if (seen or !std.mem.eql(u8, header.value, "1")) return false;
+        if (!std.ascii.eqlIgnoreCase(header.name, statement_decoder_header)) continue;
+        if (seen or !std.mem.eql(u8, header.value, statement_decoder_version)) return false;
         seen = true;
     }
     return seen;
 }
 
-pub const StatementDecoders = struct {
-    timeline: bool = false,
-    split: bool = false,
-    mounted: bool = false,
-    parents: bool = false,
-    mounted_split: bool = false,
-
-    pub fn required(self: StatementDecoders) bool {
-        return self.timeline or self.split or self.mounted or self.parents or self.mounted_split;
+test "metadata table topology protocol requires one exact statement decoder vote" {
+    const H = struct { name: []const u8 = statement_decoder_header, value: []const u8 = "1" };
+    const vote = H{ .name = "x-antfly-statement-decoder" };
+    try std.testing.expect(observedStatementDecoder(&[_]H{vote}));
+    try std.testing.expect(!observedStatementDecoder(&[_]H{}));
+    try std.testing.expect(!observedStatementDecoder(&[_]H{ .{}, vote }));
+    for ([_][]const u8{ "", "0", "01", "2", "1, 1", "1 " }) |invalid| {
+        try std.testing.expect(!observedStatementDecoder(&[_]H{.{ .value = invalid }}));
+        try std.testing.expect(!observedStatementDecoder(&[_]H{ vote, .{ .value = invalid } }));
     }
-
-    pub fn accepts(self: StatementDecoders, status: TableTopologyProtocolStatus) bool {
-        const parents_required = self.parents or self.mounted_split;
-        const mounted_required = self.mounted or parents_required;
-        const split_required = self.split or mounted_required;
-        return (!(self.timeline or split_required) or status.statement_timeline_decoder) and
-            (!split_required or status.statement_split_decoder) and
-            (!mounted_required or status.mounted_timeline_decoder) and
-            (!parents_required or status.statement_parents_decoder) and
-            (!self.mounted_split or status.mounted_split_decoder);
-    }
-};
-
-test "metadata table topology protocol requires fresh mounted decoder evidence" {
-    const H = struct { name: []const u8 = mounted_timeline_decoder_header, value: []const u8 = "1" };
-    try std.testing.expect(!observedMountedTimelineDecoder(&[_]H{.{ .name = statement_split_decoder_header }}));
-    try std.testing.expect(!observedMountedTimelineDecoder(&[_]H{.{ .value = "0" }}));
-    try std.testing.expect(!observedMountedTimelineDecoder(&[_]H{ .{}, .{} }));
-    try std.testing.expect(observedMountedTimelineDecoder(&[_]H{.{ .name = "x-antfly-mounted-timeline-decoder-v1" }}));
-    const required = StatementDecoders{ .mounted = true };
-    try std.testing.expect(required.required());
-    var peer = TableTopologyProtocolStatus{ .metadata_group_id = 1, .table_topology_protocol_version = 65535, .mounted_timeline_decoder = true };
-    try std.testing.expect(!required.accepts(peer));
-    peer.statement_timeline_decoder = true;
-    try std.testing.expect(!required.accepts(peer));
-    peer.statement_split_decoder = true;
-    try std.testing.expect(required.accepts(peer));
-    const parents = StatementDecoders{ .parents = true };
-    try std.testing.expect(!parents.accepts(peer));
-    const P = struct { name: []const u8 = statement_parents_decoder_header, value: []const u8 = "1" };
-    try std.testing.expect(!observedStatementParentsDecoder(&[_]P{ .{}, .{} }));
-    peer.statement_parents_decoder = observedStatementParentsDecoder(&[_]P{.{}});
-    try std.testing.expect(parents.accepts(peer));
-
-    const mixed = StatementDecoders{ .mounted_split = true };
-    try std.testing.expect(mixed.required());
-    try std.testing.expect(!mixed.accepts(peer));
-    const S = struct { name: []const u8 = mounted_split_decoder_header, value: []const u8 = "1" };
-    try std.testing.expect(!observedMountedSplitDecoder(&[_]S{}));
-    try std.testing.expect(!observedMountedSplitDecoder(&[_]S{.{ .name = statement_parents_decoder_header }}));
-    try std.testing.expect(!observedMountedSplitDecoder(&[_]S{.{ .value = "01" }}));
-    try std.testing.expect(!observedMountedSplitDecoder(&[_]S{ .{}, .{} }));
-    try std.testing.expect(!observedMountedSplitDecoder(&[_]S{.{ .name = "x-antfly-mounted-split-decoder-v1" }}));
-    peer.mounted_split_decoder = observedMountedSplitDecoder(&[_]S{.{ .name = "x-antfly-mounted-split-decoder-v2" }});
-    try std.testing.expect(mixed.accepts(peer));
-    inline for (.{ "statement_timeline_decoder", "statement_split_decoder", "mounted_timeline_decoder", "statement_parents_decoder", "mounted_split_decoder" }) |field| {
-        var downgraded = peer;
-        @field(downgraded, field) = false;
-        try std.testing.expect(!mixed.accepts(downgraded));
-    }
-}
-
-test "metadata table topology protocol requires independent timeline proof on every member" {
-    const H = struct { name: []const u8 = timeline_decoder_header, value: []const u8 = "1" };
-    try std.testing.expect(!observedTimelineDecoder(&[_]H{}));
-    try std.testing.expect(!observedTimelineDecoder(&[_]H{.{ .name = statement_split_decoder_header }}));
-    try std.testing.expect(!observedTimelineDecoder(&[_]H{.{ .value = "10" }}));
-    try std.testing.expect(!observedTimelineDecoder(&[_]H{ .{}, .{} }));
-    try std.testing.expect(observedTimelineDecoder(&[_]H{.{ .name = "x-antfly-statement-timeline-decoder" }}));
-    const timeline = StatementDecoders{ .timeline = true };
-    try std.testing.expect(timeline.required());
-    var peer = TableTopologyProtocolStatus{ .metadata_group_id = 1, .table_topology_protocol_version = 65535 };
-    try std.testing.expect(!timeline.accepts(peer));
-    peer.statement_timeline_decoder = true;
-    try std.testing.expect(timeline.accepts(peer));
-}
-
-test "statement split decisions require both timeline and split capability on every voter" {
-    const H = struct { name: []const u8 = statement_split_decoder_header, value: []const u8 = "1" };
-    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{}));
-    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .name = timeline_decoder_header }}));
-    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .value = "10" }}));
-    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{ .{}, .{} }));
-    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .name = "x-antfly-statement-split-decoder" }}));
-    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .name = "x-antfly-statement-split-decoder-v2" }}));
-    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .name = "x-antfly-statement-split-decoder-v3" }}));
-    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .name = "x-antfly-statement-split-decoder-v4" }}));
-    try std.testing.expect(observedStatementSplitDecoder(&[_]H{.{ .name = "x-antfly-statement-split-decoder-v5" }}));
-    const split = StatementDecoders{ .split = true };
-    const timeline = StatementDecoders{ .timeline = true };
-    try std.testing.expect(split.required());
-    var peer = TableTopologyProtocolStatus{ .metadata_group_id = 1, .table_topology_protocol_version = 65535 };
-    try std.testing.expect(!split.accepts(peer));
-    peer.statement_split_decoder = true;
-    try std.testing.expect(!split.accepts(peer));
-    peer.statement_timeline_decoder = true;
-    try std.testing.expect(split.accepts(peer));
-    peer.statement_split_decoder = false;
-    try std.testing.expect(!split.accepts(peer));
-    try std.testing.expect(timeline.accepts(peer));
+    // Even the full set of former headers predates the unified contract.
+    try std.testing.expect(!observedStatementDecoder(&[_]H{
+        .{ .name = "X-Antfly-Statement-Timeline-Decoder" },
+        .{ .name = "X-Antfly-Statement-Split-Decoder-V5" },
+        .{ .name = "X-Antfly-Mounted-Timeline-Decoder-V1" },
+        .{ .name = "X-Antfly-Statement-Split-Parents-V1" },
+        .{ .name = "X-Antfly-Mounted-Split-Decoder-V2" },
+    }));
 }
 
 /// Allocation-free subset of `/status` used by rolling-upgrade admission
 /// probes. Keeping this separate from MetadataStatus avoids parsing and
 /// retaining unrelated status strings on every table DDL operation.
 pub const TableTopologyProtocolStatus = struct {
-    statement_timeline_decoder: bool = false,
-    statement_split_decoder: bool = false,
-    mounted_timeline_decoder: bool = false,
-    statement_parents_decoder: bool = false,
-    mounted_split_decoder: bool = false,
-
+    statement_decoder: bool = false,
     metadata_group_id: u64,
     table_topology_protocol_version: u16 = 0,
     metadata_incarnation: ?MetadataClusterIncarnation = null,

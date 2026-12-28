@@ -1327,7 +1327,7 @@ pub fn Group(comptime Peer: type) type {
         // work owner can recover with a quorum in the same configuration.
         fn mountedSplitActivation(self: *const Self) topology_protocol.Activation {
             var value = self.topologyActivation(topology_protocol.quepaxa_mounted_split_version);
-            value.statement_split_v5 = true;
+            value.statement_decoder_v1 = true;
             value.mounted_split_v1 = true;
             return value;
         }
@@ -1558,12 +1558,15 @@ pub fn Group(comptime Peer: type) type {
                 var parsed = try std.json.parseFromSlice(topology_protocol.Activation, self.peer.alloc, command.activate_topology_protocol, .{});
                 defer parsed.deinit();
                 const activation = parsed.value;
+                // Only mountedSplitActivation can certify statement support
+                // on this backend. Numeric activation cannot confer it.
+                if ((activation.statement_decoder_v1 or activation.mounted_split_v1) and
+                    !std.meta.eql(activation, self.mountedSplitActivation())) return error.WrongCatalogCut;
                 if (activation.version > table_topology_version) {
                     const decoder = catalogDecoderVersion(activation.version) orelse return error.ApplicationDecoderUnavailable;
                     if (prefix == null) return error.WrongCatalogCut;
                     if (activation.mounted_split_v1) {
-                        if (!std.meta.eql(activation, self.mountedSplitActivation()) or
-                            !try self.decoderCapabilityReady(mounted_split_decoder_key, activation.version)) return error.ApplicationDecoderUnavailable;
+                        if (!try self.decoderCapabilityReady(mounted_split_decoder_key, activation.version)) return error.ApplicationDecoderUnavailable;
                     } else if (!std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
                     if (std.mem.indexOfScalar(u16, &ProofPolicy.enrollment_versions, activation.version) != null) {
                         // No proposal has been encoded or dispatched. A failed

@@ -443,7 +443,7 @@ pub fn Server(comptime voters: usize) type {
                                 last_admission_error = err;
                             }
                         }
-                        if (comptime @import("api.zig").mounted_split_decoder_ready) {
+                        if (comptime @import("api.zig").statement_decoder_ready) {
                             const Owner = StatementOwner(@TypeOf(catalog.*));
                             const Service = @import("service.zig").MetadataHttpService;
                             var owner = Owner.forWork(catalog, work, self.service_auth.primary);

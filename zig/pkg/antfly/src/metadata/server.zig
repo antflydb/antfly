@@ -643,7 +643,7 @@ pub const MetadataServer = struct {
 
     // Reuse the supervisor shutdown domain, never its polling thread.
     fn schedulePreparedStatement(self: *MetadataServer) !void {
-        if (!@import("api.zig").timeline_decoder_ready or self.restore_supervisor_stop.load(.acquire)) return;
+        if (!@import("api.zig").statement_decoder_ready or self.restore_supervisor_stop.load(.acquire)) return;
         const runtime = self.svc.backend_runtime orelse return;
         if (runtime.durable_jobs.executesInline() or @import("antfly_platform").time.monotonicNs() < self.statement_pending_retry.load(.acquire) or
             self.statement_pending_busy.swap(true, .acq_rel)) return;
@@ -663,7 +663,7 @@ pub const MetadataServer = struct {
         // Standalone metadata owners have no local data replica. Use the
         // same recovery scans as co-located owners with remote delivery.
         const remote = service.MetadataHttpService.StatementInstaller{ .ptr = self.svc, .deliver = service.MetadataHttpService.deliverRemoteStatement };
-        if (@import("api.zig").statement_split_decoder_ready and self.statement_pending_after.siblingRecoveryDue(@import("antfly_platform").time.monotonicNs())) {
+        if (@import("api.zig").statement_decoder_ready and self.statement_pending_after.siblingRecoveryDue(@import("antfly_platform").time.monotonicNs())) {
             self.svc.resumeStatementParents(&self.statement_parent_after, null, remote, .fromAtomic(&self.restore_supervisor_stop)) catch |err|
                 std.log.warn("statement parent recovery deferred err={s}", .{@errorName(err)});
             if (self.restore_supervisor_stop.load(.acquire)) return;

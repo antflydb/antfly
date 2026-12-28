@@ -293,7 +293,7 @@ for required in \
     "metadata raft apply store statement frontier distinguishes a voter prefix from a Raft term" \
     "metadata raft apply store statement frontier binds mounted split copies and retirement to one prefix" \
     "metadata raft apply store statement frontier rebinds every owner against one challenge" \
-    "metadata raft apply store statement frontier mounted split requires named proof for the exact V5 roster" \
+    "metadata raft apply store statement frontier mounted split requires statement decoder proof for the exact roster" \
     "metadata raft apply store statement frontier preserves prefix replay without promoting a numeric upgrade" \
     "metadata raft apply store statement frontier requires the split publication on first public daughter snapshot" \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \

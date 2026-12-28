@@ -888,10 +888,10 @@ pub const Activation = struct {
     member_count: u32,
     membership_fingerprint: @import("reallocation_request.zig").MembershipFingerprint,
 
-    // Independent of the numeric protocol. Only an all-member V5
-    // observation may set this bit. Legacy snapshots carry no such proof.
-    statement_split_v5: bool = false,
-    // Numeric upgrades and V5-only rosters cannot authorize mounted splits.
+    // The complete statement decoder requires an all-member observation.
+    // Raft checks the versioned header and QuePaxa its own enrollment.
+    statement_decoder_v1: bool = false,
+    // Decoder support alone cannot authorize a mounted split.
     mounted_split_v1: bool = false,
 
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
@@ -900,8 +900,8 @@ pub const Activation = struct {
             try writer.objectField(key);
             try writer.write(@field(self, key));
         }
-        if (self.statement_split_v5) {
-            try writer.objectField("statement_split_v5");
+        if (self.statement_decoder_v1) {
+            try writer.objectField("statement_decoder_v1");
             try writer.write(true);
         }
         if (self.mounted_split_v1) {
@@ -912,7 +912,7 @@ pub const Activation = struct {
     }
 
     pub fn supportsMountedPrefix(self: @This()) bool {
-        return self.mounted_split_v1 and self.statement_split_v5 and self.version >= quepaxa_mounted_prefix_version;
+        return self.mounted_split_v1 and self.statement_decoder_v1 and self.version >= quepaxa_mounted_prefix_version;
     }
 
     pub fn supportsMountedSplit(self: @This()) bool {
@@ -924,23 +924,32 @@ pub const Activation = struct {
         // authorize the newer mounted reservation and publication formats.
         if (required.mounted_split_v1 and
             (!required.supportsMountedPrefix() or !self.supportsMountedPrefix())) return false;
-        return (!required.statement_split_v5 or self.statement_split_v5) and
+        return (!required.statement_decoder_v1 or self.statement_decoder_v1) and
             self.version >= required.version and self.member_count == required.member_count and
             std.meta.eql(self.incarnation, required.incarnation) and
             std.meta.eql(self.membership_fingerprint, required.membership_fingerprint);
     }
 };
 
-test "metadata raft apply store statement frontier mounted split requires named proof for the exact V5 roster" {
+test "metadata raft apply store statement frontier mounted split requires statement decoder proof for the exact roster" {
     const a = std.testing.allocator;
-    const v5 = Activation{
+    const statement = Activation{
         .version = quepaxa_mounted_split_version,
         .incarnation = "0123456789abcdef0123456789abcdef".*,
         .member_count = 3,
         .membership_fingerprint = @splat(7),
-        .statement_split_v5 = true,
+        .statement_decoder_v1 = true,
     };
-    var mounted = v5;
+    const old = try std.json.Stringify.valueAlloc(a, .{
+        .version = statement.version,
+        .incarnation = statement.incarnation,
+        .member_count = statement.member_count,
+        .membership_fingerprint = statement.membership_fingerprint,
+        .statement_split_v5 = true,
+    }, .{});
+    defer a.free(old);
+    try std.testing.expectError(error.InvalidProofActivation, decodeActivation(a, old));
+    var mounted = statement;
     mounted.mounted_split_v1 = true;
     var prefix_only = mounted;
     prefix_only.version = quepaxa_mounted_prefix_version;
@@ -952,13 +961,14 @@ test "metadata raft apply store statement frontier mounted split requires named 
     var malformed = prefix_only;
     malformed.version -= 1;
     try std.testing.expect(!mounted.satisfies(malformed));
-    for ([_]Activation{ v5, mounted }) |activation| {
+    for ([_]Activation{ statement, mounted }) |activation| {
         const bytes = try std.json.Stringify.valueAlloc(a, activation, .{});
         defer a.free(bytes);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "statement_decoder_v1") != null);
         try std.testing.expectEqual(activation.mounted_split_v1, std.mem.indexOf(u8, bytes, "mounted_split_v1") != null);
         const parsed = try std.json.parseFromSlice(Activation, a, bytes, .{});
         defer parsed.deinit();
-        try std.testing.expect(parsed.value.satisfies(v5));
+        try std.testing.expect(parsed.value.satisfies(statement));
         try std.testing.expectEqual(activation.mounted_split_v1, parsed.value.satisfies(mounted));
     }
     var other = mounted;
@@ -968,7 +978,7 @@ test "metadata raft apply store statement frontier mounted split requires named 
     other.incarnation[0] = 'a';
     try std.testing.expect(!other.satisfies(mounted));
     other = mounted;
-    other.statement_split_v5 = false;
+    other.statement_decoder_v1 = false;
     try std.testing.expect(!other.supportsMountedSplit());
     other = mounted;
     other.version = quepaxa_statement_parents_version;

@@ -19221,12 +19221,12 @@ test "metadata raft apply store statement frontier preserves prefix replay witho
         .version = topology_protocol.quepaxa_mounted_prefix_version,
         .member_count = 3,
         .membership_fingerprint = @splat(7),
-        .statement_split_v5 = true,
+        .statement_decoder_v1 = true,
         .mounted_split_v1 = true,
     };
     for (0..3) |step| {
         if (step == 1) {
-            old.statement_split_v5 = false;
+            old.statement_decoder_v1 = false;
             old.mounted_split_v1 = false;
         }
         if (step == 2) old.version = topology_protocol.quepaxa_mounted_split_version;
@@ -19235,7 +19235,7 @@ test "metadata raft apply store statement frontier preserves prefix replay witho
         try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = encoded });
         const observed = (try store.topologyActivation(group)).?;
         try std.testing.expectEqual(old.version, observed.version);
-        try std.testing.expect(observed.statement_split_v5);
+        try std.testing.expect(observed.statement_decoder_v1);
         try std.testing.expectEqual(step < 2, observed.supportsMountedPrefix());
         try std.testing.expect(!observed.supportsMountedSplit());
     }
@@ -19256,17 +19256,17 @@ test "metadata raft apply store statement frontier retains split capability on d
     try std.testing.expectError(error.InvalidTableTransitionFence, stale.requiresMountedSplitDecoder(a));
     try store.applyStandaloneCommand(group, stale);
     try std.testing.expect((try store.statementProtocol(group, .{})).format != .mounted_split);
-    var activation = topology_protocol.Activation{ .incarnation = incarnation, .version = topology_protocol.current_version, .member_count = 3, .membership_fingerprint = @splat(7), .statement_split_v5 = true };
+    var activation = topology_protocol.Activation{ .incarnation = incarnation, .version = topology_protocol.current_version, .member_count = 3, .membership_fingerprint = @splat(7), .statement_decoder_v1 = true };
     // Save a valid numeric-only cut for the very same voter set.
     var numeric = activation;
-    numeric.statement_split_v5 = false;
+    numeric.statement_decoder_v1 = false;
     const legacy = try std.json.Stringify.valueAlloc(a, numeric, .{});
     defer a.free(legacy);
     try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = legacy });
     const snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(snapshot);
     for (0..3) |i| {
-        activation.statement_split_v5 = i == 0;
+        activation.statement_decoder_v1 = i == 0;
         activation.mounted_split_v1 = i == 0;
         if (i == 2) activation.membership_fingerprint[0] ^= 1;
         const encoded = try std.json.Stringify.valueAlloc(a, activation, .{});
@@ -19276,7 +19276,7 @@ test "metadata raft apply store statement frontier retains split capability on d
             try std.testing.expectError(error.InvalidMetadataSnapshot, ApplyStore.installSnapshotFromRaft(&store, a, group, 10, snapshot));
         }
         const actual = (try store.topologyActivation(group)).?;
-        try std.testing.expectEqual(i != 2, actual.statement_split_v5);
+        try std.testing.expectEqual(i != 2, actual.statement_decoder_v1);
         try std.testing.expectEqual(i != 2, actual.supportsMountedSplit());
     }
     var txn = try store.store.beginWriteTxn();
@@ -19476,7 +19476,7 @@ fn checkStatementColdOpen(marked: bool) !void {
     try std.testing.expectEqualDeep(incarnation, observed.incarnation.?);
     try std.testing.expectEqual(.timeline, observed.format);
     var gate = FrontierAdmission{};
-    if (@import("../api.zig").timeline_decoder_ready) _ = try gate.bind(&replica, group);
+    if (@import("../api.zig").statement_decoder_ready) _ = try gate.bind(&replica, group);
     try std.testing.expect(try replica.statementBase(group, incarnation, 9, &.{ 301, 302 }, &ranges, .{}) != null);
     var active_table = table;
     const migration = statement_activation;
@@ -19508,7 +19508,7 @@ fn checkStatementColdOpen(marked: bool) !void {
     try std.testing.expect(try replica.statementBase(group, incarnation, 9, &.{ 301, 302 }, &ranges, .{}) == null);
     const prepared_status = try replica.statementProtocol(group, .{});
     try std.testing.expect(prepared_status.format != .none);
-    if (!@import("../api.zig").timeline_decoder_ready) {
+    if (!@import("../api.zig").statement_decoder_ready) {
         try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, gate.bind(&replica, group));
         var cold_gate = FrontierAdmission{};
         try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, cold_gate.bind(&replica, group));
@@ -52064,7 +52064,7 @@ pub const ApplyStore = struct {
             if (try stagingGet(&read_txn, capability_key)) |raw| {
                 var prior = try std.json.parseFromSlice(topology_protocol.Activation, alloc, raw, .{});
                 defer prior.deinit();
-                if (prior.value.statement_split_v5) {
+                if (prior.value.statement_decoder_v1) {
                     const current = incoming_activation orelse return error.InvalidMetadataSnapshot;
                     if (std.meta.eql(current.incarnation, prior.value.incarnation) and current.member_count == prior.value.member_count and
                         std.meta.eql(current.membership_fingerprint, prior.value.membership_fingerprint) and !current.satisfies(prior.value))
@@ -55287,13 +55287,13 @@ pub const ApplyStore = struct {
                         if (current.value.version >= topology_protocol.entry_catalog_revision_version) enable_entry_revisions = false;
                         // Preserve named support on delayed numeric proposals
                         // for this voter set, never across a roster change.
-                        if (current.value.statement_split_v5 and activation.satisfies(.{
+                        if (current.value.statement_decoder_v1 and activation.satisfies(.{
                             .version = current.value.version,
                             .incarnation = current.value.incarnation,
                             .member_count = current.value.member_count,
                             .membership_fingerprint = current.value.membership_fingerprint,
                         })) {
-                            activation.statement_split_v5 = true;
+                            activation.statement_decoder_v1 = true;
                             // Numeric refreshes may carry forward a named proof
                             // within its format, never promote an old prefix.
                             activation.mounted_split_v1 = activation.mounted_split_v1 or current.value.supportsMountedSplit() or
@@ -55310,7 +55310,7 @@ pub const ApplyStore = struct {
                     const state = try relation_reconciliation.State.decode(job_bytes);
                     if (state.coverage == .constraint_names and activation.version < topology_protocol.constraint_occupancy_version) return;
                 }
-                if (activation.statement_split_v5 != parsed.value.statement_split_v5 or activation.mounted_split_v1 != parsed.value.mounted_split_v1) {
+                if (activation.statement_decoder_v1 != parsed.value.statement_decoder_v1 or activation.mounted_split_v1 != parsed.value.mounted_split_v1) {
                     const merged = try std.json.Stringify.valueAlloc(self.alloc, activation, .{});
                     defer self.alloc.free(merged);
                     try txn.put(try topologyActivationKeyForGroup(&key_buf, group_id), merged);
@@ -72027,7 +72027,7 @@ pub const FrontierAdmission = struct {
         // projection itself is served by an independent storage owner.
         const status = try store.statementProtocol(group, .{});
         const api = @import("../api.zig");
-        if (status.format != .none and !api.timeline_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
+        if (status.format != .none and !api.statement_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
         self.recordProtocol(status);
         self.group_id = group;
         return .{ .ptr = self, .check = checkStatementFrontierAppend };
@@ -76027,7 +76027,7 @@ test "native Raft return cutover atomically replaces placement and survives a sn
             .incarnation = incarnation,
             .member_count = 3,
             .membership_fingerprint = @splat(7),
-            .statement_split_v5 = true,
+            .statement_decoder_v1 = true,
         };
         try txn.put(try ApplyStore.topologyActivationKeyForGroup(&key, metadata_group), try std.json.Stringify.valueAlloc(tmp_alloc, capability, .{}));
         try std.testing.expect(!try store.splitParentsSupportedTxn(&txn, metadata_group, &.{group}, .{}));

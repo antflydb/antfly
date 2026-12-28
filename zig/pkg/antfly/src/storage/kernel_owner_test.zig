@@ -7314,7 +7314,7 @@ test "selected owner readiness compiled timeline preparation survives store repl
     defer a.free(bytes);
     var reopened = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path });
     defer reopened.deinit();
-    if (@import("../metadata/api.zig").timeline_decoder_ready) {
+    if (@import("../metadata/api.zig").statement_decoder_ready) {
         const admission = (try reopened.snapshotBuilder().proposalAdmission(group)).?;
         try std.testing.expect(admission.ptr == @as(*anyopaque, @ptrCast(&reopened.frontier_admission)));
         try std.testing.expect(reopened.frontier_admission.activated.load(.acquire));

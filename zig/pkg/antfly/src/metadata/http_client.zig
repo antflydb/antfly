@@ -2854,11 +2854,8 @@ pub const MetadataHttpClient = struct {
         // released, including parser-owned storage for escaped JSON strings.
         if (T == metadata_api.TableTopologyProtocolStatus) {
             var status = parsed.value;
-            status.statement_timeline_decoder = metadata_api.observedTimelineDecoder(resp.headers);
-            status.statement_split_decoder = status.statement_timeline_decoder and metadata_api.observedStatementSplitDecoder(resp.headers);
-            status.mounted_timeline_decoder = status.statement_split_decoder and metadata_api.observedMountedTimelineDecoder(resp.headers);
-            status.statement_parents_decoder = status.mounted_timeline_decoder and metadata_api.observedStatementParentsDecoder(resp.headers);
-            status.mounted_split_decoder = status.statement_parents_decoder and metadata_api.observedMountedSplitDecoder(resp.headers);
+            // Only the response header can supply the peer's vote.
+            status.statement_decoder = metadata_api.observedStatementDecoder(resp.headers);
             return status;
         }
         if (T == metadata_api.MetadataStatus)
@@ -7114,6 +7111,22 @@ test "system catalog initial FK retirement page requires a store-bound transport
     const call: @import("../system_catalog/server_call.zig").Call = .{ .fk_initial_retirement_page = .{ .store_id = 13, .limit = 1 } };
     try std.testing.expectError(error.InitialFkRetirementNotActivated, client.readSystemCatalog("http://metadata.invalid", call, 25, null));
     try std.testing.expectEqual(@as(usize, 0), executor.calls);
+}
+
+test "metadata table topology protocol requires a statement header even if the body claims support" {
+    const Executor = struct {
+        fn execute(_: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            try std.testing.expect(std.mem.endsWith(u8, request.uri, routes.Routes.status));
+            return .{ .status = 200, .body = try alloc.dupe(u8,
+                \\{"metadata_group_id":9,"table_topology_protocol_version":65535,"statement_decoder":true}
+            ) };
+        }
+    };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(std.testing.allocator, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    const peer = try client.fetchTableTopologyProtocolStatusWithBudget("http://metadata.invalid", .{ .deadline_ns = platform_time.monotonicNs() + std.time.ns_per_s });
+    try std.testing.expectEqual(65535, peer.table_topology_protocol_version);
+    try std.testing.expect(!peer.statement_decoder);
 }
 
 test "metadata mutation topology avoids diagnostics and owns parsed roles across compatibility fallback" {
