@@ -3410,3 +3410,41 @@ resident vector cases passed on `16f4e28430b5` with three voters and
 encrypted APFS in 164.71 seconds. A separate four-case run stopped during
 data setup for the five-voter Raft relational merge. The writer reported
 an uncertain transaction and the runner withheld a passing report.
+
+### December 28 UTC grant withdrawal and storage credentials
+
+The [stored credential reader](../../zig/pkg/antfly-embedded/src/common/secret_record.zig)
+at `17cbbb32c5` read an independently generated Go AFSE v1 fixture.
+New records use AES-256-GCM. The XChaCha20-Poly1305 reader is confined
+to the released credential format. On macOS arm64 the stripped Debug
+secrets, managed SQL and metadata proof policy targets finished 112 of
+112 build steps. Their six suites passed 149 tests without skips or leaks.
+
+At `f482c4f051` each retained artifact dependency must supply its own
+source row for a row-filtered read. At `b11e7a00bd` inference rechecks
+the table grant for each attempt, buffered delivery and stream callback.
+Three selected inference gateway tests passed in 40 of 40 build steps.
+The fixtures include an in-process image batch, a withdrawn grant, a new
+grant and checks during stream start, write and close.
+
+The [retirement checks](../../scripts/verify_key_retirement_evidence.py)
+at `8f77b494d0` preserve an independently pinned cloud dependency if a
+recovery observation is withdrawn. The four GCS retirement, key evidence,
+AWS storage and GCS recovery suites passed 2,458 tests and 323 subtests
+in 428.07 seconds using fixture providers, CLI `d2abce32926e` and native
+library `2abe8d0851a4`. The withdrawal case rechecked the affected copy
+and held retirement.
+
+### December 28 UTC S3 transport on loopback
+
+The [local S3 drill](../../zig/e2e/antfly/test_local_s3_transport.py)
+at `7ee432f62c` passed in 86.34 seconds. CLI `16f4e28430b5` sent 24 GET,
+25 HEAD and 4 PUT requests to the local Go proxy `de0bc026efea` over
+TLS 1.3 with `SecP384r1MLKEM1024` and `TLS_AES_128_GCM_SHA256`.
+With the ML-DSA-87 leaf, both CurveP384 and X25519MLKEM768 were refused
+at group selection. With the required group, the ECDSA-P384 leaf was
+refused at signature selection. The runner and transport suites passed
+1,132 tests in 27.01 seconds.
+
+The measured connection ends at the proxy. Its local MinIO backend uses
+HTTP. No AWS deployment, hosted storage or Colony endpoint participated.
