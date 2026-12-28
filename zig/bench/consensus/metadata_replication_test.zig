@@ -3866,7 +3866,7 @@ test "QuePaxa HTTP restore rebuilds a dequeued job after same-generation suspens
     var api = Api{ .jobs = restore.Store.initWithIo(a, std.testing.io) };
     defer api.jobs.deinit();
     try api.jobs.attachReplicated(worker.Store(Catalog).persistence(&mounted));
-    var dispatch: worker.Dispatch = .{};
+    var dispatch: antfly.metadata.restore_dispatch.Dispatch = .{};
     try dispatch.prepare(&api, token);
     _ = try api.jobs.start(tmp, .{
         .scope = .cluster,
