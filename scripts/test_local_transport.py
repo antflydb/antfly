@@ -28,6 +28,7 @@ import pytest
 
 from recovery import local_transport as local
 from recovery import loopback_s3
+from recovery.evidence import canonical_json_sha256
 
 
 NATIVE_CASES = {
@@ -214,9 +215,10 @@ def restore_evidence(name):
     nodes = [4, 5, 6, 7, 8] if "five_voter" in name else [4, 5, 6]
     spread = "shard_roster" in name
     assignments = []
-    if "quorum_loss" in name or "superseded" in name:
+    takeover = "superseded" in name or name == local.RESTORE_DRAIN_CASE
+    if "quorum_loss" in name or takeover:
         assignments.append([3, 18, 7])
-    if "superseded" in name:
+    if takeover:
         assignments.append([1, 19, 8])
     placements = [
         [group, node + shift if spread else node]
@@ -233,18 +235,50 @@ def restore_evidence(name):
     }
 
 
+def successor_evidence(restore):
+    quorum = dict(
+        voters=[8, 9],
+        row_count=4,
+        rows_sha256="c" * 64,
+        replay_status=201,
+        replay_sha256="a" * 64,
+    )
+    return dict(
+        restore_sha256=canonical_json_sha256(restore),
+        placements=[
+            [[group, node] for group in (12, 24, 99) for node in voters]
+            for voters in ((4, 5, 7), (4, 7, 8), (7, 8, 9))
+        ],
+        receipt_sha256="a" * 64,
+        stopped=[7, 8, 9],
+        conflict_status=409,
+        live=quorum,
+        cold=quorum.copy(),
+        post_write=dict(voters=[8, 9], row_count=5, rows_sha256="d" * 64),
+    )
+
+
 def results(path, names, *, volume=False):
     suite = ET.Element("testsuite")
     for name in names:
         module, test = name.split(".py::")
         case = ET.SubElement(suite, "testcase", classname=module, name=test)
-        if name in local.RESTORE_CASES:
+        if name in local.RESTORE_CASES or name == local.RESTORE_DRAIN_CASE:
+            props = ET.SubElement(case, "properties")
+            restore = restore_evidence(name)
             ET.SubElement(
-                ET.SubElement(case, "properties"),
+                props,
                 "property",
                 name="quepaxa_restore",
-                value=json.dumps(restore_evidence(name)),
+                value=json.dumps(restore),
             )
+            if name == local.RESTORE_DRAIN_CASE:
+                ET.SubElement(
+                    props,
+                    "property",
+                    name="quepaxa_restore_successors",
+                    value=json.dumps(successor_evidence(restore)),
+                )
         if name in local.SECONDARY_CASES:
             backend, voters, profile = local.SECONDARY_CASES[name]
             ET.SubElement(
@@ -650,7 +684,7 @@ def test_relay_requires_paired_sessions(tmp_path, channel, change):
         local.verify_results(path, matrix)
 
 
-def collected_cases(module, *selectors):
+def collected_ids(*selectors):
     # Catch missing or renamed evidence before starting any voter. The
     # recovery CI environment does not install the E2E xdist scheduler.
     result = subprocess.run(
@@ -667,7 +701,6 @@ def collected_cases(module, *selectors):
             "no:cacheprovider",
             "-p",
             "no:e2e_scheduler",
-            module,
             *selectors,
         ],
         cwd=local.E2E,
@@ -676,9 +709,26 @@ def collected_cases(module, *selectors):
         text=True,
     )
     assert result.returncode == 0, result.stdout
-    return sorted(
-        line for line in result.stdout.splitlines() if line.startswith(module + "::")
-    )
+    return sorted(line for line in result.stdout.splitlines() if ".py::" in line)
+
+
+def collected_cases(module, *selectors):
+    return [
+        case
+        for case in collected_ids(module, *selectors)
+        if case.startswith(module + "::")
+    ]
+
+
+def test_replica_inventory_matches_pytest_collection():
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    selectors = [
+        f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
+    ]
+    cases = collected_ids(*selectors)
+    assert len(cases) == 69
+    assert cases == sorted(local.expected_cases(matrix))
+    assert local.RESTORE_DRAIN_CASE in cases
 
 
 @pytest.mark.parametrize("focus,backend", local.DERIVED_BACKENDS.items())
@@ -814,6 +864,105 @@ def test_quepaxa_restore_requires_current_worker_and_cold_roster(tmp_path, chang
     else:
         raise AssertionError(change)
     prop.set("value", json.dumps(data))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="QuePaxa restore"):
+        local.verify_results(path, matrix, selection=[name])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        "missing_restore",
+        "missing",
+        "duplicate",
+        "misplaced",
+        "different_attempt",
+        "skipped_drain",
+        "unscanned_successor",
+        "stale_placement",
+        "foreign_group",
+        "lost_voter",
+        "reused_voter",
+        "wrong_quorum",
+        "cold_count",
+        "cold_rows",
+        "unchanged_rows",
+        "empty_digest",
+        "live_replay",
+        "cold_replay",
+        "conflict",
+        "missing_write",
+        "write_quorum",
+        "write_rows",
+        "extra",
+    ],
+)
+def test_quepaxa_restore_requires_disjoint_cold_successors(tmp_path, change):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    name = local.RESTORE_DRAIN_CASE
+    suite = results(path, [name], volume=True)
+    props = suite.find("./testcase/properties")
+    source = props.find("property[@name='quepaxa_restore']")
+    prop = props.find("property[@name='quepaxa_restore_successors']")
+    restore = json.loads(source.get("value"))
+    row = json.loads(prop.get("value"))
+    if change is None:
+        passed, result = local.verify_results(path, matrix, selection=[name])
+        assert passed == [name]
+        assert result["quepaxa_restore"] == {name: dict(restore, successors=row)}
+        return
+    if change == "missing_restore":
+        props.remove(source)
+    elif change == "missing":
+        props.remove(prop)
+    elif change == "duplicate":
+        props.append(prop)
+    elif change == "misplaced":
+        suite.append(prop)
+    elif change == "different_attempt":
+        source.set("value", json.dumps(dict(restore, terminal_attempt=10)))
+    elif change == "skipped_drain":
+        row["placements"].pop(1)
+    elif change == "unscanned_successor":
+        row["stopped"].remove(7)
+    elif change == "stale_placement":
+        row["placements"][-1][0][1] = 4
+    elif change == "foreign_group":
+        row["placements"][0][0][0] = 9
+    elif change == "lost_voter":
+        row["live"]["voters"].pop()
+    elif change == "reused_voter":
+        row["cold"]["voters"] = [8, 8]
+    elif change == "wrong_quorum":
+        row["cold"]["voters"] = [7, 9]
+    elif change == "cold_count":
+        row["cold"]["row_count"] = 4.0
+    elif change == "cold_rows":
+        row["cold"]["rows_sha256"] = "e" * 64
+    elif change == "unchanged_rows":
+        row["live"]["rows_sha256"] = row["cold"]["rows_sha256"] = restore["rows"][0]
+    elif change == "empty_digest":
+        row["receipt_sha256"] = row["live"]["replay_sha256"] = row["cold"][
+            "replay_sha256"
+        ] = "0" * 64
+    elif change == "live_replay":
+        row["live"]["replay_status"] = 202
+    elif change == "cold_replay":
+        row["cold"]["replay_sha256"] = "e" * 64
+    elif change == "conflict":
+        row["conflict_status"] = 201
+    elif change == "missing_write":
+        del row["post_write"]
+    elif change == "write_quorum":
+        row["post_write"]["voters"] = [6, 9]
+    elif change == "write_rows":
+        row["post_write"]["rows_sha256"] = row["cold"]["rows_sha256"]
+    else:
+        assert change == "extra"
+        row["unexpected"] = True
+    prop.set("value", json.dumps(row))
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="QuePaxa restore"):
         local.verify_results(path, matrix, selection=[name])
@@ -1480,7 +1629,7 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-derived-grants", 27, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
-        ("encrypted-replica-recovery", 68, {"antfly"}),
+        ("encrypted-replica-recovery", 69, {"antfly"}),
         ("encrypted-secondary-index-recovery", 32, {"antfly"}),
         ("encrypted-quepaxa-restore", 4, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
@@ -1854,6 +2003,12 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     if focus == local.REPLICA_FOCUS:
         assert report["mixed_index_recovery"] == {
             name: mixed_index_evidence(name) for name in local.MIXED_INDEX_CASES
+        }
+        restore = restore_evidence(local.RESTORE_DRAIN_CASE)
+        assert report["quepaxa_restore"] == {
+            local.RESTORE_DRAIN_CASE: dict(
+                restore, successors=successor_evidence(restore)
+            )
         }
     else:
         assert "mixed_index_recovery" not in report
@@ -2520,6 +2675,26 @@ def test_quepaxa_detached_abort_and_rollback_deadlines(tmp_path, focus, overrun_
         local.verify_results(path, matrix)
 
 
+@pytest.mark.parametrize("focus", [local.SESSION_FOCUS, local.CONTINUITY_FOCUS])
+@pytest.mark.parametrize("overrun_ns", [0, 1])
+def test_quepaxa_second_admission_has_its_own_deadline(tmp_path, focus, overrun_ns):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[focus]
+    name = next(case for case in local.expected_cases(matrix) if "quepaxa" in case)
+    suite = results(path, [name], volume=True)
+    props = suite.find("./testcase/properties")
+    start = props.find("property[@name='session_expiry_second_poll_start_ns']")
+    admitted = props.find("property[@name='session_expiry_fresh_admitted_ns']")
+    # Keep the first admission unchanged and measure from the new poll.
+    admitted.set("value", str(int(start.get("value")) + 90_000_000_000 + overrun_ns))
+    ET.ElementTree(suite).write(path)
+    if overrun_ns:
+        with pytest.raises(ValueError, match="session expiry rollback interval"):
+            local.verify_results(path, matrix, selection=[name])
+    else:
+        local.verify_results(path, matrix, selection=[name])
+
+
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
 def test_chained_replacement_requires_both_index_layouts(tmp_path, backend):
     path = tmp_path / "report.xml"
@@ -2695,6 +2870,33 @@ def test_mixed_recovery_reconciles_placement_and_ownership(tmp_path, change):
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="mixed index recovery"):
         local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "expected,observed",
+    [("quepaxa", "quepaxa-atomic"), ("quepaxa-atomic", "quepaxa")],
+)
+@pytest.mark.parametrize("stage", ["entire", "quorum"])
+def test_quepaxa_merge_requires_the_same_outcome_after_rejoin(
+    tmp_path, expected, observed, stage
+):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    name = f"{local.MIXED_MERGE}[{expected}]"
+    suite = results(path, [name], volume=True)
+    prop = suite.find("./testcase/properties/property[@name='mixed_index_recovery']")
+    other = mixed_index_evidence(f"{local.MIXED_MERGE}[{observed}]")
+    # Retain the right case label. A rollback keeps three groups while a
+    # cutover moves both indexes to the receiver before the stale voter returns.
+    row = json.loads(prop.get("value"))
+    if stage == "quorum":
+        row["quorums"] = other["quorums"]
+    else:
+        row = dict(other, case=row["case"])
+    prop.set("value", json.dumps(row))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="mixed index recovery"):
+        local.verify_results(path, matrix, selection=[name])
 
 
 def test_guarded_quepaxa_merge_cannot_be_replaced_by_rollback(tmp_path):
@@ -3137,10 +3339,22 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
             [403, 401],
         ),
         (
+            local.RAFT_DERIVED_FOCUS,
+            "shuffle_join_rechecks_right_row_grants[encrypted-raft]",
+            "shuffle-generation",
+            [403, 200, 200, 200],
+        ),
+        (
             local.QUEPAXA_DERIVED_FOCUS,
             "shuffle_join_rechecks_right_row_grants[encrypted-quepaxa]",
             "shuffle-regrant",
             [403],
+        ),
+        (
+            local.QUEPAXA_DERIVED_FOCUS,
+            "shuffle_join_rechecks_right_row_grants[encrypted-quepaxa]",
+            "shuffle-generation",
+            [403, 200, 200, 200],
         ),
         (
             local.QUEPAXA_DERIVED_FOCUS,
@@ -3255,6 +3469,7 @@ def test_query_revocation_evidence(tmp_path, focus, scenario, step, statuses):
         "unknown",
         "missing-value",
         "unblocked-left",
+        "unblocked-generation",
         "403",
         "200:401",
         "403:403",
@@ -3283,6 +3498,9 @@ def test_query_revocation_binds_retry_to_request(tmp_path, change):
     elif change == "unblocked-left":
         left = props.find("property[@name='query_revocation.shuffle-left']")
         left.set("value", f"{test}:200:200:200")
+    elif change == "unblocked-generation":
+        generation = props.find("property[@name='query_revocation.shuffle-generation']")
+        generation.set("value", f"{test}:200:200:200:200")
     else:
         marker.set("value", f"{test}:{change}")
     ET.ElementTree(suite).write(path)

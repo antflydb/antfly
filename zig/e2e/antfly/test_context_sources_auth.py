@@ -5594,7 +5594,10 @@ def _retrieval_ingress(api):
     "derived_artifact_auth_api", ["encrypted-raft", "encrypted-quepaxa"], indirect=True
 )
 def test_shuffle_join_rechecks_right_row_grants(
-    derived_artifact_auth_api: AuthApi, inference_reranker_server, request
+    derived_artifact_auth_api: AuthApi,
+    inference_reranker_server,
+    echo_generator,  # noqa: F811 - imported pytest fixture
+    request,
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -5667,14 +5670,21 @@ def test_shuffle_join_rechecks_right_row_grants(
         assert attempts and all(
             isinstance(item["worker_group_id"], int) for item in attempts
         )
-        expected = {
+        hits = response["hits"]["hits"]
+        assert len(hits) == int(profile["rows_matched"])
+        check_hits(result, hits, tier, lane)
+
+    def expected_join(tier, lane=None):
+        return {
             key: (customer["tier"], customer["title"])
             for key, customer in joined.items()
             if (tier is None or customer["tier"] == tier)
             and (lane is None or orders[key]["lane"] == lane)
         }
-        hits = response["hits"]["hits"]
-        assert len(hits) == len(expected) == int(profile["rows_matched"])
+
+    def check_hits(result, hits, tier, lane=None):
+        expected = expected_join(tier, lane)
+        assert len(hits) == len(expected)
         assert {
             hit["_id"]: (
                 hit["_source"]["join_customers.tier"],
@@ -5794,6 +5804,73 @@ def test_shuffle_join_rechecks_right_row_grants(
     _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
     ingress.put(policy, {"term": {"tier": "silver"}})
     check_isolation("silver")
+
+    # The model sees a title projected from the right side. Change only
+    # that side's filter before its reply, leaving both read grants intact.
+    _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
+
+    def joined_answer(tier, *, replace=None, stream=False):
+        answer = secrets.token_hex(24)
+        prompts = []
+
+        def reply(payload):
+            prompt = json.dumps(payload["messages"])
+            prompts.append(
+                {c["tier"] for c in customers.values() if c["title"] in prompt}
+            )
+            if replace is not None:
+                ingress.put(policy, {"term": {"tier": replace}})
+            return json.dumps(
+                {
+                    "choices": [{"message": {"role": "assistant", "content": answer}}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                }
+            ).encode()
+
+        echo_generator.reply = reply
+        result = requests.post(
+            ingress.url + "/agents/retrieval",
+            headers={"Authorization": f"Bearer {token['encoded']}"},
+            json={
+                "query": "find shipment titles",
+                "stream": stream,
+                "generator": {
+                    "provider": "openai",
+                    "model": "gpt-4.1",
+                    "url": echo_generator.url,
+                    "api_key": "fixture-key",
+                },
+                "steps": {"generation": {}},
+                "queries": [{"table": "join_orders", **query}],
+            },
+            timeout=30,
+        )
+        assert prompts == [{tier}] and not echo_generator.errors, result.status_code
+        if replace is None:
+            assert result.status_code == 200
+            page = result.json()
+            assert page["generation"] == answer
+            check_hits(result, page["hits"], tier)
+        elif stream:
+            # Only the previously admitted hits may precede the terminal
+            # refusal. No generated text or newly visible row may follow.
+            _assert_revoked_stream(result, expected_join(tier))
+            assert answer not in result.text
+            for customer in customers.values():
+                if customer["tier"] != tier:
+                    assert customer["title"] not in result.text
+        else:
+            _assert_query_withheld(result, (*private, answer))
+        return result
+
+    withheld = joined_answer("silver", replace="gold")
+    fresh = joined_answer("gold")
+    interrupted = joined_answer("gold", replace="silver", stream=True)
+    recovered = joined_answer("silver")
+    _record_revocation(
+        request, "shuffle-generation", withheld, fresh, interrupted, recovered
+    )
+
     # Keep the reader's grants and right-hand filter unchanged. Withdrawing
     # only the credential must also withhold the already-buffered first line.
     _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)

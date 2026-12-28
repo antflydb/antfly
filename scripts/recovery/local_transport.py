@@ -30,7 +30,7 @@ from pathlib import Path
 
 from . import loopback_s3
 from .authority import digest_pinned, pin_file
-from .evidence import file_generation, unique_fields
+from .evidence import canonical_json_sha256, file_generation, unique_fields
 from .key_dependency import valid_nonempty_pin
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -104,8 +104,9 @@ SNAPSHOT_FOCUS = "managed-snapshot-tls"
 RESTORE_FOCUS = "encrypted-quepaxa-restore"
 # Number of data voters, replicas per group and assigned workers witnessed
 # during the interruption. A suspended quorum retains its original worker.
+TAKEOVER_PROFILE = (3, 3, 2)
 RESTORE_PROFILES = {
-    "test_encrypted_quepaxa_restore_rejects_superseded_worker": (3, 3, 2),
+    "test_encrypted_quepaxa_restore_rejects_superseded_worker": TAKEOVER_PROFILE,
     "test_encrypted_quepaxa_restore_resumes_after_same_generation_quorum_loss": (
         3,
         3,
@@ -143,6 +144,8 @@ DISCONNECT_CASES = {
     for backend in ("raft", "quepaxa")
 }
 REPLICA_FOCUS = "encrypted-replica-recovery"
+RESTORE_DRAIN = "test_quepaxa_drain_after_encrypted_restore_takeover"
+RESTORE_DRAIN_CASE = f"test_backup_restore.py::{RESTORE_DRAIN}[quepaxa]"
 SECONDARY_FOCUS = "encrypted-secondary-index-recovery"
 # A mounted Raft volume, a protected directory and a protected transfer
 # exercise different boundaries. Bind each case to its actual owner roster.
@@ -693,6 +696,7 @@ FOCUSED = {
         },
         "test_backup_restore": {
             "test_encrypted_quepaxa_metadata_sessions": (None,),
+            RESTORE_DRAIN: ("quepaxa",),
             **SESSION_CASES,
             "test_encrypted_raft_rolling_catalog_rotation": (None,),
             "test_encrypted_quepaxa_rolling_catalog_rotation": (None,),
@@ -1333,6 +1337,9 @@ def query_revocation_steps(test):
             # The withheld join precedes fresh reads of the narrowed and
             # restored row sets under the same credential.
             "shuffle-left": ("403:200:200",),
+            # Denied JSON, fresh narrowed page, interrupted SSE and restored
+            # page. The client verifies the terminal error after SSE opens.
+            "shuffle-generation": ("403:200:200:200",),
             "shuffle-regrant": denied,
             "shuffle-key": withdrawn,
         }
@@ -1662,6 +1669,55 @@ def quepaxa_restore(case, profile, unmatched):
     return report
 
 
+def quepaxa_successors(case, restore, unmatched):
+    """Bind the cold successor pair and both replays to this restore handoff."""
+    error = "invalid QuePaxa restore successor evidence"
+    props = case.findall("./properties/property[@name='quepaxa_restore_successors']")
+    if len(props) != 1:
+        raise ValueError(error)
+    try:
+        report = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
+        receipt = report["receipt_sha256"]
+        updated = report["live"]["rows_sha256"]
+        written = report["post_write"]["rows_sha256"]
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise ValueError(error) from exc
+
+    # The replay key adds one row to the restored three. Replaying it
+    # cannot undo the later update. Only the final new write adds a fifth.
+    pins = [restore["rows"][0], receipt, updated, written]
+    if not all(map(valid_nonempty_pin, pins)) or len(set(pins)) != len(pins):
+        raise ValueError(error)
+    groups = sorted({group for group, _ in restore["placements"]})
+    # Retire 6, 5 and 4 in order. Stop 7 alongside all original processes.
+    # Only 8 and 9 serve reads before and after the cold restart.
+    placements = [
+        [[group, voter] for group in groups for voter in roster]
+        for roster in ((4, 5, 7), (4, 7, 8), (7, 8, 9))
+    ]
+    quorum = dict(
+        voters=[8, 9],
+        row_count=4,
+        rows_sha256=updated,
+        replay_status=201,
+        replay_sha256=receipt,
+    )
+    expected = dict(
+        restore_sha256=canonical_json_sha256(restore),
+        placements=placements,
+        stopped=[7, 8, 9],
+        receipt_sha256=receipt,
+        conflict_status=409,
+        live=quorum,
+        cold=quorum,
+        post_write=dict(voters=[8, 9], row_count=5, rows_sha256=written),
+    )
+    if json.dumps(report, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError(error)
+    unmatched.remove(props[0])
+    return report
+
+
 def checkpoint_replacement(case, catalog, unmatched):
     """Reconcile the sealed prefix, the replaced slot and both cold reads."""
     message = f"invalid managed checkpoint replacement evidence for {catalog}"
@@ -1926,10 +1982,15 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             timings.setdefault("mixed_index_recovery", {})[name] = mixed_index_recovery(
                 case, name, pending["mixed_index_recovery"]
             )
-        if profile := RESTORE_CASES.get(name):
-            timings.setdefault("quepaxa_restore", {})[name] = quepaxa_restore(
-                case, profile, pending["quepaxa_restore"]
-            )
+        profile = (
+            TAKEOVER_PROFILE if name == RESTORE_DRAIN_CASE else RESTORE_CASES.get(name)
+        )
+        if profile:
+            unmatched = pending["quepaxa_restore"]
+            restore = quepaxa_restore(case, profile, unmatched)
+            if name == RESTORE_DRAIN_CASE:
+                restore["successors"] = quepaxa_successors(case, restore, unmatched)
+            timings.setdefault("quepaxa_restore", {})[name] = restore
         if catalog := REPLACEMENT_CASES.get(name):
             timings.setdefault("managed_checkpoint_replacement", {})[catalog] = (
                 checkpoint_replacement(

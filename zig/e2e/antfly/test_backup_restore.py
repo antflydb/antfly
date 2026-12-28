@@ -4331,6 +4331,43 @@ def test_recovery_startup_retries_only_definite_contention(monkeypatch, fault):
         assert cluster.connect.call_count == 1
 
 
+@pytest.mark.parametrize("remaining", [1, 2])
+def test_quepaxa_session_retry_keeps_deadline_across_owner_change(
+    monkeypatch, remaining
+):
+    from unittest.mock import Mock
+
+    psycopg = pytest.importorskip("psycopg")
+    cluster = Mock(backend="quepaxa", pgwire_ports=[1, 2, 3])
+    cluster.connect = MetadataPgwireRecoveryCluster.connect.__get__(cluster)
+    # Voter three definitively refused startup. Discovery now selects voter one.
+    discover = Mock(side_effect=[2, 0])
+    monkeypatch.setitem(globals(), "wait_until", discover)
+    rejected = psycopg.OperationalError(
+        "connection failed: ERROR:  The database is temporarily unavailable for new connections.\n"
+        'DETAIL:  {"retryable":true}'
+    )
+    connection = object()
+    dial = Mock(side_effect=[rejected, connection])
+    monkeypatch.setattr(psycopg, "connect", dial)
+    # Include discovery, the first dial, retry delay and second discovery.
+    ticks = [100, 101, 106, 106.5, 108]
+    monkeypatch.setitem(globals(), "time", Mock(monotonic=Mock(side_effect=ticks)))
+    deadline = 108 + remaining
+    retry = MetadataPgwireRecoveryCluster.connect_after_recovery
+    if remaining == 1:
+        with pytest.raises(TimeoutError, match="pgwire startup"):
+            retry(cluster, startup_deadline=deadline)
+        assert dial.call_count == 1
+    else:
+        assert retry(cluster, startup_deadline=deadline) is connection
+        assert dial.call_count == 2
+        assert dial.call_args.kwargs["port"] == 1
+        assert dial.call_args.kwargs["connect_timeout"] == remaining
+    assert dial.call_args_list[0].kwargs["port"] == 3
+    assert discover.call_args.kwargs["timeout_s"] == deadline - 106.5
+
+
 def _assert_archive_device(mount, *paths):
     assert mount.is_mount()
     _assert_workspace_paths(mount, *paths)
@@ -18020,7 +18057,7 @@ def test_restored_scan_refreshes_service_identity_per_voter(monkeypatch):
 
 
 def _scan_restored_rows(
-    cluster, topology, documents, expected, *, group=None, voters=None
+    cluster, topology, documents, expected, *, group=None, voters=None, endpoints=None
 ):
     """Stream the entire primary keyspace from each voter, without a result limit."""
     from recovery.native_primary import group_inventory
@@ -18039,8 +18076,10 @@ def _scan_restored_rows(
             yield row.pop("_id"), row
 
     observed = {}
+    if endpoints is None:
+        endpoints = dict(zip(cluster.data_node_ids, cluster.data_urls, strict=True))
     with requests.Session() as session:
-        for node, url in zip(cluster.data_node_ids, cluster.data_urls, strict=True):
+        for node, url in endpoints.items():
             if voters is not None and node not in voters:
                 continue
             endpoint = f"{url}/internal/v1/groups/{group}/tables/{quote(physical, safe='')}/documents"
@@ -18119,7 +18158,7 @@ def _range_inventories(cluster, topology, documents):
     return expected
 
 
-def _verify_voter_ranges(cluster, topology, documents, rosters):
+def _verify_voter_ranges(cluster, topology, documents, rosters, *, endpoints=None):
     """Verify every range on its assigned voters, including empty ranges."""
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
@@ -18134,6 +18173,7 @@ def _verify_voter_ranges(cluster, topology, documents, rosters):
                 inventory,
                 group=group,
                 voters=rosters[group],
+                endpoints=endpoints,
             )
         return rows_digest([inventory for _, inventory in ranges])
 
@@ -20514,7 +20554,16 @@ def _take_over_paused_restore(cluster, owner, generation, before, poll_job):
 
 @pytest.mark.parametrize(
     "fault",
-    ["none", "stale", "completed", "same_attempt", "foreign_job", "no_suspension"],
+    [
+        "none",
+        "stale",
+        "completed",
+        "same_attempt",
+        "foreign_job",
+        "no_suspension",
+        "reassigned_during_poll",
+        "suspended_during_poll",
+    ],
 )
 def test_restore_takeover_requires_a_live_new_attempt(monkeypatch, tmp_path, fault):
     from types import SimpleNamespace
@@ -20554,6 +20603,12 @@ def test_restore_takeover_requires_a_live_new_attempt(monkeypatch, tmp_path, fau
 
     def poll_job(url):
         reads.append(url)
+        # A running reply from a former successor no longer proves authority.
+        if fault == "reassigned_during_poll":
+            logs[1].write_text("QuePaxa metadata work assigned node=2 generation=9\n")
+        elif fault == "suspended_during_poll":
+            with logs[0].open("a") as out:
+                out.write("QuePaxa metadata work suspended generation=8\n")
         return {
             "job_id": "other" if fault == "foreign_job" else "job",
             "attempt_id": 20 if fault == "same_attempt" else 21,
@@ -21361,6 +21416,46 @@ def test_quepaxa_drain_relocates_published_restore(three_by_three_backup_cluster
 
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
+    [
+        _quepaxa_backend(
+            repair_placements=True, protect_quepaxa_replica=True, owner_volume=True
+        )
+    ],
+    indirect=True,
+)
+def test_quepaxa_drain_after_encrypted_restore_takeover(
+    three_by_three_backup_cluster, record_property
+):
+    cluster = three_by_three_backup_cluster
+    cluster._enroll_store_roots()
+    restore = {}
+
+    def capture(name, value):
+        assert name == "quepaxa_restore" and not restore
+        restore.update(json.loads(value))
+        record_property(name, value)
+
+    # The old worker must relinquish the running job. Reopen all encrypted
+    # ranges before replacing the voters that witnessed the winning attempt.
+    table, table_id = _three_by_three_cluster_backup_restore(
+        cluster, pause_coordinator=True, record_protection=capture
+    )
+    topology = wait_until(
+        lambda: cluster.fully_replicated_topology(table), timeout_s=30
+    )
+    assert topology is not None and topology[0] == table_id, cluster.debug_logs()
+    successors = _exercise_quepaxa_drain_and_cold_recovery(
+        cluster, table, topology, _backup_source_docs(), disjoint=True, capture=True
+    )
+    assert successors is not None
+    record_property(
+        "quepaxa_restore_successors",
+        json.dumps(dict(successors, restore_sha256=canonical_json_sha256(restore))),
+    )
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
     [_quepaxa_backend(repair_placements=True, automatic_split_bytes=32 * 1024)],
     indirect=True,
 )
@@ -21421,6 +21516,7 @@ class _QuePaxaDrain:
         self.groups = groups
         self.survivors = set(cluster.data_node_ids)
         self.logs = []
+        self.placements = []
 
     def diagnostics(self):
         return self.cluster.debug_logs() + "".join(
@@ -21488,6 +21584,13 @@ class _QuePaxaDrain:
                     assert not snapshot.get("reallocation_request"), snapshot.get(
                         "reallocation_request"
                     )
+                    self.placements.append(
+                        sorted(
+                            [group, node]
+                            for group, nodes in rosters.items()
+                            for node in nodes
+                        )
+                    )
                     return True
             return False
 
@@ -21498,6 +21601,23 @@ class _QuePaxaDrain:
         return frontend
 
 
+def _successor_rows(cluster, topology, endpoints, rows):
+    # A gateway can forward a read. Require a complete local range scan on
+    # both successors, including the newer value of the replayed key.
+    assert len(set(endpoints.values())) == len(endpoints) == 2
+    _assert_local_rows_at(
+        cluster, cluster.last_metadata_snapshots[0], endpoints.values(), topology, rows
+    )
+    digest = _verify_voter_ranges(
+        cluster,
+        topology,
+        rows,
+        {group: set(endpoints) for group in topology[1]},
+        endpoints=endpoints,
+    )
+    return dict(voters=sorted(endpoints), row_count=len(rows), rows_sha256=digest)
+
+
 def _exercise_quepaxa_drain_and_cold_recovery(
     cluster: ThreeByThreeBackupCluster,
     table: str,
@@ -21505,9 +21625,11 @@ def _exercise_quepaxa_drain_and_cold_recovery(
     expected_rows: dict[str, dict],
     *,
     disjoint: bool = False,
-) -> None:
+    capture: bool = False,
+) -> dict | None:
     table_id, groups = topology
     drain = _QuePaxaDrain(cluster, groups)
+    assert not capture or disjoint
 
     if disjoint:
         # Capture the receipt before replacing any voter. A later update
@@ -21536,6 +21658,8 @@ def _exercise_quepaxa_drain_and_cold_recovery(
             )
         assert receipt is not None and receipt["status"] == "committed", receipt
         later = {key: {"title": "later update"}}
+        if capture:
+            later[key]["content"] = secrets.token_hex(24)
         with requests.Session() as session:
             _batch_cluster_docs_when_writable(cluster, session, table, inserts=later)
         expected_rows = {**expected_rows, **later}
@@ -21544,9 +21668,13 @@ def _exercise_quepaxa_drain_and_cold_recovery(
         base, _, first = drain.replace_voter(stack, 0, max(cluster.data_node_ids))
         if disjoint:
             successors = []
+            live = {}
             for offset, draining in enumerate(reversed(cluster.data_node_ids[:-1]), 1):
                 base, _, proc = drain.replace_voter(stack, offset, draining)
                 successors.append(proc)
+                live[cluster.data_node_ids.stop + offset] = base.removesuffix(
+                    ANTFLY_PUBLIC_API_ROOT
+                )
             assert drain.survivors.isdisjoint(cluster.data_node_ids)
             # Remove every original process and one successor. Only the last
             # two replacements can now answer a quorum read or accept writes.
@@ -21578,15 +21706,36 @@ def _exercise_quepaxa_drain_and_cold_recovery(
                     conflict.status_code == 409 and "already used" in conflict.text
                 ), conflict.text
                 assert_workload_state(client, base, table, table_id, rows=later)
+                if capture:
+                    warm = _successor_rows(cluster, topology, live, expected_rows)
+                    warm.update(
+                        replay_status=replay.status_code,
+                        replay_sha256=canonical_json_sha256(replay.json()),
+                    )
                 # No live copy can supply a missed handoff. Reopen just the
                 # final quorum at its enrolled addresses and replay again.
                 for proc in successors:
                     proc.kill()
                 for proc in successors:
                     proc.wait(timeout=10)
+                if capture:
+                    markers = tuple(
+                        marker
+                        for row in expected_rows.values()
+                        for marker in embedded_markers(row["content"].encode())
+                    )
+                    stopped = sorted(drain.survivors)
+                    for node in stopped:
+                        assert_voter_no_cleartext(
+                            cluster._data_volume(node), node, markers
+                        )
+                cold = {}
                 for offset in range(1, len(successors) + 1):
                     base, _, _ = stack.enter_context(
                         cluster.additional_data_frontend(offset=offset)
+                    )
+                    cold[cluster.data_node_ids.stop + offset] = base.removesuffix(
+                        ANTFLY_PUBLIC_API_ROOT
                     )
                 assert_workload_state(client, base, table, table_id, rows=expected_rows)
                 replay = client.post(
@@ -21599,10 +21748,19 @@ def _exercise_quepaxa_drain_and_cold_recovery(
                     replay.text
                 )
                 assert_workload_state(client, base, table, table_id, rows=later)
+                if capture:
+                    reopened = _successor_rows(cluster, topology, cold, expected_rows)
+                    reopened.update(
+                        replay_status=replay.status_code,
+                        replay_sha256=canonical_json_sha256(replay.json()),
+                    )
+            fresh = {"replacement-write": {"title": "new row"}}
+            if capture:
+                fresh["replacement-write"]["content"] = secrets.token_hex(24)
             response = client.post(
                 f"{base}/tables/{table}/batch",
                 json={
-                    "inserts": {"replacement-write": {"title": "new row"}},
+                    "inserts": fresh,
                     "sync_level": "write",
                 },
                 timeout=30,
@@ -21613,8 +21771,21 @@ def _exercise_quepaxa_drain_and_cold_recovery(
                 base,
                 table,
                 table_id,
-                rows={"replacement-write": {"title": "new row"}},
+                rows=fresh,
             )
+            if capture:
+                return dict(
+                    placements=drain.placements,
+                    stopped=stopped,
+                    receipt_sha256=canonical_json_sha256(receipt),
+                    conflict_status=conflict.status_code,
+                    live=warm,
+                    cold=reopened,
+                    post_write=_successor_rows(
+                        cluster, topology, cold, {**expected_rows, **fresh}
+                    ),
+                )
+    return None
 
 
 @_replication_backends(protect_primary=True)
