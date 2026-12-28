@@ -16313,6 +16313,20 @@ under 5% before each arm), alternated with PyTorch's graph:
 At 131,072 the medians are 43.04 against 42.94 s, level within the
 spread of PyTorch's own samples.
 
+Measured again on the rebased tree (`5b1dabecbd`), quiet GPU, alternated:
+ours 41,964 and 41,994 ms against PyTorch's graph at 41,172 and 41,161 ms,
+1.9% behind, with 28,325 against 32,008 MiB of device memory, 0 flips (largest
+probability difference 0.0096 against PyTorch's 0.0103). An nsys profile
+of two forwards at 65,536 tokens gives the kernel split. The width-256
+unmasked grouped flash kernel (`antfly_unmasked_gqa_flash_hd256_f16kv_f32`,
+918 ms a layer, about 77 TFLOP/s) is 43% of device time; scaling it 4x
+and the rest 2x makes it about 60% at 131,072. Next come cuBLASLt products
+(nvjet 128x176 tiles: 72,471 calls of 66 us and 2,013 of 1.25 ms, 25%),
+CUTLASS F16 products (10%), the chunked delta recurrence (5.1%), the
+prefix convolution (3.7%, 22 ms a layer, about 150 GB/s) and head RMS-SiLU
+(2.0%, 12 ms a layer). Getting ahead of PyTorch at 131,072 rests on the
+attention kernel: a 3% faster attention layer covers the gap.
+
 ### GLiDE qualification
 
 The fixtures were captured again (`capture_reference.py`, CPU FP32, the
