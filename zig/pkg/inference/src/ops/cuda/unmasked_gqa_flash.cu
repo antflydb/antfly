@@ -288,7 +288,9 @@ __device__ __forceinline__ void flash_hd512(
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5u, g = lane >> 2u, t = lane & 3u;
     const unsigned group_rows = warp >> 2u, quarter = warp & 3u, base = quarter * kWideQuarter;
     const unsigned group = heads / kv_heads, kv_head = blockIdx.y, pairs = rows * group;
-    const unsigned pair0 = blockIdx.x * kWideRows + group_rows * 16u;
+    // Causal tiles run longest first.
+    const unsigned row_tile = causal ? gridDim.x - 1u - blockIdx.x : blockIdx.x;
+    const unsigned pair0 = row_tile * kWideRows + group_rows * 16u;
     const unsigned pair_upper = min(pair0 + g, pairs - 1), pair_lower = min(pair0 + g + 8, pairs - 1);
     const size_t q_upper = ((size_t)(pair_upper / group) * heads + kv_head * group + pair_upper % group) * kWideDim;
     const size_t q_lower = ((size_t)(pair_lower / group) * heads + kv_head * group + pair_lower % group) * kWideDim;
@@ -310,7 +312,7 @@ __device__ __forceinline__ void flash_hd512(
     float max_upper = -INFINITY, max_lower = -INFINITY, sum_upper = 0.0f, sum_lower = 0.0f;
     // Causal rows of this CTA see keys from the first row's window start to
     // the last row's own position.
-    const unsigned cta_first = blockIdx.x * kWideRows / group, cta_last = (min(blockIdx.x * kWideRows + kWideRows, pairs) - 1) / group;
+    const unsigned cta_first = row_tile * kWideRows / group, cta_last = (min(row_tile * kWideRows + kWideRows, pairs) - 1) / group;
     const unsigned key_begin = causal && window != 0 && query_offset + cta_first + 1 > window ? query_offset + cta_first + 1 - window : 0;
     const unsigned key_end = causal ? min(keys, visible_last(spans, query_offset + cta_last) + 1) : keys;
     const unsigned first_tile = key_begin / kWideKeys;
@@ -346,10 +348,17 @@ __device__ __forceinline__ void flash_hd512(
 #pragma unroll
         for (unsigned j = 0; j < kWideKeys / 8; ++j) {
             score[j][0] = score[j][1] = score[j][2] = score[j][3] = 0.0f;
-            const half* key = key_tile + (j * 8 + g) * kWidePitch + base + 2 * t;
+            // ldmatrix.x4 gives the key operands of two 16-deep steps.
+            const half* key = key_tile + (j * 8 + (lane & 7u)) * kWidePitch + base + (lane >> 3u) * 8;
 #pragma unroll
-            for (unsigned s = 0; s < kWideQuarter / 16; ++s)
-                mma_f16_f32(score[j], query[s], *reinterpret_cast<const unsigned*>(key + s * 16), *reinterpret_cast<const unsigned*>(key + s * 16 + 8));
+            for (unsigned s = 0; s < kWideQuarter / 16; s += 2) {
+                unsigned b0, b1, b2, b3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3)
+                             : "r"((unsigned)__cvta_generic_to_shared(key + s * 16)));
+                mma_f16_f32(score[j], query[s], b0, b1);
+                mma_f16_f32(score[j], query[s + 1], b2, b3);
+            }
             *reinterpret_cast<float2*>(mine + g * 16 + j * 8 + 2 * t) = make_float2(score[j][0], score[j][1]);
             *reinterpret_cast<float2*>(mine + (g + 8) * 16 + j * 8 + 2 * t) = make_float2(score[j][2], score[j][3]);
         }
@@ -371,14 +380,18 @@ __device__ __forceinline__ void flash_hd512(
             score[j][2] = lower.x;
             score[j][3] = lower.y;
         }
+        // A tile wholly inside every row's visible keys needs no mask.
+        const bool masked = (tile + 1) * kWideKeys > keys || (causal && (window != 0 || (tile + 1) * kWideKeys > query_offset + cta_first + 1));
         float next_upper = max_upper, next_lower = max_lower;
 #pragma unroll
         for (unsigned j = 0; j < kWideKeys / 8; ++j) {
             const unsigned key = tile * kWideKeys + j * 8 + 2 * t;
-            if (!visible(key, keys, position_upper, last_upper, window, causal)) score[j][0] = -INFINITY;
-            if (!visible(key + 1, keys, position_upper, last_upper, window, causal)) score[j][1] = -INFINITY;
-            if (!visible(key, keys, position_lower, last_lower, window, causal)) score[j][2] = -INFINITY;
-            if (!visible(key + 1, keys, position_lower, last_lower, window, causal)) score[j][3] = -INFINITY;
+            if (masked) {
+                if (!visible(key, keys, position_upper, last_upper, window, causal)) score[j][0] = -INFINITY;
+                if (!visible(key + 1, keys, position_upper, last_upper, window, causal)) score[j][1] = -INFINITY;
+                if (!visible(key, keys, position_lower, last_lower, window, causal)) score[j][2] = -INFINITY;
+                if (!visible(key + 1, keys, position_lower, last_lower, window, causal)) score[j][3] = -INFINITY;
+            }
             next_upper = fmaxf(next_upper, fmaxf(score[j][0], score[j][1]));
             next_lower = fmaxf(next_lower, fmaxf(score[j][2], score[j][3]));
         }
@@ -405,12 +418,15 @@ __device__ __forceinline__ void flash_hd512(
         }
         sum_upper = sum_upper * alpha_upper + tile_upper;
         sum_lower = sum_lower * alpha_lower + tile_lower;
+        // Rescaling by exactly one changes nothing.
+        if (!__all_sync(0xffffffffu, alpha_upper == 1.0f && alpha_lower == 1.0f)) {
 #pragma unroll
-        for (unsigned j = 0; j < kWideQuarter / 8; ++j) {
-            acc[j][0] *= alpha_upper;
-            acc[j][1] *= alpha_upper;
-            acc[j][2] *= alpha_lower;
-            acc[j][3] *= alpha_lower;
+            for (unsigned j = 0; j < kWideQuarter / 8; ++j) {
+                acc[j][0] *= alpha_upper;
+                acc[j][1] *= alpha_upper;
+                acc[j][2] *= alpha_lower;
+                acc[j][3] *= alpha_lower;
+            }
         }
         const unsigned matrix_row = lane & 7u, matrix = lane >> 3u;
 #pragma unroll
