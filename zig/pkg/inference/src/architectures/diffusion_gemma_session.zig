@@ -654,7 +654,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
 
 /// Labels this thread's device allocations for the CUDA memory breakdown
 /// (`ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN`); no effect on allocation.
-const MemorySite = if (@import("build_options").enable_cuda) @import("../ops/cuda/allocation_ledger.zig").Site else enum { unattributed, weights, kv_cache, media_encoder, prompt_prefill, generation, workspace };
+const MemorySite = if (@import("build_options").enable_cuda) @import("../ops/cuda/allocation_ledger.zig").Site else enum { unattributed, weights, kv_cache, media_encoder, prompt_prefill, generation, workspace, residual_mixes, projections, attention, routed_experts };
 fn enterMemorySite(site: MemorySite) MemorySite {
     if (comptime @import("build_options").enable_cuda) return @import("../ops/cuda/allocation_ledger.zig").enterSite(site);
     return site;

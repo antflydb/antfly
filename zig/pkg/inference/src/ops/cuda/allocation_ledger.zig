@@ -23,7 +23,10 @@ pub var process: Ledger = .{ .allocator = std.heap.smp_allocator, .budget = &acc
 /// Coarse owner of an allocation, chosen by the code that runs on the
 /// allocating thread (`enterSite`). It labels the memory breakdown only and
 /// never changes how or where memory is allocated.
-pub const Site = enum(u8) { unattributed, weights, kv_cache, media_encoder, prompt_prefill, generation, workspace };
+/// What a device allocation was made for. The last four label stages of a
+/// decoder forward (depth mixes and controllers, projections, attention,
+/// routed experts) for forwards that tag them.
+pub const Site = enum(u8) { unattributed, weights, kv_cache, media_encoder, prompt_prefill, generation, workspace, residual_mixes, projections, attention, routed_experts };
 const site_count = @typeInfo(Site).@"enum".field_names.len;
 const purpose_count = @typeInfo(accounting.OwnedPurpose).@"enum".field_names.len;
 pub threadlocal var current_site: Site = .unattributed;

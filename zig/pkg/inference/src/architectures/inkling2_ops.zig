@@ -46,6 +46,14 @@ const weights = @import("inkling2_attention_weights.zig");
 const kv = @import("../runtime/kv/hybrid_paged.zig");
 const storage = @import("../runtime/kv/storage.zig");
 const plan_mod = @import("../plan/root.zig");
+/// Labels device allocations by forward stage on CUDA
+/// (`ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN`); a no-op elsewhere.
+pub const memory_site = if (@import("build_options").enable_cuda) @import("../ops/cuda/allocation_ledger.zig") else struct {
+    pub const Site = enum { unattributed, weights, kv_cache, media_encoder, prompt_prefill, generation, workspace, residual_mixes, projections, attention, routed_experts };
+    pub fn enterSite(site: Site) Site {
+        return site;
+    }
+};
 const ComputeBackend = ops.ComputeBackend;
 const CT = ops.CT;
 
@@ -194,6 +202,8 @@ pub const Model = struct {
         const mapping = if (reader.mmap_region) |region| region.data else null;
         var upload_read = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(mapping, reader.file_bytes);
         defer upload_read.deinit();
+        const previous_site = memory_site.enterSite(.weights);
+        defer _ = memory_site.enterSite(previous_site);
         var self: Model = undefined;
         self.allocator = allocator;
         self.text = text;
@@ -940,6 +950,7 @@ const Step = struct {
         }
 
         Profile.mark(self.cb, .inputs);
+        _ = memory_site.enterSite(.projections);
         const heads: u32 = text.num_attention_heads;
         const q_width = heads * @as(u32, text.head_dim);
         const kv_width = @as(u32, text.num_key_value_heads) * text.head_dim;
@@ -1008,11 +1019,13 @@ const Step = struct {
         };
         if (self.rows == 1 or self.wide or !attentionRowByRow()) {
             Profile.mark(self.cb, .projections);
+            _ = memory_site.enterSite(.attention);
             const result = (try self.cb.pagedRelativeAttention(&request)) orelse return error.UnsupportedOperation;
             const heads_out = try self.keep(result.output);
             self.adopt(ordinal, 0, result.next_key_history);
             self.adopt(ordinal, 1, result.next_value_history);
             Profile.mark(self.cb, .attention);
+            _ = memory_site.enterSite(.projections);
             const out = try self.linear(heads_out, layer.out, q_width, hidden_width, false);
             Profile.mark(self.cb, .output);
             return out;
@@ -1098,9 +1111,12 @@ const Step = struct {
         const index = visit.weight_layer;
         const layer = &self.model.layers[index];
         const mark = self.temps.items.len;
+        const previous_site = memory_site.enterSite(.residual_mixes);
+        defer _ = memory_site.enterSite(previous_site);
         const projected = try self.attention(visit, ordinal);
         const attn = try self.tapConv(ordinal, 2, projected, layer.attn_taps);
         Profile.mark(self.cb, .convolution);
+        _ = memory_site.enterSite(.residual_mixes);
         const boundary = index % text.n_layers_per_attn_res_block == 0;
         const completed = self.depth + @intFromBool(boundary);
         const previous = if (boundary) null else try self.block(self.depth);
@@ -1109,7 +1125,9 @@ const Step = struct {
         else
             try self.mix(attn, previous, completed + 1, layer.mlp_query, layer.mlp_norm);
         Profile.mark(self.cb, .inputs);
+        _ = memory_site.enterSite(.routed_experts);
         const expert_output = try self.experts(index, expert_input);
+        _ = memory_site.enterSite(.residual_mixes);
         const mlp = try self.tapConv(ordinal, 3, expert_output, layer.mlp_taps);
         Profile.mark(self.cb, .convolution);
         const sum = try self.need(try self.cb.residualSum3(&.{

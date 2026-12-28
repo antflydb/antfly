@@ -62,6 +62,8 @@ fn promptRows(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator
         }
     }.add;
     const clock = @import("antfly_platform").time;
+    const previous_site = inkling2.memory_site.enterSite(.media_encoder);
+    defer _ = inkling2.memory_site.enterSite(previous_site);
     for (prompt.media) |item| {
         try tokens(cb, allocator, model, &parts, &counts, item.prefix);
         const encode_started = clock.monotonicNs();
@@ -99,6 +101,8 @@ fn promptRows(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator
 pub fn prefill(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, tower: ?*const vision_ops.Vision, seq: *inkling2.Sequence, prompt: chat.Prompt, chunk_rows: u32, timing: *Timing) !CT {
     const clock = @import("antfly_platform").time;
     const chunk = @max(1, @min(chunk_rows, seq.max_append_rows));
+    const previous_site = inkling2.memory_site.enterSite(.prompt_prefill);
+    defer _ = inkling2.memory_site.enterSite(previous_site);
     if (try promptRows(cb, plan, allocator, model, tower, prompt, timing)) |rows| {
         defer cb.free(rows);
         const total: u32 = @intCast(prompt.count() - 1);

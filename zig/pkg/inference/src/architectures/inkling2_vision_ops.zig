@@ -53,6 +53,9 @@ pub const Vision = struct {
     layers: [schema.layers]std.EnumArray(LayerWeight, CT),
 
     pub fn load(cb: *const ComputeBackend, source: *const checkpoint.Checkpoint) !Vision {
+        const memory_site = @import("inkling2_ops.zig").memory_site;
+        const previous_site = memory_site.enterSite(.weights);
+        defer _ = memory_site.enterSite(previous_site);
         var self: Vision = undefined;
         var name_buf: [128]u8 = undefined;
         var loaded: usize = 0;
