@@ -47,22 +47,22 @@
     "target": "sm_89",
     "baseline_image_sha256": "0cc41e211289f4415649458aa8fd5322221f8b567e98b682212f02eedd77850d",
     "candidate_image_path": "src/ops/cuda/artifacts/inference_cuda_kernels_sm89.cubin",
-    "candidate_image_sha256": "437f79fb9626702eb687fbb0b6baf904a37429da044a37388ff0791469329ab1",
+    "candidate_image_sha256": "2990956b3c0fd2f619d412c62f33ecb58ba3f9bc4211a3be4d03d8fa42977e71",
     "image_byte_identical": false,
     "compiler": "NVCC 13.2.86, native Linux ARM",
     "all_seven_targets_native_instructions_and_resources_identical": true,
     "note": "Original benchmark timings are preserved, not remeasured. The generated source changed only by the antfly_ rename and shared-helper refactors; the module bytes differ because other kernels changed. Per-program SASS instructions and resources match the qualified baseline image on all seven native architectures (native_source_q8_1_fatbin.json) and on sm_89 (receipt).",
     "current_image_binding": {
-      "image_sha256": "437f79fb9626702eb687fbb0b6baf904a37429da044a37388ff0791469329ab1",
+      "image_sha256": "2990956b3c0fd2f619d412c62f33ecb58ba3f9bc4211a3be4d03d8fa42977e71",
       "receipt_path": "src/ops/cuda/generated/evidence/native_source_q8_1_sm89.json",
-      "receipt_sha256": "0de28f80763e66d452d52b800a5fc9d1b5a05aca57086739b131f8b46c141a52"
+      "receipt_sha256": "09f1146d8e704201a0dfdf5bce02ae80ab5a7e4593ae01f8ba1596ef9d9c169f"
     },
     "seven_target_binding": {
       "image_path": "src/ops/cuda/artifacts/inference_cuda_kernels.fatbin",
-      "image_sha256": "8cdcaac68e987e67ef0a4492c0f98afff5e7000b8b579a5d267a82a051491646",
+      "image_sha256": "64ab9f6ed4b9ad6b40dc1954b4dfebd5fe262ae0884481f7c8efd7f22f5faf30",
       "baseline_image_sha256": "09ea2626191cf7f2f2f785ba816a4bc7c4e8da605ace4b82d78277b5919282ea",
       "receipt_path": "src/ops/cuda/generated/evidence/native_source_q8_1_fatbin.json",
-      "receipt_sha256": "7f19d23ea64c02dd3e641bb6d70b7536ef4287c580cf50cd5a99f85d6dfcbf16"
+      "receipt_sha256": "b764699947be59a3d6407414758ebf373d3909e3cb253e9acdf72d35e7059f28"
     }
   }
 }
