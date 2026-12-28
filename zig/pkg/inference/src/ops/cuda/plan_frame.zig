@@ -82,6 +82,11 @@ pub const Stats = struct {
     refused: u64 = 0,
     /// Relaunchable recordings that did something a relaunch cannot repeat.
     broken: u64 = 0,
+    /// Executable updates the driver refused, and the host time spent in
+    /// updates and instantiations.
+    update_failures: u64 = 0,
+    update_ns: u64 = 0,
+    instantiate_ns: u64 = 0,
 };
 
 /// What a relaunchable frame did to the planned arena, in order.
@@ -169,10 +174,25 @@ const Cached = struct {
     exec: driver_mod.CUgraphExec = null,
     nodes: usize = 0,
     used: u64 = 0,
+    /// The frame key it was last launched for.
+    key: u64 = 0,
 };
+
+/// Updates of a cached executable tried for one graph before a new one is
+/// instantiated. Each refused update costs about as much as it saves, so a
+/// workload with many shapes (a long transcription's windows) must not try
+/// every cached executable of a matching node count for every frame.
+/// `ANTFLY_INFERENCE_PLAN_CUDA_UPDATE_ATTEMPTS` sets it (32 tries every one).
+const default_update_attempts = 2;
+
+fn updateAttempts() usize {
+    return platform.env.getenvUsize("ANTFLY_INFERENCE_PLAN_CUDA_UPDATE_ATTEMPTS") orelse default_update_attempts;
+}
 
 pub const State = struct {
     active: bool = false,
+    /// The open frame's key.
+    frame_key: u64 = 0,
     /// Whether segments of this backend's plans are captured as graphs; a
     /// model whose forwards come in many shapes may turn it off (see
     /// `native_parakeet.zig` `openCuda`).
@@ -234,6 +254,7 @@ pub fn beginFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentF
     try graph_mod.beginCapture(&self.ctx);
     self.debug_cuda_graph_capture_active = true;
     self.plan_frame.active = true;
+    self.plan_frame.frame_key = frame.key;
     self.plan_frame.step = step;
     if (relaunchable) startLog(self, frame, step != null, settled) catch dropLog(self);
     return true;
@@ -766,20 +787,48 @@ fn nodeCount(self: *CudaCompute, graph: driver_mod.CUgraph) usize {
 }
 
 /// An executable for `graph`: a cached one of the same shape updated in
-/// place, else a new one in the least recently used slot.
+/// place, else a new one in the least recently used slot. The executable
+/// last launched for this frame's key is tried first, then the most
+/// recently used others, at most `updateAttempts()` in all.
 fn executableFor(self: *CudaCompute, graph: driver_mod.CUgraph) !driver_mod.CUgraphExec {
     const state = &self.plan_frame;
     state.clock += 1;
     const nodes = nodeCount(self, graph);
-    for (&state.execs) |*cached| {
-        if (cached.exec == null or cached.nodes != nodes) continue;
-        const outcome = self.ctx.updateGraphExec(cached.exec, graph) catch continue;
-        if (!outcome.success()) continue;
+    var tried: [max_execs]bool = @splat(false);
+    var attempts: usize = 0;
+    const limit = updateAttempts();
+    while (attempts < limit) : (attempts += 1) {
+        // The same key first, else the most recently used of this shape.
+        var pick: ?usize = null;
+        for (&state.execs, 0..) |*cached, index| {
+            if (tried[index] or cached.exec == null or cached.nodes != nodes) continue;
+            if (pick == null) {
+                pick = index;
+                continue;
+            }
+            const best = &state.execs[pick.?];
+            const same_key = cached.key == state.frame_key;
+            if ((same_key and best.key != state.frame_key) or (same_key == (best.key == state.frame_key) and cached.used > best.used)) pick = index;
+        }
+        const index = pick orelse break;
+        tried[index] = true;
+        const cached = &state.execs[index];
+        const started = platform.time.monotonicNs();
+        const outcome = self.ctx.updateGraphExec(cached.exec, graph) catch null;
+        state.stats.update_ns += platform.time.monotonicNs() -| started;
+        if (outcome == null or !outcome.?.success()) {
+            state.stats.update_failures += 1;
+            continue;
+        }
         cached.used = state.clock;
+        cached.key = state.frame_key;
         state.stats.updated += 1;
+        noteStats(self);
         return cached.exec;
     }
+    const started = platform.time.monotonicNs();
     const exec = try self.ctx.instantiateGraph(graph);
+    state.stats.instantiate_ns += platform.time.monotonicNs() -| started;
     var slot = &state.execs[0];
     for (&state.execs) |*cached| {
         if (cached.exec == null) {
@@ -789,9 +838,20 @@ fn executableFor(self: *CudaCompute, graph: driver_mod.CUgraph) !driver_mod.CUgr
         if (cached.used < slot.used) slot = cached;
     }
     if (slot.exec != null) self.ctx.destroyGraphExec(slot.exec);
-    slot.* = .{ .exec = exec, .nodes = nodes, .used = state.clock };
+    slot.* = .{ .exec = exec, .nodes = nodes, .used = state.clock, .key = state.frame_key };
     state.stats.instantiated += 1;
+    noteStats(self);
     return exec;
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the frame counters every 2,048
+/// updates or instantiations.
+fn noteStats(self: *CudaCompute) void {
+    const stats = self.plan_frame.stats;
+    if ((stats.updated + stats.instantiated) % 2048 != 0) return;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    std.log.info("cuda plan frames so far: {d} launched, {d} updated ({d} refused, {d} ms), {d} instantiated ({d} ms), {d} verified, {d} relaunched", .{ stats.launched, stats.updated, stats.update_failures, stats.update_ns / std.time.ns_per_ms, stats.instantiated, stats.instantiate_ns / std.time.ns_per_ms, stats.verified, stats.relaunched });
 }
 
 pub fn deinit(self: *CudaCompute) void {
