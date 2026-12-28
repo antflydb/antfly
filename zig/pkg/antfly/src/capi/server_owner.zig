@@ -6908,7 +6908,11 @@ pub fn storageOwnerReconcile(
     const inspect = request.version == kernel_owner_abi.inspect_reconcile_version;
     if (inspect and (request.repair_only != 1 or request.advance_index_repair != 0 or
         request.schema_json.len == 0 or request.target_index_name.len != 0)) return .invalid_argument;
-    if (!staged and !inspect and request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const backup_repair = request.version == kernel_owner_abi.backup_repair_version;
+    if (backup_repair and (request.repair_only != 1 or request.advance_index_repair != 1 or
+        request.repair_controls.replica_local_only != 1 or request.repair_controls.activation_allowed == null or
+        request.schema_json.len != 0 or request.indexes_json.len != 0)) return .invalid_argument;
+    if (!staged and !inspect and !backup_repair and request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     out_result.* = .{};
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
@@ -6923,6 +6927,13 @@ pub fn storageOwnerReconcile(
         }
     }
     var controls = OwnerRepairControls{ .wire = request.repair_controls };
+    if (backup_repair) {
+        out_result.state = .busy;
+        if (!(handle.db.backupAllowsReplicaRepair() catch |err| return storageOwnerStatusFromError(err))) return .ok;
+        if (handle.db.restoreRuntimeRepairNeeded() catch |err| return storageOwnerStatusFromError(err)) return .ok;
+        if (OwnerRepairControls.cancelled(&controls) or OwnerRepairControls.yieldRequested(&controls) or
+            !(OwnerRepairControls.activationAllowed(&controls) catch |err| return storageOwnerStatusFromError(err))) return .ok;
+    }
     const reconciled = if (request.repair_only != 0)
         local_write.repairStorageKernelOwnerDb(handle.alloc, &handle.db, if (request.target_index_name.slice().len == 0) null else request.target_index_name.slice(), request.advance_index_repair != 0, controls.options()) catch |err| return storageOwnerStatusFromError(err)
     else

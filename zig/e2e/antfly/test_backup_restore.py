@@ -20239,13 +20239,14 @@ def test_cross_backend_table_recovery(
 
 
 _RAFT_ROLL_ORDERS = ("metadata-first", "data-first", "node-order", "leader-first")
-
-
-@e2e_resource("antfly_process")
-@pytest.mark.skipif(
+_REQUIRE_QUEPAXA = pytest.mark.skipif(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
+
+
+@e2e_resource("antfly_process")
+@_REQUIRE_QUEPAXA
 @pytest.mark.parametrize(
     "source_backend,target_backend", [("raft", "quepaxa"), ("quepaxa", "raft")]
 )
@@ -20277,20 +20278,17 @@ def test_encrypted_replica_handoff(
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 @pytest.mark.parametrize(
-    "source_backend",
+    "source_backend,target_backend",
     [
-        "raft",
+        pytest.param("raft", "raft", id="raft"),
         pytest.param(
-            "quepaxa",
-            marks=pytest.mark.skipif(
-                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
-                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
-            ),
+            "quepaxa", "quepaxa", id="quepaxa-restore", marks=_REQUIRE_QUEPAXA
         ),
+        pytest.param("quepaxa", "raft", id="quepaxa", marks=_REQUIRE_QUEPAXA),
     ],
 )
 def test_encrypted_lost_volume_recovery(
-    request, monkeypatch, source_backend, storage_mode
+    request, monkeypatch, source_backend, target_backend, storage_mode
 ):
     """Export from the surviving quorum after a permanent voter disk loss."""
     from encrypted_volumes import encrypted_disk
@@ -20301,13 +20299,13 @@ def test_encrypted_lost_volume_recovery(
             work,
             monkeypatch,
             source_backend,
-            "raft",
+            target_backend,
             "encrypted-portable",
             True,
             storage_mode,
             offline,
-            raft_recipient=True,
-            protect_raft_replica=True,
+            raft_recipient=target_backend == "raft",
+            protect_raft_replica=target_backend == "raft",
             indexed_handoff=storage_mode == "document",
             lose_source_volume=True,
         )
@@ -21381,7 +21379,7 @@ def _cross_backend_table_recovery(
         )
         encrypted_raft_source = source_backend == "raft" and source_encrypted
         encrypted_handoff = source_encrypted and (
-            encrypted_raft_source or protect_raft_replica
+            encrypted_raft_source or protect_raft_replica or target_backend == "quepaxa"
         )
         if source_encrypted and source_backend == "quepaxa":
             configure_quepaxa()
@@ -21439,8 +21437,8 @@ def _cross_backend_table_recovery(
                 )
                 if indexes:
                     indexes.backfill(source, source_topology[1])
-            if lose_source_volume:
                 _assert_group_local_rows(source, source_topology, documents)
+            if lose_source_volume:
                 if source_backend == "quepaxa":
                     # The first backup may require an all-voter decoder
                     # barrier. Activate it before losing a member, then remove
@@ -21611,21 +21609,20 @@ def _cross_backend_table_recovery(
                 assert backup["status"] == "completed", backup
         assert not source.root.exists()
 
+        if source_encrypted and source_backend == "quepaxa":
+            # A same-engine restore must also work with only the rewrapped
+            # archive. Retire every source key before creating a fresh roster.
+            for setting in keyrings:
+                (work / f"{setting}.json").unlink()
+                monkeypatch.delenv(setting)
+            monkeypatch.delenv(snapshot_scope)
         if target_backend == "quepaxa":
             configure_quepaxa()
-        else:
-            for setting in keyrings:
-                if setting in os.environ:
-                    Path(os.environ[setting]).unlink()
-                    monkeypatch.delenv(setting)
-            monkeypatch.delenv(snapshot_scope, raising=False)
-            if raft_recipient:
-                target_primary_keyring = keyring(
-                    work / "raft-primary.json", "migration"
-                )
-                monkeypatch.setenv(
-                    "ANTFLY_RAFT_PRIMARY_KEYRING", str(target_primary_keyring)
-                )
+        elif raft_recipient:
+            target_primary_keyring = keyring(work / "raft-primary.json", "migration")
+            monkeypatch.setenv(
+                "ANTFLY_RAFT_PRIMARY_KEYRING", str(target_primary_keyring)
+            )
         target = ThreeByThreeBackupCluster(
             binary,
             backend=target_backend,

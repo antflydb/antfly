@@ -2169,6 +2169,8 @@ pub const ReconcileState = enum(u32) {
 pub const staged_reconcile_version = abi_version ^ 0x4000_0000;
 /// A shared inspection must never fall through to ordinary configuration.
 pub const inspect_reconcile_version = abi_version ^ 0x2000_0000;
+/// Never let a backup-only drain fall through to ordinary index repair.
+pub const backup_repair_version = abi_version ^ 0x1000_0000;
 
 pub const ReconcileRequest = extern struct {
     version: u32 = abi_version,

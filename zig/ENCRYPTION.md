@@ -13463,13 +13463,23 @@ for intermediate encrypted builds or qualify every signed proof family.
 
 #### Local encrypted replica recovery
 
-Run the 41-case recovery check from the repository root with the E2E
+Run the 53-case recovery check from the repository root with the E2E
 Python environment and the CLI under test.
 
 ```sh
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus encrypted-replica-recovery --binary zig/zig-out/bin/antfly
 ```
+
+The [lost-volume test](e2e/antfly/test_backup_restore.py)
+restores document and relational tables on fresh voters of the same
+engine. Each run removes a voter disk, writes through the surviving
+majority and takes a new portable backup. The fixture removes the source
+cluster and its keys before opening the restore target. It verifies that
+the replacement stores have new identities and that post-loss writes
+survive a cold restart. The first QuePaxa backup activates its decoder
+while the entire roster is still online. The fixture deletes that backup
+before the outage.
 
 The [chained replacement test](e2e/antfly/test_backup_restore.py)
 uses three active data voters and two spares. It replaces two original

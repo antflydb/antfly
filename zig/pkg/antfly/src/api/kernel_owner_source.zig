@@ -6578,6 +6578,19 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Configuration and its admission flags are published. Keep the pin
         // while reading status or advancing repair, but let queries share it.
         if (lease.exclusive) lease.downgrade();
+        if (advance_index_repair and result.state == .busy and repair_options.activation_check != null) {
+            // A backup freeze blocks structural reconciliation while its seal
+            // waits for already-admitted local repair. Only the physical owner
+            // can distinguish that fence from a conflicting catalog operation.
+            // Keep configuration busy even if the last repair retired. Never
+            // cache the descriptor or publish readiness from this drain.
+            report(trace_id, group_id, "backup_repair_probe");
+            result = try lease.owner().repairBackupProjection(table_name, target_index_name, controls.wire());
+            if (trace_id) |id| std.log.info("antfly_stall_owner_backup_repair id={d} group={d} state={s} attempted={d} repaired={d} remaining={d}", .{
+                id, group_id, @tagName(result.state), result.repair_attempted, result.repair_repaired, result.repair_remaining,
+            });
+            result.state = .busy;
+        }
         if (advance_repair) {
             report(trace_id, group_id, "advance_repair");
             const repair = try lease.owner().repairIndex(table_name, target_index_name, controls.wire());

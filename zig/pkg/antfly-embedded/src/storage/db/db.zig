@@ -12331,6 +12331,25 @@ pub const DB = struct {
 
     pub const SchemaOwnerCatalogPolicy = enum { unprotected, readable, deferred };
 
+    /// A seal waits for the local projection to finish. Reinstalling a catalog
+    /// would change the frozen cut, but the replica can drain intents already
+    /// admitted against its durable catalog. The topology slot is exclusive
+    /// with schema, index, child-generation and range transitions.
+    pub fn backupAllowsReplicaRepair(self: *DB) !bool {
+        if (!self.core.tryLockApplyShared()) return false;
+        defer self.core.unlockApplyShared();
+        var read = try self.core.store.beginProbeTxn();
+        defer read.abort();
+        const fence = (try @import("relational/integrity/topology.zig").current(&read)) orelse return false;
+        if (fence.role != .backup_snapshot) return false;
+        if (!fence.namespace.eql(self.core.identity_namespace)) return error.IdentityNamespaceMismatch;
+        _ = read.get(row_policy_bundle_mod.candidate_key) catch |err| switch (err) {
+            error.NotFound => return true,
+            else => return err,
+        };
+        return false;
+    }
+
     /// Catalog hints cannot install a successor or reconcile indexes through a
     /// validation or index job. Exact predecessor reads may use the durable runtime;
     /// installation remains unpublished until coordinated release. Historical
@@ -23276,6 +23295,7 @@ pub const DB = struct {
         var vector_admission: ReplicaVectorAdmission = .defer_work;
         var ordered_sources = false;
         var verify_only = false;
+        var authored_dense = false;
         if (effective_options.replica_local_only) {
             // Followers can retire an initial-build marker once ordered
             // publications have populated the canonical index. They cannot
@@ -23298,7 +23318,13 @@ pub const DB = struct {
                 ordered_sources = vector_admission == .complete or try self.replicaRepairSourcesComplete(alloc, entry.intent);
                 if (ordered_sources) break :blk true;
                 if (entry.intent.source_replay_state != .not_required) break :blk false;
-                break :blk try self.isReplicaLocalIndexRepair(alloc, config.*);
+                const local_index = try self.isReplicaLocalIndexRepair(alloc, config.*);
+                // Only an external single-source vector whose artifacts are
+                // supplied by the committed rows may rebuild a private dense
+                // generation. The pinned configuration is checked again by
+                // hash before building, and activation still requires ownership.
+                authored_dense = local_index and config.kind == .dense_vector;
+                break :blk local_index;
             };
             if ((!local and !verify_only) or effective_options.activation_check == null) {
                 result.deferred = true;
@@ -23662,9 +23688,9 @@ pub const DB = struct {
         // the head of a one-slot repair queue forever.
         if (try self.retireServiceableInitialBuild(alloc, repair_id, entry.intent)) |outcome| return outcome;
 
-        if (effective_options.replica_local_only and entry.intent.kind == .dense_vector) {
-            // Do not enter producer or shadow rebuild phases on a follower.
-            // Recheck coverage and the serving checkpoint next turn.
+        if (effective_options.replica_local_only and entry.intent.kind == .dense_vector and !authored_dense) {
+            // Generated vectors can only advance their existing projection
+            // from ordered output. They cannot create a shadow or run a provider.
             scheduleNativeProjectionMaintenance(self.async_context);
             result.deferred = true;
             return result;
@@ -23932,7 +23958,10 @@ pub const DB = struct {
                 defer current.deinit(alloc);
                 current_trigger = current.intent.trigger;
             }
+            // A replica may rebuild from authored vectors, but only the
+            // producer owner may schedule regeneration of missing artifacts.
             if (err == error.RepairSourceCoverageIncomplete and
+                !effective_options.replica_local_only and
                 entry.intent.kind == .dense_vector and
                 self.enrichment_runtime != null and
                 (current_trigger == .operator_generation_rebuild or
@@ -30671,7 +30700,12 @@ pub const DB = struct {
             var repair_state = repair_state_value;
             defer repair_state.deinit(self.alloc);
             for (repair_state.entries.items) |entry| {
-                if (@import("cypher").dependencies.contains(selected_indexes, entry.intent.index_name)) return error.NativeBackupRepairStateNotQuiescent;
+                const intent = entry.intent;
+                if (!@import("cypher").dependencies.contains(selected_indexes, intent.index_name)) continue;
+                if (types.write_stall_trace.enabled()) std.log.info("antfly_stall_repair backup=blocked group={d} kind={s} trigger={s} class={s} phase={s} automation={s} replay={s} candidate={} revision={d}", .{
+                    intent.group_id, @tagName(intent.kind), @tagName(intent.trigger), @tagName(intent.work_class), @tagName(intent.phase), @tagName(intent.automation), @tagName(intent.source_replay_state), intent.candidate_relative_path != null, intent.revision,
+                });
+                return error.NativeBackupRepairStateNotQuiescent;
             }
         } else |err| switch (err) {
             error.FileNotFound, error.DurableIndexRepairStateUnavailable => {},
@@ -138782,6 +138816,18 @@ test "db dense shadow activation rejects surplus candidate coverage" {
         return error.TestUnexpectedResult;
 
     const CoverageHook = struct {
+        fn advance(replica: *DB, id: u128) !DB.IndexRepairAdvanceResult {
+            // Catch-up and activation can yield a resumable candidate. Only
+            // advance through busy turns, never an actual coverage decision.
+            for (0..8) |_| {
+                const step = try replica.advanceIndexRepairIntent(std.testing.allocator, id, .{});
+                if (!step.busy) return step;
+                try std.testing.expect(!step.repaired and !step.terminal and !step.deferred);
+                try std.testing.expectEqual(@as(u64, 0), step.next_retry_at_ms);
+            }
+            return error.RepairActivationDidNotConverge;
+        }
+
         fn afterSnapshot(_: *anyopaque, hooked_db: *DB, index_name: []const u8, _: u64) !void {
             const key = try DB.denseArtifactTargetCounterKeyAlloc(hooked_db.alloc, index_name);
             defer hooked_db.alloc.free(key);
@@ -138795,13 +138841,23 @@ test "db dense shadow activation rejects surplus candidate coverage" {
         .ptr = &hook_context,
         .after_snapshot_build = CoverageHook.afterSnapshot,
     };
-    const outcome = try db.advanceIndexRepairIntent(alloc, repair_id, .{});
+    // Force one yield below the activation reserve. Neither a yield nor a
+    // retry deadline is evidence that surplus coverage has been rejected.
+    const yielded = try db.advanceIndexRepairIntent(alloc, repair_id, .{ .max_activation_pause_ms = 1 });
+    try std.testing.expect(yielded.busy and !yielded.repaired and !yielded.terminal);
+    const outcome = try CoverageHook.advance(&db, repair_id);
     db.shadow_index_repair_hook = null;
     try std.testing.expect(outcome.attempted);
     try std.testing.expect(outcome.deferred);
     try std.testing.expect(!outcome.terminal);
     try std.testing.expect(!outcome.repaired);
     try std.testing.expect(try db.hasPendingIndexRepairIntents(alloc));
+    {
+        var rejected = try db.loadIndexRepairEntryById(alloc, repair_id);
+        defer rejected.deinit(alloc);
+        try std.testing.expectEqualStrings("RepairSourceCoverageIncomplete", rejected.intent.last_error orelse "");
+        try std.testing.expect(rejected.intent.candidate_relative_path != null);
+    }
 
     // Restore the deliberately altered source metadata. The failed candidate
     // must not have replaced the previous healthy two-vector generation.
@@ -138823,7 +138879,7 @@ test "db dense shadow activation rejects surplus candidate coverage" {
 
     // Coverage failure makes this snapshot candidate insufficient. The next
     // turn discards it; the following turn rebuilds from authoritative source.
-    const reset = try db.advanceIndexRepairIntent(alloc, repair_id, .{});
+    const reset = try CoverageHook.advance(&db, repair_id);
     try std.testing.expect(reset.attempted);
     try std.testing.expect(reset.deferred);
     var reset_entry = try db.loadIndexRepairEntryById(alloc, repair_id);
@@ -138833,7 +138889,7 @@ test "db dense shadow activation rejects surplus candidate coverage" {
     try std.testing.expectEqual(@as(u32, 0), reset_entry.intent.failure_streak);
     reset_entry.deinit(alloc);
 
-    const recovered = try db.advanceIndexRepairIntent(alloc, repair_id, .{});
+    const recovered = try CoverageHook.advance(&db, repair_id);
     try std.testing.expect(recovered.attempted);
     try std.testing.expect(recovered.repaired);
     try std.testing.expect(!try db.hasPendingIndexRepairIntents(alloc));
@@ -186266,8 +186322,11 @@ test "source vector sealed backup retains exact payloads across writes and porta
     try std.testing.expect(identity.backup_seal_supported);
     const fence: @import("relational/integrity/topology.zig").Fence = .{ .role = .backup_snapshot, .transition_id = 900, .attempt = 1, .peer_group_id = 1, .owner_group_id = 1, .admission_epoch = identity.next_epoch, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest };
     try source.applyRelationalTopologyControl(.{ .fence = fence, .action = .begin }, null);
+    try std.testing.expect(try source.backupAllowsReplicaRepair());
+    try std.testing.expectEqual(.deferred, try source.schemaOwnerCatalogPolicyMode("", true, true));
     const handle = try source.sealBackupCohort("vectors", fence, .none);
     try source.applyRelationalTopologyControl(.{ .fence = fence, .action = .release }, null);
+    try std.testing.expect(!try source.backupAllowsReplicaRepair());
     try source.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"text\":\"after\",\"_embeddings\":{\"model\":[0,1,0]}}" }}, .sync_level = .full_index });
     try source.sync(true);
     try source.sync(true);

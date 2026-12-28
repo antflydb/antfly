@@ -424,6 +424,8 @@ FOCUSED = {
             "test_encrypted_lost_volume_recovery": (
                 "raft-document",
                 "raft-relational",
+                "quepaxa-restore-document",
+                "quepaxa-restore-relational",
                 "quepaxa-document",
                 "quepaxa-relational",
             ),
