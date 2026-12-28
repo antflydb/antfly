@@ -44,6 +44,14 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
+- [x] `2118clients` on the local binaries passed 13 grepaf checks
+  and six targeted Sources tests including publication and revocation.
+  All eight Raft checks passed at `265a293f58`.
+- [ ] Requalify `3da50bbe51` or a successor. Repeat remount and
+  replay across a busy close. Pin a histogram during actual algebraic
+  replay while backups remain excluded. Require progress for a concurrent
+  file image and a fenced reader, including cancellation and timeout.
+  Renew warm routing descriptors only on confirmed unchanged authority.
 - [x] Main incorporates upstream `2070d57fa3` through merge
   `a0e910f105`. Eight Raft checks passed again at `38e28e1eff`.
 - [x] Run 2116 on `4ee76cda07` passed 39 data-runtime checks and four

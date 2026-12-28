@@ -252,6 +252,14 @@ A one-slot test must admit an unrelated first page immediately after a
 failed rerank, preserve an exposed cursor through another failure, and
 deny a competing allocation while that cursor remains usable.
 
+A retained file image and a statement can each start with a different
+lock. An ordinary cursor producer must relinquish the query directory
+and publication guards before waiting on a statement's primary fence.
+After waking, it repeats discovery under the original deadline. A fenced
+producer that encounters another publisher releases its attempt. It may
+roll back only a directory created by that attempt. This lets a statement
+seal, open or dispose of its own image while another producer is pending.
+
 ### Permission changes and field projection
 
 A statement owns its data history. Each delivery still requires current
@@ -493,6 +501,15 @@ transaction debt at the native owner. Report lock and transaction causes
 separately from coordinator queue delay. These signals diagnose admission.
 A reader still needs a valid visibility interval on every participant.
 
+A routed point descriptor belongs to a specific catalog generation.
+After its TTL expires the coordinator still fetches the routes. It can
+retain the generation and its point descriptors only if both responses
+contained a matching authority and revision token and every compact
+definition and range agrees. A synthesized token cannot extend a lease.
+The comparison holds a reference outside the cache mutex. Publication
+checks the invalidation ticket, pointer and deadline again. The owner
+still samples live storage at admission.
+
 ### Independent capture after activation
 
 The catalog fixes the lineage before contacting any owner. A bounded
@@ -631,6 +648,24 @@ holds the primary visibility fence. Persist that proof in the generation
 before clearing admission. A crash before the proof leaves activation
 to the fenced repair worker. An ordinary index add or a caught-up
 cursor alone cannot authorize a new projection.
+
+The threaded executor can apply document-only algebraic replay during a
+statement capture when storage supplies snapshot isolation and atomic
+batches. Each effect transaction commits the prior-fact removal, replacement
+facts, cells and applied generation together. A separate worker callback
+advances contiguous progress. An intermediate pin can therefore see the
+effects before the checkpoint. Sample the worker before opening the
+transaction. Validate its configuration, status and effect ceiling on the
+pinned root. Correct a bounded gap only when both journal changes and
+before-images prove the result. Otherwise scan the same pinned primary.
+
+Replay holds the physical side of admission until its final lease retires.
+This excludes file images. It also increments the mutation revision and
+maintains the active count so optimistic readers can detect overlap. A
+native statement needs only logical exclusion for replay and retains the
+versions through storage. Manual executors, shadow builds, artifact
+metadata and indexes with unversioned effects still require logical
+exclusion. Storage admission counters sample the relevant lock directly.
 
 A replay cursor at the target says nothing about a shadow generation's
 publication. Use a retained serving namespace if valid. Otherwise fold

@@ -9,6 +9,25 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Run `2118` exercised all 205 registered case names and reported
+  three failures across the storage and owner suites. The Raft checks
+  passed 6 and 2 cases. The compiled owner suite passed 8 of 9.
+  `2118clients` passed 13 local grepaf and six Sources tests using
+  the built grepaf client. The Sources cases included revocation while
+  rechecking a viewer and denial during federated delivery.
+- At `265a293f58` the compiled remount regression failed 5 of
+  12 isolated repetitions. With `ANTFLY_BENCH_WRITE_STALL_TRACE=1`
+  it failed 9 of 20. Every traced failure recorded `close_apply`
+  contention at index 3 with a concurrent writer. The fixture used a
+  single nonblocking delivery for the idle close. `8afba85809` drives
+  the same decoded entry through worker admission on a temporary
+  refusal. Verify exact term, position and route, reject stale
+  deliveries and require the persisted decision after remount.
+- Candidate `3da50bbe51` includes the remount change, versioned replay
+  at `686f1a0823`, unchanged route renewal at `aecf4a6b38` and
+  retained file lock ordering. Run `2119` uses the stripped debug
+  build with the fresh timeline, fault injection and tracing. Keep
+  it separate from measurements of the optimized binary.
 - The `2118` suite at `265a293f58` passed 537 storage cases, with
   two failures and no reported leaks. A workerless index barrier
   missed the earlier text insertion, and an in-flight split returned
