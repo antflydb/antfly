@@ -295,6 +295,9 @@ pub const residual_block_mix_entries = .{
     .mix_input_vjp_row8 = "antfly_mix_residual_blocks_input_vjp_row8_bf16_f32",
     .blend_input_vjp_row8 = "antfly_controller_blend_rms_input_vjp_row8_f32",
     .pair_input_vjp_row8 = "antfly_normalized_pair_accumulate_input_vjp_row8_f32",
+    .pair_down_three_row8 = "antfly_controller_pair_down_three_row8_bf16",
+    .gates_blend_three = "antfly_controller_gates_blend_three_f32",
+    .norm_three_row8_f32 = "antfly_rms_norm_three_row8_f32_bf16",
 };
 pub const residual_block_mix = nativeProfile("residual_block_mix_bf16", "residual_block_mix_bf16.ptx", "residual_block_mix_bf16.cu", 80, residual_block_mix_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const patch_transformer_entries = .{

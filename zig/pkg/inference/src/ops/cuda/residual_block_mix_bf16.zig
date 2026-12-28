@@ -425,6 +425,62 @@ pub const Module = struct {
         try self.program.launch(ctx, .norm_row8_f32, rows, 1, threads, &norm_args);
     }
 
+    /// Three one-row controllers over one bank row and one destination row,
+    /// each computing the bits `controller` gives it alone, in three
+    /// launches for all three.
+    pub const ControllerThree = struct {
+        width: u32,
+        rank: u32,
+        first: DeviceBuffer,
+        second: DeviceBuffer,
+        destination: DeviceBuffer,
+        queries: [3]DeviceBuffer,
+        downs: [3]DeviceBuffer,
+        gates: [3]DeviceBuffer,
+        gammas: [3]DeviceBuffer,
+        epsilon: f32,
+        /// Scratch: BF16 `[3, rank]`, F32 `[3, width]` twice.
+        rank_rows: DeviceBuffer,
+        messages: DeviceBuffer,
+        blended: DeviceBuffer,
+        /// BF16 `[3, width]`.
+        output: DeviceBuffer,
+    };
+
+    pub fn controllerThree(self: *Module, ctx: *Context, c: ControllerThree) !void {
+        if (!controllerAdmits(c.width, c.rank) or !std.math.isFinite(c.epsilon) or c.epsilon <= 0) return error.InvalidShape;
+        const width: usize = c.width;
+        const matrix_bytes = @as(usize, c.rank) * width * 4;
+        inline for (0..3) |i| {
+            try buffer.validateRegions(4, .{ c.queries[i], c.downs[i], c.gates[i], c.gammas[i] }, .{ width * 4, matrix_bytes, matrix_bytes, width * 2 }, .{ 4, 2, 2, 2 }, 4);
+            if (!aligned16(&.{ c.queries[i], c.downs[i], c.gates[i], c.gammas[i] })) return error.InvalidShape;
+        }
+        try buffer.validateRegions(7, .{ c.first, c.second, c.destination, c.rank_rows, c.messages, c.blended, c.output }, .{
+            width * 2, width * 2, width * 4, @as(usize, c.rank) * 6, width * 12, width * 12, width * 6,
+        }, .{ 2, 2, 4, 2, 4, 4, 2 }, 3);
+        if (!aligned16(&.{ c.first, c.second, c.destination, c.rank_rows, c.messages, c.blended, c.output })) return error.InvalidShape;
+        try self.program.init(ctx);
+        const threads = row8Threads(c.width).?;
+        var w = c.width;
+        var rank = c.rank;
+        var pair_epsilon: f32 = 1e-6;
+        var queries = [3]u64{ c.queries[0].ptr, c.queries[1].ptr, c.queries[2].ptr };
+        var downs = [3]u64{ c.downs[0].ptr, c.downs[1].ptr, c.downs[2].ptr };
+        var gates = [3]u64{ c.gates[0].ptr, c.gates[1].ptr, c.gates[2].ptr };
+        var gammas = [3]u64{ c.gammas[0].ptr, c.gammas[1].ptr, c.gammas[2].ptr };
+        var pair_ptrs = [_]u64{ c.rank_rows.ptr, c.messages.ptr, c.destination.ptr, c.first.ptr, c.second.ptr };
+        var pair_args = [_]?*anyopaque{ &pair_ptrs[0], &pair_ptrs[1], &pair_ptrs[2], &pair_ptrs[3], &pair_ptrs[4], &queries, &downs, &w, &rank, &pair_epsilon };
+        try self.program.launch(ctx, .pair_down_three_row8, std.math.divCeil(u32, rank, pair_outputs) catch unreachable, 3, threads, &pair_args);
+        var gate_ptrs = [_]u64{ c.blended.ptr, c.rank_rows.ptr, c.destination.ptr, c.messages.ptr };
+        var gate_args = [_]?*anyopaque{ &gate_ptrs[0], &gate_ptrs[1], &gates, &gate_ptrs[2], &gate_ptrs[3], &w, &rank };
+        const columns_per_block = gate_threads / (rank / 8);
+        try self.program.launch(ctx, .gates_blend_three, std.math.divCeil(u32, w, columns_per_block) catch unreachable, 3, gate_threads, &gate_args);
+        var norm_ptrs = [_]u64{ c.output.ptr, c.blended.ptr };
+        var norm_epsilon = c.epsilon;
+        var norm_args = [_]?*anyopaque{ &norm_ptrs[0], &norm_ptrs[1], &gammas, &w, &norm_epsilon };
+        try self.program.launch(ctx, .norm_three_row8_f32, 3, 1, threads, &norm_args);
+    }
+
     pub const InputAdjoint = struct {
         shape: Shape,
         blocks: DeviceBuffer,

@@ -1353,17 +1353,18 @@ pub const cuda_row8_source =
     \\    store8((__nv_bfloat16*)out + base + at, mixed);
     \\}
     \\
-    \\extern "C" __global__ void antfly_controller_pair_down_row8_bf16(
+    \\namespace antfly_residual_row8 {
+    \\// One row of one controller: `base` is the row's offset in the bank
+    \\// blocks, the destination and the message (`message` and `pair` already
+    \\// point at this controller's rows), `rank_out` at its rank rows.
+    \\__device__ __forceinline__ void pair_down_row(
     \\    __nv_bfloat16* rank_out, float* message, __nv_bfloat16* pair, const float* dest,
     \\    const __nv_bfloat16* first, const __nv_bfloat16* second, const float* query,
-    \\    const __nv_bfloat16* down, uint32_t rows, uint32_t width, uint32_t rank, float eps
+    \\    const __nv_bfloat16* down, size_t base, size_t dest_base, uint32_t width, uint32_t rank, float eps
     \\) {
-    \\    using namespace antfly_residual_row8;
     \\    __shared__ float score_partial[5 * max_warps], message_partial[max_warps], down_partial[pair_outputs * max_warps];
-    \\    const unsigned row = blockIdx.y;
     \\    const unsigned at = threadIdx.x * 8u;
     \\    const bool active = at < width;
-    \\    const size_t base = (size_t)row * width;
     \\    const float query_scale = rsqrtf((float)width);
     \\    float q[8] = {}, a[8] = {}, b[8] = {}, d[8] = {};
     \\    float sums[5] = {};
@@ -1371,7 +1372,7 @@ pub const cuda_row8_source =
     \\        load8(query + at, q);
     \\        load8(first + base + at, a);
     \\        load8(second + base + at, b);
-    \\        load8(dest + base + at, d);
+    \\        load8(dest + dest_base + at, d);
     \\        score_terms(a, q, query_scale, sums[0], sums[1]);
     \\        score_terms(b, q, query_scale, sums[2], sums[3]);
     \\        sums[4] = square_terms(d);
@@ -1422,15 +1423,42 @@ pub const cuda_row8_source =
     \\        float value = acc[0];
     \\        #pragma unroll
     \\        for (unsigned o = 1; o < pair_outputs; ++o) if (threadIdx.x == o) value = acc[o];
-    \\        if (r < rank) rank_out[(size_t)row * rank + r] = __float2bfloat16_rn(value);
+    \\        if (r < rank) rank_out[r] = __float2bfloat16_rn(value);
     \\    }
     \\}
     \\
-    \\extern "C" __global__ void antfly_controller_gates_blend_f32(
-    \\    float* blended, const __nv_bfloat16* rank_in, const __nv_bfloat16* gates,
-    \\    const float* dest, const float* message, uint32_t rows, uint32_t width, uint32_t rank
+    \\template<class T> struct ControllerRows { T values[3]; };
+    \\} // namespace antfly_residual_row8
+    \\
+    \\extern "C" __global__ void antfly_controller_pair_down_row8_bf16(
+    \\    __nv_bfloat16* rank_out, float* message, __nv_bfloat16* pair, const float* dest,
+    \\    const __nv_bfloat16* first, const __nv_bfloat16* second, const float* query,
+    \\    const __nv_bfloat16* down, uint32_t rows, uint32_t width, uint32_t rank, float eps
     \\) {
     \\    using namespace antfly_residual_row8;
+    \\    const size_t base = (size_t)blockIdx.y * width;
+    \\    antfly_residual_row8::pair_down_row(rank_out + (size_t)blockIdx.y * rank, message, pair, dest, first, second, query, down, base, base, width, rank, eps);
+    \\}
+    \\
+    \\// Three controllers of one bank row and one destination row, one per
+    \\// `blockIdx.y`, each as its one-row `antfly_controller_pair_down_row8_bf16`.
+    \\extern "C" __global__ void antfly_controller_pair_down_three_row8_bf16(
+    \\    __nv_bfloat16* rank_out, float* messages, const float* dest,
+    \\    const __nv_bfloat16* first, const __nv_bfloat16* second,
+    \\    const __grid_constant__ antfly_residual_row8::ControllerRows<const float*> queries,
+    \\    const __grid_constant__ antfly_residual_row8::ControllerRows<const __nv_bfloat16*> downs,
+    \\    uint32_t width, uint32_t rank, float eps
+    \\) {
+    \\    const unsigned c = blockIdx.y;
+    \\    antfly_residual_row8::pair_down_row(rank_out + (size_t)c * rank, messages + (size_t)c * width, nullptr, dest, first, second,
+    \\        queries.values[c], downs.values[c], 0, 0, width, rank, eps);
+    \\}
+    \\
+    \\namespace antfly_residual_row8 {
+    \\__device__ __forceinline__ void gates_blend_rows(
+    \\    float* blended, const __nv_bfloat16* rank_in, const __nv_bfloat16* gates,
+    \\    const float* dest, uint32_t dest_stride, const float* message, uint32_t rows, uint32_t width, uint32_t rank
+    \\) {
     \\    const unsigned lanes = rank / 8u;
     \\    const unsigned column = blockIdx.x * (gate_threads / lanes) + threadIdx.x / lanes;
     \\    const unsigned part = threadIdx.x % lanes;
@@ -1455,9 +1483,29 @@ pub const cuda_row8_source =
     \\        }
     \\        if (active && part == 0u) {
     \\            const size_t at = (size_t)row * width + column;
-    \\            blended[at] = (1.0f - tanh_approx(forget)) * dest[at] + tanh_approx(gain) * message[at];
+    \\            blended[at] = (1.0f - tanh_approx(forget)) * dest[(size_t)row * dest_stride + column] + tanh_approx(gain) * message[at];
     \\        }
     \\    }
+    \\}
+    \\} // namespace antfly_residual_row8
+    \\
+    \\extern "C" __global__ void antfly_controller_gates_blend_f32(
+    \\    float* blended, const __nv_bfloat16* rank_in, const __nv_bfloat16* gates,
+    \\    const float* dest, const float* message, uint32_t rows, uint32_t width, uint32_t rank
+    \\) {
+    \\    antfly_residual_row8::gates_blend_rows(blended, rank_in, gates, dest, width, message, rows, width, rank);
+    \\}
+    \\
+    \\// Three controllers' one-row gates and blends (`blockIdx.y`), against one
+    \\// destination row.
+    \\extern "C" __global__ void antfly_controller_gates_blend_three_f32(
+    \\    float* blended, const __nv_bfloat16* rank_in,
+    \\    const __grid_constant__ antfly_residual_row8::ControllerRows<const __nv_bfloat16*> gates,
+    \\    const float* dest, const float* messages, uint32_t width, uint32_t rank
+    \\) {
+    \\    const unsigned c = blockIdx.y;
+    \\    antfly_residual_row8::gates_blend_rows(blended + (size_t)c * width, rank_in + (size_t)c * rank, gates.values[c],
+    \\        dest, 0, messages + (size_t)c * width, 1, width, rank);
     \\}
     \\
     \\extern "C" __global__ void antfly_controller_blend_rms_row8_f32_bf16(
@@ -1663,14 +1711,11 @@ pub const cuda_row8_source =
     \\    store8(dx, acc);
     \\}
     \\
-    \\extern "C" __global__ void antfly_rms_norm_row8_f32_bf16(
-    \\    __nv_bfloat16* out, const float* input, const __nv_bfloat16* gamma, uint32_t width, float eps
-    \\) {
-    \\    using namespace antfly_residual_row8;
+    \\namespace antfly_residual_row8 {
+    \\__device__ __forceinline__ void rms_norm_row(__nv_bfloat16* out, const float* input, const __nv_bfloat16* gamma, uint32_t width, float eps, size_t base) {
     \\    __shared__ float norm_partial[max_warps];
     \\    const unsigned at = threadIdx.x * 8u;
     \\    const bool active = at < width;
-    \\    const size_t base = (size_t)blockIdx.x * width;
     \\    float x[8] = {};
     \\    if (active) load8(input + base + at, x);
     \\    float square[1] = {square_terms(x)};
@@ -1682,6 +1727,21 @@ pub const cuda_row8_source =
     \\    #pragma unroll
     \\    for (unsigned j = 0; j < 8; ++j) x[j] = (x[j] * norm) * g[j];
     \\    store8(out + base + at, x);
+    \\}
+    \\} // namespace antfly_residual_row8
+    \\
+    \\extern "C" __global__ void antfly_rms_norm_row8_f32_bf16(
+    \\    __nv_bfloat16* out, const float* input, const __nv_bfloat16* gamma, uint32_t width, float eps
+    \\) {
+    \\    antfly_residual_row8::rms_norm_row(out, input, gamma, width, eps, (size_t)blockIdx.x * width);
+    \\}
+    \\
+    \\// One gamma a row: the three controllers' norms.
+    \\extern "C" __global__ void antfly_rms_norm_three_row8_f32_bf16(
+    \\    __nv_bfloat16* out, const float* input, const __grid_constant__ antfly_residual_row8::ControllerRows<const __nv_bfloat16*> gammas,
+    \\    uint32_t width, float eps
+    \\) {
+    \\    antfly_residual_row8::rms_norm_row(out, input, gammas.values[blockIdx.x], width, eps, (size_t)blockIdx.x * width);
     \\}
     \\
 ;
