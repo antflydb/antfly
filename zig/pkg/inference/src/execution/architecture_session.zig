@@ -6396,6 +6396,11 @@ fn prepareColdNativeWhisperWithInitial(session: Session, allocator: std.mem.Allo
 fn prepareColdWhisperPhases(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, config: whisper_mod.Config, geometry: whisper_arch.CacheGeometry, base: *const @import("../backends/session.zig").RunPermit, encoder: ColdWhisperEncoder, initial_rows: ?usize) !?*ColdNativeWhisper {
     if (session.backend() != .native and session.backend() != .cuda and
         !(session.backend() == .metal and encoder != .resident)) return null;
+    // `ANTFLY_WHISPER_PLAN_COMPUTE=1`: no dense decoder program, so the
+    // decoder steps run as PlanCompute forwards of the architecture code on
+    // every backend (the measurement switch for moving Metal and Native off
+    // the dense schedule).
+    if (platform.env.getenvBool("ANTFLY_WHISPER_PLAN_COMPUTE")) return null;
     if (encoder == .shared_provider and session.backend() == .metal) if (encoder.shared_provider.backend.operationToken()) |token| {
         var source_epoch = (try token.retainCleanupEpoch()) orelse return null;
         defer source_epoch.release();
