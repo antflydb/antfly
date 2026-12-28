@@ -247,6 +247,9 @@ pub const SearchTextQueryExecutor = struct {
     /// An authenticated provider ordinal map can project identity without
     /// fetching a stored-key page. Null preserves ordinary key hydration.
     project_doc_num: ?*const fn (?*anyopaque, Allocator, *const index_mod.IndexSnapshot, u32) anyerror!?[]u8 = null,
+    /// Mixed embedded indexes admit both literal document keys and public
+    /// aliases for binary artifact keys. Provider keys are one-to-one.
+    native_artifact_ids: bool = false,
     native_key: ?*const fn (?*anyopaque, Allocator, []const u8) anyerror![]u8 = null,
     acquire_text_source: ?*const fn (?*anyopaque, ?[]const u8) anyerror!?PinnedTextSource = null,
     /// Primary rows can disappear independently of a derived posting. Keep
@@ -17587,7 +17590,8 @@ fn searchTextQueryScoped(
     var value_execution = ValueExecution{ .a = alloc, .scope = text_source.valueProjectionScope(), .snapshot = text_source.snapshot, .req = effective_req, .load_ctx = executor.ctx, .load = executor.load_stored, .load_many = executor.load_many_stored_values, .open_projected = executor.open_logical_sources };
     defer value_execution.deinit();
     var base_search_query = if (effective_req.text_navigation_plan) |prepared| prepared.query else try textQueryToSearchQueryWithValues(arena_alloc, text_query, text_source.text_analysis, text_source.runtime_schema, &value_execution);
-    if (executor.native_key) |native_key| base_search_query = try projectTextQueryKeys(arena_alloc, executor.ctx, native_key, base_search_query);
+    const keys = TextKeyProjection{ .arena = arena_alloc, .ctx = executor.ctx, .provider = executor.native_key, .artifacts = executor.native_artifact_ids };
+    if (keys.active()) base_search_query = try keys.projectQuery(base_search_query);
     // Full-text projection publishes replacement snapshots independently of
     // query execution. Pin this generation for the entire request: a borrowed
     // snapshot can otherwise reach refcount zero while a concurrent write is
@@ -17739,11 +17743,11 @@ fn searchTextQueryScoped(
         .live_filter_doc_set = executor.live_filter_doc_set,
         .nonvisible_doc_set = executor.nonvisible_doc_set,
         .project_ordinals_to_doc_ids = false,
-        .retain_legacy_union = executor.native_key == null and
+        .retain_legacy_union = !keys.active() and
             (shared_legacy or constraint_req.filter_query_json.len != 0 or constraint_req.exclusion_query_json.len != 0) and
             (chunk_backed or try snapshot.hasDocOrdinalCoverage()),
         .text_snapshot_for_doc_num_projection = snapshot,
-        .text_project_parent_keys = chunk_backed and executor.native_key == null,
+        .text_project_parent_keys = chunk_backed and !keys.active(),
         .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns },
         .apply_live_all_docs = apply_broad_live_all_docs,
     });
@@ -17774,14 +17778,13 @@ fn searchTextQueryScoped(
             .nonvisible_doc_set = executor.nonvisible_doc_set,
             .project_ordinals_to_doc_ids = false,
             .identity_read_generation = effective_req.identity_read_generation,
-            .text_project_parent_keys = chunk_backed and executor.native_key == null,
+            .text_project_parent_keys = chunk_backed and !keys.active(),
             .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns },
         });
     }
     const resolved_filter_ns = if (bench_query_profile) platform_time.monotonicNs() - resolved_filter_start_ns else 0;
     const convert_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
-    try projectConstraintKeys(alloc, executor.ctx, executor.native_key, &native_constraints);
-    try convertNativeDocIdsToTextDocNumsAlloc(alloc, effective_req, snapshot, &native_constraints);
+    try convertNativeDocIdsToTextDocNumsAlloc(alloc, effective_req, snapshot, &native_constraints, keys);
     try normalizeNativeDocNumConstraintsAlloc(alloc, &native_constraints);
     const convert_constraints_ns = if (bench_query_profile) platform_time.monotonicNs() - convert_start_ns else 0;
     // Replicated splits can retain source postings after ownership moves.
@@ -18446,26 +18449,58 @@ fn textSearchQueryWithNativeDocIdsAlloc(
     } };
 }
 
-fn projectTextQueryKeys(alloc: Allocator, ctx: ?*anyopaque, project: *const fn (?*anyopaque, Allocator, []const u8) anyerror![]u8, query: search_mod.SearchQuery) anyerror!search_mod.SearchQuery {
-    var mapped = query;
-    switch (query) {
-        .doc_id => |ids| {
-            const keys = try alloc.alloc([]const u8, ids.ids.len);
-            for (keys, ids.ids) |*key, previous| key.* = try project(ctx, alloc, previous);
-            mapped.doc_id.ids = keys;
-        },
-        .bool_query => |boolean| {
-            inline for (.{ "must", "should", "must_not" }) |field| {
-                const previous = @field(boolean, field);
-                const children = try alloc.alloc(search_mod.SearchQuery, previous.len);
-                for (children, previous) |*child, value| child.* = try projectTextQueryKeys(alloc, ctx, project, value);
-                @field(mapped.bool_query, field) = children;
-            }
-        },
-        else => {},
+const TextKeyProjection = struct {
+    arena: Allocator,
+    ctx: ?*anyopaque,
+    provider: ?*const fn (?*anyopaque, Allocator, []const u8) anyerror![]u8,
+    artifacts: bool,
+
+    fn active(self: @This()) bool {
+        return self.provider != null or self.artifacts;
     }
-    return mapped;
-}
+
+    // Borrow literal IDs for the entire request. An "af1:" spelling can
+    // identify both a primary and an artifact, so add native member keys to
+    // the same doc_id clause without widening any other Boolean clause.
+    fn project(self: @This(), ids: []const []const u8) ![]const []const u8 {
+        if (self.provider) |map| {
+            const mapped = try self.arena.alloc([]const u8, ids.len);
+            for (ids, mapped) |id, *key| key.* = try map(self.ctx, self.arena, id);
+            return mapped;
+        }
+        if (!self.artifacts) return ids;
+        var aliases: usize = 0;
+        for (ids) |id| aliases += @intFromBool(artifact_ids.isPublicArtifactId(id));
+        if (aliases == 0) return ids;
+        const expanded = try self.arena.alloc([]const u8, ids.len + aliases);
+        @memcpy(expanded[0..ids.len], ids);
+        var n = ids.len;
+        for (ids) |id| {
+            var ref = (try artifact_ids.possibleArtifactRef(self.arena, id)) orelse continue;
+            defer ref.deinit(self.arena);
+            expanded[n] = try artifact_ids.internalKeyForArtifactRefAlloc(self.arena, ref);
+            n += 1;
+        }
+        return expanded[0..n];
+    }
+
+    fn projectQuery(self: @This(), query: search_mod.SearchQuery) anyerror!search_mod.SearchQuery {
+        var mapped = query;
+        switch (query) {
+            .doc_id => |ids| mapped.doc_id.ids = try self.project(ids.ids),
+            .bool_query => |boolean| {
+                inline for (.{ "must", "should", "must_not" }) |field| {
+                    const previous = @field(boolean, field);
+                    const children = try self.arena.alloc(search_mod.SearchQuery, previous.len);
+                    for (children, previous) |*child, value| child.* = try self.projectQuery(value);
+                    @field(mapped.bool_query, field) = children;
+                }
+            },
+            else => {},
+        }
+        return mapped;
+    }
+};
 
 fn projectConstraintKeys(alloc: Allocator, ctx: ?*anyopaque, project: ?*const fn (?*anyopaque, Allocator, []const u8) anyerror![]u8, constraints: *NativeDocIdConstraints) !void {
     const callback = project orelse return;
@@ -18494,9 +18529,11 @@ fn convertNativeDocIdsToTextDocNumsAlloc(
     req: types.SearchRequest,
     snapshot: *const index_mod.IndexSnapshot,
     constraints: *NativeDocIdConstraints,
+    keys: TextKeyProjection,
 ) !void {
     if (constraints.filter_doc_ids.len > 0) {
-        const mapped = try textDocNumsForDocIdsAlloc(alloc, req, snapshot, constraints.filter_doc_ids);
+        const mapped = try textDocNumsForDocIdsAlloc(alloc, req, snapshot, try keys.project(constraints.filter_doc_ids));
+        errdefer alloc.free(mapped);
         if (constraints.filter_doc_nums.len > 0) {
             const intersected = try intersectDocNumsAlloc(alloc, constraints.filter_doc_nums, mapped);
             if (constraints.filter_doc_nums_owned and constraints.filter_doc_nums.len > 0) alloc.free(@constCast(constraints.filter_doc_nums));
@@ -18512,7 +18549,8 @@ fn convertNativeDocIdsToTextDocNumsAlloc(
     }
 
     if (constraints.exclude_doc_ids.len > 0) {
-        const mapped = try textDocNumsForDocIdsAlloc(alloc, req, snapshot, constraints.exclude_doc_ids);
+        const mapped = try textDocNumsForDocIdsAlloc(alloc, req, snapshot, try keys.project(constraints.exclude_doc_ids));
+        errdefer alloc.free(mapped);
         if (constraints.exclude_doc_nums.len > 0) {
             const merged = try unionDocNumsAlloc(alloc, constraints.exclude_doc_nums, mapped);
             if (constraints.exclude_doc_nums_owned and constraints.exclude_doc_nums.len > 0) alloc.free(@constCast(constraints.exclude_doc_nums));
@@ -18567,8 +18605,6 @@ fn textDocNumsForDocIdsAlloc(
     defer identity_scratch.deinit();
     var doc_id_set = try BorrowedDocIdSet.initAlloc(alloc, doc_ids);
     defer doc_id_set.deinit(alloc);
-    var doc_num_set = std.AutoHashMapUnmanaged(u32, void).empty;
-    defer doc_num_set.deinit(alloc);
 
     var out = std.ArrayListUnmanaged(u32).empty;
     errdefer out.deinit(alloc);
@@ -18589,12 +18625,11 @@ fn textDocNumsForDocIdsAlloc(
                     if (deleted.contains(local_doc)) continue;
                 }
                 identity_scratch.reset();
-                const stored = .{ .id = (try seg.reader.storedIdScoped(identity_scratch.allocator(), local_doc)) orelse continue };
-                if (!(try storedDocumentMatchesPublicDocIdFilterAlloc(alloc, stored.id, &doc_id_set))) continue;
-                const doc_num = doc_offset + local_doc;
-                const gop = try doc_num_set.getOrPut(alloc, doc_num);
-                if (gop.found_existing) continue;
-                try out.append(alloc, doc_num);
+                const scratch = identity_scratch.allocator();
+                const id = (try seg.reader.storedIdScoped(scratch, local_doc)) orelse continue;
+                if (!(try storedDocumentMatchesPublicDocIdFilterAlloc(scratch, id, &doc_id_set))) continue;
+                // Every segment contributes its own disjoint, increasing range.
+                try out.append(alloc, doc_offset + local_doc);
             }
         }
         doc_offset += seg.reader.doc_count;
@@ -18613,12 +18648,14 @@ fn storedDocumentMatchesPublicDocIdFilterAlloc(
     doc_ids: *const BorrowedDocIdSet,
 ) !bool {
     if (doc_ids.contains(stored_id)) return true;
-    if (try artifact_ids.decodeArtifactRefAlloc(alloc, stored_id)) |decoded| {
-        var artifact_ref = decoded;
-        defer artifact_ref.deinit(alloc);
-        return doc_ids.contains(artifact_ref.document_id);
-    }
-    return false;
+    if (!internal_keys.isInternalUserKey(stored_id)) return false;
+    const end = internal_keys.findComponentTerminator(stored_id, 1) orelse return false;
+    if (end + 2 >= stored_id.len or stored_id[end + 2] != internal_keys.artifact_kind) return false;
+    const body = stored_id[1..end];
+    if (try internal_keys.decodeBodyView(body)) |id| return doc_ids.contains(id);
+    const decoded = try internal_keys.decodeBodyAlloc(alloc, body);
+    defer alloc.free(decoded);
+    return doc_ids.contains(decoded);
 }
 
 test "text doc id conversion checks deadline while scanning" {

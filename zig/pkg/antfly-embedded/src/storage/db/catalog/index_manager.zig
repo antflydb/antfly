@@ -47720,7 +47720,8 @@ test "multi-source consumers participate in generation routing and preserve sour
     for ([_]enrichment_catalog.EnrichmentConfig{
         .{ .name = "text_chunks", .kind = .chunk, .source_field = "body", .chunk_size = 64 },
         .{ .name = "graph_chunks", .kind = .chunk, .source_field = "relations", .chunk_size = 64 },
-        .{ .name = "unrelated_chunks", .kind = .chunk, .source_field = "notes", .chunk_size = 64, .full_text_index = true },
+        .{ .name = "unrelated_chunks", .kind = .chunk, .source_field = "notes", .chunk_size = 64, .chunker_json = "{\"provider\":\"antfly\",\"full_text_index\":{},\"text\":{\"target_tokens\":32,\"overlap_tokens\":0}}" },
+        .{ .name = "unused_legacy", .kind = .chunk, .source_field = "notes", .chunk_size = 64, .chunker_json = "{" },
     }) |cfg| try std.testing.expect(try manager.ensureChunkEnrichment(cfg));
     try std.testing.expect(try manager.ensureEmbeddingEnrichment(.{
         .name = "sparse_terms_v1",
@@ -47793,6 +47794,14 @@ test "multi-source consumers participate in generation routing and preserve sour
         .kind = .full_text,
         .config_json = "{}",
     }, "unrelated_chunks"));
+    const implicit_consumers = try manager.indexesDependingOnArtifact(alloc, "unrelated_chunks");
+    defer {
+        for (implicit_consumers) |name| alloc.free(name);
+        alloc.free(implicit_consumers);
+    }
+    try std.testing.expectEqual(1, implicit_consumers.len);
+    try std.testing.expectEqualStrings("default_text", implicit_consumers[0]);
+
     const unrelated_targets = try manager.textIndexesForChunk(alloc, "unrelated_chunks", true);
     defer {
         for (unrelated_targets) |name| alloc.free(name);

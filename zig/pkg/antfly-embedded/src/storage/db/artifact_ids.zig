@@ -25,8 +25,10 @@ pub fn isPublicArtifactId(key: []const u8) bool {
     return std.mem.startsWith(u8, key, public_id_prefix);
 }
 
-/// Graph nodes can also be ordinary document keys that begin with "af1:".
-pub fn graphArtifactRef(alloc: Allocator, key: []const u8) !?types.ArtifactRef {
+pub const graphArtifactRef = possibleArtifactRef;
+
+/// In mixed namespaces even a malformed "af1:" key can be a literal document.
+pub fn possibleArtifactRef(alloc: Allocator, key: []const u8) !?types.ArtifactRef {
     return decodeArtifactPublicIdAlloc(alloc, key) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,

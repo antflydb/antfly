@@ -4481,16 +4481,19 @@ pub const SearchResult = struct {
         self.sort_profile = owned;
     }
 
+    /// A hydration worker can hand off bodies independently of its metadata.
+    pub fn deinitHit(self: *const SearchResult, hit: *SearchHit) void {
+        if (self.stored_data_allocator) |body_allocator| {
+            if (hit.stored_data) |body| body_allocator.free(body);
+            hit.stored_data = null;
+        }
+        hit.deinit(self.alloc);
+    }
+
     pub fn deinit(self: *SearchResult) void {
         if (self.value_search_profile_json) |json| self.alloc.free(json);
         if (self.sort_profile_storage) |storage| self.alloc.free(storage);
-        for (self.hits) |*hit| {
-            if (self.stored_data_allocator) |body_allocator| {
-                if (hit.stored_data) |body| body_allocator.free(body);
-                hit.stored_data = null;
-            }
-            hit.deinit(self.alloc);
-        }
+        for (self.hits) |*hit| self.deinitHit(hit);
         if (self.hits.len > 0) self.alloc.free(self.hits);
         for (self.graph_results) |*graph_result| graph_result.deinit(self.alloc);
         if (self.graph_results.len > 0) self.alloc.free(self.graph_results);

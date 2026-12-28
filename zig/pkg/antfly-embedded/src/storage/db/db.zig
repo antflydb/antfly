@@ -63041,7 +63041,7 @@ pub const DB = struct {
             // Native artifact IDs are binary storage keys. Public sort/cursor
             // identity must be projected before comparing and selecting a page.
             .project_key = if (chunk_backed_for_filter and member_mode_for_filter) publicArtifactSearchKeyCallback else null,
-            .native_key = if (chunk_backed_for_filter and member_mode_for_filter) nativeArtifactSearchKeyCallback else null,
+            .native_artifact_ids = chunk_backed_for_filter and member_mode_for_filter,
             .filter_candidate_presence = true,
             .ctx = self,
             .text_index_entry = textIndexEntryCallback,
@@ -63073,13 +63073,8 @@ pub const DB = struct {
 
     fn publicArtifactSearchKeyCallback(_: ?*anyopaque, alloc: Allocator, key: []const u8) ![]u8 {
         var identity = try artifact_ids.resolvePublicHitIdentityAlloc(alloc, key);
-        defer identity.deinit(alloc);
-        return alloc.dupe(u8, identity.id);
-    }
-    fn nativeArtifactSearchKeyCallback(_: ?*anyopaque, alloc: Allocator, key: []const u8) ![]u8 {
-        var ref = (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, key)) orelse return alloc.dupe(u8, key);
-        defer ref.deinit(alloc);
-        return artifact_ids.internalKeyForArtifactRefAlloc(alloc, ref);
+        if (identity.artifact_ref) |*ref| ref.deinit(alloc);
+        return identity.id;
     }
 
     fn proveTextQueryAccessPaths(self: *DB, alloc: Allocator, index_name: ?[]const u8, text_query: types.TextQuery) !void {
@@ -130508,7 +130503,7 @@ test "db shared chunk-backed index checks an artifact-shaped document key under 
     try db.addIndex(.{
         .name = "dv_v1",
         .kind = .dense_vector,
-        .config_json = "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"artifact_name\":\"body_chunks_v1\",\"chunker\":{\"provider\":\"antfly\",\"store_chunks\":false,\"full_text_index\":{},\"text\":{\"target_tokens\":4,\"overlap_tokens\":1}}}}",
+        .config_json = "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"artifact_name\":\"body_chunks_v1\",\"chunker\":{\"provider\":\"antfly\",\"store_chunks\":false,\"full_text_index\":{},\"text\":{\"target_tokens\":64,\"overlap_tokens\":1}}}}",
     });
     // A fresh ordinary document whose key encodes a chunk of an expired one.
     const shaped_key = try expectedChunkArtifactPublicIdAlloc(alloc, "doc:old", "body_chunks_v1", 0);
@@ -130552,6 +130547,74 @@ test "db shared chunk-backed index checks an artifact-shaped document key under 
         try std.testing.expect(page.hits[0].artifact_ref == null);
         try std.testing.expectEqual(0, page.hits[0].chunk_hits.len);
         try std.testing.expect(std.mem.indexOf(u8, page.hits[0].stored_data orelse return error.MissingPrimaryStored, "zebracorn") != null);
+    }
+
+    try db.batch(.{
+        .writes = &.{.{ .key = "af1:bad", .value = "{\"title\":\"easydragon\"}" }},
+        .sync_level = .full_index,
+    });
+    try waitForDerivedReplayTarget(&db);
+    for ([_][]const u8{ shaped_key, "af1:bad" }, [_][]const u8{ "zebracorn", "easydragon" }) |id, term| {
+        const match: types.TextQuery = .{ .match = .{ .field = "title", .text = term } };
+        const exact: types.TextQuery = .{ .doc_id = .{ .ids = &.{id} } };
+        for ([_]types.SearchRequest{
+            .{ .full_text = exact },
+            .{ .full_text = .{ .bool_query = .{ .must = &.{ match, exact } } } },
+            .{ .full_text = match, .filter_doc_ids = &.{id}, .filter_doc_ids_positive = true },
+            .{ .full_text = match, .filter_doc_ids = &.{ id, "absent" }, .filter_doc_ids_positive = true },
+            .{ .full_text = match, .exclude_doc_ids = &.{id} },
+            .{ .full_text = match, .exclude_doc_ids = &.{ id, "absent" } },
+        }) |req| {
+            var search = req;
+            search.index_name = "full_text_index_v0";
+            search.return_mode = .member;
+            var page = try db.search(alloc, search);
+            defer page.deinit();
+            const expected: usize = if (search.exclude_doc_ids.len == 0) 1 else 0;
+            try std.testing.expectEqual(expected, page.hits.len);
+            try std.testing.expectEqual(expected, page.total_hits);
+            if (expected != 0) {
+                try std.testing.expectEqualStrings(id, page.hits[0].id);
+                try std.testing.expect(page.hits[0].artifact_ref == null);
+            }
+        }
+    }
+    // The primary and a later live chunk can share the public spelling.
+    try db.batch(.{
+        .writes = &.{.{ .key = "doc:old", .value = "{\"body\":\"zebracorn\"}" }},
+        .sync_level = .full_index,
+    });
+    try db.enrichment_runtime.?.waitForApplied(4);
+    try waitForDerivedReplayTarget(&db);
+    const all: types.TextQuery = .{ .match = .{ .field = "_all", .text = "zebracorn" } };
+    const exact: types.TextQuery = .{ .doc_id = .{ .ids = &.{shaped_key} } };
+    for ([_]types.TextQuery{ all, exact, .{ .bool_query = .{ .must = &.{all}, .must_not = &.{exact} } } }, [_]usize{ 3, 2, 1 }) |query, count| {
+        var overlap = try db.search(alloc, .{
+            .index_name = "full_text_index_v0",
+            .full_text = query,
+            .return_mode = .member,
+            .include_stored = true,
+        });
+        defer overlap.deinit();
+        try std.testing.expectEqual(count, overlap.hits.len);
+        try std.testing.expectEqual(count, overlap.total_hits);
+        var primaries: usize = 0;
+        var chunks: usize = 0;
+        for (overlap.hits) |hit| {
+            if (!std.mem.eql(u8, hit.id, shaped_key)) {
+                try std.testing.expectEqualStrings("doc:old", hit.id);
+                continue;
+            }
+            if (hit.artifact_ref) |ref| {
+                try std.testing.expectEqualStrings("doc:old", ref.document_id);
+                chunks += 1;
+            } else {
+                try std.testing.expect(std.mem.indexOf(u8, hit.stored_data.?, "title") != null);
+                primaries += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, @intFromBool(count != 1)), primaries);
+        try std.testing.expectEqual(primaries, chunks);
     }
 }
 
