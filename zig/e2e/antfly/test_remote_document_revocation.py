@@ -250,7 +250,9 @@ def test_remote_document_grant_revocation(
             else:
                 api.delete(policy)
 
-        def match(path, body, *, key=key, owner_method=owner_method):
+        def match(
+            path, body, *, key=key, owner_method=owner_method, ranked_rows=sources
+        ):
             if not path.startswith(prefix):
                 return False
             if ranked:
@@ -259,7 +261,9 @@ def test_remote_document_grant_revocation(
                 if not path.endswith("/query"):
                     return False
                 page = json.loads(body)["responses"][0]
-                return sorted(h["_id"] for h in page["hits"]["hits"]) == sorted(sources)
+                return sorted(h["_id"] for h in page["hits"]["hits"]) == sorted(
+                    ranked_rows
+                )
             if joining:
                 return path.endswith("/query") and bool(body)
             if key is None:
@@ -307,17 +311,17 @@ def test_remote_document_grant_revocation(
                 **creds,
             )
 
-        def allowed(response):
+        def allowed(response, *, ranked_rows=sources):
             assert response.status_code == expected, response.text
             if filtered:
                 assert hidden["title"] not in response.text
             if ranked:
                 result = response.json()["responses"][0]
                 hits = result["hits"]["hits"]
-                assert int(result["hits"]["total"]["value"]) == len(sources)
-                assert sorted(h["_id"] for h in hits) == sorted(sources)
+                assert int(result["hits"]["total"]["value"]) == len(ranked_rows)
+                assert sorted(h["_id"] for h in hits) == sorted(ranked_rows)
                 for hit in hits:
-                    source = sources[hit["_id"]]
+                    source = ranked_rows[hit["_id"]]
                     assert hit["_source"] == source
                     snippets = [
                         part["text"].lower() for part in hit["_highlights"]["title"]
@@ -328,7 +332,7 @@ def test_remote_document_grant_revocation(
                 buckets = result["aggregations"]["tiers"]["buckets"]
                 assert sorted(
                     (b["key"], int(b["doc_count"])) for b in buckets
-                ) == sorted((row["tier"], 1) for row in sources.values())
+                ) == sorted((row["tier"], 1) for row in ranked_rows.values())
             elif joining:
                 result = response.json()["responses"][0]
                 profile = result["profile"]["join"]
@@ -383,6 +387,38 @@ def test_remote_document_grant_revocation(
         )
         denied(replaced, (403,))
         allowed(fetch())
+
+        if surface == "ranked_reply_unfiltered":
+            # Hold the completed two-hit owner page while narrowing the
+            # reader's grant. The same bearer must obtain a fresh, one-hit
+            # owner page, including its snippets and aggregation counts.
+            changed = reads.during(
+                match,
+                lambda: api.put(policy, {"term": {"tier": "silver"}}),
+                fetch,
+                200,
+                "POST",
+                at_reply=True,
+            )
+            denied(changed, (403,))
+            silver = {"doc-b": hidden}
+            restricted = reads.during(
+                lambda path, body: match(path, body, ranked_rows=silver),
+                lambda: None,
+                fetch,
+                200,
+                "POST",
+                at_reply=True,
+            )
+            allowed(restricted, ranked_rows=silver)
+            assert "doc-a" not in restricted.text
+            assert "gold" not in restricted.text.lower()
+            api.delete(policy)
+            restored = reads.during(
+                match, lambda: None, fetch, 200, "POST", at_reply=True
+            )
+            allowed(restored)
+            _record_revocation(request, "ranked-filter", changed, restricted, restored)
 
         if surface == "get_present":
             # Leave the new filter active after a successful owner GET.

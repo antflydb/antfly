@@ -14786,10 +14786,36 @@ pub const DataServer = struct {
         return antfly.public_api.indexes.collectArtifactEnrichmentsFromTableIndexesJson(a, indexes_json);
     }
 
-    fn contextStatement(ptr: *anyopaque, a: std.mem.Allocator, owner_table_id: u64, request: []const u8) anyerror![]u8 {
+    fn contextStatement(
+        ptr: *anyopaque,
+        a: std.mem.Allocator,
+        request: @import("../api/context_statement_transport.zig").Request,
+        cancellation: antfly.db.types.CancellationToken,
+    ) anyerror![]const []const u8 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const transport = @import("../api/context_statement_transport.zig");
+        if (try request.destination(a)) |authority| {
+            const here = self.store_registration orelse return error.ContextSearchUnavailable;
+            if (here.node_id != authority.node_id or here.store_id != authority.store_id) {
+                // Resolve the exact registered store. A statement may not
+                // supply a URI or select another node as a fallback.
+                const context: antfly.public_api.operation.RequestContext = .{
+                    .deadline_ns = platform_time.monotonicNs() +| 30 * std.time.ns_per_s,
+                    .cancellation = cancellation,
+                };
+                const base = (try self.status_source.nativeOwnerDataUri(a, authority.node_id, authority.store_id, context)) orelse
+                    return error.ContextSearchUnavailable;
+                const cfg = &self.api_server_cfg;
+                var nonce: [32]u8 = undefined;
+                try (self.dataRaftIo() orelse return error.ContextSearchUnavailable).randomSecure(&nonce);
+                return transport.fetch(a, try self.distributedReadExecutor(), .{
+                    .secret = cfg.internal_service_secret orelse return error.ContextSearchUnavailable,
+                    .issuer = cfg.internal_service_issuer orelse return error.ContextSearchUnavailable,
+                }, base, nonce, request, context);
+            }
+        }
         const server = if (self.http_server) |*server| server else return error.ContextSearchUnavailable;
-        return server.executeContextStatement(a, owner_table_id, request);
+        return request.members(a, server);
     }
 
     fn contextParseQuery(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, body: []const u8) anyerror!antfly.db.types.SearchRequest {

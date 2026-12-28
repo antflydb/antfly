@@ -22719,7 +22719,10 @@ pub const ApiHttpServer = struct {
                 break :principal identity.credential_principal;
             } else if (request.principal != null or self.cfg.auth_enabled) return error.Forbidden else stored_destination_authorization.auth_disabled_principal;
             const template = try std.json.Stringify.valueAlloc(a, parts.parameters, .{});
-            const payload = try parts.payloadAlloc(a, owner_table_id, template);
+            // User and API key credentials are local to their issuing store.
+            // Bind its stable identity, never a host name or network URL.
+            const authority = if (declarer != null) self.cfg.managed_coordinator else null;
+            const payload = try parts.payloadAlloc(a, owner_table_id, template, authority);
             const authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
             const signature = authorizer.signatureAlloc(a, principal, payload) catch |err| switch (err) {
                 error.OutOfMemory => return err,
@@ -22729,6 +22732,10 @@ pub const ApiHttpServer = struct {
             try grant.put(a, "principal", .{ .string = principal });
             try grant.put(a, "parameters", .{ .string = template });
             try grant.put(a, "signature", .{ .string = signature });
+            if (authority) |id| {
+                const encoded = try std.json.Stringify.valueAlloc(a, id, .{});
+                try grant.put(a, "issuer", try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{}));
+            }
             try spec.object.put(a, context_statement_grant_field, .{ .object = grant });
         }
     }
@@ -22755,7 +22762,12 @@ pub const ApiHttpServer = struct {
         if (principal != .string or template != .string or signature != .string) return error.StoredDestinationAuthorizationInvalid;
         // Only `$source` bindings may differ from what was signed.
         if (!instantiatesTemplate(try std.json.parseFromSliceLeaky(std.json.Value, a, template.string, .{}), parts.parameters)) return error.StoredDestinationAuthorizationInvalid;
-        const payload = try parts.payloadAlloc(a, owner_table_id, template.string);
+        const authority = try @import("context_statement_transport.zig").issuer(a, grant.object);
+        if (authority) |id| {
+            const here = self.cfg.managed_coordinator orelse return error.StoredDestinationAuthorizationRevoked;
+            if (!std.meta.eql(id, here)) return error.StoredDestinationAuthorizationRevoked;
+        }
+        const payload = try parts.payloadAlloc(a, owner_table_id, template.string, authority);
         const authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
         const manager = self.cfg.user_manager;
         const revision = if (manager) |users| users.authorization_revision.load(.acquire) else 0;
@@ -38696,8 +38708,11 @@ const ContextStatement = struct {
         }
     }
 
-    fn payloadAlloc(self: ContextStatement, a: std.mem.Allocator, owner_table_id: u64, parameters_template: []const u8) ![]u8 {
-        return std.json.Stringify.valueAlloc(a, .{ .domain = "antfly.context-statement.v1", .kind = @tagName(self.kind), .table_id = owner_table_id, .graph = self.scope, .database = self.database, .namespace = self.namespace, .statement = self.statement, .parameters = parameters_template }, .{});
+    fn payloadAlloc(self: ContextStatement, a: std.mem.Allocator, owner_table_id: u64, parameters_template: []const u8, authority: ?@import("context_statement_transport.zig").Coordinator) ![]u8 {
+        const binding = .{ .domain = "antfly.context-statement.v1", .kind = @tagName(self.kind), .table_id = owner_table_id, .graph = self.scope, .database = self.database, .namespace = self.namespace, .statement = self.statement, .parameters = parameters_template };
+        if (authority) |id| return std.json.Stringify.valueAlloc(a, .{ .issuer = id, .binding = binding }, .{});
+        // Standalone grants are verified and executed locally only.
+        return std.json.Stringify.valueAlloc(a, binding, .{});
     }
 
     /// Context statements only read: Cypher writes and EXPLAIN, and any SQL

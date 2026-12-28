@@ -314,10 +314,8 @@ pub const Primitives = struct {
     query_table_fn: ?*const fn (*anyopaque, Allocator, u64, bool) anyerror!TableInfo = null,
     /// Parses a public QueryRequest body for routed execution.
     parse_query_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8, body: []const u8) anyerror!db_types.SearchRequest,
-    /// Runs a bound Cypher or SQL context request for the dependent table
-    /// `owner_table_id` as its sealed principal; returns the graph query or
-    /// `/sql` result JSON.
-    statement_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, owner_table_id: u64, request: []const u8) anyerror![]u8 = null,
+    /// Resolve only membership keys, at the authority that sealed the read.
+    statement_fn: ?*const fn (*anyopaque, Allocator, @import("context_statement_transport.zig").Request, db_types.CancellationToken) anyerror![]const []const u8 = null,
 };
 
 pub const max_scan_rows: u32 = 100_000;
@@ -600,8 +598,14 @@ pub const Host = struct {
                 if (cypher or ctx.sqlRequestValue(shape.object)) {
                     const statement_fn = p.statement_fn orelse return error.ContextSearchUnavailable;
                     const owner = findByName(try p.tables_fn(p.ptr, a), table_name) orelse return error.ContextSourceTableUnavailable;
-                    const result = try statement_fn(p.ptr, a, owner.table_id, body.request);
-                    const keys = if (cypher) try ctx.cypherResultKeysAlloc(a, result, name, body.k) else try ctx.sqlResultKeysAlloc(a, result, body.k);
+                    try cancellation.check();
+                    const keys = try statement_fn(p.ptr, a, .{
+                        .owner_table_id = owner.table_id,
+                        .source_table = name,
+                        .limit = body.k,
+                        .statement = body.request,
+                    }, cancellation);
+                    try cancellation.check();
                     const rows = try hydrateRows(p, alloc, a, name, keys);
                     return host_json.encodePageAlloc(alloc, rows, true);
                 }

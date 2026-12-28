@@ -6485,6 +6485,42 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("constcontext=read.context();", sql)
         self.assertIn(".identity=identity,.context=context,", sql)
 
+    def test_clustered_statements_route_only_to_the_bound_issuer(self):
+        api = ROOT / "antfly/src/api"
+        server = (api / "http_server.zig").read_text()
+        seal = function_flow(server, "sealContextStatements")
+        self.assertIn("self.cfg.managed_coordinator", seal)
+        self.assertIn("parts.payloadAlloc(a,owner_table_id,template,authority)", seal)
+        execute = function_flow(server, "executeContextStatement")
+        check = execute.index("!std.meta.eql(id,here)")
+        verify = execute.index("tryauthorizer.verifySignature(", check)
+        self.assertIn(
+            "parts.payloadAlloc(a,owner_table_id,template.string,authority)",
+            execute[check:verify],
+        )
+        route = function_flow(
+            (ROOT / "antfly/src/data/runtime.zig").read_text(), "contextStatement"
+        )
+        resolve = route.index(
+            "nativeOwnerDataUri(a,authority.node_id,authority.store_id"
+        )
+        forward = route.index("returntransport.fetch(", resolve)
+        self.assertIn("randomSecure(&nonce)", route[resolve:forward])
+        self.assertNotIn("catch", route[forward:])
+        handler = function_flow(
+            (api / "httpx_handler.zig").read_text(), "internalContextStatement"
+        )
+        auth = handler.index("authenticateInternalServiceRequest(")
+        handler.index("transport.serve(", auth)
+        transport = (api / "context_statement_transport.zig").read_text()
+        serve = function_flow(transport, "serve")
+        check = serve.index("!std.meta.eql(here,destination)")
+        serve.index("tryreq.members(", check)
+        self.assertNotIn("fetch(", serve)
+        fetch = function_flow(transport, "fetch")
+        verified = fetch.index("!authentic(response.body,config.secret,bytes[")
+        fetch.index("parseFromSliceLeaky(", verified)
+
     def test_buffered_queries_revalidate_before_batch_delivery(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()
         start = source.index("fn handlePublicTableMultiQueryWithCancellation(")

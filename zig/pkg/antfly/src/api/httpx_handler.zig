@@ -2371,6 +2371,11 @@ pub const AntflyApiHandler = struct {
             try server.postWithBodyLimit(internal_routes.managed_cohort_attest, attestation_limit, httpx.Handler.bind(self, internalManagedCohortAttest))
         else
             try server.post(internal_routes.managed_cohort_attest, httpx.Handler.bind(self, internalManagedCohortAttest));
+        const statement = @import("context_statement_transport.zig");
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(statement.path, statement.max_request_bytes, httpx.Handler.bind(self, internalContextStatement))
+        else
+            try server.post(statement.path, httpx.Handler.bind(self, internalContextStatement));
         const point_read = @import("managed_point_operations.zig");
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(point_read.confirm_path, 2048, httpx.Handler.bind(self, internalManagedConfirmation))
@@ -6140,6 +6145,25 @@ pub const AntflyApiHandler = struct {
         errdefer reply.deinit();
         try reply.headers.set(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_committed);
         return reply;
+    }
+
+    fn internalContextStatement(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const transport = @import("context_statement_transport.zig");
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return unauthorizedResponse(ctx);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "statement required");
+        if (body.len > transport.max_request_bytes) return textResponse(ctx, 413, "statement too large");
+        const result = transport.serve(ctx.allocator, self.api_server, body) catch |err| switch (err) {
+            error.Forbidden, error.StoredDestinationAuthorizationMissing, error.StoredDestinationAuthorizationInvalid, error.StoredDestinationAuthorizationRevoked, error.UserNotFound, error.ApiKeyNotFound, error.ApiKeyExpired => return textResponse(ctx, 403, "forbidden"),
+            error.InvalidContextSourcesConfig => return textResponse(ctx, 400, "invalid statement"),
+            else => return textResponse(ctx, 503, "statement unavailable"),
+        };
+        _ = ctx.response.bodyOwned(ctx.allocator, result);
+        try ctx.setHeader("content-type", "application/octet-stream");
+        return ctx.response.build();
     }
 
     fn internalManagedConfirmation(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -34055,6 +34079,32 @@ test "managed point ambiguous writes require reconciliation and disallow blind r
     defer parsed.deinit();
     try std.testing.expectEqualStrings("managed_batch_outcome_unknown", parsed.value.code);
     try std.testing.expect(!parsed.value.retryable);
+}
+
+test "context statement issuer refuses an unsigned request even during service credential rollout" {
+    const a = std.testing.allocator;
+    var api = ApiHttpServer.init(a, .{
+        .auth_enabled = true,
+        .internal_service_secret = "0123456789abcdef0123456789abcdef",
+        .internal_service_issuer = "statement-test",
+        .internal_service_accept_legacy_unauthenticated = true,
+        .managed_coordinator = .{ .node_id = 4, .store_id = 99 },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    const token = try internal_service_auth.tokenAlloc(a, .{ .secret = api.cfg.internal_service_secret.?, .issuer = api.cfg.internal_service_issuer.? }, @intCast(@divFloor(api.internalAuthRealtimeNs(), std.time.ns_per_s)));
+    defer a.free(token);
+    for ([_]u16{ 401, 403 }, 0..) |status, index| {
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ @import("context_statement_transport.zig").path);
+        defer request.deinit();
+        request.body = "{}";
+        if (index != 0) try request.headers.set(internal_service_auth.header_name, token);
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.internalContextStatement(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(status, response.status.code);
+    }
 }
 
 test "managed point read requires a service credential and forwards the scoped grant" {

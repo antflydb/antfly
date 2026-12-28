@@ -4378,6 +4378,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "HTTP published native inventory follows normal public table permissions",
             "HTTP managed table principal issues live document and typed SQL point grants",
             "managed point read requires a service credential",
+            "context statement issuer",
             "managed point ambiguous writes",
             "managed relational range stream",
             "managed coordinator retries only definitely unsubmitted writes",

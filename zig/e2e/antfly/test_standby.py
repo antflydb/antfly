@@ -4194,6 +4194,7 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     from test_context_sources_auth import (
         _artifact_identity,
         _ranked_graph_source,
+        _check_ranked_graph_impact,
         _check_ranked_graph_path,
     )
 
@@ -4402,8 +4403,9 @@ def test_standby_promotion_preserves_ranked_graph_grants(
                             for fragment in hit["_highlights"]["statement"]
                         )
 
-    def denied(client):
+    def denied(client, *, revoked="inputs"):
         check(client, status=403)
+        _check_ranked_graph_impact(client, "outputs", keys, revoked=revoked)
 
     def check_filtered(client):
         _check_ranked_graph_path(client, middle=False)
@@ -4425,6 +4427,7 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     def verify(client):
         _as(client, "both_tables", "both_tables")
         check(client, status=200)
+        _check_ranked_graph_impact(client, "outputs", keys)
         client.s.headers["Authorization"] = f"Bearer {withdrawn['encoded']}"
         before = inference_reranker_server.requests_received
         rejected = client.request_raw(
@@ -4449,9 +4452,10 @@ def test_standby_promotion_preserves_ranked_graph_grants(
         check_filtered(client)
         client.s.headers["Authorization"] = f"Bearer {inherited_key['encoded']}"
         check_filtered(client)
+        _check_ranked_graph_impact(client, "outputs", keys, revoked="middle")
         bearer(client)
         _check_ranked_graph_path(client, middle=True)
-        denied(client)
+        denied(client, revoked="notes")
 
     def withdrawn_ranked_read(client, token):
         client.s.headers["Authorization"] = f"Bearer {token['encoded']}"
