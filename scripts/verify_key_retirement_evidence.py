@@ -162,7 +162,12 @@ from recovery.replica_envelopes import (
     conflicting_mounts,
     retained_only,
 )
-from recovery.replica_directories import STANDALONE_METADATA_OWNER, live_table_root
+from recovery.replica_directories import (
+    STANDALONE_METADATA_OWNER,
+    live_table_root,
+    managed_wal_path,
+    replica_wal_path,
+)
 from recovery.envelope_rotation import (
     VOTER_CONTROL_FAMILIES,
     check_voter_controls,
@@ -2318,13 +2323,26 @@ def match_voter_recovery(
         # consensus disk also needs its physical root walk, including Raft
         # snapshots next to the WAL, even if no voter will reopen that disk.
         scan = reports[scope][2]
-        for ref in selected - indexes[scope].keys():
-            if scan.directory_owners[ref].startswith(
-                ("antfly/data-raft/wal/", "quepaxa-wal/", "quepaxa-metadata/")
-            ):
-                raise ValueError("retained consensus store lacks directory coverage")
         for ref in selected:
             path = reports[scope][0]["inventory"].parent / scan.directory_paths[ref]
+            # Classify the same lexical mount as match_local_inventory.
+            path = Path(os.path.abspath(path))
+            # Older audits can omit key descriptors. A catalog journal or
+            # projection still needs coverage, as does a WAL at a known
+            # voter location even when its archived owner label is opaque.
+            if ref not in indexes[scope] and (
+                scan.directory_owners[ref].startswith(
+                    (
+                        "antfly/metadata-raft/",
+                        "antfly/data-raft/wal/",
+                        "quepaxa-wal/",
+                        "quepaxa-metadata/",
+                    )
+                )
+                or replica_wal_path(path.parent)
+                or managed_wal_path(path.parent)
+            ):
+                raise ValueError("retained consensus store lacks directory coverage")
             match = re.fullmatch(
                 r"table-db\.restore-source-([0-9a-f]{64})", path.parent.name
             )

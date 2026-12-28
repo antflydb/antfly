@@ -18863,8 +18863,40 @@ def test_live_group_owners_preserve_agent_incarnations(fault):
         owners.record(member, conflicting[fault])
 
 
-@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "wal",
+    [
+        "group-17/node-4/branch/../raft-log/state-wal",
+        "group-17/node-4/raft-log/state-wal",
+        "group-17/node-4/wal",
+        "group-17/node-4-quepaxa-epoch-3/quepaxa-wal-" + "a" * 32 + "/wal",
+        "cohort-rotation/rotation-3/raft-log/state-wal",
+    ],
+)
+def test_retained_wal_location_requires_coverage_with_opaque_owner(voter_plan, wal):
+    plan, _, _, path, publish, now = voter_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = path.parent / scope["inventory"]
+    documents = json.loads(inventory.read_bytes())
+    detached = documents["copies"][0]
+    assert detached["ref"] == "generation"
+    # An opaque historical key by itself is valid. At a replica WAL
+    # location the same observation cannot cover the retained disk.
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR
+    detached["path"] = str(path.parent / "removed" / wal / "directory.key")
+    inventory.write_text(json.dumps(documents))
+    _bind_live_owners(voter_plan, {})
+    report = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert report["status"] == evidence.UNVERIFIED
+    assert report["fleet"]["voter_recovery"]["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in report
+    assert all(row["status"] == evidence.UNVERIFIED for row in report["fleet"]["keys"])
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa", "catalog_wal", "catalog_apply"])
 def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, backend):
+    from recovery.replica_directories import raft_catalog_stores
+
     plan, reports, receipts, path, publish, now = voter_plan
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
     inventory = path.parent / scope["inventory"]
@@ -18872,7 +18904,12 @@ def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, ba
     item = documents["copies"][0]
     assert item["ref"] == "generation"
     disk = path.parent / "removed" / "group-17" / "node-4"
-    if backend == "raft":
+    if backend.startswith("catalog_"):
+        disk = path.parent / "removed"
+        target = raft_catalog_stores(4)[backend.removeprefix("catalog_")]
+        item["owner"] = target.owner
+        item["path"] = str(disk / target.path / "directory.key")
+    elif backend == "raft":
         item["owner"] = f"antfly/data-raft/wal/v1/{'ac' * 16}/17/4"
         item["path"] = str(disk / "raft-log/state-wal/directory.key")
     else:
@@ -18884,7 +18921,7 @@ def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, ba
     scope["scope"]["directory_envelope_roots"].append(str(disk))
     coverage = dict(path=str(disk), status="verified", envelope_count=1)
     reports["local"]["directory_envelope_coverage"].append(coverage)
-    if backend == "raft":
+    if backend in ("raft", "catalog_wal"):
         assert (
             evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
         )
