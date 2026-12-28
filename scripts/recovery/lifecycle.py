@@ -1255,9 +1255,17 @@ def _unacknowledged_successor(table, plan):
 
 
 def _require_rotation_file(
-    table, plan, state, secret, *, cancel, pin_candidate=None, resuming=False
+    table,
+    plan,
+    state,
+    secret,
+    *,
+    cancel,
+    pin_candidate=None,
+    pin_reservation=None,
+    resuming=False,
 ):
-    """Bind the candidate and return its published identity after a lost reply."""
+    """Return the first-page reservation or a published (file, row count)."""
     if cancel and "rows" not in state:
         _require(
             _unacknowledged_successor(table, plan) == state.get("file_id"),
@@ -1270,9 +1278,15 @@ def _require_rotation_file(
         if resuming and not cancel:
             policy = table.policy()
             job = policy.get("field_rekey")
+            if job is not None and job["rows_copied"] is None:
+                # Native admission can commit before the first page returns.
+                # Preserve its exact successor even without a durable row count.
+                version = _rotation_file(policy, plan, before_first_receipt=True)
+                if pin_reservation is not None:
+                    pin_reservation(policy["policy"]["table_id"], version)
+                return version, None
             if (
                 job is not None
-                and job["rows_copied"] is not None
                 and _raw(job["operation_id"]).hex() == plan["operation_id"]
             ):
                 rows = job["rows_copied"]
@@ -1934,6 +1948,9 @@ def advance_offline(
             else None,
             pin_active=store_pin.pin_cold_active if store_pin is not None else None,
             pin_candidate=store_pin.pin_active if store_pin is not None else None,
+            pin_reservation=store_pin.pin_rotation_reservation
+            if store_pin is not None
+            else None,
             pin_stage=store_pin.pin_stage if store_pin is not None else None,
             require_cutover_source=require_cutover_source,
         )
@@ -1957,6 +1974,7 @@ def advance(
     pin_predecessor=None,
     pin_active=None,
     pin_candidate=None,
+    pin_reservation=None,
     pin_stage=None,
     require_cutover_source=False,
 ):
@@ -2236,17 +2254,18 @@ def advance(
             # A caller with a single pin still observes every generation.
             if pin_candidate is None:
                 pin_candidate = pin_active
-            published = _require_rotation_file(
+            reserved = _require_rotation_file(
                 table,
                 plan,
                 state,
                 operator_secret,
                 cancel=cancel,
                 pin_candidate=pin_candidate,
+                pin_reservation=pin_reservation,
                 resuming=resuming,
             )
             check()
-            if published is not None:
+            if reserved is not None and reserved[1] is not None:
                 result = _complete_rotation(
                     table,
                     plan,
@@ -2254,7 +2273,7 @@ def advance(
                     operator_secret,
                     pin_active,
                     pin_predecessor,
-                    *published,
+                    *reserved,
                 )
             else:
                 result = _rotate(
@@ -2266,6 +2285,10 @@ def advance(
                     pin_active,
                     pin_predecessor,
                 )
+                if reserved is not None:
+                    _require(
+                        result["file_id"] == reserved[0], "rotation successor changed"
+                    )
         else:
             table = db.protected_table(plan["table"])
             result = _historical(

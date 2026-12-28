@@ -242,6 +242,15 @@ class StorePin:
                 raise ValueError("aliased migration stage directory")
             occupied.add(expected[0])
 
+    def pin_rotation_reservation(self, table_id, version):
+        """Bind a first-page retry before native provisioning or writable reopen."""
+        if self.active is not None or not _valid_generation_id(version):
+            raise ValueError("unexpected managed rotation reservation")
+        path = self.directory / "embedded/tables" / _filename(table_id, version)
+        # A crash can precede creation. Check that absence until dispatch, then
+        # require a real file at exactly this path before acknowledging a page.
+        self.active = path, self._generation(path)
+
     def pin_active(self, table_id, version):
         """Hold the verified successor through peer checks and publication."""
         path = self.directory / "embedded/tables" / _filename(table_id, version)
@@ -252,7 +261,7 @@ class StorePin:
             self.active is not None
             and (
                 self.active[0] != path
-                or self.active[1][:2] != generation[:2]
+                or (self.active[1] is not None and self.active[1][:2] != generation[:2])
                 or (self.active_read_only and self.active[1] != generation)
             )
         ):

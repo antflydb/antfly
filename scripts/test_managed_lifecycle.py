@@ -865,6 +865,118 @@ def test_offline_rotation_pins_only_the_pending_writer(tmp_path, monkeypatch, fa
     table.file_inventory.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "interruption",
+    ["before_fence", "before_file", "lost_reply", "appeared", "replaced", "wrong_job"],
+)
+def test_offline_rotation_recovers_first_reservation(
+    tmp_path, monkeypatch, interruption
+):
+    from recovery import lifecycle, managed
+
+    root = tmp_path / "store"
+    tables = root / "embedded/tables"
+    tables.mkdir(parents=True)
+    db, af = Mock(), Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    af.open.return_value = nullcontext(db)
+    plan = rotation()
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "receipt"
+    table = db.protected_table.return_value
+    candidate = tables / f"4-{'ab' * 16}.aflite"
+
+    def page(**kwargs):
+        if table.rekey_field.call_count == 1:
+            pending_rotation(table)
+            job = table.policy.return_value["field_rekey"]
+            if interruption == "before_fence":
+                job["source_fenced"] = False
+            if interruption in ("lost_reply", "replaced", "wrong_job"):
+                candidate.write_bytes(b"page")
+            raise OSError("interrupted first page")
+        table.policy.return_value["field_rekey"]["source_fenced"] = True
+        if interruption == "replaced":
+            replacement = tmp_path / "other"
+            replacement.write_bytes(candidate.read_bytes())
+            replacement.replace(candidate)
+        else:
+            candidate.write_bytes(b"next page")
+        return dict(
+            rows_copied=4,
+            complete=False,
+            cancelled=False,
+            file_id=plan["expected_file_id"],
+        )
+
+    def step():
+        pin = managed.StorePin(root, None)
+
+        def check():
+            if interruption == "appeared" and pin.active is not None:
+                candidate.write_bytes(b"unexpected")
+            pin.check()
+
+        return lifecycle.advance_offline(
+            root,
+            {},
+            {},
+            plan,
+            path,
+            operator_secret=secret,
+            store=pin.identity,
+            store_pin=pin,
+            check_current=check,
+        )
+
+    table.rekey_field.side_effect = page
+    with pytest.raises(OSError, match="interrupted first page"):
+        step()
+    intent = path.read_bytes()
+    assert json.loads(intent)["phase"] == "planned"
+    if interruption == "wrong_job":
+        table.policy.return_value["field_rekey"]["field_key_id"] = "other"
+    if interruption in ("appeared", "replaced", "wrong_job"):
+        with pytest.raises(
+            ValueError, match="active generation changed|rotation reservation"
+        ):
+            step()
+        assert path.read_bytes() == intent
+        assert table.rekey_field.call_count == (2 if interruption == "replaced" else 1)
+    else:
+        receipt = step()
+        assert receipt["phase"] == "copying" and receipt["file_id"] == "ab" * 16
+        assert receipt["rows"] == 4
+    table.file_inventory.assert_not_called()
+
+
+def test_rotation_first_retry_requires_same_successor_without_mount(tmp_path):
+    db = Mock()
+    table = db.protected_table.return_value
+    plan = rotation()
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "receipt"
+    pending_rotation(table)
+    table.rekey_field.side_effect = OSError("interrupted first page")
+    with pytest.raises(OSError, match="interrupted first page"):
+        advance(db, plan, path, operator_secret=secret)
+    intent = path.read_bytes()
+
+    def changed(**kwargs):
+        table.policy.return_value["field_rekey"] = rotation_job(plan, "cd" * 16)
+        return dict(
+            rows_copied=2,
+            complete=False,
+            cancelled=False,
+            file_id=plan["expected_file_id"],
+        )
+
+    table.rekey_field.side_effect = changed
+    with pytest.raises(ValueError, match="rotation successor changed"):
+        advance(db, plan, path, operator_secret=secret)
+    assert path.read_bytes() == intent
+
+
 @pytest.mark.parametrize("fault", ["inventory", "source_inventory", "close"])
 def test_rotation_freezes_the_last_page_before_acknowledging_cutover(
     tmp_path, monkeypatch, fault
