@@ -3346,3 +3346,67 @@ access and kept the public columns readable. The 256-row sparse join
 case also verified leader failover and spill cleanup. The server included
 the per-alias projections in `2ac6355345`. These are correctness timings.
 They exclude subsequent changes to name resolution and join planning.
+
+### December 28 UTC replication, retirement and checkpoint retries
+
+The [replication receipt checks](../../zig/pkg/antfly/src/metadata/detached_proof.zig)
+at `de56ebb111` require canonical ML-DSA-87 encoding before handing off a
+live receipt. Signature verification still uses the enrolled verifier at
+the receiving authority. On macOS arm64 the stripped Debug source custody
+and SQL replication catalog targets completed 85 of 85 build steps. Their
+four test owners passed 3, 35, 14 and 24 tests without skips or leaks.
+
+The [retirement verifier](../../scripts/verify_key_retirement_evidence.py)
+at `55c8819153` binds a closed Lite destination digest to one source
+archive digest. Identical mirrors may share an observation. Different
+archives require separate restored-file evidence. The 13 recovery suites
+passed 4,717 tests and 323 subtests in 827.14 seconds with local server
+`d2abce32926e`, library `2abe8d0851a4` and fixture provider inventories.
+This run predates the stricter generation checks during SDK close.
+
+The relational checkpoint catch-up run on `16f4e28430b5` stopped at
+SQLSTATE `54000` during observation. Naming each ticket's execution and
+observation statements consumed the connection's 64 prepared-statement
+slots. At `107b4ef034`, the [managed writer](../../zig/e2e/antfly/test_managed_enrollment.py)
+prepares the reusable ticket request and binds parameters to the
+ticket-specific commands without caching them. Six helper tests passed
+in 10.84 seconds, including 65 writes on one simulated connection and
+lost replies. A live catch-up run is required to confirm the correction.
+
+### December 28 UTC checkpoint directories and rotation
+
+On macOS arm64 at `3e38533cd1`, the stripped Debug Raft storage target
+passed 16 selected tests in 40 of 40 build steps. Selecting the file
+backend on a protected WAL root failed before cleanup. Reopening the
+WAL recovered both the live and retained payloads. The inverse case
+preserved the file-backed snapshot and created no WAL. Cancellation and
+an exhausted allocator during rollback left the earlier encrypted
+snapshot readable and removed the interrupted transfer's temporary files.
+The [Raft storage owner](../../zig/pkg/antfly/src/raft/storage/wal_replica_state.zig)
+now binds publication, verification, replay and retention to the same
+snapshot directory. Protected native return staging remains gated.
+
+The [replica protection tests](../../zig/pkg/antfly/src/storage/replica_protection.zig)
+at `761eba1b44` passed all 16 cases. The catalog projection inherits the
+journal's selected wrapping key, including on reopen with a different
+active key. Eight lifecycle, transport and provider fixture suites passed
+4,024 tests and 323 subtests in 705.24 seconds using local server
+`d2abce32926e` and library `2abe8d0851a4`. These covered `ef04bac89b`
+and `971c590e03`. They checked generation stability across SDK close and
+matched the approved recovery request against the complete offline AWS
+event export. They used no hosted cloud resources.
+
+At `29c4553165`, 693 tests passed across stopped snapshot rewrap,
+inventory and rolling recovery. A resumed rewrap verifies the live and
+retained directory sync barriers under the replica lock before reporting
+the recovered key version. At `2da1cdb638`, nine checkpoint fixture tests
+passed. An uncertain command can be retried only after a fresh CLI process
+observes the same pending command, journal, generation, cohort and receipts.
+
+The [local runner](../../scripts/recovery/local_transport.py) at `fb56d95803`
+passed 869 tests. The `encrypted-secondary-index-recovery` focus checks
+32 cases against the actual backend, voters and protection used. The two
+resident vector cases passed on `16f4e28430b5` with three voters and
+encrypted APFS in 164.71 seconds. A separate four-case run stopped during
+data setup for the five-voter Raft relational merge. The writer reported
+an uncertain transaction and the runner withheld a passing report.
