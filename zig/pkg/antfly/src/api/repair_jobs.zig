@@ -450,19 +450,8 @@ pub const Store = struct {
     pub fn loadJobAlloc(self: *Store, alloc: std.mem.Allocator, job_id: u64) !?[]u8 {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
-        if (self.jobs.get(job_id)) |encoded| return try alloc.dupe(u8, encoded);
-        const opened = self.opened_store orelse return null;
-        const key = try jobKey(alloc, job_id);
-        defer alloc.free(key);
-        const body = opened.docstore.get(alloc, key) catch |err| switch (err) {
-            error.NotFound => return null,
-            else => return err,
-        };
-        errdefer alloc.free(body);
-        const cached = try self.alloc.dupe(u8, body);
-        errdefer self.alloc.free(cached);
-        try self.jobs.put(self.alloc, job_id, cached);
-        return body;
+        const body = (try self.loadJobLocked(job_id)) orelse return null;
+        return try alloc.dupe(u8, body);
     }
 
     pub fn markPhase(
@@ -1388,6 +1377,12 @@ pub const Store = struct {
             else => return err,
         };
         errdefer self.alloc.free(body);
+        // Only active records were decoded at startup. Authenticate a cold
+        // record's logical ID as well before exposing or caching its cursor.
+        if (self.issuer != null) {
+            const parsed = try parseRecoveryJob(self.alloc, body, job_id);
+            parsed.deinit();
+        }
         try self.jobs.put(self.alloc, job_id, body);
         return body;
     }
@@ -2584,7 +2579,21 @@ test "table repair job issuer refuses a stale counter after terminal cleanup of 
     try docs.putBatch(&.{}, &.{next_job_id_key});
     try std.testing.expectError(error.CorruptInput, reopened.borrowIssuer(issuer));
     try persistNextJobId(docs, a, id + 1);
+    const key = try jobKey(a, id);
+    defer a.free(key);
+    const alias = try jobKey(a, id - 1);
+    defer a.free(alias);
+    const terminal = try docs.get(a, key);
+    defer a.free(terminal);
+    // Both primary keys pass the counter check. A terminal record under a
+    // different job ID still must not populate the cache on its first read.
+    try docs.put(alias, terminal);
     try reopened.borrowIssuer(issuer);
+    try std.testing.expectError(error.InvalidRepairJobState, reopened.loadJobAlloc(a, id - 1));
+    try std.testing.expect(!reopened.jobs.contains(id - 1));
+    const recovered = (try reopened.loadJobAlloc(a, id)).?;
+    defer a.free(recovered);
+    try std.testing.expectEqualStrings(terminal, recovered);
     try std.testing.expectEqual(id + 1, (try reopened.reserveJobId()).job_id);
     reopened.next_job_id = std.math.maxInt(u53);
     try std.testing.expectEqual(std.math.maxInt(u53), (try reopened.reserveJobId()).job_id);
