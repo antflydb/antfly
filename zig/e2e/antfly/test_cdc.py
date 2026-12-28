@@ -4278,7 +4278,7 @@ def test_public_changefeed_resets_stalled_lease_under_native_history_pressure():
 
 
 def _exercise_changefeed_pressure(
-    client, api, name, debug_logs, read_state=None, cold_restart=None
+    client, api, name, debug_logs, read_state=None, cold_restart=None, write_group=None
 ):
     table = f"{api}/tables/{name}"
     feeds = f"{api}/changefeeds"
@@ -4307,28 +4307,55 @@ def _exercise_changefeed_pressure(
         return row.json().get("ordinal") == index
 
     def write(index):
-        try:
-            response = client.post(
-                f"{table}/batch",
-                json={
-                    "inserts": {f"row-{index}": {"payload": payload, "ordinal": index}},
-                    "sync_level": "write",
-                },
-                timeout=60,
-            )
-        except requests.RequestException as error:
-            pytest.fail(f"Write {index} failed: {error}\n{debug_logs()}")
+        def reconcile(reason):
+            # The unique row is our witness even across gateway changes.
+            # An unkeyed POST may already have committed. Never replay it.
+            assert wait_until(
+                lambda: committed(table, index), timeout_s=30, interval_s=0.2
+            ), f"Write {index} remained uncertain ({reason})\n{debug_logs()}"
+            return True
+
+        body = {
+            "inserts": {f"row-{index}": {"payload": payload, "ordinal": index}},
+            "sync_level": "write",
+        }
+        headers = (
+            {"Idempotency-Key": f"{write_group}:pressure-{index}"}
+            if write_group is not None
+            else None
+        )
+        deadline = time.monotonic() + 60
+        while True:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, f"Write {index} remained uncertain\n{debug_logs()}"
+            try:
+                response = client.post(
+                    f"{table}/batch",
+                    headers=headers,
+                    json=body,
+                    timeout=remaining,
+                )
+            except (requests.ConnectionError, requests.Timeout) as error:
+                if headers is None:
+                    return reconcile(error)
+            else:
+                if response.status_code not in (503, 504):
+                    break
+                if headers is None:
+                    return reconcile(response.text)
+            # A generic gateway failure is ambiguous. Check this row's
+            # marker first and retry only with the original shard identity.
+            if committed(table, index):
+                return True
+            time.sleep(0.2)
         if response.status_code == 429:
             assert response.headers.get("Retry-After")
             return False
         if response.status_code == 409 and response.text == "write outcome unknown":
-            # This unique key was submitted once. Check only the small marker
-            # field so recovery does not depend on forwarding a 9 MiB read.
-            assert wait_until(
-                lambda: committed(table, index), timeout_s=30, interval_s=0.2
-            ), f"Write {index} remained uncertain\n{debug_logs()}"
-            return True
+            return reconcile(response.text)
         assert response.ok, f"Write {index}: {response.text}\n{debug_logs()}"
+        if headers is not None:
+            assert response.json()["status"] == "committed", response.text
         return True
 
     # Cross the soft 192 MiB watermark while staying below 256 MiB.

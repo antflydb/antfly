@@ -53,6 +53,8 @@ test_changefeed_cluster.py::test_distributed_changefeed_releases_history_pressur
 test_changefeed_cluster.py::test_changefeed_expiry_survives_metadata_owner_loss[{engine}]
 test_changefeed_cluster.py::test_changefeed_replays_one_cross_shard_transaction_after_cold_restart[{engine}]
 test_changefeed_cluster.py::test_changefeed_recovers_after_losing_durable_commit_reply[{engine}-completion_commit_reply]
+test_changefeed_cluster.py::test_changefeed_continues_after_manual_shard_split[{engine}]
+test_changefeed_cluster.py::test_changefeed_drains_donor_before_online_merge_publishes[{engine}]
 test_system_catalog.py::test_distributed_temporary_relation_is_private_and_expires_after_owner_crash[{engine}]
 test_system_catalog.py::test_distributed_temporary_close_survives_catalog_owner_loss[{engine}]
 test_tenant_failover.py::test_tenant_data_only_outage[{engine}]
