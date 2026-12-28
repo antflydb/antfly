@@ -5594,6 +5594,19 @@ pub fn videoPreparationContext(session: Session, prepare: bool) !struct { io: ?s
 /// of one transcription. Holds the compute backend (and on shared GPU
 /// backends its execution lease) and the session's execution gate, so it
 /// serializes with other users of the model exactly like `Session.run`.
+/// The model plan cache's name for a Whisper decoder's plan.
+fn whisperDecoderPlanKey() u64 {
+    return plan_mod.key("whisper-decoder", &.{});
+}
+
+/// The model's plan cache for a Whisper decoder on `session`; null for a
+/// session that is not an architecture session.
+fn whisperPlanCache(session: Session) ?*plan_mod.Cache {
+    if (session.vtable != &arch_vtable) return null;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    return planCache(self) catch null;
+}
+
 pub const WhisperNativeDecoder = struct {
     allocator: std.mem.Allocator,
     cb: ManagedComputeBackend,
@@ -5619,6 +5632,11 @@ pub const WhisperNativeDecoder = struct {
     plan: ?*plan_mod.PlanCompute = null,
     /// A step needed an entry plans cannot represent: steps run eagerly.
     plan_off: bool = false,
+    /// The model's plans kept between requests (`planCache`): the decoder
+    /// checks its plan out on the first step and back in at `deinit`, so a
+    /// later request's forwards follow the guides earlier ones recorded.
+    /// Null makes a plan for this decoder alone.
+    plan_cache: ?*plan_mod.Cache = null,
 
     /// Decoder-private reservations. The caller's encoder lease and shared
     /// model/program residency are reported by their respective owners.
@@ -5722,7 +5740,10 @@ pub const WhisperNativeDecoder = struct {
             }
             var options = plan_mod.optionsFor(&self.cb.backend);
             options.adopt_foreign = true;
-            const made = try plan_mod.PlanCompute.create(self.allocator, self.cb.backend, options);
+            const made = if (self.plan_cache) |cache|
+                try cache.checkout(whisperDecoderPlanKey(), self.cb.backend, options)
+            else
+                try plan_mod.PlanCompute.create(self.allocator, self.cb.backend, options);
             self.plan = made;
             break :made made;
         };
@@ -5913,7 +5934,7 @@ pub const WhisperNativeDecoder = struct {
         // The plan owns none of the cache: it only held foreign handles.
         if (self.plan) |plan| {
             if (plan_mod.stats_requested()) plan_mod.logStats(plan);
-            plan.destroy();
+            if (self.plan_cache) |cache| cache.checkin(whisperDecoderPlanKey(), plan) else plan.destroy();
         }
         self.plan = null;
         var cleanup = self.receiver_cleanup;
@@ -7111,7 +7132,7 @@ fn finishResidentIncrementalDecoder(session: Session, allocator: std.mem.Allocat
     const encoder_ct = owned orelse source.value;
     const cache = try whisper_arch.DecodeCache.init(&cb.backend, allocator, config, encoder_ct, rows);
     if (copied_bytes) |out| out.* = ops.physical_storage.backingBytes(cb.backend, encoder_ct) catch null;
-    return .{ .allocator = allocator, .cb = cb, .config = config, .cache = cache, .gate = gate, .source_resources = source.resources, .receiver_cleanup = if (cleanup) |owner| owner.* else null, .destination_model = destination_model, .base_permit = base, .cache_permit = cache_permit, .diagnostics_binding = session.invocation_diagnostics };
+    return .{ .allocator = allocator, .cb = cb, .config = config, .cache = cache, .gate = gate, .source_resources = source.resources, .receiver_cleanup = if (cleanup) |owner| owner.* else null, .destination_model = destination_model, .base_permit = base, .cache_permit = cache_permit, .diagnostics_binding = session.invocation_diagnostics, .plan_cache = whisperPlanCache(session) };
 }
 
 /// Open an incremental decoder over `encoder_hidden` (host f32,
@@ -7243,6 +7264,7 @@ fn finishHostIncrementalDecoder(session: Session, allocator: std.mem.Allocator, 
         .base_permit = base_permit,
         .cache_permit = cache_permit,
         .diagnostics_binding = session.invocation_diagnostics,
+        .plan_cache = whisperPlanCache(session),
     };
 }
 
