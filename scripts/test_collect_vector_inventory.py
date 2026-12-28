@@ -1390,6 +1390,20 @@ def test_leann_active_generation_is_authenticated(tmp_path, monkeypatch, replica
             active()
         reports[path][field] = previous
 
+    def change_graph(*args):
+        result = probe(*args)
+        if result["kind"] == "leann_graph":
+            graph.write_bytes(graph.read_bytes() + b"graph replacement")
+            raise ValueError("changed before reading")
+        return result
+
+    monkeypatch.setattr(indexes, "_verify_index_file", change_graph)
+    assert active() is None
+    with pytest.raises(ValueError, match="missing live LEANN graph"):
+        indexes.verify_leann_files(*args, replicated=replicated)
+    monkeypatch.setattr(indexes, "_verify_index_file", probe)
+    assert active() == graph
+
     def change_selection(*args):
         result = probe(*args)
         if result["kind"] == "leann_graph":

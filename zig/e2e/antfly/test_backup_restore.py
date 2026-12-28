@@ -13363,7 +13363,11 @@ def _check_voter_fleet(
         # Even an otherwise valid inventory cannot stand in for the
         # independently approved, resumable rotation of every voter.
         stale = json.loads(plan.read_bytes())
-        stale["scopes"][0]["voter_rotations"][0]["completion_sha256"] = "0" * 64
+        # A zero pin is rejected before inventory reconciliation. Supply a
+        # well-formed pin for the wrong receipt to exercise the fleet verdict.
+        stale["scopes"][0]["voter_rotations"][0]["completion_sha256"] = hashlib.sha256(
+            b"another voter's rotation receipt"
+        ).hexdigest()
         stale_path = inventory.parent / "stale-rotation.json"
         stale_path.write_text(json.dumps(stale))
         rejected = subprocess.run(
@@ -14257,14 +14261,18 @@ def _queue_catalog_jobs(endpoint, root, marker, *, repair_first):
     return jobs
 
 
-def _check_catalog_jobs(endpoint, issued, foreign):
+def _check_catalog_jobs(endpoint, issued, foreign, *, cluster=None):
     assert len(issued) == len(foreign) == 2 and issued.keys().isdisjoint(foreign)
+    outcome = None
 
     def read(path, job, local):
+        nonlocal outcome
         try:
             response = _catalog_job_request(endpoint, path)
-        except (requests.ConnectionError, requests.Timeout):
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            outcome = type(exc).__name__
             return False
+        outcome = response.status_code
         if response.status_code in (502, 503, 504):
             return False
         if local:
@@ -14282,7 +14290,20 @@ def _check_catalog_jobs(endpoint, issued, foreign):
 
     for local, jobs in ((True, issued), (False, foreign)):
         for path, job in jobs.items():
-            assert wait_until(partial(read, path, job, local), timeout_s=30)
+            if not wait_until(partial(read, path, job, local), timeout_s=30):
+                role = "local" if local else "foreign"
+                operation = path.rsplit("/", 1)[0]
+                import re
+
+                errors = set(
+                    re.findall(
+                        r"context dependency read failed err=([A-Za-z0-9_]{1,96})\b",
+                        cluster.debug_logs() if cluster is not None else "",
+                    )
+                )
+                pytest.fail(
+                    f"{role} catalog {operation} status unavailable ({outcome}, {sorted(errors)})"
+                )
 
 
 @pytest.mark.parametrize("change", ["redirect", "cursor", "foreign", "leak", "marker"])
@@ -14445,7 +14466,9 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                 for index, endpoint in enumerate(endpoints)
             }
             for index, endpoint in enumerate(endpoints):
-                _check_catalog_jobs(endpoint, jobs[index], jobs[(index + 1) % 3])
+                _check_catalog_jobs(
+                    endpoint, jobs[index], jobs[(index + 1) % 3], cluster=cluster
+                )
 
             cut = wait_until(position, timeout_s=30) if raft else 1
             prior_prefix = None
@@ -14482,6 +14505,12 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                 proc.kill()
                 proc.wait(timeout=10)
                 _assert_markers_absent(root, markers)
+                # Metadata-only voters must never manufacture a local data
+                # store while checking a job's publication audience.
+                assert not list(root.glob("group-*/table-db"))
+                for mount in (root, auth_root):
+                    found, required, _, _ = directory_envelope_members(mount)
+                    assert not [p.relative_to(mount) for p in required - found]
                 command, plan = _metadata_rotation_plan(*inputs, auth_root=auth_root)
                 auth = AuthMount.capture(auth_root, auth_root.stat(), "auth")
                 assert plan["auth"] == auth.document()

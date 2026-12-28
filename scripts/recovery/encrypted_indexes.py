@@ -890,13 +890,31 @@ def verify_active_leann(binary, primary, owner, ring, name, *, replicated):
         return None
     if path.parent == primary / "indexes" / name:
         pins.append((path.with_name(ROOT_POINTER), None))
-    pin(path)
-    _leann_probe(
-        binary, primary, owner, ring, name, path, "leann_graph", LEANN_FILES[filename]
-    )
+    # The serving graph can be republished while the native verifier runs.
+    # An observed replacement supplies no evidence. Only the live readiness
+    # poll can try a fresh generation. Keep the executable, keyring,
+    # envelope and selected generation strictly pinned throughout.
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f"invalid LEANN member: {path}")
+    graph_pins = pin_file(path)
+    try:
+        _leann_probe(
+            binary,
+            primary,
+            owner,
+            ring,
+            name,
+            path,
+            "leann_graph",
+            LEANN_FILES[filename],
+        )
+    except (FileNotFoundError, ValueError, subprocess.CalledProcessError):
+        if current_generations(pins) and not current_generations(graph_pins):
+            return None
+        raise
     if not current_generations(pins):
         raise ValueError("active LEANN generation changed during verification")
-    return path
+    return path if current_generations(graph_pins) else None
 
 
 def verify_leann_inventory(
