@@ -33001,6 +33001,41 @@ fn gatedResidualThreeOp(ctx: *anyopaque, request: *const ops.GatedResidualThreeR
     const group: mix.RowGroup = .{ .width = request.width, .broadcast_destination = true };
     var messages = try allocDeviceBuffer(self, 3 * width * 4);
     defer releaseDeviceBuffer(self, &messages);
+    if (mix.Module.controllerAdmits(request.width, request.rank)) row8: {
+        var rank_rows = try allocDeviceBuffer(self, 3 * rank * 2);
+        defer releaseDeviceBuffer(self, &rank_rows);
+        var blended = try allocDeviceBuffer(self, 3 * width * 4);
+        defer releaseDeviceBuffer(self, &blended);
+        var output = try bf16Output(self, 3, width, false);
+        defer output.deinit();
+        const b = struct {
+            fn of(t: CT) buffer_mod.DeviceBuffer {
+                return tensorFromCt(t).buffer;
+            }
+        }.of;
+        self.residual_mix.controllerThree(&self.ctx, .{
+            .width = request.width,
+            .rank = request.rank,
+            .first = b(request.bank_first),
+            .second = b(request.bank_second),
+            .destination = b(request.destination),
+            .queries = .{ b(request.query0), b(request.query1), b(request.query2) },
+            .downs = .{ b(request.down0), b(request.down1), b(request.down2) },
+            .gates = .{ b(request.gates0), b(request.gates1), b(request.gates2) },
+            .gammas = .{ b(request.gamma0), b(request.gamma1), b(request.gamma2) },
+            .epsilon = request.epsilon,
+            .rank_rows = rank_rows,
+            .messages = messages,
+            .blended = blended,
+            .output = output.buffer,
+        }) catch |err| switch (err) {
+            error.InvalidShape => break :row8,
+            else => return err,
+        };
+        const result = output.intoTensor();
+        tensorFromCt(result).dtype = .bf16;
+        return result;
+    }
     var pairs = try allocDeviceBuffer(self, 3 * 2 * width * 2);
     defer releaseDeviceBuffer(self, &pairs);
     var rank_rows = try allocDeviceBuffer(self, 3 * rank * 2);
