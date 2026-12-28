@@ -2960,6 +2960,11 @@ class NativePhases:
             "admission_slowest_wave_backoff_ns",
             "admission_capture_backoff_ns",
             "before_execution_ns",
+            "preparation_ingress_policy_ns",
+            "preparation_routing_session_ns",
+            "preparation_routed_span_ns",
+            "preparation_preflight_ns",
+            "preparation_identity_ns",
             "delivery_outside_phases_ns",
             "execution_ns",
             "merge_ns",
@@ -3123,6 +3128,9 @@ def test_delivery_residual_pairs_disjoint_clocks_and_excludes_validation():
         shards=2,
         worker_calls=2,
         before_execution_ns=25 * ms,
+        preparation=dict(
+            ingress_policy_ns=2 * ms, preflight_ns=3 * ms, identity_ns=1 * ms
+        ),
         admission=dict(elapsed_ns=20 * ms),
         execution_ns=10 * ms,
         wave_wall_ns=9 * ms,
@@ -3136,6 +3144,10 @@ def test_delivery_residual_pairs_disjoint_clocks_and_excludes_validation():
         )
     times = phases.report()["milliseconds"]
     assert times["before_execution"]["samples"] == 5
+    assert times["preparation_ingress_policy"]["p99_ms"] == 2
+    assert times["preparation_preflight"]["p99_ms"] == 3
+    assert times["preparation_identity"]["p99_ms"] == 1
+    assert "preparation_routing_session" not in times
     # Include a measured zero. Exclude absent and contradictory clocks.
     assert times["delivery_outside_phases"] == dict(
         samples=2, p50_ms=0, p95_ms=10, p99_ms=10

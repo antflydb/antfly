@@ -70085,7 +70085,7 @@ pub const DB = struct {
         if (req.read_mode == .published and req.minimum_revision == null)
             remaining.read_mode = null;
         const defaults: types.SearchRequest = .{};
-        inline for (.{ "filter_query_json", "exclusion_query_json", "doc_filter_bindings", "filter_ids", "exclude_ids", "filter_doc_ids", "filter_doc_ids_positive", "exclude_doc_ids", "index_alias_fences", "query", "dense", "index_name", "primary_text_index_name", "profile", "limit", "offset", "include_stored", "include_all_fields", "defer_stored_projection", "search_effort", "identity_read_generation", "execution_deadline_ns", "public_query_started_ns", "public_query_clock", "telemetry_statement_id", "cancellation", "document_authority_mode", "document_authority_group" }) |field| {
+        inline for (.{ "filter_query_json", "exclusion_query_json", "doc_filter_bindings", "filter_ids", "exclude_ids", "filter_doc_ids", "filter_doc_ids_positive", "exclude_doc_ids", "index_alias_fences", "query", "dense", "index_name", "primary_text_index_name", "profile", "limit", "offset", "include_stored", "include_all_fields", "defer_stored_projection", "search_effort", "identity_read_generation", "execution_deadline_ns", "public_query_started_ns", "public_query_clock", "telemetry_statement_id", "telemetry_preparation", "cancellation", "document_authority_mode", "document_authority_group" }) |field| {
             @field(remaining, field) = @field(defaults, field);
         }
         // Empty slices from a decoded wire envelope need not share the
@@ -187727,6 +187727,7 @@ test "query snapshot eligibility declines residual and future request features" 
     changed = req;
     changed.public_query_started_ns = 12345;
     changed.telemetry_statement_id = 54321;
+    changed.telemetry_preparation = .{ .ingress_policy_ns = 123, .identity_ns = 345 };
     try std.testing.expect(DB.snapshotDenseRequestBlocker(changed) == null);
     changed.filter_prefix = "tenant:";
     try std.testing.expectEqualStrings("filter_prefix", DB.snapshotDenseRequestBlocker(changed).?);

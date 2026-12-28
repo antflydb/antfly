@@ -287,6 +287,7 @@ for required in \
     "statement repair rechecks privacy before delivering exact and materialized histograms" \
     "statement repair rebuilds algebraic facts and ordinals at the pinned cut before replay" \
     "algebraic storage accounting reuses transaction reads for updates" \
+    "execution separates queue and coordinator policy from worker and fold time" \
     "execution separates queue and disjoint page costs across repair yields" \
     "statement repair admits ranked captures during drain and teardown and yields before publication" \
     "statement repair retries missing worker after interrupted pointer activation" \

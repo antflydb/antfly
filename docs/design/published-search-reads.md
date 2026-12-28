@@ -203,6 +203,18 @@ For paced runs also reconstruct admission at the intended three-to-one
 mix from the raw latencies. This checks whether missed slots masked a
 slow stream. Keep `--layout balanced` as a separate control.
 
+The execution profile's `preparation` records the policy check at entry
+and the routing session, routed span and preflight for the selected attempt.
+Identity validation is part of preflight. These stages and statement
+admission contribute to `before_execution_ns`. Keep `admission.elapsed_ns`
+as the acquisition metric. For temporal histograms `merge_ns` includes
+coordinator reduction of materialized and exact partials after each wave.
+A terminal `ranked_execution` event can also report `handoff` after the
+response has been encoded. It separates reader checks, local authority,
+current policy and pin release. Missing values indicate unmeasured stages.
+The full post-execution interval can also include encoding, caller
+authorization, delivery and cleanup.
+
 For diagnostic runs with `ANTFLY_SLOW_OPERATION_MS=0`, compare
 `temporal_scan.scan.cpu` with the elapsed time of each phase on that
 same operation. This splits worker CPU into ordinal lookup, visibility
@@ -210,7 +222,10 @@ and loading, filtering and folding, and remaining cursor and page work.
 The CPU parts sum to `thread_cpu_ns`. A missing clock or interrupted
 sample leaves the breakdown unavailable. Page timings stay in internal
 diagnostics because even the number of scanned pages can disclose rows
-excluded by policy. Use ordinary logging for performance comparisons.
+excluded by policy. `logged_scan_projections` counts complete logged samples,
+projected rows reused and dictionary saturation within the measurement
+window. Higher log thresholds can omit fast scans. Use ordinary logging
+for performance comparisons.
 
 Capture setup, sampled and teardown host load. Sample competing processes
 every second independently of disk walks and write progress. The resource

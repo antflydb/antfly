@@ -201,7 +201,34 @@ pub const TemporalCoverage = struct {
     pending_cells: u64 = 0,
 };
 
+/// Coordinator-local durations before statement acquisition. The sums
+/// describe the selected routing attempt, including policy at ingress.
+/// A missing stage was not measured. No absolute clocks cross an RPC.
+pub const Preparation = struct {
+    ingress_policy_ns: ?u64 = null,
+    routing_session_ns: ?u64 = null,
+    routed_span_ns: ?u64 = null,
+    preflight_ns: ?u64 = null,
+    // Subset of preflight_ns, absent for a single range.
+    identity_ns: ?u64 = null,
+
+    pub fn elapsed(self: Preparation) u64 {
+        return (self.ingress_policy_ns orelse 0) +| (self.routing_session_ns orelse 0) +| (self.routed_span_ns orelse 0) +| (self.preflight_ns orelse 0);
+    }
+};
+
+/// Validation runs after response encoding. Only the terminal event can
+/// describe the handoff, including failed and partially completed checks.
+pub const Handoff = struct {
+    readers_ns: ?u64 = null,
+    authority_ns: ?u64 = null,
+    policy_ns: ?u64 = null,
+    release_ns: ?u64 = null,
+};
+
 pub const Execution = struct {
+    preparation: ?Preparation = null,
+    handoff: ?Handoff = null,
     aggregation_route: ?Route = null,
     temporal: ?TemporalCoverage = null,
     merge_ns: u64 = 0,
@@ -681,6 +708,32 @@ pub const Repair = struct {
     }
 };
 
+test "execution separates queue and coordinator policy from worker and fold time" {
+    const stages = Preparation{ .ingress_policy_ns = 11, .routing_session_ns = 13, .routed_span_ns = 17, .preflight_ns = 19, .identity_ns = 7 };
+    try std.testing.expectEqual(60, stages.elapsed());
+    const stats = Execution{ .preparation = stages, .admission = .{ .elapsed_ns = 41 }, .before_execution_ns = 101, .execution_ns = 29, .merge_ns = 5 };
+    var finished = stats;
+    finished.handoff = .{ .readers_ns = 2, .policy_ns = 3, .release_ns = 4 };
+    try std.testing.expect(stats.handoff == null);
+    var buf: [4096]u8 = undefined;
+    const line = encodeOperation(&buf, .{
+        .event = "slow_operation",
+        .operation = "ranked_execution",
+        .statement_id = @as(u128, std.math.maxInt(u128)),
+        .shard = 17,
+        .clock_offset_ns = 45,
+        .start_ns = 2,
+        .wall_ns = 38,
+        .inclusive_wall_ns = 139,
+        .thread_cpu_ns = 21,
+        .cause = null,
+        .execution = finished,
+    });
+    try std.testing.expect(std.mem.indexOf(u8, line, "\"ingress_policy_ns\":11") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "\"release_ns\":4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "detail_truncated") == null);
+}
+
 test "execution separates queue and disjoint page costs across repair yields" {
     var pass: Repair = .{ .span = undefined, .since = 5 };
     pass.advance(.scan_ns, 12);
@@ -857,6 +910,10 @@ pub const Span = struct {
 fn encodeOperation(buf: *[4096]u8, record: anytype) []const u8 {
     var out = std.Io.Writer.fixed(buf);
     std.json.Stringify.value(record, .{}, &out) catch {
+        // Retain phase detail on a wide distributed span without enlarging
+        // the worker stack or exceeding the atomic log record limit.
+        out = std.Io.Writer.fixed(buf);
+        if (std.json.Stringify.value(record, .{ .emit_null_optional_fields = false }, &out)) |_| return out.buffered() else |_| {}
         out = std.Io.Writer.fixed(buf);
         std.json.Stringify.value(.{
             .event = record.event,

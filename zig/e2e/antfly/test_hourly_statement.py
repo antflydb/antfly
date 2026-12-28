@@ -2351,6 +2351,24 @@ def execution_timings(result):
         )
         if type(profile.get(key)) is int and 0 <= profile[key] <= 2**64 - 1
     }
+    for phase, keys in (
+        (
+            "preparation",
+            (
+                "ingress_policy_ns",
+                "routing_session_ns",
+                "routed_span_ns",
+                "preflight_ns",
+                "identity_ns",
+            ),
+        ),
+        ("handoff", ("readers_ns", "authority_ns", "policy_ns", "release_ns")),
+    ):
+        measured = profile.get(phase)
+        if isinstance(measured, dict):
+            for key in keys:
+                if type(measured.get(key)) is int and 0 <= measured[key] < 2**64:
+                    fields[phase + "_" + key] = measured[key]
     admission = profile.get("admission")
     if isinstance(admission, dict):
         for key in (
@@ -2398,6 +2416,42 @@ def execution_timings(result):
             if type(admission.get(key)) is int and 0 <= admission[key] <= 2**64 - 1:
                 fields["admission_" + key] = admission[key]
     return fields
+
+
+def test_delivery_trace_keeps_observed_coordinator_stages_only():
+    stats = {
+        "preparation": {
+            "ingress_policy_ns": 0,
+            "preflight_ns": 19,
+            "identity_ns": 7,
+            "routed_span_ns": True,
+            "routing_session_ns": -1,
+            "table": "private",
+        },
+        "handoff": {
+            "readers_ns": 3,
+            "policy_ns": 5,
+            "authority_ns": 2**64,
+            "release_ns": None,
+            "extra": "private",
+        },
+    }
+    event = dict(
+        event="slow_operation",
+        operation="ranked_execution",
+        wall_ns=77,
+        execution=stats,
+    )
+    assert slow_operation_summary([json.dumps(event)]) == {
+        "ranked_execution": dict(
+            wall_ns=77,
+            preparation_ingress_policy_ns=0,
+            preparation_preflight_ns=19,
+            preparation_identity_ns=7,
+            handoff_readers_ns=3,
+            handoff_policy_ns=5,
+        )
+    }
 
 
 def test_execution_timings_accept_optional_numeric_route_details():

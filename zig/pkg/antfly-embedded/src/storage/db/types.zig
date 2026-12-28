@@ -3193,6 +3193,8 @@ pub const SearchRequest = struct {
     public_query_started_ns: ?u64 = null,
     /// Internal diagnostics only. Never parsed from public query JSON.
     telemetry_statement_id: u128 = 0,
+    /// Local values only. Omitted from forwarded requests and cache keys.
+    telemetry_preparation: @import("operation_trace.zig").Preparation = .{},
     /// Borrowed for the synchronous coordinator call, including local encoding.
     public_query_clock: ?*const @import("antfly_runtime_abi").io_abi.Borrow = null,
     /// Borrowed listener lifecycle signal. It is request-local and must never
@@ -3310,6 +3312,7 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "execution_deadline_ns",
     "public_query_started_ns",
     "telemetry_statement_id",
+    "telemetry_preparation",
     "public_query_clock",
     "cancellation",
     "graph_query_diagnostic_sink",

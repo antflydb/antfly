@@ -368,8 +368,22 @@ const RoutedQueryTimer = struct {
     route_end: ?u64 = null,
     prepare_end: ?u64 = null,
 
-    fn begin(profile: bool) ?RoutedQueryTimer {
-        return if (profile and benchQueryApiPhaseProfileEnabled()) .{ .start = platform_time.monotonicNs() } else null;
+    diagnostic: bool,
+
+    fn begin(profile: bool) RoutedQueryTimer {
+        return .{ .start = platform_time.monotonicNs(), .diagnostic = profile and benchQueryApiPhaseProfileEnabled() };
+    }
+
+    fn record(self: RoutedQueryTimer, req: *db_mod.types.SearchRequest, identity: ?u64) void {
+        const route = self.route_end.?;
+        const prepared = self.prepare_end.?;
+        req.telemetry_preparation = .{
+            .ingress_policy_ns = req.telemetry_preparation.ingress_policy_ns,
+            .routing_session_ns = route -| self.start,
+            .routed_span_ns = prepared -| route,
+            .preflight_ns = platform_time.monotonicNs() -| prepared,
+            .identity_ns = identity,
+        };
     }
 
     fn finish(self: RoutedQueryTimer) void {
@@ -6884,7 +6898,7 @@ pub const ProvisionedTableReadSource = struct {
         const runtime = self.managedReadRuntimeConfig().forTable(table);
         const relation: ?StatementRelations = if (statementRelations(req)) .{ .original = req, .runtime = runtime } else null;
         var telemetry = query_contract.operation_trace.Span.begin(.ranked_execution);
-        var stats = query_contract.operation_trace.Execution{ .statement_id = if (pins.telemetry_statement_id != 0) pins.telemetry_statement_id else start_ns, .admission = pins.admission, .shards = groups.len, .before_execution_ns = self.monotonicNs() -| start_ns };
+        var stats = query_contract.operation_trace.Execution{ .statement_id = if (pins.telemetry_statement_id != 0) pins.telemetry_statement_id else start_ns, .admission = pins.admission, .shards = groups.len, .preparation = req.telemetry_preparation, .before_execution_ns = (self.monotonicNs() -| start_ns) +| req.telemetry_preparation.elapsed() };
         defer telemetry.finish(stats);
 
         var merged = executeRankedStatement(.{ .id = start_ns, .stats = &stats }, self.io_impl, alloc, groups, ranked, pins, &meta, if (relation != null) aggregationFullResultBudget() else std.math.maxInt(u32), relation) catch |failure| {
@@ -6904,16 +6918,33 @@ pub const ProvisionedTableReadSource = struct {
             scratch: std.mem.Allocator,
             authority: @TypeOf(handle),
             request: *const db_mod.types.SearchRequest,
+            execution: *query_contract.operation_trace.Execution,
 
             fn validate(raw: *anyopaque) !void {
                 const state: *@This() = @ptrCast(@alignCast(raw));
-                try validateStatementDelivery(state.cohort.readers, state.request.*);
-                if (comptime direct) try state.authority.validateAuthority(state.request.execution_deadline_ns);
-                try requireLiveStatementPolicy(state.scratch, state.source.catalog, state.table_name, state.request.*);
+                state.execution.handoff = .{};
+                const times = &state.execution.handoff.?;
+                {
+                    const started = platform_time.monotonicNs();
+                    defer times.readers_ns = platform_time.monotonicNs() -| started;
+                    try validateStatementDelivery(state.cohort.readers, state.request.*);
+                }
+                if (comptime direct) {
+                    const started = platform_time.monotonicNs();
+                    defer times.authority_ns = platform_time.monotonicNs() -| started;
+                    try state.authority.validateAuthority(state.request.execution_deadline_ns);
+                }
+                if (state.request.privacy_policy_version != null) {
+                    const started = platform_time.monotonicNs();
+                    defer times.policy_ns = platform_time.monotonicNs() -| started;
+                    try requireLiveStatementPolicy(state.scratch, state.source.catalog, state.table_name, state.request.*);
+                }
                 // The encoded plan owns its metadata and projected columns.
                 // Finalized source bytes belong to merged hits, which live
                 // through delivery. No operator may revisit an owner here.
+                const release_start = platform_time.monotonicNs();
                 state.cohort.releasePins();
+                times.release_ns = platform_time.monotonicNs() -| release_start;
                 try checkQueryDeadline(state.request.*);
             }
         };
@@ -6938,7 +6969,7 @@ pub const ProvisionedTableReadSource = struct {
             stats.aggregation_route = std.meta.stringToEnum(query_contract.operation_trace.Route, route) orelse .other;
         }
         meta.execution_stats = stats;
-        var handoff = Handoff{ .source = self, .table_name = table, .scratch = alloc, .cohort = pins, .authority = handle, .request = &req };
+        var handoff = Handoff{ .source = self, .table_name = table, .scratch = alloc, .cohort = pins, .authority = handle, .request = &req, .execution = &stats };
         checkQueryDeadline(req) catch |failure| {
             telemetry.failure = failure;
             return failure;
@@ -6960,12 +6991,12 @@ pub const ProvisionedTableReadSource = struct {
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
         attempt: usize,
     ) !?query_api.QueryResponse {
-        const req = requested;
+        var req = requested;
         var timing = RoutedQueryTimer.begin(req.profile);
-        defer if (timing) |timer| timer.finish();
+        defer if (timing.diagnostic) timing.finish();
         try checkQueryDeadline(req);
         var routing_session = try queryRoutingSession(alloc, self.catalog, table_name, req, attempt);
-        if (timing) |*timer| timer.route_end = platform_time.monotonicNs();
+        timing.route_end = platform_time.monotonicNs();
         defer routing_session.deinit();
         var routed_source = self.*;
         routed_source.catalog = routing_session.catalog();
@@ -6974,13 +7005,18 @@ pub const ProvisionedTableReadSource = struct {
         var prepared = try routed.prepareRoutedSpanRead(alloc, table_name, "", "", .{ .search = req }, if (defer_barrier) .stale else consistency, readPreparationKindForQuery(req));
         defer prepared.deinit();
         const group_ids = prepared.group_ids;
-        if (timing) |*timer| timer.prepare_end = platform_time.monotonicNs();
+        timing.prepare_end = platform_time.monotonicNs();
         if (group_ids.len == 0) return null;
         try rejectNonGlobalGraphMetricFanout(group_ids.len, req);
-        if (group_ids.len > 1) try validateQueryIdentity(alloc, routed.catalog, table_name, req);
+        const identity_ns: ?u64 = if (group_ids.len > 1) blk: {
+            const started = platform_time.monotonicNs();
+            try validateQueryIdentity(alloc, routed.catalog, table_name, req);
+            break :blk platform_time.monotonicNs() -| started;
+        } else null;
         try rejectUnsupportedGraphQueryMode(group_ids.len, req);
         const routed_statement = if (routed.local_read_source) |local_owner| local_owner.remote_statement_fences_safe else false;
         const pinned_reachable = (routed_statement or group_ids.len > 1) and try distributed_reachable.hasPredicate(alloc, req);
+        timing.record(&req, identity_ns);
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         try rejectPreRerankHitGraph(req);
@@ -9951,13 +9987,13 @@ pub const HostedProvisionedTableReadSource = struct {
     ) !?query_api.QueryResponse {
         var req = requested;
         var timing = RoutedQueryTimer.begin(req.profile);
-        defer if (timing) |timer| timer.finish();
+        defer if (timing.diagnostic) timing.finish();
         try checkQueryDeadline(req);
         var routing_session = queryRoutingSession(alloc, hosted.catalog, table_name, req, attempt) catch |failure| {
             statementFailure("routing_session", failure);
             return failure;
         };
-        if (timing) |*timer| timer.route_end = platform_time.monotonicNs();
+        timing.route_end = platform_time.monotonicNs();
         defer routing_session.deinit();
         var routed_source = hosted.*;
         routed_source.catalog = routing_session.catalog();
@@ -9979,14 +10015,19 @@ pub const HostedProvisionedTableReadSource = struct {
             req.prepared_read_table_id = route_snapshot.table_id;
         }
         const group_ids = route_snapshot.group_ids;
-        if (timing) |*timer| timer.prepare_end = platform_time.monotonicNs();
+        timing.prepare_end = platform_time.monotonicNs();
         if (group_ids.len == 0) return null;
         if (!(@import("builtin").is_test and self.testing_allow_non_global_graph_metric_fanout)) {
             try rejectNonGlobalGraphMetricFanout(group_ids.len, req);
         }
-        if (group_ids.len > 1) try validateQueryIdentity(alloc, self.catalog, table_name, req);
+        const identity_ns: ?u64 = if (group_ids.len > 1) blk: {
+            const started = platform_time.monotonicNs();
+            try validateQueryIdentity(alloc, self.catalog, table_name, req);
+            break :blk platform_time.monotonicNs() -| started;
+        } else null;
         try rejectUnsupportedGraphQueryMode(group_ids.len, req);
         const pinned_reachable = try distributed_reachable.hasPredicate(alloc, req);
+        timing.record(&req, identity_ns);
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         // Coordinator-owned transforms always use raw retrieval below. Do not
@@ -13085,6 +13126,12 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     var coverage = query_contract.operation_trace.TemporalCoverage{};
     var proved_total: u64 = 0;
     const payloads = try pinnedTemporalPayloads(statement_id, a, req, readers, .{}, transfer, null, io_impl);
+    // Materialized and exact partials can both contribute to one fold.
+    // Measure reduction only after the corresponding worker wave.
+    const fold_start = if (statement_id.stats != null) platform_time.monotonicNs() else 0;
+    defer if (statement_id.stats) |stats| {
+        stats.merge_ns +|= platform_time.monotonicNs() -| fold_start;
+    };
     for (payloads, 0..) |data, i| {
         try checkQueryDeadline(req);
         checkPinnedTemporalPayload(a, data) catch |err| switch (err) {
@@ -13257,6 +13304,11 @@ fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
         }
         break :blk parts;
     } else null;
+    const fold_start = if (statement_id.stats != null) platform_time.monotonicNs() else 0;
+    var local_scan_ns: u64 = 0;
+    defer if (statement_id.stats) |stats| {
+        stats.merge_ns +|= (platform_time.monotonicNs() -| fold_start) -| local_scan_ns;
+    };
     for (readers, ids, 0..) |*entry, id, i| {
         try checkQueryDeadline(req);
         const pin = &entry.value;
@@ -13301,7 +13353,10 @@ fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
                 fold.meta = .{};
                 break :scan fold.total;
             };
-            const scan_start = if (comptime trace_statement_phases) platform_time.monotonicNs() else 0;
+            const scan_start = if (trace_statement_phases or statement_id.stats != null) platform_time.monotonicNs() else 0;
+            defer if (statement_id.stats != null) {
+                local_scan_ns +|= platform_time.monotonicNs() -| scan_start;
+            };
             statementPhase(platform_time, scan_start, "scan", i);
             defer statementPhase(platform_time, scan_start, "scanned", i);
             var page = try pin.searchShard(scratch, &.{});

@@ -181,6 +181,7 @@ fn fieldSource(comptime field: RequestField) Source {
         .resolved_doc_filter_wire_context,
         .graph_query_diagnostic_sink,
         .public_query_started_ns,
+        .telemetry_preparation,
         .public_query_clock,
         .require_algebraic_filter_resolution,
         .distributed_text_stats,
@@ -253,6 +254,7 @@ test "artifact graph expansion inherits statement visibility and trace identity"
         .minimum_revision_token = "revision",
         .minimum_statement = .{ .table_id = 7, .lineage = @splat(3), .instant = 42 },
         .telemetry_statement_id = 71,
+        .telemetry_preparation = .{ .preflight_ns = 27 },
     };
     inline for (.{ Membership.authorized_rows, Membership.retrieval }) |scope| {
         const child = derive(parent, scope, .{});
@@ -260,6 +262,7 @@ test "artifact graph expansion inherits statement visibility and trace identity"
         try std.testing.expectEqualStrings(parent.minimum_revision_token.?, child.minimum_revision_token.?);
         try std.testing.expectEqualDeep(parent.minimum_statement, child.minimum_statement);
         try std.testing.expectEqual(parent.telemetry_statement_id, child.telemetry_statement_id);
+        try std.testing.expectEqual(0, child.telemetry_preparation.elapsed());
     }
 }
 
