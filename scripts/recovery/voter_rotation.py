@@ -36,7 +36,7 @@ from .evidence import (
     unique_fields,
 )
 from .key_dependency import EnvelopeDependency
-from .metadata_auth import AuthMount
+from .metadata_auth import AuthMount, default_catalog_auth
 from .replica_directories import (
     raft_catalog_mount_digest,
     raft_catalog_stores,
@@ -245,6 +245,8 @@ class RotatedMetadata:
     backend: str = "quepaxa"
     incarnation: str | None = None
     auth: AuthMount | None = None
+    agent_group: int | None = None
+    unchanged: dict[str, str] = field(default_factory=dict)
 
     @property
     def refs(self):
@@ -269,6 +271,10 @@ def check_rotation_mounts(rotations, observed):
             continue
         if voter.auth is not None:
             voter.auth.validate(observed)
+        if voter.agent_group is None:
+            sibling = default_catalog_auth(voter.root, observed)
+            if sibling and (voter.auth is None or sibling != voter.auth.root):
+                raise ValueError("mounted catalog auth differs from approved rotation")
         if voter.backend == "raft":
             mount = raft_catalog_mount_digest(voter.root, observed, identity[1])
         else:
@@ -304,7 +310,7 @@ def require_live_roster(rotations, members, *, rolling=None):
         if isinstance(voter, RotatedMetadata):
             if voter.backend == "raft" and member.get("cluster") != voter.incarnation:
                 raise ValueError("Raft catalog rotation differs from approved cluster")
-            if member["stores"] != voter.successors:
+            if member["stores"] != (voter.successors | voter.unchanged):
                 raise ValueError("metadata recovery differs from approved rotation")
             continue
         if (
@@ -385,18 +391,31 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
     roles = {"wal", "apply"} if raft else {"wal", "metadata"}
     ring_roles = {"metadata"} if raft else set(roles)
     auth = None
+    independent = "independent_auth_sha256" in plan
+    if independent and (
+        "auth" not in plan
+        or not isinstance(plan["independent_auth_sha256"], str)
+        or not DIGEST.fullmatch(plan["independent_auth_sha256"])
+    ):
+        raise ValueError("invalid independent auth envelope pin")
     if "auth" in plan:
         if plan.get("agent_group") is not None:
             raise ValueError("agent cannot rotate metadata auth")
         auth = AuthMount.parse(plan["auth"], root)
-        roles.add("auth")
-        ring_roles.add(auth.role)
+        if independent:
+            if auth.role != "auth":
+                raise ValueError("expected independent auth keyring")
+        else:
+            roles.add("auth")
+            ring_roles.add(auth.role)
     if "voter_generation" in plan:
         validate_voter_generation(plan["voter_generation"])
         if plan.get("agent_group") is not None:
             raise ValueError("unexpected catalog generation on agent rotation")
     if (
-        plan.keys() - {"auth"} - (set() if raft else {"voter_generation"})
+        plan.keys()
+        - {"auth", "independent_auth_sha256"}
+        - (set() if raft else {"voter_generation"})
         != {
             "version",
             "root",
@@ -450,7 +469,7 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
             )
         }
     )
-    if auth is not None:
+    if auth is not None and not independent:
         targets["auth"] = auth.target()
     predecessors = set()
     successors = {}
@@ -494,6 +513,41 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         successors[key["ref"]] = new
     if len(predecessors.union(successors.values())) != 2 * len(ring_roles):
         raise ValueError("repeated metadata rotation key")
+    unchanged = {}
+    if independent:
+        # Negative rotation probes are not recovery evidence. Require the
+        # separately authenticated, unchanged envelope in this voter audit.
+        path = auth.root / "directory.key"
+        key = members.get(path)
+        if (
+            not key
+            or key["format"] != "directory_key"
+            or key["owner"] != auth.owner
+            or key["sha256"] != plan["independent_auth_sha256"]
+        ):
+            raise ValueError("missing or mismatched independent auth envelope")
+        row = receipts[key["ref"]]
+        dependency = EnvelopeDependency.read(
+            row, "directory_key", owner=auth.owner, required=True
+        )
+        if (
+            row.get("status")
+            not in (
+                "verified",
+                "verified_other_key",
+                "requires_key",
+                "uses_retiring_archive_cipher",
+            )
+            or row.get("expected_sha256") != key["sha256"]
+            or dependency.key_reference in predecessors.union(successors.values())
+            or row["object_id"] in stores
+            or path in keys
+        ):
+            raise ValueError("invalid independent auth receipt")
+        check_store_controls(auth.root, "wal_protection", key, members, receipts)
+        keys.add(path)
+        stores.add(row["object_id"])
+        unchanged[key["ref"]] = dependency.key_reference
     return RotatedMetadata(
         frozenset(predecessors),
         successors,
@@ -505,6 +559,8 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         "raft" if raft else "quepaxa",
         plan["incarnation"],
         auth,
+        plan.get("agent_group"),
+        unchanged,
     )
 
 

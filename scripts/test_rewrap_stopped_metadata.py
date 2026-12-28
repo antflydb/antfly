@@ -1091,3 +1091,239 @@ def test_auth_inventory_follows_declared_live_and_retained_catalog_disks(auth_vo
         collect([(root, root, "live-auth")])
     with pytest.raises(ValueError, match="without a declared"):
         collect([*bindings, (root.parent / "other", auth, "live-auth")])
+
+
+def _auth_probe(monkeypatch, auth, *, error="Unavailable"):
+    delegate = subprocess.run
+    tested = []
+
+    def run(command, **kwargs):
+        if command[2:4] != ["verify-directory-key", auth / "directory.key"]:
+            return delegate(command, **kwargs)
+        assert command[4] == "antfly/auth-store/v1/" + "34" * 16
+        key = command[5].name
+        tested.append(key)
+        current = (auth / "directory.key").read_text()
+        if key == current or key == current + "-0":
+            return subprocess.CompletedProcess(command, 0, b"{}", b"")
+        return subprocess.CompletedProcess(
+            command, 1, b"", f"antfly storage: failed (error.{error})".encode()
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return tested
+
+
+@pytest.mark.parametrize("voter", ["raft", "quepaxa"], indirect=True)
+@pytest.mark.parametrize("active", ["metadata", "metadata-1"])
+def test_untracked_auth_blocks_both_metadata_generations(
+    auth_voter, monkeypatch, active
+):
+    root, auth, args, _, _, writes, _ = auth_voter
+    command = args[: args.index("--auth-root")]
+    (auth / "directory.key").write_text(active)
+    tested = _auth_probe(monkeypatch, auth)
+    with pytest.raises(InvalidRotation, match="--auth-root"):
+        rotate.run([*command, "--independent-auth-root", str(auth)])
+    command[command.index("--root") + 1] = str(root.rename(auth.with_name("replicas")))
+    with pytest.raises(InvalidRotation, match="--auth-root"):
+        rotate.run(command)
+    assert not writes
+    assert tested[-1] == ("metadata-0" if active == "metadata" else active)
+
+
+@pytest.mark.parametrize("voter", ["raft", "quepaxa"], indirect=True)
+def test_default_auth_appears_during_resume(auth_voter, monkeypatch):
+    root, auth, args, _, _, writes, _ = auth_voter
+    command = args[: args.index("--auth-root")]
+    directory = root.parent / "metadata"
+    directory.mkdir()
+    command[command.index("--root") + 1] = str(root.rename(directory / "replicas"))
+    # The runtime creates this empty directory even with authentication disabled.
+    disabled = directory / "auth"
+    disabled.mkdir()
+    plan = rotate.run(command)
+    assert "auth" not in plan
+    approved = directory / "plan"
+    approved.write_text(json.dumps(plan))
+    command.extend(
+        [
+            "--plan",
+            str(approved),
+            "--expect-plan-sha256",
+            hashlib.sha256(approved.read_bytes()).hexdigest(),
+            "--advance",
+        ]
+    )
+    assert len(rotate.run(command)["pending"]) == 1
+    shutil.copytree(auth, disabled, dirs_exist_ok=True)
+    _auth_probe(monkeypatch, disabled)
+    with pytest.raises(InvalidRotation, match="--auth-root"):
+        rotate.run(command)
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize("voter", ["raft", "quepaxa"], indirect=True)
+def test_default_auth_must_stay_absent_after_collection(auth_voter):
+    from recovery import voter_rotation as fleet
+    from recovery.retained_inventory import directory_envelope_members
+
+    root, auth, args, targets, _, _, _ = auth_voter
+    directory = root.parent / "metadata"
+    directory.mkdir()
+    root = root.rename(directory / "replicas")
+    command = args[: args.index("--auth-root")]
+    command[command.index("--root") + 1] = str(root)
+    plan = rotate.run(command)
+    approved = directory / "plan"
+    approved.write_text(json.dumps(plan))
+    command.extend(
+        [
+            "--plan",
+            str(approved),
+            "--expect-plan-sha256",
+            hashlib.sha256(approved.read_bytes()).hexdigest(),
+            "--advance",
+        ]
+    )
+    rotate.run(command)
+    final = rotate.run(command)
+    del targets["auth"]
+    _, copies, rows, _, pin, docs, _ = _inventory(root, targets, plan, final)
+    docs["completion"] = json.dumps(final).encode()
+    pin["completion_sha256"] = hashlib.sha256(docs["completion"]).hexdigest()
+    entry = dict(
+        voter_rotations=[pin], scope=dict(directory_envelope_roots=[str(root)])
+    )
+    _, rotations = fleet.reconcile(entry, copies, dict(copies=rows), docs.__getitem__)
+    observed = directory_envelope_members(root, track_payloads=True)[2]
+    fleet.check_rotation_mounts(rotations, observed)
+    shutil.copytree(auth, directory / "auth")
+    with pytest.raises(ValueError, match="mounted catalog auth"):
+        fleet.check_rotation_mounts(rotations, observed)
+
+
+@pytest.mark.parametrize("auth_voter", ["auth"], indirect=True)
+def test_independent_auth_requires_exact_denial(auth_voter, monkeypatch):
+    from recovery.evidence import VerificationError
+
+    root, auth, args, _, _, writes, _ = auth_voter
+    _auth_probe(monkeypatch, auth, error="CorruptInput")
+    with pytest.raises(VerificationError, match="rejection diagnostic"):
+        rotate.run(
+            [*args[: args.index("--auth-root")], "--independent-auth-root", str(auth)]
+        )
+    assert not writes
+
+
+@pytest.mark.parametrize("voter", ["raft", "quepaxa"], indirect=True)
+@pytest.mark.parametrize("auth_voter", ["auth"], indirect=True)
+@pytest.mark.parametrize("custom", [True, False])
+def test_independent_auth_needs_positive_recovery(auth_voter, monkeypatch, custom):
+    from recovery import voter_rotation as fleet
+
+    root, auth, args, targets, _, writes, audits = auth_voter
+    probes = _auth_probe(monkeypatch, auth)
+    command = args[: args.index("--auth-root")]
+    if custom:
+        command.extend(["--independent-auth-root", str(auth)])
+    else:
+        root = root.rename(auth.with_name("replicas"))
+        command[command.index("--root") + 1] = str(root)
+    audits.clear()
+    plan = rotate.run(command)
+    assert probes == ["metadata-0", "metadata-1"]
+    assert plan["auth"]["role"] == "auth" and "auth" not in plan["rings"]
+    assert plan["independent_auth_sha256"] == hashlib.sha256(b"auth").hexdigest()
+    approved = root.parent / "independent-plan"
+    approved.write_text(json.dumps(plan))
+    command.extend(
+        [
+            "--plan",
+            str(approved),
+            "--expect-plan-sha256",
+            hashlib.sha256(approved.read_bytes()).hexdigest(),
+        ]
+    )
+    assert len(rotate.run(command + ["--advance"])["pending"]) == 1
+    final = rotate.run(command + ["--advance"])
+    assert not final["pending"] and final == rotate.run(command)
+    assert not audits and auth not in writes and len(writes) == 2
+    auth_row = _receipt(
+        plan["auth"]["owner"], "auth-0", "ef" * 16, plan["independent_auth_sha256"]
+    )
+    audited = dict(final, stores=dict(final["stores"], auth=auth_row))
+    _, copies, rows, member, pin, docs, _ = _inventory(root, targets, plan, audited)
+    key = next(copy for copy in copies if copy["ref"] == "auth")
+    row = next(receipt for receipt in rows if receipt["ref"] == "auth")
+    row.update(
+        expected_sha256=key["sha256"],
+        envelope_cipher="aes256-gcm",
+        status="verified_other_key",
+    )
+    member["cluster"] = plan["incarnation"]
+    docs["completion"] = json.dumps(final).encode()
+    pin["completion_sha256"] = hashlib.sha256(docs["completion"]).hexdigest()
+    entry = dict(
+        voter_rotations=[pin],
+        scope=dict(directory_envelope_roots=[str(root), str(auth)]),
+    )
+
+    def check():
+        return fleet.reconcile(entry, copies, dict(copies=rows), docs.__getitem__)
+
+    summary, rotations = check()
+    assert summary[0]["stores"] == 2
+    assert "auth" not in rotations["metadata", 2].refs
+    fleet.require_live_roster(rotations, [member])
+    del member["stores"]["auth"]
+    with pytest.raises(ValueError, match="metadata recovery"):
+        fleet.require_live_roster(rotations, [member])
+    row["status"] = "unverified"
+    with pytest.raises(ValueError, match="auth receipt"):
+        check()
+    row["status"] = "verified_other_key"
+    key["sha256"] = "ea" * 32
+    with pytest.raises(ValueError, match="auth envelope"):
+        check()
+
+
+@pytest.mark.parametrize("voter", ["raft", "quepaxa"], indirect=True)
+def test_auth_inventory_finds_default_unreported_roots(auth_voter, capsys):
+    import collect_raft_catalog_inventory as raft
+    import collect_quepaxa_catalog_inventory as quepaxa
+    import verify_retained_backup_keys as retained
+
+    root, auth, _, _, plan, _, _ = auth_voter
+    root = root.rename(auth.with_name("replicas"))
+
+    def collect(auth_roots):
+        if plan.get("backend") == "raft":
+            return raft.collect([2], [("2", root, "metadata")], auth_roots=auth_roots)
+        return quepaxa.collect(
+            plan["incarnation"],
+            [2],
+            [("2", root, "wal", "metadata")],
+            auth_roots=auth_roots,
+        )
+
+    with pytest.raises(ValueError, match="--auth-root"):
+        collect([])
+    manifest = collect([(root, auth, "metadata")])
+    manifest["copies"] = [
+        c for c in manifest["copies"] if not c["ref"].startswith("voter-0/node-2/auth")
+    ]
+    inventory = auth.parent / "inventory.json"
+    inventory.write_text(json.dumps(manifest))
+    assert (
+        retained.main(
+            [
+                str(inventory),
+                "--retiring-key",
+                "metadata-0",
+                "--require-key-descriptors",
+            ]
+        )
+        == 2
+    )
+    assert "--auth-root" in capsys.readouterr().err

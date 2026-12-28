@@ -17,13 +17,89 @@
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
+import stat
 import subprocess
 
 from .authority import pin_file, read_bytes
-from .evidence import auth_root_id, data_root_id, unique_fields, validate_data_root
-from .replica_directories import Directory
+from .drills import verify_denial_diagnostic
+from .envelope_rotation import require, verification_command
+from .evidence import (
+    auth_root_id,
+    data_root_id,
+    file_generation,
+    pin_inventory_file,
+    unique_fields,
+    validate_data_root,
+)
+from .quepaxa import (
+    CATALOG_APP,
+    CATALOG_STORES,
+    catalog_directory,
+    metadata_role,
+    parse_consensus_owner,
+)
+from .replica_directories import Directory, raft_catalog_location
 from .retained_inventory import validate_standalone_mounts
+
+
+def default_catalog_auth(catalog, pins):
+    """Only resolvePaths' default replica layout determines a sibling auth store."""
+    if catalog.parts[-2:] != ("metadata", "replicas"):
+        return None
+    auth = catalog.with_name("auth")
+    # Fence an absent or empty auth directory too. The metadata host
+    # creates an empty directory even when authentication is disabled.
+    parent = auth.parent
+    pins.setdefault(parent, file_generation(parent.lstat()))
+    if any(p.name.startswith("auth.restore-stage-") for p in parent.iterdir()):
+        raise ValueError("pending catalog auth generation")
+    try:
+        info = auth.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or auth.resolve(strict=True) != auth:
+        raise ValueError("expected a separate physical auth directory")
+    pins.setdefault(auth, file_generation(info))
+    return auth if any(auth.iterdir()) else None
+
+
+def require_catalog_auth(copies, base, pins):
+    """A local inventory must include each co-mounted live or retained account store."""
+    declared = set()
+    catalogs = set()
+    for item in copies:
+        if item["format"] != "directory_key" or "disposition" in item:
+            continue
+        path = Path(os.path.abspath(base / item["path"]))
+        owner = item["owner"]
+        if auth_root_id(owner) is not None:
+            declared.add(path)
+            continue
+        store = path.parent
+        if "replicas" not in store.parts:
+            continue
+        if owner.startswith("antfly/metadata-raft/"):
+            location = raft_catalog_location(store, owner)
+        elif role := metadata_role(owner):
+            suffix = Path(CATALOG_STORES[role]).parts
+            if (
+                store.parts[-len(suffix) :] != suffix
+                or parse_consensus_owner(owner)[1] != CATALOG_APP
+            ):
+                continue
+            location = catalog_directory(store, owner, {})
+        else:
+            continue
+        if location:
+            catalogs.add(location[0])
+    for catalog in catalogs:
+        auth = default_catalog_auth(catalog, pins)
+        if auth and auth / "directory.key" not in declared:
+            raise ValueError(
+                "catalog inventory requires --auth-root for the account store"
+            )
 
 
 @dataclass(frozen=True)
@@ -84,7 +160,7 @@ class AuthMount:
             raise ValueError("auth mount changed")
         validate_data_root(self.root, generations, {}, auth_root_id(self.owner))
 
-    def check_publication(self):
+    def check_publication(self, pins=None):
         validate_standalone_mounts(
             [
                 {
@@ -94,8 +170,34 @@ class AuthMount:
                 }
             ],
             key_descriptors=True,
-            mount_pins={},
+            mount_pins={} if pins is None else pins,
         )
+
+    def verify_independent(self, binary, rings, pins):
+        """Exclude both metadata generations without requesting the separate auth key."""
+        self.check_publication(pins)
+        self.validate(pins)
+        path = self.root / "directory.key"
+        pins[path] = file_generation(path.lstat())
+        _, digest = pin_inventory_file(path, pins[path], {})
+        for ring in rings:
+            result = subprocess.run(
+                verification_command(binary, self.root, self.owner, ring),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            require(
+                result.returncode == 1,
+                "catalog auth may share metadata keys, include --auth-root",
+            )
+            verify_denial_diagnostic(
+                result.stdout, result.stderr, "storage", "Unavailable"
+            )
+        # These are exclusion controls. Fleet reconciliation still needs
+        # a positive receipt and cold recovery under the independent key.
+        return digest
 
     def verify(self, binary, ring, receipt):
         # Verify the actual users and policies using the same owner derivation

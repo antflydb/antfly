@@ -1730,6 +1730,19 @@ keyrings outside both roots. Resume with the original `--plan` and
 The rotation checks the account directory identity and opens its users
 and policies before reporting completion.
 
+To leave an independently keyed account store unchanged, pass
+`--independent-auth-root AUTH_ROOT` instead. The rotator checks that
+neither metadata generation can open that envelope and pins its identity
+and digest. The default `BASE/metadata/replicas` layout also checks
+`BASE/metadata/auth` when no path is supplied. If either metadata key
+opens it, include `--auth-root` when planning. A custom replica root
+does not identify the data directory, so always declare its account
+store explicitly. Keep the same flags throughout a partial rotation.
+
+An independent auth store still needs a positive audit under its own
+profile and a matching cold recovery observation before retirement.
+Neither metadata rejection establishes that the accounts can reopen.
+
 For each live or retained catalog with an account store, give
 [`collect_raft_catalog_inventory.py`](../../scripts/collect_raft_catalog_inventory.py)
 or [`collect_quepaxa_catalog_inventory.py`](../../scripts/collect_quepaxa_catalog_inventory.py)

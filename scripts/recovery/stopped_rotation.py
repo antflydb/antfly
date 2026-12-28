@@ -74,6 +74,7 @@ def reconcile_logged(
     packages=(),
     audit_transfers=None,
     companion=None,
+    independent_auth=None,
 ):
     cli = pin_executable(args.antfly)
     binary = cli[-1][0]
@@ -110,10 +111,16 @@ def reconcile_logged(
         plan = approved_plan(args, pins, family)
         before = plan.pop("stores")
     roots = (root,) if companion is None else (root, companion.root)
+    inputs = roots if independent_auth is None else (*roots, independent_auth.root)
     require(
-        all(not p.resolve(strict=True).is_relative_to(r) for p in pins for r in roots),
+        all(not p.resolve(strict=True).is_relative_to(r) for p in pins for r in inputs),
         "keep inputs outside voter root",
     )
+
+    if independent_auth is not None:
+        spec["independent_auth_sha256"] = independent_auth.verify_independent(
+            binary, args.metadata, pins
+        )
 
     def snapshot():
         check_rotation_inputs(root, fd, pins)

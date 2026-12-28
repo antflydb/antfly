@@ -20,7 +20,7 @@ import re
 
 from recovery.envelope_rotation import standalone_control_inventory
 from recovery.replica_roster import ReplicaRoster
-from recovery.metadata_auth import AuthMount, catalog_auth_roots
+from recovery.metadata_auth import AuthMount, catalog_auth_roots, require_catalog_auth
 from recovery.replica_envelopes import EnvelopeRegister
 from recovery.retained_inventory import directory_envelope_members
 
@@ -132,6 +132,8 @@ def collect_stopped(
     roster.finish()
     manifest = {"version": 1, "copies": copies}
     validate_collection(manifest)
+    if not data_roots:
+        require_catalog_auth(copies, Path(), {})
     for root, snapshot in roots.items():
         if directory_envelope_members(root, track_payloads=True) != snapshot:
             raise ValueError(f"{backend} replica changed during collection")

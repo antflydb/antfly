@@ -17,6 +17,17 @@ For a co-located QuePaxa agent voter, configure both
 use these two settings directly. See the
 [QuePaxa storage and migration procedure](../../zig/ENCRYPTION.md#quepaxa-replica-storage).
 
+## Include the account store
+
+The metadata host can inherit the Raft or QuePaxa metadata keyring for
+`metadata/auth`. Include this separate store in
+[rotation, inventory and cold recovery](../reference/backup-preflight.md#verify-every-registered-replica-envelope)
+for each voter that hosts accounts. Use `--auth-root PATH` to rotate
+an inherited key or `--independent-auth-root PATH` to leave a dedicated
+key unchanged. For custom replica paths, supply the actual account path
+under the host's data directory. The examples below assume no account
+store on these voters.
+
 ## Inventory stopped catalog voters
 
 Collect from isolated, stopped copies. Keep the live roster from the committed
