@@ -15327,7 +15327,8 @@ pub const DB = struct {
 
     const IndexStructuralMutationGuard = struct {
         db: *DB,
-        snapshot_mutation: snapshot_admission_mod.SnapshotAdmission.MutationLease,
+        // Only repair may reserve the worker roster before closing reads.
+        snapshot_mutation: ?snapshot_admission_mod.SnapshotAdmission.MutationLease,
         operation: []const u8,
         index_name: []const u8,
         restart_text_merge: bool,
@@ -15339,6 +15340,26 @@ pub const DB = struct {
         fn drainMaintenance(self: *@This()) void {
             self.restart_text_merge = self.db.quiesceTextMergeForStructuralMutation();
             self.restart_sparse_compaction = self.db.quiesceSparseCompactionForStructuralMutation();
+        }
+
+        fn acquireRepairPublicationUntil(self: *@This(), deadline_ns: u64) bool {
+            std.debug.assert(self.active and self.snapshot_mutation == null);
+            // Native image capture can own primary admission while waiting
+            // for the structural mutex. Yield the candidate rather than wait
+            // in reverse order.
+            var mutation = self.db.core.snapshot_admission.tryAcquireMutation() orelse return false;
+            if (!self.acquireCatalogBarrierUntil(deadline_ns)) {
+                mutation.release();
+                return false;
+            }
+            self.snapshot_mutation = mutation;
+            return true;
+        }
+
+        fn releaseRepairPublication(self: *@This()) void {
+            self.releaseCatalogBarrier();
+            self.snapshot_mutation.?.release();
+            self.snapshot_mutation = null;
         }
 
         fn acquireCatalogBarrierUntil(self: *@This(), deadline_ns: u64) bool {
@@ -15406,7 +15427,7 @@ pub const DB = struct {
                 self.db.restartTextMergeAfterStructuralMutation(self.operation, self.index_name);
             }
             self.db.local_execution.index_structural_mutation_mutex.unlock();
-            self.snapshot_mutation.release();
+            if (self.snapshot_mutation) |*mutation| mutation.release();
             self.active = false;
         }
 
@@ -15531,8 +15552,21 @@ pub const DB = struct {
     }
 
     fn beginRepairActivation(self: *DB, index_name: []const u8, worker_paused: *bool) !IndexStructuralMutationGuard {
-        var guard = self.beginIndexStructuralOwnership("index repair activation", index_name, self.core.snapshot_admission.acquireMutation());
+        if (!self.local_execution.index_structural_mutation_mutex.tryLock()) return error.RepairActivationBudgetExhausted;
+        var guard = IndexStructuralMutationGuard{
+            .db = self,
+            .snapshot_mutation = null,
+            .operation = "index repair activation",
+            .index_name = index_name,
+            .restart_text_merge = false,
+            .restart_sparse_compaction = false,
+        };
         errdefer guard.deinit();
+        // A pre-fenced image can hold replay admission while waiting for
+        // this mutex. Exclude that ordering before draining a callback which
+        // itself needs replay. Ranked statements use only logical replay.
+        var physical = self.core.snapshot_replay_admission.tryAcquirePhysicalMaintenance() orelse return error.RepairActivationBudgetExhausted;
+        defer physical.release();
         // An active replay callback can be waiting for the merger to free
         // segment capacity. Let it finish before stopping maintenance. The
         // structural mutex keeps this worker registered throughout the drain.
@@ -26444,7 +26478,7 @@ pub const DB = struct {
         defer if (worker_paused) self.executor.resumeRepairedWorker(cfg.name, activation);
         const activation_started_ns = self.repairPacingNowNs();
         const activation_deadline_ns = activation_started_ns +| max_activation_pause_ns;
-        if (!structural_guard.acquireCatalogBarrierUntil(activation_deadline_ns)) {
+        if (!structural_guard.acquireRepairPublicationUntil(activation_deadline_ns)) {
             return error.RepairActivationBudgetExhausted;
         }
         var unpublished_replacement: ?index_manager_mod.IndexManager.DetachedIndex = null;
@@ -26668,7 +26702,7 @@ pub const DB = struct {
         const activation_pause_ns = self.repairPacingNowNs() -| activation_started_ns;
         self.core.unlockApply();
         apply_lock_held = false;
-        structural_guard.releaseCatalogBarrier();
+        structural_guard.releaseRepairPublication();
         if (retired_generation) |*retired| {
             self.core.index_manager.destroyDetachedReplacementIndex(retired);
             retired_generation = null;
@@ -144796,6 +144830,63 @@ test "statement repair drains the text producer before stopping merge capacity" 
     try std.testing.expect(!merger.isStarted());
     guard.release();
     try std.testing.expect(merger.isStarted());
+}
+
+test "statement repair admits ranked captures during drain and teardown and yields before publication" {
+    var tmp = try TestDirectory.init("repair-publication");
+    defer tmp.cleanup();
+    var db = try DB.open(std.testing.allocator, tmp.path(), .{
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+    });
+    defer db.close();
+
+    var paused = false;
+    const revision = db.core.snapshot_admission.mutationRevision();
+    {
+        // An image that already owns replay cannot wait behind a repair
+        // that is about to drain a replay worker.
+        var image = db.core.snapshot_replay_admission.tryAcquireCapture() orelse return error.TestUnexpectedResult;
+        defer image.release();
+        if (db.beginRepairActivation("counts", &paused)) |unexpected| {
+            var guard = unexpected;
+            guard.release();
+            return error.TestUnexpectedResult;
+        } else |err| if (err != error.RepairActivationBudgetExhausted) return err;
+    }
+
+    var guard = try db.beginRepairActivation("counts", &paused);
+    defer guard.release();
+    // Even a transient mutation during the drain would change the revision.
+    try std.testing.expectEqual(revision, db.core.snapshot_admission.mutationRevision());
+    {
+        var reader = (try db.tryRankedStatementReadFence()) orelse return error.TestUnexpectedResult;
+        defer reader.release();
+        try std.testing.expect(!guard.acquireRepairPublicationUntil(std.math.maxInt(u64)));
+        try std.testing.expectEqual(revision, db.core.snapshot_admission.mutationRevision());
+    }
+    {
+        // Failure after primary admission must reopen both gates.
+        var pin = db.tryAcquireIndexCatalogReadLease() orelse return error.TestUnexpectedResult;
+        defer pin.release();
+        try std.testing.expect(!guard.acquireRepairPublicationUntil(0));
+        var reader = (try db.tryRankedStatementReadFence()) orelse return error.TestUnexpectedResult;
+        defer reader.release();
+        var next = db.tryAcquireIndexCatalogReadLease() orelse return error.TestUnexpectedResult;
+        defer next.release();
+    }
+    try std.testing.expect(guard.acquireRepairPublicationUntil(std.math.maxInt(u64)));
+    try std.testing.expect(db.core.snapshot_admission.tryAcquireLogicalCapture() == null);
+    try std.testing.expect(db.tryAcquireIndexCatalogReadLease() == null);
+    guard.releaseRepairPublication();
+
+    // The old generation can now be destroyed and the worker restarted.
+    // Keep the roster serialized throughout, with reads already available.
+    try std.testing.expect(db.tryBeginIndexCatalogIncarnationGuard() == null);
+    var reader = (try db.tryRankedStatementReadFence()) orelse return error.TestUnexpectedResult;
+    defer reader.release();
+    var pin = db.tryAcquireIndexCatalogReadLease() orelse return error.TestUnexpectedResult;
+    defer pin.release();
 }
 
 test "statement repair retries missing worker after interrupted pointer activation" {

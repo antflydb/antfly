@@ -8718,6 +8718,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "issue1015 issue1431 full-text capacity pressure",
             "issue-lwa-maint-cap derived worker gives up after a persistent OutcomeUnknown",
             "lsm physical usage ",
+            "lsm writer mutations avoid backend acquisition",
+            "lsm remaining wins writer cursors pin base",
             "lsm monotone ",
             "lsm merge cursor ",
             "lsm length-only forward cursor uses spilled lengths",

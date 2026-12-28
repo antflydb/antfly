@@ -233,6 +233,9 @@ for required in \
     "statement repair split checks the durable replay lane without background workers" \
     "statement repair manual visibility requires coverage of the requested suffix" \
     "io threaded visibility waits roll back a pause after cleanup retries are exhausted" \
+    "lsm writer mutations avoid backend acquisition without a cursor snapshot" \
+    "lsm remaining wins writer cursors pin base and promoted overlay roots" \
+    "statement repair admits ranked captures during drain and teardown and yields before publication" \
     "statement repair retries missing worker after interrupted pointer activation" \
     "statement repair split drains foreground enrichment before consumers" \
     "statement repair split drains workers before apply and resumes after an overtaking write" \
