@@ -89,6 +89,17 @@ POSTING_CASES = {
         "RETAIN_TABLE_PAGES",
         "RETAIN_VECTOR_DIRECTORY",
     ),
+    "leveled_keep": (
+        "RETAIN_POSTING_PAGES",
+        "RETAIN_VECTOR_DIRECTORY",
+        "RETAIN_LEVELED_PAGES",
+    ),
+    "keep_with_reserve": (
+        "RETAIN_POSTING_PAGES",
+        "RETAIN_VECTOR_DIRECTORY",
+        "RETAIN_TABLE_PAGES",
+        "RETAIN_LEVELED_PAGES",
+    ),
     "table_keep": ("RETAIN_TABLE_PAGES",),
     "keep_both": ("RETAIN_POSTING_PAGES", "RETAIN_TABLE_PAGES"),
     "posting_combined": (
@@ -122,24 +133,36 @@ def posting_environment(base, name):
     return env
 
 
+TABLE_OUTPUT = re.compile(r"passage_table_output level=(\d+) bytes=(\d+) advised=(\d+)")
+
+
 def posting_activity(lines):
     # One record per completed advice or successful single-leaf read. A zero
     # is useful evidence that a treatment did not reach the selected path.
-    totals = dict(
-        selected_reads=0,
-        selected_bytes=0,
-        ordered_reads=0,
-        ordered_bytes=0,
-        tables_bytes=0,
-        postings_bytes=0,
-        vector_directory_bytes=0,
-    )
+    totals = {
+        "selected_reads": 0,
+        "selected_bytes": 0,
+        "ordered_reads": 0,
+        "ordered_bytes": 0,
+        "tables_bytes": 0,
+        "leveled_tables_bytes": 0,
+        "l0_output_bytes": 0,
+        "l0_advised_bytes": 0,
+        "leveled_output_bytes": 0,
+        "leveled_advised_bytes": 0,
+        "postings_bytes": 0,
+        "vector_directory_bytes": 0,
+    }
     for line in lines:
         if match := re.search(
-            r"passage_output_admission kind=(tables|postings|vector_directory) bytes=(\d+)",
+            r"passage_output_admission kind=(tables|leveled_tables|postings|vector_directory) bytes=(\d+)",
             line,
         ):
             totals[match[1] + "_bytes"] += int(match[2])
+        elif match := TABLE_OUTPUT.search(line):
+            tier = "leveled" if int(match[1]) else "l0"
+            totals[tier + "_output_bytes"] += int(match[2])
+            totals[tier + "_advised_bytes"] += int(match[3])
         elif match := re.search(r"passage_selected_read bytes=(\d+)", line):
             totals["selected_reads"] += 1
             totals["selected_bytes"] += int(match[1])
@@ -411,8 +434,29 @@ def transition_summary(lines, count, release, *, interleaved_rows=None):
     passes = []
     filters = []
     event = None
+    # This single-cycle fixture emits progress once the full index catches
+    # up. A merge finishing before that marker can move I/O out of the
+    # measured search and consolidation intervals.
+    tables = {}
+    progress_seen = False
     for line in lines:
-        if "maintenance_io {" in line:
+        if "memory_progress {" in line:
+            if progress_seen:
+                raise ValueError("multiple transition progress markers")
+            progress_seen = True
+        elif "passage_table_output " in line:
+            match = TABLE_OUTPUT.search(line)
+            if not match:
+                raise ValueError("invalid table output counters")
+            where = "after_progress" if progress_seen else "before_progress"
+            tier = "leveled" if int(match[1]) else "l0"
+            totals = tables.setdefault(where, {}).setdefault(
+                tier, {"files": 0, "bytes": 0, "advised": 0}
+            )
+            totals["files"] += 1
+            totals["bytes"] += int(match[2])
+            totals["advised"] += int(match[3])
+        elif "maintenance_io {" in line:
             maintenance.append(line)
         elif "ordinal_io {" in line:
             ordinals.append(line)
@@ -485,6 +529,10 @@ def transition_summary(lines, count, release, *, interleaved_rows=None):
         raise ValueError("unexpected interleaved run")
     before, after = passes[1]["anon_after"], passes[2]["anon_before"]
     measurements = verify_intervals(intervals, truth, count)
+    if tables:
+        if not progress_seen:
+            raise ValueError("missing table output progress marker")
+        measurements["table_output"] = tables
     if maintenance or ordinals:
         bounds = {
             phase: (event["start_unix_ns"], event["end_unix_ns"])

@@ -859,6 +859,8 @@ directory-priming controls in the child. Each case runs in a fresh process.
 | `table_keep` | `ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES=1` |
 | `directory_keep` | `ANTFLY_EXPERIMENT_RETAIN_VECTOR_DIRECTORY=1` |
 | `keep_with_directory` | `keep_both` plus `ANTFLY_EXPERIMENT_RETAIN_VECTOR_DIRECTORY=1` |
+| `leveled_keep` | Posting and vector directory retention with `ANTFLY_EXPERIMENT_RETAIN_LEVELED_PAGES=1` only for nonzero table levels |
+| `keep_with_reserve` | `keep_with_directory` plus `ANTFLY_EXPERIMENT_RETAIN_LEVELED_PAGES=1` |
 | `keep_both` | Posting and table retention |
 | `posting_combined` | Posting and table retention plus adaptive reads |
 
@@ -892,6 +894,29 @@ crossover driver exposes directory retention separately with
 `--retain-directory`. The writer skips admission under measured memory
 pressure, respects existing file limits and only considers bytes still in
 its last writeback window. The kernel can evict these pages at any time.
+
+The leveled table experiment (`--retain-leveled` in the crossover driver)
+reserves a separate process-wide 16 MiB burst at 2 MiB/s for levels 1 and
+higher. Level 0 flushes cannot consume it. With both table switches on,
+leveled output spends general credit first and takes whole pages of the
+remaining suffix from the reserve. The two budgets together allow a
+32 MiB burst at 4 MiB/s across tables, capped at 16 MiB per file.
+Compare `keep_with_directory` against `leveled_keep` at the same total
+table budget and `keep_with_reserve` at the higher budget. Reverse order
+and repeat. Leave `ANTFLY_BENCH_RETAIN_SST_PAGES` unset in these arms.
+
+In `posting_activity`, compare `l0_output_bytes` and `leveled_output_bytes`
+with the corresponding `*_advised_bytes`. These counters include streamed
+table attempts before publication. Page rounding can make advice larger
+than the logical output. The admission counters describe the same advice
+by writer path, so avoid adding the two sets of counts.
+
+Check `transition.table_output` before interpreting a speedup. It groups
+attempts by level zero and higher levels on each side of the
+`memory_progress` log marker. A merge can move ahead of the first search
+in one run and follow it in another. Compare time through searchable
+convergence as well as the later I/O intervals. These markers describe
+write attempts and do not prove publication time or reader visibility.
 
 Compare `posting_activity` against the device counters. Zero calls indicate
 that the corresponding read treatment was inactive. Count consolidation,
@@ -931,7 +956,12 @@ export ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM=1
 ```
 
 Compare `ANTFLY_EXPERIMENT_RETAIN_VECTOR_DIRECTORY=0` and `1`, then
-reverse the arm order. For a diagnostic that omits explicit sync, collection
+reverse the arm order. To isolate the leveled table reserve, hold directory
+retention on and compare `ANTFLY_EXPERIMENT_RETAIN_LEVELED_PAGES=0` and
+`1` with both values of `ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES`. Keep
+explicit sync and collection enabled for the comparison.
+
+For a diagnostic that omits explicit sync, collection
 and reclamation, set the final three switches above to zero in both arms.
 Preserve normal sync in qualification. Check the sum of reads across
 indexed, consolidation, quiet, post-idle and repeat phases to detect

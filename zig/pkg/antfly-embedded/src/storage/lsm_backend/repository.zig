@@ -717,7 +717,7 @@ pub fn persistRunFileWithStorageAccountedOptions(
         });
     }
 
-    var persisted = try writer.finish();
+    var persisted = try writer.finishAtLevel(run.level);
     writer_active = false;
     errdefer {
         allocator.free(persisted.path);
@@ -2089,6 +2089,10 @@ pub const StreamingRunFileWriter = struct {
     }
 
     pub fn finish(self: *StreamingRunFileWriter) !PersistedStreamingRunFile {
+        return self.finishAtLevel(0);
+    }
+
+    pub fn finishAtLevel(self: *StreamingRunFileWriter, level: u32) !PersistedStreamingRunFile {
         self.observeBuilderWorkingSet(true);
         var encoded = try self.encoder.finish();
         errdefer encoded.filter.deinit(self.allocator);
@@ -2099,9 +2103,14 @@ pub const StreamingRunFileWriter = struct {
         self.observeBuilderWorkingSet(true);
         try self.adapter.flush();
         if (self.resource_manager) |manager| {
-            if (manager.lifetimes.retain_tables)
+            if (level != 0 and manager.lifetimes.retain_leveled_tables) {
+                self.writer.retainCompletedRange(0, self.writer.len(), self.resource_manager, .leveled_tables);
+            } else if (manager.lifetimes.retain_tables) {
                 self.writer.retainCompletedRange(0, self.writer.len(), self.resource_manager, .tables);
+            }
         }
+        if (@import("builtin").is_test and @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_MAINTENANCE_IO"))
+            std.debug.print("passage_table_output level={d} bytes={d} advised={d}\n", .{ level, self.writer.len(), self.writer.retainedEdgeBytes() });
         self.writer_active = false;
         try self.writer.finish();
         self.adapter.deinit();

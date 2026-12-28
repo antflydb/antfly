@@ -7157,7 +7157,7 @@ fn PersistedOutputRunBuilder(comptime BackendType: type) type {
             errdefer if (largest_namespace_name) |name| self.backend.allocator.free(name);
             const largest_key = try self.backend.allocator.dupe(u8, self.largest_key);
             errdefer self.backend.allocator.free(largest_key);
-            var persisted = try self.writer.finish();
+            var persisted = try self.writer.finishAtLevel(self.output_level);
             self.writer_active = false;
             errdefer {
                 self.backend.allocator.free(persisted.path);
@@ -8212,7 +8212,7 @@ fn makeRunFromSortedTableEntriesAtLevel(comptime BackendType: type, backend: *Ba
     var writer_active = true;
     errdefer if (writer_active) writer.deinit();
     for (entries) |entry| try writer.appendEntry(entry);
-    var persisted = try writer.finish();
+    var persisted = try writer.finishAtLevel(level);
     writer_active = false;
     errdefer {
         backend.allocator.free(persisted.path);

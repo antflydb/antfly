@@ -107,12 +107,26 @@ class MemoryCycles(unittest.TestCase):
         self.assertEqual(posting_environment(base, "other"), base)
         self.assertEqual(base["ANTFLY_BENCH_RETAIN_SST_PAGES"], "1")
 
+    def test_leveled_reserve_arms_hold_vector_options_fixed(self):
+        shared = posting_environment({}, "keep_with_directory")
+        leveled = posting_environment({}, "leveled_keep")
+        both = posting_environment({}, "keep_with_reserve")
+        ordinary_key = "ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES"
+        leveled_key = "ANTFLY_EXPERIMENT_RETAIN_LEVELED_PAGES"
+        self.assertEqual((shared[ordinary_key], shared[leveled_key]), ("1", "0"))
+        self.assertEqual(leveled, shared | {ordinary_key: "0", leveled_key: "1"})
+        self.assertEqual(both, shared | {leveled_key: "1"})
+
     def test_posting_activity_counts_reads_separately_from_clean_page_advice(self):
         self.assertFalse(any(posting_activity([]).values()))
         result = posting_activity(
             [
                 "passage_selected_read bytes=41",
                 "passage_output_admission kind=tables bytes=4096",
+                "passage_output_admission kind=leveled_tables bytes=8192",
+                "passage_table_output level=0 bytes=7011 advised=4096",
+                "passage_table_output level=1 bytes=7259 advised=8192",
+                "passage_table_output level=2 bytes=22577 advised=0",
                 "passage_output_admission kind=postings bytes=8192",
                 "passage_output_admission kind=vector_directory bytes=12288",
                 "passage_ordered_reads calls=3 bytes=159 span=262144",
@@ -121,15 +135,20 @@ class MemoryCycles(unittest.TestCase):
         )
         self.assertEqual(
             result,
-            dict(
-                selected_reads=2,
-                selected_bytes=48,
-                ordered_reads=3,
-                ordered_bytes=159,
-                tables_bytes=4096,
-                postings_bytes=8192,
-                vector_directory_bytes=12288,
-            ),
+            {
+                "selected_reads": 2,
+                "selected_bytes": 48,
+                "ordered_reads": 3,
+                "ordered_bytes": 159,
+                "tables_bytes": 4096,
+                "leveled_tables_bytes": 8192,
+                "l0_output_bytes": 7011,
+                "l0_advised_bytes": 4096,
+                "leveled_output_bytes": 29836,
+                "leveled_advised_bytes": 8192,
+                "postings_bytes": 8192,
+                "vector_directory_bytes": 12288,
+            },
         )
 
     def test_merge_flags_are_independent_in_all_cases(self):
@@ -418,6 +437,25 @@ class MemoryCycles(unittest.TestCase):
         )
         report = transition_summary(lines, 6, False, interleaved_rows=5120)
         self.assertEqual(report["passes"][-1]["ordinal_work"], work)
+        events = [
+            "passage_table_output level=0 bytes=5000 advised=0",
+            "passage_table_output level=1 bytes=7000 advised=4096",
+            "passage_table_output level=2 bytes=1000 advised=4096",
+            'memory_progress {"cycle":0}',
+            "passage_table_output level=1 bytes=6000 advised=8192",
+        ]
+        summary = transition_summary(events + lines, 6, False, interleaved_rows=5120)[
+            "table_output"
+        ]
+        self.assertEqual(summary["before_progress"]["l0"]["files"], 1)
+        self.assertEqual(
+            summary["before_progress"]["leveled"],
+            {"files": 2, "bytes": 8000, "advised": 8192},
+        )
+        self.assertEqual(summary["after_progress"]["leveled"]["bytes"], 6000)
+        for invalid in [events[:1], events * 2, ["passage_table_output level=?"]]:
+            with self.assertRaises(ValueError):
+                transition_summary(invalid + lines, 6, False, interleaved_rows=5120)
 
     def test_effort_sweep_requires_complete_pairs(self):
         def sample(q, hits=9, ids=range(10)):
