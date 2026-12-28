@@ -106,6 +106,21 @@ def generation_guard(paths, label):
     return check
 
 
+def checked_bytes(values):
+    if not values or any(type(value) is not int or value <= 0 for value in values):
+        raise ValueError("missing or invalid benchmark byte count")
+    return values
+
+
+def archive_size_check(sizes, minimum):
+    smallest = min(checked_bytes(sizes))
+    return {
+        "minimum_bytes": minimum,
+        "min_archive_bytes": smallest,
+        "passed": smallest >= minimum,
+    }
+
+
 def restore_checks(report, minimum, limit, cold_limit):
     """Use the smallest individual archive and worst independent process peaks."""
     checks = {}
@@ -113,25 +128,15 @@ def restore_checks(report, minimum, limit, cold_limit):
         row for row in report["samples"] if row.get("build", "candidate") == "candidate"
     ]
 
-    def checked(values):
-        if not values or any(type(value) is not int or value <= 0 for value in values):
-            raise ValueError("missing or invalid benchmark byte count")
-        return values
-
     if minimum is not None:
         sizes = [
             trial.get("archive_file_bytes", report.get("archive_bytes"))
             for trial in trials
         ]
-        smallest = min(checked(sizes))
-        checks["archive_size_check"] = {
-            "minimum_bytes": minimum,
-            "min_archive_bytes": smallest,
-            "passed": smallest >= minimum,
-        }
+        checks["archive_size_check"] = archive_size_check(sizes, minimum)
 
     def memory_check(peaks, bound):
-        peak = max(checked(peaks))
+        peak = max(checked_bytes(peaks))
         return {
             "limit_bytes": bound,
             "max_peak_rss_bytes": peak,
@@ -350,7 +355,7 @@ def verify_fixture_pages(fetch, rows, size, indexed):
         raise ValueError(f"restored database omitted {rows - count} documents")
 
 
-def benchmark(args, root, check_inputs):
+def benchmark(args, root, check_inputs, reader_library):
     def timed(*args, **kwargs):
         check_inputs()
         result = measure(*args, **kwargs)
@@ -397,6 +402,7 @@ def benchmark(args, root, check_inputs):
                     *[str(path) for path in file_credentials[1:]],
                 ],
                 stdout=report,
+                env={**os.environ, "ANTFLY_LIBRARY": str(reader_library)},
             )
             report.seek(0)
             # Check coverage after the timed reader so status cannot warm its caches.
@@ -1016,13 +1022,15 @@ def main():
     artifacts = {"binary_sha256": args.binary}
     if args.restore_baseline:
         artifacts["baseline_binary_sha256"] = args.restore_baseline
+    reader_library = None
     if args.index_searches:
         from antfly_embedded._library import find_library
 
         library = find_library()
         if library is None:
             parser.error("Cannot identify the index reader library")
-        artifacts["reader_library_sha256"] = library
+        reader_library = library.resolve(strict=True)
+        artifacts["reader_library_sha256"] = reader_library
 
     def fingerprints():
         return {name: archive_sha256(path) for name, path in artifacts.items()}
@@ -1033,7 +1041,9 @@ def main():
     before = fingerprints()
     check_inputs()
     with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
-        report = benchmark(args, Path(directory).resolve(), check_inputs)
+        report = benchmark(
+            args, Path(directory).resolve(), check_inputs, reader_library
+        )
     if fingerprints() != before:
         raise RuntimeError("A benchmark executable or library changed during the run")
     report["payload_generator"] = "base64-mt19937-per-row-1977-v1"

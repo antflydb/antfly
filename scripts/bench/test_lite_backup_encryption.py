@@ -406,3 +406,43 @@ def test_invalid_restore_checks_fail_before_setup(paired_kit, flags):
         bench.main()
     assert error.value.code == 2
     assert not calls
+
+
+def test_cold_reader_runs_fingerprinted_sdk(
+    paired_kit, healthy_index, monkeypatch, tmp_path, capsys
+):
+    argv, calls = paired_kit
+    argv.extend(["--index-searches", "1", "--max-cold-reopen-rss-bytes", "32"])
+    library = tmp_path / "reader"
+    library.write_bytes(b"library")
+    monkeypatch.setitem(
+        sys.modules,
+        "antfly_embedded._library",
+        SimpleNamespace(find_library=lambda: library),
+    )
+    original_measure, original_scan = bench.measure, bench.subprocess.check_output
+    readers = []
+
+    def measure(command, *, env=None, stdout=None):
+        if "--index-worker" not in command:
+            return original_measure(command)
+        readers.append(env["ANTFLY_LIBRARY"])
+        stdout.write(b'{"queries_per_batch":1}')
+        return {"peak_rss_bytes": 32}
+
+    def scan(command):
+        if "status" in command:
+            return json.dumps(
+                {"stats": {"indexes": [dict(healthy_index, doc_count=1)]}}
+            )
+        page = json.loads(original_scan(command))
+        page["documents"][0]["_source"]["term"] = bench.index_term(0)
+        return json.dumps(page)
+
+    monkeypatch.setattr(bench, "measure", measure)
+    monkeypatch.setattr(bench.subprocess, "check_output", scan)
+    bench.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["reader_library_sha256"] == bench.archive_sha256(library)
+    assert readers == [str(library.resolve())] * len(calls) and len(calls) == 4
+    assert report["cold_reopen_memory_check"]["passed"]
