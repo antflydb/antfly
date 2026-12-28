@@ -755,6 +755,51 @@ def test_gcs_restore_mismatch_preserves_other_dependencies(archive_plan, change)
     )
 
 
+@pytest.mark.parametrize("replaced", ["restore-1", "restore-2", "inventory", "audit"])
+def test_replaced_gcs_receipt_preserves_independent_evidence(
+    archive_plan, monkeypatch, replaced
+):
+    plan, audit, receipts, publish, now = archive_plan
+    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm"]
+    # Only the noncurrent generation has the retiring KMS and archive keys.
+    old = audit["copies"][0]
+    old.update(kms_key_name=VERSION, required_retiring_keys=[OLD])
+    audit["status"] = evidence.DEPENDENCY
+    receipts[0]["kms_key_name"] = VERSION
+    path = publish()
+    target = path.parent / (replaced + ".json")
+    match = evidence.match_gcs_archives
+
+    def withdraw(*args, **kwargs):
+        monkeypatch.setattr(evidence, "match_gcs_archives", match)
+        match(*args, **kwargs)
+        replacement = path.parent / "replacement"
+        replacement.write_bytes(target.read_bytes())
+        replacement.replace(target)
+
+    monkeypatch.setattr(evidence, "match_gcs_archives", withdraw)
+    result = evidence.reconcile(path, lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["gcs"]
+    assert "dependency_manifest" not in result
+    keys = {row["key"]: row for row in result["fleet"]["keys"]}
+    assert all(row["status"] == evidence.UNVERIFIED for row in keys.values())
+    provider_current = replaced.startswith("restore-")
+    dependency = dict(scope_id="gcs", name=NAME, generation="1", state="noncurrent")
+    assert keys[OLD]["dependencies"] == ([dependency] if provider_current else [])
+    assert keys["prior"]["dependencies"] == (
+        [dict(dependency, format="afe")] if replaced == "restore-2" else []
+    )
+    assert result["scopes"][0].get("archive_recovery_count", 0) == int(provider_current)
+    if provider_current:
+        (cipher,) = result["fleet"]["archive_ciphers"]
+        assert cipher["status"] == evidence.UNVERIFIED
+        assert [r["generation"] for r in cipher["unresolved"]] == [replaced[-1]]
+        assert [r["generation"] for r in cipher["dependencies"]] == [
+            "1" if replaced == "restore-2" else "2"
+        ]
+
+
 def test_gcs_restore_report_is_pinned_and_rechecked(archive_plan, monkeypatch):
     _, _, _, publish, now = archive_plan
     path = publish()

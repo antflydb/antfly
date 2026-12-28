@@ -3529,7 +3529,8 @@ def reconcile(
     results, reports, observed = {}, {}, {}
     index_archives = any("native_copy_checks" in entry for entry in entries)
     retiring = RetirementTargets(targets) if has_fleet else None
-    for entry in entries:
+
+    def verify_scope(entry):
         # Let cancellation propagate outside the per-scope error handler.
         check_approval()
         identity = entry["id"]
@@ -3742,6 +3743,9 @@ def reconcile(
             observed[identity] = sources
         except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
             result.update(status=UNVERIFIED, reason=str(error))
+
+    for entry in entries:
+        verify_scope(entry)
     check_approval()
     for identity, sources in observed.items():
         try:
@@ -3749,11 +3753,15 @@ def reconcile(
                 continue
         except OSError:
             pass
-        if {"archive_recoveries", "native_copy_checks"}.intersection(
-            reports[identity][0]
-        ):
+        entry = reports.pop(identity)[0]
+        if {"archive_recoveries", "native_copy_checks"}.intersection(entry):
+            # Replay only this cloud scope once against the original pins.
+            # A withdrawn receipt cannot erase independent KMS observations
+            # or other retained versions. A changed audit or inventory
+            # invalidates them all. Never clear a scope after a race.
+            verify_scope(entry)
             reason = "cloud audit, inventory or recovery report changed"
-        elif "tenant_backup_roots" in reports[identity][0]:
+        elif "tenant_backup_roots" in entry:
             reason = "local evidence or tenant backup root changed"
         elif len(sources) > 2:
             reason = (
@@ -3765,7 +3773,6 @@ def reconcile(
             reason = "evidence report changed"
         results[identity].update(status=UNVERIFIED, reason=reason)
         results[identity].pop("recovery_transport", None)
-        reports.pop(identity)
 
     # Restore-access views contain no independent copy. Require an audit of
     # their owning vault that checks every key selected in the view's scope.

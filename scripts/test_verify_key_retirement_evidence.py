@@ -11990,6 +11990,47 @@ def test_s3_restore_rejects_unreconciled_wrappers(pinned_s3_versions, section):
     assert audited["archive_recovery_count"] == 1
 
 
+def test_replaced_s3_receipt_preserves_audited_versions(
+    pinned_s3_versions, tmp_path, monkeypatch
+):
+    plan, reports, _, verify = pinned_s3_versions
+    entry = next(row for row in plan["scopes"] if row["id"] == "s3")
+    audit = reports["s3"]
+    key = audit["bucket_key_arn"]
+    plan["fleet_retiring_keys"].append(key)
+    entry["retiring_keys"].append(key)
+    audit["retiring_keys"].append(key)
+    audit.update(status=evidence.DEPENDENCY, bucket_default_uses_retiring_key=True)
+    for source in audit["copies"]:
+        source["required_retiring_keys"] = [key]
+    match = evidence.match_s3_archives
+
+    def withdraw(*args, **kwargs):
+        monkeypatch.setattr(evidence, "match_s3_archives", match)
+        match(*args, **kwargs)
+        replace_identical(tmp_path / entry["archive_recoveries"][1]["report"])
+
+    monkeypatch.setattr(evidence, "match_s3_archives", withdraw)
+    report = verify()
+    assert report["status"] == evidence.UNVERIFIED
+    assert report["fleet"]["unverified_scopes"] == ["s3"]
+    assert "dependency_manifest" not in report
+    row = next(row for row in report["fleet"]["keys"] if row["key"] == key)
+    assert [d for d in row["dependencies"] if d["scope_id"] == "s3"] == [
+        dict(scope_id="s3", default="bucket"),
+        *[
+            dict(
+                scope_id="s3",
+                object_key=copy["object_key"],
+                version_id=copy["version_id"],
+            )
+            for copy in audit["copies"]
+        ],
+    ]
+    scope = next(row for row in report["scopes"] if row["id"] == "s3")
+    assert scope["archive_recovery_count"] == 1
+
+
 def test_fleet_pins_individual_restore_receipts_before_first_audit(
     pinned_s3_versions, tmp_path, monkeypatch
 ):
@@ -16212,6 +16253,37 @@ def test_native_gcs_pins_evidence_before_first_scope(
         if row["key"] == audit["retiring_keys"][0]
     )
     assert any(dep["scope_id"] == "gcs" for dep in key["dependencies"])
+
+
+@pytest.mark.parametrize("field", ["inventory", "report"])
+def test_native_gcs_replaced_after_read_preserves_provider_only(
+    native_gcs_fleet, tmp_path, monkeypatch, field
+):
+    entry, audit, _, _, prepare, now = native_gcs_fleet
+    target = tmp_path / entry["native_copy_checks"][0][field]
+    match = evidence.gcs_native.match_copies
+
+    def withdraw(*args, **kwargs):
+        monkeypatch.setattr(evidence.gcs_native, "match_copies", match)
+        summary = match(*args, **kwargs)
+        replace_identical(target)
+        return summary
+
+    monkeypatch.setattr(evidence.gcs_native, "match_copies", withdraw)
+    result = evidence.reconcile(prepare(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["gcs"]
+    assert "dependency_manifest" not in result
+    key = next(
+        row
+        for row in result["fleet"]["keys"]
+        if row["key"] == audit["retiring_keys"][0]
+    )
+    assert [d["generation"] for d in key["dependencies"] if d["scope_id"] == "gcs"] == [
+        "2"
+    ]
+    scope = next(row for row in result["scopes"] if row["id"] == "gcs")
+    assert "native_copy_checks" not in scope
 
 
 def test_native_gcs_recheck_rejects_replaced_receipt(
