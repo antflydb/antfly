@@ -16865,6 +16865,135 @@ peak memory goes.
   it. That code includes the `profile.assigned` branches, the slot paths
   and the CUDA dense-program opt-out.
 
+
+## Whisper on every backend: the plan is the only decoder, 2026-12-28
+
+Whisper's decoder now always runs the architecture code as PlanCompute
+forwards, on Metal, Native and CUDA. The dense decoder schedule
+(`PreparedSingleToken`, the cold native program, the initial-rows
+schedule and its shared definitions), the Q/K/V slots, the eager
+fallback of a diverged planned step and the `ANTFLY_WHISPER_PLAN_COMPUTE`
+switch that measured them are deleted (952f5ad160). A diverged forward
+reruns once through the plan, unguided. `ANTFLY_INFERENCE_PLAN=0` and a
+cache that grows by concatenation still run the architecture code
+directly: that is plans off, not a fallback.
+
+### What the Metal plan needed
+
+Measured under the switch against the dense schedule, in order:
+
+- **Pipelined steps as plan forwards.** A pipelined step encodes into a
+  frame the decoder opens and hands to the caller (the eager step's
+  protocol), so a discarded lookahead never runs. The device token
+  choice is a deferred write (`encodeLogitsChoice`); a sampled statistics
+  step draws on the device inside the plan; a planned statistics step
+  reads sixteen floats (Metal `rowSelectionStats`). Sampled attempts
+  were not pipelined before this, which was most of tiny's 31% on the
+  dense clip.
+- **Half cross cache.** Metal `prepareCrossKv` casts the cross K/V into
+  one half bank and `crossAttention` reads half planes, as the dense
+  schedule did.
+- **Parallel row kernels** in the decoder-opened frame (without them
+  small at 180 s was 1,807 ms instead of 1,370).
+- **K and V straight into their cache rows** (`qkvIntoCache`, a step
+  operand): float16 slots as three row kernels writing the cache rows,
+  for decode rows and prompt blocks. The dispatch profile had found 8
+  extra `antfly_buffer_copy4` per tiny step (the K/V writes); after the
+  fix the plan's decode frame is the dense schedule's, 11 pipelines and
+  63 dispatches, and with the step operand every guided decode forward
+  follows its recording instead of diverging.
+- **The position row as a view** (`embeddingRow`, a step operand): no
+  per-step index upload and gather.
+- **The model's plan cache**: a decoder checks its plan out and back in,
+  so later requests follow recorded guides.
+
+What was ruled out for tiny's last 1 to 2%: barriers (zero planned
+barriers and one compute encoder in both arms, `ANTFLY_METAL_TRACE_FRAME`),
+dispatch arguments (all 63 dispatches identical in pipeline, grid,
+threadgroup size, threadgroup memory, constants and buffer offsets,
+`ANTFLY_METAL_TRACE_DISPATCH_ARGS`, 5a9326a6d5) and host encode, which
+stays under the GPU step (90 against 75 µs encode, 444 against 436 µs
+step period on tiny).
+
+### Metal: plan against the dense schedule
+
+M4 Max (wolfspider), ReleaseFast, a fresh server per size, warm
+requests, 8 rounds interleaved ABAB with the first arm alternating,
+median of the round medians and the best round (ms). Transcripts are
+identical in all 128 pairs.
+
+| Size | Clip | Dense | Plan | Median | Best round |
+|------|------|-------|------|--------|------------|
+| tiny | 5 s | 21.3 | 21.3 | +0.0% | −1.1% |
+| | 30 s | 29.4 | 29.5 | +0.0% | +0.5% |
+| | 180 s | 354.0 | 352.9 | −0.3% | +0.7% |
+| | dense | 693.3 | 693.7 | +0.1% | +0.0% |
+| small | 5 s | 86.2 | 86.1 | −0.1% | +0.2% |
+| | 30 s | 194.5 | 194.0 | −0.3% | −0.3% |
+| | 180 s | 1,308.9 | 1,310.3 | +0.1% | +0.7% |
+| | dense | 1,800.6 | 1,810.4 | +0.5% | −1.2% |
+| large-v3-turbo | 5 s | 266.3 | 267.0 | +0.3% | +0.0% |
+| | 30 s | 354.5 | 355.1 | +0.2% | +0.0% |
+| | 180 s | 2,448.1 | 2,445.9 | −0.1% | +0.3% |
+| | dense | 1,999.8 | 1,988.6 | −0.6% | +0.0% |
+| large-v3 | 5 s | 419.2 | 420.6 | +0.4% | +1.0% |
+| | 30 s | 890.0 | 893.9 | +0.4% | +0.9% |
+| | 180 s | 6,143.2 | 6,147.2 | +0.1% | −0.6% |
+| | dense | 8,355.4 | 8,334.1 | −0.3% | −0.8% |
+
+Run-to-run spread on this host is about ±2%; every median is within
+±0.5%. Peak footprint (median), dense against plan: tiny 412 / 418 MB,
+small 890 / 896, large-v3-turbo 2,114 / 2,132, large-v3 3,897 / 3,813.
+
+Against whisper.cpp on the same host (the 2026-12-24 table above,
+`-t 4`, beam 1): tiny 21.3 against 31.4 ms at 5 s and 353 against 856 at
+180 s; small 194 against 301 at 30 s; large-v3-turbo 355 against 442 at
+30 s; large-v3 6,147 against 11,679 at 180 s. The plan is ahead of
+whisper.cpp on every cell it measured. Against PyTorch float16 the
+2026-12-24 large-size gaps were measured on the older decoder and are
+not re-measured here.
+
+### Native
+
+`antfly-inference-dev transcribe --backend native` (the first 30 s
+window), three runs each, prefill plus decode: tiny 58.3 to 59.3 ms
+dense against 58.4 to 59.1 plan, small 1,072 to 1,084 against 1,077 to
+1,085; identical transcripts.
+
+### CUDA
+
+GB10 (glowworm), the quiet-gate whbench, best of two rounds, the
+deletion with the model plan cache (rel6) against eager
+(`ANTFLY_INFERENCE_PLAN=0`, the same binary):
+
+| Size | Clip | Plan | Eager | Peak, plan / eager |
+|------|------|------|-------|--------------------|
+| small | 5 s | 72.1 | 79.3 | 984 / 968 MiB |
+| | 30 s | 237.3 | 262.1 | |
+| | 180 s | 1,614.1 | 1,778.6 | |
+| | dense | 2,457.0 | 2,738.6 | |
+| large-v3 | 5 s | 290.7 | 307.7 | 3,729 / 3,702 MiB |
+| | 30 s | 978.4 | 1,039.6 | |
+| | 180 s | 6,592.5 | 6,991.3 | |
+| | dense | 10,828.2 | 11,602.2 | |
+
+Identical transcripts. This round ran slower in absolute terms than the
+2026-12-27 one (the GPU was shared); the relative order holds. The plan
+peak is 16 to 27 MiB over eager's; the rest of the earlier 158 MiB was
+CUDA graph executables of per-request plans, which the model plan cache
+keeps to 3 cached and 4 relaunchable. The CUDA Debug suite of the
+deletion passes (173 selected, 156 passed, 17 skipped).
+
+### Not done
+
+- The 0.3 to 0.5% medians behind dense on four Metal cells (small dense,
+  large-v3 5 s and 30 s, large-v3-turbo 5 s) are inside the host's
+  noise and were not attributed further; the per-kernel-family repeat
+  attribution (`ANTFLY_METAL_TRACE_DISPATCH_REPEAT`) is in the session
+  log.
+- Tiny's dense-clip word error (74.3% against whisper.cpp's 70.8%) is
+  unchanged.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
@@ -16894,6 +17023,10 @@ peak memory goes.
   prefill is still on the resident sessions, not the ops/plan forward,
   which is where further image work belongs.
 
+- **Whisper on every backend** (see Whisper on every backend: the plan is
+  the only decoder): the dense decoder schedule and its fallback are
+  deleted; Metal is level with what it replaced (every median within
+  ±0.5%), Native within 1%, CUDA ahead of eager.
 - **Whisper on CUDA** (see Whisper on CUDA: planned decode steps
   relaunch one recording): the planned decoder relaunches one CUDA graph
   per step. It is at or ahead of the eager one and of the fastest
