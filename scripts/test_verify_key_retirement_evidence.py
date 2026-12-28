@@ -8832,6 +8832,7 @@ def test_gcs_fleet_matches_actual_download_to_deployed_route(
         "overlap",
         "distinct",
         "changed_generation",
+        "changed_listing",
         "changed_principal",
         "changed_deployment",
         "changed_run",
@@ -8856,11 +8857,17 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
     duplicate = reports["other"] = deepcopy(audit)
     # Independent GETs on a shared TLS session have different request IDs,
     # generations and reports. Only the connection observations overlap.
-    distinct = case == "distinct" or case.startswith("changed_session_")
+    distinct = case in ("distinct", "changed_listing") or case.startswith(
+        "changed_session_"
+    )
     same_object = not distinct and case != "changed_generation"
     other["scope"]["prefix"] = duplicate["prefix"] = "" if same_object else "warm/"
     if not same_object:
         duplicate["copies"][0].update(name="warm/one", generation="13")
+    if case == "changed_listing":
+        # Both GETs verify independently. The broader inventory omitted
+        # the retained generation seen in the nested prefix.
+        other["scope"]["prefix"] = duplicate["prefix"] = ""
     item = duplicate["copies"][0]
     inventory = tmp_path / other["inventory"]
     inventory.write_text(
@@ -12212,6 +12219,7 @@ def test_s3_fleet_requires_exact_tls_receipts_for_identical_versions(
         "swapped_events",
         "changed_export",
         "changed_event_id",
+        "changed_head",
         "duplicate_report",
         "changed_route",
         "changed_report",
@@ -12292,6 +12300,10 @@ def test_s3_fleet_binds_download_across_transport_plans(
     inventory = json.loads((tmp_path / entry["inventory"]).read_bytes())
     audit = reports["nested"] = deepcopy(reports["s3"])
     inventory["prefix"] = nested["scope"]["prefix"] = audit["prefix"] = "vault/b"
+    if case == "changed_head":
+        # The same receipts prove both downloads, but the overlapping
+        # inventories disagree on which version is current.
+        audit["latest_versions"][0]["version_id"] = versions[1]
     path = tmp_path / nested["inventory"]
     path.write_text(json.dumps(inventory))
     nested["inventory_sha256"] = audit["inventory_sha256"] = hashlib.sha256(

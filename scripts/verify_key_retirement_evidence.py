@@ -1175,7 +1175,6 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
     if conflicts:
         for scope_id, scope in reports.items():
             if any(digest in conflicts for digest, _ in retained_bindings(*scope)):
-                results[scope_id].pop("recovery_transport", None)
                 results[scope_id].update(
                     status=UNVERIFIED, reason="conflicting fleet envelope bindings"
                 )
@@ -1241,6 +1240,11 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
         for identity, result in results.items()
         if result["status"] == UNVERIFIED
     ]
+    # A transfer can verify in isolation even when overlapping listings
+    # disagree. Keep known dependencies, but publish a route receipt only
+    # for a reconciled scope whose freshness will be checked at handoff.
+    for identity in missing:
+        results[identity].pop("recovery_transport", None)
     for row in (*by_key.values(), *cipher_rows):
         row["status"] = (
             UNVERIFIED
@@ -3826,7 +3830,6 @@ def reconcile(
         else:
             reason = "evidence report changed"
         results[identity].update(status=UNVERIFIED, reason=reason)
-        results[identity].pop("recovery_transport", None)
 
     # Restore-access views contain no independent copy. Require an audit of
     # their owning vault that checks every key selected in the view's scope.
