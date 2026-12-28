@@ -10480,6 +10480,7 @@ const StatementStats = struct {
         close_hint_accepted,
         close_suppressed,
         close_descriptor_reuses,
+        close_prefix_reuses,
         close_projection_loads,
         close_projection_ns,
         close_slice_reuses,
@@ -13552,6 +13553,20 @@ pub const DataServer = struct {
         return if (self.quepaxa_shards) |shards| shards.route(group) else .raft;
     }
 
+    // Only a preflight sample. A covered range needs no proposal and
+    // shouldn't compete with replication for the driver mutex. Otherwise
+    // statementBarrierLocked must still match the mount, leader term and
+    // exact completed position, with no uncommitted suffix at append.
+    fn closePreflight(self: *DataServer, group: u64, deadline: ?u64) !antfly.raft.ReadSafetyBarrier.FrozenProof {
+        if (self.data_raft_apply) |apply| {
+            if (apply.read_barriers.publishedPrefix(group)) |before| {
+                self.statement_stats.add(.close_prefix_reuses, 1);
+                return before;
+            }
+        }
+        return self.captureStatementProof(group, deadline);
+    }
+
     fn tryCloseStatementRange(self: *DataServer, batch: *?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot, table_id: u64, table: []const u8, group: u64, until: u64, deadline: u64, close_route: StatementCloseRoute, goal: @import("statement_close.zig").CloseSchedule.Target) !void {
         const owner = self.kernel_owner_source orelse return;
         // No apply fence, write admission or owner lease is held yet. Join
@@ -13575,7 +13590,7 @@ pub const DataServer = struct {
             .unavailable => return error.ReadUnavailable,
             .raft => null,
         };
-        const raft_proof = if (mounted == null) self.captureStatementProof(group, platform_time.monotonicNs() +| slice) catch |err| switch (err) {
+        const raft_proof = if (mounted == null) self.closePreflight(group, platform_time.monotonicNs() +| slice) catch |err| switch (err) {
             error.Timeout => return error.ReadUnavailable,
             else => return err,
         } else null;
@@ -75433,6 +75448,7 @@ fn consumerTests() type {
             server.data_raft_mutex = .unlocked;
             server.data_raft = &managed;
             server.data_raft_apply = &sm;
+            server.statement_stats = .{};
             const runtime = &host.runtime_host;
             try runtime.addGroup(.{ .group_id = group, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = group, .peers = &.{1}, .election_tick = 5, .heartbeat_tick = 1, .pre_vote = false }, .storage = log.storage() });
             try runtime.campaignGroup(group);
@@ -75442,6 +75458,13 @@ fn consumerTests() type {
             try std.testing.expect(first > 0);
             try sm.read_barriers.noteApplied(group, first);
             const proof = try DataServer.publishedReadPrefix(&server, group, null);
+            {
+                try std.testing.expect(server.data_raft_mutex.tryLock());
+                defer server.data_raft_mutex.unlock();
+                const warm = try server.closePreflight(group, null);
+                try std.testing.expectEqual(first, warm.applied_index);
+                try std.testing.expectEqual(first, (try server.statementBarrierLocked(group, warm)).applied_index);
+            }
             try std.testing.expect(sm.read_barriers.recoveryPrefix(group) == null);
             try runtime.propose(group, "next");
             for (0..8) |_| _ = try runtime.processReady(group);
@@ -75458,11 +75481,18 @@ fn consumerTests() type {
                 try std.testing.expectEqual(first, (try server.captureRecoveryPrefix(group)).applied_index);
                 // Neither quorum commit nor dispatch counts as application.
                 try std.testing.expectEqual(first, (try DataServer.publishedReadPrefix(&server, group, null)).applied_index);
+                const behind = try server.closePreflight(group, null);
+                try std.testing.expectEqual(first, behind.applied_index);
+                try std.testing.expectError(error.ReadUnavailable, server.statementBarrierLocked(group, behind));
                 try sm.read_barriers.noteApplied(group, next);
+                try std.testing.expectError(error.ReadUnavailable, server.statementBarrierLocked(group, behind));
+                const caught_up = try server.closePreflight(group, null);
+                try std.testing.expectEqual(next, (try server.statementBarrierLocked(group, caught_up)).applied_index);
                 try std.testing.expectEqual(next, (try server.captureRecoveryPrefix(group)).applied_index);
                 try std.testing.expectEqual(next, (try DataServer.publishedReadPrefix(&server, group, proof)).applied_index);
                 try std.testing.expectError(error.ReadUnavailable, DataServer.captureFrozenReadProof(&server, group));
                 try runtime.step(group, .{ .msg_type = .heartbeat, .from = 2, .to = 1, .term = proof.term + 1, .commit_index = next });
+                try std.testing.expectError(error.ReadUnavailable, server.closePreflight(group, null));
                 try std.testing.expectError(error.PublishedPrefixBusy, server.captureRecoveryPrefix(group));
                 try std.testing.expectError(error.PublishedPrefixBusy, DataServer.publishedReadPrefix(&server, group, proof));
             }
