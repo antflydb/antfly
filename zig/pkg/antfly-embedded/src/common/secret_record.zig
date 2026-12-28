@@ -106,18 +106,19 @@ pub fn seal(alloc: std.mem.Allocator, io: std.Io, provider: KeyProvider, identit
     try io.randomSecure(&nonce);
     var wrapped = try provider.wrap(alloc, identity, &key);
     defer wrapped.deinit(alloc);
-    if (wrapped.cipher != .aes256_gcm) return error.UnsupportedVersion;
     try contract.validateName(wrapped.key_id);
     if (wrapped.bytes.len == 0 or wrapped.bytes.len > max_wrapped_key_bytes) return error.InvalidArgument;
     return encode(alloc, identity, plaintext, wrapped, nonce, &key);
 }
 
 fn encode(alloc: std.mem.Allocator, identity: Identity, plaintext: []const u8, wrapped: WrappedKey, nonce: [Aead.nonce_length]u8, key: *const DataKey) ![]u8 {
+    // AFSE v1 is read-only for credentials from released servers.
+    if (wrapped.cipher != .aes256_gcm) return error.UnsupportedVersion;
     const prefix_len = header_bytes + identity.scope.len + identity.key.len + wrapped.key_id.len + wrapped.bytes.len;
     const out = try alloc.alloc(u8, prefix_len + plaintext.len + Aead.tag_length);
     @memcpy(out[0..4], magic);
-    std.mem.writeInt(u16, out[4..6], if (wrapped.cipher == .aes256_gcm) aes_version else version, .little);
-    std.mem.writeInt(u16, out[6..8], if (wrapped.cipher == .aes256_gcm) aes_algorithm else algorithm, .little);
+    std.mem.writeInt(u16, out[4..6], aes_version, .little);
+    std.mem.writeInt(u16, out[6..8], aes_algorithm, .little);
     std.mem.writeInt(u64, out[8..16], identity.revision, .little);
     std.mem.writeInt(u16, out[16..18], @intCast(identity.scope.len), .little);
     std.mem.writeInt(u16, out[18..20], @intCast(identity.key.len), .little);
@@ -135,10 +136,7 @@ fn encode(alloc: std.mem.Allocator, identity: Identity, plaintext: []const u8, w
     const associated = out[0..prefix_len];
     // Each record has a freshly generated, independent data key. AES-GCM
     // uses the first 12 nonce bytes and authenticates the full header.
-    switch (wrapped.cipher) {
-        .xchacha20_poly1305 => Aead.encrypt(ciphertext, &tag, plaintext, associated, nonce, key.*),
-        .aes256_gcm => Aes.encrypt(ciphertext, &tag, plaintext, associated, nonce[0..Aes.nonce_length].*, key.*),
-    }
+    Aes.encrypt(ciphertext, &tag, plaintext, associated, nonce[0..Aes.nonce_length].*, key.*);
     @memcpy(out[out.len - Aead.tag_length ..], &tag);
     return out;
 }
@@ -515,9 +513,7 @@ test "secret record wire matches independent libsodium and AES-GCM vectors" {
     var nonce: [24]u8 = undefined;
     for (&nonce, 0..) |*byte, i| byte.* = @intCast(i);
     var wrapped = WrappedKey{ .cipher = .xchacha20_poly1305, .key_id = @constCast("test-vector-kek"), .bytes = @constCast("opaque-wrapped-key") };
-    const encoded = try encode(std.testing.allocator, test_identity, "credential\x00\xff", wrapped, nonce, &key);
-    defer std.testing.allocator.free(encoded);
-    try std.testing.expectEqualSlices(u8, &expected, encoded);
+    try std.testing.expectError(error.UnsupportedVersion, encode(std.testing.allocator, test_identity, "credential\x00\xff", wrapped, nonce, &key));
     const FixedVectorProvider = struct {
         fn wrap(_: *anyopaque, _: std.mem.Allocator, _: Identity, _: *const DataKey) !WrappedKey {
             return error.Unavailable;
