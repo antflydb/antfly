@@ -69286,7 +69286,9 @@ pub const DB = struct {
     fn statementTextSupported(term: types.TextQuery, allow_all: bool, depth: u8) bool {
         if (depth == 0) return false;
         switch (term) {
-            .term, .phrase, .match => return true,
+            // match_phrase is analyzed by the same bound text reader
+            // as match. Preserve positions, analyzer and fuzziness.
+            .term, .phrase, .match, .match_phrase => return true,
             .match_all => return allow_all,
             .bool_query => |query| {
                 // Boolean composition uses the same snapshot and global
@@ -157047,6 +157049,24 @@ fn checkStatementAggregates(comptime lite: bool) !void {
             \\{"tags":{"type":"terms","field":"tag"}}
             ,
         };
+        {
+            // The same pinned Boolean reader must apply the analyzed
+            // exclusion and the ID policy before count and reduction.
+            var phrase_count = req;
+            phrase_count.full_text = .{ .bool_query = .{
+                .must = &.{.{ .match_phrase = .{ .field = "body", .text = "archive" } }},
+                .must_not = &.{.{ .match_phrase = .{ .field = "page", .text = "second" } }},
+            } };
+            for (0..2) |pass| {
+                if (pass == 1) phrase_count.aggregations_json = "";
+                var total = try db.search(a, phrase_count);
+                defer total.deinit();
+                try std.testing.expectEqual(@as(?u64, 1), total.read_revision);
+                try std.testing.expectEqual(@as(usize, 0), total.hits.len);
+                try std.testing.expectEqual(@as(u32, 1), total.total_hits);
+                if (pass == 0) try std.testing.expectEqual(@as(i64, 1), total.statement_aggregations[0].buckets[0].count);
+            }
+        }
         {
             var page = req;
             page.count_only = false;
