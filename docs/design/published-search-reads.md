@@ -86,6 +86,21 @@ workloads and report outliers separately from correctness failures.
   converge while queries succeed. Verify zero backend acquisitions
   for unpinned LSM mutations and successful local prefix reuse on both
   engines. Run all of these on the same binary as the recovery checks.
+- [x] At `265a293f58` all 45 data runtime cases passed. The storage
+  suite passed 537 cases with two failures and no reported leaks.
+- [ ] Rerun both failures after `267e3bca0f` and `f13fef9260`. An
+  inline full-index barrier must not skip an earlier text insertion.
+  Splits must distinguish a pending mutation from a read-only vote.
+- [ ] On a repeat of `2118mediumA`, report descriptor batch reuse,
+  owner contention and capture wakes separately from alignment waits.
+  Validate fresh placement after an owner change and use the same
+  read deadline for every attempt. Compare optimized acquisition,
+  exact and materialized reads and indexed writes on the full fixture.
+- [ ] Prove `55e81b1482` correct for 64 changes in 32 KiB of scratch,
+  legacy JSON and malformed artifacts. Test `67467ae8b6` with a lease
+  expiring during fanout and preserve completed delivery receipts.
+- [x] `2118wake` passed 182 offline harness cases, six skipped and
+  36 live cases excluded. Execution under load remains diagnostic.
 - [x] Run 2118clock4 on the integration branch passed 182 offline
   checks with six skipped and 36 live cases excluded. Convergence
   checks under compiler load remain ineligible for release timing.

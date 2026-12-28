@@ -9,6 +9,24 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- The `2118` suite at `265a293f58` passed 537 storage cases, with
+  two failures and no reported leaks. A workerless index barrier
+  missed the earlier text insertion, and an in-flight split returned
+  `SchemaInUse` in place of `SplitInProgress`. The data runtime
+  groups subsequently passed 5 and 40 cases. Both fixes need a new
+  build. The worktree includes upstream `2070d57fa3` via `a0e910f105`.
+- In `2118mediumA`, 664 of 1,185 admissions of at least 20 ms
+  spent half or more of that time on descriptor reads. Acquisition,
+  descriptor reads, capture backoff and alignment backoff had
+  independent p99 values of 499, 234, 224 and 155 ms. The busiest
+  shard's median scan took 311 ms of wall time and 41 ms of thread
+  CPU. The final sample included 3,763 misses during replay mutation.
+  Each count describes an internal attempt. Several can occur within
+  a single successful request. The run predates routing generation
+  reuse (`0498d6a73a`), shared owner leases (`5f04743f1f`) and
+  wakeups on completed local owner progress (`2c6f31494b`).
+  `2118wake` checked the new counters offline. Measure all three
+  changes before assigning a latency improvement to any one of them.
 - The stripped debug server at `265a293f58` passed native Sources
   (scale 16), tenant publication and private/shared reopen in
   `2118tenant`. These use a local server and synthetic principals.
