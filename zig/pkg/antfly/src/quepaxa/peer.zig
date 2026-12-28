@@ -730,6 +730,27 @@ pub fn Peer(comptime Log: type) type {
             return self.transport.execute(self.alloc, request);
         }
 
+        fn sendFrame(self: *Self, request: http.HttpRequest, kind: std.meta.Tag(Wire.Message)) !http.HttpResponse {
+            // A pooled connection can close before a complete probe reply.
+            // Only these observations are safe to repeat after delivery. Keep
+            // the original signed frame, nonce, voter, and remaining budget.
+            switch (kind) {
+                .read_probe, .capability_read_probe, .decoder_probe, .maintenance_probe, .successor_plan_probe => {},
+                else => return self.send(request),
+            }
+            const budget = request.timeout_ms orelse return self.send(request);
+            const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, budget) * std.time.ns_per_ms;
+            return self.send(request) catch |err| {
+                if (err != error.UpstreamResponseTruncated) return err;
+                try self.io.checkCancel();
+                const remaining = @divFloor(deadline - std.Io.Clock.awake.now(self.io).nanoseconds, std.time.ns_per_ms);
+                if (remaining <= 0) return err;
+                var retry = request;
+                retry.timeout_ms = @intCast(remaining);
+                return self.send(retry);
+            };
+        }
+
         fn call(self: *Self, voter: usize, slot: Log.SlotId, message: Wire.Message) !Received {
             if (voter >= n) return error.UnknownVoter;
             const frame: Wire.Frame = .{ .from = self.log.config.node, .to = self.log.config.members[voter], .slot = slot, .message = message };
@@ -743,14 +764,14 @@ pub fn Peer(comptime Log: type) type {
                 defer if (resolved) |uri| self.alloc.free(uri);
                 const uri = resolved orelse self.config.endpoints[voter];
                 if (uri.len == 0) return error.UnknownPeer;
-                break :remote try self.send(.{
+                break :remote try self.sendFrame(.{
                     .method = .POST,
                     .uri = uri,
                     .body = bytes,
                     .content_type = "application/octet-stream",
                     .max_response_bytes = self.config.max_frame_bytes,
                     .timeout_ms = self.config.request_timeout_ms,
-                });
+                }, std.meta.activeTag(message));
             };
             errdefer response.deinit(self.alloc);
             if (response.status == 413) return error.FrameTooLarge;
