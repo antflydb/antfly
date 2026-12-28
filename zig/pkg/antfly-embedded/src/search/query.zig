@@ -2768,11 +2768,50 @@ pub const SegmentMembership = union(enum) {
     }
 };
 
+pub threadlocal var test_number_visits: ?*usize = null;
+
 /// Global numeric document filter: matches documents by snapshot-global doc ID.
 pub const DocNumFilter = struct {
     doc_nums: []const u32,
     bitmap: ?*const roaring.RoaringBitmap = null,
     producer: ?DocNumProducer = null,
+    sorted: bool = false,
+
+    /// Classify a borrowed list once during query lowering. A raw filter
+    /// literal may contain numbers in any order and keeps the scan fallback.
+    pub fn init(ids: []const u32, bitmap: ?*const roaring.RoaringBitmap, producer: ?DocNumProducer) DocNumFilter {
+        return .{ .doc_nums = ids, .bitmap = bitmap, .producer = producer, .sorted = std.sort.isSorted(u32, ids, {}, std.sort.asc(u32)) };
+    }
+
+    fn compare(a: u32, b: u32) std.math.Order {
+        return std.math.order(a, b);
+    }
+
+    fn segmentNumbers(self: DocNumFilter, lower: u32, upper: u32) []const u32 {
+        const ids = self.doc_nums;
+        if (!self.sorted or ids.len == 0) return ids;
+        if (ids[0] >= upper or ids[ids.len - 1] < lower) return &.{};
+        const begin = if (ids[0] >= lower) 0 else std.sort.lowerBound(u32, ids, lower, compare);
+        const end = if (ids[ids.len - 1] < upper) ids.len else begin + std.sort.lowerBound(u32, ids[begin..], upper, compare);
+        return ids[begin..end];
+    }
+
+    // Rebase and deduplicate before bulk insertion. Keep the previous value
+    // across tiles so duplicates on a tile boundary are also coalesced.
+    fn appendSegment(result: *roaring.RoaringBitmap, numbers: []const u32, offset: u32) !void {
+        var batch: [256]u32 = undefined;
+        var used: usize = 0;
+        for (numbers, 0..) |id, i| {
+            if (i != 0 and id == numbers[i - 1]) continue;
+            batch[used] = id - offset;
+            used += 1;
+            if (used == batch.len) {
+                try result.addSortedAscending(&batch);
+                used = 0;
+            }
+        }
+        if (used != 0) try result.addSortedAscending(batch[0..used]);
+    }
 
     pub fn executeWithOffset(self: DocNumFilter, alloc: Allocator, seg: *const index_mod.SegmentEntry, doc_offset: u32) FilterError!roaring.RoaringBitmap {
         return self.refine(alloc, seg, doc_offset, null);
@@ -2791,7 +2830,13 @@ pub const DocNumFilter = struct {
             result = roaring.RoaringBitmap.init(alloc);
             result = try bitmap.sliceRebased(alloc, doc_offset, upper);
         }
-        for (self.doc_nums) |doc_num| {
+        const numbers = self.segmentNumbers(doc_offset, upper);
+        if (@import("builtin").is_test) if (test_number_visits) |n| {
+            n.* += numbers.len;
+        };
+        if (self.sorted) {
+            try appendSegment(&result, numbers, doc_offset);
+        } else for (numbers) |doc_num| {
             if (doc_num < doc_offset or doc_num >= upper) continue;
             try result.add(doc_num - doc_offset);
         }
