@@ -784,7 +784,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     graph_resolver_activation_step.dependOn(&graph_resolver_activation_run.step);
     const initial_fk_admission_step = b.step("antfly-metadata-initial-fk-admission-test", "Run initial-FK preflight and stale-begin metadata fault regressions");
     initial_fk_admission_step.dependOn(&addFilteredTestRunArtifact(b, initial_fk_admission_tests).step);
-    const hidden_quepaxa_placement_filters = &.{ "reserves hidden identity for QuePaxa placement", "native Raft return placement requires its approved plan", "native Raft return cutover atomically replaces placement" };
+    const hidden_quepaxa_placement_filters = &.{ "reserves hidden identity for QuePaxa placement", "metadata raft apply store QuePaxa repair reaches the last pool on a bounded page", "native Raft return placement requires its approved plan", "native Raft return cutover atomically replaces placement" };
     const hidden_quepaxa_placement_tests = b.addTest(.{
         .root_module = initial_fk_admission_tests.root_module,
         .filters = hidden_quepaxa_placement_filters,

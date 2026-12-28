@@ -64440,7 +64440,7 @@ pub const ApplyStore = struct {
         if (query.after != null or query.failures.len != 0 or query.rebalance) return error.InvalidSuccessorPlan;
         var snapshot = try RepairSnapshot.init(a, query);
         defer snapshot.placement.deinit(a);
-        const plan = try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, false, &snapshot, null);
+        const plan = try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, false, &snapshot);
         return std.json.Stringify.valueAlloc(alloc, plan, .{});
     }
 
@@ -64603,7 +64603,7 @@ pub const ApplyStore = struct {
         };
     }
 
-    fn quepaxaReplacementCandidateTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, group: u64, unreserved_only: bool, snapshot: *RepairSnapshot, loads: ?*const std.AutoHashMapUnmanaged(u64, usize)) !?successor_plan.Plan {
+    fn quepaxaReplacementCandidateTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, group: u64, unreserved_only: bool, snapshot: *RepairSnapshot) !?successor_plan.Plan {
         const query = snapshot.query;
         const placement = snapshot.placement;
         const failures = query.failures;
@@ -64689,27 +64689,29 @@ pub const ApplyStore = struct {
             survivors += 1;
         }
         // Evacuate failed roots before correcting pool membership or balancing.
-        if (retired == null) {
-            if (move) |index| {
-                if (survivors != current.members.len) return null;
-                retired = index;
-                survivors -= 1;
-                survivor_nodes[index] = survivor_nodes[survivors];
-                survivor_domains[index] = survivor_domains[survivors];
-            }
-        }
-        const balancing_loads = if (retired == null) loads orelse return null else null;
-        var removed_domain: ?planner.CandidateDomain = null;
-        if (balancing_loads) |counts| {
-            // All original members are healthy, so these arrays still follow roster order.
-            var hottest: usize = 0;
-            for (current.members, 0..) |member, index| {
-                if ((counts.get(member.node_id) orelse 0) > (counts.get(current.members[hottest].node_id) orelse 0)) hottest = index;
-            }
-            move = hottest;
-            removed_domain = survivor_domains[hottest];
-        }
-        const retire_index = retired.?;
+        var balance: ?struct {
+            loads: *const std.AutoHashMapUnmanaged(u64, usize),
+            old_domain: planner.CandidateDomain,
+        } = null;
+        const retire_index = retired orelse healthy: {
+            // Failed roots were already excluded above. A healthy move must
+            // remove exactly one peer before scoring its replacement.
+            if (survivors != current.members.len) return null;
+            const index = move orelse rebalance: {
+                const counts = snapshot.loads orelse return null;
+                var hottest: usize = 0;
+                for (current.members, 0..) |member, i| {
+                    if ((counts.get(member.node_id) orelse 0) > (counts.get(current.members[hottest].node_id) orelse 0)) hottest = i;
+                }
+                if ((counts.get(current.members[hottest].node_id) orelse 0) < 2) return null;
+                balance = .{ .loads = counts, .old_domain = survivor_domains[hottest] };
+                break :rebalance hottest;
+            };
+            survivors -= 1;
+            survivor_nodes[index] = survivor_nodes[survivors];
+            survivor_domains[index] = survivor_domains[survivors];
+            break :healthy index;
+        };
         if (survivors != surviving_count) return null;
 
         // A removed root can register under another node or store ID.
@@ -64744,16 +64746,17 @@ pub const ApplyStore = struct {
         if (candidates.len == 0) return null;
         const ordered = try a.alloc(u64, candidates.len);
         const candidate_domain_count = candidates.len + survivors;
-        const domains = try a.alloc(planner.CandidateDomain, candidate_domain_count + @intFromBool(removed_domain != null));
+        const domains = try a.alloc(planner.CandidateDomain, candidate_domain_count + @intFromBool(balance != null));
         for (candidates, ordered, domains[0..candidates.len]) |candidate, *node_id, *domain| {
             node_id.* = candidate.node_id;
             domain.* = candidate.placementDomain(false);
         }
         @memcpy(domains[candidates.len..candidate_domain_count], survivor_domains[0..survivors]);
         const peers = survivor_nodes[0..survivors];
-        const eligible_nodes = if (balancing_loads) |counts| eligible: {
+        const eligible_nodes = if (balance) |rebalance| eligible: {
+            const counts = rebalance.loads;
             const old_node = current.members[retire_index].node_id;
-            domains[candidate_domain_count] = removed_domain.?;
+            domains[candidate_domain_count] = rebalance.old_domain;
             const old_load = counts.get(old_node) orelse 0;
             const old_score = planner.domainScore(peers, old_node, domains);
             var good: usize = 0;
@@ -64847,7 +64850,7 @@ pub const ApplyStore = struct {
             _ = scratch.reset(.retain_capacity);
             const group = std.fmt.parseInt(u64, key[prefix.len..], 10) catch return error.InvalidInitialPlacement;
             page.after = key;
-            page.plan = try self.quepaxaReplacementCandidateTxn(scratch.allocator(), &txn, metadata_group, group, true, &snapshot, if (query.rebalance) &loads else null);
+            page.plan = try self.quepaxaReplacementCandidateTxn(scratch.allocator(), &txn, metadata_group, group, true, &snapshot);
             if (page.plan != null) break;
         }
         return std.json.Stringify.valueAlloc(alloc, page, .{});
@@ -69594,7 +69597,28 @@ test "metadata raft apply store QuePaxa repair reaches the last pool on a bounde
         }, .{});
         defer a.free(bytes);
         try store.applyStandaloneCommand(catalog, .{ .apply_initial_placements = bytes });
+        if (group == 700) {
+            // A single healthy shard cannot improve its load spread.
+            const balanced = try store.quepaxaRepairCandidatePageJson(a, catalog, .{ .rebalance = true });
+            defer a.free(balanced);
+            const no_move = try std.json.parseFromSlice(successor_plan.PlanPage, a, balanced, .{});
+            defer no_move.deinit();
+            try std.testing.expect(no_move.value.plan == null);
+        }
     }
+
+    // Every healthy shard runs on nodes 1..3. Move exactly one voter to
+    // an idle root, keeping the other peers and their positions intact.
+    const rebalanced = try store.quepaxaRepairCandidatePageJson(a, catalog, .{ .rebalance = true });
+    defer a.free(rebalanced);
+    const proposal = try std.json.parseFromSlice(successor_plan.PlanPage, a, rebalanced, .{});
+    defer proposal.deinit();
+    const move = proposal.value.plan orelse return error.MissingSuccessorPlan;
+    try move.validate();
+    try std.testing.expectEqual(700, move.group);
+    try std.testing.expectEqual(1, move.predecessor[0].node_id);
+    try std.testing.expect(move.successor[0].node_id > 3);
+    try std.testing.expectEqualDeep(move.predecessor[1..], move.successor[1..]);
 
     // All 64 groups need relocation. Only the last pool has a spare
     // among the 32 stores. Don't retain the inventory for every miss.
@@ -69610,6 +69634,7 @@ test "metadata raft apply store QuePaxa repair reaches the last pool on a bounde
     defer a.free(buffer);
     var bounded: std.heap.FixedBufferAllocator = .init(buffer);
     const bytes = try store.quepaxaRepairCandidatePageJson(bounded.allocator(), catalog, .{
+        .rebalance = true,
         .pools = &.{
             .{ .tenant_id = "waiting", .node_ids = &.{ 35, 36, 37 } },
             .{ .tenant_id = "ready", .node_ids = &.{ 1, 2, 4 } },
