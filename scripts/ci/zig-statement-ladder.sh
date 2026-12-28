@@ -213,6 +213,9 @@ flags=(--prefix "$prefix" -Dstatement-timeline=fresh -Dstatement-terminal-trace=
     2>&1 | tee "$reports/component.log"
 "${build[@]}" antfly-data-runtime-test "${flags[@]}" \
     -Dtest-filter="remote routing point reads" \
+    -Dtest-filter="privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
+    -Dtest-filter="remote graph cold snapshot affinity wait honors cancellation and deadline" \
+    -Dtest-filter="remote metadata source pins read affinity for a whole pass" \
     -Dtest-filter="protocol preflight" \
     -Dtest-filter="system catalog read peer routing retains healthy relocation views" \
     -Dtest-filter="data runtime indexed acknowledgement " \
@@ -236,6 +239,9 @@ for required in \
     ${release_checks[@]+"${release_checks[@]}"} \
     "completion live owner capture uses authoritative catalog and rejects replacement descriptors" \
     "remote routing point reads reuse a generation published while waiting for refresh" \
+    "privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
+    "remote graph cold snapshot affinity wait honors cancellation and deadline" \
+    "remote metadata source pins read affinity for a whole pass" \
     "remote routing point reads rotate clock hints without changing delivery" \
     "placement planner counts established voters outside an incremental planning pass" \
     "metadata raft apply store statement frontier rejects stale proposals and survives cold open" \

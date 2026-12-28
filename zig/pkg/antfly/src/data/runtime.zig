@@ -53283,7 +53283,9 @@ const RemoteMetadataSource = struct {
     // a successful read from a reachable-but-lagging follower must not steer
     // the next mutation or post-mutation catalog refresh away from the leader.
     preferred_authority_uri_index: usize = 0,
-    preferred_read_uri_index: usize = 0,
+    // Endpoint order is a hint. It carries no authority and must not wait
+    // for catalog publication. Validate each response under its own budget.
+    preferred_read_uri_index: std.atomic.Value(usize) = .init(0),
     // Bounded, table-keyed immutable wire projections. Stripe admission
     // coalesces same-table misses without serializing unrelated tables.
     validation_slots: [128]ValidationSlot = @splat(.{}),
@@ -53620,15 +53622,12 @@ const RemoteMetadataSource = struct {
     }
 
     fn metadataReadOrderWithBudget(self: *RemoteMetadataSource, budget: ?antfly.metadata_http_client.RequestBudget) !EndpointOrder {
-        try self.lockWithBudget(&self.cache_mutex, budget);
-        defer self.cache_mutex.unlock();
-        return .{ .first = self.preferred_read_uri_index, .count = self.base_uris.len };
+        try ensureBudgetActive(budget);
+        return self.metadataReadOrder();
     }
 
     fn metadataReadOrder(self: *RemoteMetadataSource) EndpointOrder {
-        lockAtomic(&self.cache_mutex);
-        defer self.cache_mutex.unlock();
-        return .{ .first = self.preferred_read_uri_index, .count = self.base_uris.len };
+        return .{ .first = self.preferred_read_uri_index.load(.monotonic), .count = self.base_uris.len };
     }
 
     pub fn noteMetadataAuthoritySuccess(self: *RemoteMetadataSource, index: usize) void {
@@ -53637,28 +53636,23 @@ const RemoteMetadataSource = struct {
         // A successful mutation identifies both the authority and the
         // freshest read target. Read successes intentionally update only the
         // read affinity below.
-        self.preferred_read_uri_index = index;
+        self.noteMetadataReadSuccess(index);
         self.cache_mutex.unlock();
     }
 
     fn noteMetadataReadSuccessWithBudget(self: *RemoteMetadataSource, index: usize, budget: ?antfly.metadata_http_client.RequestBudget) !void {
-        try self.lockWithBudget(&self.cache_mutex, budget);
-        defer self.cache_mutex.unlock();
-        self.preferred_read_uri_index = index;
+        try ensureBudgetActive(budget);
+        self.noteMetadataReadSuccess(index);
     }
 
     fn noteMetadataReadSuccess(self: *RemoteMetadataSource, index: usize) void {
-        lockAtomic(&self.cache_mutex);
-        self.preferred_read_uri_index = index;
-        self.cache_mutex.unlock();
+        self.preferred_read_uri_index.store(index, .monotonic);
     }
 
     fn noteMetadataReadProbeMiss(self: *RemoteMetadataSource, index: usize) void {
-        lockAtomic(&self.cache_mutex);
-        if (self.preferred_read_uri_index % self.base_uris.len == index) {
-            self.preferred_read_uri_index = (index + 1) % self.base_uris.len;
-        }
-        self.cache_mutex.unlock();
+        // A slow failed probe must not displace a newer preference.
+        const next = (index + 1) % self.base_uris.len;
+        _ = self.preferred_read_uri_index.cmpxchgStrong(index, next, .monotonic, .monotonic);
     }
 
     /// The preferred read endpoint can stay unchanged for the lifetime
@@ -81718,6 +81712,7 @@ fn consumerTests() type {
                 calls: usize = 0,
                 reject_first: bool = true,
                 wrong_identity: bool = false,
+                wrong_endpoint: bool = false,
                 malformed: bool = false,
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -81726,7 +81721,7 @@ fn consumerTests() type {
                     try std.testing.expectEqual(@as(?usize, 4096), request.max_response_bytes);
                     if (self.reject_first and std.mem.startsWith(u8, request.uri, "http://old")) return .{ .status = 404, .body = try alloc.dupe(u8, "unsupported") };
                     if (self.malformed) return .{ .status = 200, .body = try alloc.dupe(u8, "{}") };
-                    return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, antfly.metadata_api.PrivacyPolicyBinding{ .metadata_group_id = 9, .metadata_incarnation = @splat(if (self.wrong_identity) @as(u8, '2') else '1'), .catalog_revision = 7, .policy_version = @splat('a') }, .{}) };
+                    return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, antfly.metadata_api.PrivacyPolicyBinding{ .metadata_group_id = 9, .metadata_incarnation = @splat(if (self.wrong_identity or (self.wrong_endpoint and std.mem.startsWith(u8, request.uri, "http://new"))) @as(u8, '2') else '1'), .catalog_revision = 7, .policy_version = @splat('a') }, .{}) };
                 }
             };
             var fake: Fake = .{};
@@ -81737,16 +81732,35 @@ fn consumerTests() type {
             const result = try capture(&source, "docs", null);
             try std.testing.expectEqual(@as([64]u8, @splat('a')), result.policy_version);
             try std.testing.expectEqual(@as(usize, 2), fake.calls);
+            try std.testing.expectEqual(1, source.metadataReadOrder().first);
             fake.wrong_identity = true;
             fake.reject_first = false;
             try std.testing.expectError(error.MetadataIncarnationMismatch, capture(&source, "docs", null));
+            try std.testing.expectEqual(1, source.metadataReadOrder().first);
             fake.wrong_identity = false;
+            fake.wrong_endpoint = true;
+            _ = try capture(&source, "docs", null);
+            try std.testing.expectEqual(6, fake.calls);
+            try std.testing.expectEqual(0, source.metadataReadOrder().first);
+            fake.wrong_endpoint = false;
             fake.malformed = true;
             try std.testing.expectError(error.MissingField, capture(&source, "docs", null));
             fake.malformed = false;
             const calls = fake.calls;
             try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, capture(&source, "docs", 1));
             try std.testing.expectEqual(calls, fake.calls);
+
+            // Catalog activity cannot block hints. It must still block
+            // admission of a new identity until verified or timed out.
+            try std.testing.expect(source.cache_mutex.tryLock());
+            defer source.cache_mutex.unlock();
+            const limit: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = source.awakeNs() + std.time.ns_per_s, .io = source.io };
+            const order = try source.metadataReadOrderWithBudget(limit);
+            try source.noteMetadataReadSuccessWithBudget(1, limit);
+            source.noteMetadataReadProbeMiss(order.first);
+            try std.testing.expectEqual(1, source.metadataReadOrder().first);
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, capture(&source, "docs", source.awakeNs() + 5 * std.time.ns_per_ms));
+            try std.testing.expectEqual(1, source.metadataReadOrder().first);
         }
 
         test "privacy remote table reads observe progress without invalidating semantic caches" {
@@ -82977,7 +82991,7 @@ fn consumerTests() type {
                         if (std.mem.indexOf(u8, request.uri, "stalled.test") != null) {
                             if (self.affinity) |source| {
                                 lockAtomic(&source.cache_mutex);
-                                source.preferred_read_uri_index = 1;
+                                source.noteMetadataReadSuccess(1);
                                 source.cache_mutex.unlock();
                             }
                             return error.ConnectionRefused;
@@ -83321,14 +83335,14 @@ fn consumerTests() type {
                 defer RemoteMetadataSource.remoteFreeRoutingSnapshot(&source, &current);
                 try std.testing.expectEqual(42, current.catalog_revision);
                 try std.testing.expectEqual(3, stub.point_calls);
-                try std.testing.expectEqual(1, source.preferred_read_uri_index);
+                try std.testing.expectEqual(1, source.metadataReadOrder().first);
                 stub.affinity_target = null;
                 source.noteMetadataReadSuccess(0);
                 stub.modern = false;
                 try std.testing.expectError(error.StorageReadTemporarilyUnavailable, refresh(catalog.ptr, "docs", budget, required));
                 try std.testing.expectEqual(5, stub.point_calls);
                 try std.testing.expectEqual(0, stub.legacy_calls);
-                try std.testing.expectEqual(0, source.preferred_read_uri_index);
+                try std.testing.expectEqual(0, source.metadataReadOrder().first);
                 // A larger number from a different incarnation is unrelated.
                 stub.modern = true;
                 var foreign = required;
@@ -83336,7 +83350,7 @@ fn consumerTests() type {
                 foreign.revision = 1;
                 try std.testing.expectError(error.StorageReadTemporarilyUnavailable, refresh(catalog.ptr, "docs", budget, foreign));
                 try std.testing.expectEqual(7, stub.point_calls);
-                try std.testing.expectEqual(0, source.preferred_read_uri_index);
+                try std.testing.expectEqual(0, source.metadataReadOrder().first);
                 var canceled = std.atomic.Value(bool).init(true);
                 var stopped = budget;
                 stopped.cancellation = .fromAtomic(&canceled);
@@ -83358,7 +83372,7 @@ fn consumerTests() type {
                     defer RemoteMetadataSource.remoteFreeRoutingSnapshot(&source, &captured);
                     try std.testing.expectEqual(@as(u64, if (ordered) 42 else 0), captured.catalog_revision);
                     try std.testing.expectEqual(@as(usize, if (ordered) 0 else 1), stub.legacy_calls);
-                    try std.testing.expectEqual(@as(usize, if (ordered) 1 else 0), source.preferred_read_uri_index);
+                    try std.testing.expectEqual(@as(usize, if (ordered) 1 else 0), source.metadataReadOrder().first);
                     try std.testing.expectEqualStrings("{\"model_b\":{}}", captured.tables[0].indexes_json);
                     try std.testing.expect(source.awakeNs() < std.time.ns_per_s);
                     if (scenario == .timed_out_ordered) try std.testing.expect(clock.monotonic_ns > 0);
