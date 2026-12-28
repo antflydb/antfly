@@ -26,6 +26,7 @@ from recovery.transport import main, verify
 
 
 NOW = datetime(2026, 12, 17, 12, tzinfo=UTC)
+MISSING_PINS = ("0" * 64, hashlib.sha256(b"").hexdigest())
 
 
 @pytest.fixture
@@ -307,6 +308,20 @@ def test_post_cutover_issuer_receipt_is_scoped_to_one_hop(rotation):
     }
 
 
+@pytest.mark.parametrize("missing", MISSING_PINS)
+@pytest.mark.parametrize("retired", [True, False])
+def test_matching_issuer_placeholders_cannot_prove_rotation(rotation, missing, retired):
+    plan, data = rotation
+    pins = plan["hops"][1]["issuer_rotation"]
+    observations = data["hops"][1]["issuer_rotation"]
+    if retired:
+        pins["retired_spki_sha256"] = observations["rejected_spki_sha256"] = [missing]
+    else:
+        pins["active_spki_sha256"] = observations["active_spki_sha256"] = missing
+    with pytest.raises(ValueError, match="issuer pin"):
+        verify(plan, data, NOW)
+
+
 def test_only_an_authenticated_active_issuer_binds_its_key_algorithm(rotation):
     plan, data = rotation
     ingress, backend = data["hops"]
@@ -559,11 +574,16 @@ def test_transport_build_pins_require_both_inputs(inputs, field, side):
         verify(*inputs, NOW)
 
 
-@pytest.mark.parametrize("bad", [None, [], False, "A" * 64, "g" * 64, "a" * 63])
-def test_transport_rejects_even_matching_invalid_build_pins(inputs, bad):
+@pytest.mark.parametrize(
+    "field", ["client_build_sha256", "server_build_sha256", "server_spki_sha256"]
+)
+@pytest.mark.parametrize(
+    "bad", [None, [], False, "A" * 64, "g" * 64, "a" * 63, *MISSING_PINS]
+)
+def test_transport_rejects_even_matching_invalid_endpoint_pins(inputs, field, bad):
     for doc in inputs:
-        doc["hops"][1]["server_build_sha256"] = bad
-    with pytest.raises(ValueError, match="server_build_sha256"):
+        doc["hops"][1][field] = bad
+    with pytest.raises(ValueError, match=field):
         verify(*inputs, NOW)
 
 
@@ -776,7 +796,7 @@ def test_server_proof_cannot_replace_client_proof(mutual_tls, field, invalid):
             verify(*mutual_tls, NOW)
 
 
-@pytest.mark.parametrize("invalid", [None, "", "A0" * 32, "aa" * 31, []])
+@pytest.mark.parametrize("invalid", [None, "", "A0" * 32, "aa" * 31, [], *MISSING_PINS])
 def test_mutual_tls_rejects_matching_invalid_client_pins(mutual_tls, invalid):
     for document in mutual_tls:
         document["hops"][1]["mutual_tls"]["client_spki_sha256"] = invalid
@@ -1041,10 +1061,44 @@ def test_archive_route_receipt_keeps_both_tls_legs_and_the_service_observation(
     }
 
 
+def shared_proxy_routes(gcs, s3):
+    """A single collector plan with two independent downloads on one proxy build."""
+    plan = dict(gcs[0], proxies=["proxy"], hops=[])
+    plan["required_service_probes"] = [
+        probe for route in (gcs, s3) for probe in route[0]["required_service_probes"]
+    ]
+    events = dict(gcs[1], hops=[])
+    for doc, google, amazon in zip((plan, events), gcs, s3):
+        for hop in google["hops"] + amazon["hops"]:
+            origin = dict(
+                hop,
+                id=hop["id"] + "-in",
+                endpoint="edge.example.org:443",
+                server="proxy",
+                server_instance_id="egress",
+                server_build_sha256="8" * 64,
+                server_spki_sha256="9" * 64,
+            )
+            del origin["server_request"]
+            if doc is events:
+                origin["connection_id"] = "edge-" + hop["connection_id"]
+                origin["server_signature"] = "ML-DSA-87"
+            terminal = dict(
+                hop,
+                client="proxy",
+                client_instance_id="egress",
+                client_build_sha256="8" * 64,
+            )
+            del terminal["client_request"]
+            doc["hops"].extend([origin, terminal])
+    return plan, events
+
+
 @pytest.mark.parametrize(
     "claim,conflict",
     [
         ("compatible", False),
+        ("shared_proxy", False),
         ("leaf", True),
         ("mutual_tls", True),
         ("issuer_rotation", True),
@@ -1132,7 +1186,7 @@ def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
     events["hops"][0]["server_signature"] = (
         "ML-DSA-87" if claim == "compatible" else "ML-DSA-65"
     )
-    check(fleet.GCS, gcs_transport.verify, gcs, plan, events)
+    google_route = plan, events
     connection = events["hops"][0]["connection_id"]
 
     s3 = dict(
@@ -1167,10 +1221,25 @@ def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
             if index:
                 hop["chain_mldsa87"] = claim == "issuer_rotation"
         else:
-            hop["server_spki_sha256"] = "7" * 64 if claim == "different_key" else key
+            hop["server_spki_sha256"] = (
+                "7" * 64 if claim in ("different_key", "shared_proxy") else key
+            )
             if index:
                 hop["server_signature"] = "ML-DSA-87"
+    if claim == "shared_proxy":
+        google_route = shared_proxy_routes(google_route, (plan, events))
+        plan, events = google_route
+    check(fleet.GCS, gcs_transport.verify, gcs, *google_route)
     check(fleet.S3, cloudtrail.verify_s3_recovery, s3, plan, events, fixture["records"])
+    if claim == "shared_proxy":
+        google, amazon = (
+            results[p]["recovery_transport"] for p in (fleet.GCS, fleet.S3)
+        )
+        assert google["evidence_sha256"] == amazon["evidence_sha256"]
+        read_gcs, read_s3 = google["recoveries"][0], amazon["recoveries"][0]
+        assert read_gcs["operation"] == "storage.objects.get"
+        assert read_s3["operation"] == "s3:GetObject"
+        assert read_gcs["route_sha256"] != read_s3["route_sha256"]
 
     status = fleet.fleet_status(["retiring"], reports, results)
     expected = fleet.UNVERIFIED if conflict else fleet.CLEAR
@@ -1255,7 +1324,7 @@ def test_offline_gcs_rejects_unmatched_service_evidence(
 
 
 @pytest.mark.parametrize("field", ["principal_sha256", "resource_sha256"])
-@pytest.mark.parametrize("missing", ["0" * 64, hashlib.sha256(b"").hexdigest()])
+@pytest.mark.parametrize("missing", MISSING_PINS)
 def test_both_endpoints_must_name_real_service_inputs(recovery_routes, field, missing):
     for doc in recovery_routes:
         first, target = doc["hops"][:2]

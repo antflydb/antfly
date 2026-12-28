@@ -259,11 +259,8 @@ def _verified_endpoints(hop, row):
         if field not in hop and field not in row:
             continue
         digest = hop.get(field)
-        if (
-            not isinstance(digest, str)
-            or not re.fullmatch("[0-9a-f]{64}", digest)
-            or row.get(field) != digest
-        ):
+        # Matching collector placeholders cannot identify a binary or key.
+        if not valid_nonempty_pin(digest) or row.get(field) != digest:
             raise ValueError(f"unverified {field} for {hop['id']}")
         pins[field] = digest
     # Record the negotiated value, not a list of offered protocols. A
@@ -310,8 +307,7 @@ def _mutual_tls(hop, row):
     if (
         not isinstance(pin, dict)
         or pin.keys() != {"client_spki_sha256"}
-        or not isinstance(pin["client_spki_sha256"], str)
-        or not re.fullmatch("[0-9a-f]{64}", pin["client_spki_sha256"])
+        or not valid_nonempty_pin(pin["client_spki_sha256"])
         or not isinstance(proof, dict)
         or proof.keys() != controls | {"client_spki_sha256", "client_signature"}
         or proof["client_spki_sha256"] != pin["client_spki_sha256"]
@@ -339,9 +335,9 @@ def _issuer_rotation(hop, row, observed):
     retired = string_set(pins["retired_spki_sha256"])
     if (
         not retired
-        or not isinstance(active, str)
+        or not valid_nonempty_pin(active)
         or active in retired
-        or any(not re.fullmatch("[0-9a-f]{64}", key) for key in retired | {active})
+        or not all(map(valid_nonempty_pin, retired))
     ):
         raise ValueError("invalid active or retired issuer pin")
     if (
