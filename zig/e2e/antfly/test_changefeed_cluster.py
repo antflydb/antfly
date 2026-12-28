@@ -18,6 +18,7 @@ import secrets
 import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
 from urllib.parse import quote
 
 import pytest
@@ -31,6 +32,7 @@ from test_cdc import (
     _changefeed_call,
     _exercise_changefeed_pressure,
     _exercise_partitioned_changefeed,
+    _reconcile_pressure_write,
 )
 from test_graph import _add_taxonomy_to_hosted_table
 from test_relational_integrity_recovery import _schema
@@ -626,6 +628,30 @@ def test_changefeed_rejects_unconfirmed_pressure_at_current_revision(
     assert observed["revision"] == state["revision"]
 
 
+def test_changefeed_pressure_reconciles_with_strong_reads_only():
+    client = Mock(spec_set=["get"])
+    tables = ("http://original/table", "http://second/table", "http://third/table")
+    found = Mock(status_code=200)
+    found.json.return_value = {"ordinal": 15}
+    client.get.side_effect = [requests.ReadTimeout(), Mock(status_code=404), found]
+    assert _reconcile_pressure_write(client, tables, 15, "unknown", str)
+    assert [call.args[0] for call in client.get.call_args_list] == [
+        f"{table}/documents/row-15" for table in tables
+    ]
+    for call in client.get.call_args_list:
+        assert call.kwargs["params"] == {
+            "consistency": "read_index",
+            "fields": "ordinal",
+        }
+        assert 0 < call.kwargs["timeout"] <= 5
+
+    client.get.reset_mock()
+    client.get.side_effect = [found]
+    with pytest.raises(AssertionError, match="Wrong marker"):
+        _reconcile_pressure_write(client, tables, 16, "unknown", str)
+    assert client.get.call_count == 1
+
+
 @backups.both_replication_backends
 def test_distributed_changefeed_releases_history_pressure(
     distributed_feed_principal, three_by_three_backup_cluster
@@ -657,6 +683,7 @@ def test_distributed_changefeed_releases_history_pressure(
             _changefeed_state_reader(cluster.metadata_admin_urls[1]),
             cold_restart=cold_restart,
             write_group=group if cluster.supports_identified_document_batches else None,
+            observation_apis=cluster.data_api_urls[1:],
         )
 
 
