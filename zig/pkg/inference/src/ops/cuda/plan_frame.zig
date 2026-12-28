@@ -63,6 +63,8 @@ const CudaTensor = cuda_compute.CudaTensor;
 const CT = ops.CT;
 
 const max_execs = 32;
+/// Where the step bank's rotary words start, in words (32-byte aligned).
+const rope_words = 8;
 const max_relaunchable = 64;
 
 pub const Stats = struct {
@@ -216,7 +218,9 @@ pub const State = struct {
     /// it from: position, position, length, length, 0.
     step: ?ops.ComputeBackend.PlanStep = null,
     step_bank: buffer_mod.DeviceBuffer = .{},
-    step_words: [5]u32 = @splat(0),
+    /// The step's words: position, position, length, length, 0; then at
+    /// `rope_words` the same with the rotary position (`PlanStep.rope_position`).
+    step_words: [2 * rope_words]u32 = @splat(0),
     /// A step's KV writes running for their bookkeeping only.
     settling: bool = false,
     /// The step of an unframed segment run as its frame would run
@@ -377,6 +381,10 @@ pub fn stepScalars(self: *CudaCompute, position_offset: usize) ?buffer_mod.Devic
     const bank = stepBank(self) orelse return null;
     const step = currentStep(self).?;
     if (position_offset == step.position) return bank;
+    // A step whose rotary position is shifted from its cache row (M-RoPE
+    // text after an image) reads it from the rotary words.
+    if (step.rope_position) |rope| if (position_offset == rope)
+        return bank.borrowRange(rope_words * @sizeOf(u32), rope_words * @sizeOf(u32)) catch null;
     if (position_offset == step.length) breakStepFor(self, "rotary at the step's length");
     return null;
 }
@@ -468,10 +476,13 @@ fn settleStep(self: *CudaCompute, frame: *const ops.ComputeBackend.PlanSegmentFr
 
 fn uploadStep(self: *CudaCompute, step: ops.ComputeBackend.PlanStep) !void {
     const state = &self.plan_frame;
-    if (state.step_bank.ptr == 0) state.step_bank = try buffer_mod.DeviceBuffer.alloc(&self.ctx, 5 * @sizeOf(u32));
+    if (state.step_bank.ptr == 0) state.step_bank = try buffer_mod.DeviceBuffer.alloc(&self.ctx, state.step_words.len * @sizeOf(u32));
     const position = std.math.cast(u32, step.position) orelse return error.InvalidCudaState;
     const length = std.math.cast(u32, step.length) orelse return error.InvalidCudaState;
-    state.step_words = .{ position, position, length, length, 0 };
+    const rope = std.math.cast(u32, step.rope_position orelse step.position) orelse return error.InvalidCudaState;
+    state.step_words = @splat(0);
+    state.step_words[0..5].* = .{ position, position, length, length, 0 };
+    state.step_words[rope_words..][0..5].* = .{ rope, rope, length, length, 0 };
     try cuda_compute.uploadPlanStepScalars(self, state.step_bank, std.mem.sliceAsBytes(&state.step_words));
     // The RMS-norm q8_1 mirror ring hands out one of a few fixed slots in
     // round robin, so a kernel that writes or reads a slot captures that

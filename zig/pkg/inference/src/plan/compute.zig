@@ -997,8 +997,11 @@ pub const PlanCompute = struct {
         const shifted: i64 = @as(i64, @intCast(position)) + delta;
         if (delta == 0 or shifted < 0) {
             self.beginDynamic(key, &.{ position, length });
-        } else self.beginDynamic(key, &.{ position, length, @intCast(shifted) });
-        self.step = .{ .position = position, .length = length };
+            self.step = .{ .position = position, .length = length };
+        } else {
+            self.beginDynamic(key, &.{ position, length, @intCast(shifted) });
+            self.step = .{ .position = position, .length = length, .rope_position = @intCast(shifted) };
+        }
     }
 
     /// `beginStep` plus extra per-step dynamic scalars a model's calls

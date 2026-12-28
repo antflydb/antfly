@@ -3395,7 +3395,13 @@ pub const ComputeBackend = struct {
     /// nothing of the segment ran, so it can run again without a frame.
     /// A decode step's place in its sequence: the cache position it writes
     /// and the live length it attends over (`PlanCompute.beginStep`).
-    pub const PlanStep = struct { position: usize, length: usize };
+    pub const PlanStep = struct {
+        position: usize,
+        length: usize,
+        /// The rotary position when it is not the cache row (M-RoPE text
+        /// after an image, `PlanCompute.beginStepShifted`).
+        rope_position: ?usize = null,
+    };
 
     /// A plan segment about to run as one frame.
     pub const PlanSegmentFrame = struct {

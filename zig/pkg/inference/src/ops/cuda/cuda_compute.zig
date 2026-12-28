@@ -17657,10 +17657,20 @@ test "CUDA plan rehearsal gives an unframed segment the step words and reserved 
     try compute.ctx.synchronize();
     try bank.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&words));
     try std.testing.expectEqualSlices(u32, &.{ 8, 8, 9, 9, 0 }, &words);
+    // A shifted rotary position reads its own words; the cache row and
+    // length stay unshifted.
+    try plan_frame_mod.rehearse(ctx, null);
+    try plan_frame_mod.rehearse(ctx, .{ .position = 8, .length = 9, .rope_position = 3 });
+    const rope_bank = plan_frame_mod.stepScalars(&compute, 3) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(rope_bank.ptr != bank.ptr);
+    try std.testing.expectEqual(bank.ptr, (plan_frame_mod.stepScalars(&compute, 8) orelse return error.TestUnexpectedResult).ptr);
+    try compute.ctx.synchronize();
+    try rope_bank.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&words));
+    try std.testing.expectEqualSlices(u32, &.{ 3, 3, 9, 9, 0 }, &words);
     try plan_frame_mod.rehearse(ctx, null);
     try std.testing.expect(!plan_frame_mod.coverReserved(&compute));
     try std.testing.expectEqual(@as(?buffer_mod.DeviceBuffer, null), plan_frame_mod.stepAttentionScalars(&compute, 9, 9));
-    try std.testing.expectEqual(@as(u64, 1), compute.plan_frame.stats.rehearsed);
+    try std.testing.expectEqual(@as(u64, 2), compute.plan_frame.stats.rehearsed);
 }
 
 test "a CUDA plan frame whose capture misses a cuBLASLt plan fails, and captures once the plan is cached" {
