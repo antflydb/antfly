@@ -530,6 +530,12 @@ pub const Model = struct {
         // "Parakeet's TDT decode in F16"). `ANTFLY_PARAKEET_CUDA_GRAPHS=1`
         // captures them (1 to 6% faster up to 10 min).
         compute.plan_frame.graphs = platform.env.getenvBoolDefault("ANTFLY_PARAKEET_CUDA_GRAPHS", false);
+        // Every recognition window's length is a new row count for each
+        // projection, so a long request needs a cuBLASLt plan per window and
+        // projection (about 1,000 for 60 min); a captured plan segment cannot
+        // discover one. The default cache of 256 left later requests'
+        // captured projections on the portable F32 linear.
+        if (compute.cublaslt) |*blas| blas.setPlanCacheCapacity(4096) catch {};
         // TF32 tensor-core projections (operands rounded to TF32, F32 sums):
         // opt-in until transcript-qualified (`ANTFLY_PARAKEET_CUDA_TF32=1`).
         compute.tf32_projections = platform.env.getenvBool("ANTFLY_PARAKEET_CUDA_TF32");
