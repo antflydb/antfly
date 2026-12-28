@@ -104,6 +104,7 @@ fn requireObserved(progress: Progress, ref: change.Reference, command: *const Co
             try progress.live.?.validate();
             if (query.collected) {
                 if (query.slot != null or progress.receipt != null or progress.decision == null or
+                    progress.live.?.catalog_revision < progress.decision.?.cut.catalog_revision or
                     progress.installed != progress.live.?.count or std.mem.allEqual(u8, &progress.collected_sha256.?, 0))
                     return error.InvalidResponse;
                 return;

@@ -227,6 +227,7 @@ pub fn readStart(a: A, reader: anytype, group: u64, data: u64) !?Start {
 pub const Authority = struct {
     current: policy.Activation,
     previous: cohort.Cohort,
+    initial_wrapping: ?Digest = null,
     catalog_revision: u64,
     commit_index: u64,
     voters: []const activation.Voter,
@@ -455,7 +456,7 @@ pub fn prepare(a: A, reader: anytype, group: u64, authority: Authority, prior: ?
                 .cluster = current.predecessor.scope.metadata_incarnation,
                 .revision = authority.catalog_revision,
                 .snapshot_index = authority.commit_index,
-            }, ref, &result.progress);
+            }, ref, authority.initial_wrapping, &result.progress);
         } else if (command.inspect.slot) |slot| {
             try slot.validate(prepared.count);
             const address: Address = .{ .data = data, .part = .file, .slot = slot.index };
@@ -523,7 +524,7 @@ pub fn prepare(a: A, reader: anytype, group: u64, authority: Authority, prior: ?
             if (old.placement.reporter_incarnation == candidate.placement.reporter_incarnation) {
                 // A no-op acknowledges the submitted command digest. A later
                 // slot inspection must reconstruct that digest from storage.
-                if (!std.meta.eql(old, candidate.*)) return error.CheckpointActivationChanged;
+                if (!std.mem.eql(u8, try addr.required(reader, group), bytes)) return error.CheckpointActivationChanged;
                 return result;
             }
             // A new reporter must re-establish the exact same file. Votes
@@ -560,12 +561,15 @@ pub fn prepare(a: A, reader: anytype, group: u64, authority: Authority, prior: ?
     if (command.* == .collect) {
         const target = try files.resolveTarget(a, reader, current, candidates, decision.target.converted);
         if (!std.meta.eql(target, decision.target)) return error.CheckpointActivationChanged;
+        const raw = try StoredBallot.encode(a, ballot, current.voters);
         if (pending) |old| {
-            if (std.meta.eql(old.decision, decision)) return result;
+            if (std.meta.eql(old.decision, decision)) {
+                if (!std.mem.eql(u8, try ballot_key.required(reader, group), raw)) return error.CheckpointActivationChanged;
+                return result;
+            }
             try requireRefresh(decision, old.decision);
             try clearApprovals(a, reader, group, data, candidates.len, &result);
         }
-        const raw = try StoredBallot.encode(a, ballot, current.voters);
         try result.set(a, group, ballot_key, raw);
         result.progress.decision = decision;
         return result;
@@ -731,6 +735,28 @@ pub const testing = if (@import("builtin").is_test) struct {
             try t.expectError(error.CheckpointActivationChanged, txn.propose(auth, install));
         }
         try (try txn.propose(auth, collect)).applyRows(&txn);
+        {
+            const query = Command{ .inspect = .{ .ref = ref, .collected = true } };
+            const expected = Progress.commandDigest(try std.json.Stringify.valueAlloc(scratch, collect, .{}));
+            try t.expectEqual(expected, (try txn.propose(auth, query)).progress.collected_sha256.?);
+            var behind = auth;
+            behind.commit_index = auth.catalog_revision - 1;
+            try t.expectError(error.CheckpointActivationChanged, txn.propose(behind, query));
+            var foreign = auth;
+            foreign.initial_wrapping = commit.installations[0].wrapping_sha256;
+            foreign.initial_wrapping.?[0] ^= 1;
+            try t.expectError(error.StoreRootEnrollmentChanged, txn.propose(foreign, query));
+            const address = Address{ .data = ref.data_group, .part = .ballot };
+            var buf: [max_key_bytes]u8 = undefined;
+            const row = txn.rows.getPtr(try address.key(&buf, group)).?;
+            const original = row.*;
+            const reporters = try scratch.dupe(activation.Voter, auth.voters);
+            reporters[0].reporter += 1;
+            row.* = try StoredBallot.encode(scratch, collect.collect.ballot, reporters);
+            try t.expectError(error.CheckpointActivationChanged, txn.propose(auth, collect));
+            row.* = original;
+            try t.expectEqual(@as(usize, 0), (try txn.propose(auth, collect)).changes.items.len);
+        }
         const publish = Command{ .publish = .{ .ref = ref, .decision = commit.decision } };
         for (commit.approvals, c.voters, 0..) |*proof, voter, i| {
             const probe: Command = .{ .inspect = .{ .ref = ref, .slot = .{ .part = .approval, .index = @intCast(i + 1) } } };

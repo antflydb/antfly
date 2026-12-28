@@ -34479,10 +34479,13 @@ pub const ApplyStore = struct {
         const current: checkpoint_change.Authority = .{
             .current = floor,
             .previous = enrolled.previous,
+            .initial_wrapping = if (command == .inspect and command.inspect.collected) (try checkpoint_assignment.initialWrapping(authority)).digest else null,
             .voters = roster.voters,
             .keys = keys,
             .catalog_revision = try checkpointChangeRevisionTxn(txn, group, floor),
-            .commit_index = if (mode == .preflight) applied +| 1 else if (self.active_resolver_apply_position.index != 0) self.active_resolver_apply_position.index else applied,
+            // An inspection may complete at preflight without proposing a
+            // new log entry. Only durable metadata can confirm its receipt.
+            .commit_index = if (command == .inspect) applied else if (mode == .preflight) applied +| 1 else if (self.active_resolver_apply_position.index != 0) self.active_resolver_apply_position.index else applied,
         };
         var result = CheckpointChangePlan{ .plan = try checkpoint_change.prepare(a, txn, group, current, saved, &command) };
         if (saved == null) try successor_files.requirePending(a, txn, try checkpoint_change.resolve(group, start, current), &.{});

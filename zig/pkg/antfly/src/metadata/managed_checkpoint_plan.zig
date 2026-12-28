@@ -637,7 +637,7 @@ pub const testing = if (@import("builtin").is_test) struct {
             publications: usize = 0,
             lose: usize = 0,
             hide_terminal: bool = false,
-            change_collection_receipt: bool = false,
+            collection_reply: enum { valid, wrong_digest, stale_revision } = .valid,
 
             pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
                 if (self.removed) |missing| if (std.mem.eql(u8, missing, key)) return error.NotFound;
@@ -712,8 +712,11 @@ pub const testing = if (@import("builtin").is_test) struct {
                 const scratch = request_arena.allocator();
                 const input = try change.decode(scratch, bytes);
                 var progress = try self.apply(scratch, &input);
-                if (self.change_collection_receipt and progress.collected_sha256 != null)
-                    progress.collected_sha256.?[0] ^= 1;
+                if (progress.collected_sha256 != null) switch (self.collection_reply) {
+                    .valid => {},
+                    .wrong_digest => progress.collected_sha256.?[0] ^= 1,
+                    .stale_revision => progress.live.?.catalog_revision = progress.decision.?.cut.catalog_revision - 1,
+                };
                 if (self.lose != 0) {
                     self.lose -= 1;
                     return error.MetadataMutationOutcomeUnknown;
@@ -809,10 +812,12 @@ pub const testing = if (@import("builtin").is_test) struct {
         const restarted_voters = try scratch.dupe(activation.Voter, commit.current.voters);
         restarted_voters[0].reporter += 1;
         owner.current.voters = restarted_voters;
-        // Neither a different receipt nor a missing file can clear the pin.
-        owner.change_collection_receipt = true;
-        try t.expectError(error.MetadataMutationOutcomeUnknown, controller.advance(&owner, a, context, journal, ballot));
-        owner.change_collection_receipt = false;
+        // A different receipt, stale catalog or missing file cannot clear the pin.
+        inline for (.{ .wrong_digest, .stale_revision }) |fault| {
+            owner.collection_reply = fault;
+            try t.expectError(error.MetadataMutationOutcomeUnknown, controller.advance(&owner, a, context, journal, ballot));
+        }
+        owner.collection_reply = .valid;
         var missing_buf: [change.max_key_bytes]u8 = undefined;
         const missing = change.Address{ .data = lost.ref.data_group, .part = .file, .slot = 1 };
         owner.removed = try missing.key(&missing_buf, commit.current.previous.scope.range.metadata_group_id);

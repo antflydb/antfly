@@ -60,8 +60,8 @@ const State = struct {
 /// Resolve only an already committed ballot. The repository of signed
 /// installations and the original reporters must still reproduce its cut.
 /// This historical read cannot issue a vote or authorize publication.
-pub fn inspectCollected(a: A, reader: anytype, bounds: Bounds, ref: change.Reference, progress: *change.Progress) !void {
-    const state = try load(a, a, reader, bounds, ref.data_group, null);
+pub fn inspectCollected(a: A, reader: anytype, bounds: Bounds, ref: change.Reference, initial_wrapping: ?Digest, progress: *change.Progress) !void {
+    const state = try load(a, a, reader, bounds, ref.data_group, initial_wrapping);
     if (!std.meta.eql(state.ref, ref)) return error.CheckpointActivationChanged;
     const saved = state.ballot orelse return error.IncompleteCheckpointActivation;
     const submitted: change.Command = .{ .collect = .{ .ref = ref, .ballot = saved.ballot } };
