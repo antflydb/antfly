@@ -574,12 +574,19 @@ pub const Split = struct {
         }
 
         fn message(self: @This(), role: Role, challenge: [32]u8, table: u64, group: u64) ![32]u8 {
-            if (self.owner.drained or std.mem.allEqual(u8, &challenge, 0)) return error.InvalidTimelineOwner;
+            if (self.owner.drained or self.owner.replacement or std.mem.allEqual(u8, &challenge, 0)) return error.InvalidTimelineOwner;
             var hash = std.crypto.hash.Blake3.init(.{});
             hash.update(&challenge);
             number(&hash, self.sequence);
             var digest: [32]u8 = undefined;
             hash.final(&digest);
+            // A discovery probe can sign an arbitrary challenge. Keep copy
+            // roles separate from that API even on the same mounted prefix.
+            if (self.owner.quepaxa != null) return self.owner.prefixDomainMessage(digest, table, group, switch (role) {
+                .advanced => "antfly/statement-quepaxa-copy-advanced/v1",
+                .source => "antfly/statement-quepaxa-copy-source/v1",
+                .destination => "antfly/statement-quepaxa-copy-destination/v1",
+            });
             return self.owner.domainMessage(digest, table, group, switch (role) {
                 .advanced => "antfly/statement-copy-advanced/v1",
                 .source => "antfly/statement-copy-source/v1",
@@ -588,14 +595,32 @@ pub const Split = struct {
         }
 
         pub fn sign(role: Role, sequence: u64, challenge: [32]u8, table: u64, group: u64, placement: Placement, primary_root: u128, term: u64, signer: root_signing.State) !@This() {
+            return signAt(role, sequence, challenge, table, group, placement, primary_root, term, signer, null);
+        }
+
+        pub fn signPrefix(role: Role, sequence: u64, challenge: [32]u8, table: u64, group: u64, placement: Placement, primary_root: u128, prefix: QuePaxaPrefix, signer: root_signing.State) !@This() {
+            return signAt(role, sequence, challenge, table, group, placement, primary_root, 0, signer, prefix);
+        }
+
+        fn signAt(role: Role, sequence: u64, challenge: [32]u8, table: u64, group: u64, placement: Placement, primary_root: u128, term: u64, signer: root_signing.State, prefix: ?QuePaxaPrefix) !@This() {
             if (signer.root_incarnation != placement.root) return error.InvalidTimelineOwner;
-            var proof = @This(){ .sequence = sequence, .owner = .{ .placement = placement, .primary_root = primary_root, .term = term, .signature = @splat(0) } };
+            var proof = @This(){ .sequence = sequence, .owner = .{ .placement = placement, .primary_root = primary_root, .term = term, .signature = @splat(0), .quepaxa = prefix } };
             const payload = try proof.message(role, challenge, table, group);
             proof.owner.signature = try signer.sign(&payload);
             return proof;
         }
 
         pub fn verify(self: @This(), role: Role, challenge: [32]u8, table: u64, group: u64, key: [32]u8) !void {
+            if (self.owner.quepaxa != null) return error.InvalidTimelineOwner;
+            try self.verifySignature(role, challenge, table, group, key);
+        }
+
+        pub fn verifyPrefix(self: @This(), role: Role, challenge: [32]u8, table: u64, group: u64, key: [32]u8, expected: QuePaxaConfig) !void {
+            if (!std.meta.eql(self.owner.config(), @as(?QuePaxaConfig, expected))) return error.InvalidTimelineOwner;
+            try self.verifySignature(role, challenge, table, group, key);
+        }
+
+        fn verifySignature(self: @This(), role: Role, challenge: [32]u8, table: u64, group: u64, key: [32]u8) !void {
             const payload = try self.message(role, challenge, table, group);
             root_signing.verify(key, &payload, self.owner.signature) catch return error.InvalidTimelineOwner;
         }
@@ -603,6 +628,7 @@ pub const Split = struct {
         pub fn verifyAdvance(self: @This(), id: [32]u8, table: u64, route: Range, selected: u64, key: [32]u8) !void {
             if (self.sequence <= selected or self.owner.primary_root != route.primary_root or
                 !std.meta.eql(self.owner.placement, route.placement)) return error.InvalidTimelineOwner;
+            if (route.quepaxa) |expected| return self.verifyPrefix(.advanced, id, table, route.group, key, expected);
             try self.verify(.advanced, id, table, route.group, key);
         }
     };
@@ -1038,7 +1064,13 @@ pub const Split = struct {
         pub fn mountedChallenge(base: [32]u8, original: Range, actual: Range) ![32]u8 {
             if (std.meta.eql(original, actual)) return base;
             if (original.group != actual.group or original.shard != actual.shard or original.range != actual.range or
-                !std.meta.eql(original.bounds, actual.bounds) or std.meta.eql(original.placement, actual.placement))
+                !std.meta.eql(original.bounds, actual.bounds) or !std.meta.eql(original.quepaxa, actual.quepaxa) or
+                std.meta.eql(original.placement, actual.placement))
+                return error.InvalidTimelineOwner;
+            // A different voter can release after a leadership change, but
+            // no voter can replace its database under an existing grant.
+            if (original.quepaxa != null and (actual.placement.replica == original.placement.replica or
+                actual.placement.root == original.placement.root or actual.primary_root == original.primary_root))
                 return error.InvalidTimelineOwner;
             var hash = std.crypto.hash.Blake3.init(.{});
             hash.update("antfly/statement-retirement-mount/v1");
@@ -1074,6 +1106,10 @@ pub const Split = struct {
         /// Capture before_index on the data leader before checking rollback
         /// authority. Wait for a release or ordered close under that authority.
         pub fn sign(digest: [32]u8, prior: Intent, ordinal: usize, placement: Placement, before_index: u64, point: visibility.Progress, raw: anytype, signer: root_signing.State) !Ack {
+            return signAt(digest, prior, ordinal, placement, before_index, point, raw, signer, null);
+        }
+
+        pub fn signAt(digest: [32]u8, prior: Intent, ordinal: usize, placement: Placement, before_index: u64, point: visibility.Progress, raw: anytype, signer: root_signing.State, prefix: ?QuePaxaPrefix) !Ack {
             if (ordinal >= prior.ranges.len) return error.InvalidTableTransitionFence;
             const route = prior.ranges[ordinal];
             const owner = visibility.Owner{ .lineage = (try prior.timeline()).lineage, .incarnation = try route.domain(prior.table) };
@@ -1082,8 +1118,7 @@ pub const Split = struct {
                 !std.meta.eql(point.position, raw.position) or before_index == 0 or point.position.index <= before_index)
                 return error.InvalidTimelineOwner;
             const position = point.position;
-            const payload = try Ack.message(digest, route.group, position.term, position.index);
-            return .{ .term = position.term, .index = position.index, .signature = try signer.sign(&payload) };
+            return Ack.signPosition(digest, route, position.term, position.index, signer, prefix);
         }
     };
 
@@ -1270,13 +1305,17 @@ pub const OwnerProof = struct {
     }
 
     fn prefixMessage(self: @This(), challenge: [32]u8, table: u64, group: u64) ![32]u8 {
-        const prefix = self.quepaxa orelse return error.InvalidTimelineOwner;
-        if (self.term != 0 or std.mem.allEqual(u8, &challenge, 0)) return error.InvalidTimelineOwner;
-        var hash = std.crypto.hash.Blake3.init(.{});
         if (self.replacement and self.drained) return error.InvalidTimelineOwner;
         // Bind discovery to owners that probe the mounted voter profile.
         // A predecessor can collect unanimous replies for the older profile.
-        hash.update(if (self.replacement) "antfly/statement-quepaxa-replacement/v2" else if (self.drained) "antfly/statement-quepaxa-drained/v2" else "antfly/statement-quepaxa-owner/v2");
+        return self.prefixDomainMessage(challenge, table, group, if (self.replacement) "antfly/statement-quepaxa-replacement/v2" else if (self.drained) "antfly/statement-quepaxa-drained/v2" else "antfly/statement-quepaxa-owner/v2");
+    }
+
+    fn prefixDomainMessage(self: @This(), challenge: [32]u8, table: u64, group: u64, domain: []const u8) ![32]u8 {
+        const prefix = self.quepaxa orelse return error.InvalidTimelineOwner;
+        if (self.term != 0 or std.mem.allEqual(u8, &challenge, 0)) return error.InvalidTimelineOwner;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update(domain);
         hash.update(&challenge);
         try prefix.bind(&hash);
         try self.bindOwner(&hash, table, group);
@@ -1694,6 +1733,86 @@ test "metadata raft apply store statement frontier distinguishes a voter prefix 
         }
         try std.testing.expectError(error.InvalidTimelineOwner, changed.verifyPrefix(challenge, 9, 8, signer.public_key, config));
     }
+}
+
+test "metadata raft apply store statement frontier binds mounted split copies and retirement to one prefix" {
+    const a = std.testing.allocator;
+    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(9));
+    const signer = root_signing.State{ .root_incarnation = 7, .seed = @splat(9), .public_key = pair.public_key.toBytes() };
+    const placement = Placement{ .node = 1, .store = 2, .replica = 1, .version = 3, .root = 7 };
+    const config = try QuePaxaConfig.init(2, 42, &.{ 1, 2, 3 });
+    const other = try QuePaxaConfig.init(2, 42, &.{ 1, 3, 2 });
+    const prefix = QuePaxaPrefix{ .config = config, .index = 10, .hash = @splat(14) };
+    const route = Range{ .group = 8, .shard = 4, .range = 5, .bounds = @splat(6), .primary_root = 11, .placement = placement, .quepaxa = config };
+    const prior = Intent{ .metadata_group = 1, .incarnation = @splat('1'), .table = 9, .generation = 2, .definition = @splat(12), .baseline = 1, .ranges = &.{route} };
+    const challenge = try prior.digest(a);
+    const Copy = Split.CopyProof;
+    const roles = [_]Copy.Role{ .source, .destination, .advanced };
+    const key = signer.public_key;
+    var probe_hash = std.crypto.hash.Blake3.init(.{});
+    probe_hash.update(&challenge);
+    number(&probe_hash, 41);
+    var probe: [32]u8 = undefined;
+    probe_hash.final(&probe);
+    const discovery = try OwnerProof.signPrefix(probe, 9, 8, placement, 11, prefix, signer, false);
+    for (roles) |role| {
+        const proof = try Copy.signPrefix(role, 41, challenge, 9, 8, placement, 11, prefix, signer);
+        try proof.verifyPrefix(role, challenge, 9, 8, key, config);
+        for (roles) |wrong| {
+            if (role != wrong) try std.testing.expectError(error.InvalidTimelineOwner, proof.verifyPrefix(wrong, challenge, 9, 8, key, config));
+        }
+        try std.testing.expectError(error.InvalidTimelineOwner, proof.verify(role, challenge, 9, 8, key));
+        try std.testing.expectError(error.InvalidTimelineOwner, proof.verifyPrefix(role, challenge, 9, 8, key, other));
+        for (0..5) |i| {
+            var changed = proof;
+            switch (i) {
+                0 => changed.owner.quepaxa.?.index += 1,
+                1 => changed.owner.quepaxa.?.hash[0] ^= 1,
+                2 => changed.owner.primary_root += 1,
+                3 => changed.sequence += 1,
+                else => changed.owner = discovery,
+            }
+            try std.testing.expectError(error.InvalidTimelineOwner, changed.verifyPrefix(role, challenge, 9, 8, key, config));
+        }
+    }
+    var remounted = route;
+    remounted.primary_root += 1;
+    var wrong_owner = route;
+    wrong_owner.quepaxa = other;
+    const advanced = try Copy.signPrefix(.advanced, 41, challenge, 9, 8, placement, 11, prefix, signer);
+    try advanced.verifyAdvance(challenge, 9, route, 40, key);
+    try std.testing.expectError(error.InvalidTimelineOwner, advanced.verifyAdvance(challenge, 9, route, 41, key));
+    try std.testing.expectError(error.InvalidTimelineOwner, advanced.verifyAdvance(challenge, 9, remounted, 40, key));
+    try std.testing.expectError(error.InvalidTimelineOwner, advanced.verifyAdvance(challenge, 9, wrong_owner, 40, key));
+    const legacy = try Copy.sign(.advanced, 41, challenge, 9, 8, placement, 11, 2, signer);
+    try std.testing.expectError(error.InvalidTimelineOwner, legacy.verifyAdvance(challenge, 9, route, 40, key));
+
+    const Retirement = Split.Retirement;
+    const digest = Retirement.challenge(challenge, 5, @splat(21), null);
+    const point = visibility.Progress{
+        .owner = .{ .lineage = (try prior.timeline()).lineage, .incarnation = try route.domain(9) },
+        .position = .{ .term = config.epoch, .index = prefix.index },
+        .closed = Time.tick(1),
+        .last = Time.tick(1),
+    };
+    const raw = .{ .position = point.position, .seal = point.seal };
+    const ack = try Retirement.signAt(digest, prior, 0, placement, 9, point, raw, signer, prefix);
+    try ack.verifyPrefix(digest, route, key, prefix);
+    var altered = ack;
+    altered.quepaxa.?.hash[0] ^= 1;
+    try std.testing.expectError(error.InvalidTimelineBaseline, altered.verifyPlacement(digest, route, key));
+    try std.testing.expectError(error.InvalidTimelineOwner, ack.verifyPlacement(digest, wrong_owner, key));
+    try std.testing.expectError(error.InvalidTimelineOwner, Retirement.sign(digest, prior, 0, placement, 9, point, raw, signer));
+    try std.testing.expectError(error.InvalidTimelineOwner, Retirement.signAt(digest, prior, 0, placement, 10, point, raw, signer, prefix));
+    var stale = prefix;
+    stale.index += 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, Retirement.signAt(digest, prior, 0, placement, 9, point, raw, signer, stale));
+    try std.testing.expectError(error.InvalidTimelineOwner, Retirement.mountedChallenge(digest, route, wrong_owner));
+    remounted.placement.version += 1;
+    try std.testing.expectError(error.InvalidTimelineOwner, Retirement.mountedChallenge(digest, route, remounted));
+    remounted.placement = .{ .node = 2, .store = 3, .replica = 2, .version = 3, .root = 8 };
+    const moved = try Retirement.mountedChallenge(digest, route, remounted);
+    try std.testing.expect(!std.meta.eql(moved, digest));
 }
 
 test "metadata raft apply store statement frontier rebinds every owner against one challenge" {
