@@ -193,11 +193,12 @@ const Cached = struct {
 };
 
 /// Updates of a cached executable tried for one graph before a new one is
-/// instantiated. Each refused update costs about as much as it saves, so a
-/// workload with many shapes (a long transcription's windows) must not try
-/// every cached executable of a matching node count for every frame.
-/// `ANTFLY_INFERENCE_PLAN_CUDA_UPDATE_ATTEMPTS` sets it (32 tries every one).
-const default_update_attempts = 2;
+/// instantiated: every cached one of a matching node count, the frame key's
+/// first. `ANTFLY_INFERENCE_PLAN_CUDA_UPDATE_ATTEMPTS` caps it. A 60 min
+/// Parakeet request (thousands of distinct segment graphs) spent 20 ms in
+/// updates and 5 ms in instantiations over 4,136 launches with a cap of 2 or
+/// none, so the cap is off.
+const default_update_attempts = max_execs;
 
 fn updateAttempts() usize {
     return platform.env.getenvUsize("ANTFLY_INFERENCE_PLAN_CUDA_UPDATE_ATTEMPTS") orelse default_update_attempts;

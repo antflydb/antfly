@@ -7869,20 +7869,24 @@ stays under 3.8 GB. The system-memory growth recorded above was other
 tenants of the host: the slowdown is time, not memory. From the second run
 on the forwards are guided and their segments captured
 (`ANTFLY_INFERENCE_PLAN_STATS=1`: guided forwards and "as one submission"
-grow with each request). For a new graph, `plan_frame.executableFor` tried
-`cuGraphExecUpdate` against every cached executable of the same node count
-(up to 32) before instantiating; with a long request's windows every
-segment's graph is new. It now tries at most two
-(`ANTFLY_INFERENCE_PLAN_CUDA_UPDATE_ATTEMPTS`), the executable last
-launched for the frame's key first, and counts refused updates and the time
-in updates and instantiations (logged every 2,048 under the stats flag).
-Not yet measured; Parakeet's segments stay uncaptured until it is.
+grow with each request). It is not the executables: counted over three
+60 min requests in turn (4,136 frame launches), updates took 20 ms and 10
+were refused, instantiations 5 ms, with `executableFor` trying every
+cached executable of a matching node count or at most two
+(`ANTFLY_INFERENCE_PLAN_CUDA_UPDATE_ATTEMPTS`); the encoder went 14.5,
+60 and 216 s either way. Nor reruns: 391 forwards for the three requests,
+none declined, no capture-unsafe allocation. The time is inside the
+guided forwards: the plan's host "forward" time (which waits on the
+device at each readback) grows from about 0.1 s to over 1 s a forward,
+while the per-entry host times of the entries stay small. Parakeet's
+segments stay uncaptured; the next step is a profile of a captured
+forward (a symbolized build, since the stripped binaries carry none).
 
 **Not done.**
 
 - CUDA trails PyTorch's batched encode with four and eight requests at once
   (F32 encoder against bfloat16 tensor cores).
-- The capture slowdown fix above is unmeasured.
+- The capture slowdown at depth (above) is not root-caused.
 
 ## EmbeddingGemma 2, GLiNER2.5 and LightOnOCR-3 at maximum input on Metal, 2026-12-25
 
