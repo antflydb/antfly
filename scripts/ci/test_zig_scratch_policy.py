@@ -6236,6 +6236,71 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("result.json=visible;", flow[release:response])
         self.assertIn("result.expected_content_digest=null;", flow[release:response])
 
+    def test_artifact_evidence_reads_keep_the_selected_route_and_request(self):
+        server = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        scoped = function_flow(server, "contextGroupRead")
+        read = scoped.index(".lookupGroupLocal(")
+        self.assertIn("request.ensureActive()", scoped[:read])
+        self.assertIn(
+            "request.ensureActive()", scoped[read : scoped.index("returnresult;")]
+        )
+        for binding in (
+            ".execution_deadline_ns=request.deadline_ns",
+            ".execution_io=request.deadline_io",
+            ".cancellation=request.cancellation",
+            "artifactEvidenceSource(reads,fence,control)",
+        ):
+            self.assertIn(binding, scoped[:read])
+        self.assertIn(
+            'fence.route.group_id,table,"",control,.read_index', scoped[read:]
+        )
+
+        # A private report must authorize the same owner as the public report.
+        reports = function_flow(server, "readArtifactDependencies")
+        selected = reports.index("route.fence()")
+        public = reports.index(
+            '.contextGroupRead(a,bounded,fence,table,.{.op="dependencies"'
+        )
+        self.assertIn("id!=fence.table_id", reports[selected:public])
+        self.assertIn(
+            '.contextGroupRead(a,bounded,fence,table,.{.op="artifact_dependency_evidence"',
+            reports[public:],
+        )
+        for name, route in (
+            ("filterPublicLookupArtifactProjection", "fence,table"),
+            ("artifactPendingAlloc", "span.fenceAt(index),source"),
+            (
+                "handlePublicDependencyImpact",
+                "span.fenceAt(shard_index),dependent.name",
+            ),
+        ):
+            with self.subTest(name=name):
+                flow = function_flow(server, name)
+                self.assertIn(".contextGroupRead(", flow)
+                self.assertIn(f",bounded,{route},", flow)
+                self.assertNotIn(".lookupGroupLocal(", flow)
+
+    def test_dependency_reports_confirm_row_visibility_after_polling(self):
+        server = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        release = function_flow(server, "releaseDependencyReport")
+        check = release.index("self.sourceDocumentVisibleToIdentity(")
+        self.assertIn("errdeferowned.deinit(alloc);", release[:check])
+        self.assertIn(
+            "request.ensureActive()", release[check : release.index("returnowned;")]
+        )
+        # Freshness timeouts disclose source names just like a successful report.
+        for name, count in (
+            ("handlePublicArtifactDependencies", 3),
+            ("handlePublicDependencyImpact", 1),
+        ):
+            with self.subTest(name=name):
+                flow = function_flow(server, name)
+                self.assertEqual(
+                    flow.count("returnself.releaseDependencyReport("), count
+                )
+                self.assertNotIn("return.{.status=200,", flow)
+                self.assertNotIn("return.{.status=409,", flow)
+
     def test_filtered_lookup_requires_owner_acknowledgement(self):
         api = ROOT / "antfly/src/api"
         public = function_flow(

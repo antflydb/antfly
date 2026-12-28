@@ -15479,6 +15479,7 @@ pub const AntflyApiHandler = struct {
                 var response = try public_table_http.storageReadTemporarilyUnavailableOwnedResponse(alloc);
                 return respondOwnedApiResponse(ctx, &response);
             },
+            error.CatalogGenerationChanged,
             error.TopologyChanged,
             error.IdentityReadGenerationChanged,
             error.DocIdentityNamespaceMismatch,
@@ -15673,6 +15674,16 @@ pub const AntflyApiHandler = struct {
         return respondOwnedApiResponse(ctx, resp);
     }
 
+    fn checkArtifactSourceRow(self: *AntflyApiHandler, ctx: *httpx.Context, table: []const u8, key: []const u8, identity: ?AuthenticatedIdentity, request: operation_contract.RequestContext) !?httpx.Response {
+        const visible = self.api_server.sourceDocumentVisibleToIdentity(table, key, identity, request) catch |err| switch (err) {
+            error.DeadlineExceeded, error.Timeout => return try textResponse(ctx, 504, "request deadline exceeded"),
+            error.Canceled, error.Cancelled => return try textResponse(ctx, 408, "request canceled"),
+            else => return err,
+        };
+        if (!visible) return try textResponse(ctx, 404, "not found");
+        return null;
+    }
+
     pub fn getDocumentArtifactManifest(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, key: []const u8, artifact_name: []const u8, params: metadata_server_openapi.server.GetDocumentArtifactManifestParams) !httpx.Response {
         _ = params;
         var authenticated_identity: ?AuthenticatedIdentity = null;
@@ -15700,11 +15711,9 @@ pub const AntflyApiHandler = struct {
                 return ctx.text("forbidden");
             },
         };
-        if (!(try self.api_server.sourceDocumentVisibleToIdentity(decoded_table_name, decoded_key, authenticated_identity))) {
-            _ = ctx.status(404);
-            return ctx.text("not found");
-        }
-        var resp = try public_table_http.handleDocumentArtifactManifest(alloc, decoded_table_name, decoded_key, decoded_artifact_name, opts, self.api_server.tableApi(operationContext(ctx, authenticated_identity)));
+        const request = operationContext(ctx, authenticated_identity);
+        if (try self.checkArtifactSourceRow(ctx, decoded_table_name, decoded_key, authenticated_identity, request)) |denied| return denied;
+        var resp = try public_table_http.handleDocumentArtifactManifest(alloc, decoded_table_name, decoded_key, decoded_artifact_name, opts, self.api_server.tableApi(request));
         return releaseArtifactRead(ctx, admission, &resp);
     }
 
@@ -15726,8 +15735,9 @@ pub const AntflyApiHandler = struct {
         if (wait_timeout_ms > 30_000) return textResponse(ctx, 400, "wait_timeout_ms must be 0..30000");
         // Dependency state names the source documents an output consumed:
         // only callers who may see the source document itself get it.
-        if (!(try self.api_server.sourceDocumentVisibleToIdentity(decoded_table_name, decoded_key, authenticated_identity))) return textResponse(ctx, 404, "not found");
-        var resp = self.api_server.handlePublicArtifactDependencies(alloc, tableReadContext(ctx, &authenticated_identity), decoded_table_name, decoded_key, decoded_artifact_name, require_current, wait_timeout_ms) catch |err| return dependencyFailure(ctx, err);
+        const request = tableReadContext(ctx, &authenticated_identity);
+        if (try self.checkArtifactSourceRow(ctx, decoded_table_name, decoded_key, authenticated_identity, request)) |denied| return denied;
+        var resp = self.api_server.handlePublicArtifactDependencies(alloc, request, decoded_table_name, decoded_key, decoded_artifact_name, require_current, wait_timeout_ms) catch |err| return dependencyFailure(ctx, err);
         return releaseArtifactRead(ctx, admission, &resp);
     }
 
@@ -15749,6 +15759,9 @@ pub const AntflyApiHandler = struct {
             error.Forbidden => textResponse(ctx, 403, "forbidden"),
             error.TableNotFound, error.NotFound => textResponse(ctx, 404, "not found"),
             error.InvalidArgument => textResponse(ctx, 400, "invalid dependency request"),
+            error.CatalogGenerationChanged => textResponse(ctx, 409, "table generation changed; refresh and retry"),
+            error.DeadlineExceeded, error.Timeout => textResponse(ctx, 504, "request deadline exceeded"),
+            error.Canceled, error.Cancelled => textResponse(ctx, 408, "request canceled"),
             error.OutOfMemory => err,
             else => blk: {
                 std.log.warn("context dependency read failed err={s}", .{@errorName(err)});
@@ -15779,11 +15792,9 @@ pub const AntflyApiHandler = struct {
                 return ctx.text("forbidden");
             },
         };
-        if (!(try self.api_server.sourceDocumentVisibleToIdentity(decoded_table_name, decoded_key, authenticated_identity))) {
-            _ = ctx.status(404);
-            return ctx.text("not found");
-        }
-        var resp = try public_table_http.handleDocumentArtifactManifests(alloc, decoded_table_name, decoded_key, opts, self.api_server.tableApi(operationContext(ctx, authenticated_identity)));
+        const request = operationContext(ctx, authenticated_identity);
+        if (try self.checkArtifactSourceRow(ctx, decoded_table_name, decoded_key, authenticated_identity, request)) |denied| return denied;
+        var resp = try public_table_http.handleDocumentArtifactManifests(alloc, decoded_table_name, decoded_key, opts, self.api_server.tableApi(request));
         return releaseArtifactRead(ctx, admission, &resp);
     }
 
@@ -15941,11 +15952,9 @@ pub const AntflyApiHandler = struct {
         defer alloc.free(decoded_key);
         const decoded_artifact_name = (try decodePathParamOrBadRequest(ctx, artifact_name)) orelse return ctx.text("invalid path parameter");
         defer alloc.free(decoded_artifact_name);
-        if (!(try self.api_server.sourceDocumentVisibleToIdentity(decoded_table_name, decoded_key, authenticated_identity))) {
-            _ = ctx.status(404);
-            return ctx.text("not found");
-        }
-        var resp = try public_table_http.handleReprocessDocumentArtifact(alloc, decoded_table_name, decoded_key, decoded_artifact_name, self.api_server.tableApi(operationContext(ctx, authenticated_identity)));
+        const request = operationContext(ctx, authenticated_identity);
+        if (try self.checkArtifactSourceRow(ctx, decoded_table_name, decoded_key, authenticated_identity, request)) |denied| return denied;
+        var resp = try public_table_http.handleReprocessDocumentArtifact(alloc, decoded_table_name, decoded_key, decoded_artifact_name, self.api_server.tableApi(request));
         return respondOwnedApiResponse(ctx, &resp);
     }
 

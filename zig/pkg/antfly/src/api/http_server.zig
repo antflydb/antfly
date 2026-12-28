@@ -12917,13 +12917,14 @@ pub const ApiHttpServer = struct {
         table_name: []const u8,
         key: []const u8,
         row_filter_json: []const u8,
+        request: api_operation.RequestContext,
     ) !bool {
         var prepared = try search_pattern_filter.PreparedPatternFilter.init(
             self.alloc,
             row_filter_json,
         );
         defer prepared.deinit();
-        return try self.docMatchesPreparedRowFilter(source, table_name, key, &prepared, null);
+        return try self.docMatchesPreparedRowFilter(source, table_name, key, &prepared, null, request);
     }
 
     fn docMatchesPreparedRowFilter(
@@ -12933,9 +12934,19 @@ pub const ApiHttpServer = struct {
         key: []const u8,
         prepared: *const search_pattern_filter.PreparedPatternFilter,
         expected_row: ?[32]u8,
+        request: api_operation.RequestContext,
     ) !bool {
-        var response = (try source.lookup(self.alloc, table_name, key, .{}, .read_index)) orelse return false;
-        defer response.deinit(self.alloc);
+        // An authorization lookup can cross the network. Keep the caller's
+        // clock and cancellation, including a cancellation during ReadIndex.
+        try request.ensureActive();
+        var found = try source.lookup(self.alloc, table_name, key, .{
+            .execution_deadline_ns = request.deadline_ns,
+            .execution_io = request.deadline_io,
+            .cancellation = if (request.cancellation.ptr != null) request.cancellation else null,
+        }, .read_index);
+        defer if (found) |*row| row.deinit(self.alloc);
+        try request.ensureActive();
+        const response = found orelse return false;
         if (expected_row) |expected| {
             const actual = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store.sourceRowDigest(response.json);
             if (!std.crypto.timing_safe.eql([32]u8, actual, expected)) return false;
@@ -12954,12 +12965,12 @@ pub const ApiHttpServer = struct {
 
     /// Row-policy visibility of a document named by its physical table:
     /// policies resolve by the logical name, the row is read physically.
-    pub fn documentVisibleUnder(self: *ApiHttpServer, physical: []const u8, logical: []const u8, key: []const u8, identity: ?AuthenticatedIdentity) !bool {
+    pub fn documentVisibleUnder(self: *ApiHttpServer, physical: []const u8, logical: []const u8, key: []const u8, identity: ?AuthenticatedIdentity, request: api_operation.RequestContext) !bool {
         const row_filter_json = try resolveEffectiveRowFilterJson(self.alloc, identity, logical);
         defer if (row_filter_json) |value| self.alloc.free(value);
         const filter = row_filter_json orelse return true;
         const source = self.table_reads orelse return false;
-        return try self.docMatchesRowFilter(source, physical, key, filter);
+        return try self.docMatchesRowFilter(source, physical, key, filter, request);
     }
 
     pub fn sourceDocumentVisibleToIdentity(
@@ -12967,12 +12978,13 @@ pub const ApiHttpServer = struct {
         table_name: []const u8,
         key: []const u8,
         authenticated_identity: ?AuthenticatedIdentity,
+        request: api_operation.RequestContext,
     ) !bool {
         const row_filter_json = try resolveEffectiveRowFilterJson(self.alloc, authenticated_identity, table_name);
         defer if (row_filter_json) |value| self.alloc.free(value);
         const filter = row_filter_json orelse return true;
         const source = self.table_reads orelse return false;
-        return try self.docMatchesRowFilter(source, table_name, key, filter);
+        return try self.docMatchesRowFilter(source, table_name, key, filter, request);
     }
 
     pub fn filterScanResultByRowFilter(
@@ -12982,6 +12994,7 @@ pub const ApiHttpServer = struct {
         table_name: []const u8,
         ndjson: []const u8,
         row_filter_json: []const u8,
+        request: api_operation.RequestContext,
     ) ![]u8 {
         var out = std.ArrayList(u8).empty;
         defer out.deinit(alloc);
@@ -12996,7 +13009,7 @@ pub const ApiHttpServer = struct {
             if (line.len == 0) continue;
             const key = try scanLineKey(alloc, line);
             defer alloc.free(key);
-            if (!(try self.docMatchesPreparedRowFilter(source, table_name, key, &prepared, null))) continue;
+            if (!(try self.docMatchesPreparedRowFilter(source, table_name, key, &prepared, null, request))) continue;
             try out.appendSlice(alloc, line);
             try out.append(alloc, '\n');
         }
@@ -19163,7 +19176,7 @@ pub const ApiHttpServer = struct {
             query.index_alias_fences = try std.mem.concat(a, db_mod.types.IndexAliasFence, &.{ query.index_alias_fences, selected.index_fences });
         }
         const host = @import("context_host.zig");
-        const tables = try self.contextTablesAlloc(a);
+        const tables = try self.contextTablesAlloc(a, request);
         const owner = host.findByName(tables, table_name) orelse return error.CatalogGenerationChanged;
         if (owner.table_id != table.table_id or !try scope.matchesQueryCatalog(a, owner.indexes_json, table.indexes_json))
             return error.CatalogGenerationChanged;
@@ -19187,8 +19200,7 @@ pub const ApiHttpServer = struct {
         };
         try read.checkGrants(resolver.read_release);
         var allowed: std.StringArrayHashMapUnmanaged(void) = .empty;
-        var audience_request = try request.platformDeadline();
-        audience_request.deadline_ns = @min(audience_request.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
+        const audience_request = try artifactReadBudget(request);
         const owner_names = if (selected.all_artifacts) null else producers.owner_artifacts;
         try self.collectRecordedContextAudience(a, audience_request, reads, owner, owner_names, &lineage, &allowed);
         for (producers.upstream) |upstream| {
@@ -19224,6 +19236,24 @@ pub const ApiHttpServer = struct {
         return if (read.physical.len == 0) null else read;
     }
 
+    /// A point evidence read and an audience shard both use a private
+    /// empty-key control. Keep the original route through admission instead
+    /// of resolving the selected group again under a different catalog cut.
+    fn artifactEvidenceSource(
+        reads: table_reads.TableReadSource,
+        captured: metadata_api.CatalogRouteFence,
+        opts: db_mod.types.LookupOptions,
+    ) table_reads.TableReadSource {
+        if (reads.route_fence != null or reads.vtable.lookup_group_local_routed == null) return reads;
+        var scoped = reads;
+        var fence = captured;
+        fence.admission_deadline_ns = opts.execution_deadline_ns;
+        fence.admission_deadline_io = opts.execution_io;
+        fence.admission_cancellation = opts.cancellation orelse .none;
+        scoped.route_fence = fence;
+        return scoped;
+    }
+
     // Independent read-index lookups share a deadline. Keep request-owned
     // allocators and lineage maps on the coordinator, even on failure.
     const AudienceWave = struct {
@@ -19255,15 +19285,7 @@ pub const ApiHttpServer = struct {
             const slots = self.slots[0..@min(groups.len, if (io != null) self.slots.len else 1)];
             var tasks: std.Io.Group = .init;
             for (slots, groups[0..slots.len], offset..) |*slot, group, index| {
-                var scoped = reads;
-                // Reuse the route that selected this shard. Keep any stricter
-                // incoming fence and the caller's cancellation and deadline.
-                if (reads.route_fence == null and reads.vtable.lookup_group_local_routed != null) {
-                    var fence = span.fenceAt(index);
-                    fence.admission_deadline_ns = opts.execution_deadline_ns;
-                    fence.admission_cancellation = opts.cancellation orelse .none;
-                    scoped.route_fence = fence;
-                }
+                const scoped = artifactEvidenceSource(reads, span.fenceAt(index), opts);
                 if (io) |executor| {
                     tasks.async(executor, Slot.run, .{ slot, scoped, group, name, opts });
                 } else Slot.run(slot, scoped, group, name, opts);
@@ -22903,23 +22925,53 @@ pub const ApiHttpServer = struct {
         return std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
     }
 
-    fn contextTablesAlloc(self: *ApiHttpServer, a: std.mem.Allocator) ![]const @import("context_host.zig").TableInfo {
-        var snapshot = (try self.source.adminSnapshot()) orelse return error.MetadataUnavailable;
+    fn contextTablesAlloc(self: *ApiHttpServer, a: std.mem.Allocator, request: api_operation.RequestContext) ![]const @import("context_host.zig").TableInfo {
+        try request.ensureActive();
+        // Use the request-aware cut when the provider offers one. Only a
+        // missing capability permits the local snapshot path.
+        var snapshot = (try self.source.linearizableSnapshot(request)) orelse
+            (try self.source.adminSnapshot()) orelse return error.MetadataUnavailable;
         defer self.source.freeAdminSnapshot(&snapshot);
+        try request.ensureActive();
         const out = try a.alloc(@import("context_host.zig").TableInfo, snapshot.tables.len);
         for (snapshot.tables, out) |t, *o| o.* = .{ .table_id = t.table_id, .name = try a.dupe(u8, t.name), .indexes_json = try a.dupe(u8, t.indexes_json) };
         return out;
     }
 
-    /// One group-local context read (`context_read` lookup mode) at read-index
-    /// consistency.
-    fn contextGroupReadAlloc(self: *ApiHttpServer, alloc: std.mem.Allocator, group: u64, table: []const u8, context: anytype) ![]u8 {
+    fn artifactReadBudget(request: api_operation.RequestContext) !api_operation.RequestContext {
+        var bounded = try request.platformDeadline();
+        // A request without a deadline may still carry a borrowed Io clock.
+        // The cap we install below always uses the platform clock.
+        bounded.deadline_io = null;
+        bounded.deadline_ns = @min(bounded.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
+        return bounded;
+    }
+
+    /// A dependency report and its private row evidence must refer to the
+    /// same owner. Callers supply the route that selected this group.
+    fn contextGroupRead(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        request: api_operation.RequestContext,
+        fence: metadata_api.CatalogRouteFence,
+        table: []const u8,
+        context: anytype,
+    ) !?table_reads.LookupResponse {
+        try request.ensureActive();
         const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
-        const read_json = try std.json.Stringify.valueAlloc(alloc, .{ .mode = "context_read", .context = context }, .{});
-        defer alloc.free(read_json);
-        var response = (try reads.lookupGroupLocal(alloc, group, table, "", .{ .relational_topology_json = read_json }, .read_index)) orelse return error.StorageReadTemporarilyUnavailable;
-        defer response.deinit(alloc);
-        return alloc.dupe(u8, response.json);
+        const query = try std.json.Stringify.valueAlloc(alloc, .{ .mode = "context_read", .context = context }, .{});
+        defer alloc.free(query);
+        const control: db_mod.types.LookupOptions = .{
+            .relational_topology_json = query,
+            .execution_deadline_ns = request.deadline_ns,
+            .execution_io = request.deadline_io,
+            .cancellation = request.cancellation,
+        };
+        const scoped = artifactEvidenceSource(reads, fence, control);
+        var result = try scoped.lookupGroupLocal(alloc, fence.route.group_id, table, "", control, .read_index);
+        errdefer if (result) |*row| row.deinit(alloc);
+        try request.ensureActive();
+        return result;
     }
 
     const ArtifactDependencyRead = struct {
@@ -22934,18 +22986,22 @@ pub const ApiHttpServer = struct {
         }
     };
 
-    fn readArtifactDependencies(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, key: []const u8, artifact: []const u8, enforce_sources: bool) !ArtifactDependencyRead {
-        const route = try table_catalog.routedGroupSnapshotUntil(a, self.catalogSource(), table, key, platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
-        const group = (route.route orelse return error.TopologyChanged).group_id;
+    fn readArtifactDependencies(self: *ApiHttpServer, a: std.mem.Allocator, request: api_operation.RequestContext, table: []const u8, expected_id: ?u64, key: []const u8, artifact: []const u8, enforce_sources: bool) !ArtifactDependencyRead {
+        const bounded = try artifactReadBudget(request);
+        const route = try table_catalog.routedGroupSnapshotUntil(a, self.catalogSource(), table, key, bounded.deadline_ns);
+        const fence = route.fence() orelse return error.TopologyChanged;
+        if (expected_id) |id| if (id != fence.table_id) return error.CatalogGenerationChanged;
         const names = &[_][]const u8{artifact};
         const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
-        const raw = try self.contextGroupReadAlloc(a, group, table, .{ .op = "dependencies", .key = key, .names = names });
-        const public = try std.json.parseFromSliceLeaky(ArtifactDependencyRead, a, raw, parse_options);
+        var raw = (try self.contextGroupRead(a, bounded, fence, table, .{ .op = "dependencies", .key = key, .names = names })) orelse return error.StorageReadTemporarilyUnavailable;
+        defer raw.deinit(a);
+        const public = try std.json.parseFromSliceLeaky(ArtifactDependencyRead, a, raw.json, parse_options);
         if (!enforce_sources or !public.has_row_evidence) return public;
         // Older owners omit the evidence flag. An owner that advertises
         // evidence must satisfy the service read before we authorize access.
-        const private = try self.contextGroupReadAlloc(a, group, table, .{ .op = "artifact_dependency_evidence", .key = key, .names = names });
-        return std.json.parseFromSliceLeaky(ArtifactDependencyRead, a, private, parse_options);
+        var private = (try self.contextGroupRead(a, bounded, fence, table, .{ .op = "artifact_dependency_evidence", .key = key, .names = names })) orelse return error.StorageReadTemporarilyUnavailable;
+        defer private.deinit(a);
+        return std.json.parseFromSliceLeaky(ArtifactDependencyRead, a, private.json, parse_options);
     }
 
     const ArtifactLineage = struct {
@@ -23180,11 +23236,23 @@ pub const ApiHttpServer = struct {
             defer prepared.deinit();
             var rows = source.keys.iterator();
             while (rows.next()) |row| {
-                try request.ensureActive();
-                if (!try self.docMatchesPreparedRowFilter(reads, physical, row.key_ptr.*, &prepared, row.value_ptr.*)) return error.NotFound;
+                if (!try self.docMatchesPreparedRowFilter(reads, physical, row.key_ptr.*, &prepared, row.value_ptr.*, request)) return error.NotFound;
             }
         }
     }
+
+    const ProjectionCatalog = struct {
+        tables: []const @import("context_host.zig").TableInfo,
+        owner: @import("context_host.zig").TableInfo,
+
+        fn capture(server: *ApiHttpServer, a: std.mem.Allocator, request: api_operation.RequestContext, table: []const u8, expected_id: ?u64) !@This() {
+            const tables = try server.contextTablesAlloc(a, request);
+            const owner = @import("context_host.zig").findByName(tables, table) orelse
+                return if (expected_id != null) error.CatalogGenerationChanged else error.TableNotFound;
+            if (expected_id) |id| if (owner.table_id != id) return error.CatalogGenerationChanged;
+            return .{ .tables = tables, .owner = owner };
+        }
+    };
 
     /// Filter an authenticated document point projection before any artifact
     /// value is returned. The group owner hashes the public representation of
@@ -23220,33 +23288,22 @@ pub const ApiHttpServer = struct {
         }
         if (names.len == 0 and derived.count() == 0) return null;
         const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
-        var bounded = try request.platformDeadline();
-        const deadline = @min(bounded.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
-        bounded.deadline_ns = deadline;
-        const route = try table_catalog.routedGroupSnapshotUntil(a, self.catalogSource(), table, key, deadline);
-        const group = (route.route orelse return error.TopologyChanged).group_id;
+        const bounded = try artifactReadBudget(request);
+        const route = try table_catalog.routedGroupSnapshotUntil(a, self.catalogSource(), table, key, bounded.deadline_ns);
+        const fence = route.fence() orelse return error.TopologyChanged;
         const wire = local.storage_db_context_host_wire;
-        var tables: ?[]const @import("context_host.zig").TableInfo = null;
+        var catalog: ?ProjectionCatalog = null;
         var removed = false;
         var batches = std.mem.window([]const u8, names, wire.max_artifact_projection_evidence, wire.max_artifact_projection_evidence);
         while (batches.next()) |batch| {
-            try request.ensureActive();
-            const query = try std.json.Stringify.valueAlloc(a, .{
-                .mode = "context_read",
-                .context = .{
-                    .op = "artifact_projection_evidence",
-                    .key = key,
-                    .names = batch,
-                    .fields = opts.fields,
-                    .include_all_fields = opts.include_all_fields,
-                    .artifact_view = opts.artifact_view,
-                },
-            }, .{});
-            var result = (reads.lookupGroupLocal(a, group, table, "", .{
-                .relational_topology_json = query,
-                .execution_deadline_ns = deadline,
-                .cancellation = bounded.cancellation,
-            }, .read_index) catch |err| switch (err) {
+            var result = (self.contextGroupRead(a, bounded, fence, table, .{
+                .op = "artifact_projection_evidence",
+                .key = key,
+                .names = batch,
+                .fields = opts.fields,
+                .include_all_fields = opts.include_all_fields,
+                .artifact_view = opts.artifact_view,
+            }) catch |err| switch (err) {
                 // An owner without this control cannot attest any of these
                 // values. The rest of the document projection is still safe.
                 error.InvalidArgument, error.InvalidEnumTag, error.UnknownField, error.UnexpectedHttpStatus, error.TopologyChanged => null,
@@ -23273,8 +23330,8 @@ pub const ApiHttpServer = struct {
                     .unavailable => {},
                     .bound => |bound| {
                         if (std.crypto.timing_safe.eql([32]u8, bound.projection_digest, try wire.artifactProjectionDigest(a, value))) {
-                            if (tables == null) tables = try self.contextTablesAlloc(a);
-                            if (try self.canReadProjectedArtifact(a, request, tables.?, table, name, bound.manifest)) continue;
+                            if (catalog == null) catalog = try ProjectionCatalog.capture(self, a, bounded, table, fence.table_id);
+                            if (try self.canReadProjectedArtifact(a, bounded, catalog.?.tables, table, name, bound.manifest)) continue;
                         }
                     },
                 }
@@ -23283,13 +23340,12 @@ pub const ApiHttpServer = struct {
             }
         }
         if (derived.count() != 0) {
-            if (tables == null) tables = try self.contextTablesAlloc(a);
-            const owner = @import("context_host.zig").findByName(tables.?, table) orelse return error.CatalogGenerationChanged;
-            if (owner.table_id != route.route.?.identity_namespace.table_id) return error.CatalogGenerationChanged;
+            if (catalog == null) catalog = try ProjectionCatalog.capture(self, a, bounded, table, fence.table_id);
             // Check common audiences once. If only some producers are
             // withheld, split the batch to preserve unrelated public values.
-            removed = try self.filterDerivedProjections(alloc, bounded, reads, tables.?, owner, derived.keys(), &doc.object) or removed;
+            removed = try self.filterDerivedProjections(alloc, bounded, reads, catalog.?.tables, catalog.?.owner, derived.keys(), &doc.object) or removed;
         }
+        try bounded.ensureActive();
         if (!removed) return null;
         for ([_][]const u8{ "_artifacts", "_chunks", "_embeddings" }) |field| {
             const values = doc.object.get(field) orelse continue;
@@ -23429,8 +23485,7 @@ pub const ApiHttpServer = struct {
         while (inherited.next()) |physical| try lineage.addUnscoped(a, physical.*);
         if (producers.upstream.len != 0 or producers.owner_artifacts.len > 1) {
             const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
-            var audience_request = try request.platformDeadline();
-            audience_request.deadline_ns = @min(audience_request.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
+            const audience_request = try artifactReadBudget(request);
             // A transitive audience names tables, without the consumed
             // source row keys needed to evaluate a row-filtered grant.
             for (producers.upstream_source_tables) |physical| try lineage.addUnscoped(a, physical);
@@ -23455,21 +23510,25 @@ pub const ApiHttpServer = struct {
     /// of every source table first (an empty outbox for this table means all
     /// committed changes reached this table's inboxes, since acknowledgement
     /// follows delivery), then this group's inbox and state.
-    fn artifactPendingAlloc(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, sources: []const []const u8, dependent_identity: []const u8, key: []const u8, artifact: []const u8, enforce_sources: bool) !struct { pending: []const []const u8, read: ArtifactDependencyRead } {
+    fn artifactPendingAlloc(self: *ApiHttpServer, a: std.mem.Allocator, request: api_operation.RequestContext, catalog: ProjectionCatalog, sources: []const []const u8, dependent_identity: []const u8, key: []const u8, artifact: []const u8, enforce_sources: bool) !struct { pending: []const []const u8, read: ArtifactDependencyRead } {
         var pending = std.ArrayListUnmanaged([]const u8).empty;
         for (sources) |source| {
-            var span = try table_catalog.routedSpanSnapshotUntil(a, self.catalogSource(), source, "", "", platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
+            const producer = @import("context_host.zig").findByName(catalog.tables, source) orelse return error.CatalogGenerationChanged;
+            const bounded = try artifactReadBudget(request);
+            var span = try table_catalog.routedSpanSnapshotUntil(a, self.catalogSource(), source, "", "", bounded.deadline_ns);
             defer span.deinit(a);
-            for (span.group_ids) |group| {
-                const raw = try self.contextGroupReadAlloc(a, group, source, .{ .op = "outbox_pending", .key = "", .dependent_table_id = dependent_identity });
-                const parsed = try std.json.parseFromSliceLeaky(struct { pending: bool }, a, raw, .{ .ignore_unknown_fields = true });
+            if (span.table_id != producer.table_id or span.group_ids.len == 0) return error.CatalogGenerationChanged;
+            for (0..span.group_ids.len) |index| {
+                var raw = (try self.contextGroupRead(a, bounded, span.fenceAt(index), source, .{ .op = "outbox_pending", .key = "", .dependent_table_id = dependent_identity })) orelse return error.StorageReadTemporarilyUnavailable;
+                defer raw.deinit(a);
+                const parsed = try std.json.parseFromSliceLeaky(struct { pending: bool }, a, raw.json, .{ .ignore_unknown_fields = true });
                 if (parsed.pending) {
                     try pending.append(a, try std.fmt.allocPrint(a, "outbox:{s}", .{source}));
                     break;
                 }
             }
         }
-        const read = try self.readArtifactDependencies(a, table, key, artifact, enforce_sources);
+        const read = try self.readArtifactDependencies(a, request, catalog.owner.name, catalog.owner.table_id, key, artifact, enforce_sources);
         if (read.inbox_pending) try pending.append(a, "inbox");
         const state: []const u8 = blk: {
             if (read.report != .object) break :blk "missing";
@@ -23482,6 +23541,29 @@ pub const ApiHttpServer = struct {
         return .{ .pending = pending.items, .read = read };
     }
 
+    /// The row can leave the caller's scope without a change to the
+    /// credential. Recheck it after collecting the report, including the
+    /// source identifiers returned with a freshness timeout. An unfiltered
+    /// caller needs no additional storage or catalog read.
+    fn releaseDependencyReport(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        request: api_operation.RequestContext,
+        table: []const u8,
+        key: []const u8,
+        response: public_table_http.OwnedResponse,
+    ) !public_table_http.OwnedResponse {
+        var owned = response;
+        errdefer owned.deinit(alloc);
+        try request.ensureActive();
+        if (request.row_policy_credential) |raw| {
+            const admitted: *const ?AuthenticatedIdentity = @ptrCast(@alignCast(raw));
+            if (!try self.sourceDocumentVisibleToIdentity(table, key, admitted.*, request)) return error.NotFound;
+            try request.ensureActive();
+        }
+        return owned;
+    }
+
     /// `GET .../documents/{key}/artifacts/{artifact}/dependencies`. With
     /// `require_current`, polls the read barrier until it clears or the wait
     /// ends (409 `artifact_not_current`).
@@ -23492,7 +23574,8 @@ pub const ApiHttpServer = struct {
         try self.authorizeTableReads(a, request, &.{table});
         const context_host = @import("context_host.zig");
         const enforce_sources = self.cfg.auth_enabled or request.principal != null;
-        const tables = if (require_current or enforce_sources) try self.contextTablesAlloc(a) else &.{};
+        const catalog = if (require_current or enforce_sources) try ProjectionCatalog.capture(self, a, request, table, null) else null;
+        const tables = if (catalog) |cut| cut.tables else &.{};
         const sources = if (require_current or enforce_sources)
             context_host.sourceTablesAlloc(a, tables, .{ .collect_fn = collectContextEnrichments }, table, artifact) catch |err| switch (err) {
                 error.NotFound => if (require_current) return err else &.{},
@@ -23504,12 +23587,11 @@ pub const ApiHttpServer = struct {
             var initial = std.heap.ArenaAllocator.init(alloc);
             defer initial.deinit();
             const scratch = initial.allocator();
-            const read = try self.readArtifactDependencies(scratch, table, key, artifact, enforce_sources);
+            const read = try self.readArtifactDependencies(scratch, request, table, if (catalog) |cut| cut.owner.table_id else null, key, artifact, enforce_sources);
             try self.requireArtifactLineageReads(scratch, request, tables, sources, table, artifact, read.report);
-            if (!require_current) return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, try read.publicReport(scratch), .{}), .json = true };
+            if (!require_current) return self.releaseDependencyReport(alloc, request, table, key, .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, try read.publicReport(scratch), .{}), .json = true });
         }
-        const owner = context_host.findByName(tables, table) orelse return error.TableNotFound;
-        const dependent_identity = try context_host.identityAlloc(a, owner.table_id);
+        const dependent_identity = try context_host.identityAlloc(a, catalog.?.owner.table_id);
         const deadline = platform_time.monotonicNs() +| @as(u64, @min(wait_timeout_ms, 30_000)) * std.time.ns_per_ms;
         // Only the final poll's report is returned. Earlier manifests,
         // routing snapshots and pending reasons can be large.
@@ -23519,21 +23601,21 @@ pub const ApiHttpServer = struct {
             try request.ensureActive();
             _ = poll.reset(.{ .retain_with_limit = 64 * 1024 });
             const scratch = poll.allocator();
-            const outcome = try self.artifactPendingAlloc(scratch, table, sources, dependent_identity, key, artifact, enforce_sources);
+            const outcome = try self.artifactPendingAlloc(scratch, request, catalog.?, sources, dependent_identity, key, artifact, enforce_sources);
             try self.requireArtifactLineageReads(scratch, request, tables, sources, table, artifact, outcome.read.report);
             if (outcome.pending.len == 0) {
                 var report = try outcome.read.publicReport(scratch);
                 if (report == .object) try report.object.put(scratch, "current", .{ .bool = true });
-                return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, report, .{}), .json = true };
+                return self.releaseDependencyReport(alloc, request, table, key, .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, report, .{}), .json = true });
             }
             if (platform_time.monotonicNs() >= deadline) {
-                return .{ .status = 409, .body = try std.json.Stringify.valueAlloc(alloc, .{
+                return self.releaseDependencyReport(alloc, request, table, key, .{ .status = 409, .body = try std.json.Stringify.valueAlloc(alloc, .{
                     .@"error" = "artifact_not_current",
                     .message = "the artifact did not become current before the wait ended",
                     .retryable = true,
                     .pending = outcome.pending,
                     .dependencies = try outcome.read.publicReport(scratch),
-                }, .{}), .json = true };
+                }, .{}), .json = true });
             }
             sleepNs(50 * std.time.ns_per_ms);
         }
@@ -23590,11 +23672,12 @@ pub const ApiHttpServer = struct {
         const admitted: ?*const ?AuthenticatedIdentity = if (request.row_policy_credential) |ptr| @ptrCast(@alignCast(ptr)) else null;
         const caller: ?AuthenticatedIdentity = if (admitted) |ptr| ptr.* else null;
         const enforce_sources = self.cfg.auth_enabled or request.principal != null;
-        if (!try self.sourceDocumentVisibleToIdentity(table, req.key, caller)) return error.NotFound;
+        if (!try self.sourceDocumentVisibleToIdentity(table, req.key, caller, request)) return error.NotFound;
         const context_host = @import("context_host.zig");
         const context_wire = @import("antfly_local_sources").storage_db_context_host_wire;
-        const tables = try self.contextTablesAlloc(a);
-        const source = context_host.findByName(tables, table) orelse return error.TableNotFound;
+        const catalog = try ProjectionCatalog.capture(self, a, request, table, null);
+        const tables = catalog.tables;
+        const source = catalog.owner;
         const input_identity = try context_host.identityAlloc(a, source.table_id);
         // Row policies are scoped by logical name; catalog records carry
         // physical storage names, which a policy never names directly.
@@ -23652,10 +23735,12 @@ pub const ApiHttpServer = struct {
                 var filter = if (filter_json.len == 0) null else try search_pattern_filter.PreparedPatternFilter.init(alloc, filter_json);
                 defer if (filter) |*f| f.deinit();
                 const own_identity = identities[reader.table];
-                var span = try table_catalog.routedSpanSnapshotUntil(alloc, self.catalogSource(), dependent.name, "", "", platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
+                const bounded = try artifactReadBudget(request);
+                var span = try table_catalog.routedSpanSnapshotUntil(alloc, self.catalogSource(), dependent.name, "", "", bounded.deadline_ns);
                 defer span.deinit(alloc);
-                for (span.group_ids) |group| {
-                    try request.ensureActive();
+                if (span.table_id != dependent.table_id or span.group_ids.len == 0) return error.CatalogGenerationChanged;
+                for (0..span.group_ids.len) |shard_index| {
+                    try bounded.ensureActive();
                     if (emitted >= req.limit) {
                         complete = false;
                         break :walk;
@@ -23665,14 +23750,18 @@ pub const ApiHttpServer = struct {
                     // encoded response and the bounded traversal state.
                     _ = scratch.reset(.{ .retain_with_limit = 256 * 1024 });
                     const tmp = scratch.allocator();
-                    const raw = self.contextGroupReadAlloc(tmp, group, dependent.name, .{ .op = if (enforce_sources) "artifact_impact_evidence" else "impact", .key = node.key, .input_table_id = source_id, .own_table_id = own_identity, .revision = if (node.depth == 0) req.revision else "", .transitive = transitive, .max_depth = req.max_depth - node.depth, .limit = req.limit - @as(u32, @intCast(emitted)) }) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
+                    var raw = (self.contextGroupRead(tmp, bounded, span.fenceAt(shard_index), dependent.name, .{ .op = if (enforce_sources) "artifact_impact_evidence" else "impact", .key = node.key, .input_table_id = source_id, .own_table_id = own_identity, .revision = if (node.depth == 0) req.revision else "", .transitive = transitive, .max_depth = req.max_depth - node.depth, .limit = req.limit - @as(u32, @intCast(emitted)) }) catch |err| switch (err) {
+                        error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Timeout, error.CatalogGenerationChanged => return err,
                         else => {
                             complete = false;
                             continue;
                         },
+                    }) orelse {
+                        complete = false;
+                        continue;
                     };
-                    const page = try context_api.ImpactPage.parse(tmp, raw);
+                    defer raw.deinit(tmp);
+                    const page = try context_api.ImpactPage.parse(tmp, raw.json);
                     if (!page.complete) complete = false;
                     const access = try tmp.alloc(?bool, page.evidence.len);
                     @memset(access, null);
@@ -23689,7 +23778,7 @@ pub const ApiHttpServer = struct {
                             const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
                             // This filter applies to the current dependent row. The
                             // witness below separately binds the source images.
-                            if (!try self.docMatchesPreparedRowFilter(reads, dependent.name, row.key, f, null)) {
+                            if (!try self.docMatchesPreparedRowFilter(reads, dependent.name, row.key, f, null, request)) {
                                 complete = false;
                                 continue;
                             }
@@ -23723,7 +23812,7 @@ pub const ApiHttpServer = struct {
             }
         }
         try out.print(alloc, "],\"complete\":{},\"traversal\":{f},\"semantics\":\"possible impact: dependency edges establish that outputs consumed the input, not that regenerated bytes differ\"}}", .{ complete, std.json.fmt(req.traversal, .{}) });
-        return .{ .status = 200, .body = try out.toOwnedSlice(alloc), .json = true };
+        return self.releaseDependencyReport(alloc, request, table, req.key, .{ .status = 200, .body = try out.toOwnedSlice(alloc), .json = true });
     }
 
     fn badRequest(alloc: std.mem.Allocator, message: []const u8) !public_table_http.OwnedResponse {
@@ -39857,6 +39946,8 @@ test "artifact operations apply source document row filter visibility" {
         const public_row = "{\"tenant\":\"acme\",\"title\":\"example\"}";
 
         reads: usize = 0,
+        tracked: ?*std.atomic.Value(bool) = null,
+        cancel_on_read: bool = false,
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
                 .supports_credential_filtered_lookup = true,
@@ -39875,11 +39966,18 @@ test "artifact operations apply source document row filter visibility" {
             table_name: []const u8,
             key: []const u8,
             opts: db_mod.types.LookupOptions,
-            _: raft_mod.ReadConsistency,
+            consistency: raft_mod.ReadConsistency,
         ) !?table_reads.LookupResponse {
             if (!std.mem.eql(u8, table_name, "docs")) return null;
             const fake: *@This() = @ptrCast(@alignCast(ptr));
             fake.reads += 1;
+            if (fake.tracked) |signal| {
+                try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
+                try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), opts.execution_deadline_ns);
+                try std.testing.expect(opts.execution_io.?.vtable == @as(*const anyopaque, @ptrCast(std.testing.io.vtable)));
+                try std.testing.expect(opts.cancellation.?.ptr == @as(*const anyopaque, @ptrCast(signal)));
+                if (fake.cancel_on_read) signal.store(true, .release);
+            }
             const json = if (std.mem.eql(u8, key, "doc:public")) public_row else if (std.mem.eql(u8, key, "doc:private")) "{\"tenant\":\"other\"}" else return null;
             if (opts.credential_filter_json.len != 0 and !try search_pattern_filter.storedDocMatchesPatternFilter(inner_alloc, key, json, opts.credential_filter_json)) return null;
             const selected = if (opts.fields.len != 0 and std.mem.eql(u8, opts.fields[0], "_chunks"))
@@ -39967,6 +40065,26 @@ test "artifact operations apply source document row filter visibility" {
     try current.addManifest(a, versions[1]);
     request.row_policy_credential = &filtered;
     try server.requireLineageSourceReads(a, request, &current);
+    {
+        // A matching committed image may only be used while its read is
+        // still live. The fake can return a valid row after cancellation.
+        var signal = std.atomic.Value(bool).init(false);
+        reads.tracked = &signal;
+        defer reads.tracked = null;
+        var scoped = request;
+        scoped.deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io);
+        scoped.deadline_ns = std.math.maxInt(u64);
+        scoped.cancellation = .fromAtomic(&signal);
+        try server.requireLineageSourceReads(a, scoped, &current);
+        try std.testing.expect(try server.sourceDocumentVisibleToIdentity("docs", "doc:public", identity, scoped));
+        reads.cancel_on_read = true;
+        try std.testing.expectError(error.Canceled, server.requireLineageSourceReads(a, scoped, &current));
+        const before_expiry = reads.reads;
+        signal.store(false, .release);
+        scoped.deadline_ns = 0;
+        try std.testing.expectError(error.DeadlineExceeded, server.sourceDocumentVisibleToIdentity("docs", "doc:public", identity, scoped));
+        try std.testing.expectEqual(before_expiry, reads.reads);
+    }
     for ([_][]const std.json.Value{ versions[0..1], &versions, &.{ versions[1], versions[0] } }) |history| {
         var retained = try ApiHttpServer.ArtifactLineage.init(a, &.{owner}, &.{});
         for (history) |entry| try retained.addManifest(a, entry);
@@ -39976,10 +40094,10 @@ test "artifact operations apply source document row filter visibility" {
         try server.requireLineageSourceReads(a, request, &retained);
     }
 
-    try std.testing.expect(try server.sourceDocumentVisibleToIdentity("docs", "doc:public", identity));
-    try std.testing.expect(!try server.sourceDocumentVisibleToIdentity("docs", "doc:private", identity));
-    try std.testing.expect(!try server.sourceDocumentVisibleToIdentity("docs", "doc:missing", identity));
-    try std.testing.expect(try server.sourceDocumentVisibleToIdentity("docs", "doc:private", null));
+    try std.testing.expect(try server.sourceDocumentVisibleToIdentity("docs", "doc:public", identity, .{}));
+    try std.testing.expect(!try server.sourceDocumentVisibleToIdentity("docs", "doc:private", identity, .{}));
+    try std.testing.expect(!try server.sourceDocumentVisibleToIdentity("docs", "doc:missing", identity, .{}));
+    try std.testing.expect(try server.sourceDocumentVisibleToIdentity("docs", "doc:private", null, .{}));
     var unsupported = reads.source();
     unsupported.supports_credential_filtered_lookup = false;
     try std.testing.expectError(error.UnsupportedCredentialFilter, server.lookupVisibleDocument(alloc, unsupported, "docs", "doc:public", .{}, .read_index, .{}, identity));
@@ -59445,6 +59563,17 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         permissions: ?*[2]usermgr.Permission = null,
         replace_during_lookup: bool = false,
         projection_history: enum { available, timeout, revoke } = .available,
+        evidence_reads: usize = 0,
+        replace_after_evidence: bool = false,
+        report_deadline: ?u64 = null,
+        stop_during_evidence: bool = false,
+        poll: ?struct {
+            pending: bool,
+            outcome: enum { visible, moved, canceled } = .visible,
+            reports: usize = 0,
+            rows: usize = 0,
+        } = null,
+        stopped: bool = false,
         ranges: [1]metadata_table_manager.RangeRecord = .{
             .{ .table_id = 7, .group_id = 32, .range_id = 32, .start_key = "" },
         },
@@ -59500,6 +59629,80 @@ test "artifact graph expansion rechecks historical target producers and rejects 
             };
         }
         fn release(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+        fn canceled(ptr: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            return self.stopped;
+        }
+
+        fn destination(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, key: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("entities", table);
+            try std.testing.expectEqualStrings("item", key);
+            try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
+            try std.testing.expect(opts.cancellation.?.ptr == ptr);
+            const poll = &self.poll.?;
+            poll.rows += 1;
+            const delivered = poll.reports == 2;
+            if (delivered and poll.outcome == .canceled) self.stopped = true;
+            const raw = if (delivered and poll.outcome == .moved) "{\"tenant\":\"other\"}" else "{\"tenant\":\"acme\"}";
+            return .{ .version = 1, .json = try a.dupe(u8, raw) };
+        }
+
+        fn evidence(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group: u64, table: []const u8, key: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.evidence_reads += 1;
+            try std.testing.expectEqualStrings("entities", table);
+            try std.testing.expectEqualStrings("", key);
+            try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
+            try std.testing.expectEqual(32, group);
+            try std.testing.expectEqual(group, fence.route.group_id);
+            try std.testing.expectEqual(32, fence.route.range_id);
+            try std.testing.expectEqual(7, fence.table_id);
+            try std.testing.expect(fence.topology_epoch != 0);
+            try std.testing.expect(opts.execution_deadline_ns != null);
+            try std.testing.expectEqual(opts.execution_deadline_ns, fence.admission_deadline_ns);
+            try std.testing.expect(fence.admission_cancellation.ptr == ptr);
+            try std.testing.expectEqual(opts.cancellation.?.ptr, fence.admission_cancellation.ptr);
+            if (std.mem.indexOf(u8, opts.relational_topology_json, "\"dependencies\"") != null) {
+                if (self.poll) |*poll| {
+                    poll.reports += 1;
+                    return .{ .version = 1, .json = try std.json.Stringify.valueAlloc(a, .{
+                        .inbox_pending = poll.pending,
+                        .report = .{ .versions = &[_]u32{}, .freshness = .{ .state = "current", .reasons = &[_]u32{} } },
+                    }, .{}) };
+                }
+                self.report_deadline = opts.execution_deadline_ns;
+                return .{ .version = 1, .json = try a.dupe(u8,
+                    \\{"inbox_pending":false,"has_row_evidence":true,"report":{}}
+                ) };
+            }
+            if (std.mem.indexOf(u8, opts.relational_topology_json, "artifact_dependency_evidence") != null) {
+                try std.testing.expectEqual(self.report_deadline, opts.execution_deadline_ns);
+                if (self.stop_during_evidence) self.stopped = true;
+                return .{ .version = 1, .json = try a.dupe(u8,
+                    \\{"inbox_pending":false,"report":{"detail":true}}
+                ) };
+            }
+            try std.testing.expect(std.mem.indexOf(u8, opts.relational_topology_json, "artifact_projection_evidence") != null);
+            const wire = @import("antfly_local_sources").storage_db_context_host_wire;
+            const store = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
+            const manifest = try store.encodeManifestAlloc(a, .{
+                .version = 1,
+                .generation = 1,
+                .input_fingerprint = @splat(1),
+                .config_digest = @splat(2),
+                .output_digest = @splat(3),
+                .inputs = &.{.{ .source = "peer", .table_id = "srv:9", .key = "input", .revision = @splat(4) }},
+            });
+            defer a.free(manifest);
+            const item: wire.ArtifactProjectionEvidence = .{ .bound = .{
+                .projection_digest = try wire.artifactProjectionDigest(a, .{ .string = "generated" }),
+                .manifest = manifest,
+            } };
+            if (self.replace_after_evidence) self.tables[0].table_id = 8;
+            return .{ .version = 1, .json = try std.json.Stringify.valueAlloc(a, &[_]wire.ArtifactProjectionEvidence{item}, .{}) };
+        }
+
         fn lookupGroup(ptr: *anyopaque, a: std.mem.Allocator, group: u64, table: []const u8, _: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.audience_reads += 1;
@@ -59645,6 +59848,69 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         fixture.permissions = null;
         fixture.projection_history = .available;
         fixture.audience_reads = 0;
+
+        // A bound projection has a manifest but no chunk/embedding pass.
+        // Its owner must still match the route which certified the value.
+        server.table_reads = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .lookup_group_local_routed = Fixture.evidence, .scan = undefined, .query = undefined } };
+        var point = request;
+        point.cancellation = .{ .ptr = &fixture, .is_cancelled_fn = Fixture.canceled };
+        point.deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io);
+        try std.testing.expect((try ApiHttpServer.artifactReadBudget(point)).deadline_io == null);
+        const named: db_mod.types.LookupOptions = .{ .fields = &.{ "body", "_artifacts.summary" } };
+        const document = "{\"body\":\"public\",\"_artifacts\":{\"summary\":\"generated\"}}";
+        try std.testing.expect(try server.filterPublicLookupArtifactProjection(a_ctx, point, "entities", "item", named, document) == null);
+        identity.?.permissions = permissions[0..1];
+        const hidden = try server.filterPublicLookupArtifactProjection(a_ctx, point, "entities", "item", named, document);
+        try std.testing.expectEqualStrings(visible, hidden orelse return error.TestUnexpectedResult);
+        identity.?.permissions = &permissions;
+        fixture.replace_after_evidence = true;
+        try std.testing.expectError(error.CatalogGenerationChanged, server.filterPublicLookupArtifactProjection(a_ctx, point, "entities", "item", named, document));
+        try std.testing.expectEqual(3, fixture.evidence_reads);
+        fixture.tables[0].table_id = 7;
+        fixture.replace_after_evidence = false;
+
+        // A replaced owner must be rejected before asking for either the
+        // public report or the private evidence needed to authorize it.
+        try std.testing.expectError(error.CatalogGenerationChanged, server.readArtifactDependencies(a_ctx, point, "entities", 8, "item", "summary", true));
+        try std.testing.expectEqual(3, fixture.evidence_reads);
+        const report = try server.readArtifactDependencies(a_ctx, point, "entities", 7, "item", "summary", true);
+        try std.testing.expect(report.report.object.get("detail").?.bool);
+        try std.testing.expectEqual(5, fixture.evidence_reads);
+        fixture.stop_during_evidence = true;
+        try std.testing.expectError(error.Canceled, server.readArtifactDependencies(a_ctx, point, "entities", 7, "item", "summary", true));
+        try std.testing.expectEqual(7, fixture.evidence_reads);
+
+        // A freshness read authorizes its initial report and then polls.
+        // Keep grants fixed and move the row out of scope during the poll.
+        server.table_reads = .{ .ptr = &fixture, .vtable = &.{ .lookup = Fixture.destination, .lookup_group_local_routed = Fixture.evidence, .scan = undefined, .query = undefined } };
+        fixture.tables[0].indexes_json = "{\"enrichments\":[{\"name\":\"summary\",\"kind\":\"asset\",\"field\":\"body\"}]}";
+        fixture.stopped = false;
+        fixture.stop_during_evidence = false;
+        var scope = [_]usermgr.RowFilterEntry{try usermgr.RowFilterEntry.initOwned(a_ctx, "entities", "{\"term\":{\"tenant\":\"acme\"}}")};
+        identity.?.row_filter = &scope;
+        for ([_]bool{ false, true }) |pending| {
+            fixture.poll = .{ .pending = pending };
+            try std.testing.expect(try server.sourceDocumentVisibleToIdentity("entities", "item", identity, point));
+            var allowed = try server.handlePublicArtifactDependencies(a, point, "entities", "item", "summary", true, 0);
+            defer allowed.deinit(a);
+            try std.testing.expectEqual(@as(u16, if (pending) 409 else 200), allowed.status);
+            try std.testing.expectEqual(2, fixture.poll.?.reports);
+            try std.testing.expectEqual(2, fixture.poll.?.rows);
+
+            fixture.poll = .{ .pending = pending, .outcome = .moved };
+            try std.testing.expect(try server.sourceDocumentVisibleToIdentity("entities", "item", identity, point));
+            try std.testing.expectError(error.NotFound, server.handlePublicArtifactDependencies(a, point, "entities", "item", "summary", true, 0));
+            try std.testing.expectEqual(2, fixture.poll.?.reports);
+        }
+        fixture.poll = .{ .pending = false, .outcome = .canceled };
+        try std.testing.expectError(error.Canceled, server.handlePublicArtifactDependencies(a, point, "entities", "item", "summary", true, 0));
+        fixture.stopped = false;
+        identity.?.row_filter = &.{};
+        fixture.poll = .{ .pending = false };
+        var unfiltered = try server.handlePublicArtifactDependencies(a, point, "entities", "item", "summary", false, 0);
+        defer unfiltered.deinit(a);
+        try std.testing.expectEqual(200, unfiltered.status);
+        try std.testing.expectEqual(0, fixture.poll.?.rows);
     }
 
     // Projected documents include current declarations. Remove the
