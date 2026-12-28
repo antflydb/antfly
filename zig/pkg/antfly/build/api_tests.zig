@@ -2168,6 +2168,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "provisioned table write source runtime status serves cached snapshot during active same-table work",
             "provisioned table write source runtime status still serves unrelated table snapshot while source mutex is busy",
             "provisioned table write source best effort publish does not advertise lock contention as an empty table",
+            "artifact repair shard run request",
             "hosted repair defers work without draining replay on a resumed page",
             "hosted repair observes a real terminal shard without dispatching it",
             "hosted repair dispatch reaches a later shard with document replay parked",

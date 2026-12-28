@@ -6319,6 +6319,68 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                     flow[read : flow.index("returnreleaseArtifactRead(")],
                 )
 
+    def test_maintenance_reports_require_the_original_owner_and_whole_range(self):
+        server = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        for handler in (
+            "handlePublicDocumentArtifactReprocessJob",
+            "handlePublicTableRepairJob",
+        ):
+            with self.subTest(handler=handler):
+                flow = function_flow(server, handler)
+                self.assertIn("returnself.readCatalogJob(alloc,request,", flow)
+                self.assertNotIn("renderCatalogJob(", flow)
+                self.assertNotIn("catalogJobResponse(", flow)
+        read = function_flow(server, "readCatalogJob")
+        owner = read.index("job.owner_table_id")
+        catalog = read.index("ProjectionCatalog.capture(", owner)
+        grant = read.index("self.requireDerivedProjectionReads(", catalog)
+        render = read.index("self.renderCatalogJob(", grant)
+        self.assertIn("job.table_name,owner_id)", read[catalog:grant])
+        self.assertIn(".maintenance", read[grant:render])
+        self.assertIn(".range", read[grant:render])
+        self.assertIn("bounded.ensureActive()", read[render:])
+        self.assertIn("errdeferresponse.deinit(alloc)", read[render:])
+        access = function_flow(server, "requireDerivedProjectionReads")
+        self.assertIn("lineage.addUnscoped(a,owner.name)", access)
+        self.assertLess(
+            access.rindex("collectRecordedContextAudience("),
+            access.rindex("requireLineageSourceReads("),
+        )
+        report = function_flow(server, "renderCatalogJob")
+        summary = report.index("remainingRepairFailures(")
+        check = report.index("requireCatalogJobOwner(", summary)
+        self.assertIn("state.owner_table_id=null", report)
+        self.assertLess(check, report.index("Stringify.valueAlloc("))
+
+    def test_deferred_artifact_work_keeps_the_scanned_table_identity(self):
+        api = ROOT / "antfly/src/api"
+        writes = (api / "table_writes.zig").read_text()
+        for name in (
+            "documentArtifactReprocessRequestForCursor",
+            "encodeStorageKernelArtifactInvocationProbe",
+        ):
+            with self.subTest(name=name):
+                self.assertIn(".owner_table_id=", function_flow(writes, name))
+        owner = (api / "kernel_owner_source.zig").read_text()
+        page = function_flow(owner, "reprocessDocumentArtifactRangeGroupLocal")
+        self.assertIn(".owner_table_id=request.owner_table_id", page)
+        self.assertIn("request.owner_table_id,probe)", page)
+        replay = function_flow(owner, "replayArtifactDocument")
+        self.assertIn("replay.extractionProbe(", replay)
+        self.assertIn("replay.owner_table_id,pending)", replay)
+        db = (ROOT / "antfly-embedded/src/storage/db/db.zig").read_text()
+        for name in (
+            "reprocessArtifactPage",
+            "repairArtifactIssuesWithRequestOptionsInternal",
+            "submitExtractionReplayInternal",
+        ):
+            with self.subTest(name=name):
+                check = function_flow(db, name)
+                self.assertIn("requireArtifactTableOwner(", check)
+                self.assertIn(
+                    ".owner_table_id,self.core.identity_namespace.table_id)", check
+                )
+
     def test_manifest_reads_inherit_declared_and_retained_producer_permissions(self):
         server = (ROOT / "antfly/src/api/http_server.zig").read_text()
         gate = server.split("const ManifestAdmission = struct", 1)[1]

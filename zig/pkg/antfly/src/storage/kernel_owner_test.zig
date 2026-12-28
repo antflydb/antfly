@@ -2732,6 +2732,56 @@ test "opaque storage owner preserves dense profiles and captured identity" {
     }
 }
 
+test "opaque storage owner rejects detached artifact jobs and replay observations" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var owner = try client.Owner.open(.{
+        .path = .fromSlice(path),
+        .table_name = .fromSlice("docs"),
+        .group_id = 7001,
+        .has_identity_namespace = 1,
+        .identity_table_id = 7,
+        .identity_shard_id = 7001,
+        .identity_range_id = 7001,
+    });
+    defer owner.deinit();
+    const Case = struct {
+        fn reject(handle: *client.Owner, operation: abi.ArtifactOperation, body: anytype, expected: anyerror) !void {
+            const raw = try std.json.Stringify.valueAlloc(std.testing.allocator, body, .{});
+            defer std.testing.allocator.free(raw);
+            try std.testing.expectError(expected, handle.artifactOperationJson("docs", operation, raw, null, null, false));
+        }
+    };
+
+    try Case.reject(&owner, .repair_issues, .{ .owner_table_id = 8 }, error.NotFound);
+    // Only the original owner reaches exact-range input validation.
+    try Case.reject(&owner, .reprocess_document_range, .{ .artifact_name = "units", .request = .{ .owner_table_id = 7, .exact = true } }, error.InvalidArgument);
+    try Case.reject(&owner, .reprocess_document_range, .{ .artifact_name = "units", .request = .{ .owner_table_id = 8, .exact = true } }, error.NotFound);
+
+    // After a scan lease is released, a replacement must reject deferred
+    // work and observations for requests sent to the original writer.
+    const digest: [32]u8 = @splat(1);
+    try Case.reject(&owner, .reprocess_document, .{
+        .owner_table_id = 8,
+        .doc_key = "doc",
+        .artifact_name = "units",
+    }, error.DocIdentityNamespaceMismatch);
+    try Case.reject(&owner, .reprocess_document, .{
+        .owner_table_id = 8,
+        .doc_key = "doc",
+        .artifact_name = "units",
+        .observe_extraction = digest,
+    }, error.DocIdentityNamespaceMismatch);
+    try Case.reject(&owner, .reprocess_document_range, .{
+        .request = .{ .owner_table_id = 8 },
+        .artifact_name = "units",
+        .observe_invocation = .{ .digest = digest },
+    }, error.DocIdentityNamespaceMismatch);
+}
+
 test "opaque storage owner performs coarse batch and query on one live DB" {
     // A fixed /tmp literal collides with any other process (including a
     // concurrent test run) that opens the same path, racing the storage

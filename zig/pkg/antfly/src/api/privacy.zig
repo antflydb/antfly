@@ -1179,6 +1179,7 @@ pub fn advanceOnce(server: anytype, a: A) !void {
                 defer if (parsed_resumes) |*value| value.deinit();
                 const shard_resumes = if (parsed_resumes) |value| value.value else &.{};
                 const result = writes.reprocessDocumentArtifactRange(a, table.name, resource.artifact_name, .{
+                    .owner_table_id = table.table_id,
                     .from_key = if (shard_resumes.len != 0) "" else scan.next_key orelse scan.from_key,
                     .resume_from_key = shard_resumes.len == 0 and scan.next_key != null,
                     .to_key = scan.to_key,
@@ -1581,6 +1582,7 @@ test "privacy readiness transport failures persist backoff and release the globa
     const Writes = struct {
         failure: ?anyerror,
         fn reprocessDocumentArtifactRange(self: *@This(), _: A, _: []const u8, _: []const u8, request: Types.DocumentArtifactTableReprocessRequest) !?Types.DocumentArtifactTableReprocessResult {
+            try std.testing.expectEqual(@as(?u64, 1), request.owner_table_id);
             try std.testing.expectEqualStrings("after", request.from_key);
             try std.testing.expectEqual(@as(usize, 0), request.shard_cursors.len);
             if (self.failure) |err| return err;

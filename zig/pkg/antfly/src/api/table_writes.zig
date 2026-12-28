@@ -1043,6 +1043,7 @@ fn documentArtifactReprocessRequestForCursor(
     cursor: db_mod.types.DocumentArtifactReprocessShardResume,
 ) db_mod.types.DocumentArtifactTableReprocessRequest {
     return .{
+        .owner_table_id = req.owner_table_id,
         .from_key = cursor.next_key,
         .resume_from_key = !(cursor.initial_bound orelse false),
         .to_key = req.to_key,
@@ -1460,6 +1461,19 @@ pub fn encodeStorageKernelArtifactRangeRequest(
         .artifact_name = artifact_name,
         .request = request,
     }, .{ .emit_null_optional_fields = false });
+}
+
+pub fn encodeStorageKernelArtifactInvocationProbe(
+    alloc: std.mem.Allocator,
+    artifact_name: []const u8,
+    owner_table_id: ?u64,
+    probe: StorageKernelArtifactRangeRequest.ReplayProbe,
+) ![]u8 {
+    return std.json.Stringify.valueAlloc(alloc, StorageKernelArtifactRangeRequest{
+        .artifact_name = artifact_name,
+        .request = .{ .owner_table_id = owner_table_id },
+        .observe_invocation = probe,
+    }, .{});
 }
 
 pub fn encodeStorageKernelArtifactRepairListRequest(
@@ -43756,7 +43770,7 @@ fn implementationTests() type {
         test "privacy reprocess continuations preserve empty IDs across shard and owner transport" {
             const a = std.testing.allocator;
             for ([_][]const u8{ "", "\x00", "after" }) |key| {
-                const req = documentArtifactReprocessRequestForCursor(.{ .to_key = "end", .limit = 100, .selection = .incomplete }, .{ .group_id = 1, .next_key = key, .limit = 1 });
+                const req = documentArtifactReprocessRequestForCursor(.{ .owner_table_id = 7, .to_key = "end", .limit = 100, .selection = .incomplete }, .{ .group_id = 1, .next_key = key, .limit = 1 });
                 try std.testing.expect(req.resume_from_key);
                 try std.testing.expectEqual(@as(u32, 1), req.limit);
                 const raw = try encodeStorageKernelArtifactRangeRequest(a, "_privacy_document", req);
@@ -43764,6 +43778,7 @@ fn implementationTests() type {
                 var decoded = try std.json.parseFromSlice(StorageKernelArtifactRangeRequest, a, raw, .{});
                 defer decoded.deinit();
                 try std.testing.expect(decoded.value.request.resume_from_key);
+                try std.testing.expectEqual(@as(?u64, 7), decoded.value.request.owner_table_id);
                 try std.testing.expectEqual(.incomplete, decoded.value.request.selection);
                 try std.testing.expectEqualStrings(key, decoded.value.request.from_key);
                 try std.testing.expectEqualStrings("end", decoded.value.request.to_key);
@@ -43790,9 +43805,13 @@ fn implementationTests() type {
             defer a.free(raw_target);
             const wire_job = try encodeStorageKernelArtifactRangeRequest(a, "document_units_v1", job);
             defer a.free(wire_job);
-            try std.testing.expectEqualStrings(raw_target, wire_job);
+            try std.testing.expect(std.mem.indexOf(u8, raw_target, "owner_table_id") == null);
+            var parsed_job = try std.json.parseFromSlice(StorageKernelArtifactRangeRequest, a, wire_job, .{});
+            defer parsed_job.deinit();
+            try std.testing.expectEqual(@as(?u64, 7), parsed_job.value.request.owner_table_id);
             var parsed_target = try std.json.parseFromSlice(StorageKernelArtifactRangeRequest, a, raw_target, .{});
             defer parsed_target.deinit();
+            try std.testing.expect(parsed_target.value.request.owner_table_id == null);
             try std.testing.expect(parsed_target.value.request.exact);
             try std.testing.expectEqual(.needs_review, parsed_target.value.request.selection);
             const initial = try encodeStorageKernelArtifactRangeRequest(a, "_privacy_document", .{});
@@ -43805,6 +43824,59 @@ fn implementationTests() type {
             const bounded = try encodeStorageKernelArtifactRangeRequest(a, "_privacy_document", request);
             defer a.free(bounded);
             try std.testing.expect(bounded.len < id.len + 512);
+        }
+
+        test "privacy reprocess continuations bind the physical writer and replay probes" {
+            const a = std.testing.allocator;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/reprocess-owner", .{tmp.sub_path});
+            defer a.free(path);
+            var db = try db_mod.DB.open(a, path, .{
+                .identity_namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 },
+                .start_index_workers = false,
+                .start_optional_runtimes = false,
+            });
+            defer db.close();
+
+            // A stale page fails before range validation or publication.
+            try std.testing.expectError(error.NotFound, db.reprocessDocumentArtifactRange(a, "units", .{ .owner_table_id = 8, .exact = true }));
+            try std.testing.expectError(error.InvalidArgument, db.reprocessDocumentArtifactRange(a, "units", .{ .owner_table_id = 7, .exact = true }));
+            const stale: StorageKernelArtifactDocumentRequest = .{
+                .owner_table_id = 8,
+                .doc_key = "doc",
+                .artifact_name = "units",
+                .only_incomplete = true,
+            };
+            try std.testing.expectError(error.NotFound, db.submitExtractionReplay(a, &stale));
+
+            // Observations reacquire their own leases. Keep the owner while
+            // clearing the selective work flags on extraction probes.
+            for ([_]?u64{ null, 7, 8 }) |owner| {
+                var replay = stale;
+                replay.owner_table_id = owner;
+                const raw = try std.json.Stringify.valueAlloc(a, replay.extractionProbe(@splat(1)), .{});
+                defer a.free(raw);
+                const extraction = try std.json.parseFromSlice(StorageKernelArtifactDocumentRequest, a, raw, .{});
+                defer extraction.deinit();
+                try std.testing.expectEqual(owner, extraction.value.owner_table_id);
+                try std.testing.expect(extraction.value.observe_extraction != null and !extraction.value.selective());
+                const body = try encodeStorageKernelArtifactInvocationProbe(a, "units", owner, .{ .digest = @splat(2) });
+                defer a.free(body);
+                const invocation = try std.json.parseFromSlice(StorageKernelArtifactRangeRequest, a, body, .{});
+                defer invocation.deinit();
+                try std.testing.expectEqual(owner, invocation.value.request.owner_table_id);
+                try std.testing.expect(invocation.value.observe_invocation != null);
+                if (owner == null) {
+                    try std.testing.expect(std.mem.indexOf(u8, raw, "owner_table_id") == null);
+                    try std.testing.expect(std.mem.indexOf(u8, body, "owner_table_id") == null);
+                }
+                if (owner == 8) {
+                    try std.testing.expectError(error.NotFound, db_mod.types.requireArtifactTableOwner(owner, db.core.identity_namespace.table_id));
+                } else {
+                    try db_mod.types.requireArtifactTableOwner(owner, db.core.identity_namespace.table_id);
+                }
+            }
         }
 
         test "enrichment shorthand local PUT preserves and replaces producer forms" {

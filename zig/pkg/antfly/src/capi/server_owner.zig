@@ -11865,6 +11865,9 @@ pub fn storageOwnerArtifactOperationJson(
                 .{},
             ) catch return .invalid_argument;
             defer parsed.deinit();
+            // Distinguish a replaced owner from a missing document. The
+            // former invalidates the whole page, including subsequent keys.
+            db_mod.types.requireArtifactTableOwner(parsed.value.owner_table_id, handle.db.core.identity_namespace.table_id) catch return .identity_namespace_mismatch;
             if (parsed.value.observe_extraction) |digest| {
                 if (parsed.value.selective()) return .invalid_argument;
                 const sequence = handle.db.observeExtractionReplay(handle.alloc, parsed.value.doc_key, parsed.value.artifact_name, digest) catch |err| return storageOwnerStatusFromError(err);
@@ -11904,6 +11907,7 @@ pub fn storageOwnerArtifactOperationJson(
             ) catch return .invalid_argument;
             defer parsed.deinit();
             if (parsed.value.observe_invocation) |probe| {
+                db_mod.types.requireArtifactTableOwner(parsed.value.request.owner_table_id, handle.db.core.identity_namespace.table_id) catch return .identity_namespace_mismatch;
                 const index = handle.db.observeModelReplay(probe) catch |err| return storageOwnerStatusFromError(err);
                 return storageOwnerArtifactJsonResponse(out_response, .{ .sequence = index });
             }

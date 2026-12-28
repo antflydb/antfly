@@ -12911,10 +12911,14 @@ pub const ApiHttpServer = struct {
         return self.source.tableRecord(alloc, table_name);
     }
 
-    // Capture the issuer's physical table identity. Catalog-less embedded
-    // owners have no authenticated table namespace to rebind.
+    // Only a catalog-less embedded owner has no table namespace to rebind.
+    // A background worker still needs an identity when HTTP auth is disabled.
+    fn catalogBindsJobs(self: *const ApiHttpServer) bool {
+        return self.cfg.auth_enabled or self.source.vtable.table_record != null or self.source.vtable.admin_snapshot != null;
+    }
+
     fn catalogJobOwner(self: *ApiHttpServer, table_name: []const u8) !?u64 {
-        if (!self.cfg.auth_enabled and self.source.vtable.table_record == null and self.source.vtable.admin_snapshot == null) return null;
+        if (!self.catalogBindsJobs()) return null;
         const table = (try self.loadOwnedTableRecord(self.alloc, table_name)) orelse return error.NotFound;
         defer metadata_table_manager.freeTable(self.alloc, table);
         return table.table_id;
@@ -12922,7 +12926,7 @@ pub const ApiHttpServer = struct {
 
     fn requireCatalogJobOwner(self: *ApiHttpServer, table_name: []const u8, owner_table_id: ?u64) !void {
         const expected = owner_table_id orelse {
-            if (self.cfg.auth_enabled) return error.NotFound;
+            if (self.catalogBindsJobs()) return error.NotFound;
             return;
         };
         if ((try self.catalogJobOwner(table_name)) != expected) return error.NotFound;
@@ -60194,6 +60198,17 @@ test "artifact graph expansion rechecks historical target producers and rejects 
             var unbound = try server.handlePublicTableRepairJob(a, point, "entities", legacy_id);
             defer unbound.deinit(a);
             try std.testing.expectEqual(404, unbound.status);
+            // A missing principal does not turn a catalog into a private
+            // embedded store or prove ownership of a pre-binding job.
+            var local_unbound = try server.handlePublicTableRepairJob(a, .{}, "entities", legacy_id);
+            defer local_unbound.deinit(a);
+            try std.testing.expectEqual(404, local_unbound.status);
+            var local_advance = try server.handlePublicAdvanceTableRepairJob("entities", legacy_id);
+            defer local_advance.deinit(server.alloc);
+            try std.testing.expectEqual(404, local_advance.status);
+            var local_cancel = try server.handlePublicCancelTableRepairJob("entities", legacy_id);
+            defer local_cancel.deinit(server.alloc);
+            try std.testing.expectEqual(404, local_cancel.status);
 
             fixture.tables[0].table_id = 8;
             var repair_detached = try server.handlePublicTableRepairJob(a, point, "entities", repair_id);

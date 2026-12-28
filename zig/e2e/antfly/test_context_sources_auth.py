@@ -6817,6 +6817,62 @@ def test_retrieval_rechecks_grant_before_retry_and_fallback(
             thread.join(timeout=5)
 
 
+def _check_lineage_jobs(ingress):
+    """Job bounds and cursors cover a range even when a single row is visible."""
+    admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+    reader = "job_reader"
+    _create_user(ingress, reader, [("people", "read"), ("orgs", "read")])
+    marker = "private-maintenance-bound"
+    queued = []
+    for path, field in (
+        ("artifacts/brief/reprocess-jobs", "from_key"),
+        ("repair/jobs", "cursor"),
+    ):
+        url = f"{ingress.url}/tables/people/{path}"
+        response = requests.post(
+            url, json={"advance": False, field: marker}, auth=admin, timeout=30
+        )
+        assert response.status_code == 202
+        job = response.json()
+        assert job["phase"] == "queued" and job[field] == marker
+        assert "owner_table_id" not in job
+        queued.append((f"{url}/{job['job_id']}", field))
+
+    def check(user, phase=None):
+        for url, field in queued:
+            response = requests.get(url, auth=(user, user), timeout=30)
+            if phase is None:
+                assert response.status_code == 404
+                for private in (marker, '"job_id"', '"phase"', '"remaining_failures"'):
+                    assert private not in response.text
+            else:
+                assert response.status_code == 200
+                job = response.json()
+                assert job["phase"] == phase and job[field] == marker
+                assert "owner_table_id" not in job
+
+    check(reader, "queued")
+    check("observer")  # Has both grants, but sees only one destination tenant.
+    check("people_only")  # Has no grant on the producer.
+    permissions = f"/auth/v1/users/{reader}/permissions"
+    removed = ingress.request_raw(
+        "DELETE", permissions + "?resource=orgs&resourceType=table"
+    )
+    assert removed.status_code == 204
+    check(reader)
+    for url, _ in queued:
+        cancelled = requests.post(url + "/cancel", json={}, auth=admin, timeout=30)
+        assert cancelled.status_code == 200
+        assert cancelled.json()["phase"] == "cancelled"
+        assert "owner_table_id" not in cancelled.json()
+    check(reader)
+    ingress.post(
+        permissions,
+        {"resource": "orgs", "resource_type": "table", "type": "read"},
+    )
+    check(reader, "cancelled")
+
+
 def _check_lineage_manifests(ingress, *, moved, statement):
     """Exercise both manifest views on the listener serving the row policy."""
     subject = ingress.url + "/tables/people/documents/person"
@@ -6967,6 +7023,7 @@ def test_lineage_wait_loses_admission(
     assert fresh.status_code == 200 and source in fresh.text, fresh.text
     if moved:
         _check_lineage_manifests(ingress, moved=False, statement=initial)
+        _check_lineage_jobs(ingress)
     started = threading.Event()
     resume = threading.Event()
     reply = echo_generator.reply

@@ -15023,14 +15023,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             defer result.deinit();
             if (result.value.observe_invocation) |pending| {
                 if (probe != null or replay.selective()) return error.InvalidBatchRequest;
-                return .{ .handled = true, .accepted_sequence = try self.awaitInvocationReplay(alloc, group_id, table_name, replay.artifact_name, pending) };
+                return .{ .handled = true, .accepted_sequence = try self.awaitInvocationReplay(alloc, group_id, table_name, replay.artifact_name, replay.owner_table_id, pending) };
             }
             if (probe == null and result.value.observe_extraction != null) {
-                probe = try std.json.Stringify.valueAlloc(alloc, table_writes.StorageKernelArtifactDocumentRequest{
-                    .doc_key = replay.doc_key,
-                    .artifact_name = replay.artifact_name,
-                    .observe_extraction = result.value.observe_extraction,
-                }, .{});
+                probe = try std.json.Stringify.valueAlloc(alloc, replay.extractionProbe(result.value.observe_extraction.?), .{});
             } else if (result.value.handled or (probe == null and !result.value.retry_admission)) {
                 return .{ .handled = result.value.handled, .accepted_sequence = result.value.accepted_sequence };
             }
@@ -15049,21 +15045,18 @@ pub const ProvisionedKernelOwnerSource = struct {
         group_id: u64,
         table_name: []const u8,
         artifact_name: []const u8,
+        owner_table_id: ?u64,
         probe: table_writes.StorageKernelArtifactRangeRequest.ReplayProbe,
     ) !u64 {
-        const body = try std.json.Stringify.valueAlloc(alloc, table_writes.StorageKernelArtifactRangeRequest{
-            .artifact_name = artifact_name,
-            .request = .{},
-            .observe_invocation = probe,
-        }, .{});
+        const body = try table_writes.encodeStorageKernelArtifactInvocationProbe(alloc, artifact_name, owner_table_id, probe);
         defer alloc.free(body);
         const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
         var delay: u64 = std.time.ns_per_ms;
         while (platform_time.monotonicNs() < deadline) {
             {
-                var response = self.executeArtifactOperation(group_id, table_name, .reprocess_document_range, body, null, null, false) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => return error.RaftBatchWriteOutcomeUnknown,
+                var response = self.executeArtifactOperation(group_id, table_name, .reprocess_document_range, body, null, null, false) catch |err| {
+                    if (err == error.OutOfMemory or (owner_table_id != null and err == error.DocIdentityNamespaceMismatch)) return err;
+                    return error.RaftBatchWriteOutcomeUnknown;
                 };
                 defer response.deinit();
                 const index = try table_writes.parseStorageKernelSequenceResponse(alloc, response.bytes());
@@ -15115,7 +15108,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (envelope.value.observe_invocation) |probe| {
             if ((request.model_binding == null and request.selection != .all) or page.reprocessed == 0 or page.failed != page.failures.len or
                 page.scanned != page.skipped + page.failed + page.reprocessed) return error.InvalidBatchRequest;
-            _ = try self.awaitInvocationReplay(alloc, group_id, table_name, artifact_name, probe);
+            _ = try self.awaitInvocationReplay(alloc, group_id, table_name, artifact_name, request.owner_table_id, probe);
             return try table_writes.cloneArtifactReprocessPage(alloc, page);
         }
         const targets = envelope.value.model_targets;
@@ -15140,6 +15133,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const review_mask = if (request.selection == .needs_review) db_types.ReviewReason.mask(request.reasons) else null;
         for (envelope.value.extraction_keys, 0..) |key, index| {
             const accepted = self.replayArtifactDocument(alloc, group_id, table_name, &.{
+                .owner_table_id = request.owner_table_id,
                 .doc_key = key,
                 .artifact_name = artifact_name,
                 .only_incomplete = request.selection == .incomplete,
@@ -15152,6 +15146,9 @@ pub const ProvisionedKernelOwnerSource = struct {
                 } else null,
             }) catch |err| {
                 if (err == error.OutOfMemory) return err;
+                // Never checkpoint a detached page as a successful pass
+                // with individual document failures.
+                if (request.owner_table_id != null and err == error.DocIdentityNamespaceMismatch) return error.NotFound;
                 try appendReplayFailure(alloc, &failures, key, if (err == error.ArtifactReplayNotSubmitted) "ArtifactPublicationPending" else @errorName(err));
                 continue;
             };

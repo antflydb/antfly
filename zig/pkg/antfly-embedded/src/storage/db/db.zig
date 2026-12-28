@@ -16897,6 +16897,7 @@ pub const DB = struct {
     }
 
     fn submitExtractionReplayInternal(self: *DB, alloc: Allocator, replay: *const types.DocumentArtifactReplayRequest, repair: ?*const ManagedExtractionRepair) !?[32]u8 {
+        try types.requireArtifactTableOwner(replay.owner_table_id, self.core.identity_namespace.table_id);
         const scope = try replay.selection();
         const document = replay.doc_key;
         const requested = replay.artifact_name;
@@ -24584,7 +24585,7 @@ pub const DB = struct {
         try checkArtifactRepairCancelled(options);
         // A group may have changed owners between route selection and
         // opening the writer, including on a forwarded or resumed repair.
-        if (req.owner_table_id) |owner| if (owner != self.core.identity_namespace.table_id) return error.NotFound;
+        try types.requireArtifactTableOwner(req.owner_table_id, self.core.identity_namespace.table_id);
         if (req.observe_index_repair) return self.observeIndexRepair(alloc, req, options);
         if (req.target == .index) return try self.repairIndexIssuesWithRequest(
             alloc,
@@ -27355,6 +27356,7 @@ pub const DB = struct {
         deferred: ?*DeferredReplays,
     ) !types.DocumentArtifactTableReprocessResult {
         if (comptime storage_engine.enabled) return storage_engine.call("reprocessArtifactPage", .{ self, alloc, requested_name, req, deferred });
+        try types.requireArtifactTableOwner(req.owner_table_id, self.core.identity_namespace.table_id);
         if (req.exact and (req.from_key.len == 0 or !std.mem.eql(u8, req.from_key, req.to_key) or req.resume_from_key or req.shard_cursors.len != 0 or req.limit != 1 or @import("../../privacy/document.zig").isArtifactName(requested_name))) return error.InvalidArgument;
         // Reject invalid previews before dispatching any catalog activation.
         if (req.selection != .all and @import("../../privacy/document.zig").isArtifactName(requested_name)) return error.InvalidArgument;

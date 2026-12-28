@@ -2392,9 +2392,16 @@ pub const ModelRotation = struct {
 
 pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, preview_review, page_digests, previous_model };
 
+/// Recheck the job binding against the acquired physical writer. A lease
+/// can be released between a scan, an extraction and its observation.
+pub fn requireArtifactTableOwner(owner_table_id: ?u64, physical_table_id: u64) error{NotFound}!void {
+    if (owner_table_id) |owner| if (owner != physical_table_id) return error.NotFound;
+}
+
 /// Owner request for one selected document. Model replay crosses a
 /// lease boundary, so its binding and scan witness travel together.
 pub const DocumentArtifactReplayRequest = struct {
+    owner_table_id: ?u64 = null,
     observe_extraction: ?[32]u8 = null,
     only_incomplete: bool = false,
     review_mask: ?u8 = null,
@@ -2426,12 +2433,25 @@ pub const DocumentArtifactReplayRequest = struct {
         return if (self.only_incomplete) .incomplete else .all;
     }
 
-    // Older owners parse strictly. Leave ordinary requests and observations
-    // byte-compatible and require an upgraded owner only for model replay.
+    pub fn extractionProbe(self: *const @This(), digest: [32]u8) @This() {
+        return .{
+            .owner_table_id = self.owner_table_id,
+            .doc_key = self.doc_key,
+            .artifact_name = self.artifact_name,
+            .observe_extraction = digest,
+        };
+    }
+
+    // Older owners parse strictly. Only bound jobs and model replay
+    // require the additional fields on the owner wire.
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
         inline for (comptime std.meta.fieldNames(@This())) |name| {
-            if (self.model != null or !std.mem.eql(u8, name, "model")) {
+            const emit = if (comptime std.mem.eql(u8, name, "owner_table_id"))
+                self.owner_table_id != null
+            else
+                self.model != null or !std.mem.eql(u8, name, "model");
+            if (emit) {
                 try writer.objectField(name);
                 try writer.write(@field(self, name));
             }
@@ -2442,8 +2462,8 @@ pub const DocumentArtifactReplayRequest = struct {
 
 pub const DocumentArtifactTableReprocessRequest = struct {
     model_binding: ?ModelRotation.Binding = null,
-    /// The coordinator must select every group from the job's original
-    /// table. Group requests already address the selected physical owner.
+    /// Private job binding. Each group must still serve this physical
+    /// table when the page or a later replay observation reaches it.
     owner_table_id: ?u64 = null,
     /// Coordinator only. A job can persist unadmitted shards for another pass.
     defer_unassigned: bool = false,
@@ -2460,14 +2480,23 @@ pub const DocumentArtifactTableReprocessRequest = struct {
     /// even when empty. Keep the identifier in one place on the owner wire.
     resume_from_key: bool = false,
 
+    fn emitField(self: *const @This(), comptime name: []const u8) bool {
+        if (std.mem.eql(u8, name, "owner_table_id")) return self.owner_table_id != null;
+        if (std.mem.eql(u8, name, "model_binding")) return self.model_binding != null;
+        if (std.mem.eql(u8, name, "exact")) return self.exact;
+        if (std.mem.eql(u8, name, "resume_from_key")) return self.resume_from_key;
+        if (std.mem.eql(u8, name, "selection")) return self.selection != .all;
+        if (std.mem.eql(u8, name, "reasons")) return self.reasons.len != 0;
+        return true;
+    }
+
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
         // Preserve the legacy initial-request envelope. Only actual resumes
         // add the marker; an empty cursor remains distinct from an open bound.
         inline for (comptime std.meta.fieldNames(@This())) |name| {
-            if (comptime std.mem.eql(u8, name, "defer_unassigned") or std.mem.eql(u8, name, "owner_table_id")) continue;
-            const emit = if (comptime std.mem.eql(u8, name, "model_binding")) self.model_binding != null else if (comptime std.mem.eql(u8, name, "exact")) self.exact else if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else if (comptime std.mem.eql(u8, name, "reasons")) self.reasons.len != 0 else true;
-            if (emit) {
+            if (comptime std.mem.eql(u8, name, "defer_unassigned")) continue;
+            if (self.emitField(name)) {
                 try writer.objectField(name);
                 try writer.write(@field(self, name));
             }
