@@ -754,6 +754,7 @@ pub const testing = if (@import("builtin").is_test) struct {
             reporters[0].reporter += 1;
             row.* = try StoredBallot.encode(scratch, collect.collect.ballot, reporters);
             try t.expectError(error.CheckpointActivationChanged, txn.propose(auth, collect));
+            try t.expectError(error.CheckpointActivationChanged, txn.propose(auth, query));
             row.* = original;
             try t.expectEqual(@as(usize, 0), (try txn.propose(auth, collect)).changes.items.len);
         }
