@@ -1250,7 +1250,7 @@ pub const AdminSource = struct {
         return requestTableMergeOnService(svc, alloc, table_name, req);
     }
 
-    // Split admission acknowledges the durable proposal. Status reads observe apply.
+    // A split is accepted once metadata records the attempt. Copy and cutover run asynchronously.
     fn requestTableSplitOnService(
         svc: anytype,
         alloc: std.mem.Allocator,
@@ -1259,11 +1259,14 @@ pub const AdminSource = struct {
     ) !void {
         var snapshot = try svc.adminSnapshot();
         defer svc.freeAdminSnapshot(&snapshot);
-        const intent = (try prepareSplitIntent(&snapshot, table_name, req)) orelse return;
-
-        var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
-        defer workflow.deinit();
-        _ = try workflow.requestSplit(svc, intent);
+        var intent = (try prepareSplitIntent(&snapshot, table_name, req)) orelse return;
+        const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
+        const source = for (snapshot.ranges) |range| {
+            if (range.table_id == intent.table_id and range.group_id == intent.source_group_id) break range;
+        } else return error.RangeNotFound;
+        intent.attempt_epoch = std.math.add(u64, source.split_attempt_epoch, 1) catch return error.SplitAttemptEpochExhausted;
+        const reservation = RequestedSplit{ .basis = .{ .table = table.*, .source = source }, .intent = intent };
+        try reservation.submit(svc, alloc, RequestedSplit.propose);
     }
 
     fn requestTableMergeOnService(
@@ -5072,6 +5075,58 @@ pub fn prepareSplitIntentWithPolicy(
     };
 }
 
+const RequestedSplit = struct {
+    basis: metadata_table_workflow.TableWorkflow.SplitBasis,
+    intent: metadata_table_manager.SplitIntent,
+
+    fn propose(self: RequestedSplit, svc: anytype, alloc: std.mem.Allocator) !void {
+        var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
+        defer workflow.deinit();
+        _ = try workflow.requestSplitWithBasis(svc, self.intent, self.basis);
+    }
+
+    // A stale CAS can apply successfully without reserving a split. Only
+    // recapture after a completed receipt and an unchanged durable source.
+    // A missing plan also leaves the source unchanged. Never replay a lost
+    // response, an unavailable observation, or a consumed attempt.
+    fn submit(self: RequestedSplit, svc: anytype, alloc: std.mem.Allocator, comptime apply: anytype) !void {
+        for (0..2) |_| {
+            try apply(self, svc, alloc);
+            const installed = self.confirm(svc, alloc) catch return error.MetadataMutationOutcomeUnknown;
+            if (installed) return;
+        }
+        return error.MetadataMutationNotApplied;
+    }
+
+    fn confirm(self: RequestedSplit, svc: anytype, alloc: std.mem.Allocator) !bool {
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        const group = svc.metadata_group_id;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const requested = self.intent;
+        const source = try store.getRange(a, group, requested.source_group_id) orelse return error.RangeNotFound;
+        if (metadata_table_manager.rangeRecordsEqual(source, self.basis.source)) {
+            const table = try store.getTable(a, group, requested.table_id) orelse return error.TableNotFound;
+            if (!metadata_table_manager.tableDefinitionsEqual(table, self.basis.table) or
+                try store.getRange(a, group, requested.destination_group_id) != null)
+                return error.ConflictingSplitTransition;
+            return false;
+        }
+        // Admission writes the transition and increments the epoch in one
+        // transaction. The phase may already be past prepare on observation.
+        if (source.table_id != requested.table_id or source.split_attempt_epoch != requested.attempt_epoch)
+            return error.ConflictingSplitTransition;
+        const records = try store.listSplitTransitions(a, group);
+        const row = findSplitById(records, requested.transition_id) orelse return error.MissingSplitTransition;
+        if (row.table_contract.table_id != requested.table_id or row.attempt_epoch != requested.attempt_epoch or
+            row.phase == .rolling_back or row.phase == .rolled_back or row.rollback_reason != null or
+            !splitRequestMatches(row, requested.transition_id, requested.source_group_id, requested.destination_group_id, requested.split_key))
+            return error.ConflictingSplitTransition;
+        return true;
+    }
+};
+
 fn splitRequestMatches(
     record: metadata_transition_state.SplitTransitionRecord,
     transition_id: u64,
@@ -8729,6 +8784,67 @@ test "metadata merge validation handles rolling mixed-version doc identity statu
         validateMergeDocIdentityCompatibility(&snapshot, 101, 102, false),
     );
     try validateMergeDocIdentityCompatibility(&snapshot, 101, 102, true);
+}
+
+test "metadata split admission recaptures a lost CAS once and never replays an ambiguous outcome" {
+    const requested = RequestedSplit{
+        .basis = .{
+            .table = .{ .name = "docs", .table_id = 10 },
+            .source = .{ .group_id = 101, .table_id = 10, .start_key = "", .split_attempt_epoch = 8 },
+        },
+        .intent = .{ .transition_id = 77, .table_id = 10, .source_group_id = 101, .destination_group_id = 102, .attempt_epoch = 9, .split_key = "m" },
+    };
+    const Fake = struct {
+        metadata_group_id: u64 = 1,
+        mode: enum { lost_once, always_lost, ambiguous, missing_receipt, conflicting, replaced },
+        calls: usize = 0,
+        source: metadata_table_manager.RangeRecord = requested.basis.source,
+        transition: metadata_transition_state.SplitTransitionRecord = .{
+            .transition_id = 77,
+            .source_group_id = 101,
+            .destination_group_id = 102,
+            .attempt_epoch = 9,
+            .split_key = "m",
+            .phase = .bootstrap_peer,
+            .table_contract = .{ .table_id = 10, .table_name = "docs" },
+        },
+
+        fn apply(op: RequestedSplit, self: *@This(), _: std.mem.Allocator) !void {
+            try std.testing.expectEqualDeep(requested.intent, op.intent);
+            self.calls += 1;
+            // The first receipt applies but the placement comparison loses.
+            if (self.mode == .always_lost or (self.mode == .lost_once and self.calls == 1)) return;
+            self.source.split_attempt_epoch = op.intent.attempt_epoch;
+            if (self.mode == .ambiguous) return error.MetadataMutationOutcomeUnknown;
+            if (self.mode == .conflicting) self.transition.split_key = "x";
+        }
+
+        fn projectedStore(self: *@This()) ?*@This() {
+            return if (self.mode == .missing_receipt) null else self;
+        }
+        fn getRange(self: *@This(), _: std.mem.Allocator, _: u64, id: u64) !?metadata_table_manager.RangeRecord {
+            return if (id == self.source.group_id) self.source else null;
+        }
+        fn getTable(_: *@This(), _: std.mem.Allocator, _: u64, _: u64) !?metadata_table_manager.TableRecord {
+            return requested.basis.table;
+        }
+        fn listSplitTransitions(self: *@This(), alloc: std.mem.Allocator, _: u64) ![]const metadata_transition_state.SplitTransitionRecord {
+            if (self.mode == .replaced) return &.{};
+            return try alloc.dupe(metadata_transition_state.SplitTransitionRecord, &.{self.transition});
+        }
+    };
+    const a = std.testing.allocator;
+    var first = Fake{ .mode = .lost_once };
+    try requested.submit(&first, a, Fake.apply);
+    try std.testing.expectEqual(@as(usize, 2), first.calls);
+    var lost = Fake{ .mode = .always_lost };
+    try std.testing.expectError(error.MetadataMutationNotApplied, requested.submit(&lost, a, Fake.apply));
+    try std.testing.expectEqual(@as(usize, 2), lost.calls);
+    inline for (.{ .ambiguous, .missing_receipt, .conflicting, .replaced }) |mode| {
+        var other = Fake{ .mode = mode };
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, requested.submit(&other, a, Fake.apply));
+        try std.testing.expectEqual(@as(usize, 1), other.calls);
+    }
 }
 
 test "metadata split request validation rejects stale doc identity namespace" {

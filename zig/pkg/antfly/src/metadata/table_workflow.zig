@@ -119,15 +119,39 @@ pub const TableWorkflow = struct {
         service: anytype,
         intent: table_manager.SplitIntent,
     ) !control_loop.ReconcileSummary {
+        return self.requestSplitWithBasis(service, intent, null);
+    }
+
+    pub const SplitBasis = struct {
+        table: table_manager.TableRecord,
+        source: table_manager.RangeRecord,
+    };
+
+    pub fn requestSplitWithBasis(
+        self: *TableWorkflow,
+        service: anytype,
+        intent: table_manager.SplitIntent,
+        basis: ?SplitBasis,
+    ) !control_loop.ReconcileSummary {
         try ensureCatalogWorkflowLease(service);
         try ensureReconciliationPlacementReadCut(service);
-        const catalog_locked = lockCatalogMutation(service);
+        var catalog_locked = lockCatalogMutation(service);
         defer unlockCatalogMutation(service, catalog_locked);
         try self.bootstrapDesiredFromCommitted(service);
         var current = try self.loop.stateRef().captureCurrent(service);
         defer current.deinit(self.loop.alloc);
         try validateSplitIntentDocIdentity(current.current, intent);
-        try self.loop.stateRef().tableManager().requestSplit(intent);
+        const manager = self.loop.stateRef().tableManager();
+        if (basis) |expected| {
+            // Recapture placement evidence only. Never advance a caller to a
+            // new source attempt or a different incarnation of the table.
+            const table = manager.tables.get(intent.table_id) orelse return error.TableNotFound;
+            const source = manager.ranges.get(intent.source_group_id) orelse return error.RangeNotFound;
+            if (!table_manager.tableDefinitionsEqual(expected.table, table) or
+                !table_manager.rangeRecordsEqual(expected.source, source)) return error.ConflictingSplitTransition;
+        }
+        try manager.requestSplit(intent);
+        if (basis != null) return self.loop.reconcilePreparedCatalogLockedWithContextAndGate(service, .{}, &catalog_locked);
         return try self.loop.reconcilePreparedCatalogLocked(service);
     }
 
