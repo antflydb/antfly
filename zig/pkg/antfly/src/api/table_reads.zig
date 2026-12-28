@@ -421,6 +421,18 @@ fn checkScanOptionsActive(opts: db_mod.types.ScanOptions) !void {
     if (platform_time.monotonicNs() >= deadline_ns) return error.DeadlineExceeded;
 }
 
+const StatementViews = std.ArrayList(table_read_source.RelationalReadView);
+
+// Both native capabilities fork an existing cut. Register the view before
+// reading proofs so the caller's cleanup owns even a failed proof request.
+fn openStatementView(views: *StatementViews, native: anytype, input: table_read_source.RelationalStatementScan, alloc: std.mem.Allocator, proof_alloc: std.mem.Allocator) ![]const @import("antfly_local_sources").api_range_read_guards.Proof {
+    const view = try native.open(alloc, input.from, input.to, input.opts);
+    views.appendAssumeCapacity(view);
+    if (!input.opts.include_range_proofs) return &.{};
+    try checkScanOptionsActive(input.opts);
+    return view.rangeProofs(proof_alloc);
+}
+
 fn scanRemainingTimeoutMs(opts: db_mod.types.ScanOptions) !?u32 {
     try checkScanOptionsActive(opts);
     const deadline_ns = opts.execution_deadline_ns orelse return null;
@@ -2831,23 +2843,21 @@ pub const BoundTableReadSource = struct {
         fn openWithBudget(ptr: *anyopaque, alloc: std.mem.Allocator, input: table_read_source.RelationalStatementScan, join_budget: table_router.RouteBudget) !table_read_source.RelationalReadView {
             var scan_input = input;
             scan_input.opts.include_range_proofs = false;
-            const result = try openCaptured(ptr, alloc, scan_input, false, join_budget);
+            const result = try openCaptured(ptr, alloc, scan_input, join_budget);
             alloc.free(result.owner_proofs);
             return result.view;
         }
 
         fn openGuarded(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").api_table_read_source.RelationalStatementScan) !@import("antfly_local_sources").api_table_read_source.RelationalStatementSnapshot.GuardedRead {
             if (!input.opts.include_range_proofs) return error.SqlRangeTrackingRequired;
-            return openCaptured(ptr, alloc, input, true, .{});
+            return openCaptured(ptr, alloc, input, .{});
         }
 
-        fn openCaptured(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").api_table_read_source.RelationalStatementScan, require_proofs: bool, join_budget: table_router.RouteBudget) !@import("antfly_local_sources").api_table_read_source.RelationalStatementSnapshot.GuardedRead {
+        fn openCaptured(ptr: *anyopaque, alloc: std.mem.Allocator, input: table_read_source.RelationalStatementScan, join_budget: table_router.RouteBudget) !table_read_source.RelationalStatementSnapshot.GuardedRead {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (!std.mem.eql(u8, input.table, self.table)) return error.SqlStatementSnapshotRequired;
             const row_query = input.opts.relational_query orelse return error.SqlStatementSnapshotRequired;
             if (row_query.schema_version != self.schema_version or row_query.index != null or row_query.auto_index) return error.SqlStatementSnapshotRequired;
-            const View = @import("antfly_local_sources").api_table_read_source.RelationalReadView;
-            const OwnerProof = @import("antfly_local_sources").api_range_read_guards.OwnerRangeProof;
             var selection: [256]usize = undefined;
             var selected_count = self.snapshots.len;
             if (input.from.len != 0 or input.to.len != 0) {
@@ -2864,39 +2874,29 @@ pub const BoundTableReadSource = struct {
             } else {
                 for (0..selected_count) |index| selection[index] = index;
             }
-            const views = try alloc.alloc(View, selected_count);
-            defer alloc.free(views);
-            var opened: usize = 0;
+            var views = try StatementViews.initCapacity(alloc, selected_count);
+            defer views.deinit(alloc);
             errdefer {
                 var cleanup = CursorCleanup{};
-                cleanup.collectViews(views[0..opened]);
+                cleanup.collectViews(views.items);
                 cleanup.finishLeases(join_budget.clock.deadline_ns, join_budget.cancellation);
             }
-            const proofs = try alloc.alloc(OwnerProof, if (require_proofs) selected_count else 0);
+            const proofs = try alloc.alloc(table_read_source.RelationalStatementRead.OwnerRangeProof, if (input.opts.include_range_proofs) selected_count else 0);
             errdefer alloc.free(proofs);
             var proven: usize = 0;
             errdefer for (proofs[0..proven]) |owner| alloc.free(owner.proofs);
-            for (selection[0..selected_count], views) |index, *view| {
-                const snapshot = self.snapshots[index];
+            for (selection[0..selected_count]) |index| {
                 try checkScanOptionsActive(input.opts);
-                view.* = try snapshot.open(alloc, input.from, input.to, input.opts);
-                opened += 1;
-                if (!require_proofs) continue;
-                try checkScanOptionsActive(input.opts);
-                const native_proofs = try view.rangeProofs(alloc);
-                if (native_proofs.len == 0) {
-                    alloc.free(native_proofs);
-                    return error.SqlRangeTrackingRequired;
-                }
+                const native_proofs = try openStatementView(&views, self.snapshots[index], input, alloc, alloc);
+                if (!input.opts.include_range_proofs) continue;
                 proofs[proven] = .{ .fence = self.prepared.fenceAt(index, null, null), .proofs = native_proofs };
                 proven += 1;
+                if (native_proofs.len == 0) return error.SqlRangeTrackingRequired;
             }
             // The last native open or proof can finish after cancellation.
             // Retain cleanup ownership until every participant is ready.
             try checkScanOptionsActive(input.opts);
-            const combined = try CursorCleanup.combineWithBudget(alloc, views, true, join_budget);
-            opened = 0;
-            return .{ .view = combined, .owner_proofs = proofs };
+            return .{ .view = try CursorCleanup.combineWithBudget(alloc, views.items, true, join_budget), .owner_proofs = proofs };
         }
 
         fn close(ptr: *anyopaque) void {
@@ -5409,8 +5409,7 @@ pub const ProvisionedTableReadSource = struct {
     }
 
     fn finishRelationalStatement(self: *ProvisionedTableReadSource, alloc: std.mem.Allocator, scans: []const @import("antfly_local_sources").api_table_read_source.RelationalStatementScan, consistency: raft_mod.ReadConsistency, retained: *RetainedStatementRead) !@import("antfly_local_sources").api_table_read_source.RelationalStatementRead {
-        const View = @import("antfly_local_sources").api_table_read_source.RelationalReadView;
-        const Fence = @import("antfly_local_sources").api_table_read_source.StatementReadFence;
+        const Fence = table_read_source.StatementReadFence;
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
         const temporary = scratch.allocator();
@@ -5519,27 +5518,19 @@ pub const ProvisionedTableReadSource = struct {
             cleanup.finish();
             wait_budget.sleepNs(std.time.ns_per_ms) catch |err| return if (capture_read_unavailable and err == error.CatalogRoutingSnapshotTimeout) error.SqlStatementReadUnavailable else err;
         }
-        const proof_lists = try retained.proof_arena.allocator().alloc([]const table_read_source.RelationalStatementRead.OwnerRangeProof, scans.len);
-        @memset(proof_lists, &.{});
-        retained.proofs = proof_lists;
+        const proof_alloc = retained.proof_arena.allocator();
+        const proof_lists = try proof_alloc.alloc([]const table_read_source.RelationalStatementRead.OwnerRangeProof, scans.len);
         for (scans, mapping, 0..) |input, owner_indices, scan_index| {
-            const views = try temporary.alloc(View, owner_indices.len);
-            var opened: usize = 0;
-            errdefer cleanup.collectViews(views[0..opened]);
-            const proof_groups = if (input.opts.include_range_proofs) try retained.proof_arena.allocator().alloc(table_read_source.RelationalStatementRead.OwnerRangeProof, owner_indices.len) else null;
-            for (owner_indices, views, 0..) |index, *view, owner_index| {
+            var views = try StatementViews.initCapacity(temporary, owner_indices.len);
+            errdefer cleanup.collectViews(views.items);
+            const proof_groups = try proof_alloc.alloc(table_read_source.RelationalStatementRead.OwnerRangeProof, if (input.opts.include_range_proofs) owner_indices.len else 0);
+            for (owner_indices, 0..) |index, owner_index| {
                 try wait_budget.checkpoint();
                 if (input.opts.cancellation) |token| try token.check();
-                view.* = try fences[index].open(alloc, input.from, input.to, input.opts);
-                opened += 1;
-                if (proof_groups) |groups| {
-                    const native_proofs = try view.rangeProofs(temporary);
-                    const proofs = try retained.proof_arena.allocator().alloc(@import("antfly_local_sources").api_range_read_guards.Proof, native_proofs.len);
-                    for (native_proofs, proofs) |native_proof, *proof| proof.* = native_proof;
-                    groups[owner_index] = .{ .fence = retained.prepared[scan_index].fenceAt(owner_index, null, null), .proofs = proofs };
-                }
+                const proofs = try openStatementView(&views, fences[index], input, alloc, proof_alloc);
+                if (input.opts.include_range_proofs) proof_groups[owner_index] = .{ .fence = retained.prepared[scan_index].fenceAt(owner_index, null, null), .proofs = proofs };
             }
-            if (proof_groups) |groups| proof_lists[scan_index] = groups;
+            proof_lists[scan_index] = proof_groups;
             var parsed: ?std.json.Parsed(db_mod.types.RelationalRowQuery) = null;
             defer if (parsed) |*owned| owned.deinit();
             const row_query = input.opts.relational_query orelse blk: {
@@ -5553,7 +5544,7 @@ pub const ProvisionedTableReadSource = struct {
                     lower.values.len == 0 or lower.values.len != upper.values.len) return error.UnsupportedSqlExecution;
                 const tracking = @import("antfly_local_sources").storage_range_protection;
                 var span: ?tracking.IndexSpan = null;
-                for (proof_groups orelse return error.UnsupportedSqlExecution) |owner| {
+                for (proof_groups) |owner| {
                     if (owner.proofs.len != 1) return error.UnsupportedSqlExecution;
                     tracking.validateProof(owner.proofs[0]) catch return error.InvalidRetainedReadResponse;
                     const owner_span = owner.proofs[0].index orelse return error.UnsupportedSqlExecution;
@@ -5563,11 +5554,13 @@ pub const ProvisionedTableReadSource = struct {
                 }
                 if (span == null) return error.UnsupportedSqlExecution;
             }
-            retained.views[scan_index] = try CursorCleanup.combine(alloc, views, row_query.index == null and !row_query.auto_index and row_query.text_filter == null);
-            opened = 0;
+            try wait_budget.checkpoint();
+            if (input.opts.cancellation) |token| try token.check();
+            retained.views[scan_index] = try CursorCleanup.combine(alloc, views.items, row_query.index == null and !row_query.auto_index and row_query.text_filter == null);
             retained.view_count += 1;
         }
         for (fences) |fence| fence.validate() catch |err| return if (err == error.ReadUnavailable) error.SqlStatementReadUnavailable else err;
+        retained.proofs = proof_lists;
         return .{ .ptr = retained, .views = retained.views, .vtable = &.{ .close = RetainedStatementRead.close, .range_proofs = RetainedStatementRead.rangeProofs } };
     }
 
@@ -23674,9 +23667,10 @@ fn consumerTests() type {
                         return error.ReadUnavailable;
                     }
                 }
-                fn open(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: db_mod.types.ScanOptions) !View {
+                fn open(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, opts: db_mod.types.ScanOptions) !View {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     try validate(ptr);
+                    if (self.expected_execution_deadline) |deadline| try std.testing.expectEqual(@as(?u64, deadline), opts.execution_deadline_ns);
                     self.opens += 1;
                     self.opens_since_capture += 1;
                     return .{ .ptr = self, .vtable = &.{ .next = next, .close = close, .range_proofs = proofs } };
