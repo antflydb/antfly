@@ -2469,6 +2469,23 @@ pub const AuthenticatedIdentity = struct {
         return oauthPolicyCurrent(self.oauth_policy);
     }
 
+    /// Only the request that authenticated this local password may borrow
+    /// the admission. Password rotation, role changes and account recreation
+    /// all invalidate it under the manager's mutation lock.
+    pub fn basicAdmissionCurrent(self: *const AuthenticatedIdentity, server: *const ApiHttpServer) !bool {
+        const manager = self.live_user_manager orelse return false;
+        if (manager != server.cfg.user_manager or !server.cfg.auth_enabled or
+            self.oauth_policy != null or self.gateway_policy != null or self.is_internal_service or
+            !std.mem.startsWith(u8, self.credential_principal, "basic:")) return false;
+        const revision = self.admitted_authorization_revision orelse return false;
+        const instance = self.user_instance_id orelse return false;
+        manager.confirmReadRevision(revision, self.username, instance, self.credential_principal) catch |err| switch (err) {
+            error.Forbidden => return false,
+            else => return err,
+        };
+        return true;
+    }
+
     fn oauthPolicyCurrent(policy: ?OAuthPolicy) bool {
         const o = policy orelse return true;
         // A managed read may wait for Raft. Check the local policy and

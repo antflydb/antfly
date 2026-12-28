@@ -27624,6 +27624,38 @@ test "httpx source legacy inventory refuses missing and invalid authority in leg
     }
 }
 
+test "httpx changefeed enrollment checks the original password admission against live authority" {
+    const a = std.testing.allocator;
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var user = try auth.manager.createUser("feed-reader", "original", &.{});
+    defer user.deinit(a);
+    const basic = try encodeBasicAuthorization(a, "feed-reader", "original");
+    defer a.free(basic);
+    var source = AuthStatusSource{};
+    var server = ApiHttpServer.init(a, .{ .auth_enabled = true, .user_manager = &auth.manager }, source.iface(), null, null);
+    defer server.deinit();
+    var admitted = try server.authenticateRequest(.{ .authorization = basic });
+    defer admitted.deinit(a);
+    try std.testing.expect(try admitted.basicAdmissionCurrent(&server));
+    try auth.manager.updatePassword("feed-reader", "rotated");
+    try std.testing.expect(!try admitted.basicAdmissionCurrent(&server));
+    try std.testing.expectError(error.InvalidPassword, server.authenticateRequest(.{ .authorization = basic }));
+    try auth.manager.deleteUser("feed-reader");
+    var recreated = try auth.manager.createUser("feed-reader", "original", &.{});
+    defer recreated.deinit(a);
+    var fresh = try server.authenticateRequest(.{ .authorization = basic });
+    defer fresh.deinit(a);
+    try std.testing.expect(try fresh.basicAdmissionCurrent(&server));
+    try std.testing.expect(!try admitted.basicAdmissionCurrent(&server));
+    // Even a matching revision cannot identify the former account.
+    admitted.admitted_authorization_revision = fresh.admitted_authorization_revision;
+    try std.testing.expect(!try admitted.basicAdmissionCurrent(&server));
+}
+
 test "httpx changefeed create requires an idempotency key and authenticated credential" {
     const a = std.testing.allocator;
     var source = AuthStatusSource{};

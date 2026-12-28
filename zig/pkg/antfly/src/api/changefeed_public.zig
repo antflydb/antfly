@@ -288,12 +288,26 @@ const Policy = struct {
     api: *http.ApiHttpServer,
     credential: http.AuthenticatedRequest,
     tables: []const TableAccess = &.{},
+    // Borrowed only by the synchronous enrollment that verified the
+    // credential. Never retained by a feed or across HTTP requests.
+    admission: ?*const http.AuthenticatedIdentity = null,
 
     pub fn authorize(self: *Policy, state: control.State, request: Context) !void {
         try request.ensureActive();
         const definition = state.definition orelse return error.Forbidden;
+        if (self.admission) |user| {
+            if (try user.basicAdmissionCurrent(self.api)) {
+                try self.checkPolicy(user.*, definition, request);
+                if (!try user.basicAdmissionCurrent(self.api)) return error.Forbidden;
+                return;
+            }
+        }
         var identity = try authenticate(self.api, self.credential);
         defer identity.deinit(self.api.alloc);
+        return self.checkPolicy(identity, definition, request);
+    }
+
+    fn checkPolicy(self: *Policy, identity: http.AuthenticatedIdentity, definition: control.Definition, request: Context) !void {
         try requireOwner(identity, definition);
         if (definition.tables.len != self.tables.len) return error.ChangefeedResynchronizationRequired;
         for (definition.tables, self.tables) |table, access| {
@@ -1626,7 +1640,7 @@ pub fn create(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedRequ
     const id: control.Id = control.hash(.{ .domain = "antfly:public-changefeed-create:v1", .owner = caller, .key = key })[0..16].*;
     var client: config.Client = .{ .port = meta };
     var policy: RootPolicy(Policy) = .{
-        .access = .{ .api = api, .credential = credential, .tables = access },
+        .access = .{ .api = api, .credential = credential, .tables = access, .admission = &identity },
         .io = api.inferenceIo(),
         .source = source,
         .allocator = a,
