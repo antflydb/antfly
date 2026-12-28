@@ -817,6 +817,16 @@ an empty intersection. Once they resolve, a fully covered batch can
 be read without waiting for another heartbeat. Untouched ranges still
 advance through ordered idle closes.
 
+A commit notification can race delivery to other participants. For an
+exact target T, a range with an assignment above its closed floor and
+at or below T may still be waiting for that decision. Move its first
+visit behind the other ranges in the same bounded dispatch. Retain only
+the original work item, its deadline and detached target. Recheck the
+owner and applied prefix on resumption. If delivery closed through T
+there is nothing to append. Otherwise perform the usual close, including
+after abort. This hint cannot certify a read, spend a conflict retry or
+defer the range twice. Count the reorder separately from proposals.
+
 A displaced observation before proposal can be sampled again after
 releasing all admission state. A receipt that might have reached Raft
 requires decision recovery. A displaced reader releases every acquired

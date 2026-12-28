@@ -520,6 +520,7 @@ pub const CloseSchedule = struct {
         physical_ns: u64,
         decision: ?Time = null,
         sample_last: bool = false,
+        allow_reorder: bool = false,
 
         pub fn through(self: Target, progress: visibility.Progress) !?Time {
             const at = self.decision orelse return progress.idleClose(self.physical_ns);
@@ -531,6 +532,14 @@ pub const CloseSchedule = struct {
             // an unrelated range's clock forward. Retry the same decision
             // rather than proposing distinct partial times on each voter.
             if (@backingInt(at) >> 64 > self.physical_ns) return error.StatementClockBehind;
+            // A participant may have voted without applying the decision
+            // yet. An idle close would race that proposal at the same
+            // prefix. This is only an ordering hint. ABORT can leave the
+            // same last/closed pair, so the range must be visited again.
+            if (self.allow_reorder and !self.sample_last and
+                @backingInt(progress.closed) < @backingInt(progress.last) and
+                @backingInt(progress.last) <= @backingInt(at))
+                return error.StatementCloseAfterSiblings;
             return limit;
         }
     };
@@ -738,6 +747,12 @@ pub const CloseSchedule = struct {
         ready_ns: u64 = 0,
         fallback: ?Target = null,
 
+        pub fn orderedTarget(v: Visit, initial: Target, raised_goal: ?Target) Target {
+            var next = raised_goal orelse initial;
+            next.allow_reorder = v.attempt == 0 and v.fallback == null and initial.decision != null and !initial.sample_last;
+            return next;
+        }
+
         // A preflight failure can precede rangeVisit on a later attempt.
         // Carry the last validated retry target through that failure. The
         // current route and any higher commit are still sampled independently.
@@ -775,6 +790,15 @@ pub const CloseSchedule = struct {
             queue.head = (queue.head + 1) % capacity;
             queue.count -= 1;
             return visit;
+        }
+
+        /// Reorder once within the same work budget. Do not enqueue a
+        /// borrowed higher target, a guard, a delay or a new deadline.
+        pub fn behindSiblings(queue: *Retries, job: Visit, detached: Target) void {
+            std.debug.assert(job.attempt == 0 and job.fallback == null and detached.decision != null);
+            var next = job;
+            next.fallback = detached;
+            queue.append(next);
         }
 
         pub fn busy(queue: *Retries, schedule: *CloseSchedule, job: Visit, goal: ?Target, err: anyerror, now: u64, end: u64) !bool {
@@ -2021,6 +2045,55 @@ fn checkLocalPeriodicTargets(fence: *const Fence, seed: visibility.Progress, mou
     for (0..16) |i| try table.visit(fence, i, mounted, true);
     try std.testing.expectEqual(0, table.closes);
     table.schedule.finish(now);
+
+    // The coordinator commits before the followers. Sweep the exact
+    // decision as soon as it arrives, while three followers still have
+    // only a vote. Their delivery can finish while idle siblings advance.
+    {
+        var dispatch = table;
+        var reorder: CloseSchedule.Retries = .{};
+        const vote = Time.tick(clock + quantum);
+        const at = try vote.next();
+        for (dispatch.owners[0..4]) |*participant| participant.last = vote;
+        dispatch.owners[0].closed = at;
+        dispatch.owners[0].last = at;
+        var encoded: [16]u8 = undefined;
+        std.mem.writeInt(u128, &encoded, @backingInt(at), .big);
+        dispatch.schedule.committed("docs", 1, encoded, clock + quantum);
+        const started = now + quantum;
+        dispatch.start(started, clock + quantum);
+        const exact = dispatch.schedule.target("docs", mounted);
+        try std.testing.expectEqual(@as(?Time, at), exact.decision);
+        try std.testing.expect(!exact.sample_last);
+        for (dispatch.owners, 0..) |owner, i| {
+            const job: CloseSchedule.Visit = .{ .table = "docs", .table_id = 1, .group = i + 1, .catalog_until = started + quantum, .started_ns = started };
+            const target = job.orderedTarget(exact, null);
+            if (i > 0 and i < 4) {
+                try std.testing.expectError(error.StatementCloseAfterSiblings, target.through(owner));
+                reorder.behindSiblings(job, exact);
+            } else {
+                try dispatch.visit(fence, i, mounted, false);
+            }
+        }
+        try std.testing.expectEqual(12, dispatch.closes);
+        try std.testing.expectEqual(3, reorder.count);
+        for (1..4) |i| {
+            const job = reorder.pop();
+            try std.testing.expectEqual(i + 1, job.group);
+            try std.testing.expectEqual(started + quantum, job.catalog_until);
+            try std.testing.expectEqual(started, job.started_ns);
+            try std.testing.expectEqual(0, job.attempt);
+            const next = job.orderedTarget(exact, null);
+            // An abort or delayed delivery leaves the vote behind. It
+            // cannot suppress this ordinary close or cause another yield.
+            try std.testing.expectEqual(@as(?Time, at), try next.through(dispatch.owners[i]));
+            dispatch.owners[i].last = at;
+            dispatch.owners[i].closed = at;
+            try std.testing.expect(try next.through(dispatch.owners[i]) == null);
+        }
+        for (dispatch.owners) |owner| try std.testing.expectEqual(at, owner.closed);
+        dispatch.schedule.finish(started);
+    }
 
     // Only the last owner missed the previous decision. A busy proposal
     // followed by a failed preflight must not advance all sixteen owners.

@@ -10507,6 +10507,7 @@ const StatementStats = struct {
         close_progress_retries,
         close_driver_contention,
         close_driver_retries,
+        close_decision_yields,
         close_deferred_busy,
         close_deferred_clock,
         close_deferred_prefix,
@@ -12540,7 +12541,12 @@ pub const DataServer = struct {
         else
             null;
         defer if (watch) |armed| armed.deinit();
-        self.tryCloseStatementRange(batch, job.table_id, job.table, job.group, job.catalog_until, job.deadline(), route, raised orelse goal, &retry_goal) catch |err| switch (err) {
+        self.tryCloseStatementRange(batch, job.table_id, job.table, job.group, job.catalog_until, job.deadline(), route, job.orderedTarget(goal, raised), &retry_goal) catch |err| switch (err) {
+            error.StatementCloseAfterSiblings => {
+                retries.behindSiblings(job, goal);
+                self.statement_stats.add(.close_decision_yields, 1);
+                return;
+            },
             // Discard the local sample without retrying this
             // proposal on a follower.
             error.NotLeader, error.LeaderTransferInProgress, error.TopologyChanged => {
