@@ -18,7 +18,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"image"
+	"image/color"
 	"image/png"
 	"io"
 	"net/http"
@@ -94,13 +96,34 @@ func TestAdvisorBindsPrivateImageAndRequiresSeparateOptIn(t *testing.T) {
 	}
 	b := &pageVerification{PDF: digest, Artifact: correctedUnits, Page: 27, First: 26}
 	photo := advisorPage{binding: b, digest: write(image.NewGray(image.Rect(0, 0, 32, 16)))}
+	if got, err := (advisorPage{binding: b}).read(nil); err != nil || got != photo.digest {
+		t.Fatal("review digest differs from the full staged file", err)
+	}
 	a := reviewAdvisor{"https://model.invalid/ai/v1/chat/completions", "vision", "advice-only"}
 	calls := 0
 	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		calls++
 		body, _ := io.ReadAll(r.Body)
-		if (calls == 2) != bytes.Contains(body, []byte("data:image/png;base64,")) || bytes.Contains(body, []byte(digest)) || bytes.Contains(body, []byte("UFJJVkFURV9NRVRBREFUQQ")) {
+		_, imageURL, attached := bytes.Cut(body, []byte("data:image/png;base64,"))
+		if (calls > 1) != attached || bytes.Contains(body, []byte(digest)) {
 			t.Fatal("unexpected disclosure")
+		}
+		if attached {
+			encoded, _, _ := bytes.Cut(imageURL, []byte{'"'})
+			raw, err := base64.StdEncoding.DecodeString(string(encoded))
+			if err != nil || bytes.Contains(raw, []byte("PRIVATE_METADATA")) || bytes.Contains(raw, []byte("HIDDEN")) {
+				t.Fatal("non-pixel data in advisor image", err)
+			}
+			img, err := png.Decode(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if calls == 3 && (color.Gray16Model.Convert(img.At(0, 0)) != color.White || color.Gray16Model.Convert(img.At(1, 0)) != color.Black) {
+				t.Fatal("visible colors changed")
+			}
+			if indexed, ok := img.(*image.Paletted); calls == 3 && ok && len(indexed.Palette) != 2 {
+				t.Fatal("retained unused or duplicate palette entries")
+			}
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"Check row"},"finish_reason":"stop"}]}`))}, nil
 	})}
@@ -110,6 +133,15 @@ func TestAdvisorBindsPrivateImageAndRequiresSeparateOptIn(t *testing.T) {
 	}
 	if ask(advisorPage{binding: b}) != nil || ask(photo) != nil {
 		t.Fatal("comparison unavailable")
+	}
+	// Neither unused palette entries nor source metadata are visible.
+	indexed := image.NewPaletted(image.Rect(0, 0, 3, 1), color.Palette{
+		color.Black, color.RGBA{'H', 'I', 'D', 255}, color.RGBA{'D', 'E', 'N', 255}, color.White, color.Black,
+	})
+	indexed.Pix[0], indexed.Pix[2] = 3, 4
+	photo.digest = write(indexed)
+	if err := ask(photo); err != nil {
+		t.Fatal(err)
 	}
 	b.Page = 26
 	if ask(photo) == nil {
@@ -131,7 +163,7 @@ func TestAdvisorBindsPrivateImageAndRequiresSeparateOptIn(t *testing.T) {
 		t.Fatal("hidden color channels")
 	}
 	photo.digest = write(image.NewGray(image.Rect(0, 0, 4097, 1)))
-	if ask(photo) == nil || calls != 2 {
+	if ask(photo) == nil || calls != 3 {
 		t.Fatal("unexpected disclosure", calls)
 	}
 }
