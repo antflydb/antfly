@@ -164,7 +164,7 @@ pub fn place(self: *CudaCompute, len: usize) ?buffer_mod.DeviceBuffer {
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
     const address = planner.place(len, buffer_mod.DeviceBuffer.allocation_alignment) orelse {
-        plan_frame.notePlaceMissed(self);
+        plan_frame.notePlaceMissed(self, len, planner.last_miss);
         return null;
     };
     plan_frame.notePlace(self, len, address);

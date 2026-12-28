@@ -98,6 +98,10 @@ pub const Planner = struct {
     /// would otherwise accumulate one layout per request.
     max_layouts: usize = 64,
     clock: u64 = 0,
+    /// Why the last `place` returned null, for diagnostics.
+    last_miss: Miss = .none,
+
+    pub const Miss = enum { none, not_replaying, past_recording, other_size, unplanned, overlaps_live };
 
     pub fn init(allocator: std.mem.Allocator, slot_alignment: usize) Planner {
         std.debug.assert(std.math.isPowerOfTwo(slot_alignment));
@@ -264,21 +268,27 @@ pub const Planner = struct {
     /// Where a replayed forward's next allocation goes, or null for the
     /// owner to allocate it.
     pub fn place(self: *Planner, len: usize, alignment: usize) ?u64 {
-        if (self.mode != .replaying) return null;
+        if (self.mode != .replaying) {
+            self.last_miss = .not_replaying;
+            return null;
+        }
         const index = self.cursor;
         self.cursor += 1;
         const slot = if (index < self.slots.len) self.slots[index] else {
             self.mismatches += 1;
             self.stats.misses += 1;
+            self.last_miss = .past_recording;
             return null;
         };
         if (slot.bytes != len or slot.alignment != alignment) {
             self.mismatches += 1;
             self.stats.misses += 1;
+            self.last_miss = .other_size;
             return null;
         }
         if (self.placeSlot(slot)) |address| return address;
         self.stats.misses += 1;
+        self.last_miss = if (!slot.planned or slot.offset == unplaced or slot.alignment > self.slot_alignment) .unplanned else .overlaps_live;
         return null;
     }
 
