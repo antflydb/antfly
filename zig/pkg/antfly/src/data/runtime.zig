@@ -366,7 +366,13 @@ const data_raft_local_campaign_max_grace_ns: u64 = 500 * std.time.ns_per_ms;
 const data_raft_forward_response_reserve_ns: u64 = 50 * std.time.ns_per_ms;
 const data_raft_batch_initial_forwards: u8 = antfly.public_api.internal_batch_forwarding.max_forwards;
 const data_raft_protocol_capability_negative_cache_ttl_ns: u64 = std.time.ns_per_s;
-const data_raft_protocol_capability_probe_timeout_ms: u32 = 100;
+fn dataRaftProtocolProbeTimeoutMs(raft_url: []const u8, remaining_ms: u32) u32 {
+    // An activation can be the first request to a newly enrolled peer.
+    // Budget the TLS handshake inside the caller's existing deadline.
+    const cap_ms: u32 = if (std.ascii.startsWithIgnoreCase(raft_url, "https://")) std.time.ms_per_s else 100;
+    return @min(remaining_ms, cap_ms);
+}
+
 const data_raft_metadata_sync_interval_ms: u64 = 250;
 const metadata_bootstrap_retry_base_ms: u64 = 250;
 const metadata_bootstrap_retry_max_ms: u64 = 5 * std.time.ms_per_s;
@@ -31393,7 +31399,7 @@ pub const DataServer = struct {
         );
         const version = client.fetchDataRaftBatchProtocolVersion(
             raft_url,
-            @min(self.dataRaftBatchHttpTimeoutMs(deadline_ns), data_raft_protocol_capability_probe_timeout_ms),
+            dataRaftProtocolProbeTimeoutMs(raft_url, self.dataRaftBatchHttpTimeoutMs(deadline_ns)),
             cancellation,
         ) catch |err| failed: {
             std.log.debug("raft protocol capability unavailable node_id={} err={s}", .{ node_id, @errorName(err) });
@@ -33529,7 +33535,7 @@ pub const DataServer = struct {
                             }
                         }
                         if (raft.host.http_host.server.cfg.raft_directory_transfer and active_protocol_version < protocol.raft_portable_native_snapshot_protocol_version)
-                            return error.UnsupportedRaftBatchProtocolVersion;
+                            return protocol_preflight.admissionFailure(protocol.raft_portable_native_snapshot_protocol_version, required_protocol_version);
                         if (active_protocol_version < minimum_protocol_version) {
                             if (protocol.contextArtifactProtocolVersion(req) != null) return protocol_preflight.admissionFailure(minimum_protocol_version, required_protocol_version);
                             if (minimum_protocol_version == protocol.batch_seed_preparation_protocol_version or minimum_protocol_version == protocol.batch_seed_effects_protocol_version) return protocol_preflight.admissionFailure(minimum_protocol_version, required_protocol_version);
@@ -72329,6 +72335,21 @@ fn consumerTests() type {
             unfrozen = prepare;
             unfrozen.document_version_scheme = .admit_current;
             try std.testing.expectError(error.InvalidBatchRequest, DataServer.raftBatchRequestForActiveProtocol(unfrozen, version.batch_completion_admission_protocol_version, 9999));
+        }
+
+        test "data raft directory protocol preflight budgets cold TLS and requires actual decoder evidence" {
+            const t = std.testing;
+            const floor = @import("../common/data_raft_protocol.zig").raft_portable_native_snapshot_protocol_version;
+            try t.expectEqual(100, dataRaftProtocolProbeTimeoutMs("http://peer", 5000));
+            try t.expectEqual(1000, dataRaftProtocolProbeTimeoutMs("https://peer", 5000));
+            try t.expectEqual(37, dataRaftProtocolProbeTimeoutMs("HTTPS://peer", 37));
+            try t.expectEqual(0, dataRaftProtocolProbeTimeoutMs("https://peer", 0));
+            for ([_]DataRaftBatchProtocolPreflight{ .{}, .{ .failure = .unavailable } }) |unknown| {
+                try t.expectEqual(error.Unavailable, unknown.admissionFailure(floor, floor));
+            }
+            const mixed: DataRaftBatchProtocolPreflight = .{ .failure = .unsupported };
+            try t.expectEqual(error.UnsupportedRaftBatchProtocolVersion, mixed.admissionFailure(floor, floor));
+            try t.expectEqual(error.Unavailable, mixed.admissionFailure(floor, floor + 1));
         }
 
         test "data raft ordered history protocol preflight distinguishes incompatible and unavailable peers" {
