@@ -262,6 +262,9 @@ pub const Model = struct {
     /// forward releases is kept for the next one (`frameScratchMegabytes`,
     /// `enterScratch`).
     frame_scratch: if (build_options.enable_metal) ?@import("ops/metal_compute.zig").MetalCompute.FrameScratchScope else void = if (build_options.enable_metal) null else {},
+    /// The same for the decoder lane's runtime, whose decode forwards
+    /// otherwise wait for fresh private scratch every time.
+    lane_scratch: if (build_options.enable_metal) ?@import("ops/metal_compute.zig").MetalCompute.FrameScratchScope else void = if (build_options.enable_metal) null else {},
     scratch_users: usize = 0,
     scratch_lock: std.atomic.Mutex = .unlocked,
     /// Encoder forwards waiting for the device, under `encode_queue_lock`:
@@ -550,6 +553,7 @@ pub const Model = struct {
         self.convolutions.deinit(&self.compute, self.allocator);
         self.positions.deinit(&self.compute);
         if (self.device_decoder) |*device| device.deinit();
+        if (comptime build_options.enable_metal) if (self.lane_scratch) |scope| scope.deinit();
         if (self.decoder_lane) |lane| closeLane(self.allocator, lane);
         if (comptime build_options.enable_metal) if (self.frame_scratch) |scope| scope.deinit();
         self.backend_owner.deinit(self.backend_allocator, self.compute);
@@ -583,6 +587,9 @@ pub const Model = struct {
         while (!self.scratch_lock.tryLock()) std.atomic.spinLoopHint();
         defer self.scratch_lock.unlock();
         if (self.scratch_users == 0 and self.frame_scratch == null) self.frame_scratch = MetalCompute.beginFrameScratchScope(&self.compute, frameScratchMegabytes());
+        if (self.scratch_users == 0 and self.lane_scratch == null) if (self.decoder_lane) |*lane| {
+            self.lane_scratch = MetalCompute.beginFrameScratchScope(&lane.compute, @min(frameScratchMegabytes(), 256));
+        };
         self.scratch_users += 1;
     }
 
@@ -596,6 +603,8 @@ pub const Model = struct {
         if (self.scratch_users != 0 or frameScratchResident()) return;
         if (self.frame_scratch) |scope| scope.deinit();
         self.frame_scratch = null;
+        if (self.lane_scratch) |scope| scope.deinit();
+        self.lane_scratch = null;
     }
 
     /// The encoder runs through a plan unless `ANTFLY_INFERENCE_PLAN=0`.
