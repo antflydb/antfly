@@ -17667,6 +17667,11 @@ fn searchTextQueryScoped(
             effective_req.limit == 0 or
             effective_req.aggregations_json.len != 0 or
             effective_req.graph_queries.len != 0);
+    // Native member identity and sort values are already on the hits.
+    // Resolve payloads, ancestors and revisions only after the final page
+    // survives visibility, residual filtering, deduplication and ordering.
+    const hydrate_member_page = executor.native_artifact_ids and chunk_backed and !group_chunk_parents and
+        !effective_req.count_only and (effective_req.include_stored or effective_req.hierarchy_include_source or effective_req.hierarchy_include_unit);
     // The grouping pass sees every candidate and computes the visible
     // total. In relevance order it can select the component page before
     // building children and hydrating parents. Ties still need the raw
@@ -17712,6 +17717,11 @@ fn searchTextQueryScoped(
         if (suppress_native_resolved_doc_filter) {
             postprocess_req.resolved_doc_filter = effective_req.resolved_doc_filter;
             postprocess_req.resolved_doc_filter_owned = effective_req.resolved_doc_filter_owned;
+        }
+        if (hydrate_member_page) {
+            postprocess_req.include_stored = false;
+            postprocess_req.hierarchy_include_source = false;
+            postprocess_req.hierarchy_include_unit = false;
         }
         if (page_in_shaper) {
             postprocess_req.offset = paging.offset;
@@ -17960,6 +17970,14 @@ fn searchTextQueryScoped(
                 .total_ns = execute_ns + hits_ns + postprocess_ns,
             });
             out.sort_profile.?.text_ranking_passes = candidate_iterations;
+        }
+        if (hydrate_member_page) {
+            try result_shape.hydrateDirectMemberPage(effective_req, &out, .{
+                .ctx = executor.ctx,
+                .worker_stop = executor.worker_stop,
+                .load_stored = executor.load_stored,
+                .load_many_stored = executor.load_many_stored_values,
+            });
         }
         // A default text index can return primaries and members together.
         // Load only the remaining primary bodies, after selecting the page.
