@@ -1574,7 +1574,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// copy, or the private tensor an unmirrored slot builds from F32 data.
     /// Native dense or quantized bytes may be bound without a copy, so that
     /// binding ends with the request's weight handle.
-    fn providerSlotIdentity(buf: *const Buf, dense_mirror: bool) ?u64 {
+    fn providerSlotIdentity(buf: *const Buf, dense_mirror: bool, mapped_on_provider: bool) ?u64 {
         if (buf.mutable_state) return null;
         if (buf.session_projector_source) return buf.cache_identity;
         if (buf.owned or buf.lazy_entry == null) return null;
@@ -1582,7 +1582,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // accounting (GLiNER, Whisper's prepared schedule) expects them on
         // the request.
         const owns_copy = dense_mirror or (buf.native_dense_bytes == null and buf.quantized_storage == null and
-            buf.runtime_quantized_storage == null and getenvBool("ANTFLY_METAL_PROVIDER_UNMIRRORED_SLOTS"));
+            buf.runtime_quantized_storage == null and getenvBool("ANTFLY_METAL_PROVIDER_UNMIRRORED_SLOTS")) or
+            (mapped_on_provider and buf.native_dense_bytes != null and !buf.native_dense_bytes_owned);
         return if (owns_copy) immutableModelValueIdentity(buf.lazy_entry.?) else null;
     }
     /// The published value identity of an immutable model weight (a lazy
@@ -2092,6 +2093,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     // Keep them separate from heuristic eager slots even for identical weights.
     boundary_linear_slots: std.AutoHashMapUnmanaged(DynamicLinearSlotKey, CachedPreparedSlot) = .empty,
     eager_quant_mirrors_preferred: bool = false,
+    /// Slots over checkpoint-mapped dense weights stay on the shared provider
+    /// across requests (`keepMappedModelSlotsOnProvider`).
+    mapped_model_slots_on_provider: bool = false,
     dynamic_layer_norm_slots: std.AutoHashMapUnmanaged(DynamicLayerNormSlotKey, CachedPreparedSlot) = .empty,
     host_visible_layer_norm_slots: bool = false,
     /// The last segment-attention control translated for the device kernels.
@@ -8098,6 +8102,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         toBuf(weight).streamed_projection = true;
     }
 
+    /// Keep this request's slots over checkpoint-mapped dense weights on the
+    /// shared provider, so the next request reuses them instead of preparing
+    /// and freeing one slot per projection (248 for the Decider: 18 ms of
+    /// teardown per request). Opt-in per model: GLiNER's and Whisper's
+    /// prepared-slot accounting expects their slots on the request.
+    pub fn keepMappedModelSlotsOnProvider(cb: *const ops.ComputeBackend, enabled: bool) void {
+        if (comptime !build_options.enable_metal) return;
+        if (!owns(cb)) return;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        self.mapped_model_slots_on_provider = enabled;
+    }
+
     pub fn ensureDynamicLinearSlot(self: *MetalCompute, weight: CT, bias: CT, in_dim: usize, out_dim: usize) !?usize {
         return self.ensureDynamicLinearSlotForPreparation(weight, bias, in_dim, out_dim, 0, false);
     }
@@ -8143,8 +8159,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // Slots for values that outlive the request stay on the shared
         // provider, so the next request reuses the prepared (and mirrored)
         // weight instead of rebuilding it.
-        const weight_identity = providerSlotIdentity(weight_buf, dense_mirror);
-        const bias_identity: ?u64 = if (bias_buf.canonical_zero_bias) 0 else providerSlotIdentity(bias_buf, dense_mirror);
+        const weight_identity = providerSlotIdentity(weight_buf, dense_mirror, self.mapped_model_slots_on_provider);
+        const bias_identity: ?u64 = if (bias_buf.canonical_zero_bias) 0 else providerSlotIdentity(bias_buf, dense_mirror, self.mapped_model_slots_on_provider);
         const projector_key: ?MetalNativeProvider.ProjectorSlotKey = if (preparation_scope == 0 and self.shared_provider_lease_io != null and
             weight_identity != null and bias_identity != null)
             .{
@@ -43756,6 +43772,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub fn acceptsEmbeddingStage(_: *const ops.ComputeBackend) bool {
         return false;
     }
+    pub fn keepMappedModelSlotsOnProvider(_: *const ops.ComputeBackend, _: bool) void {}
     pub fn embeddingStageLeaseWithCleanup(_: *const ops.ComputeBackend, _: bool, _: @import("../execution/cleanup_context.zig").Context) !void {}
     pub const StageCopyStats = struct { bytes: usize = 0, nanos: u64 = 0 };
     pub fn escapeEmbeddingStageWithCleanup(_: *const ops.ComputeBackend, _: CT, _: ?*const anyopaque, _: @import("../execution/cleanup_context.zig").Context, _: ?*StageCopyStats) !CT {

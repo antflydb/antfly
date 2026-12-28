@@ -8800,6 +8800,9 @@ fn runPlannedDecoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std
     if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return null;
     const cache = try planCache(self);
     glide_mod.trace.mark("plan cache");
+    // The decoder's projections read immutable checkpoint-mapped weights:
+    // their Metal slots outlive the request.
+    MetalCompute.keepMappedModelSlotsOnProvider(cb, true);
     // A long forward gains nothing from CUDA graphs, and its chunked
     // recurrence and staged projections run outside captures.
     if (try plan_mod.runOnceUncaptured(allocator, cb.*, cache, key, .fallback, Forward, forward)) |result| {
