@@ -85,6 +85,8 @@ if [[ "$stage" == release ]]; then
         "lsm physical usage reclaims a cancelled checkpoint after closing and reopening its owner"
         "statement repair scavenges only staging reservations of terminated owners"
         "statement repair publishes its sealed text window before an observer can fail"
+        "statement repair publishes workerless Lite inline text before a later overwrite"
+        "statement repair limits one maintenance turn to the retained cold text boundary"
         "statement repair publishes a cold overwrite at the retained boundary while draining to a fixed later cut"
         "statement repair full index resolution drains once at the confirmed transaction without chasing later writes"
         "statement repair rolls back a full algebraic page when the resume key cannot be allocated"

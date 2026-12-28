@@ -7118,10 +7118,20 @@ pub const IndexManager = struct {
     // Until the first publication, reserve the earliest eligible primary
     // in the same coalescing slot used by ranked reads. Once published,
     // normal replay can advance it without pinning every intervening write.
-    pub fn primeTextCuts(self: *IndexManager, store: *docstore_mod.DocStore, revision: u64) void {
+    pub fn primeTextCuts(self: *IndexManager, store: *docstore_mod.DocStore, revision: u64, targets: ?[]const types.IndexTargetVisibility) void {
+        if (targets) |affected| {
+            for (affected) |target| {
+                if (target.kind == .full_text) break;
+            } else return;
+        }
         if (revision == 0 or self.textCutPressure() or !self.catalog_mutex.tryLockShared()) return;
         defer self.catalog_mutex.unlockShared();
         for (self.text_indexes.items) |*entry| {
+            if (targets) |affected| {
+                for (affected) |target| {
+                    if (target.kind == .full_text and std.mem.eql(u8, target.index_name, entry.config.name)) break;
+                } else continue;
+            }
             if (entry.backfill_active.load(.acquire) != 0 or !entry.analysis_mutex.tryLockShared()) continue;
             defer entry.unlockAnalysisShared();
             if (!entry.coversPrimaryDocuments() or entry.isPrivacyProjection()) continue;

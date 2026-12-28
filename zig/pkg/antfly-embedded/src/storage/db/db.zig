@@ -23,6 +23,7 @@ const read_projection = @import("read_projection.zig");
 // entry points, and pointers to live cache and fault-injection state.
 const DBModule = @This();
 const MutationDependencies = struct {
+    pub const publishCallerTextCut = DBModule.publishCallerTextCut;
     pub const OpenOptions = DBModule.OpenOptions;
     pub const appendDocumentChildRangeOutboxWrites = DBModule.appendDocumentChildRangeOutboxWrites;
     pub const appendJsonString = DBModule.appendJsonString;
@@ -83599,8 +83600,12 @@ fn replayPendingDerivedBatches(
             if (target <= applied) continue;
             break :blk target;
         } else try self.probeDerivedReplayTargetSequence(self.alloc, resources.replay_source, index_ref, applied);
-        const pending = if (options.visibility_cut != null) callerPublicationBoundary(self.async_context, index_ref, applied, terminal) else null;
-        for ([_]?u64{ pending, terminal }) |boundary| {
+        const pending = callerPublicationBoundary(self.async_context, index_ref, applied, terminal);
+        // A bounded maintenance turn can consume the intermediate window
+        // or its ordinary budget. Never grant a second budget for the suffix.
+        const limited = options.bounded_replay or options.max_windows_per_index != 0;
+        const suffix: ?u64 = if (pending != null and limited) null else terminal;
+        for ([_]?u64{ pending, suffix }) |boundary| {
             const target_sequence = boundary orelse continue;
             persist_progress_ctx.target_sequence = target_sequence;
             persist_progress_ctx.persisted_sequence = null;
@@ -83678,7 +83683,7 @@ fn replayPendingDerivedBatches(
                         if (options.bounded_replay) adaptive_budget.bytes else std.math.maxInt(u64),
                     ),
                     .max_windows_per_call = options.max_windows_per_index,
-                    .target_sequence = if (options.visibility_cut != null) target_sequence else 0,
+                    .target_sequence = if (options.visibility_cut != null or pending != null) target_sequence else 0,
                     .deadline_ns = wait.deadline_ns,
                     .clock = wait.clock,
                     .cancellation = wait.cancellation,
@@ -142697,6 +142702,56 @@ test "statement repair publishes its sealed text window before an observer can f
     defer results.deinit();
     try std.testing.expectEqual(@as(usize, 1), results.hits.len);
     try std.testing.expect(std.mem.indexOf(u8, results.hits[0].stored_data.?, "sealed") != null);
+}
+
+test "statement repair publishes workerless Lite inline text before a later overwrite" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("inline-cold.aflite");
+    defer dir.cleanup();
+    var handle = try @import("../lite/backend.zig").Handle.createWithOptions(a, dir.path(), .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } });
+    defer handle.deinit();
+    var opts = OpenOptions{ .ttl_cleanup = .{ .enabled = false }, .start_index_workers = false, .start_optional_runtimes = false, .start_independent_maintenance = false };
+    try handle.configureDbOpenOptions(&opts);
+    var db = try DB.open(a, dir.path(), opts);
+    defer db.close();
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+    var completion: execution_resources.BatchVisibilityCompletion = .{};
+    defer completion.deinit(a);
+    try db.batchInternal(.{ .writes = &.{.{ .key = "same", .value = "{\"content\":\"bamboo\"}" }}, .sync_level = .full_index }, null, .{ .visibility_completion = &completion });
+    try std.testing.expect(completion.targets.served_inline and !db.executor.hasWorkers());
+    const first = completion.sequence orelse return error.MissingVisibilityTarget;
+    const entry = db.core.textIndexEntry("ft").?;
+    try std.testing.expectEqual(@as(?u64, null), entry.pendingRevision());
+    try db.batch(.{ .writes = &.{.{ .key = "same", .value = "{\"content\":\"cedar\"}" }}, .sync_level = .write });
+    try std.testing.expect(db.core.nextDerivedSequence() > first);
+    const published = entry.acquireCut() orelse return error.MissingInlinePublication;
+    defer published.release();
+    try std.testing.expectEqual(first, published.revision);
+    var result = try db.search(a, .{ .index_name = "ft", .full_text = .{ .match = .{ .field = "content", .text = "bamboo" } }, .include_stored = true, .limit = 1 });
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+    try std.testing.expect(std.mem.indexOf(u8, result.hits[0].stored_data.?, "bamboo") != null);
+}
+
+test "statement repair limits one maintenance turn to the retained cold text boundary" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("maintenance-cold");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"content\":\"first\"}" }}, .sync_level = .write });
+    const first = db.core.nextDerivedSequence();
+    try db.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"content\":\"second\"}" }}, .sync_level = .write });
+    const target = db.core.nextDerivedSequence();
+    const turn = DB.ReplayDrainOptions{ .max_windows_per_index = 1 };
+    try replayPendingDerivedBatches(&db, null, null, turn);
+    try std.testing.expectEqual(first, try db.core.loadAppliedSequence(a, "ft"));
+    const cut = db.core.textIndexEntry("ft").?.acquireCut() orelse return error.MissingColdPublication;
+    defer cut.release();
+    try std.testing.expectEqual(first, cut.revision);
+    try replayPendingDerivedBatches(&db, null, null, turn);
+    try std.testing.expectEqual(target, try db.core.loadAppliedSequence(a, "ft"));
 }
 
 test "db full_index delete waits for full text visibility" {

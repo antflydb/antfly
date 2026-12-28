@@ -5422,6 +5422,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (maybe_prepared) |prepared| {
                     inline_text_publications[i] = null;
                     try prepared.install();
+                    // An inline commit has no later replay edge. Bind the
+                    // installed generation while its primary is still current.
+                    D.publishCallerTextCut(S.ownerField(self, "async_context").*, inline_text_handled_names[i], sequence);
                     // Mirror this index's now-durable progress into the
                     // background worker's own bookkeeping (a safe no-op if
                     // there is no worker for this index, or if it is not
@@ -6473,7 +6476,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ) void {
             ctx.index_manager.expireTextCuts(target_sequence);
             if (ctx.publication_root_generation != null and !ctx.projection_only and !ctx.relational_base_rows)
-                ctx.index_manager.primeTextCuts(ctx.store, target_sequence);
+                ctx.index_manager.primeTextCuts(ctx.store, target_sequence, if (target_scope_known) target_indexes else null);
             notifyQueryVisibilityEvent(ctx, .{
                 .change = .target_advanced,
                 .target_sequence = target_sequence,
