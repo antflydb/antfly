@@ -150597,10 +150597,10 @@ fn checkTemporalGenerationResume(mode: enum { ordinary, replica, replica_replace
 
     try std.testing.expect(try reopened.deleteIndex(cfg.name));
     reopened.backend_runtime.durable_jobs.drainOwner(reopened.repair_cleanup_owner_id);
-    const replacement = (try reopened.admitManagedIndex(cfg)) orelse return error.TestUnexpectedResult;
+    const replacement_intent = (try reopened.admitManagedIndex(cfg)) orelse return error.TestUnexpectedResult;
     try Histogram.check(&reopened, false);
     for (0..16) |_| {
-        const step = try reopened.advanceIndexRepairIntent(alloc, replacement, repair_completion_test_options);
+        const step = try reopened.advanceIndexRepairIntent(alloc, replacement_intent, repair_completion_test_options);
         if (step.repaired) break;
         try std.testing.expect(!step.terminal);
     } else return error.TestUnexpectedResult;

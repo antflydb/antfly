@@ -1312,6 +1312,14 @@ pub const SeedPlanCapture = struct {
     json: ?[]u8 = null,
 };
 
+pub const DagPublicationResolution = struct {
+    upload: @import("artifact_publication_transport.zig").DagCustody,
+    request: types.ExternalTransactionResolution,
+    replication_payload: ?[]const u8 = null,
+};
+
+pub const IntegrityAuthority = enum { none, local_decision };
+
 pub const BatchExecutionOptions = struct {
     // Process-local checked plan, never serialized or derived from JSON.
     checked_native_atomic: ?*const CheckedNativeAtomic = null,
@@ -1347,11 +1355,7 @@ pub const BatchExecutionOptions = struct {
     require_inherited_publication: bool = false,
     journaled_finalize_outcome: ?@import("replicated_mutation.zig").JournaledFinalizeOutcome = null,
     artifact_upload_finalize: ?@import("artifact_publication_transport.zig").Finalization = null,
-    dag_publication_resolution: ?struct {
-        upload: @import("artifact_publication_transport.zig").DagCustody,
-        request: types.ExternalTransactionResolution,
-        replication_payload: ?[]const u8 = null,
-    } = null,
+    dag_publication_resolution: ?DagPublicationResolution = null,
     validate_range_ownership: bool = true,
     store_batch_options: backend_types.BatchOptions = .{},
     snapshot_mutation: ?*const snapshot_admission_mod.SnapshotAdmission.MutationLease = null,
@@ -1430,7 +1434,7 @@ pub const BatchExecutionOptions = struct {
     /// `validatePreparedEffects` sequence, inside the same apply-exclusive
     /// section as the commit, so two concurrent `.local_decision` writers
     /// racing the same UNIQUE value can never both win.
-    integrity_authority: enum { none, local_decision } = .none,
+    integrity_authority: IntegrityAuthority = .none,
     /// lite-single-commit-write-path.md §7.6: only meaningful alongside
     /// `.local_decision`. Lets `prepareLocalIntegrityDecision`'s own
     /// RESTRICT check (`relational_integrity.requireEmpty`) tell a
