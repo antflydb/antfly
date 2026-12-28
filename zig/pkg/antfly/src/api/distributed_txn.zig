@@ -529,7 +529,7 @@ pub fn acceptDecisionHandoff(port: DecisionHandoff, alloc: std.mem.Allocator, gr
     const input = parsed.value;
     const id = try input.validate(group, table);
     _ = try remainingDeadlineTimeoutMs(deadline);
-    const instant = try DecisionHandoff.Boundary.call("submit", port.boundary_dispatch, port.submit, .{ port.ptr, alloc, table, input.coordinator.fence, id, input.version, input.groups, deadline, .none });
+    const instant = try DecisionHandoff.Boundary.call("submit", port.boundary_dispatch, port.submit, .{ port.ptr, alloc, table, input.coordinator.fence, id, input.version, input.groups, deadline, db_mod.types.CancellationToken.none });
     // A timeout here means the owner accepted the work. Distinguish it
     // from admission failure without returning sensitive participant data.
     _ = remainingDeadlineTimeoutMs(deadline) catch |err| {
