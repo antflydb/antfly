@@ -10481,6 +10481,9 @@ const StatementStats = struct {
         close_suppressed,
         close_descriptor_reuses,
         close_prefix_reuses,
+        close_projection_checks,
+        close_projection_check_ns,
+        close_projection_reuses,
         close_projection_loads,
         close_projection_ns,
         close_slice_reuses,
@@ -10616,6 +10619,7 @@ pub const DataServer = struct {
     // Nonzero from a successful claim through terminal cleanup. A competing
     // scheduler must never overwrite the active job's enqueue timestamp.
     statement_close_submitted_ns: std.atomic.Value(u64) = .init(0),
+    statement_close_projection: StatementCloseProjection = .{},
     timeline_recovery_slots: @import("statement_recovery.zig").HintAdmission = .{},
     // Owned by the sole sweep worker across bounded dispatches.
     statement_stats: StatementStats = .{},
@@ -12277,8 +12281,14 @@ pub const DataServer = struct {
         // only supplies candidate routes. Each proposal still takes its own
         // write admission, validates current placement and checks its exact
         // completed prefix under the corresponding consensus admission.
-        var batch: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
-        defer if (batch) |*snapshot| snapshot.deinit(self.alloc);
+        const batch = &self.statement_close_projection;
+        batch.verified = false;
+        defer {
+            batch.verified = false;
+            // Embedded catalogs have no compact remote proof. Never retain
+            // their borrowed projections beyond the dispatch.
+            if (self.remote_metadata == null) batch.clear(self.alloc);
+        }
         // Budget actual close attempts separately from the in-memory scan.
         // Unrelated legacy ranges must not consume every dispatch slot.
         var attempted: usize = 0;
@@ -12287,9 +12297,8 @@ pub const DataServer = struct {
             const now = self.dataRaftMonotonicNs();
             if (now >= deadline) return;
             if (attempted >= Schedule.slice_attempts) {
-                // Do not give an extension to a new table. The projection
-                // is owned by this dispatch and never survives a yield.
-                const same_table = if (batch) |*projection| self.statement_sweep.nextBelongsTo(projection.table_id) else false;
+                // An extension only uses a point confirmed this dispatch.
+                const same_table = if (batch.current()) |projection| self.statement_sweep.nextBelongsTo(projection.table_id) else false;
                 if (!Schedule.canReuseSlice(attempted, now -| dispatch_ns, same_table)) {
                     self.statement_closes.yieldSlice(now);
                     return;
@@ -12332,7 +12341,7 @@ pub const DataServer = struct {
                 // A fresh dispatch will recheck the placement.
                 if (route == .unavailable) break;
                 const goal = self.statement_closes.target(table.name, route != .raft);
-                self.tryCloseStatementRange(&batch, table.table_id, table.name, visit.range.group_id, until, close_deadline, route, pending_visit orelse goal) catch |err| switch (err) {
+                self.tryCloseStatementRange(batch, table.table_id, table.name, visit.range.group_id, until, close_deadline, route, pending_visit orelse goal) catch |err| switch (err) {
                     // Sample again on the periodic pass, with a new route
                     // and proof. Followers must not schedule active retries.
                     error.NotLeader, error.LeaderTransferInProgress, error.TopologyChanged => break,
@@ -12372,7 +12381,7 @@ pub const DataServer = struct {
                 // budget for the sample even after slow route discovery.
                 if (self.background_jobs_shutdown.load(.acquire)) return;
                 const sample_deadline = platform_time.monotonicNs() +| operation_ns;
-                const stamp = self.sampleStatementClock(if (batch) |*cut| cut else null, table.name, table.table_id, table.statement_timeline.?.lineage, visit.range.group_id, sample_deadline) catch |err| {
+                const stamp = self.sampleStatementClock(batch.current(), table.name, table.table_id, table.statement_timeline.?.lineage, visit.range.group_id, sample_deadline) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     self.statement_stats.add(.close_clock_misses, 1);
                     continue;
@@ -13541,8 +13550,8 @@ pub const DataServer = struct {
 
     pub fn closeStatementRangeForTest(self: *DataServer, table_id: u64, table: []const u8, group: u64, physical_ns: u64) !void {
         comptime std.debug.assert(@import("builtin").is_test);
-        var snapshot: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
-        defer if (snapshot) |*value| value.deinit(self.alloc);
+        var snapshot: StatementCloseProjection = .{};
+        defer snapshot.clear(self.alloc);
         const duration = 5 * std.time.ns_per_s;
         try self.tryCloseStatementRange(&snapshot, table_id, table, group, self.write_source.catalog.budget(null).nowNs() +| duration, self.dataRaftMonotonicNs() +| duration, self.statementCloseRoute(group), .{ .physical_ns = physical_ns });
     }
@@ -13567,7 +13576,69 @@ pub const DataServer = struct {
         return self.captureStatementProof(group, deadline);
     }
 
-    fn tryCloseStatementRange(self: *DataServer, batch: *?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot, table_id: u64, table: []const u8, group: u64, until: u64, deadline: u64, close_route: StatementCloseRoute, goal: @import("statement_close.zig").CloseSchedule.Target) !void {
+    /// One full definition owned by the single close worker. Only a
+    /// successful authority check can move a cut from a previous dispatch
+    /// into the current batch. Never retain owner descriptors or proofs.
+    const StatementCloseProjection = struct {
+        const Cut = antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot;
+        point: ?Cut = null,
+        verified: bool = false,
+
+        fn current(self: *const @This()) ?*const Cut {
+            return if (self.verified) &self.point.? else null;
+        }
+
+        fn clear(self: *@This(), alloc: std.mem.Allocator) void {
+            if (self.point) |*cut| cut.deinit(alloc);
+            self.* = .{};
+        }
+    };
+
+    fn confirmStatementCloseProjection(self: *DataServer, prior: *const StatementCloseProjection.Cut, table: []const u8, until: u64) !bool {
+        const remote = self.remote_metadata orelse return false;
+        const catalog = self.write_source.catalog;
+        const point = prior.authoritativePoint(catalog) orelse return false;
+        if (prior.authoritativePoint(remote.catalogSource()) == null or point.tables.len != 1 or
+            point.tables[0].table_id != prior.table_id or !std.mem.eql(u8, point.tables[0].name, table)) return false;
+        const token = point.change_token;
+        if (token.metadata_group_id == 0 or token.metadata_incarnation == null or token.revision == 0 or
+            !token.eql(antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(point.*))) return false;
+
+        const started = self.dataRaftMonotonicNs();
+        defer self.statement_stats.add(.close_projection_check_ns, self.dataRaftMonotonicNs() -| started);
+        self.statement_stats.add(.close_projection_checks, 1);
+        const current = try remote.probeAuthoritativeRoutingToken(catalog.budget(until)) orelse return false;
+        return token.eql(current);
+    }
+
+    fn acquireStatementCloseProjection(self: *DataServer, batch: *StatementCloseProjection, table_id: u64, table: []const u8, until: u64) !?*const StatementCloseProjection.Cut {
+        if (batch.point) |*prior| {
+            if (prior.table_id == table_id) {
+                if (batch.verified) return prior;
+                if (try self.confirmStatementCloseProjection(prior, table, until)) {
+                    self.statement_stats.add(.close_projection_reuses, 1);
+                    batch.verified = true;
+                    return prior;
+                }
+            }
+            batch.clear(self.alloc);
+        }
+        const load_start = self.dataRaftMonotonicNs();
+        defer {
+            self.statement_stats.add(.close_projection_ns, self.dataRaftMonotonicNs() -| load_start);
+            self.statement_stats.add(.close_projection_loads, 1);
+        }
+        var fresh = try antfly.public_api.table_catalog.authoritativeTableRoutingSnapshot(self.alloc, self.write_source.catalog, table, until) orelse return null;
+        if (fresh.table_id != table_id or !fresh.coversKeyspace()) {
+            fresh.deinit(self.alloc);
+            return error.TopologyChanged;
+        }
+        batch.point = fresh;
+        batch.verified = true;
+        return batch.current();
+    }
+
+    fn tryCloseStatementRange(self: *DataServer, batch: *StatementCloseProjection, table_id: u64, table: []const u8, group: u64, until: u64, deadline: u64, close_route: StatementCloseRoute, goal: @import("statement_close.zig").CloseSchedule.Target) !void {
         const owner = self.kernel_owner_source orelse return;
         // No apply fence, write admission or owner lease is held yet. Join
         // a nearby Raft turn rather than repeatedly losing the same try-lock.
@@ -13597,28 +13668,7 @@ pub const DataServer = struct {
         visit.enter(.catalog, self.dataRaftMonotonicNs());
         const catalog = self.write_source.catalog;
         const routes = antfly.public_api.table_catalog;
-        if (batch.*) |*prior| {
-            if (prior.table_id != table_id) {
-                prior.deinit(self.alloc);
-                batch.* = null;
-            }
-        }
-        if (batch.* == null) {
-            // A subset of close_catalog_ns, including failed loads. Do
-            // not charge route lookup or descriptor assembly to this timer.
-            const load_start = self.dataRaftMonotonicNs();
-            defer {
-                self.statement_stats.add(.close_projection_ns, self.dataRaftMonotonicNs() -| load_start);
-                self.statement_stats.add(.close_projection_loads, 1);
-            }
-            var fresh = try routes.authoritativeTableRoutingSnapshot(self.alloc, catalog, table, until) orelse return;
-            if (fresh.table_id != table_id or !fresh.coversKeyspace()) {
-                fresh.deinit(self.alloc);
-                return error.TopologyChanged;
-            }
-            batch.* = fresh;
-        }
-        const snapshot = &batch.*.?;
+        const snapshot = try self.acquireStatementCloseProjection(batch, table_id, table, until) orelse return;
         const fence = for (snapshot.ranges) |range| {
             if (range.group_id != group) continue;
             const route = snapshot.resolveRouteForKey(range.start_key) orelse return;
@@ -22718,6 +22768,7 @@ pub const DataServer = struct {
         self.store_status_heartbeat_cache.clear(self.alloc);
         if (self.restore_terminal_ledger) |*ledger| ledger.deinit();
         self.provisioned_storage.deinit();
+        self.statement_close_projection.clear(self.alloc);
         self.write_source.deinit();
         // Owner jobs drained before caches; native callbacks have now stopped
         // too, so no admission can race this final assertion/reclamation.
@@ -54837,6 +54888,23 @@ const RemoteMetadataSource = struct {
         return token.eql(generation.indexed.snapshot.value.change_token);
     }
 
+    /// Optional proof for a retained route or a complete table definition.
+    /// A failed probe grants no authority. Reserve most of the caller's
+    /// budget for the full linearizable request, including on older nodes.
+    fn probeAuthoritativeRoutingToken(self: *RemoteMetadataSource, budget: antfly.public_api.table_catalog.RoutingBudget) !?antfly.metadata_api.CatalogRoutingChangeToken {
+        try budget.checkpoint();
+        const now = budget.nowNs();
+        const remaining = if (budget.deadline_ns) |until| until -| now else remote_metadata_snapshot_timeout_ns;
+        var probe = budget;
+        probe.deadline_ns = now +| @min(250 * std.time.ns_per_ms, remaining / 4);
+        const token = self.fetchAuthoritativeRoutingToken(probe) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => null,
+        };
+        try budget.checkpoint();
+        return token;
+    }
+
     fn fetchAuthoritativeRoutingToken(self: *RemoteMetadataSource, routing_budget: antfly.public_api.table_catalog.RoutingBudget) !?antfly.metadata_api.CatalogRoutingChangeToken {
         var signal = antfly.common.http.http_common.RequestCancellation.fromToken(routing_budget.cancellation);
         const end = routing_budget.deadline_ns orelse (self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
@@ -54953,15 +55021,7 @@ const RemoteMetadataSource = struct {
         const global = try self.cachedAuthoritativeRoutingGeneration(budget);
         defer if (global) |generation| generation.release();
         if (has_scoped or global != null) {
-            const now = self.awakeNs();
-            var probe_budget = budget;
-            // Validation is optional. Reserve most of the deadline for the
-            // authoritative table read, even if every token endpoint stalls.
-            probe_budget.deadline_ns = now +| @min(250 * std.time.ns_per_ms, (deadline -| now) / 4);
-            const token = self.fetchAuthoritativeRoutingToken(probe_budget) catch |err| switch (err) {
-                error.Canceled, error.OutOfMemory => return err,
-                else => null,
-            };
+            const token = try self.probeAuthoritativeRoutingToken(budget);
             if (token) |current| {
                 {
                     try self.lockRoutingBudget(&slot.mutex, budget);
@@ -75468,6 +75528,85 @@ fn consumerTests() type {
             try std.testing.expect(first > 0);
             try sm.read_barriers.noteApplied(group, first);
             const proof = try DataServer.publishedReadPrefix(&server, group, null);
+            // Capture the full table definition on one dispatch and reuse it
+            // after a remount, without carrying over any physical authority.
+            const Point = struct {
+                revision: u64 = 9,
+                generation: u64 = 1,
+                tokens: usize = 0,
+                downloads: usize = 0,
+                unsupported: bool = false,
+
+                fn visible(raw: *anyopaque, _: u64) u64 {
+                    const state: *@This() = @ptrCast(@alignCast(raw));
+                    return state.generation;
+                }
+
+                fn execute(raw: *anyopaque, alloc: std.mem.Allocator, req: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const state: *@This() = @ptrCast(@alignCast(raw));
+                    const token: antfly.metadata_api.CatalogRoutingChangeToken = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('1'), .revision = state.revision };
+                    if (std.mem.endsWith(u8, req.uri, "/routing-token")) {
+                        state.tokens += 1;
+                        if (state.unsupported) return .{ .status = 404, .body = try alloc.dupe(u8, "unsupported") };
+                        return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, token, .{}) };
+                    }
+                    if (std.mem.endsWith(u8, req.uri, "/capabilities"))
+                        return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, antfly.metadata_api.MetadataCapabilities{}, .{}) };
+                    try std.testing.expect(std.mem.endsWith(u8, req.uri, "/linearizable-table-routing-snapshot"));
+                    state.downloads += 1;
+                    const Timeline = @typeInfo(@FieldType(antfly.metadata_api.CatalogRouteFence, "statement_timeline")).optional.child;
+                    var tables = [_]antfly.metadata.table_manager.TableRecord{.{
+                        .table_id = 7,
+                        .name = "docs",
+                        .schema_json = "{}",
+                        .indexes_json = if (state.revision == 9) "{}" else "{\"new\":{}}",
+                        .requires_statement_timeline = true,
+                        .statement_timeline = try Timeline.derive(token.metadata_incarnation.?, 7, 1),
+                    }};
+                    var ranges = [_]antfly.metadata.table_manager.RangeRecord{.{ .table_id = 7, .group_id = group, .range_id = 3, .doc_identity_shard_id = 2, .start_key = "" }};
+                    const snapshot = antfly.metadata_api.CatalogRoutingSnapshot{
+                        .metadata_group_id = token.metadata_group_id,
+                        .metadata_incarnation = token.metadata_incarnation,
+                        .catalog_revision = state.revision,
+                        .change_token = token,
+                        .tables = &tables,
+                        .ranges = &ranges,
+                    };
+                    return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, snapshot, .{}) };
+                }
+
+                fn dispatch(state: *@This(), node: *DataServer, storage: *antfly.public_api.ProvisionedKernelOwnerSource) !void {
+                    const until = storage.catalog.budget(null).nowNs() +| std.time.ns_per_s;
+                    const batch = &node.statement_close_projection;
+                    batch.verified = false;
+                    try std.testing.expect(batch.current() == null);
+                    const cut = (try node.acquireStatementCloseProjection(batch, 7, "docs", until)) orelse return error.TestUnexpectedResult;
+                    // All other ranges in this dispatch share the first check.
+                    try std.testing.expect(cut == (try node.acquireStatementCloseProjection(batch, 7, "docs", until)).?);
+                    const snapshot = cut.authoritativePoint(storage.catalog) orelse return error.TestUnexpectedResult;
+                    try std.testing.expectEqual(state.revision, snapshot.catalog_revision);
+                    var desc = try storage.loadDescriptorFromRoutingSnapshot(node.alloc, group, "docs", snapshot.*);
+                    defer desc.deinit(node.alloc);
+                    try std.testing.expectEqual(state.generation, desc.generation);
+                    try std.testing.expectEqualStrings(if (state.revision == 9) "{}" else "{\"new\":{}}", desc.indexes_json);
+                    const fence = cut.fenceForRoute(cut.resolveRouteForKey("") orelse return error.TestUnexpectedResult);
+                    try std.testing.expect(DataServer.StatementPoint.bind(storage, "docs", fence, &desc) != null);
+                }
+            };
+            var point: Point = .{};
+            var remote = try RemoteMetadataSource.initWithRequestExecutors(a, &.{"http://metadata.test"}, &.{.{ .ptr = &point, .vtable = &.{ .execute = Point.execute } }}, std.testing.io);
+            defer remote.deinit();
+            server.alloc = a;
+            server.backend_runtime = null;
+            server.remote_metadata = &remote;
+            server.write_source.catalog = remote.catalogSource();
+            server.statement_close_projection = .{};
+            defer server.statement_close_projection.clear(a);
+            var owner = antfly.public_api.ProvisionedKernelOwnerSource.init(a, "/unused", remote.catalogSource(), antfly.raft.read_gate.unavailableReadSafetyBarrier());
+            defer owner.deinit();
+            _ = owner.withGroupVisibleRootGeneration(.{ .ptr = &point, .visible_root_generation_for_group = Point.visible });
+            try point.dispatch(&server, &owner);
+            try std.testing.expectEqual(1, point.downloads);
             {
                 try std.testing.expect(server.data_raft_mutex.tryLock());
                 defer server.data_raft_mutex.unlock();
@@ -75481,6 +75620,7 @@ fn consumerTests() type {
             const next = host.raftStatus(group).?.hard.commit_index;
             try std.testing.expect(next > first);
             sm.read_barriers.noteDelivered(group, next);
+            var previous_mount: antfly.raft.ReadSafetyBarrier.FrozenProof = undefined;
             // Cold recovery must start even when the next committed
             // entry is still queued. A frozen read cannot do that.
             try std.testing.expectError(error.ReadUnavailable, DataServer.captureFrozenReadProof(&server, group));
@@ -75497,6 +75637,7 @@ fn consumerTests() type {
                 try sm.read_barriers.noteApplied(group, next);
                 try std.testing.expectError(error.ReadUnavailable, server.statementBarrierLocked(group, behind));
                 const caught_up = try server.closePreflight(group, null);
+                previous_mount = caught_up;
                 try std.testing.expectEqual(next, (try server.statementBarrierLocked(group, caught_up)).applied_index);
                 try std.testing.expectEqual(next, (try server.captureRecoveryPrefix(group)).applied_index);
                 try std.testing.expectEqual(next, (try DataServer.publishedReadPrefix(&server, group, proof)).applied_index);
@@ -75533,6 +75674,29 @@ fn consumerTests() type {
             try std.testing.expectError(error.NotLeader, DataServer.publishedReadPrefix(&server, group, proof));
             try std.testing.expectEqual(first, rebound.applied_index);
             try std.testing.expectError(error.NotLeader, DataServer.publishedReadPrefix(&server, group, replacement));
+
+            // The same catalog, term and index cannot authorize the old
+            // mount. The new root is sampled even on a warm projection.
+            point.generation += 1;
+            try point.dispatch(&server, &owner);
+            try std.testing.expectEqual(1, point.downloads);
+            try std.testing.expectEqual(1, point.tokens);
+            try sm.read_barriers.noteApplied(group, next);
+            {
+                try std.testing.expect(server.data_raft_mutex.tryLock());
+                defer server.data_raft_mutex.unlock();
+                try std.testing.expectError(error.NotLeader, server.statementBarrierLocked(group, previous_mount));
+                const current = try server.closePreflight(group, null);
+                try std.testing.expectEqual(next, (try server.statementBarrierLocked(group, current)).applied_index);
+            }
+
+            // A definition change with an unchanged route must be visible.
+            point.revision += 1;
+            try point.dispatch(&server, &owner);
+            try std.testing.expectEqual(2, point.downloads);
+            point.unsupported = true;
+            try point.dispatch(&server, &owner);
+            try std.testing.expectEqual(3, point.downloads);
         }
 
         test "statement protocol preflight only hands off the exact durable coordinator decision" {
@@ -76116,9 +76280,10 @@ fn consumerTests() type {
             var accepted: ?u64 = null;
             // The probe must never open a cold owner to advance idle time.
             server.kernel_owner_source = null;
-            var close_batch: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
+            var close_batch: DataServer.StatementCloseProjection = .{};
+            defer close_batch.clear(server.alloc);
             try server.tryCloseStatementRange(&close_batch, 1, "docs", 21, deadline, deadline, server.statementCloseRoute(21), .{ .physical_ns = server.dataRaftRealtimeNs() });
-            try std.testing.expect(close_batch == null);
+            try std.testing.expect(close_batch.point == null);
             try std.testing.expectError(error.NotLeader, server.appendStatementInstallLocked(21, .{
                 .incarnation = 7,
                 .term = 2,
