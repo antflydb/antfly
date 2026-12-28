@@ -761,6 +761,7 @@ pub fn execute(
         .runtime_shapes = runtime_shapes,
     };
     defer exec_state.freeMoeState();
+    defer exec_state.freeMoeRouteWeights(cb);
 
     if (options.deferred_input) |deferred| {
         if (deferred.node_id >= deferred.at or deferred.observe >= deferred.at or deferred.at > count or
@@ -1094,6 +1095,7 @@ pub fn captureNodeValues(
         .runtime_shapes = runtime_shapes,
     };
     defer exec_state.freeMoeState();
+    defer exec_state.freeMoeRouteWeights(cb);
 
     for (0..count) |i| {
         if (options.execution_control) |control| try control.check();
@@ -1431,10 +1433,32 @@ pub const ExecState = struct {
     moe_routes: ?ops_mod.MoeRouteSelection = null,
     moe_routes_allocator: std.mem.Allocator = std.heap.page_allocator,
     moe_grouped: ?MoeGroupedState = null,
+    /// Route weights of each `fused_moe_select_routes_tensor` node (whose
+    /// value is the route ids), released at the routes' last consumer.
+    moe_route_weights: std.ArrayListUnmanaged(struct { node: NodeId, weights: CT }) = .empty,
 
     pub fn isLastUseBy(self: *const ExecState, input_id: NodeId, node_id: NodeId) bool {
         const idx: usize = @intCast(input_id);
         return idx < self.last_use.len and self.last_use[idx] == node_id;
+    }
+
+    fn moeRouteWeights(self: *const ExecState, node: NodeId) ?CT {
+        for (self.moe_route_weights.items) |entry| if (entry.node == node) return entry.weights;
+        return null;
+    }
+
+    fn releaseMoeRouteWeights(self: *ExecState, cb: *const ComputeBackend, node: NodeId) void {
+        for (self.moe_route_weights.items, 0..) |entry, index| if (entry.node == node) {
+            cb.free(entry.weights);
+            _ = self.moe_route_weights.swapRemove(index);
+            return;
+        };
+    }
+
+    pub fn freeMoeRouteWeights(self: *ExecState, cb: *const ComputeBackend) void {
+        for (self.moe_route_weights.items) |entry| cb.free(entry.weights);
+        self.moe_route_weights.deinit(std.heap.page_allocator);
+        self.moe_route_weights = .empty;
     }
 
     pub fn freeMoeState(self: *ExecState) void {
@@ -3135,6 +3159,61 @@ pub fn executeNode(
                 grouped.rows.len,
                 attrs.dim,
             )) orelse return error.MissingRuntimeInput;
+        },
+
+        .fused_moe_select_routes_tensor => |attrs| {
+            const routes = (try cb.moeSelectRoutesTensor(&.{
+                .layer_index = attrs.layer_index,
+                .router_logits = V.get(ins[0]),
+                .total = attrs.rows,
+                .num_experts = attrs.num_experts,
+                .top_k = attrs.top_k,
+                .router_logit_scale = attrs.logit_scale,
+                .expert_scale = if (ins.len > 1) V.getOpt(ins[1]) else null,
+                .scoring = if (attrs.biased_sigmoid) .biased_sigmoid else .softmax,
+                .route_bias = if (ins.len > 2) V.getOpt(ins[2]) else null,
+                .route_scale = attrs.route_scale,
+                .bf16_logits = attrs.bf16_logits,
+            })) orelse return error.UnsupportedOperation;
+            errdefer cb.free(routes.ids);
+            state.moe_route_weights.append(std.heap.page_allocator, .{ .node = node_id, .weights = routes.weights }) catch |err| {
+                cb.free(routes.weights);
+                return err;
+            };
+            return routes.ids;
+        },
+
+        .fused_moe_expert_bank => {
+            // The banks are read from this node's inputs, which liveness
+            // keeps alive while this node is.
+            const dummy = [_]f32{0.0};
+            return cb.fromFloat32(&dummy);
+        },
+
+        .fused_moe_routed_experts => |attrs| {
+            const routes_id = ins[1];
+            const select = graph.node(routes_id);
+            const bank = graph.node(ins[2]);
+            if (select.op != .fused_moe_select_routes_tensor or bank.op != .fused_moe_expert_bank or bank.num_inputs != 3) return error.InvalidGraphInput;
+            const weights = state.moeRouteWeights(routes_id) orelse return error.MissingRuntimeInput;
+            const output = (try cb.moeRoutedExperts(&.{
+                .layer_index = attrs.layer_index,
+                .input = V.get(ins[0]),
+                .route_ids = V.get(routes_id),
+                .route_weights = weights,
+                .w1 = V.get(bank.inputs[0]),
+                .w3 = V.get(bank.inputs[1]),
+                .w2 = V.get(bank.inputs[2]),
+                .expert_scale = if (select.num_inputs > 1) V.getOpt(select.inputs[1]) else null,
+                .total = attrs.rows,
+                .hidden_size = attrs.hidden_size,
+                .inter_size = attrs.inter_size,
+                .num_experts = attrs.num_experts,
+                .top_k = attrs.top_k,
+                .activation = @fromBackingInt(@intCast(attrs.activation)),
+            })) orelse return error.UnsupportedOperation;
+            if (state.isLastUseBy(routes_id, node_id)) state.releaseMoeRouteWeights(cb, routes_id);
+            return output;
         },
 
         .fused_moe_select_routes => |attrs| {
@@ -6355,6 +6434,103 @@ test "MoE round-trip: trace grouped path → interpret with live routing" {
     for (expected, actual) |e, a| {
         try std.testing.expectEqual(e, a);
     }
+}
+
+test "MoE pair round-trip: traced routes and experts through the optimizer match eager" {
+    if (!build_options.enable_native) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const experts = 4;
+    const hidden = 8;
+    const inter = 6;
+    const total = 3;
+    const top_k = 2;
+    var prng = std.Random.DefaultPrng.init(23);
+    const random = prng.random();
+    var x: [total * hidden]f32 = undefined;
+    var logits: [total * experts]f32 = undefined;
+    var gate_w: [experts * inter * hidden]f32 = undefined;
+    var up_w: [experts * inter * hidden]f32 = undefined;
+    var down_w: [experts * hidden * inter]f32 = undefined;
+    const scale = [experts]f32{ 0.5, 1.5, 1.0, 2.0 };
+    for ([_][]f32{ &x, &logits, &gate_w, &up_w, &down_w }) |values| for (values) |*v| {
+        v.* = random.floatNorm(f32) * 0.5;
+    };
+    const Pair = struct {
+        // Two layers of the pair over the same banks, so CSE sees equal
+        // banks and the second layer's routes depend on the first's output.
+        fn run(cb: *const ComputeBackend, inputs: anytype, held: *std.ArrayList(CT)) !CT {
+            const a = std.testing.allocator;
+            const input = try cb.fromFloat32Shape(inputs.x, &.{ total, hidden });
+            try held.append(a, input);
+            const router = try cb.fromFloat32Shape(inputs.logits, &.{ total, experts });
+            try held.append(a, router);
+            const scale_ct = try cb.fromFloat32Shape(inputs.scale, &.{experts});
+            try held.append(a, scale_ct);
+            const w1 = try cb.fromFloat32Shape(inputs.gate, &.{ experts * inter, hidden });
+            try held.append(a, w1);
+            const w3 = try cb.fromFloat32Shape(inputs.up, &.{ experts * inter, hidden });
+            try held.append(a, w3);
+            const w2 = try cb.fromFloat32Shape(inputs.down, &.{ experts * hidden, inter });
+            try held.append(a, w2);
+            var current = input;
+            var current_logits = router;
+            for (0..2) |layer| {
+                const routes = (try cb.moeSelectRoutesTensor(&.{ .layer_index = layer, .router_logits = current_logits, .total = total, .num_experts = experts, .top_k = top_k, .expert_scale = scale_ct })) orelse return error.UnsupportedOperation;
+                try held.append(a, routes.ids);
+                try held.append(a, routes.weights);
+                const out = (try cb.moeRoutedExperts(&.{
+                    .layer_index = layer,
+                    .input = current,
+                    .route_ids = routes.ids,
+                    .route_weights = routes.weights,
+                    .w1 = w1,
+                    .w3 = w3,
+                    .w2 = w2,
+                    .expert_scale = scale_ct,
+                    .total = total,
+                    .hidden_size = hidden,
+                    .inter_size = inter,
+                    .num_experts = experts,
+                    .top_k = top_k,
+                    .activation = .silu,
+                })) orelse return error.UnsupportedOperation;
+                try held.append(a, out);
+                current = out;
+                // The next layer routes on the first columns of this output.
+                const head = try cb.sliceLastDim(out, 0, experts);
+                try held.append(a, head);
+                current_logits = try cb.add(router, head);
+                try held.append(a, current_logits);
+            }
+            return current;
+        }
+    };
+    const inputs = .{ .x = &x, .logits = &logits, .scale = &scale, .gate = &gate_w, .up = &up_w, .down = &down_w };
+    var weight_store = WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(allocator, &weight_store, null);
+    defer compute.deinit();
+    var cb = compute.computeBackend();
+    var eager_held: std.ArrayList(CT) = .empty;
+    defer eager_held.deinit(allocator);
+    defer for (eager_held.items) |ct| cb.free(ct);
+    const eager = try Pair.run(&cb, inputs, &eager_held);
+    const expected = try cb.toFloat32(eager, allocator);
+    defer allocator.free(expected);
+
+    var tracer = TracingCompute.init(allocator);
+    defer tracer.deinit();
+    const cb_t = tracer.backend();
+    var traced_held: std.ArrayList(CT) = .empty;
+    defer traced_held.deinit(allocator);
+    const traced = try Pair.run(&cb_t, inputs, &traced_held);
+    _ = try tracer.markOutput(traced);
+    var optimized = try ml.graph.passes.pipeline.Pipeline.default.run(allocator, tracer.getGraph());
+    defer optimized.deinit();
+    var result = try execute(allocator, &optimized.graph, &cb, .{});
+    defer result.deinit(&cb);
+    const actual = try cb.toFloat32(result.outputs[0], allocator);
+    defer allocator.free(actual);
+    try std.testing.expectEqualSlices(f32, expected, actual);
 }
 
 // ── Lowered / primitive graph execution tests ────────────────────────

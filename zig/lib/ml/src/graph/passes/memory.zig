@@ -78,6 +78,20 @@ pub fn computeLastUse(allocator: std.mem.Allocator, graph: *const Graph, options
             if (last_use[input] == std.math.maxInt(u32) or position > last_use[input]) last_use[input] = position;
         }
     }
+    // A holder node (`OpCode.holdsInputs`) lends its inputs' handles to
+    // its consumers, so its inputs live as long as it does. Holders come
+    // after their inputs, so a reverse sweep carries chains.
+    var holder = count;
+    while (holder > 0) {
+        holder -= 1;
+        if (options.reachable) |reachable| if (!reachable[holder]) continue;
+        const node = graph.node(@intCast(holder));
+        if (!node.op.holdsInputs() or last_use[holder] == std.math.maxInt(u32)) continue;
+        for (node.getInputs()) |input| {
+            if (input == null_node or input >= count) continue;
+            if (last_use[input] == std.math.maxInt(u32) or last_use[holder] > last_use[input]) last_use[input] = last_use[holder];
+        }
+    }
     if (options.unused == .creation) for (last_use, 0..) |*end, i| {
         if (end.* == std.math.maxInt(u32)) end.* = if (options.positions) |positions| positions[i] else @intCast(i);
     };
@@ -347,6 +361,42 @@ test "computeLiveness basic intervals" {
             try std.testing.expectEqual(std.math.maxInt(u32), iv.end);
         }
     }
+}
+
+test "MoE route and bank holders keep their inputs alive for the experts node" {
+    const allocator = std.testing.allocator;
+    var g = Graph.init(allocator);
+    defer g.deinit();
+    var b = Builder.init(&g);
+    const x = try b.parameter("x", Shape.init(.f32, &.{ 2, 4 }));
+    const logits = try b.parameter("logits", Shape.init(.f32, &.{ 2, 8 }));
+    const scale = try b.parameter("scale", Shape.init(.f32, &.{8}));
+    const w1 = try b.parameter("w1", Shape.init(.f32, &.{ 8 * 6, 4 }));
+    const w3 = try b.parameter("w3", Shape.init(.f32, &.{ 8 * 6, 4 }));
+    const w2 = try b.parameter("w2", Shape.init(.f32, &.{ 8 * 4, 6 }));
+    const routes = try g.addNode(.{
+        .op = .{ .fused_moe_select_routes_tensor = .{ .rows = 2, .num_experts = 8, .top_k = 2 } },
+        .output_shape = Shape.init(.i32, &.{ 2, 2 }),
+        .inputs = .{ logits, scale, null_node, null_node },
+        .num_inputs = 2,
+    });
+    const bank = try g.addNode(.{
+        .op = .{ .fused_moe_expert_bank = {} },
+        .output_shape = Shape.init(.f32, &.{1}),
+        .inputs = .{ w1, w3, w2, null_node },
+        .num_inputs = 3,
+    });
+    const filler = try b.gelu(x);
+    const experts = try g.addNode(.{
+        .op = .{ .fused_moe_routed_experts = .{ .rows = 2, .hidden_size = 4, .inter_size = 6, .num_experts = 8, .top_k = 2, .activation = 0 } },
+        .output_shape = Shape.init(.f32, &.{ 2, 4 }),
+        .inputs = .{ filler, routes, bank, null_node },
+        .num_inputs = 3,
+    });
+    try g.markOutput(experts);
+    const last_use = try computeLastUse(allocator, &g, .{});
+    defer allocator.free(last_use);
+    for ([_]NodeId{ routes, bank, logits, scale, w1, w3, w2 }) |held| try std.testing.expectEqual(@as(u32, experts), last_use[held]);
 }
 
 test "planBuffers reuses expired slots" {

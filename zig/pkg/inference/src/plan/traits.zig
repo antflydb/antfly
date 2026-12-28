@@ -142,6 +142,8 @@ pub fn entry(comptime op: Op) Entry {
         .moeLinearNoBiasPair => .{ .trace = "moeLinearNoBiasPairOp" },
         .moeScatterAdd => .{ .trace = "moeScatterAddOp" },
         .moeSelectRoutes => .{ .trace = "moeSelectRoutesOp" },
+        .moeSelectRoutesTensor => .{ .trace = "moeSelectRoutesTensorOp" },
+        .moeRoutedExperts => .{ .trace = "moeRoutedExpertsOp" },
         .setMoeExpertScale => .{ .trace = "setMoeExpertScaleOp" },
         .evalTensor => .{ .trace = "evalTensorOp" },
         .argmaxLastRow => .{ .trace = "argmaxLastRowOp" },

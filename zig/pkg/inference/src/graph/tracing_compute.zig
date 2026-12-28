@@ -1893,6 +1893,63 @@ pub const TracingCompute = struct {
         };
     }
 
+    /// Device route selection as a `fused_moe_select_routes_tensor` node:
+    /// the ids and weights handles both name it; the interpreter keeps the
+    /// weights and, by liveness, the scale and bias inputs.
+    fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
+        const tc = fromCtx(ctx);
+        const scale_id = if (request.expert_scale) |sc| nodeIdFromCT(sc) else null_node;
+        const bias_id = if (request.route_bias) |b| nodeIdFromCT(b) else null_node;
+        const id = try tc.graph.addNode(.{
+            .op = .{ .fused_moe_select_routes_tensor = .{
+                .layer_index = @intCast(request.layer_index),
+                .rows = @intCast(request.total),
+                .num_experts = @intCast(request.num_experts),
+                .top_k = @intCast(request.top_k),
+                .logit_scale = request.router_logit_scale,
+                .route_scale = request.route_scale,
+                .biased_sigmoid = request.scoring == .biased_sigmoid,
+                .bf16_logits = request.bf16_logits,
+            } },
+            .output_shape = Shape.init(.i32, &.{ @intCast(request.total), @intCast(request.top_k) }),
+            .inputs = .{ nodeIdFromCT(request.router_logits), scale_id, bias_id, null_node },
+            .num_inputs = 3,
+        });
+        return .{ .ids = try tc.makeHandle(id), .weights = try tc.makeHandle(id) };
+    }
+
+    /// Routed experts as a `fused_moe_expert_bank` node over the three banks
+    /// and a `fused_moe_routed_experts` node over the activations, the
+    /// routes and the bank. Block-scaled and stacked gate/up requests stay
+    /// on the backends that serve them.
+    fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
+        const tc = fromCtx(ctx);
+        if (request.block_scaled_format != null or request.packed_gate_up) return null;
+        const routes_id = nodeIdFromCT(request.route_ids);
+        if (tc.graph.node(routes_id).op != .fused_moe_select_routes_tensor) return null;
+        const bank = try tc.graph.addNode(.{
+            .op = .{ .fused_moe_expert_bank = {} },
+            .output_shape = Shape.init(.f32, &.{1}),
+            .inputs = .{ nodeIdFromCT(request.w1), nodeIdFromCT(request.w3), nodeIdFromCT(request.w2), null_node },
+            .num_inputs = 3,
+        });
+        const id = try tc.graph.addNode(.{
+            .op = .{ .fused_moe_routed_experts = .{
+                .layer_index = @intCast(request.layer_index),
+                .rows = @intCast(request.total),
+                .hidden_size = @intCast(request.hidden_size),
+                .inter_size = @intCast(request.inter_size),
+                .num_experts = @intCast(request.num_experts),
+                .top_k = @intCast(request.top_k),
+                .activation = @backingInt(request.activation),
+            } },
+            .output_shape = Shape.init(.f32, &.{ @intCast(request.total), @intCast(request.hidden_size) }),
+            .inputs = .{ nodeIdFromCT(request.input), routes_id, bank, null_node },
+            .num_inputs = 3,
+        });
+        return tc.makeHandle(id);
+    }
+
     fn setMoeExpertScaleOp(ctx: *anyopaque, scale: CT) void {
         const tc = fromCtx(ctx);
         tc.last_moe_expert_scale = nodeIdFromCT(scale);

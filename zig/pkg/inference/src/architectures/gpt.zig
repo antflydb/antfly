@@ -13693,8 +13693,9 @@ fn moeFeedForwardInner(
 
     // Backends own the exact activation/geometry qualification for this
     // optional whole-MoE contract. In particular, qualified Gemma A4B uses
-    // gelu_new rather than SiLU.
-    if (cb.kind() != .graph and cb.vtable.moeRoutedExperts != null) {
+    // gelu_new rather than SiLU. The graph backend records the pair as
+    // nodes the interpreter runs on the real backend.
+    if (cb.vtable.moeRoutedExperts != null) {
         const trace_moe_weights = total > 1 and cb.kind() == .metal and getenvBool("ANTFLY_INFERENCE_METAL_TRACE_ROUTED_PREFILL_HOST");
         const weights_start = if (trace_moe_weights) monotonicNowNs() else 0;
         const w1 = try optionalMoeExpertWeight(cb, config, layer, 0, "w1", name_buf);
