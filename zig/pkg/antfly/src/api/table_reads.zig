@@ -6788,7 +6788,11 @@ pub const ProvisionedTableReadSource = struct {
         const projected = statementProjectionInput(input);
         const primary = tables_api.activePrimaryRows(span.statement_timeline != null, projected);
         const page = (reachable or joining) and local_query_contract.primaryMembershipPage(projected);
-        var shard = (try scopedRankedShardRequest(alloc, projected, primary or page)) orelse return null;
+        const text_count = !primary and requiresStatementCount(span.statement_timeline != null, projected);
+        var shard = if (text_count)
+            try textCountShardRequest(scratch, projected)
+        else
+            (try scopedRankedShardRequest(alloc, projected, primary or page)) orelse return null;
         if (!reachable) try prepareInlineAuthority(scratch, &shard);
         var adapter: ProvisionedTableReadSource = undefined;
         var borrowed: PreparedSpanRead = undefined;
@@ -6842,7 +6846,10 @@ pub const ProvisionedTableReadSource = struct {
             resolved = try distributed_reachable.resolvePinned(alloc, &graph, table, &req);
             var resolved_input = statementProjectionInput(req);
             resolved_input.graph_table_read_authorizer = null;
-            const bound = (try scopedRankedShardRequest(alloc, resolved_input, true)) orelse return error.UnsupportedQueryRequest;
+            const bound = if (text_count)
+                try textCountShardRequest(scratch, resolved_input)
+            else
+                (try scopedRankedShardRequest(alloc, resolved_input, true)) orelse return error.UnsupportedQueryRequest;
             for (pins.readers) |*entry| {
                 try checkQueryDeadline(req);
                 try entry.value.bindScope(bound);
@@ -7066,7 +7073,7 @@ pub const ProvisionedTableReadSource = struct {
                 }
             }
         }
-        if (req.hasDistributedFloor()) return error.UnsupportedQueryRequest;
+        if (req.hasDistributedFloor() or requiresStatementCount(prepared.statement_timeline != null, req)) return error.UnsupportedQueryRequest;
         if (defer_barrier) {
             // The owner planner declined this shape. Restore the original
             // admission guarantee before any fallback can touch storage.
@@ -10055,7 +10062,7 @@ pub const HostedProvisionedTableReadSource = struct {
             try requireStatementRoute(alloc, req, &routing_session, table_name, &route_snapshot, self.catalog.budget(queryRoutingDeadline(self.catalog, req)));
         if (try ProvisionedTableReadSource.executeOwnerRankedQuery(self, alloc, table_name, &route_snapshot, routing_session.tableRanges(route_snapshot.table_id), req, consistency, start_ns, delivery)) |page| return page;
         if (pinned_reachable) return error.UnsupportedQueryRequest;
-        if (req.hasDistributedFloor()) return error.UnsupportedQueryRequest;
+        if (req.hasDistributedFloor() or requiresStatementCount(route_snapshot.statement_timeline != null, req)) return error.UnsupportedQueryRequest;
         if (delivery == null and group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(req)) {
             var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return null;
             defer route.deinit(alloc);
@@ -12224,6 +12231,46 @@ test "retained read client search cohort keeps derived release at the coordinato
     try std.testing.expectError(error.Forbidden, request.derived_release.?.revalidate());
 }
 
+test "retained read client search cohort keeps typed count exclusions on the indexed owner" {
+    const a = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var parsed = try query_api.parsePublicQueryRequest(a, null, "docs",
+        \\{"query":{"bool":{"filter":[{"terms":["quick","fox"],"field":"body"}],"must_not":[{"match_phrase":"bad wolf","field":"body"}]}},"count":true}
+    );
+    defer parsed.deinit(a);
+    var req = parsed.req;
+    req.index_name = "text";
+    req.primary_text_index_name = "text";
+    req.offset = 20;
+    try std.testing.expect(!requiresStatementCount(false, req));
+    try std.testing.expect(requiresStatementCount(true, req));
+    const shard = try textCountShardRequest(scratch.allocator(), req);
+    try std.testing.expectEqual(0, shard.offset);
+    try std.testing.expectEqual(0, shard.limit);
+    try std.testing.expect(!shard.count_only and !shard.include_stored and !shard.include_all_fields);
+    try std.testing.expect(shard.filter_text == null and shard.exclusion_text == null);
+    try std.testing.expect(req.filter_text.? == .phrase and req.exclusion_text.? == .match_phrase);
+    const wire = try local_query_contract.encodeQueryRequestWithOptions(a, shard, true, true);
+    defer a.free(wire);
+    var remote = try query_api.parseQueryRequest(a, null, "docs", wire);
+    defer remote.deinit(a);
+    try std.testing.expectEqual(0, remote.req.limit);
+    const clauses = remote.req.full_text.?.bool_query;
+    try std.testing.expectEqual(1, clauses.must.len);
+    try std.testing.expectEqual(1, clauses.must_not.len);
+    try std.testing.expectEqualStrings("fox", clauses.must[0].phrase.terms[1]);
+    try std.testing.expectEqualStrings("bad wolf", clauses.must_not[0].match_phrase.text);
+    req.remote_snapshot = "explicit";
+    try std.testing.expect(!requiresStatementCount(true, req));
+    req.remote_snapshot = null;
+    req.read_mode = .snapshot;
+    try std.testing.expect(!requiresStatementCount(true, req));
+    req.read_mode = .published;
+    req.order_by = &.{.{ .field = "_id", .desc = true }};
+    try std.testing.expectError(error.UnsupportedQueryRequest, textCountShardRequest(scratch.allocator(), req));
+}
+
 test "retained read client search cohort pins counts and ID pages without expanding the scope of join keys" {
     const a = std.testing.allocator;
     var request = db_mod.types.SearchRequest{
@@ -12581,6 +12628,56 @@ fn prepareInlineAuthority(a: std.mem.Allocator, req: *db_mod.types.SearchRequest
     // This is the graph reservation marker. The complete filter and live
     // privacy version stay on both local and remote requests.
     req.authorization_filter_query_json = "";
+}
+
+// An ordinary document or text count has one visibility cut, even if
+// the owner planner cannot execute its predicate. Never fall through to
+// a per-group read. Explicit retained snapshots own their original cover.
+fn requiresStatementCount(active: bool, req: db_mod.types.SearchRequest) bool {
+    if (!active or (!req.count_only and req.limit != 0) or req.aggregations_json.len != 0 or
+        req.relation_aggregations_json.len != 0 or req.document_authority_mode != .none or
+        req.read_mode == .snapshot or req.remote_snapshot != null or req.native_query_cut != null or req.lake_read != null or
+        req.graph_queries.len != 0 or req.graph_retrievers.len != 0 or req.graph_metric_queries.len != 0 or
+        req.dense != null or req.sparse != null or req.dense_queries.len != 0 or req.sparse_queries.len != 0) return false;
+    return local_query_contract.primaryStatementRows(req) or queryNeedsDistributedTextStats(req);
+}
+
+// A count has no scoring window. Apply typed text predicates with the
+// same analyzer and immutable postings as the one scorer. The structured
+// scope (including the complete row grant) stays on the pinned owner.
+// The query nodes borrow the coordinator's arena through reader release.
+fn textCountShardRequest(arena: std.mem.Allocator, req: db_mod.types.SearchRequest) !db_mod.types.SearchRequest {
+    if (!requiresStatementCount(true, req) or !queryNeedsDistributedTextStats(req) or
+        req.full_text_queries.len > 1 or req.order_by.len != 0 or req.merge_config != null or
+        req.highlight != null or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
+        (req.return_mode != .parent and req.return_mode != .member)) return error.UnsupportedQueryRequest;
+    var owner = req;
+    if (req.filter_text != null or req.exclusion_text != null) {
+        // A named artifact scorer and its primary predicate can refer to
+        // different indexes. Do not transplant a filter between analyzers.
+        if (req.full_text_queries.len != 0 or req.query != .match_all) return error.UnsupportedQueryRequest;
+        const base = req.full_text orelse return error.UnsupportedQueryRequest;
+        const Text = db_mod.types.TextQuery;
+        var required: [2]Text = undefined;
+        var n: usize = 0;
+        if (base != .match_all) {
+            required[n] = base;
+            n += 1;
+        }
+        if (req.filter_text) |predicate| {
+            required[n] = predicate;
+            n += 1;
+        }
+        owner.full_text = .{ .bool_query = .{
+            .must = try arena.dupe(Text, required[0..n]),
+            .must_not = if (req.exclusion_text) |predicate| try arena.dupe(Text, &.{predicate}) else &.{},
+        } };
+        owner.filter_text = null;
+        owner.exclusion_text = null;
+    }
+    // Reuse the zero-window count plan. This also transfers any distributed
+    // floor to the coordinator and removes coordinator-only grant callbacks.
+    return (try planShard(arena, owner, true, true)) orelse error.UnsupportedQueryRequest;
 }
 
 fn scopedRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest, allow_primary: bool) !?db_mod.types.SearchRequest {
@@ -13778,7 +13875,7 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
         defer if (statement_id.stats) |stats| stats.observeMerge(platform_time.monotonicNs() -| merge_start, 0);
         break :merging if (fuse_lists)
             try statement_fusion.mergeCaptured(alloc, req, results, if (aggregate) &domain_rows else null, if (relation) |r| r.original.captured_relations else &.{})
-        else if ((req.count_only or req.limit == 0) and local_query_contract.primaryStatementRows(req))
+        else if ((req.count_only or req.limit == 0) and (local_query_contract.primaryStatementRows(req) or requiresStatementCount(routed_pins, req)))
             try mergeStatementCounts(alloc, results)
         else if (numeric and (req.count_only or req.limit == 0))
             db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = @intCast(total) }
@@ -37501,6 +37598,84 @@ fn implementationTests() type {
             var parsed_background = try parseTextStatsRequest(alloc, "docs", background_body);
             defer parsed_background.deinit(alloc);
             try std.testing.expectError(error.IdentityReadGenerationChanged, collectBackgroundTextStatsFromDbForRequest(alloc, &db, parsed_background));
+        }
+
+        test "aggregation completeness over pinned ranked rows counts authorized text beyond the page across both owners" {
+            const a = std.testing.allocator;
+            var left_dir = try TestDirectory.init("antfly-api-text-count-left");
+            defer left_dir.cleanup();
+            var right_dir = try TestDirectory.init("antfly-api-text-count-right");
+            defer right_dir.cleanup();
+            var left = try db_mod.DB.open(a, left_dir.path(), .{ .start_index_workers = false });
+            defer left.close();
+            var right = try db_mod.DB.open(a, right_dir.path(), .{ .start_index_workers = false });
+            defer right.close();
+            const databases = [_]*db_mod.DB{ &left, &right };
+            for (databases, "az") |database, prefix| {
+                try database.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+                var writes: [15]db_mod.types.BatchWrite = undefined;
+                var keys: [writes.len][8]u8 = undefined;
+                for (&writes, &keys, 0..) |*row, *key, i| {
+                    row.* = .{ .key = try std.fmt.bufPrint(key, "{c}-{d}", .{ prefix, i }), .value = switch (i) {
+                        12 => "{\"body\":\"quick fox bad wolf\"}",
+                        13 => "{\"body\":\"quick\"}",
+                        else => "{\"body\":\"quick fox\"}",
+                    } };
+                }
+                try database.batch(.{ .writes = &writes, .sync_level = .full_index });
+            }
+            var parsed = try query_api.parsePublicQueryRequest(a, null, "docs",
+                \\{"query":{"bool":{"filter":[{"terms":["quick","fox"],"field":"body"}],"must_not":[{"match_phrase":"bad wolf","field":"body"}]}},"count":true}
+            );
+            defer parsed.deinit(a);
+            var req = parsed.req;
+            req.index_name = "text";
+            req.primary_text_index_name = "text";
+            req.authorization_filter_query_json =
+                \\{"bool":{"must_not":[{"doc_id":{"ids":["a-14","z-14"]}}]}}
+            ;
+            req.filter_query_json = req.authorization_filter_query_json;
+            const cohort = @import("search_cohort.zig");
+            const groups = [_]u64{ 21, 34 };
+            for ([_]bool{ true, false }) |count_only| {
+                req.count_only = count_only;
+                req.limit = if (count_only) 2 else 0;
+                var scratch = std.heap.ArenaAllocator.init(a);
+                defer scratch.deinit();
+                var shard = try textCountShardRequest(scratch.allocator(), req);
+                try prepareInlineAuthority(scratch.allocator(), &shard);
+                const wire = try local_query_contract.encodeQueryRequestWithOptions(a, shard, true, true);
+                defer a.free(wire);
+                var remote = try query_api.parseQueryRequest(a, null, "docs", wire);
+                defer remote.deinit(a);
+                // The second owner receives the retained-reader wire request.
+                // Release both fences before the intervening replacement.
+                var readers: [2]cohort.Reader(RoutedRankedPin) = undefined;
+                var used: usize = 0;
+                defer for (readers[0..used]) |*entry| entry.value.deinit();
+                for (databases, groups, &readers, 0..) |database, id, *entry, i| {
+                    const request = if (i == 0) shard else remote.req;
+                    var fence = (try database.tryRankedStatementReadFence()) orelse return error.UnexpectedContention;
+                    defer fence.release();
+                    const pin = try database.captureRankedReadAtFence(a, &fence, .{ .table = "docs", .table_id = 7, .schema_version = null, .request = request });
+                    entry.* = .{
+                        .value = .{ .request = request, .owner = .{ .local = pin } },
+                        .proof = .{ .table_id = 7, .group_id = id, .topology_epoch = 1, .read_revision = pin.read_revision, .target_revision = pin.target_revision, .identity_generation = pin.identity_generation },
+                    };
+                    used += 1;
+                }
+                if (count_only) try left.batch(.{ .writes = &.{.{ .key = "a-0", .value = "{\"body\":\"changed\"}" }}, .sync_level = .full_index });
+                var pins = cohort.Cohort(RoutedRankedPin){ .alloc = a, .readers = &readers };
+                var meta = query_api.QueryResponseMeta{};
+                defer meta.deinit(a);
+                var result = try executeRankedCohort(a, &groups, req, &pins, &meta);
+                defer result.deinit();
+                try validateStatementDelivery(&readers, req);
+                try std.testing.expectEqual(2, meta.shard_reads.len);
+                try std.testing.expectEqual(0, result.hits.len);
+                try std.testing.expect(result.total_hits_relation == .exact);
+                try std.testing.expectEqual(@as(u32, if (count_only) 24 else 23), result.total_hits);
+            }
         }
 
         test "aggregation completeness preserves global ranked cover before owner capture" {
