@@ -278,7 +278,7 @@ pub const Client = struct {
     }
 };
 
-fn validDataUrl(base: []const u8) bool {
+pub fn validDataUrl(base: []const u8) bool {
     if (base.len > birth.PointRoute.max_data_url_bytes) return false;
     const uri = std.Uri.parse(base) catch return false;
     return (std.ascii.eqlIgnoreCase(uri.scheme, "http") or std.ascii.eqlIgnoreCase(uri.scheme, "https")) and

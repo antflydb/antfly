@@ -93,6 +93,7 @@ pub const PersistentReplicaState = struct {
         log_dir_owned = false;
         snapshot_dir_owned = false;
         errdefer self.deinit();
+        try layout.requireBackend(self.io_impl.io(), .file_image);
         try fs_paths.createDirPathPortable(self.io_impl.io(), self.layout.snapshot_dir);
         try self.load();
         try self.store.validate();
@@ -166,6 +167,10 @@ pub const PersistentReplicaState = struct {
         return self.completed_applied_index;
     }
 
+    pub fn snapshotDirectory(self: *PersistentReplicaState) snapshot_payload_store.Directory {
+        return .{ .io = self.io_impl.io(), .path = self.layout.snapshot_dir, .keyring = null };
+    }
+
     pub fn retainPublishedSnapshot(self: *PersistentReplicaState, expected: snapshot_payload_store.SnapshotIdentity, reference: [32]u8) !snapshot_payload_store.RetainedSnapshot {
         return self.retainPublishedSnapshotAlloc(self.alloc, expected, reference);
     }
@@ -189,7 +194,7 @@ pub const PersistentReplicaState = struct {
     }
 
     pub fn retainPublishedSnapshotAlloc(self: *PersistentReplicaState, alloc: std.mem.Allocator, expected: snapshot_payload_store.SnapshotIdentity, reference: [32]u8) !snapshot_payload_store.RetainedSnapshot {
-        return snapshot_payload_store.retainPublished(alloc, self.io_impl.io(), self.layout.snapshot_dir, try self.publishedSnapshotReceipt(expected), reference);
+        return self.snapshotDirectory().retain(alloc, try self.publishedSnapshotReceipt(expected), reference);
     }
 
     pub fn setAppliedIndex(self: *PersistentReplicaState, index: raft_engine.core.types.Index) !void {
@@ -241,28 +246,14 @@ pub const PersistentReplicaState = struct {
         const self: *PersistentReplicaState = @ptrCast(@alignCast(ptr));
         try validateConfState(metadata.conf_state);
         const previous = snapshotIdentity(self.store.snapshot_state.metadata);
-        self.prepared_snapshot_receipt = try snapshot_payload_store.writeArtifactWithReceipt(
-            self.alloc,
-            self.io_impl.io(),
-            self.layout.snapshot_dir,
-            metadata.index,
-            metadata.term,
-            artifact,
-        );
+        self.prepared_snapshot_receipt = try self.snapshotDirectory().publish(self.alloc, snapshotIdentity(metadata), artifact);
         try self.store.compactToSnapshot(.{ .metadata = metadata, .data = &.{} }, compact_index);
         try self.persist();
         self.deleteSupersededSnapshotPayload(previous, snapshotIdentity(metadata));
     }
 
     fn publishSnapshotPayload(self: *PersistentReplicaState, snapshot: raft_engine.core.types.Snapshot) !void {
-        self.prepared_snapshot_receipt = try snapshot_payload_store.writeWithReceipt(
-            self.alloc,
-            self.io_impl.io(),
-            self.layout.snapshot_dir,
-            snapshot.metadata.index,
-            snapshot.metadata.term,
-            snapshot.data,
-        );
+        self.prepared_snapshot_receipt = try self.snapshotDirectory().publishBytes(self.alloc, snapshotIdentity(snapshot.metadata), snapshot.data);
     }
 
     fn deleteSupersededSnapshotPayload(self: *PersistentReplicaState, previous: SnapshotIdentity, current: SnapshotIdentity) void {
@@ -291,13 +282,7 @@ pub const PersistentReplicaState = struct {
             return;
         }
         if (snapshot.data.len != 0) return error.InvalidReplicaState;
-        self.prepared_snapshot_receipt = try snapshot_payload_store.validateWithReceipt(
-            self.alloc,
-            self.io_impl.io(),
-            self.layout.snapshot_dir,
-            snapshot.metadata.index,
-            snapshot.metadata.term,
-        );
+        self.prepared_snapshot_receipt = try self.snapshotDirectory().verify(self.alloc, snapshotIdentity(snapshot.metadata), null);
     }
 
     fn storageInitialState(ptr: *anyopaque, alloc: std.mem.Allocator) !raft_engine.core.Storage.InitialState {
@@ -330,13 +315,7 @@ pub const PersistentReplicaState = struct {
         var snapshot = try self.store.storage().snapshot(alloc);
         errdefer snapshot.deinit(alloc);
         if (snapshot.data.len == 0 and snapshot.metadata.index != 0) {
-            snapshot.data = try snapshot_payload_store.readAlloc(
-                alloc,
-                self.io_impl.io(),
-                self.layout.snapshot_dir,
-                snapshot.metadata.index,
-                snapshot.metadata.term,
-            );
+            snapshot.data = try self.snapshotDirectory().read(alloc, snapshotIdentity(snapshot.metadata));
         }
         return snapshot;
     }

@@ -21,12 +21,28 @@ import re
 import stat
 from pathlib import Path
 
+from recovery.authority import open_pinned, read_bytes
+from recovery.standby_inventory import (
+    PLAINTEXT_METADATA,
+    TOPOLOGY,
+    credential_member,
+    validate_captures,
+)
+from recovery.standby_seed import SEEDS
+from recovery.envelope_rotation import validate_checkpoint_journal
 from recovery.manifest_trust import policy_binding, trust_pin
 from recovery.replica_directories import (
+    STANDALONE_METADATA_OWNER,
+    WORKFLOW_ROLES,
     live_table_root,
     replica_wal_path,
     table_owners,
     raft_catalog_location,
+    standalone_metadata_store,
+    validate_workflow_inventory,
+    ISSUER_JOBS,
+    job_sibling,
+    jobs_present,
 )
 from recovery.quepaxa_journals import SELECTOR_NAME, transfer_member
 from recovery.quepaxa import (
@@ -38,6 +54,8 @@ from recovery.quepaxa import (
 from recovery.archives import managed_table_inventory
 from recovery.evidence import (
     canonical_json_sha256,
+    auth_root_id,
+    validate_data_root,
     enrollment_envelopes,
     pin_inventory_file,
     inherited_journal_marker,
@@ -55,13 +73,21 @@ from recovery.index_controls import (
     wal_store,
     CONTROL_SEGMENT_KINDS,
     INDEX_DIRECTORIES,
-    VECTOR_SUFFIXES,
+    vector_file_candidate,
     secondary_envelopes,
     validate_authority_pin,
     SOURCE_CONTROL_NAMES,
 )
+from recovery.managed_generations import (
+    check_voter_binding,
+    managed_snapshot_owners,
+    track_managed_member,
+)
 from recovery.key_dependency import (
+    restore_spool_paths,
     valid_source_pin,
+    valid_name,
+    valid_nonempty_pin,
     quepaxa_generation,
     quepaxa_package_digest,
     quepaxa_transfer,
@@ -117,6 +143,7 @@ LAKE_CACHE_FORMAT = "lake_cache_key"
 ARTIFACT_ROOTS = {
     "artifact_root": ("verify-artifacts", "artifact_keyring"),
     "pgwire_spool": ("verify-pgwire-spool", "spool_keyring"),
+    "workflow_artifacts": ("verify-workflow-artifacts", "workflow_keyring"),
 }
 
 
@@ -320,7 +347,171 @@ def valid_cache_owner(owner):
     )
 
 
-def inventory(raw):
+def pin_primary_root(root, pins, root_id):
+    if root.resolve(strict=True) != root:
+        raise ValueError("expected a physical standalone root")
+    identity = root / "root_identity.checkpoint"
+    for path in (root, identity):
+        observed = file_generation(path.lstat())
+        if pins.setdefault(path, observed) != observed:
+            raise ValueError("standalone root changed during collection")
+    validate_data_root(root, pins, {}, root_id)
+
+
+def reject_pending_publication(store, family):
+    for marker in (
+        ".antfly-generation-publication-v2",
+        ".antfly-generation-publication-v2.tmp",
+    ):
+        try:
+            (store / marker).lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError(f"pending {family} publication")
+
+
+def pin_workflow_mounts(rosters, copies):
+    """Cover siblings outside the narrow per-role WAL and envelope walks."""
+    declared = {
+        Path(copy["path"])
+        for copy in copies
+        if copy["format"] == "directory_key" and "disposition" not in copy
+    }
+    pins = {}
+    for roster in rosters:
+        root = Path(roster["root"])
+        pin_primary_root(root, pins, roster["session_owner"].rsplit("/", 1)[1])
+        with os.scandir(root) as children:
+            for item in children:
+                if any(
+                    item.name.startswith(name + ".restore-stage-")
+                    for name in WORKFLOW_ROLES
+                ):
+                    raise ValueError("pending standalone workflow generation")
+                if item.name not in WORKFLOW_ROLES:
+                    continue
+                store = root / item.name
+                if (
+                    not item.is_dir(follow_symlinks=False)
+                    or store / "directory.key" not in declared
+                ):
+                    raise ValueError("unlisted standalone workflow directory")
+                pins[store] = file_generation(store.lstat())
+                reject_pending_publication(store, "standalone workflow")
+    return pins
+
+
+def pin_inventory_mount(root, pins):
+    """An unavailable volume blocks retirement even if the path later returns."""
+    try:
+        generation = file_generation(root.lstat())
+    except FileNotFoundError:
+        # Preserve structured results for all physical copies. No generation
+        # can satisfy this audit pin, including a replacement mount.
+        pins[root] = None
+        return False
+    if pins.setdefault(root, generation) != generation:
+        pins[root] = None
+        return False
+    return True
+
+
+def validate_standalone_mounts(copies, key_descriptors, mount_pins, *, audit=False):
+    roots = set()
+    for copy in copies:
+        if copy["format"] != "directory_key" or "disposition" in copy:
+            continue
+        path = Path(copy["path"])
+        root = path.parent
+        owner = copy["owner"]
+        metadata = owner == STANDALONE_METADATA_OWNER
+        if metadata != standalone_metadata_store(root):
+            if (
+                not owner.startswith("antfly/metadata-raft/")
+                or raft_catalog_location(root, owner) is None
+            ):
+                raise ValueError("standalone metadata owner differs from location")
+        root_id = auth_root_id(owner)
+        if root_id is None and not metadata:
+            continue
+        family = "standalone metadata" if metadata else "auth directory"
+        if (
+            key_descriptors is False
+            or path.name != "directory.key"
+            or path.anchor != "/"
+            or ".." in path.parts
+            or str(path) != copy["path"]
+            or root in roots
+        ):
+            raise ValueError(f"invalid {family} inventory or missing key descriptors")
+        roots.add(root)
+        if mount_pins is not None:
+            # Rotation and publication must still fail immediately on a lost
+            # account volume. Only the inventory auditor reports lost copies.
+            if audit and not pin_inventory_mount(root, mount_pins):
+                continue
+            if metadata:
+                if root.resolve(strict=True) != root:
+                    raise ValueError("expected a physical standalone metadata root")
+                generation = file_generation(root.lstat())
+                if mount_pins.setdefault(root, generation) != generation:
+                    raise ValueError("standalone metadata changed during inventory")
+            else:
+                pin_primary_root(root, mount_pins, root_id)
+            mount_pins.setdefault(root.parent, file_generation(root.parent.lstat()))
+            with os.scandir(root.parent) as children:
+                if any(
+                    c.name.startswith(root.name + ".restore-stage-") for c in children
+                ):
+                    raise ValueError(f"pending {family} generation")
+            reject_pending_publication(root, family)
+
+
+def validate_job_inventory(copies, base, pins, key_descriptors, *, audit=False):
+    """Link each issuer to its physical parent and the same recovery profile."""
+    expected = {}
+    found = {}
+    for copy in copies:
+        if copy["format"] != "directory_key" or "disposition" in copy:
+            continue
+        path = Path(os.path.abspath(base / copy["path"]))
+        store = path.parent
+        profile = copy.get("recovery_profile")
+        if store.name in ISSUER_JOBS:
+            if path in found or key_descriptors is False:
+                raise ValueError(
+                    "expected unique authenticated artifact reprocess envelope"
+                )
+            found[path] = copy["owner"], profile
+        sibling = job_sibling(store, copy["owner"])
+        if sibling is None:
+            continue
+        root, target = sibling
+        key = root / target.path / "directory.key"
+        if key in expected:
+            raise ValueError("ambiguous artifact reprocess parent")
+        expected[key] = target.owner, profile
+    if any(expected.get(key) != identity for key, identity in found.items()):
+        raise ValueError("artifact reprocess key differs from issuer mount")
+    if pins is None:
+        return
+    for path in expected:
+        store, root = path.parent, path.parent.parent
+        # Pin absence as well. Creating an issuer changes the parent directory.
+        if not pin_inventory_mount(root, pins):
+            if not audit:
+                raise ValueError("missing or changed artifact reprocess mount")
+            continue
+        if jobs_present(root, store.name):
+            if path not in found:
+                raise ValueError("unlisted artifact reprocess directory")
+            pins.setdefault(store, file_generation(store.lstat()))
+            reject_pending_publication(store, "artifact reprocess")
+        elif path in found:
+            raise ValueError("missing artifact reprocess directory")
+
+
+def inventory(raw, *, key_descriptors=None, mount_pins=None, base=Path(), audit=False):
     manifest = json.loads(raw, object_pairs_hook=unique_fields)
     if (
         not isinstance(manifest, dict)
@@ -345,6 +536,8 @@ def inventory(raw):
         ):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
         validate_authority_pin(copy)
+        if "managed_checkpoint_journal" in copy:
+            validate_checkpoint_journal(copy, key_descriptors=key_descriptors)
         if "quepaxa_generation" in copy:
             if (
                 fmt != "directory_key"
@@ -431,6 +624,14 @@ def inventory(raw):
                 or not copy[key].strip()
             ):
                 raise ValueError(f"invalid {key} at index {i}")
+        if fmt in RAFT_DIRECTORY_FORMATS and "disposition" not in copy:
+            physical_wrapper_locations(
+                copy.get("descriptor"), ordinary=fmt == ORDINARY_STATE_FORMAT
+            )
+        if "managed_raft_binding" in copy:
+            if key_descriptors is False:
+                raise ValueError("managed Raft binding requires key descriptors")
+            check_voter_binding(copy, Path(copy["path"]))
         if "disposition" in copy:
             if copy["disposition"] != "destroyed" or "recovery_profile" in copy:
                 raise ValueError(f"invalid destruction disposition at index {i}")
@@ -450,6 +651,7 @@ def inventory(raw):
             "directory_primary_checkpoint": ("owner",),
             "directory_index_checkpoint": (
                 "owner",
+                "manifest_sha256",
                 "envelope",
                 "envelope_sha256",
                 "lsm_scope",
@@ -473,8 +675,12 @@ def inventory(raw):
         for field in required.get(fmt, ()):
             if not isinstance(copy.get(field), str) or not copy[field].strip():
                 raise ValueError(f"{fmt} requires {field} at index {i}")
+        if fmt in SEEDS and not valid_name(copy.get("generation")):
+            raise ValueError("invalid standby seed generation")
         if fmt == LAKE_CACHE_FORMAT and not valid_cache_owner(copy.get("owner")):
             raise ValueError(f"invalid lake cache owner at index {i}")
+        if fmt == "workflow_artifacts" and not valid_name(copy.get("owner")):
+            raise ValueError(f"invalid workflow session owner at index {i}")
         if fmt in ARTIFACT_ROOTS and any(
             not isinstance(copy.get(field), str)
             or not re.fullmatch("[0-9a-f]{64}", copy[field])
@@ -499,10 +705,6 @@ def inventory(raw):
                 require_history_pin(copy)
             elif "quepaxa_history" in copy:
                 raise ValueError("unexpected QuePaxa history owner")
-        if fmt in RAFT_DIRECTORY_FORMATS:
-            physical_wrapper_locations(
-                copy.get("descriptor"), ordinary=fmt == ORDINARY_STATE_FORMAT
-            )
         if fmt == MANAGED_PRIMARY_FORMAT and (
             copy["kind"] not in ("document", "relational")
             or not re.fullmatch("[0-9a-f]{64}", copy["primary_binding"])
@@ -627,10 +829,16 @@ def inventory(raw):
                 raise ValueError(f"invalid index name at index {i}")
             if (copy["kind"] == "lsm_run") != ("lsm_scope" in copy):
                 raise ValueError(f"invalid index LSM scope at index {i}")
-        if fmt == "directory_index_checkpoint" and not re.fullmatch(
-            "[0-9a-f]{64}", copy["envelope_sha256"]
+        if fmt == "directory_index_checkpoint" and not valid_nonempty_pin(
+            copy["envelope_sha256"]
         ):
             raise ValueError(f"invalid index checkpoint envelope digest at index {i}")
+        if (
+            fmt in ("directory_primary_checkpoint", "directory_index_checkpoint")
+            and "manifest_sha256" in copy
+            and not valid_nonempty_pin(copy["manifest_sha256"])
+        ):
+            raise ValueError(f"invalid checkpoint manifest digest at index {i}")
         if "lsm_scope" in copy:
             if not valid_lsm_scope(copy):
                 raise ValueError(f"invalid index LSM scope at index {i}")
@@ -663,7 +871,33 @@ def inventory(raw):
     for copy in copies:
         if "control_ref" in copy and copy["control_ref"] not in controls:
             raise ValueError(f"unknown index WAL control reference for {copy['ref']}")
+    if manifest.get("standalone_workflows") and key_descriptors is False:
+        raise ValueError(
+            "standalone workflow audit requires key descriptors and WAL coverage"
+        )
+    validate_captures(copies, mount_pins)
+    validate_standalone_mounts(copies, key_descriptors, mount_pins, audit=audit)
+    rosters = manifest.get("standalone_workflows", [])
+    validate_workflow_inventory(rosters, copies)
+    validate_job_inventory(copies, base, mount_pins, key_descriptors, audit=audit)
+    if rosters and mount_pins is not None:
+        mount_pins.update(pin_workflow_mounts(rosters, copies))
     return copies
+
+
+def frozen_enrollment_markers(path):
+    """Return the physical enrollment files shared by audit and restart."""
+    if frozen_checkpoint(path):
+        if path.parent.name.endswith(".generation-images"):
+            return path / "manifest.bin", path / "generation-image.json"
+        return (path / "manifest.bin",)
+    if (
+        path.name.startswith("table-db.frozen-import-")
+        and mutable_table_primary(path)
+        and ".restore-stage-" not in path.name
+    ):
+        return (path.with_name(path.name + ".enrolled"),)
+    return ()
 
 
 def _retained_table_roles(groups, generations):
@@ -675,36 +909,20 @@ def _retained_table_roles(groups, generations):
             and mutable_table_primary(path)
         ):
             group = path.parent
-            if ".restore-stage-" in path.name:
-                # Generation exchange keeps the source owner, but each
-                # physical pair needs its own keys and journal inventory.
-                frozen = path.name.startswith("table-db.frozen-import-")
-                required = (
-                    path / "directory.key",
-                    path / "change_journal/directory.key",
-                )
-            else:
-                marker = path.with_name(path.name + ".enrolled")
-                if marker not in generations:
-                    raise ValueError(f"missing frozen table enrollment: {path}")
-                required = enrollment_envelopes(marker)
         elif path.parent.parent in groups and frozen_checkpoint(path):
             group = path.parent.parent
-            marker = path / "manifest.bin"
-            required = enrollment_envelopes(marker)
-            if (
-                not required
-                or marker not in generations
-                or (
-                    path.parent.name.endswith(".generation-images")
-                    and path / "generation-image.json" not in generations
-                )
-            ):
-                raise ValueError(
-                    f"invalid or incomplete frozen table checkpoint: {path}"
-                )
         else:
             continue
+        markers = frozen_enrollment_markers(path)
+        if markers:
+            required = enrollment_envelopes(markers[0])
+            if not required or any(marker not in generations for marker in markers):
+                raise ValueError(f"incomplete frozen table enrollment: {path}")
+        else:
+            # Generation exchange keeps the source owner, but each
+            # physical pair needs its own keys and journal inventory.
+            frozen = path.name.startswith("table-db.frozen-import-")
+            required = path / "directory.key", path / "change_journal/directory.key"
         for index, envelope in enumerate(required):
             if envelope not in generations:
                 raise ValueError("missing retained table envelope")
@@ -743,52 +961,346 @@ def restore_spool_commitment(base, members, receipts):
     return canonical_json_sha256(entries) if entries else None
 
 
-def restore_spool_inventory(generations):
-    """Require a committed key for each unfinished protected materialization."""
-    pending = {path for path in generations if path.name.startswith("source.spool.key")}
-    tables = {}
-    for path in generations:
-        match = re.fullmatch(
-            r"table-db\.restore-source-([0-9a-f]{64})\.materializing", path.name
-        )
-        if not match:
+RESTORE_SOURCE = re.compile(
+    r"table-db\.restore-source-([0-9a-f]{64})(\.materializing)?"
+)
+
+
+RESTORE_DECODER_STAGE = re.compile(
+    r"table-db\.restore-source-([0-9a-f]{64})\.restore-stage-0-\1"
+)
+PRIMARY_SPOOL = ".restore-primary-spool"
+VECTOR_SPOOL = ".restore-vector-spool"
+# FileCipher seals an empty scope marker with a 24-byte salt and a GCM tag.
+PRIMARY_MARKER_BYTES = 24 + 16
+
+
+def primary_spool_member(path):
+    """Track all encrypted parts, even outside a full payload walk."""
+    if PRIMARY_SPOOL in path.parts[-3:] or VECTOR_SPOOL in path.parts[-3:]:
+        return True
+    if (
+        path.parent.name == "legacy-manifest"
+        and path.parents[1].name.startswith("table-db.restore-source-")
+    ) or (
+        "logical-inputs" in path.parts[-3:]
+        and any(p.startswith("table-db.restore-source-") for p in path.parts[-4:])
+    ):
+        return True
+    # A released decoder or materialization is a tombstone. Include even
+    # unrecognized immediate children so a stale payload cannot be hidden by
+    # omitting it from the envelope-only inventory or the mounted projection.
+    if path.parent.name.startswith("table-db.restore-source-"):
+        if path.name == "progress-primary.enc" or RESTORE_SOURCE.fullmatch(
+            path.parent.name
+        ):
+            return True
+    if path.name not in {
+        "directory.key",
+        "directory.key.next",
+        "restore-source.scope",
+        "restore-source.released",
+        "restore-source.native-manifest",
+    }:
+        return False
+    parent = path.parent
+    source = parent.parent if parent.name == "files" else parent
+    return source.name.startswith("table-db.restore-source-")
+
+
+def restore_primary_envelopes(generations):
+    """Bind physical decoder keys across the durable rename and publication.
+
+    The transfer progress key belongs to the live table. The encrypted LSM
+    parts have an independent directory key that moves with the files.
+    Only the engine can authenticate scope.enc and the payload on resume.
+    """
+    for tree in generations:
+        # primaryCipher uses writeAtomic. Its unpublished envelope may
+        # require a different key, even before the spool marker is written.
+        if tree.name == "directory.key.next" and primary_spool_member(tree):
+            raise ValueError("pending restore decoder key")
+        if tree.name != PRIMARY_SPOOL:
+            if tree.name == "progress-primary.enc" and tree.parent.name.startswith(
+                "table-db.restore-source-"
+            ):
+                # The tree may already have moved out of the work directory.
+                files = tree.parent / "files"
+                if files in generations and files / PRIMARY_SPOOL not in generations:
+                    raise ValueError("missing materializing primary spool")
             continue
-        released = path / "restore-source.released"
-        key = path / "source.spool.key"
-        if released in generations:
-            if key in generations or pin_inventory_file(
-                released, generations[released], {}
-            )[0] != bytes.fromhex(match[1]):
-                raise ValueError("invalid released restore spool")
-        elif key in generations:
-            pending.remove(key)
-            tables.setdefault(path.parent / "table-db", {})[match[1]] = key
+        decoder = tree.parent
+        pending = decoder.name == "files"
+        source = decoder.parent if pending else decoder
+        match = RESTORE_SOURCE.fullmatch(source.name)
+        if pending:
+            if (
+                not match
+                or not match[2]
+                or (
+                    source in generations
+                    and source / "source.spool.key" not in generations
+                )
+            ):
+                raise ValueError("unbound materializing primary spool")
         else:
+            if not match:
+                match = RESTORE_DECODER_STAGE.fullmatch(source.name)
+            elif match[2]:
+                raise ValueError("misplaced primary spool")
+        if not match or not live_table_root(source.parent / "table-db"):
+            raise ValueError("invalid primary spool location")
+
+        key = decoder / "directory.key"
+        marker = tree / "scope.enc"
+        active = decoder / "restore-source.scope"
+        if (
+            key not in generations
+            or decoder / "restore-source.released" in generations
+            or marker not in generations
+            or generations[marker][2] != PRIMARY_MARKER_BYTES
+            or not stat.S_ISREG(marker.lstat().st_mode)
+        ):
+            raise ValueError("incomplete primary spool enrollment")
+        if not pending or active in generations:
+            manifest = decoder / "restore-source.native-manifest"
+            if (
+                active not in generations
+                or generations[active][2] != 32
+                or pin_inventory_file(active, generations[active], {})[0]
+                != bytes.fromhex(match[1])
+                or manifest not in generations
+                or not generations[manifest][2]
+                or not stat.S_ISREG(manifest.lstat().st_mode)
+            ):
+                raise ValueError("invalid primary spool publication")
+        yield source.parent, match[1], key
+
+
+def _check_rewrite_frame(source, scope, generations):
+    try:
+        from blake3 import blake3
+    except ImportError as exc:
+        raise ValueError("rewrite frame verification requires blake3") from exc
+
+    def check_header(path, magic, minimum):
+        with open_pinned([(path, generations[path])]) as (stream, size):
+            if size < minimum or stream.read(len(magic)) != magic:
+                raise ValueError("invalid protected rewrite frame header")
+
+    receipt = source / "rewrite-frame.receipt"
+    payload = source / "rewrite-frame.ref3"
+    directory = source / "rewrite-frame.directory"
+    if (
+        source / "restore-source.scope" not in generations
+        or source / "restore-source.released" in generations
+        or source / "directory.key" not in generations
+        or payload not in generations
+        or receipt not in generations
+        or generations[receipt][2] != 112
+    ):
+        raise ValueError("incomplete rewrite frame enrollment")
+
+    # Match rewrite_tail_spool.Receipt and its chunked directory flag.
+    raw = read_bytes([(receipt, generations[receipt])], limit=112)
+    encoded = int.from_bytes(raw[72:76], "little")
+    chunked = bool(encoded >> 31)
+    total = encoded & 0x7FFFFFFF
+    progress = int.from_bytes(raw[76:80], "little")
+    if (
+        raw[:32] != scope
+        or blake3(raw[:80]).digest() != raw[80:]
+        or not int.from_bytes(raw[32:40], "little")
+        or not 0 < total <= (256 if chunked else 16) * 1024**2
+        or progress > total
+        or (chunked and directory not in generations)
+    ):
+        raise ValueError("invalid rewrite frame receipt")
+    # A reset can leave an empty frame at zero progress. An unacknowledged
+    # suffix can survive a crash. Check only the committed lower bound.
+    if progress or generations[payload][2]:
+        blocks = (progress + 65535) // 65536
+        check_header(payload, b"AFSRC01\x02", 56 + progress + 40 * blocks)
+    if directory in generations:
+        check_header(directory, b"AFDMCK04", 80)
+
+
+def rewrite_frame_owners(generations):
+    """Resolve retained rewrite files to the live target, never the decoder.
+
+    The engine authenticates the disposable frame when resuming. Inventory
+    pins its generation and checks the receipt's physical scope without
+    reading the (potentially large) frame or treating it as a second key.
+    """
+    sources = {}
+    for path in generations:
+        if not path.name.startswith("rewrite-frame."):
+            continue
+        source = path.parent
+        match = RESTORE_SOURCE.fullmatch(source.name)
+        if (
+            not match
+            or match[2]
+            or not live_table_root(source.parent / "table-db")
+            or path.name
+            not in (
+                "rewrite-frame.ref3",
+                "rewrite-frame.receipt",
+                "rewrite-frame.directory",
+            )
+            or not stat.S_ISREG(path.lstat().st_mode)
+        ):
+            raise ValueError("unexpected rewrite frame member")
+        sources[source] = match[1]
+    for source, scope in sources.items():
+        _check_rewrite_frame(source, bytes.fromhex(scope), generations)
+        yield source.parent / "table-db" / "directory.key"
+
+
+def _check_restore_scope(marker, scope, generations):
+    generation = generations.get(marker)
+    if (
+        generation is None
+        or generation[2] != 32
+        or pin_inventory_file(marker, generation, {})[0] != bytes.fromhex(scope)
+    ):
+        raise ValueError("invalid restore source scope")
+
+
+def _restore_directories(generations, *, materializing, group=None):
+    """Match releaseSourceAt, which publishes a fresh tree with only a tombstone."""
+    released = set()
+    for path in generations:
+        if group is not None and path.parent != group:
+            continue
+        match = RESTORE_SOURCE.fullmatch(path.name)
+        if not match or bool(match[2]) != materializing:
+            continue
+        marker = path / "restore-source.released"
+        if marker in generations:
+            _check_restore_scope(marker, match[1], generations)
+            released.add(path)
+        else:
+            yield path, match[1]
+    if released and any(
+        member.name != "restore-source.released" and member.parent in released
+        for member in generations
+    ):
+        raise ValueError("released restore directory still contains retained members")
+
+
+def _restore_file(path, generations, *, size=None):
+    if (
+        path not in generations
+        or (size is not None and generations[path][2] != size)
+        or not stat.S_ISREG(path.lstat().st_mode)
+    ):
+        raise ValueError("missing or malformed restore spool member")
+
+
+def _vector_spool_slot(tree, generations):
+    """Match restore_vector_spool.openTree, retainTree and decoder publication."""
+    decoder = tree.parent
+    working = decoder.name == "files"
+    source = decoder.parent if working else decoder
+    match = RESTORE_SOURCE.fullmatch(source.name)
+    if match and bool(match[2]) == working:
+        role = "vectors-working" if working else "vectors"
+    elif not working and (match := RESTORE_DECODER_STAGE.fullmatch(source.name)):
+        role = "vectors-staged"
+    else:
+        raise ValueError("invalid restore vector spool location")
+    if (
+        source / "restore-source.released" in generations
+        or decoder / "restore-source.released" in generations
+        or decoder / PRIMARY_SPOOL in generations
+    ):
+        raise ValueError("invalid restore vector spool location")
+    _restore_file(tree / "scope.enc", generations, size=PRIMARY_MARKER_BYTES)
+    if not working or decoder / "restore-source.scope" in generations:
+        _check_restore_scope(decoder / "restore-source.scope", match[1], generations)
+        _restore_file(decoder / "directory.key", generations)
+        # Without a native manifest the immutable vector file list is
+        # authenticated separately by the legacy logical decoder.
+        manifest = decoder / "restore-source.native-manifest"
+        inventory = tree / "inventory.enc"
+        if manifest not in generations and inventory not in generations:
+            # loadRetainedNativeManifest also reads a previously committed
+            # manifest beside the work journal.
+            work = source.with_name(f"table-db.restore-source-{match[1]}.materializing")
+            manifest = work / "native-generation.json"
+        if manifest in generations:
+            _restore_file(manifest, generations)
+            if not generations[manifest][2]:
+                raise ValueError("empty restore vector manifest")
+        else:
+            _restore_file(inventory, generations)
+            if generations[inventory][2] <= PRIMARY_MARKER_BYTES + 12:
+                raise ValueError("incomplete restore vector inventory")
+    return source.parent / "table-db", f"{match[1]}.{role}"
+
+
+def restore_spool_inventory(generations):
+    """Account for each independent progress, logical input and vector key."""
+    pending = set()
+    work_members = {}
+    tables = {}
+
+    def enroll(table, slot):
+        _, key = restore_spool_paths(table, slot)
+        if not live_table_root(table) or key not in generations:
             raise ValueError("missing restore spool key")
-    if pending:
+        _restore_file(key, generations)
+        tables.setdefault(table, {})[slot] = key
+
+    for path in generations:
+        if path.name.startswith("source.spool.key"):
+            pending.add(path)
+        if path.parent.name.endswith(".materializing"):
+            work_members.setdefault(path.parent, set()).add(path.name)
+        if path.name == VECTOR_SPOOL:
+            enroll(*_vector_spool_slot(path, generations))
+
+    for work, scope in _restore_directories(generations, materializing=True):
+        table = work.parent / "table-db"
+        members = work_members.get(work, set())
+        # pinLegacyNativeForOwner and stepPinnedPart each open an independent
+        # envelope. Logical-only restores need no root progress key.
+        if "legacy-manifest" in members:
+            enroll(table, scope + ".legacy-manifest")
+            _restore_file(work / "legacy-manifest/identity.enc", generations, size=80)
+        if "logical-inputs" in members:
+            _restore_file(work / "native-generation.json", generations)
+            for role in ("store", "change-journal"):
+                part = work / "logical-inputs" / (role + ".bin")
+                if role == "store" or part in generations:
+                    enroll(table, scope + "." + role)
+                    _restore_file(part / "source.afb.enc", generations)
+        if not members.intersection(
+            {"legacy-manifest", "logical-inputs"}
+        ) or members - {
+            "legacy-manifest",
+            "logical-inputs",
+            "native-generation.json",
+            "backup-seal-receipt.json",
+        }:
+            enroll(table, scope)
+
+    if pending != {key for slots in tables.values() for key in slots.values()}:
         raise ValueError("unaccounted restore spool key")
     return tables
 
 
 def restore_source_envelopes(group, generations):
     """Bind decoder caches to their physical scopes, never to the live owner."""
-    for path in generations:
-        if path.parent != group:
-            continue
-        match = re.fullmatch(r"table-db\.restore-source-([0-9a-f]{64})", path.name)
-        if not match:
-            continue
-        active = path / "restore-source.scope"
-        released = path / "restore-source.released"
-        if (active in generations) == (released in generations):
-            raise ValueError("ambiguous restore source state")
-        marker = active if active in generations else released
-        if pin_inventory_file(marker, generations[marker], {})[0] != bytes.fromhex(
-            match[1]
-        ):
-            raise ValueError("invalid restore source scope")
-        if marker == active:
-            yield path / "directory.key"
+    for path, scope in _restore_directories(
+        generations, materializing=False, group=group
+    ):
+        _check_restore_scope(path / "restore-source.scope", scope, generations)
+        key = path / "directory.key"
+        if key not in generations:
+            raise ValueError("restore source key differs from release state")
+        yield key
 
 
 def table_sibling_snapshot(table):
@@ -799,8 +1311,19 @@ def table_sibling_snapshot(table):
     )
     expected = {path for _, _, _, path in _retained_table_roles({group}, generations)}
     expected.update(restore_source_envelopes(group, generations))
-    if restore_spool_inventory(generations).keys() - {table}:
+    expected.update(
+        key for root, _, key in restore_primary_envelopes(generations) if root == group
+    )
+    spools = restore_spool_inventory(generations)
+    if spools.keys() - {table}:
         raise ValueError("unexpected nested restore spool")
+    # An archived primary may have its own directory envelope beside the
+    # vector tree before the decoder moves to its published name.
+    for key in spools.get(table, {}).values():
+        if key.parent.name == VECTOR_SPOOL:
+            directory_key = key.parents[1] / "directory.key"
+            if directory_key in generations:
+                expected.add(directory_key)
     if envelopes != expected or not required <= envelopes:
         raise ValueError("incomplete table sibling coverage")
     cache = {}
@@ -825,6 +1348,10 @@ def verify_reopened_envelopes(root, authenticated, rotated):
     if not rotated.items() <= authenticated.items():
         raise ValueError("reopened store differs from rotation completion")
     physical, required, generations, _ = directory_envelope_members(root)
+    # Completed cold-reopen receipts authenticate directory envelopes only.
+    # A pending transfer has a separate wrapping key and needs a spool audit.
+    if restore_spool_inventory(generations):
+        raise ValueError("reopened store contains an unaudited restore spool")
     if not required <= physical or physical != authenticated.keys():
         raise ValueError("incomplete reopened envelope inventory")
     cache = {}
@@ -904,7 +1431,21 @@ def directory_envelope_members(
                 elif (
                     snapshot_entry
                     or track_payloads
-                    or item.name.startswith("source.spool.key")
+                    or track_managed_member(member)
+                    # Auth migrations can publish to an operator-selected name.
+                    # Pin WAL markers even outside canonical replica paths.
+                    or item.name == "wal.protection"
+                    or credential_member(member)
+                    or member.name.casefold() == PLAINTEXT_METADATA
+                    or (
+                        member.name == TOPOLOGY
+                        and (
+                            directory.name == "content"
+                            or directory.parent.name == "generations"
+                        )
+                    )
+                    or primary_spool_member(member)
+                    or item.name.startswith(("source.spool.key", "rewrite-frame."))
                     or item.name in ("restore-source.scope", "restore-source.released")
                     or item.name in (SELECTOR_NAME, SELECTOR_NAME + ".partial")
                     or transfer_member(item.name)
@@ -917,7 +1458,7 @@ def directory_envelope_members(
                     or (item.name == "wal.log" and table_primary(directory))
                     or directory.name in INDEX_DIRECTORIES
                     or repair_candidate(item.name)
-                    or item.name.endswith(VECTOR_SUFFIXES)
+                    or vector_file_candidate(item.name)
                     or "indexes" in directory.parts
                     or "change_journal" in directory.parts
                 ):
@@ -925,6 +1466,22 @@ def directory_envelope_members(
                     generations[member] = file_generation(
                         item.stat(follow_symlinks=False)
                     )
+    if not siblings_only:
+        required.update(restore_source_envelopes(None, generations))
+    required.update(key for _, _, key in restore_primary_envelopes(generations))
+    owners = set(rewrite_frame_owners(generations))
+    if siblings_only:
+        # The separate live-table audit covers this key. Pin it here too
+        # so restart observation cannot substitute the target underneath us.
+        if owners - {root / "table-db" / "directory.key"}:
+            raise ValueError("unexpected nested rewrite frame")
+        for owner in owners:
+            info = owner.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("invalid rewrite frame owner")
+            generations[owner] = file_generation(info)
+    else:
+        required.update(owners)
     return envelopes, required, generations, snapshot_files
 
 
@@ -956,9 +1513,16 @@ class RaftSnapshotIndex:
                 raise ValueError("Raft snapshot outside its voter WAL audit")
 
 
-def raft_snapshot_members(root, copies, inventory_dir, *, by_wal=None):
+def raft_snapshot_members(
+    root, copies, inventory_dir, *, by_wal=None, receipts=None, snapshot_files=None
+):
     """Bind physical snapshot paths to the ordinary voter WAL owner."""
     root = Path(os.path.abspath(root))
+    if not isinstance(copies, (list, tuple)):
+        copies = tuple(copies)
+    managed = managed_snapshot_owners(
+        root, copies, inventory_dir, receipts, snapshot_files
+    )
     voters = {}
     wal_refs = {}
     declared = {}
@@ -980,6 +1544,10 @@ def raft_snapshot_members(root, copies, inventory_dir, *, by_wal=None):
             owner = validate_wal_owner(item["owner"])
             voter = path.parents[2]
             catalog = raft_catalog_location(path.parent, item["owner"])
+            if voter in managed:
+                # The native aggregate authenticates every sibling snapshot,
+                # including its cohort manifest and transferred primary.
+                continue
             if (
                 catalog is None
                 and replica_wal_path(path.parent)
@@ -1005,6 +1573,8 @@ def raft_snapshot_members(root, copies, inventory_dir, *, by_wal=None):
     for path, item in declared.items():
         retained = path.parent.name == "retained"
         directory = path.parent.parent if retained else path.parent
+        if directory.name == "snapshots" and directory.parent in managed:
+            raise ValueError("ordinary snapshot overlaps managed aggregate")
         if directory not in voters:
             continue
         if voters[directory].startswith("antfly/metadata-raft/"):

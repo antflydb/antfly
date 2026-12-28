@@ -367,8 +367,9 @@ separately before retiring keys.
 To migrate a plaintext store, call `stagePlaintext(secret, schema, path, sha256)`
 with a trusted hexadecimal source digest. Use `db.pendingProtectedMigrations(secret)`
 to discover pending work, then `migratePlaintext` with the same arguments to
-publish the verified copy. `cancelPlaintextCopy(secret, fileId)` applies only
-to an incomplete copy. See [managed table recovery](../../../zig/ENCRYPTION.md#named-managed-tables-in-an-embedded-directory).
+publish the verified copy. Each job reports a `stage_id` for its private
+staging directory. For a copying or cancelling job, use
+`cancelPlaintextCopy(secret, job.file_id)`. See [managed table recovery](../../../zig/ENCRYPTION.md#named-managed-tables-in-an-embedded-directory).
 
 ## JSON conventions
 

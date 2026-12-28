@@ -319,7 +319,7 @@ pub const Cache = struct {
     /// authorizes plaintext persistence for an unconfigured or protected node.
     pub fn initForNode(alloc: Allocator, node: anytype) Cache {
         const persistence: Persistence = if (node) |config|
-            if (config.lake_cache.keyring_path != null) .encrypted else if (config.allowsPlaintextLakeCache()) .plaintext else .memory_only
+            if (config.lake_cache.keyring_path != null) .encrypted else if (config.allowsPlaintextQueryCache()) .plaintext else .memory_only
         else
             .memory_only;
         var cache = Cache.initWithPersistence(alloc, if (node) |config| config.lake_cache.max_memory_bytes else null, persistence);

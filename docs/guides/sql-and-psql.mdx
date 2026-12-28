@@ -274,6 +274,23 @@ supported SHA profile.
 The application owns passphrase distribution and rotation. Volume
 and backup encryption cover separate copies of the data. [PostgreSQL pgcrypto](https://www.postgresql.org/docs/18/pgcrypto.html)
 
+### Represent binary values as text
+
+Use `encode(bytea, text)` when a text field must carry ciphertext or a
+digest. Use `decode(text, text)` to recover the bytes. For example, the
+following expression takes a hexadecimal string and returns its SHA-256
+digest as lowercase hexadecimal text.
+
+```sql
+SELECT encode(digest(decode($1::text, 'hex'), 'sha256'), 'hex');
+```
+
+Both functions accept `hex`, `base64` and `escape` in any letter case.
+Hex input uses pairs of digits without a `\x` prefix. Base64 output wraps
+after each 57 complete input bytes, so it can contain newlines.
+`base64url` is unsupported. Encoding is reversible and provides no
+confidentiality. Managed queries still require access to the source values.
+
 ### Typed SQL from TypeScript and Rust
 
 `@antfly/sdk/kysely` wires Kysely to the pgwire listener with Antfly's catalog for introspection, exact `BIGINT` and `NUMERIC` handling, type generation, and migrations guarded by a persistent lock:

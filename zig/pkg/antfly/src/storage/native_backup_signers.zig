@@ -23,13 +23,6 @@ const content_type = "application/octet-stream";
 const max_token_bytes = 4096;
 const max_config_bytes = 16 * 1024;
 
-pub fn signingRequiredFromEnvironment(environment: *const std.process.Environ.Map) !bool {
-    const value = environment.get("ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING") orelse return false;
-    if (std.mem.eql(u8, value, "1")) return true;
-    if (std.mem.eql(u8, value, "0")) return false;
-    return error.InvalidBackupSignerConfiguration;
-}
-
 pub fn requiredPolicyFromEnvironment(alloc: std.mem.Allocator, io: std.Io, environment: *const std.process.Environ.Map) !?attestation.PublicationPolicy {
     const path = environment.get("ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY") orelse return null;
     if (!std.fs.path.isAbsolute(path)) return error.InvalidBackupSignerConfiguration;
@@ -44,11 +37,10 @@ pub fn requiredWriteCipher(policy: ?attestation.PublicationPolicy) !archive.Ciph
     return launch;
 }
 
-pub fn requireSigning(required: bool, pin: ?attestation.PolicyPin, configured: ?*const attestation.Policy) !void {
-    const policy = configured orelse {
-        if (required or pin != null) return error.NativeBackupManifestSigningRequired;
-        return;
-    };
+/// Every native primary publication needs both signatures. An independent
+/// deployment pin can additionally restrict the repository and signer keys.
+pub fn requireSigning(pin: ?attestation.PolicyPin, configured: ?*const attestation.Policy) !void {
+    const policy = configured orelse return error.NativeBackupManifestSigningRequired;
     if (pin) |expected| {
         if (!std.meta.eql(expected, policy.pin())) return error.NativeBackupManifestPolicyChanged;
     }
@@ -225,20 +217,12 @@ test "backup signer endpoint rejects redirection, malformed credentials and inva
     try std.testing.expectEqualSlices(u8, "123", &bytes);
 }
 
-test "backup signer configuration validates the launch requirement and configuration path" {
+test "backup signer configuration and independent policy require absolute paths" {
     const a = std.testing.allocator;
     var environment = std.process.Environ.Map.init(a);
     defer environment.deinit();
     try std.testing.expect((try Configuration.loadFromEnvironment(a, std.testing.io, &environment)) == null);
     try std.testing.expect((try requiredPolicyFromEnvironment(a, std.testing.io, &environment)) == null);
-    try std.testing.expect(!try signingRequiredFromEnvironment(&environment));
-    try environment.put("ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING", "1");
-    try std.testing.expect(try signingRequiredFromEnvironment(&environment));
-    try std.testing.expect((try Configuration.loadFromEnvironment(a, std.testing.io, &environment)) == null);
-    try environment.put("ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING", "0");
-    try std.testing.expect(!try signingRequiredFromEnvironment(&environment));
-    try environment.put("ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING", "invalid");
-    try std.testing.expectError(error.InvalidBackupSignerConfiguration, signingRequiredFromEnvironment(&environment));
     try environment.put("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG", "relative.json");
     try std.testing.expectError(error.InvalidBackupSignerConfiguration, Configuration.loadFromEnvironment(a, std.testing.io, &environment));
     try environment.put("ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY", "relative.json");
@@ -278,23 +262,23 @@ test "backup signer requires the independently pinned repository generation and 
     const pin = required.signers;
     try std.testing.expectEqual(policy.pin(), pin);
     try std.testing.expectEqual(archive.Cipher.aes256_gcm, required.write_cipher);
-    try requireSigning(false, null, null);
-    try std.testing.expectError(error.NativeBackupManifestSigningRequired, requireSigning(true, null, null));
-    try std.testing.expectError(error.NativeBackupManifestSigningRequired, requireSigning(false, pin, null));
-    try requireSigning(false, pin, &policy);
+    try std.testing.expectError(error.NativeBackupManifestSigningRequired, requireSigning(null, null));
+    try std.testing.expectError(error.NativeBackupManifestSigningRequired, requireSigning(pin, null));
+    try requireSigning(null, &policy);
+    try requireSigning(pin, &policy);
 
     var alternate = policy;
     alternate.generation -= 1;
-    try std.testing.expectError(error.NativeBackupManifestPolicyChanged, requireSigning(false, pin, &alternate));
+    try std.testing.expectError(error.NativeBackupManifestPolicyChanged, requireSigning(pin, &alternate));
     alternate = policy;
     alternate.repository_id[0] ^= 1;
-    try std.testing.expectError(error.NativeBackupManifestPolicyChanged, requireSigning(false, pin, &alternate));
+    try std.testing.expectError(error.NativeBackupManifestPolicyChanged, requireSigning(pin, &alternate));
     alternate = policy;
     alternate.mldsa_public_key[0] ^= 1;
-    try std.testing.expectError(error.NativeBackupManifestPolicyChanged, requireSigning(false, pin, &alternate));
+    try std.testing.expectError(error.NativeBackupManifestPolicyChanged, requireSigning(pin, &alternate));
     alternate = policy;
     alternate.slhdsa_public_key[0] ^= 1;
-    try std.testing.expectError(error.NativeBackupManifestPolicyChanged, requireSigning(false, pin, &alternate));
+    try std.testing.expectError(error.NativeBackupManifestPolicyChanged, requireSigning(pin, &alternate));
 }
 
 test "backup signer requires a live deadline before opening its credential" {

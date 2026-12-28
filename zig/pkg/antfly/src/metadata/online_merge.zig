@@ -122,7 +122,12 @@ pub const State = struct {
         return enrollment.authority().eql(self.scope.fence.namespace);
     }
 
+    pub fn guardsVectors(self: State) bool {
+        return self.version == 2;
+    }
+
     pub fn dagDecoderVersion(self: State) ?u16 {
+        if (self.guardsVectors()) return @import("topology_protocol.zig").guarded_vector_merge_version;
         const enrollment = self.dag_enrollment orelse return null;
         const protocol = @import("topology_protocol.zig");
         if (self.movesDagAuthority()) return protocol.dag_donor_merge_admission_version;
@@ -143,7 +148,11 @@ pub const State = struct {
     }
     pub fn validate(self: State) !void {
         try self.scope.validate();
-        if (self.version != 1 or self.revision == 0) return error.InvalidOnlineMergeState;
+        if ((self.version != 1 and !self.guardsVectors()) or self.revision == 0) return error.InvalidOnlineMergeState;
+        if (self.guardsVectors() and (self.scope.authority != .raft or self.scope.fence.role != .merge_source or
+            self.dag_enrollment != null or self.artifact_catalog == null or self.artifact_catalog.?.effect_protocol < 17 or
+            self.receiver_artifact_catalog == null or (self.certificate != null and !self.certificate.?.provenance_required)))
+            return error.InvalidOnlineMergeState;
         if (self.artifact_catalog) |binding| if (!binding.valid()) return error.InvalidOnlineMergeState;
         if (self.receiver_artifact_catalog) |binding| if (binding.epoch == 0 or self.artifact_catalog == null or !binding.compatible(self.artifact_catalog.?)) return error.InvalidOnlineMergeState;
         if (self.dag_enrollment) |enrollment| {
@@ -219,7 +228,7 @@ pub fn updateAllowed(previous: State, next: State) bool {
     previous.validate() catch return false;
     next.validate() catch return false;
     if (previous.eql(next)) return true;
-    if (!std.meta.eql(previous.scope, next.scope) or !std.meta.eql(previous.artifact_catalog, next.artifact_catalog) or !std.meta.eql(previous.receiver_artifact_catalog, next.receiver_artifact_catalog) or !std.meta.eql(previous.dag_enrollment, next.dag_enrollment) or previous.terminal() or
+    if (previous.version != next.version or !std.meta.eql(previous.scope, next.scope) or !std.meta.eql(previous.artifact_catalog, next.artifact_catalog) or !std.meta.eql(previous.receiver_artifact_catalog, next.receiver_artifact_catalog) or !std.meta.eql(previous.dag_enrollment, next.dag_enrollment) or previous.terminal() or
         previous.revision == std.math.maxInt(u64) or next.revision != previous.revision + 1 or next.acknowledged < previous.acknowledged) return false;
     if (previous.certificate) |certificate| if (next.certificate == null or !certificate.eql(next.certificate.?)) return false;
     if (previous.certificate == null and next.certificate != null and !(previous.phase == .publish and next.phase == .snapshot)) return false;
@@ -282,6 +291,27 @@ test "metadata ordered artifact inventory binding is immutable and carried by so
     try std.testing.expectError(error.OnlineMergeReceiptMismatch, verify(state, observation));
     observation.source_progress.?.artifact_catalog = state.artifact_catalog;
     try verify(state, observation);
+}
+
+test "metadata ordered artifact inventory guarded vector seal is immutable through retries" {
+    var state = testState();
+    state.version = 2;
+    state.artifact_catalog = .{ .epoch = 3, .digest = @splat(7), .semantic_digest = @splat(8), .effect_protocol = 17 };
+    state.receiver_artifact_catalog = state.artifact_catalog;
+    const issue = (try decide(state, .{ .scope = state.scope }, false)).execute.source_command;
+    try std.testing.expect(issue.admit.guarded_vectors);
+    try issue.validate();
+    var next = state;
+    next.phase = .publish;
+    next.revision += 1;
+    try std.testing.expect(updateAllowed(state, next));
+    next.version = 1;
+    try std.testing.expect(!updateAllowed(state, next));
+    state.certificate = testCertificate(state);
+    state.acknowledged = state.certificate.?.cut.retained_start;
+    try std.testing.expectError(error.InvalidOnlineMergeState, state.validate());
+    state.certificate.?.provenance_required = true;
+    try state.validate();
 }
 
 pub const Capabilities = struct {
@@ -350,7 +380,7 @@ fn verify(current: State, observation: Observation) !void {
     if (!std.meta.eql(current.scope, observation.scope)) return error.OnlineMergeReceiptMismatch;
     if (observation.retained_reclaimable > observation.retained_head or observation.retained_reclaimed > observation.retained_reclaimable) return error.OnlineMergeReceiptMismatch;
     if (observation.source_progress) |progress| {
-        if (!std.meta.eql(current.artifact_catalog, progress.artifact_catalog) or !std.meta.eql(current.dag_enrollment, progress.dag_enrollment)) return error.OnlineMergeReceiptMismatch;
+        if (current.guardsVectors() != progress.guarded_vectors or !std.meta.eql(current.artifact_catalog, progress.artifact_catalog) or !std.meta.eql(current.dag_enrollment, progress.dag_enrollment)) return error.OnlineMergeReceiptMismatch;
         if (!std.mem.eql(u8, &progress.namespace, &current.scope.namespace()) or progress.consumer_epoch != current.scope.consumer_epoch or
             !std.mem.eql(u8, &progress.pin, &current.scope.pin())) return error.OnlineMergeReceiptMismatch;
         if (current.certificate) |certificate| if (progress.admitted_applied_index != certificate.cut.applied_index or progress.start != certificate.cut.retained_start or
@@ -385,6 +415,7 @@ pub fn decide(current: State, observation: Observation, cancel: bool) !Decision 
             return .{ .execute = .{ .source_command = .{ .admit = .{
                 .scope = current.scope,
                 .artifact_catalog = current.artifact_catalog,
+                .guarded_vectors = current.guardsVectors(),
                 .dag_enrollment = current.dag_enrollment,
                 .ttl_sources = if (progress) |value| value.ttl_sources else true,
                 .context_audiences = if (progress) |value| value.context_audiences else true,

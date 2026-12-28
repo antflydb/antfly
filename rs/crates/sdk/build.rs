@@ -286,7 +286,7 @@ fn inject_table_restore_policy(code: &mut String) {
             )
             .replace(
                 accepted,
-                "202u16 => crate::decode_table_restore(response, body).await,",
+                "202u16 => crate::decode_table_restore(response, body, idempotency_key.map(|key| key.as_str())).await,",
             );
         code.replace_range(start..end, &rewritten);
     }

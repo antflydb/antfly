@@ -636,8 +636,21 @@ class CacheTest(unittest.TestCase):
             gc.collect("zig", self.cache, self.current)
             self.assertTrue(self.old.exists())
             consumer.unlink()
-            with mock.patch.object(Path, "lstat", side_effect=PermissionError):
+            # On Python 3.12, is_symlink() also calls lstat(). Simulate an
+            # unreadable consumer without blocking the cache root checks.
+            original_lstat = Path.lstat
+            checked = False
+
+            def unreadable_consumer(path):
+                nonlocal checked
+                if path == consumer:
+                    checked = True
+                    raise PermissionError
+                return original_lstat(path)
+
+            with mock.patch.object(Path, "lstat", unreadable_consumer):
                 gc.collect("zig", self.cache, self.current)
+            self.assertTrue(checked)
             self.assertTrue(self.old.exists())
             self.assertIn(OTHER, gc.read_index(self.cache / gc.INDEX)[1])
 

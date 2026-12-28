@@ -281,6 +281,7 @@ pub fn definition(tag: Tag) Policy {
         .store_root_pq_pins => .{ .access = .read, .grant = .admin },
         .managed_checkpoint_authority => .{ .access = .read, .grant = .admin },
         .start_managed_checkpoint_policy => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .coordinator },
+        .change_managed_checkpoint => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional },
         .activate_managed_checkpoint_policy => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional },
         .native_raft_return_cutover => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .decoder = .native_return },
         .reserve_quepaxa_successor => .{ .access = .mutation, .grant = .admin, .protocol = .voter_reconfiguration },
@@ -618,6 +619,20 @@ test "catalog delegation binds only the authority of the verified command" {
     try ordinary.authorizeDelegation(.{});
     try std.testing.expectEqual(ServiceToken.inherited, ordinary.serviceToken());
     try std.testing.expectEqual(ServiceToken.policy_status, publication.serviceToken());
+    const install: Call = .{ .policy_install_snapshot = .{
+        .table_id = 5,
+        .expected_generation = 1,
+        .expected_catalog_epoch = 7,
+        .expected_phase = .pending_install,
+        .owner_group_id = 8,
+        .expected_descriptor_digest = @splat(9),
+    } };
+    try std.testing.expectError(error.Forbidden, install.authorizeDelegation(.{}));
+    try std.testing.expectError(error.Forbidden, install.authorizeDelegation(grant));
+    const owner: Context = .{ .row_policy_install_authority = true };
+    try install.authorizeDelegation(owner);
+    try std.testing.expectError(error.Forbidden, fk.authorizeDelegation(owner));
+    try std.testing.expectError(error.Forbidden, index.authorizeDelegation(owner));
     const mount: Call = .{ .native_primary_preparation_cut = undefined };
     try std.testing.expectEqual(ServiceToken.preparation, mount.serviceToken());
     const receipt: Call = .{ .sql_catalog_outcome = undefined };

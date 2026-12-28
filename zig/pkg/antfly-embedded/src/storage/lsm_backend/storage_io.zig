@@ -790,7 +790,9 @@ pub const Storage = struct {
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
 
     pub fn privateScratchDirectory(self: Storage, fallback: []const u8) ?[]const u8 {
-        if (self.vtable.private_scratch_directory) |directory| return directory(self.ptr);
+        // A failed owner dispatch cannot grant the caller's host path.
+        if (self.vtable.private_scratch_directory) |directory|
+            return BoundaryAbi.call("private_scratch_directory", self.boundary_dispatch, directory, .{self.ptr}) catch null;
         return if (self.vtable.allow_scratch_fallback) fallback else null;
     }
 
@@ -3727,6 +3729,22 @@ fn closeFd(fd: std.posix.fd_t) void {
     _ = std.posix.system.close(fd);
 }
 
+/// An immutable host generation selected under the capture fence. Backup
+/// links change ctime and the link count without changing the publication.
+pub const NativeFileGeneration = struct {
+    inode: std.Io.File.INode,
+    size: u64,
+    mtime: std.Io.Timestamp,
+
+    pub fn fromStat(stat: std.Io.File.Stat) NativeFileGeneration {
+        return .{ .inode = stat.inode, .size = stat.size, .mtime = stat.mtime };
+    }
+
+    pub fn matches(self: NativeFileGeneration, stat: std.Io.File.Stat) bool {
+        return stat.kind == .file and std.meta.eql(self, fromStat(stat));
+    }
+};
+
 pub const NativeFileIdentity = struct {
     device: u64,
     inode: u64,
@@ -4901,10 +4919,16 @@ test "private scratch requires a staging decision from the storage owner" {
         fn deny(_: *anyopaque) ?[]const u8 {
             return null;
         }
+        fn unavailable(_: *const @import("antfly_runtime_abi").native_abi.CallContract, _: *const anyopaque, _: *const anyopaque, _: ?*anyopaque) callconv(.c) @import("antfly_runtime_abi").error_abi.Status {
+            return @import("antfly_runtime_abi").error_abi.statusFromError(error.InvalidArgument);
+        }
     };
     adapter.private_scratch_directory = Owner.sibling;
     try std.testing.expectEqualStrings("approved", storage.privateScratchDirectory("virtual").?);
     adapter.allow_scratch_fallback = true;
+    var foreign = storage;
+    foreign.boundary_dispatch = Owner.unavailable;
+    try std.testing.expect(foreign.privateScratchDirectory("virtual") == null);
     adapter.private_scratch_directory = Owner.deny;
     try std.testing.expect(storage.privateScratchDirectory("virtual") == null);
 

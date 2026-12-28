@@ -33,6 +33,7 @@ import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+from lite_backup_encryption import archive_sha256, generation_guard
 from vector_fixture import vector_indexes, vector_request, vector_value, verify_vectors
 
 
@@ -210,9 +211,11 @@ def verify_ring_edge(edges, key, i, rows, name, row_key):
         raise ValueError(f"{name} edge failed for {key}")
 
 
-def secondary_pass(db, ids, rows, dimensions, name, direction=None):
+def secondary_pass(db, ids, rows, dimensions, name, direction=None, *, exact=False):
     samples = []
-    request = vector_request(name, dimensions) if direction is None else None
+    request = (
+        vector_request(name, dimensions, exact=exact) if direction is None else None
+    )
     for i in ids:
         key = directory_key(i)
         if request:
@@ -231,6 +234,24 @@ def secondary_pass(db, ids, rows, dimensions, name, direction=None):
     return samples
 
 
+def default_dense_self_hits(db, ids, rows, dimensions):
+    request = vector_request("profiles", dimensions)
+    matches = 0
+    for i in ids:
+        (hit,) = db.search(request(i))["responses"][0]["hits"]["hits"]
+        key = hit["_id"]
+        suffix = key.removeprefix("key-") if isinstance(key, str) else ""
+        if (
+            not suffix.isascii()
+            or not suffix.isdecimal()
+            or int(suffix) >= rows
+            or directory_key(int(suffix)) != key
+        ):
+            raise ValueError("invalid dense result identity")
+        matches += key == directory_key(i)
+    return matches
+
+
 def measure_secondary(db, rows, searches, dimensions):
     import antfly_embedded as af
 
@@ -243,9 +264,18 @@ def measure_secondary(db, rows, searches, dimensions):
         ("incoming", af.GraphDirection.IN),
     ):
         for phase in ("first", "repeat"):
-            samples = secondary_pass(db, ids, rows, dimensions, name, direction)
+            samples = secondary_pass(
+                db, ids, rows, dimensions, name, direction, exact=True
+            )
             result[f"{phase}_{name}_ms"] = sum(samples) / 1e6
             result.update(latency_metrics(f"{phase}_{name}", samples))
+    # Require exact self hits on both passes. Measure approximate recall
+    # separately after all timed reads, using the very same probes.
+    result["dense_search_effort"] = 1.0
+    result["default_dense_probes"] = len(ids)
+    result["default_dense_self_hits"] = default_dense_self_hits(
+        db, ids, rows, dimensions
+    )
     return result
 
 
@@ -451,18 +481,21 @@ def sample_probes(args):
     )
 
 
-def isolated_trial(root, managed, args):
+def isolated_trial(root, managed, args, check_inputs):
     result = {}
     phases = ["build", "read"]
     if args.binary and managed:
         phases.append("recovery")
     for phase in phases:
+        check_inputs()
         if phase == "recovery":
             result["rewrap_ms"] = rewrap(root, args.binary)
+            check_inputs()
         with ProcessPoolExecutor(
             max_workers=1, mp_context=multiprocessing.get_context("spawn")
         ) as pool:
             metrics = pool.submit(isolated_worker, root, managed, args, phase).result()
+        check_inputs()
         if phase == "recovery":
             result["recovery_peak_rss_bytes"] = metrics.pop("recovery_peak_rss_bytes")
             metrics = recovery_metrics(result, metrics)
@@ -490,7 +523,7 @@ def main():
         "--secondary-searches",
         type=int,
         default=0,
-        help="isolated dense, sparse and bidirectional graph probes per pass",
+        help="isolated exact dense, sparse and bidirectional graph probes per pass, followed by default dense recall",
     )
     parser.add_argument("--vector-dimensions", type=int, default=128)
     parser.add_argument("--trials", type=int, default=6)
@@ -546,6 +579,27 @@ def main():
             ]
         batches = [dict(items[i : i + 32]) for i in range(0, len(items), 32)]
         probes = [(key, doc["value"]) for key, doc in rng.sample(items, args.lookups)]
+    from antfly_embedded._library import find_library
+
+    library = find_library()
+    if library is None:
+        parser.error("cannot identify the embedded library")
+    # Spawned writers and readers must use the same resolved SDK library.
+    library = library.resolve(strict=True)
+    os.environ["ANTFLY_LIBRARY"] = str(library)
+    artifacts = {"library_sha256": library}
+    if args.binary:
+        args.binary = args.binary.resolve(strict=True)
+        artifacts["binary_sha256"] = args.binary
+
+    def fingerprints():
+        return {name: archive_sha256(path) for name, path in artifacts.items()}
+
+    check_inputs = generation_guard(
+        artifacts.values(), "benchmark executable or library"
+    )
+    pins = fingerprints()
+    check_inputs()
     results = {"plain": [], "managed": []}
     for repetition in range(args.trials):
         for mode in (
@@ -555,7 +609,10 @@ def main():
                 if args.isolate:
                     results[mode].append(
                         isolated_trial(
-                            Path(directory).resolve(), mode == "managed", args
+                            Path(directory).resolve(),
+                            mode == "managed",
+                            args,
+                            check_inputs,
                         )
                     )
                     continue
@@ -570,11 +627,16 @@ def main():
                         search_probes,
                     )
                 )
+                check_inputs()
+    if fingerprints() != pins:
+        raise ValueError("benchmark executable or library changed during comparison")
+    check_inputs()
     for mode, trials in results.items():
         print(
             json.dumps(
                 {
                     "mode": mode,
+                    **pins,
                     "workload": {
                         "rows": args.rows,
                         "value_bytes": args.value_bytes,

@@ -29,6 +29,15 @@ def report(tmp_path, clients, action="restore"):
         name="test_native_encrypted_document_lifecycle[signed-cold-worker]",
     )
     properties = ET.SubElement(case, "properties")
+    ET.SubElement(
+        properties,
+        "property",
+        name="native_manifest_signatures",
+        value="ML-DSA-87+SLH-DSA-SHA2-256s",
+    )
+    ET.SubElement(
+        properties, "property", name="native_manifest_verifier", value="independent"
+    )
     for role in ("backup", "restore", "admission"):
         for client in clients if role == action else packages.CLIENTS:
             ET.SubElement(
@@ -79,4 +88,14 @@ def test_package_drill_rejects_unsigned_case(tmp_path):
     case.set("name", "test_native_encrypted_document_lifecycle[unsigned]")
     ET.ElementTree(root).write(path)
     with pytest.raises(ValueError, match="unexpected"):
+        packages.verify_replays(path)
+
+
+def test_package_drill_requires_independent_verification(tmp_path):
+    root, case, path = report(tmp_path, packages.CLIENTS)
+    case.find("./properties/property[@name='native_manifest_verifier']").set(
+        "value", "writer"
+    )
+    ET.ElementTree(root).write(path)
+    with pytest.raises(ValueError, match="native manifest evidence"):
         packages.verify_replays(path)

@@ -1021,7 +1021,7 @@ pub fn drainSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, conte
 /// A sealed request can have a definite admission rejection while its old
 /// native locks still require several cancellation/release quanta. Finish only
 /// that persisted purpose; never rebuild its cohort or evaluate the SQL again.
-fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, expected_seal: []const u8, context: local.api_operation.RequestContext) !void {
+fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, expected_seal: []const u8, rollback_owner: ?registry.Owner, context: local.api_operation.RequestContext) !void {
     var bounded = try context.platformDeadline();
     // A single recovery pass is bounded separately. The same sealed
     // transaction can require several passes to retire its lock directory.
@@ -1031,6 +1031,7 @@ fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, exp
         server: *http.ApiHttpServer,
         txn_id: [16]u8,
         expected_seal: []const u8,
+        rollback_owner: ?registry.Owner,
         context: local.api_operation.RequestContext,
 
         pub fn check(self: *@This()) !void {
@@ -1044,14 +1045,14 @@ fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, exp
             if (!std.mem.eql(u8, retained, self.expected_seal)) return error.ExternalTransactionDecisionChanged;
             if (state.external_preparation_prepared) return error.SqlTransactionOutcomeUnknown;
             if ((state.terminal_abort or state.terminal_commit != null) and state.external_receipt_acknowledged) return true;
-            try recoverSessionWithContext(self.server, self.txn_id, retained, false, state.terminal_abort, state.terminal_commit != null, self.context);
+            try recoverSealedSession(self.server, self.txn_id, retained, false, state.terminal_abort, state.terminal_commit != null, self.rollback_owner, self.context);
             return false;
         }
         pub fn pause(self: *@This()) !void {
             try self.server.embedding_provider_runtime.io.sleep(.fromMilliseconds(1), .awake);
         }
     };
-    var driver: Driver = .{ .server = server, .txn_id = txn_id, .expected_seal = expected_seal, .context = bounded };
+    var driver: Driver = .{ .server = server, .txn_id = txn_id, .expected_seal = expected_seal, .rollback_owner = rollback_owner, .context = bounded };
     try session_completion.drainSealedSession(&driver);
 }
 
@@ -1060,6 +1061,79 @@ pub const sessionRequiresPhysicalRecovery = session_completion.sessionRequiresPh
 pub const sessionPhysicalRecoveryFailure = session_completion.sessionPhysicalRecoveryFailure;
 
 fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []const u8, prepared: bool, aborted: bool, committed: bool, context: local.api_operation.RequestContext) !void {
+    return recoverSealedSession(server, txn_id, bytes, prepared, aborted, committed, null, context);
+}
+
+/// Both COMMIT and ROLLBACK seal a session_commit, even with no participants.
+/// Only the live rollback caller can identify an early abort. A recovery worker
+/// retains the existing admission deadline for a preparation of unknown intent.
+fn pendingAbort(a: A, identity: registry.Identity, receipt: registry.Receipt, record: registry.Record, rollback_owner: ?registry.Owner, now_ns: u64) !?registry.Action {
+    if (record.phase != .preparing or receipt.status != .pending) return null;
+    if (rollback_owner == null and identity.kind != .named and now_ns < identity.expires_at_unix_ns) return null;
+    const owner = try identity.owner(a);
+    if (rollback_owner) |requested| {
+        if (identity.kind != .session_commit or !requested.eql(owner)) return error.ExternalTransactionDecisionChanged;
+    }
+    if (!owner.eql(try record.identity.owner(a)) or !owner.eql(receipt.owner) or
+        receipt.kind != identity.kind or !std.mem.eql(u8, &receipt.txn_id, &identity.txn_id) or
+        !std.meta.eql(receipt.session, identity.session orelse return error.InvalidTransactionSessionRecord) or
+        !std.meta.eql(receipt.lock_scope, identity.lock_scope) or !std.mem.eql(u8, receipt.gid, identity.gid) or
+        receipt.decision != null or record.decision != null) return error.ExternalTransactionDecisionChanged;
+    return .{ .abort = try distributed.commitVersion(identity.begin_timestamp) };
+}
+
+test "SQL prepared native retirement resumes a lost rollback only for the sealed command" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const identity: registry.Identity = .{
+        .kind = .session_commit,
+        .session = .{ .owner_node_id = 2, .connection_id = @splat('a') },
+        .lock_scope = .{
+            .backend = .{ .incarnation = @splat(0x11), .id = @splat(8), .fence = 1 },
+            .command = .{ .sequence = 1, .nonce = @splat(9), .executor = @splat(10) },
+        },
+        .gid = "",
+        .database_id = 1,
+        .principal = .bootstrap,
+        .txn_id = @splat(2),
+        .operation_id = @splat(3),
+        .metadata_incarnation = @splat('1'),
+        .begin_timestamp = 10,
+        .expires_at_unix_ns = 1000,
+        .plan_digest = try registry.planDigest("[]"),
+        .manifest_digest = try registry.manifestDigest(a, &.{}, @splat('1')),
+    };
+    const owner = try identity.owner(a);
+    const admitted: registry.Record = .{ .identity = identity, .participants = &.{} };
+    const receipt: registry.Receipt = .{ .kind = identity.kind, .owner = owner, .txn_id = identity.txn_id, .session = identity.session.?, .lock_scope = identity.lock_scope, .gid = "", .status = .pending };
+    try receipt.validate();
+
+    // Admission survived, but the first abort proposal did not. A live
+    // read-only COMMIT and a restarted observer have the same empty cohort.
+    try std.testing.expect(try pendingAbort(a, identity, receipt, admitted, null, 999) == null);
+    const action = (try pendingAbort(a, identity, receipt, admitted, owner, 999)).?;
+    try std.testing.expectEqualDeep(action, (try pendingAbort(a, identity, receipt, admitted, null, 1000)).?);
+    const resolved = try registry.advance(a, admitted, admitted.revision, owner, action);
+    try std.testing.expectEqual(.aborted, resolved.decision.?.status);
+    try std.testing.expectEqual(try distributed.commitVersion(identity.begin_timestamp), resolved.decision.?.version);
+    // A lost decision reply cannot authorize another decision or overwrite
+    // a COMMIT that has reached PREPARED.
+    try std.testing.expect(try pendingAbort(a, identity, receipt, resolved, owner, 999) == null);
+    try std.testing.expectError(error.CatalogGenerationChanged, registry.advance(a, resolved, admitted.revision, owner, action));
+    const prepared = try registry.advance(a, admitted, admitted.revision, owner, .prepare);
+    try std.testing.expect(try pendingAbort(a, identity, receipt, prepared, owner, 999) == null);
+
+    var foreign = admitted;
+    foreign.identity.operation_id[0] ^= 1;
+    try std.testing.expectError(error.ExternalTransactionDecisionChanged, pendingAbort(a, identity, receipt, foreign, owner, 999));
+    try std.testing.expectError(error.ExternalTransactionDecisionChanged, pendingAbort(a, identity, receipt, admitted, try foreign.identity.owner(a), 999));
+    var replaced = receipt;
+    replaced.lock_scope.?.command.sequence += 1;
+    try std.testing.expectError(error.ExternalTransactionDecisionChanged, pendingAbort(a, identity, replaced, admitted, owner, 999));
+}
+
+fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []const u8, prepared: bool, aborted: bool, committed: bool, rollback_owner: ?registry.Owner, context: local.api_operation.RequestContext) !void {
     var region = std.heap.ArenaAllocator.init(server.alloc);
     defer region.deinit();
     const a = region.allocator();
@@ -1100,6 +1174,7 @@ fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes:
     } else {
         if (cut.receipts.len != 1) return error.InvalidSqlBackendResponse;
         if (cut.receipts[0].status == .pending) {
+            if (prepared or aborted or committed) return error.MetadataMutationOutcomeUnknown;
             if (cut.records.len != 1) return error.InvalidSqlBackendResponse;
             const record = cut.records[0];
             if (record.identity.catalog_participant) |participant| {
@@ -1120,12 +1195,12 @@ fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes:
                     return error.MetadataMutationOutcomeUnknown;
                 }
             }
-            // A private commit keeps its coordinator-owned preparation alive
-            // through the immutable admission deadline. The work controller
-            // completes vote collection and decides it; a session recovery
-            // pass must not replace that live purpose with an early abort.
-            if (record.phase == .preparing and (record.identity.kind == .named or @import("antfly_platform").time.realtimeNs() >= record.identity.expires_at_unix_ns))
-                _ = try Registry.advance(&source, a, record, .{ .abort = try distributed.commitVersion(record.identity.begin_timestamp) });
+            // A lost admission or abort reply can leave the exact operation
+            // preparing. Advance its observed revision only, then reread the
+            // receipt even when the CAS succeeded. Never infer local success.
+            if (try pendingAbort(a, seal.identity, cut.receipts[0], record, rollback_owner, @import("antfly_platform").time.realtimeNs())) |action| {
+                _ = Registry.advance(&source, a, record, action) catch |err| return if (rollback_owner != null) sessionPhysicalRecoveryFailure(err) else err;
+            }
             return error.MetadataMutationOutcomeUnknown;
         }
         if (seal.identity.kind == .session_commit) {
@@ -1443,7 +1518,7 @@ pub fn recoverIdentifiedGraphAfterRouteChange(
     key: local.api_operation.ShardWriteIdentity,
 ) !?distributed.CommitOutcome {
     if (server.cfg.dag_preparation == null or tables.len != 1 or sync != .write) return null;
-    var batch = @import("../../table_writes.zig").routedDocumentBatch(tables[0], sync);
+    var batch = local.api_local_table_writes.routedDocumentBatch(tables[0], sync);
     batch.seed_report = null;
     if (!batch.hasOnlyOrdinaryDocumentEffects()) return null;
 
@@ -1500,7 +1575,7 @@ pub fn commitGraphMutation(
     var claimed_table: u64 = 0;
     const identified: ?registry.GraphRequest = if (context.batch_identity) |key| identified: {
         if (tables.len != 1 or sync != .write) return error.IdentifiedBatchUnsupported;
-        var batch = @import("../../table_writes.zig").routedDocumentBatch(tables[0], sync);
+        var batch = local.api_local_table_writes.routedDocumentBatch(tables[0], sync);
         batch.seed_report = null;
         if (!batch.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
         const request = try identifiedGraphRequest(scratch, tables[0].table_name, batch, key);
@@ -1980,6 +2055,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     const seal: transactions.ExternalPreparationSeal = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = actor, .participants = cohort.manifest };
     if (context.sql_completion) |completion| try completion.prepare_transaction(completion.ptr, id);
     const participant_options = try preparationOptions(server, context);
+    const rollback_owner: ?registry.Owner = if (abort) try identity.owner(a) else null;
     var plan = (try server.txn_sessions.sealExternalPlanWithGuard(server.alloc, id, seal, encoded, guard)) orelse return error.SqlTransactionNotActive;
     defer plan.deinit();
     const bytes = plan.external_seal;
@@ -2029,7 +2105,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     }
     // Exact native receipt adoption persists the terminal result before ACK.
     // Lost admission/reply and incomplete lock cleanup are owned by maintenance.
-    drainSealedSessionCompletion(server, id, bytes, context) catch |err| {
+    drainSealedSessionCompletion(server, id, bytes, rollback_owner, context) catch |err| {
         // A deadline or lost authority still leaves the same sealed purpose
         // pending. Only an authenticated terminal journal below is definitive.
         diagnoseScopedFailure(.session, err, @errorReturnTrace());

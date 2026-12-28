@@ -28,18 +28,21 @@ from recovery.authority import (
     read_document,
     read_verified_document,
 )
-from recovery.evidence import file_generation
+from recovery.evidence import canonical_json_sha256, file_generation
 from recovery.generations import (
     current_generations,
     root_generation,
 )
 from recovery.key_dependency import (
     KeyDependency,
+    ManagedGeneration,
     RetainedDependencies,
-    confirm_active_dependencies,
     managed_descriptors,
+    managed_envelope_bindings,
     MANAGED_CIPHERS,
+    valid_name,
 )
+from recovery.managed_generations import JOURNAL_LOCKS, LITE_STAGE, require_idle
 from recovery.tenant_backups import identifier
 
 FORMAT = "managed_directory"
@@ -84,20 +87,64 @@ def validate_pins(pins, base, seen):
                 raise ValueError("invalid managed policy pin")
 
 
-def _generation(directory, visit_file=None):
+def _check_member(path, info):
+    # A private table generation can outlive the creating process before
+    # publication. The catalog and the flat *.aflite census both omit it.
+    name = os.fsdecode(os.path.basename(path))
+    if LITE_STAGE.fullmatch(name):
+        raise ValueError("managed_generation_staging_incomplete")
+    # Readers can hold the data inode itself before a sidecar is created.
+    # A writer can also take an existing sidecar between fleet checks.
+    if (
+        name in JOURNAL_LOCKS
+        or name == ".aflite-lease-publication.lock"
+        or name.endswith((".aflite", ".aflite.lock", ".aflite.aflite-lock"))
+        or (name.startswith(".aflite-maintenance-") and name.endswith(".lock"))
+    ):
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("invalid managed owner member")
+        require_idle(Path(os.fsdecode(path)), file_generation(info), allow_payload=True)
+
+
+def _generation(directory, visit_file=None, *, visit_table=None):
+    table_dir = os.fsencode(directory / "embedded/tables")
+    prefix = table_dir + os.fsencode(os.sep)
+
+    def visit(path, info):
+        # Native generations are flat. A retained copy in a subdirectory
+        # contributes to the tree digest but has no catalog dependency row.
+        if path.endswith(b".aflite") and path.startswith(prefix):
+            if os.path.dirname(path) != table_dir:
+                raise ValueError("untracked_managed_generation")
+            if visit_table is not None:
+                visit_table(os.fsdecode(os.path.basename(path)), info)
+        if visit_file is not None:
+            visit_file(path, info)
+
     return root_generation(
-        directory, (1 << 63) - 1, independent=True, visit_file=visit_file
+        directory,
+        (1 << 63) - 1,
+        independent=True,
+        visit_file=visit,
+        check_member=_check_member,
+    )
+
+
+def _valid_generation_id(value):
+    return (
+        isinstance(value, str)
+        and ID.fullmatch(value) is not None
+        and value != "00" * 16
     )
 
 
 def _filename(table_id, version):
+    # Named tables start at 2 and must precede the catalog's u64 next_id.
+    # Only null denotes the unsuffixed file, even in retired history.
     if (
         type(table_id) is not int
-        or table_id <= 0
-        or (
-            version is not None
-            and (not isinstance(version, str) or not ID.fullmatch(version))
-        )
+        or not 2 <= table_id < 2**64 - 1
+        or (version is not None and not _valid_generation_id(version))
     ):
         raise ValueError("invalid managed generation")
     return str(table_id) + ("-" + version if version else "") + ".aflite"
@@ -148,6 +195,128 @@ class StorePin:
         self.owner = owner
         self.migration = migration
         self.identity, self.tables = self._observe(occupied, preview)
+        self.predecessor = None
+        self.active = None
+        self.active_read_only = False
+        self.stage = None
+
+    @staticmethod
+    def _generation(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("expected independent managed predecessor")
+        return file_generation(info)
+
+    def _stage_generation(self, directory, final):
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            identity = staged = None
+        else:
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError("invalid migration stage directory")
+            identity = info.st_dev, info.st_ino
+            staged = self._generation(directory / "table.aflite")
+        return identity, staged, self._generation(final)
+
+    def pin_stage(self, table_id, stage_id, *, cancelled=False):
+        """Hold both possible locations of one authenticated native reservation."""
+        if (
+            not self.migration
+            or not isinstance(stage_id, str)
+            or not ID.fullmatch(stage_id)
+        ):
+            raise ValueError("invalid migration stage identity")
+        tables = self.directory / "embedded/tables"
+        directory = tables / (".antfly-protected-" + stage_id)
+        final = tables / _filename(table_id, None)
+        current = self._stage_generation(directory, final)
+        identity, staged, installed = current
+        if cancelled:
+            # Native cleanup syncs removal of the directory and any sidecars
+            # before dropping the catalog reservation.
+            if identity is not None or installed is not None:
+                raise ValueError("cancelled migration stage reappeared")
+        elif (staged is None) == (installed is None):
+            # An interruption between rename and catalog commit can leave
+            # the verified copy in its final location, never in both.
+            raise ValueError("missing or ambiguous migration stage")
+        self.stage = directory, final, current
+
+    def _check_stage(self, occupied=None):
+        if self.stage is None:
+            return
+        directory, final, expected = self.stage
+        if self._stage_generation(directory, final) != expected:
+            raise ValueError("migration stage changed during verification")
+        if occupied is not None and expected[0] is not None:
+            if expected[0] in occupied:
+                raise ValueError("aliased migration stage directory")
+            occupied.add(expected[0])
+
+    def pin_rotation_reservation(self, table_id, version):
+        """Bind a first-page retry before native provisioning or writable reopen."""
+        if self.active is not None or not _valid_generation_id(version):
+            raise ValueError("unexpected managed rotation reservation")
+        path = self.directory / "embedded/tables" / _filename(table_id, version)
+        # A crash can precede creation. Check that absence until dispatch, then
+        # require a real file at exactly this path before acknowledging a page.
+        self.active = path, self._generation(path)
+
+    def pin_active(self, table_id, version):
+        """Hold the verified successor through peer checks and publication."""
+        path = self.directory / "embedded/tables" / _filename(table_id, version)
+        generation = self._generation(path)
+        # A pending rotation can checkpoint its candidate in place. The
+        # candidate must retain its inode across the page and cutover.
+        if generation is None or (
+            self.active is not None
+            and (
+                self.active[0] != path
+                or (self.active[1] is not None and self.active[1][:2] != generation[:2])
+                or (self.active_read_only and self.active[1] != generation)
+            )
+        ):
+            raise ValueError("managed active generation changed during verification")
+        self.active = path, generation
+
+    def pin_cold_active(self, table_id, version):
+        """Cold dependency reads never own a writer, including on SDK close."""
+        # A rotation page may have written the candidate since its
+        # preflight pin. Confirm the inode, then freeze its authenticated cut.
+        self.pin_active(table_id, version)
+        self.active_read_only = True
+
+    def confirm_active_close(self):
+        self._check_stage()
+        # The SDK may still own a source writer. The file pinned for
+        # publication has already been closed by the native operation.
+        if self.active is not None:
+            path, before = self.active
+            if self._generation(path) != before:
+                raise ValueError("managed active generation changed during close")
+
+    def pin_predecessor(self, table_id, version, presence, *, removed=False):
+        """Keep a read-only predecessor, or its absence, through the fleet cut."""
+        path = self.directory / "embedded/tables" / _filename(table_id, version)
+        generation = self._generation(path)
+        if (generation is None) != (presence == "missing"):
+            raise ValueError("managed predecessor changed during verification")
+        if removed:
+            # Only the acknowledged native unlink can advance an existing pin.
+            if (
+                self.predecessor is None
+                or self.predecessor[0] != path
+                or self.predecessor[1] is None
+                or generation is not None
+            ):
+                raise ValueError("unexpected managed predecessor removal")
+        elif self.predecessor is not None and self.predecessor != (path, generation):
+            raise ValueError("managed predecessor changed during verification")
+        self.predecessor = path, generation
 
     def _observe(self, occupied, preview):
         if (
@@ -172,6 +341,17 @@ class StorePin:
         ):
             raise ValueError("managed store changed during operation")
         self.tables = tables
+        self._check_stage(occupied)
+        if self.active is not None:
+            path, generation = self.active
+            if self._generation(path) != generation:
+                raise ValueError(
+                    "managed active generation changed during verification"
+                )
+        if self.predecessor is not None:
+            path, generation = self.predecessor
+            if self._generation(path) != generation:
+                raise ValueError("managed predecessor changed during verification")
 
 
 def store_identity(directory, owner, *, migration=False, preview=False, occupied=None):
@@ -197,7 +377,7 @@ def _completed_reclaims(pairs, secret, store, sources):
         key = (plan["table"], plan["version"], plan["envelope_sha256"])
         if key in approvals:
             raise ValueError("duplicate reclaim checkpoint")
-        approvals[key] = digest
+        approvals[key] = (digest, plan["expected_file_id"])
     return approvals
 
 
@@ -205,6 +385,7 @@ def _collect(name, table, secret, reclaimed):
     auth = dict(operator_secret=secret)
     active = table.key_dependencies(**auth, include_descriptors=True)
     policy = table.policy()
+    lifecycle.require_finished_rewrap(policy)
     inventory = table.file_inventory(**auth)
     if policy["policy"]["table_id"] != inventory["table_id"]:
         raise ValueError("managed table identity mismatch")
@@ -251,9 +432,10 @@ def _collect(name, table, secret, reclaimed):
             details["key_dependencies"] = report["key_dependencies"]
         elif entry["presence"] == "missing":
             if not cancelled:
-                proof = reclaimed.pop((name, v, digest), None)
-                if proof is None:
+                approval = reclaimed.pop((name, v, digest), None)
+                if approval is None:
                     raise ValueError("unverified missing predecessor")
+                proof, details["reclaim_successor_file_id"] = approval
         else:
             raise ValueError("invalid managed generation type")
         if keys["file_cipher"] != "aes256_gcm":
@@ -275,13 +457,28 @@ def _collect(name, table, secret, reclaimed):
         raise ValueError("incomplete managed inventory")
     # Authenticating the retained files can outlast a concurrent rewrap.
     # Do not combine descriptors from different cuts in a fleet receipt.
-    confirm_active_dependencies(table, secret, active)
+    lifecycle.confirm_inventory(table, secret, active, inventory, policy)
     return dict(
         table_id=inventory["table_id"],
         version=current[0],
         active=active,
         retired=retired,
     )
+
+
+def _catalog_names(db, secret):
+    if lifecycle.migration_reservations(db, secret):
+        raise ValueError("pending plaintext migration")
+    rows = db.list_tables()
+    if not isinstance(rows, (list, tuple)):
+        raise ValueError("invalid managed table inventory")
+    names = set()
+    for name in rows:
+        if not valid_name(name) or name in names:
+            raise ValueError("invalid managed table inventory")
+        names.add(name)
+    names.discard("default")
+    return names
 
 
 def inspect(
@@ -317,15 +514,25 @@ def inspect(
         if store != store_identity(directory, owner):
             raise ValueError("managed store changed during inspection")
 
-    _generation(directory)
+    # A later table can take minutes to authenticate. Pin earlier files
+    # across that work and SDK close using the two existing metadata walks.
+    generations = {}
+
+    def observe(name, info):
+        generations[name] = file_generation(info)
+
+    def confirm(name, info):
+        # An offline inventory opens active and retained children read-only.
+        if generations.pop(name, None) != file_generation(info):
+            raise ValueError("managed generation changed during inspection")
+
+    _generation(directory, visit_table=observe)
     reclaimed = tuple(reclaimed)
     approved = _completed_reclaims(reclaimed, secret, store, sources)
     with lifecycle.open_offline(
         directory, mount or {}, options, secret, check_store
     ) as db:
-        if db.pending_plaintext_migrations(operator_secret=secret):
-            raise ValueError("pending plaintext migration")
-        names = set(db.list_tables()) - {"default"}
+        names = _catalog_names(db, secret)
         managed, ordinary = managed_table_inventory(
             dict(
                 tables=list(names.difference(ordinary_tables)),
@@ -343,21 +550,60 @@ def inspect(
             name: _collect(name, db.protected_table(name), secret, approved)
             for name in managed
         }
+        # The file walk cannot detect an ordinary table or a migration
+        # reservation added while another table's predecessors were read.
+        if _catalog_names(db, secret) != names:
+            raise ValueError("managed table inventory changed during inspection")
     if not tables or approved:
         raise ValueError("missing managed table or unmatched reclaim approval")
     receipt = dict(
         version=1,
         directory=str(directory),
-        generation=_generation(directory).digest.hex(),
         tables=tables,
         ordinary_tables=ordinary,
     )
-    list(_components(directory, receipt))
+    # Exhaust the descriptor walk, including its final coverage check.
+    for _ in _components(receipt, generations.keys()):
+        pass
+    receipt["generation"] = _generation(directory, visit_table=confirm).digest.hex()
+    if generations:
+        raise ValueError("managed generation changed during inspection")
     check_store()
     return receipt
 
 
-def _components(directory, receipt):
+def _check_reclaims(name, row):
+    # Native history is append-only. The active file at reclaim time can
+    # itself have been retired later. File rewrap preserves the file ID,
+    # whereas field rotation changes it. A cancelled file was never active.
+    successors = {row["active"]["file_id"]}
+    for item in reversed(row["retired"]):
+        if item["role"] == "retired" and item["presence"] == "missing":
+            successor = item.get("reclaim_successor_file_id")
+            if not isinstance(successor, str) or successor not in successors:
+                raise ValueError("unknown managed reclaim successor")
+            plan = {
+                "operation": "retire",
+                "table": name,
+                "expected_file_id": successor,
+                "version": item["version"],
+                "envelope_sha256": item["envelope_sha256"],
+            }
+            # Apply the same checks as a stopped store before crediting a
+            # missing generation, even when all supplied digests agree.
+            lifecycle._validate(plan)
+            if canonical_json_sha256(plan) != item["reclaim_plan_sha256"]:
+                raise ValueError("managed reclaim differs from approved plan")
+        elif (
+            item["reclaim_plan_sha256"] is not None
+            or "reclaim_successor_file_id" in item
+        ):
+            raise ValueError("unexpected reclaim evidence")
+        if item["role"] == "retired":
+            successors.add(item["file_id"])
+
+
+def _components(receipt, observed_files):
     tables = receipt["tables"]
     descriptors = managed_descriptors(
         [dict(row["active"], table=name) for name, row in tables.items()],
@@ -365,14 +611,24 @@ def _components(directory, receipt):
     )
     files = set()
     tracked = set()
+    table_ids = set()
     for name, row in tables.items():
+        # The catalog assigns one ID per current name. Its own historical
+        # versions retain that ID, including unsuffixed predecessors.
+        table_id = row["table_id"]
+        if type(table_id) is not int:
+            raise ValueError("invalid managed generation")
+        if table_id in table_ids:
+            raise ValueError("duplicate managed table ID")
+        table_ids.add(table_id)
+        _check_reclaims(name, row)
         active = row["active"]
         if any(active[k] != "aes256-gcm" for k in MANAGED_CIPHERS):
             raise ValueError("invalid managed cipher suite")
         for item in [active, *row["retired"]]:
             live = item is active
             version = row["version"] if live else item["version"]
-            file = _filename(row["table_id"], version)
+            file = _filename(table_id, version)
             if file in tracked:
                 raise ValueError("duplicate managed file")
             tracked.add(file)
@@ -386,23 +642,17 @@ def _components(directory, receipt):
                         "absent predecessor cannot report authenticated envelopes"
                     )
                 cancelled = item["role"] == "cancelled"
-                if item["role"] not in ("retired", "cancelled") or not ID.fullmatch(
-                    item["file_id"]
-                ):
+                if item["role"] not in (
+                    "retired",
+                    "cancelled",
+                ) or not _valid_generation_id(item["file_id"]):
                     raise ValueError("invalid retired identity")
                 if cancelled:
                     if version is None or item["envelope_sha256"] is not None:
                         raise ValueError("invalid cancelled generation")
                 elif not HEX.fullmatch(item["envelope_sha256"]):
                     raise ValueError("invalid retired envelope")
-                proof = item["reclaim_plan_sha256"]
-                if item["presence"] == "missing" and not cancelled:
-                    if not isinstance(proof, str) or not HEX.fullmatch(proof):
-                        raise ValueError("missing reclaim evidence")
-                    continue
-                if proof is not None:
-                    raise ValueError("unexpected reclaim evidence")
-                if cancelled and item["presence"] == "missing":
+                if item["presence"] == "missing":
                     continue
                 if item["presence"] != "file":
                     raise ValueError("invalid retired file")
@@ -425,6 +675,9 @@ def _components(directory, receipt):
                 ):
                     raise ValueError("retained generation owner changed")
             files.add(file)
+            generation = ManagedGeneration.from_table(
+                item, policy_id=active["policy_id"]
+            )
             components = tuple(
                 KeyDependency(
                     FORMAT,
@@ -433,6 +686,7 @@ def _components(directory, receipt):
                     member=file,
                     ciphers=frozenset(["aes256-gcm"]),
                     envelope=pair[role],
+                    managed_generation=generation,
                 )
                 for role in ("file", "field")
             )
@@ -453,12 +707,18 @@ def _components(directory, receipt):
                     state="active" if live else item["role"],
                     member=file,
                 ),
+                (
+                    generation.owner_binding(name),
+                    *managed_envelope_bindings(item["key_dependencies"]),
+                ),
             )
-    if files != {p.name for p in (directory / "embedded/tables").glob("*.aflite")}:
+    # Use the census from the pinned tree walk. A second directory listing
+    # can observe a different generation or silently omit unreadable entries.
+    if files != observed_files:
         raise ValueError("managed file coverage mismatch")
 
 
-def _verified_generation(directory, envelopes):
+def _verified_generation(directory, envelopes, table_files=None):
     # The embedded table inventory covers Lite generations. The surrounding
     # directory keys have independent local audit rows and key providers.
     def check(path, info):
@@ -471,7 +731,11 @@ def _verified_generation(directory, envelopes):
         if digest_pinned([(key, file_generation(info))]) != expected:
             raise ValueError("changed managed root envelope")
 
-    return _generation(directory, check)
+    def observe(name, _info):
+        if table_files is not None:
+            table_files.add(name)
+
+    return _generation(directory, check, visit_table=observe)
 
 
 def reconcile(pins, sources, fleet, inventory_dir, report, *, observations=pin_file):
@@ -492,7 +756,8 @@ def reconcile(pins, sources, fleet, inventory_dir, report, *, observations=pin_f
         doc = read_verified_document(
             receipt_pins, pin["sha256"], "changed managed receipt"
         )
-        generation = _verified_generation(directory, envelopes)
+        table_files = set()
+        generation = _verified_generation(directory, envelopes, table_files)
         sources.append((directory, generation))
         if (
             type(doc["version"]) is not int
@@ -505,7 +770,8 @@ def reconcile(pins, sources, fleet, inventory_dir, report, *, observations=pin_f
             != pin["tables"]
         ):
             raise ValueError("stale managed directory or policy")
-        for components, resource in _components(directory, doc):
+        for components, resource, bindings in _components(doc, table_files):
+            fleet.envelope_bindings.extend(bindings)
             fleet.components(
                 RetainedDependencies(components, True),
                 digest=None,

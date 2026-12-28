@@ -2865,7 +2865,7 @@ pub const Client = struct {
             tls_cfg.ca_file = self.config.tls_ca_file;
             tls_cfg.key_exchange_policy = self.config.tls_key_exchange;
             tls_cfg.handshake_observer = self.config.tls_handshake_observer;
-            tls_cfg.alpn_protocols = &.{ "h2", "http/1.1" };
+            tls_cfg.alpn_protocols = &.{}; // Explicit HTTP/2 prior knowledge.
             entry.session = TlsSession.init(tls_cfg, self.io);
             entry.session.attachSocket(&entry.socket);
         } else {

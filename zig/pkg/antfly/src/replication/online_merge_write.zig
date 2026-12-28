@@ -238,7 +238,7 @@ pub fn validate(req: types.BatchRequest, state: online.State, group: u64) !void 
             try local.storage_db_online_source_contract.validateRequest(req);
             if (!std.meta.eql(command.scope(), scope)) return error.InvalidOnlineMergeCommand;
             switch (command) {
-                .admit => |admit| if (state.phase != .admit or !std.meta.eql(admit.artifact_catalog, state.artifact_catalog) or !std.meta.eql(admit.dag_enrollment, state.dag_enrollment)) return error.InvalidOnlineMergeCommand,
+                .admit => |admit| if (state.phase != .admit or admit.guarded_vectors != state.guardsVectors() or !std.meta.eql(admit.artifact_catalog, state.artifact_catalog) or !std.meta.eql(admit.dag_enrollment, state.dag_enrollment)) return error.InvalidOnlineMergeCommand,
                 .publish_certificate => if (state.phase != .publish) return error.InvalidOnlineMergeCommand,
                 .final_fence => if (state.phase != .freeze) return error.InvalidOnlineMergeCommand,
                 .seal_merge_history => |seal| {

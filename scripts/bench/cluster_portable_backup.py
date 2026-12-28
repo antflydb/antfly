@@ -36,7 +36,7 @@ from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from threading import Event
 
-from lite_backup_encryption import archive_sha256, measure
+from lite_backup_encryption import archive_operation_costs, archive_sha256, measure
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "zig/e2e/antfly"))
 
@@ -702,6 +702,9 @@ def run(args, root, report):
                 )
     if failed_samples:
         raise SystemExit(f"{len(failed_samples)} restore trial(s) failed")
+    report["archive_operation_costs"] = archive_operation_costs(
+        samples, args.rows, args.value_bytes
+    )
 
 
 def stop_data_voters(cluster):

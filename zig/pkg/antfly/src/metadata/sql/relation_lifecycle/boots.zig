@@ -560,10 +560,25 @@ test "SQL relation boot requires complete recovery and fallible clean shutdown p
     try std.testing.expect(!restart.unclean_restart);
     try std.testing.expectEqual(@as(u64, 2), restart.generation);
     try std.testing.expectError(error.SqlRelationOwnerChanged, requireCurrent(a, &store, 1, 9, first.instance, true));
+    // Fork the second boot at exactly the durable drain boundary. With the
+    // same enrollment and next reporter, only a committed clean proof lets
+    // the successor adopt the UNLOGGED image instead of resetting it.
+    var interrupted = store;
+    _ = try advanceRecovery(a, &interrupted, 1, restart, null, Proof{ .ready = true });
+    const pending = try beginDrain(a, &interrupted, 1, 9, second.instance);
+    var completed = interrupted;
+    _ = try finishDrain(a, &completed, 1, pending, Proof{ .ready = true });
+
     const third: Claim = .{ .node_id = 9, .instance = @splat(3), .expected_generation = 2, .expected_instance = second.instance };
     registration.instance = third.instance;
     registration.reporter_incarnation += 1;
     const crashed = try claim(a, &store, 1, third, registration);
     try std.testing.expect(crashed.unclean_restart);
     try std.testing.expectEqual(@as(u64, 3), crashed.generation);
+    const adopted = try claim(a, &completed, 1, third, registration);
+    try std.testing.expect(!adopted.unclean_restart);
+    const reset = try claim(a, &interrupted, 1, third, registration);
+    try std.testing.expect(reset.unclean_restart);
+    try std.testing.expectError(error.SqlRelationOwnerChanged, finishDrain(a, &interrupted, 1, pending, Proof{ .ready = true }));
+    try std.testing.expectEqualDeep(reset, (try read(a, &interrupted, 1, 9)).?);
 }

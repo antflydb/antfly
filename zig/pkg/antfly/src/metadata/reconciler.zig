@@ -2147,6 +2147,15 @@ pub const StoreEvidenceIndex = struct {
         return topology.quepaxa;
     }
 
+    // Merged readiness can reflect a different voter. A replica that has
+    // not finished replay cannot contribute to either engine's ready set.
+    fn freshVoterReport(report: *const table_manager.GroupStatusReport, relocation_generation: u64, config: Reconciler.Config, now_ms: u64) bool {
+        return report.relocation_generation == relocation_generation and report.local_voter and
+            !report.joint_consensus and !report.transition_pending and
+            (!report.replay_required or report.replay_caught_up) and
+            observationFresh(config, report.updated_at_millis, now_ms);
+    }
+
     /// Count each placed voter once at its current relocation generation.
     /// A merged status alone can outlive a move, including a move back to the
     /// original store. Only the current leader and a fresh majority qualify.
@@ -2172,12 +2181,9 @@ pub const StoreEvidenceIndex = struct {
             const store = self.storeForIntent(intent) orelse continue;
             if (!healthyStore(store.*) or store.drain_requested) continue;
             const report = self.statusForStore(status.group_id, store.store_id) orelse continue;
-            if (report.relocation_generation != intent.relocation_generation or !report.local_voter or
-                report.joint_consensus or report.transition_pending or
-                (report.replay_required and !report.replay_caught_up) or
+            if (!freshVoterReport(report, intent.relocation_generation, config, now_ms) or
                 (report.voter_count != 0 and report.voter_count != topology.voter_count) or
-                (report.voter_set_known and !std.meta.eql(report.voter_set_fingerprint, topology.voter_set_fingerprint)) or
-                !observationFresh(config, report.updated_at_millis, now_ms))
+                (report.voter_set_known and !std.meta.eql(report.voter_set_fingerprint, topology.voter_set_fingerprint)))
                 continue;
             if (store.store_id == status.leader_store_id and report.local_leader) leader = true;
             healthy += 1;
@@ -2207,10 +2213,9 @@ pub const StoreEvidenceIndex = struct {
             const store = self.storeForIntent(intent) orelse continue;
             if (!healthyStore(store.*) or store.drain_requested) continue;
             const report = self.statusForStore(group_id, store.store_id) orelse continue;
-            if (report.relocation_generation != intent.relocation_generation or report.local_leader or
-                report.raft_term != 0 or !report.local_voter or !report.voter_set_known or
-                report.voter_count != nodes.len or !std.mem.eql(u8, &report.voter_set_fingerprint, &fingerprint) or
-                !observationFresh(config, report.updated_at_millis, now_ms))
+            if (!freshVoterReport(report, intent.relocation_generation, config, now_ms) or
+                report.local_leader or report.raft_term != 0 or !report.voter_set_known or
+                report.voter_count != nodes.len or !std.mem.eql(u8, &report.voter_set_fingerprint, &fingerprint))
                 continue;
             healthy += 1;
         }

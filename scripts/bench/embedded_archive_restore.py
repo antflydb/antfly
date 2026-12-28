@@ -21,10 +21,17 @@ Use its archive_sha256 as compare --source-sha256 to pin both sides of a
 build or allocator comparison. Use --pinned-candidate alone to measure the
 cost of checking the digest. The latter derives the pin from the fixture.
 
+Use --min-archive-bytes to require a measured archive size. Standalone
+restore --profile records archive and SDK digests outside the timed worker.
 The candidate limits apply independently through close (--max-peak-rss-bytes),
 through the integrity walk (--max-verification-rss-bytes), and to the separate
 reader (--cold-reopen --max-cold-reopen-rss-bytes). These are high-water marks
 within each process. The harness checks them after the workers finish.
+
+Compare computes rates for each trial before taking medians. Raw values
+count the random input before hex or base64 encoding.
+max_peak_rss_bytes records the worst import, close, verification and optional
+independent reader peaks for each build. Do not sum these high-water marks.
 """
 
 import argparse
@@ -49,10 +56,11 @@ from directory_primary_encryption import verify_ring_edge, verify_replay, write_
 from vector_fixture import vector_indexes, vector_request, vector_value, verify_vectors
 from lite_backup_encryption import (
     DEFAULT_TEXT_INDEX,
-    MAX_LATENCY_SAMPLES,
+    archive_size_check,
     index_term,
     index_probes,
     measure_index_reads,
+    verified_search_metrics,
 )
 
 
@@ -776,18 +784,40 @@ def recall_hits(recall, searches, stage):
     return recall["self_hits"]
 
 
+def graph_trial_metrics(info, reader, stage):
+    """Every graph trial checks both directions, including text-only fixtures."""
+    edges = reader.get("graph_verified")
+    if (
+        reader.get("integrity_verified") is not True
+        or not isinstance(edges, dict)
+        or set(edges) != {"incoming", "outgoing"}
+        or any(type(n) is not int or n != info["rows"] for n in edges.values())
+    ):
+        raise ValueError(f"incomplete {stage} integrity or graph verification")
+    seconds = reader.get("graph_verify_seconds")
+    if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"invalid {stage} graph verification time")
+    metrics = {f"{stage}_graph_verify_seconds": seconds}
+    if info.get("vector_dimensions"):
+        effort = reader.get("dense_search_effort")
+        if type(effort) not in (int, float) or effort != 1.0:
+            raise ValueError(f"missing {stage} exact dense search")
+        searches = info["index_searches"]
+        source = recall_hits(info.get("source_dense_recall"), searches, "source")
+        hits = recall_hits(reader.get("default_dense_recall"), searches, stage)
+        metrics[f"{stage}_default_dense_self_hits"] = hits
+        metrics[f"{stage}_default_dense_hit_delta"] = hits - source
+    return metrics
+
+
 def mixed_index_metrics(info, report):
     """Check both independent readers before including a trial in the medians."""
     if any(report.get(key) != value for key, value in info.items()):
         raise ValueError("mixed-index restore differs from prepared fixture")
-    rows, searches = info["rows"], info["index_searches"]
-    source_hits = recall_hits(info.get("source_dense_recall"), searches, "source")
+    searches = info["index_searches"]
     metrics = {}
     for stage, reader in (("restore", report), ("cold", report.get("cold_reopen", {}))):
-        if reader.get("integrity_verified") is not True or reader.get(
-            "graph_verified"
-        ) != {"incoming": rows, "outgoing": rows}:
-            raise ValueError(f"incomplete {stage} integrity or graph verification")
+        metrics.update(graph_trial_metrics(info, reader, stage))
         segments = reader.get("segments")
         if (
             not isinstance(segments, list)
@@ -797,31 +827,155 @@ def mixed_index_metrics(info, report):
             or segments != report["segments"]
         ):
             raise ValueError(f"inconsistent {stage} text segments")
-        if reader.get("dense_search_effort") != 1.0:
-            raise ValueError(f"missing {stage} exact dense search")
-        recall_hits(reader.get("default_dense_recall"), searches, stage)
-        metrics[f"{stage}_graph_verify_seconds"] = reader.get("graph_verify_seconds")
         for name in ("search", "profiles_search", "terms_search"):
-            search = reader.get(name, {})
-            if search.get("queries_per_batch") != searches:
-                raise ValueError(f"incomplete {stage} {name} query count")
-            for phase in ("first", "repeat"):
-                sample = search.get(f"{phase}_pass", {})
-                if sample.get("latency_samples") != min(searches, MAX_LATENCY_SAMPLES):
-                    raise ValueError(
-                        f"incomplete {stage} {name} {phase} latency sample"
+            metrics.update(
+                verified_search_metrics(reader.get(name), searches, f"{stage}_{name}")
+            )
+    peak = report["cold_reopen"].get("peak_rss_bytes")
+    if type(peak) is not int or peak <= 0:
+        raise ValueError("invalid mixed-index measurement cold_peak_rss_bytes")
+    metrics["cold_peak_rss_bytes"] = peak
+    return metrics
+
+
+class RestoreInputs:
+    """Keep the measured workers tied to one fixture and SDK generation."""
+
+    def __init__(self, root, libraries, file_keyring=None):
+        self.fixture = root / "fixture.json"
+        self.files = (
+            root / "backup.afe",
+            self.fixture,
+            root / "archive-key.json",
+            file_keyring or root / "restore-key.json",
+        )
+        self.libraries = libraries
+        self.generations = {
+            path: file_generation(path.lstat())
+            for path in (*self.files, *libraries.values())
+        }
+        self.archive_bytes = self.generations[self.files[0]][2]
+
+    def workload(self):
+        info = json.loads(self.fixture.read_text())
+        if not isinstance(info, dict) or any(
+            type(info.get(key)) is not int or info[key] <= 0
+            for key in ("rows", "value_bytes")
+        ):
+            raise ValueError("invalid restore fixture dimensions")
+        return info
+
+    def fingerprints(self):
+        cache = {}
+
+        def digest(path):
+            return pin_inventory_file(path, self.generations[path], cache)[1]
+
+        return [digest(path) for path in self.files], {
+            name: digest(path) for name, path in self.libraries.items()
+        }
+
+    def check(self, report=None, cold_reopen=False):
+        for path, generation in self.generations.items():
+            if file_generation(path.lstat()) != generation:
+                kind = "restore fixture" if path in self.files else "library"
+                raise ValueError(f"{kind} changed during comparison")
+        if report is None:
+            return
+        size = report.get("archive_bytes")
+        if type(size) is not int or size <= 0 or size != self.archive_bytes:
+            raise ValueError("unexpected restore archive size")
+        if report.get("integrity_verified") is not True or (
+            cold_reopen
+            and report.get("cold_reopen", {}).get("integrity_verified") is not True
+        ):
+            raise ValueError("missing restore or reader integrity verification")
+
+
+def measure_profile(root, destination, file_keyring, **options):
+    from antfly_embedded._library import find_library
+
+    library = find_library()
+    if library is None:
+        raise ValueError("cannot identify the restore library")
+    library = library.resolve(strict=True)
+    if file_keyring is not None:
+        file_keyring = file_keyring.resolve(strict=True)
+    inputs = RestoreInputs(root, {"candidate": library}, file_keyring)
+    info = inputs.workload()
+    report = profiled_restore(
+        root, destination, file_keyring, library=library, **options
+    )
+    inputs.check(report, options.get("cold_reopen"))
+    metrics = restore_trial_metrics(
+        info, report, cold_reopen=options.get("cold_reopen", False)
+    )
+    # Fingerprint after the worker to avoid warming the archive before import.
+    files, libraries = inputs.fingerprints()
+    inputs.check()
+    if (
+        options.get("source_sha256") is not None
+        and files[0] != options["source_sha256"]
+    ):
+        raise ValueError("fixture differs from trusted archive digest")
+    return report | {
+        **metrics,
+        "archive_sha256": files[0],
+        "library_sha256": libraries["candidate"],
+    }
+
+
+def restore_trial_metrics(info, report, *, cold_reopen, require_mixed_indexes=False):
+    """Use one pinned workload and restore-through-close timer for all rates."""
+    if any(
+        key not in report
+        or type(report[key]) is not type(value)
+        or report[key] != value
+        for key, value in info.items()
+    ):
+        raise ValueError("restore differs from prepared fixture")
+    seconds = report.get("restore_seconds")
+    rate = report.get("archive_restore_bytes_per_second")
+    if (
+        type(seconds) not in (int, float)
+        or not math.isfinite(seconds)
+        or seconds <= 0
+        or type(rate) not in (int, float)
+        or not math.isfinite(rate)
+        or rate != report["archive_bytes"] / seconds
+    ):
+        raise ValueError("invalid restore timing or inconsistent archive throughput")
+    raw_bytes = info["rows"] * info["value_bytes"]
+    metrics = {
+        "restore_rows_per_second": info["rows"] / seconds,
+        "raw_value_restore_bytes_per_second": raw_bytes / seconds,
+    }
+    indexed = bool(info.get("index_searches"))
+    verified_peak(report, indexed=indexed)
+    if cold_reopen:
+        metrics["cold_peak_rss_bytes"] = verified_peak(
+            report.get("cold_reopen", {}), cold=True, indexed=indexed
+        )
+    if require_mixed_indexes:
+        metrics.update(mixed_index_metrics(info, report))
+    elif indexed:
+        names = [] if info.get("without_text") else ["search"]
+        if dimensions := info.get("vector_dimensions"):
+            names.extend(f"{name}_search" for name in vector_indexes(dimensions))
+        if not names:
+            raise ValueError("indexed fixture has no search index")
+        readers = {"restore": report}
+        if cold_reopen:
+            readers["cold"] = report["cold_reopen"]
+        for stage, reader in readers.items():
+            if info.get("graph"):
+                metrics.update(graph_trial_metrics(info, reader, stage))
+            for name in names:
+                metrics.update(
+                    verified_search_metrics(
+                        reader.get(name), info["index_searches"], f"{stage}_{name}"
                     )
-                prefix = f"{stage}_{name}_{phase}"
-                metrics[f"{prefix}_p95_ms"] = sample.get("p95_ms")
-                metrics[f"{prefix}_seconds"] = search.get(f"{phase}_batch_seconds")
-    metrics["cold_peak_rss_bytes"] = report["cold_reopen"].get("peak_rss_bytes")
-    for key, value in metrics.items():
-        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
-            raise ValueError(f"invalid mixed-index measurement {key}")
-    for stage, reader in (("restore", report), ("cold", report["cold_reopen"])):
-        hits = reader["default_dense_recall"]["self_hits"]
-        metrics[f"{stage}_default_dense_self_hits"] = hits
-        metrics[f"{stage}_default_dense_hit_delta"] = hits - source_hits
+                )
     return metrics
 
 
@@ -843,40 +997,19 @@ def compare(
     """Alternate fresh processes over the same immutable archive and keyrings."""
     if trials < 1:
         raise ValueError("expected a positive trial count")
-    files = [
-        root / name
-        for name in (
-            "backup.afe",
-            "fixture.json",
-            "archive-key.json",
-            "restore-key.json",
-        )
-    ]
     libraries = {
         "baseline": baseline.resolve(strict=True),
         "candidate": candidate.resolve(strict=True),
     }
-    # Pin the entire comparison before the first potentially slow archive read.
-    # A byte-identical replacement is still a different mounted generation.
-    generations = {
-        path: file_generation(path.lstat()) for path in [*files, *libraries.values()]
-    }
-
-    def check_inputs():
-        for path, generation in generations.items():
-            if file_generation(path.lstat()) != generation:
-                kind = "restore fixture" if path in files else "library"
-                raise ValueError(f"{kind} changed during comparison")
-
-    cache = {}
-    original = [pin_inventory_file(path, generations[path], cache)[1] for path in files]
+    inputs = RestoreInputs(root, libraries)
+    original, digests = inputs.fingerprints()
     if source_sha256 is not None:
         if pinned_candidate:
             raise ValueError("cannot compare pin overhead with both imports pinned")
         if source_sha256 != original[0]:
             raise ValueError("fixture differs from trusted archive digest")
+    info = inputs.workload()
     if require_mixed_indexes:
-        info = json.loads((root / "fixture.json").read_text())
         if (
             not cold_reopen
             or not info.get("source_dense_recall")
@@ -888,10 +1021,6 @@ def compare(
             raise ValueError(
                 "mixed indexes require --cold-reopen and a text, vector and graph fixture"
             )
-    digests = {
-        name: pin_inventory_file(path, generations[path], cache)[1]
-        for name, path in libraries.items()
-    }
     if pinned_candidate and (low_memory_candidate or same_build_control):
         raise ValueError(
             "pin comparison requires identical allocator modes and no control"
@@ -906,7 +1035,13 @@ def compare(
             raise ValueError("mode comparison requires the same library build")
     elif digests["baseline"] == digests["candidate"]:
         raise ValueError("expected two distinct library builds")
-    mixed_keys = ()
+    peak_fields = {
+        "through_import": "peak_through_import_bytes",
+        "through_close": "peak_rss_bytes",
+        "through_verification": "peak_through_verification_bytes",
+    }
+    if cold_reopen:
+        peak_fields["cold_reopen"] = "cold_peak_rss_bytes"
     runs = {name: [] for name in libraries}
     order = []
     pair = ("candidate", "baseline") if candidate_first else ("baseline", "candidate")
@@ -914,9 +1049,7 @@ def compare(
         for name in pair if trial % 2 == 0 else reversed(pair):
             order.append(name)
             library = libraries[name]
-            if _digest(library) != digests[name]:
-                raise ValueError("library changed during comparison")
-            check_inputs()
+            inputs.check()
             report = profiled_restore(
                 root,
                 library=library,
@@ -927,23 +1060,31 @@ def compare(
                 if pinned_candidate and name == "candidate"
                 else source_sha256,
             )
-            check_inputs()
-            if _digest(library) != digests[name]:
-                raise ValueError("library changed during restore")
-            if [_digest(path) for path in files] != original:
-                raise ValueError("restore fixture changed during comparison")
-            check_inputs()
-            if require_mixed_indexes:
-                metrics = mixed_index_metrics(info, report)
-                mixed_keys = metrics.keys()
-                report.update(metrics)
+            inputs.check(report, cold_reopen)
+            metrics = restore_trial_metrics(
+                info,
+                report,
+                cold_reopen=cold_reopen,
+                require_mixed_indexes=require_mixed_indexes,
+            )
+            report.update(metrics)
             runs[name].append(report)
+    # Check metadata around every worker and stream the inputs only at the
+    # suite boundaries. Rehashing a large archive before each trial warms it.
+    if inputs.fingerprints() != (original, digests):
+        raise ValueError("restore fixture or library changed during comparison")
+    inputs.check()
     return {
         **(
             {"source_dense_recall": info["source_dense_recall"]}
             if require_mixed_indexes
             else {}
         ),
+        "rows": info["rows"],
+        "raw_value_bytes_per_row": info["value_bytes"],
+        "payload_encoding": "base64" if info.get("index_searches") else "hex",
+        "fixture_sha256": original[1],
+        "archive_bytes": inputs.archive_bytes,
         "archive_sha256": original[0],
         "trusted_source_sha256": source_sha256,
         "comparison": (
@@ -957,6 +1098,13 @@ def compare(
         ),
         "library_sha256": digests,
         "run_order": order,
+        "max_peak_rss_bytes": {
+            name: {
+                stage: max(row[key] for row in rows)
+                for stage, key in peak_fields.items()
+            }
+            for name, rows in runs.items()
+        },
         "median": {
             name: {
                 key: statistics.median(row[key] for row in rows)
@@ -981,7 +1129,7 @@ def compare(
                     "peak_through_verification_bytes",
                     "archive_restore_bytes_per_second",
                     "restored_file_bytes",
-                    *mixed_keys,
+                    *metrics,
                 )
             }
             for name, rows in runs.items()
@@ -1047,12 +1195,17 @@ def emit_report(
     limit,
     *,
     paired=False,
+    minimum=None,
     cold_limit=None,
     merge_limit=None,
     verification_limit=None,
 ):
     """Check restore through close and isolated reader processes independently."""
     trials = report["trials"]["candidate"] if paired else [report]
+    if minimum is not None:
+        report["archive_size_check"] = archive_size_check(
+            [trial.get("archive_bytes") for trial in trials], minimum
+        )
     if limit is not None:
         report["memory_check"] = _memory_check(
             [trial.get("peak_rss_bytes") for trial in trials], limit
@@ -1099,6 +1252,8 @@ def emit_report(
             raise SystemExit("native errors during profiled restore or verification")
         if any(phase.get("failed_merges") for phase in row.get("restore_phases", ())):
             raise SystemExit("failed text merges during profiled restore")
+    if minimum is not None and not report["archive_size_check"]["passed"]:
+        raise SystemExit("archive below --min-archive-bytes")
     if merge_limit is not None and not report["merge_memory_check"]["passed"]:
         raise SystemExit("merge exceeded --max-merge-task-bytes")
     if limit is not None and not report["memory_check"]["passed"]:
@@ -1236,6 +1391,11 @@ def main():
             help="bound each profiled worker including verification (restore --profile or compare)",
         )
         command.add_argument(
+            "--min-archive-bytes",
+            type=int,
+            help="require each candidate restore to use an archive at least this large",
+        )
+        command.add_argument(
             "--max-peak-rss-bytes",
             type=int,
             help="fail after reporting if any candidate process exceeds this RSS through close, excluding verification",
@@ -1303,6 +1463,8 @@ def main():
         result = verify_restored(args.database, args.file_keyring, info)
         print(json.dumps({**result, "peak_rss_bytes": peak_rss_bytes()}))
     else:
+        if args.min_archive_bytes is not None and args.min_archive_bytes <= 0:
+            parser.error("--min-archive-bytes must be positive")
         if args.max_peak_rss_bytes is not None and args.max_peak_rss_bytes <= 0:
             parser.error("--max-peak-rss-bytes must be positive")
         if args.max_cold_reopen_rss_bytes is not None and (
@@ -1359,7 +1521,7 @@ def main():
                 **worker_options,
             )
         else:
-            run = profiled_restore if args.profile else restore
+            run = measure_profile if args.profile else restore
             report = run(
                 args.directory,
                 args.destination_dir,
@@ -1370,6 +1532,7 @@ def main():
             report,
             args.max_peak_rss_bytes,
             paired=paired,
+            minimum=args.min_archive_bytes,
             cold_limit=args.max_cold_reopen_rss_bytes,
             merge_limit=args.max_merge_task_bytes,
             verification_limit=args.max_verification_rss_bytes,

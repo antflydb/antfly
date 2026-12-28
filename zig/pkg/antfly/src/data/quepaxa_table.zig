@@ -114,6 +114,10 @@ pub const generation_successor_decoder_version: u16 = protocol.maximum_decodable
 pub const context_capability: u64 = 1 << 8;
 pub const model_rotation_capability: u64 = 1 << 9;
 pub const ordered_repair_capability: u64 = 1 << 10;
+/// Snapshot and generation decoder floors do not imply support for
+/// producer seals. Probe the authenticated capability on every member.
+pub const guarded_vector_capability: u64 = 1 << 11;
+pub const linked_storage_capabilities = context_capability | model_rotation_capability | ordered_repair_capability | guarded_vector_capability;
 const context_protocol = protocol.batch_context_inherited_rows_protocol_version;
 
 fn validActivatedWriteProtocol(version: u16) bool {
@@ -350,6 +354,45 @@ fn missingFence(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: t
     return error.CatalogRouteFenceRequired;
 }
 
+const WorkProbe = struct {
+    const interval_ns = 250 * std.time.ns_per_ms;
+    const grace_ns = 2 * std.time.ns_per_s;
+    // Transaction recovery scans every five seconds. Allow for
+    // scheduler jitter and a delayed scan between owner probes.
+    const max_gap_ns = 15 * std.time.ns_per_s;
+
+    owner: WorkToken,
+    checked_ns: i128,
+    unavailable_since_ns: ?i128,
+};
+
+const RemoteWorkProbe = struct {
+    mutex: std.Io.Mutex = .init,
+    sample: ?WorkProbe = null,
+    last_control_ns: ?i128 = null,
+    // A scheduling hint only. The worker still needs a fresh quorum proof.
+    local_owner: std.atomic.Value(bool) = .init(false),
+
+    // Called from a native storage callback. A remote holder or an in-flight
+    // probe can only defer scheduling. Never wait for a peer, consult the
+    // projection, or authorize a publication here.
+    fn deferControl(self: *RemoteWorkProbe, io: std.Io, now_ns: i128) bool {
+        if (!self.mutex.tryLock()) return true;
+        defer self.mutex.unlock(io);
+        if (self.local_owner.load(.acquire)) return false;
+        if (self.sample) |last| {
+            if (now_ns -| last.checked_ns < WorkProbe.interval_ns) return true;
+        }
+        // Reserve the discovery turn here. Waiting until the first worker
+        // completes its read lets a cold follower fill the maintenance queue.
+        if (self.last_control_ns) |last| {
+            if (now_ns -| last < WorkProbe.interval_ns) return true;
+        }
+        self.last_control_ns = now_ns;
+        return false;
+    }
+};
+
 /// Local application dispatch for one storage node in one metadata incarnation.
 /// Keep the application mount, its peer and its sink alive until unmount returns.
 /// mountReplica also drains inbound peer RPCs. Join background workers separately.
@@ -389,10 +432,11 @@ pub const TableHost = struct {
         retiring: bool = false,
         drained: std.Io.Condition = .init,
     };
-    const WorkMode = enum { current, recover, context };
+    const WorkMode = enum { current, recover, context, artifact_control };
     const Work = struct {
         ptr: *anyopaque,
         context_owner: *const std.atomic.Value(bool),
+        remote_probe: *RemoteWorkProbe,
         owner_hint: *const fn (*anyopaque) ?u64,
         still_assigned: *const fn (*anyopaque, WorkToken) bool,
         acquire: *const fn (*anyopaque, types.CancellationToken, WorkMode) anyerror!WorkToken,
@@ -402,7 +446,7 @@ pub const TableHost = struct {
         schema_replica_id: *const fn (*anyopaque, []const u8, u64) anyerror!u64,
         schema_control: *const fn (*anyopaque, std.mem.Allocator, []const u8, u64, []const u8, WorkToken, operation.RequestContext) anyerror!void,
         observe_split: *const fn (*anyopaque, std.mem.Allocator) anyerror!projection_wire.SplitControlObservation,
-        observe_merge: *const fn (*anyopaque, std.mem.Allocator, []const u8, WorkToken, operation.RequestContext, bool, ?u16, OnlineReadAccess) anyerror!MergeReadCut,
+        observe_merge: *const fn (*anyopaque, std.mem.Allocator, []const u8, WorkToken, operation.RequestContext, bool, ?u16, bool, OnlineReadAccess) anyerror!MergeReadCut,
         release_merge: *const fn (*anyopaque, std.mem.Allocator, []const u8, types.BatchRequest, WorkToken, merge_write.Admission, operation.RequestContext) anyerror!void,
         split_page: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, transition_state.SplitTransitionRecord, ?SplitSourceCursor, usize, operation.RequestContext, WorkToken) anyerror!SplitSourcePage,
         split_deltas: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, transition_state.SplitTransitionRecord, ?u64, operation.RequestContext, WorkToken) anyerror!SplitDeltaPage,
@@ -585,15 +629,31 @@ pub const TableHost = struct {
 
     /// Native callbacks cannot wait for quorum while holding a DB lease.
     /// Remember the registration without pinning the entry across queueing.
-    pub const DeferredWork = struct { group: u64, generation: u64 };
+    pub const DeferredWork = struct { group: u64, generation: u64, artifact_control: bool = false };
 
     pub fn deferWork(self: *TableHost, group: u64) !DeferredWork {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
+        return self.deferredWorkLocked(group, null);
+    }
+
+    /// Unowned controls are retried from the durable ledger. Apply follower
+    /// backpressure before reserving queue capacity and maintenance workers.
+    /// Authored results keep their original ownership token and bypass this.
+    pub fn deferArtifactControl(self: *TableHost, group: u64) !DeferredWork {
+        if (!self.mutex.tryLock()) return error.ShardWorkChanged;
+        defer self.mutex.unlock(self.io);
+        return self.deferredWorkLocked(group, std.Io.Clock.now(.awake, self.io).nanoseconds);
+    }
+
+    fn deferredWorkLocked(self: *TableHost, group: u64, control_ns: ?i128) !DeferredWork {
         const slot = self.groups.get(group) orelse return error.TableNotMounted;
         const entry = slot.entry orelse return error.TableNotMounted;
         if (entry.retiring) return error.TableNotMounted;
-        return .{ .group = group, .generation = entry.generation };
+        if (control_ns) |now_ns| {
+            if (entry.work.remote_probe.deferControl(self.io, now_ns)) return error.ShardWorkChanged;
+        }
+        return .{ .group = group, .generation = entry.generation, .artifact_control = control_ns != null };
     }
 
     pub fn acquireAvailableWorkAt(self: *TableHost, group: u64, cancellation: types.CancellationToken, scheduled: ?DeferredWork) !WorkToken {
@@ -604,7 +664,7 @@ pub const TableHost = struct {
         if (scheduled) |work| {
             if (work.group != group or work.generation != entry.generation) return error.ShardWorkChanged;
         }
-        return entry.work.acquire(entry.work.ptr, cancellation, .recover);
+        return entry.work.acquire(entry.work.ptr, cancellation, if (scheduled != null and scheduled.?.artifact_control) .artifact_control else .recover);
     }
 
     /// An applied assignment is a routing hint. The destination still
@@ -655,10 +715,10 @@ pub const TableHost = struct {
         return entry.work.claim(entry.work.ptr, expected_generation, cancellation);
     }
 
-    pub fn observeOnlineMerge(self: *TableHost, a: std.mem.Allocator, table_name: []const u8, token: WorkToken, context: operation.RequestContext, inspect_transitions: bool, required_decoder: ?u16, access: OnlineReadAccess) !MergeReadCut {
+    pub fn observeOnlineMerge(self: *TableHost, a: std.mem.Allocator, table_name: []const u8, token: WorkToken, context: operation.RequestContext, inspect_transitions: bool, required_decoder: ?u16, guarded_vectors: bool, access: OnlineReadAccess) !MergeReadCut {
         const entry = (try self.acquire(token.group)) orelse return error.TableNotMounted;
         defer self.release(entry);
-        return entry.work.observe_merge(entry.work.ptr, a, table_name, token, context, inspect_transitions, required_decoder, access);
+        return entry.work.observe_merge(entry.work.ptr, a, table_name, token, context, inspect_transitions, required_decoder, guarded_vectors, access);
     }
 
     pub fn releaseOnlineMerge(self: *TableHost, a: std.mem.Allocator, table_name: []const u8, req: types.BatchRequest, token: WorkToken, merge: merge_write.Admission, context: operation.RequestContext) !void {
@@ -1025,25 +1085,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         max_local_batch: usize = 1,
         return_source_mutex: std.Io.Mutex = .init,
         write_queue: WriteQueue = .{},
-        work_probe_mutex: std.Io.Mutex = .init,
-        work_probe: ?WorkProbe = null,
+        work_probe: RemoteWorkProbe = .{},
         context_owner: std.atomic.Value(bool) = .init(false),
         context_activated: std.atomic.Value(bool) = .init(false),
 
-        const WorkProbe = struct {
-            const interval_ns = 250 * std.time.ns_per_ms;
-            const grace_ns = 2 * std.time.ns_per_s;
-            // Transaction recovery scans every five seconds. Allow for
-            // scheduler jitter and a delayed scan between owner probes.
-            const max_gap_ns = 15 * std.time.ns_per_s;
-
-            owner: WorkToken,
-            checked_ns: i128,
-            unavailable_since_ns: ?i128,
-        };
-
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .context_owner = &self.context_owner, .owner_hint = mountedWorkOwnerHint, .still_assigned = mountedStillAssigned, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork, .capture_work_prefix = captureMountedWorkPrefix, .schema_replica_id = schemaMountedReplicaId, .schema_control = applyMountedSchemaControl, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{ .ptr = self, .context_owner = &self.context_owner, .remote_probe = &self.work_probe, .owner_hint = mountedWorkOwnerHint, .still_assigned = mountedStillAssigned, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork, .capture_work_prefix = captureMountedWorkPrefix, .schema_replica_id = schemaMountedReplicaId, .schema_control = applyMountedSchemaControl, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
         }
 
         fn mountedStillAssigned(ptr: *anyopaque, token: WorkToken) bool {
@@ -1371,7 +1418,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return .{ .cut = capture.cut, .receipt = try split_cutover.Receipt.sign(scope, request.role, capture.cut, member, root, pq) };
         }
 
-        fn observeMountedMerge(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, token: WorkToken, context: operation.RequestContext, inspect_transitions: bool, required_decoder: ?u16, access: OnlineReadAccess) !MergeReadCut {
+        fn observeMountedMerge(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, token: WorkToken, context: operation.RequestContext, inspect_transitions: bool, required_decoder: ?u16, guarded_vectors: bool, access: OnlineReadAccess) !MergeReadCut {
             const self: *Self = @ptrCast(@alignCast(ptr));
             try context.ensureActive();
             if ((access != .retained_merge and !self.publicServing()) or self.binding.native_first or
@@ -1381,6 +1428,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .deadline_ns = context.deadline_ns,
                 .io = context.deadline_io,
             }) orelse quorum.clock.deadline_ns.?);
+            if (guarded_vectors) try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, guarded_vector_capability });
             if (required_decoder) |version| {
                 const minimum = if (self.peer.log.config.members.len == 5) @max(version, protocol.quepaxa_five_voter_merge_decoder_version) else version;
                 quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, minimum }) catch |err| return switch (err) {
@@ -1436,7 +1484,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             return switch (mode) {
                 .current => self.acquireWork(cancellation),
-                .recover => self.acquireAvailableWork(cancellation),
+                .recover, .artifact_control => self.acquireAvailableWork(cancellation, mode == .artifact_control),
                 .context => self.acquireContextWork(cancellation),
             };
         }
@@ -1702,6 +1750,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         const WorkObservation = struct {
             mount: *Self,
+            artifact_control: bool = false,
             assignment: ?shard_work.Assignment = null,
             decision: u256 = 0,
 
@@ -1711,11 +1760,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const group = self.peer.log.config.group;
                 capture.assignment = null;
                 capture.decision = 0;
-                defer if (capture.assignment == null or capture.assignment.?.claim.node != self.peer.log.config.node or
-                    capture.assignment.?.configuration != self.peer.log.config.epoch)
-                {
-                    self.context_owner.store(false, .release);
-                };
+                defer {
+                    const is_local = if (capture.assignment) |observed|
+                        observed.claim.node == self.peer.log.config.node and observed.configuration == self.peer.log.config.epoch
+                    else
+                        false;
+                    self.work_probe.local_owner.store(is_local, .release);
+                    if (!is_local) self.context_owner.store(false, .release);
+                }
                 const assignment = (try projection.workAssignment(group)) orelse return;
                 if (assignment.generation > index) return error.InvalidShardWorkClaim;
                 const decision = (try self.peer.log.executedCommand(assignment.generation, &assignment.claim.encode())) orelse return error.InvalidShardWorkClaim;
@@ -1854,6 +1906,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .shard_id = contract.target_identity.shard_id,
                 .range_id = contract.target_identity.range_id,
             })) return error.IdentityNamespaceMismatch;
+            if (replication.operation == .bootstrap_vectors) try runtime.DataServer.requireSplitVectorReaders(snapshot, group);
             var ordered = batch;
             if (batch.relational_topology) |control| {
                 if (!coordinated) return error.TopologyChanged;
@@ -1964,8 +2017,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (!range.contains(row.key) or row.prepared_domain != null or row.json_null_fields.len != 0) return error.InvalidBatchRequest;
             }
             for (batch.deletes) |key| if (!range.contains(key)) return error.InvalidBatchRequest;
+            if ((replication.operation == .bootstrap_vectors) != (replication.vectors.len != 0))
+                return error.InvalidBatchRequest;
             switch (replication.operation) {
-                .bootstrap_chunk => {
+                .bootstrap_chunk, .bootstrap_vectors => {
                     if (phase != .bootstrap_peer or replication.bootstrap_sequence == null or replication.sequence != 0 or
                         replication.previous_sequence != null or batch.split_checkpoint != null or batch.writes.len == 0 or batch.deletes.len != 0)
                         return error.InvalidBatchRequest;
@@ -2054,6 +2109,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const active = if (predecessor == 0) restore_protocol else try projection.raftBatchProtocolVersionForRequest(self.peer.log.config.group);
             if (!validActivatedWriteProtocol(active)) return error.UnsupportedRaftBatchProtocolVersion;
             if (predecessor == 0) {
+                // A local version mismatch needs an upgrade. Check it before
+                // waiting for remote routes, so it cannot turn into a timeout.
+                try self.peer.requireLocalDecoderVersion(restore_protocol);
                 // Each peer route opens only after the local journal and owner
                 // are durable. Published restores require recovery from those
                 // roots, so every voter must be admitted before activation.
@@ -2124,17 +2182,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         }
 
         fn observeWork(self: *@This(), observation: *WorkObservation, random: std.Random) !u64 {
-            while (true) {
-                // A returning voter may need its storage owner opened before
-                // it can apply the prefix that authorizes the assignment.
-                return self.peer.readSnapshot(self.sink, random, self.max_entries, self.max_rounds, observation) catch |err| switch (err) {
-                    error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
-                        try self.peer.io.sleep(.fromMilliseconds(1), .awake);
-                        continue;
-                    },
-                    else => return err,
-                };
-            }
+            if (!observation.artifact_control)
+                return self.peer.readWorkSnapshot(self.sink, random, self.max_entries, self.max_rounds, observation);
+
+            // Unowned controls can retry from the durable ledger. Leave
+            // replay to the follower while the local writer is unavailable.
+            return self.peer.readSnapshot(self.sink, random, self.max_entries, self.max_rounds, observation) catch |err| switch (err) {
+                error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
+                    self.work_probe.local_owner.store(false, .release);
+                    return error.ShardWorkChanged;
+                },
+                else => return err,
+            };
         }
 
         pub fn acquireWork(self: *@This(), cancellation: types.CancellationToken) !WorkToken {
@@ -2147,7 +2206,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn acquireContextWork(self: *Self, cancellation: types.CancellationToken) !WorkToken {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             if (self.binding.native_first or !self.publicServing()) return error.UnsupportedTableCommand;
-            var token = try self.acquireAvailableWork(cancellation);
+            var token = try self.acquireAvailableWork(cancellation, false);
             // A high decoder number alone does not imply context support.
             // Reuse the all-voter decision only inside the exact configuration
             // that made it, even when the original owner is now unavailable.
@@ -2186,15 +2245,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return token;
         }
 
-        fn acquireAvailableWork(self: *Self, cancellation: types.CancellationToken) !WorkToken {
+        fn acquireAvailableWork(self: *Self, cancellation: types.CancellationToken, artifact_control: bool) !WorkToken {
             try cancellation.check();
             // Repeated scheduling on a follower can defer during the probe
             // interval without reading the quorum for each queued producer.
             // A new local assignment or an expired probe still takes the
             // normal quorum path. The hint can never grant authority.
-            if (self.work_probe_mutex.tryLock()) {
-                const probe = self.work_probe;
-                self.work_probe_mutex.unlock(self.peer.io);
+            if (self.work_probe.mutex.tryLock()) {
+                const probe = self.work_probe.sample;
+                self.work_probe.mutex.unlock(self.peer.io);
                 if (probe) |last| {
                     const elapsed = std.Io.Clock.now(.awake, self.peer.io).nanoseconds -| last.checked_ns;
                     if (elapsed < WorkProbe.interval_ns and mountedWorkOwnerHint(self) == last.owner.node)
@@ -2203,7 +2262,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const quorum = self.workWait(cancellation);
-            var observation: WorkObservation = .{ .mount = self };
+            var observation: WorkObservation = .{ .mount = self, .artifact_control = artifact_control };
             _ = try quorum.run(.admission, observeWork, .{ self, &observation, entropy.interface() });
             const assignment = observation.assignment orelse return self.claimWorkWithin(0, quorum);
             const owner = assignment.token(self.peer.log.config, observation.decision) orelse
@@ -2212,10 +2271,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
             // One caller samples a remote holder and attempts its takeover.
             // This mutex is independent of the RPC and storage locks.
-            if (!self.work_probe_mutex.tryLock()) return error.ShardWorkChanged;
-            defer self.work_probe_mutex.unlock(self.peer.io);
+            if (!self.work_probe.mutex.tryLock()) return error.ShardWorkChanged;
+            defer self.work_probe.mutex.unlock(self.peer.io);
             const started_ns = std.Io.Clock.now(.awake, self.peer.io).nanoseconds;
-            const previous: ?WorkProbe = if (self.work_probe) |last| relevant: {
+            const previous: ?WorkProbe = if (self.work_probe.sample) |last| relevant: {
                 if (!last.owner.equals(owner)) break :relevant null;
                 const elapsed = started_ns -| last.checked_ns;
                 if (elapsed < WorkProbe.interval_ns) return error.ShardWorkChanged;
@@ -2228,7 +2287,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             const checked_ns = std.Io.Clock.now(.awake, self.peer.io).nanoseconds;
             const since_ns = if (previous) |last| last.unavailable_since_ns orelse checked_ns else checked_ns;
-            self.work_probe = .{
+            self.work_probe.sample = .{
                 .owner = owner,
                 .checked_ns = checked_ns,
                 .unavailable_since_ns = if (healthy) null else since_ns,
@@ -2238,7 +2297,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // A probe supplies scheduling evidence. The second quorum read
             // and conditional proposal below must still authorize the same
             // predecessor. No probe or elapsed interval authorizes writes.
-            return self.claimWorkWithin(owner.generation, quorum);
+            const claimed = try self.claimWorkWithin(owner.generation, quorum);
+            self.work_probe.sample = null;
+            return claimed;
         }
 
         /// The caller's scheduler chooses when to take over. Repeating a claim
@@ -2707,13 +2768,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             clock.cancellation = fence.admission_cancellation;
             const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
 
-            if (types.installsCatalogEffectProtocol(req, protocol.model_rotation_protocol)) {
-                const required = if (types.installsCatalogEffectProtocol(req, protocol.ordered_repair_protocol))
-                    model_rotation_capability | ordered_repair_capability
-                else
-                    model_rotation_capability;
-                try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, required });
-            }
+            const required = requiredWriteCapabilities(req);
+            if (required != 0) try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, required });
+            try self.apply.requireProposalJournalReaders(req);
 
             var prepared_json: ?[]u8 = null;
             defer if (prepared_json) |bytes| a.free(bytes);
@@ -3914,6 +3971,60 @@ fn hasOnlyPlainFullText(a: std.mem.Allocator, indexes_json: []const u8) bool {
 // These checks use the catalog contract and queue logic without a physical DB.
 const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "QuePaxa slot admission distinguishes guarded vectors from catalog readers" {
+        const t = std.testing;
+        try t.expectEqual(4, @popCount(linked_storage_capabilities));
+        var req: types.BatchRequest = .{ .online_source = .{ .admit = .{ .scope = .{
+            .fence = .{ .transition_id = 91, .attempt = 1, .admission_epoch = 1, .owner_group_id = 1, .peer_group_id = 2, .role = .merge_source, .namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 700 }, .catalog_digest = @splat(8) },
+            .receiver_namespace = .{ .table_id = 7, .shard_id = 2, .range_id = 701 },
+            .consumer_epoch = 4,
+            .copy_attempt = .{ .donor_term = 1, .sequence = 1 },
+        } } } };
+        try t.expectEqual(0, requiredWriteCapabilities(req));
+        const admission = &req.online_source.?.admit;
+        const inventory = local.storage_db_artifact_inventory;
+        admission.ttl_sources = true;
+        admission.context_audiences = true;
+        admission.artifact_catalog = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.multi_literal_protocol };
+        // All three floors are valid guarded cuts, including catalogs that
+        // predate rotating models. Only installation probes every voter.
+        for ([_]u16{ inventory.multi_literal_protocol, inventory.model_rotation_protocol, inventory.ordered_repair_protocol }, [_]u64{ 0, model_rotation_capability, model_rotation_capability | ordered_repair_capability }) |floor, readers| {
+            admission.artifact_catalog.?.effect_protocol = floor;
+            admission.guarded_vectors = false;
+            try req.online_source.?.validate();
+            try t.expectEqual(readers, requiredWriteCapabilities(req));
+            admission.guarded_vectors = true;
+            try req.online_source.?.validate();
+            try t.expectEqual(readers | guarded_vector_capability, requiredWriteCapabilities(req));
+
+            const receiver: types.BatchRequest = .{ .merge_checkpoint = .{
+                .kind = .begin_copy,
+                .transition_id = admission.scope.fence.transition_id,
+                .donor_group_id = 1,
+                .receiver_group_id = 2,
+                .receiver_base_start = "m",
+                .receiver_base_end = "z",
+                .merged_start = "a",
+                .merged_end = "z",
+                .page_source = .{
+                    .namespace = admission.scope.fence.namespace,
+                    .pin_digest = @splat(1),
+                    .applied_index = 9,
+                    .retention = .{ .epoch = 1, .after_sequence = 1 },
+                    .artifact_catalog = admission.artifact_catalog,
+                },
+            } };
+            try t.expectEqual(readers, requiredWriteCapabilities(receiver));
+            try t.expectEqual(0, requiredWriteCapabilities(.{ .merge_page = .{
+                .source = receiver.merge_checkpoint.?.page_source.?,
+                .sequence = 1,
+                .phase = .rows,
+                .exhausted = false,
+                .digest = @splat(0),
+            } }));
+        }
+    }
+
     test "OCR recovery catalog sets the QuePaxa decoder floor without DAG activation" {
         var req: types.BatchRequest = .{ .artifact_catalog = .{
             .namespace = @splat(1),
@@ -4225,6 +4336,44 @@ const RowBatch = struct {
     }
 };
 
+test "QuePaxa slot admission distinguishes remote probes from eligible artifact controls" {
+    const io = std.testing.io;
+    var probe: RemoteWorkProbe = .{};
+    try std.testing.expect(!probe.deferControl(io, 0));
+    try std.testing.expect(probe.deferControl(io, 1));
+    try std.testing.expect(probe.deferControl(io, WorkProbe.interval_ns - 1));
+    try std.testing.expect(!probe.deferControl(io, WorkProbe.interval_ns));
+    probe.local_owner.store(true, .release);
+    try std.testing.expect(!probe.deferControl(io, WorkProbe.interval_ns));
+    try std.testing.expect(!probe.deferControl(io, WorkProbe.interval_ns));
+    probe = .{};
+    const owner: WorkToken = .{
+        .group = 17,
+        .application = 42,
+        .incarnation = @splat(1),
+        .configuration = 2,
+        .node = 4,
+        .generation = 7,
+        .decision = 1,
+    };
+    probe.sample = .{ .owner = owner, .checked_ns = 10, .unavailable_since_ns = null };
+    try std.testing.expect(probe.deferControl(io, 10 + WorkProbe.interval_ns - 1));
+    try std.testing.expect(!probe.deferControl(io, 10 + WorkProbe.interval_ns));
+    // A failed liveness probe still waits for the next attempt. The normal
+    // worker remains responsible for the grace period and quorum takeover.
+    try std.testing.expect(probe.deferControl(io, 10 + WorkProbe.interval_ns));
+    probe.sample.?.unavailable_since_ns = 10;
+    try std.testing.expect(probe.deferControl(io, 10));
+    try std.testing.expect(!probe.deferControl(io, 10 + 2 * WorkProbe.interval_ns));
+    {
+        try probe.mutex.lock(io);
+        defer probe.mutex.unlock(io);
+        try std.testing.expect(probe.deferControl(io, 10 + WorkProbe.interval_ns));
+    }
+    var reopened: RemoteWorkProbe = .{};
+    try std.testing.expect(!reopened.deferControl(io, 10));
+}
+
 test "QuePaxa coalesces ordered counter transforms without crossing a same-key barrier" {
     const io = std.testing.io;
     const first: QueuedRows = .{
@@ -4446,6 +4595,40 @@ test "QuePaxa resumes committed restore pages after writer contention" {
     try std.testing.expectError(error.RestoreStagingProgressChanged, finishRestoreMutation(&fixture, {}, 17, 42, "committed page", 64));
 }
 
+test "QuePaxa slot admission distinguishes canceled discovery from a completed mutation" {
+    const Probe = struct {
+        stopped: std.atomic.Value(bool) = .init(true),
+        calls: usize = 0,
+
+        fn finish(self: *@This()) !u64 {
+            self.calls += 1;
+            self.stopped.store(true, .release);
+            return 17;
+        }
+    };
+    var probe: Probe = .{};
+    var budget = catalog.RoutingBudget.initIo(std.math.maxInt(u64), std.testing.io);
+    var wait: ConsensusWait = .{ .io = std.testing.io, .clock = budget, .cancellation = .fromAtomic(&probe.stopped) };
+    var dispatched = false;
+    try std.testing.expectError(error.Canceled, wait.runTracked(.admission, Probe.finish, .{&probe}, &dispatched));
+    try std.testing.expect(!dispatched);
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+
+    probe.stopped.store(false, .release);
+    try std.testing.expectError(error.Canceled, wait.runTracked(.admission, Probe.finish, .{&probe}, &dispatched));
+    try std.testing.expect(dispatched);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+
+    wait.cancellation = .none;
+    budget.cancellation = .fromAtomic(&probe.stopped);
+    wait.clock = budget;
+    probe.stopped.store(false, .release);
+    try std.testing.expectError(error.Canceled, wait.run(.admission, Probe.finish, .{&probe}));
+    probe.stopped.store(false, .release);
+    try std.testing.expectEqual(@as(u64, 17), try wait.run(.row, Probe.finish, .{&probe}));
+    try std.testing.expectEqual(@as(usize, 3), probe.calls);
+}
+
 test "QuePaxa slot admission distinguishes canceled lock waits from uncertain votes and completed decisions" {
     const Fixture = struct {
         released: std.Io.Event = .unset,
@@ -4542,6 +4725,9 @@ const ConsensusWait = struct {
             }
         };
         const io = self.io;
+        // An already completed task skips the wait loop. Check admission
+        // on both sides of discovery, including a peer that never blocks.
+        if (phase == .admission) _ = try self.nextWait();
         var done: std.Io.Event = .unset;
         var task = io.concurrent(Task.run, .{ io, args, &done }) catch return error.PreDispatchDecisionAdmissionUnavailable;
         if (dispatched) |flag| flag.* = true;
@@ -4567,7 +4753,9 @@ const ConsensusWait = struct {
             if (self.write_position) |position| return unknownWriteOutcome(position.group, position.slot, .wait, err);
             return error.RaftBatchWriteOutcomeUnknown;
         }
-        return joined;
+        const result = try joined;
+        if (phase == .admission) _ = try self.nextWait();
+        return result;
     }
 
     fn wait(self: ConsensusWait, done: *std.Io.Event) !void {
@@ -4723,6 +4911,20 @@ test "QuePaxa policy installs reject ordinary ingress and mismatched or mixed co
     req.row_policy_publication.?.owner_group_id = 3;
     req.deletes = &.{"a"};
     try std.testing.expectError(error.InvalidBatchRequest, validatePolicyControl(req, fence));
+}
+
+// An online admission can carry both a guarded vector cut and a producer
+// catalog. Require the combined mask on every voter in the same probe.
+fn requiredWriteCapabilities(req: types.BatchRequest) u64 {
+    var required: u64 = 0;
+    if (req.online_source) |command| if (command == .admit and command.admit.guarded_vectors) {
+        required |= guarded_vector_capability;
+    };
+    if (types.installsCatalogEffectProtocol(req, protocol.model_rotation_protocol)) {
+        required |= model_rotation_capability;
+        if (types.installsCatalogEffectProtocol(req, protocol.ordered_repair_protocol)) required |= ordered_repair_capability;
+    }
+    return required;
 }
 
 fn batchRequirements(a: std.mem.Allocator, req: types.BatchRequest) !runtime.DataServer.RaftBatchRequirements {

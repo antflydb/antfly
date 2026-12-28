@@ -62,6 +62,34 @@ def _enforced(api, table, prefix="/tables"):
     )
 
 
+@pytest.mark.fresh_antfly_process
+def test_standalone_publishes_two_children_of_one_parent(stateful_api):
+    # Schema provisioning may submit the next child as soon as the first
+    # child's constraints are live. Each DDL is sent exactly once.
+    api = stateful_api
+    api.post(
+        "/sql",
+        {
+            "statement": 'CREATE TABLE "user" ("id" TEXT PRIMARY KEY, "email" TEXT UNIQUE)'
+        },
+    )
+    for table in ("session", "account"):
+        api.post(
+            "/sql",
+            {
+                "statement": (
+                    f'CREATE TABLE "{table}" ("id" TEXT PRIMARY KEY, '
+                    '"userId" TEXT NOT NULL REFERENCES "user" ("id") ON DELETE CASCADE)'
+                )
+            },
+        )
+        _enforced(api, table)
+        api.get(f"/tables/{table}/indexes")
+    api.restart_server()
+    for table in ("session", "account"):
+        _enforced(api, table)
+
+
 def test_standalone_initial_self_fk_publishes_two_ranges_and_survives_restart(
     stateful_api,
 ):

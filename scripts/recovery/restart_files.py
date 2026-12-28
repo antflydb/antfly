@@ -22,14 +22,27 @@ import stat
 from pathlib import Path
 
 from .authority import pin_file, read_bytes
+from .envelope_rotation import store_control_members
 from .evidence import (
     enrollment_envelopes,
     file_generation,
+    mutable_table_primary,
+    nested_voter_use,
     pin_inventory_file,
     unique_fields,
 )
 from .generations import ReservedDirectories, current_generations, path_absent
-from .key_dependency import quepaxa_package_digest, validate_wal_owner
+from .index_controls import (
+    WAL_CONTROLS,
+    WAL_RECEIPTS,
+    frozen_index_controls,
+    index_restart_controls,
+)
+from .key_dependency import (
+    quepaxa_package_digest,
+    restore_spool_paths,
+    validate_wal_owner,
+)
 from .quepaxa import (
     Shard,
     applied_checkpoint,
@@ -44,11 +57,17 @@ from .quepaxa_journals import (
     transfer_member,
 )
 from .replica_directories import (
+    physical_table_role,
     raft_catalog_location,
     replica_table_path,
     replica_wal_path,
 )
-from .retained_inventory import inventory, match_history_pin, table_sibling_snapshot
+from .retained_inventory import (
+    frozen_enrollment_markers,
+    inventory,
+    match_history_pin,
+    table_sibling_snapshot,
+)
 
 
 def _check_raft_directory(directory, files, observed, *, retained=False):
@@ -193,6 +212,21 @@ def _check_table_group(group, files, observed):
                 or name.startswith(("frozen-archive-", "change_journal"))
             ):
                 continue
+            # Frozen readers lock an empty sibling file for the lifetime of
+            # a cut. It is neither a store nor evidence of an enrolled key.
+            if name.endswith(".lease"):
+                _, role = replica_table_path(path.with_suffix(""))
+                info = path.lstat()
+                if (
+                    not role
+                    or not role["frozen"]
+                    or role["journal"]
+                    or not stat.S_ISREG(info.st_mode)
+                    or info.st_size
+                ):
+                    raise ValueError("invalid frozen restart lease")
+                observed.add((path, file_generation(info)))
+                continue
             # Generation exchange leaves locks and an empty cleanup
             # directory behind. A pending cleanup can still retire a cut.
             prefix, sep, suffix = name.rpartition(".antfly-generation")
@@ -238,6 +272,9 @@ def _check_table_group(group, files, observed):
             else:
                 if name != "table-db" and path / "directory.key" not in files:
                     raise ValueError("unlisted restart table generation")
+                for marker in frozen_enrollment_markers(path):
+                    if path_absent(marker):
+                        raise ValueError("missing frozen restart enrollment")
                 pending.append(path)
 
 
@@ -253,6 +290,8 @@ class RestartFiles:
         self.scopes = {}
         self.loaded = {}
         self.packages = {}
+        self.frozen_controls = {}
+        self.index_controls = {}
         self.cache = {}
         for entry in scopes:
             if entry["audit"] != "retained-backup-keys":
@@ -276,6 +315,48 @@ class RestartFiles:
         if hashlib.sha256(data).hexdigest() != entry["report_sha256"]:
             raise ValueError("QuePaxa restart report differs from plan")
         return json.loads(data, object_pairs_hook=unique_fields), pins
+
+    def _frozen_wal(self, scope, directory, key, expect, observed):
+        """Recheck frozen controls without treating live WAL progress as drift."""
+        if scope not in self.frozen_controls:
+            base, copies, _ = self._scope(scope)
+            controls = {}
+            for item in copies.values():
+                if (
+                    item["format"] != "directory_manifest_artifact"
+                    or item["kind"] not in WAL_RECEIPTS
+                    or "lsm_scope" in item
+                ):
+                    continue
+                path = base / item["path"]
+                if path in controls:
+                    raise ValueError("duplicate restart WAL control")
+                controls[path] = item
+            self.frozen_controls[scope] = controls
+        controls = self.frozen_controls[scope]
+        mode = controls.get(directory / "wal.protection", {}).get("kind")
+        for path, item in store_control_members(directory, mode, key, controls):
+            expect(path, item["sha256"])
+        wal = directory / "wal"
+        if mode == "unlogged_protection":
+            expect(directory / "wal.log", None)
+        try:
+            info = wal.lstat()
+        except FileNotFoundError:
+            if mode != "unlogged_protection":
+                raise ValueError("missing frozen restart WAL") from None
+            observed.add((wal, None))
+            return
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("invalid frozen restart WAL directory")
+        observed.add((wal, file_generation(info)))
+        if mode == "unlogged_protection":
+            if any(wal.iterdir()):
+                raise ValueError("unexpected restart WAL in unlogged store")
+            return
+        for name in WAL_CONTROLS:
+            if wal / name not in controls:
+                expect(wal / name, None)
 
     def _scope(self, scope):
         if scope not in self.loaded:
@@ -317,7 +398,14 @@ class RestartFiles:
         return self.loaded[scope]
 
     def data_checkpoints(
-        self, cluster, key_index, members, *, offline=None, sources=None
+        self,
+        cluster,
+        key_index,
+        members,
+        *,
+        offline=None,
+        sources=None,
+        cursor_sources=None,
     ):
         """Sample only the approved QuePaxa WAL generations on available voters."""
         if offline is not None and not any(
@@ -332,7 +420,7 @@ class RestartFiles:
             for node in nodes
             if node != offline
         }
-        reports = {}
+        checkpoints = []
         observed = set()
         for uses in key_index.values():
             for use in uses:
@@ -382,22 +470,38 @@ class RestartFiles:
                 else:
                     observed.add((selected / SELECTOR_NAME, None))
                 path = selected / "quepaxa-applied.v1"
-                cursor_pins = pin_file(path)
-                if len(cursor_pins) != 1:
-                    raise ValueError("expected physical QuePaxa checkpoint")
-                observed.update(cursor_pins)
-                cursor = read_bytes(cursor_pins, limit=132)
-                if applied_checkpoint(cursor, group)[0] != app:
-                    raise ValueError("wrong QuePaxa checkpoint application")
-                if generation:
-                    require_install_claim(
-                        cursor,
-                        generation["snapshot_index"],
-                        generation.get("install_tag"),
-                    )
-                reports.setdefault(voter, {})[name] = cursor.hex()
-        if expected or not current_generations(observed):
-            raise ValueError("incomplete or changed QuePaxa checkpoint inventory")
+                checkpoints.append((path, voter, name, group, app, generation))
+        if expected:
+            raise ValueError("incomplete QuePaxa checkpoint inventory")
+        # Resolve the full roster and read all inventory reports before
+        # pinning any live cursor. A follower can publish many checkpoints
+        # during a single retained-copy audit. Keep that work outside the
+        # interval in which every cursor must stay unchanged.
+        reports = {}
+        cursors = set()
+        for path, voter, name, group, app, generation in checkpoints:
+            cursor_pins = pin_file(path)
+            if len(cursor_pins) != 1:
+                raise ValueError("expected physical QuePaxa checkpoint")
+            cursors.update(cursor_pins)
+            cursor = read_bytes(cursor_pins, limit=132)
+            if applied_checkpoint(cursor, group)[0] != app:
+                raise ValueError("wrong QuePaxa checkpoint application")
+            if generation:
+                require_install_claim(
+                    cursor,
+                    generation["snapshot_index"],
+                    generation.get("install_tag"),
+                )
+            reports.setdefault(voter, {})[name] = cursor.hex()
+        if not current_generations(observed):
+            raise ValueError("changed QuePaxa checkpoint inventory")
+        if not current_generations(cursors):
+            raise ValueError("QuePaxa application checkpoint changed during sampling")
+        if cursor_sources is None:
+            observed.update(cursors)
+        else:
+            cursor_sources.extend(cursors)
         if sources is not None:
             sources.extend(observed)
         return reports
@@ -451,16 +555,8 @@ class RestartFiles:
                             digest,
                         )
                     if "restore_scope" in use:
-                        scope = use["restore_scope"]
-                        if not re.fullmatch("[0-9a-f]{64}", scope):
-                            raise ValueError("invalid spool scope")
-                        expect(
-                            directory.with_name(
-                                f"table-db.restore-source-{scope}.materializing"
-                            )
-                            / "source.spool.key",
-                            use["spool_sha256"],
-                        )
+                        _, key = restore_spool_paths(directory, use["restore_scope"])
+                        expect(key, use["spool_sha256"])
                 if wal := replica_wal_path(directory):
                     table_groups.add(
                         directory.parents[2 if wal["raft"] or wal["generation"] else 1]
@@ -468,8 +564,25 @@ class RestartFiles:
                 else:
                     _, table = replica_table_path(directory)
                     if table:
-                        table_groups.add(directory.parents[table["table"].count("/")])
-                if not use.get("retained") and "transfer_role" not in use:
+                        group, retained = physical_table_role(directory, table)
+                        table_groups.add(group)
+                        primary = directory.parent if table["journal"] else directory
+                        if retained and not table["journal"]:
+                            scope = use["scope_id"]
+                            if scope not in self.index_controls:
+                                self.index_controls[scope] = index_restart_controls(
+                                    base, copies.values()
+                                )
+                            controls = self.index_controls[scope].get(path, {})
+                            for control, digest in frozen_index_controls(
+                                base, item, controls, observed
+                            ).items():
+                                expect(control, digest)
+                        if retained and mutable_table_primary(primary):
+                            self._frozen_wal(
+                                use["scope_id"], directory, item, expect, observed
+                            )
+                if not use.get("retained") and not nested_voter_use(use):
                     covered.add((use["cluster"], use["voter"]))
                 if path.parts[-3:] == (
                     "raft-log",
@@ -576,6 +689,8 @@ class RestartFiles:
         for path, expected in files.items():
             if expected is None:
                 if not path_absent(path):
+                    if path.name == "wal.log" or path.name in WAL_CONTROLS:
+                        raise ValueError("unexpected restart WAL control")
                     raise ValueError("unexpected restart selector or snapshot")
                 observed.add((path, None))
                 continue

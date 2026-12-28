@@ -56,11 +56,14 @@ pub fn hasDirectVectors(alloc: std.mem.Allocator, catalogs: inventory.Catalogs) 
     if (catalogs.indexes.len == 0) return false;
     const configs = try indexes.deserializeCatalog(alloc, catalogs.indexes);
     defer types.freeIndexConfigs(alloc, configs);
+    // Protocol 14 selects one effect language for the entire retained log.
+    // A direct field cannot vouch for a later producer-owned index.
+    var found = false;
     for (configs) |config| if (config.kind == .dense_vector or config.kind == .sparse_vector) {
         if (!try indexes.onlineDirectVectorConfig(alloc, config)) return error.OnlineMergeArtifactTailsUnsupported;
-        return true;
+        found = true;
     };
-    return false;
+    return found;
 }
 
 pub fn step(db: anytype, command: inventory.Command, context: @import("artifact_reconcile_intent.zig").Context) !bool {

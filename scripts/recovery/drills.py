@@ -22,10 +22,12 @@ import stat
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
 from copy import copy
 from pathlib import Path
 
 from recovery.authority import (
+    confirm_recovery_digest,
     managed_inputs,
     pin_executable,
     pin_file,
@@ -59,7 +61,7 @@ from recovery.key_dependency import (
     archive_ciphers,
     EnvelopeDependency,
     descriptor_fields,
-    valid_source_pin,
+    valid_nonempty_pin,
 )
 
 
@@ -129,13 +131,14 @@ def verify_recovery_archive(antfly, archive, archive_keyring, size, digest):
         protection["format"] != "afe"
         or not valid_archive_size(protection["size_bytes"])
         or protection["size_bytes"] != size
+        or not valid_nonempty_pin(digest)
         or protection["sha256"] != digest
     ):
         raise VerificationError(
             "authenticated archive differs from the retained inventory"
         )
     try:
-        EnvelopeDependency.read(protection, "afe")
+        EnvelopeDependency.read(protection, "afe", required=True)
     except (ValueError, TypeError, KeyError) as exc:
         raise VerificationError("invalid authenticated archive dependency") from exc
     return protection
@@ -247,6 +250,7 @@ def authenticate_download(args, antfly, archive, archive_keyring, observed):
 
 def restore_lite_archive(args, work, archive, archive_keyring, file_keyring, observed):
     """Authenticate, restore and inventory a downloaded version in private scratch."""
+    deadline = recovery_deadline(args)
     antfly = recovery_cli(args, work, observed)
     protection = authenticate_download(args, antfly, archive, archive_keyring, observed)
     archive_report = lite_archive_evidence(protection)
@@ -262,17 +266,22 @@ def restore_lite_archive(args, work, archive, archive_keyring, file_keyring, obs
         args.archive_sha256,
         observed,
     )
+    closed = recovery_generation(destination)
+    proof = inspect_destination(antfly, destination, file_keyring)
+    # Distinguish a replaced destination from an inconsistent inspector
+    # receipt. The pinned read still checks for changes during hashing.
+    if not current_generations((closed,)):
+        raise VerificationError("Lite destination replaced or changed during inventory")
+    confirm_recovery_digest(closed, proof["sha256"], deadline)
     return {
         "archive": archive_report,
-        "lite_restore": lite_restore_evidence(
-            inspect_destination(antfly, destination, file_keyring), probe
-        ),
+        "lite_restore": lite_restore_evidence(proof, probe),
     }
 
 
 def lite_restore_evidence(file_protection, probe):
     """Publish only after the unkeyed open failed and the cold document matched."""
-    if not valid_source_pin(probe):
+    if not valid_nonempty_pin(probe):
         raise VerificationError("missing verified Lite probe")
     return {
         "file_key_required": True,
@@ -300,6 +309,12 @@ def inspect_destination(antfly, destination, file_keyring):
     report = json.loads(inspected.stdout, object_pairs_hook=unique_fields)
     source = report["source"]
     protection = source["file_protection"]
+    # Validate the native receipt before projecting it into the portable
+    # inventory. Projection omits redundant object IDs and cipher aliases.
+    try:
+        EnvelopeDependency.read(protection, "aflite", required=True)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise VerificationError("incomplete encrypted Lite recovery inventory") from exc
     proof = {
         "sha256": source["sha256"],
         "file_id": protection["file_id"],
@@ -309,8 +324,16 @@ def inspect_destination(antfly, destination, file_keyring):
         "wrapping_key_id": protection["wrapping_key_id"],
         "documents": report["inventory"]["documents"],
     }
+    # The native inspector can finish scanning and authenticate the file
+    # while reporting incomplete counts or unresolved dependencies. Do not
+    # attest the projected document inventory in that case.
+    completeness = report.get("completeness")
     if (
-        report["completeness"]["scan_complete"] is not True
+        not isinstance(completeness, dict)
+        or completeness.get("scan_complete") is not True
+        or completeness.get("counts_complete") is not True
+        or completeness.get("dependency_analysis_complete") is not True
+        or completeness.get("failure_code") is not None
         or source["format"] != "lite"
         or not valid_lite_recovery(proof)
     ):
@@ -401,6 +424,9 @@ def load_managed_recovery_checks(path, observed):
         raise VerificationError("invalid managed recovery checks")
     tables, _ = managed_table_inventory(config)
     covered = set()
+    grant_roles = {}
+    projected = set()
+    private_reads = set()
     fingerprints = {}
     required = {
         "table",
@@ -417,7 +443,14 @@ def load_managed_recovery_checks(path, observed):
     for probe in config["probes"]:
         if (
             not isinstance(probe, dict)
-            or probe.keys() != required
+            or not (
+                probe.keys() == required
+                or (
+                    config["version"] == 2
+                    and probe.keys() == required | {"projected_decrypt"}
+                    and probe["projected_decrypt"] is True
+                )
+            )
             or probe["table"] not in tables
             or any(
                 not isinstance(probe[field], str) or not probe[field]
@@ -442,6 +475,15 @@ def load_managed_recovery_checks(path, observed):
             )
         ):
             raise VerificationError("invalid protected column digests")
+        # A projected document grant may legitimately omit every secret.
+        # Such a control alone cannot establish private data recovery.
+        if probe.get("projected_decrypt"):
+            projected.add(probe["table"])
+        if (
+            columns is not None
+            or probe["public_sha256"] != probe["decrypted_json_sha256"]
+        ):
+            private_reads.add(probe["table"])
         # The checks digest binds paths, so a copied grant must still count
         # only once. Keep content pins private to this invocation and its
         # cold reader. The public receipt contains no grant identifiers.
@@ -463,12 +505,24 @@ def load_managed_recovery_checks(path, observed):
         probe["proof_pins"] = proof_pins
         if len(set(proof_pins.values())) != len(proof_fields):
             raise VerificationError("expected independent public and decrypt proofs")
+        # One grant cannot both allow and deny the same read on the
+        # restored snapshot, even if the plan uses different file paths.
+        for field, digest in proof_pins.items():
+            grant = (probe["table"], probe["key"], digest)
+            role = (
+                field,
+                field == "proof_file" and probe.get("projected_decrypt", False),
+            )
+            if grant_roles.setdefault(grant, role) != role:
+                raise VerificationError("conflicting managed recovery grant roles")
         identity = (probe["table"], probe["key"], tuple(proof_pins.values()))
         if identity in covered:
             raise VerificationError("duplicate managed recovery probe")
         covered.add(identity)
     if {table for table, _, _ in covered} != set(tables):
         raise VerificationError("expected a recovery probe for each managed table")
+    if not projected <= private_reads:
+        raise VerificationError("expected a private read for each projected table")
     return config, hashlib.sha256(raw).hexdigest()
 
 
@@ -582,43 +636,74 @@ class ArchiveRecovery:
             )
         remaining_seconds(self.args.deadline)
 
+    def provider_request(self, request):
+        """Check current inputs between individual calls inside a provider step.
+
+        Staging pins exist only from acquisition through local verification.
+        Read the live set on every call, including the final remote recheck.
+        """
+
+        def invoke(*args, **kwargs):
+            self.check_inputs()
+            try:
+                return request(*args, **kwargs)
+            finally:
+                self.check_inputs()
+
+        return invoke
+
+    @contextmanager
+    def private_stage(self, work_pin, *, inputs=(), download=None):
+        """Keep only external observations when a scratch attempt ends.
+
+        On interruption, retries must recheck the original authority and any
+        newly observed grants without consulting files removed by cleanup.
+        Local copies already own the source and staging pins in their roster.
+        """
+        start = len(self.observed)
+        self.observed.extend(inputs)
+        self.observed.append(work_pin)
+        added = len(self.observed)
+        try:
+            self.check_inputs()
+            yield
+        finally:
+            disposable = (download, Path(work_pin[0]) / "recovered.aflite")
+            retained = dict.fromkeys(
+                pin for pin in self.observed[added:] if pin[0] not in disposable
+            )
+            for pin in self.observed[:added]:
+                retained.pop(pin, None)
+            self.observed[start:] = retained
+
     def restore_download(self, prefix, download, confirm_provider):
         """Bind a private download to provider checks before and after recovery."""
+
+        def confirm():
+            remaining_seconds(self.args.deadline)
+            confirm_provider(report)
+            remaining_seconds(self.args.deadline)
+
         self.check_inputs()
         with tempfile.TemporaryDirectory(
             prefix=prefix, dir=Path(self.args.scratch_dir).resolve(strict=True)
         ) as directory:
             work_pin = scratch_identity(directory, private=True)
-            self.observed.append(work_pin)
             archive = Path(directory) / "retained.afe"
-            self.check_inputs()
-            report = download(archive)
-            self.check_inputs()
-            self.observed.append(private_download(archive, self.args.archive_size))
-
-            def confirm():
-                remaining_seconds(self.args.deadline)
-                confirm_provider(report)
-                remaining_seconds(self.args.deadline)
-
-            confirm()
-            evidence = self._restore_files(archive, archive.parent)
-            # Keep external pins across cleanup while excluding the work
-            # directory itself and its two disposable files.
-            disposable = (archive, archive.parent / "recovered.aflite")
-            external = [
-                pin
-                for pin in self.observed
-                if pin is not work_pin and pin[0] not in disposable
-            ]
+            with self.private_stage(work_pin, download=archive):
+                report = download(archive)
+                self.check_inputs()
+                self.observed.append(private_download(archive, self.args.archive_size))
+                confirm()
+                evidence = self._restore_files(archive, archive.parent)
         remaining_seconds(self.args.deadline)
-        if not current_generations(external):
+        if not current_generations(self.observed):
             raise VerificationError("recovery inputs changed during scratch cleanup")
         # The version, retention window or recovery identity can change
         # while large scratch trees are deleted. Do the final remote read
         # here, then recheck the local pins across that round trip.
         confirm()
-        if not current_generations(external):
+        if not current_generations(self.observed):
             raise VerificationError(
                 "archive or keyrings changed during final provider verification"
             )

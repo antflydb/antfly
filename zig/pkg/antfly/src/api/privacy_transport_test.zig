@@ -281,6 +281,16 @@ test "privacy manifest reads propagate cancellation and remaining HTTP deadline"
         calls: usize = 0,
         fn execute(raw: *anyopaque, alloc: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            var input = try std.json.parseFromSlice(@import("http_routes.zig").DocumentReadRequest, alloc, req.body, .{});
+            defer input.deinit();
+            try input.value.requireShape();
+            if (self.calls == 0) {
+                try std.testing.expectEqual(.manifest, input.value.operation);
+                try std.testing.expectEqualStrings("_privacy_document", input.value.artifact_name);
+            } else {
+                try std.testing.expectEqual(.manifests, input.value.operation);
+                try std.testing.expectEqualStrings("", input.value.artifact_name);
+            }
             self.calls += 1;
             try std.testing.expectEqual(.POST, req.method);
             try std.testing.expect(std.mem.endsWith(u8, req.uri, "/document-read"));
@@ -303,17 +313,22 @@ test "privacy manifest reads propagate cancellation and remaining HTTP deadline"
         .execution_deadline_ns = @import("antfly_platform").time.monotonicNs() + std.time.ns_per_s,
     };
     try std.testing.expectError(error.Timeout, client.fetchGroupDocumentArtifactManifestControlled("http://peer", 7, "docs", "key", "_privacy_document", opts));
+    try std.testing.expectError(error.Timeout, client.fetchGroupDocumentArtifactManifestsControlled("http://peer", 7, "docs", "key", opts));
     canceled.store(true, .release);
     try std.testing.expectError(error.Cancelled, client.fetchGroupDocumentArtifactManifestControlled("http://peer", 7, "docs", "key", "_privacy_document", opts));
+    try std.testing.expectError(error.Cancelled, client.fetchGroupDocumentArtifactManifestsControlled("http://peer", 7, "docs", "key", opts));
     canceled.store(false, .release);
     var expired = opts;
     expired.execution_deadline_ns = 0;
     try std.testing.expectError(error.Timeout, client.fetchGroupDocumentArtifactManifestControlled("http://peer", 7, "docs", "key", "_privacy_document", expired));
-    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectError(error.Timeout, client.fetchGroupDocumentArtifactManifestsControlled("http://peer", 7, "docs", "key", expired));
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
     // A source that only implements the old callback cannot silently discard
     // controls when called from findings or authenticated group ingress.
     canceled.store(true, .release);
     const source: local.api_table_read_source.TableReadSource = .{ .ptr = &fake, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined } };
+    try std.testing.expectError(error.Cancelled, source.documentArtifactManifestsControlled(a, "docs", "key", .read_index, opts));
+    try std.testing.expectError(error.DeadlineExceeded, source.documentArtifactManifestsControlled(a, "docs", "key", .read_index, .{ .execution_deadline_ns = 0 }));
     try std.testing.expectError(error.Cancelled, source.documentArtifactManifestControlled(a, "docs", "key", "_privacy_document", .read_index, .{ .cancellation = @import("antfly_cancellation").CancellationToken.fromAtomic(&canceled), .execution_deadline_ns = 0 }));
 }
 

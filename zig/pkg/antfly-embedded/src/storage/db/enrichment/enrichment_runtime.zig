@@ -40297,7 +40297,30 @@ fn embeddingOutputCarriesForward(a: Allocator, request: enrichment_types.Generat
 // the command if the artifact changes before apply, and requires protocol 17.
 fn carryProducerArtifact(runtime: *EnrichmentRuntime, token: *const producer_input.Token, request: enrichment_types.GeneratedEnrichmentRequest, key: []const u8, source_hash: u64) !bool {
     const guard = token.output_guard orelse return false;
-    const observed = guard.content_digest orelse return false;
+    if (!std.mem.eql(u8, key, guard.key)) return error.EnrichmentSourceChanged;
+    const observed = guard.content_digest orelse {
+        if ((request.kind != .dense_embedding and request.kind != .sparse_embedding) or
+            guard.input_position != null or !permitsEmbeddingCarry(request)) return false;
+        const candidate = @import("../split_embeddings.zig").candidateKey(token.namespace, key);
+        // Pin candidate and reservation to one observation. A failed split
+        // can leave bytes for the same namespace and identical document.
+        const vector = lookup: {
+            var read = try runtime.store.beginRead();
+            defer read.abort();
+            const marker = (try @import("../range_state.zig").readSplitBootstrapMarker(&read)) orelse return false;
+            const bytes = read.get(&candidate) catch |err| switch (err) {
+                error.NotFound => return false,
+                else => return err,
+            };
+            const exact = @import("../split_embeddings.zig").candidateVector(bytes, marker, token.source.content_digest, token.source.timestamp) orelse return false;
+            break :lookup try runtime.alloc.dupe(u8, exact);
+        };
+        defer runtime.alloc.free(vector);
+        if (!try embeddingOutputCarriesForward(runtime.alloc, request, vector, source_hash)) return false;
+        runtime.skip_by_hash_count += 1;
+        try enqueueProducerArtifact(runtime, token, key, vector);
+        return true;
+    };
     const encoded = (try storeGetOptionalAllocWithRetry(runtime, key)) orelse return false;
     defer runtime.alloc.free(encoded);
     if (!std.mem.eql(u8, &sourceRecordDigest(encoded), &observed)) return false;
@@ -48893,6 +48916,7 @@ fn applyDenseArtifactCounterDimsDeltaRuntime(
     var identity = (try artifact_ids.decodeEmbeddingArtifactIdentityAlloc(runtime.alloc, artifact_key)) orelse return;
     defer identity.deinit(runtime.alloc);
     if (dims == 0) return;
+    if (!runtime.index_manager.byte_range.contains(identity.parent_doc_key orelse identity.doc_key)) return;
 
     var targets = std.ArrayListUnmanaged(usize).empty;
     defer targets.deinit(runtime.alloc);
@@ -49945,6 +49969,7 @@ fn applyCurrentCoverageOutcomeTransitionsForIndex(runtime: *EnrichmentRuntime, t
     var scratch = std.heap.ArenaAllocator.init(runtime.alloc);
     defer scratch.deinit();
     const a = scratch.allocator();
+    const owned = try @import("../range_state.zig").loadRangeTxn(a, &batch);
     var revisions = CoverageRevisions{};
     defer revisions.cached.deinit(runtime.alloc);
     var revision_key = std.ArrayList(u8).empty;
@@ -49965,6 +49990,9 @@ fn applyCurrentCoverageOutcomeTransitionsForIndex(runtime: *EnrichmentRuntime, t
         var counts: ?readiness.OutcomeCounts = null;
         var previous_marker: ?[]const u8 = null;
         for (run) |transition| {
+            // A replay window may straddle a split and contain both halves.
+            // Leave retained markers alone, including source revision receipts.
+            if (!owned.contains(transition.guard_document orelse return error.InvalidDerivedCoverageOutcome)) continue;
             if (previous_marker) |prior| if (std.mem.eql(u8, prior, transition.marker_key)) continue;
             if (!try revisions.current(runtime.alloc, &batch, transition, reuse)) continue;
             previous_marker = transition.marker_key;
@@ -51648,7 +51676,13 @@ test "derived coverage outcome transitions are exclusive and idempotent" {
     var transition = try initCoverageOutcomeTransition(&runtime, "visual", 7, "doc:1", 1, .skipped);
     defer deinitCoverageOutcomeTransition(alloc, transition);
 
-    try applyCoverageOutcomeTransitionsForIndex(&runtime, &.{transition});
+    // The worker captured both requests before the split. The right-hand
+    // skip must not create a marker or change this owner's counters.
+    const moved = try initCoverageOutcomeTransition(&runtime, "visual", 7, "doc:2", 1, .skipped);
+    defer deinitCoverageOutcomeTransition(alloc, moved);
+    try @import("../range_state.zig").saveRange(&runtime.store, .{ .start = "", .end = "doc:2" });
+    try applyCoverageOutcomeTransitionsForIndex(&runtime, &.{ transition, moved });
+    try std.testing.expectError(error.NotFound, storeGetAlloc(&runtime, moved.marker_key));
     const stored_outcome = try storeGetAlloc(&runtime, transition.marker_key);
     defer runtime.alloc.free(stored_outcome);
     try std.testing.expectEqualStrings("skipped", stored_outcome);
@@ -55681,13 +55715,27 @@ test "ordered artifact inventory authored document callbacks bypass providers an
 
 test "ordered artifact inventory direct producers carry unchanged input across unrelated row changes" {
     for ([_]u64{ 0, 1 }) |generation| {
-        try testOrderedDirectProducerCarry(true, generation, false);
-        try testOrderedDirectProducerCarry(false, generation, false);
+        try testOrderedDirectProducerCarry(true, generation, false, null);
+        try testOrderedDirectProducerCarry(false, generation, false, null);
     }
-    try testOrderedDirectProducerCarry(true, 0, true);
+    try testOrderedDirectProducerCarry(true, 0, true, null);
 }
 
-fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced: bool) !void {
+const SplitCarryFixture = enum { missing, other_document, old_provider, old_source, old_attempt, missing_reservation, exact };
+
+test "ordered artifact inventory split bootstrap needs an exact receiver-local vector before publication" {
+    for (std.enums.values(SplitCarryFixture)) |fixture| {
+        try testOrderedDirectProducerCarry(true, 0, false, fixture);
+        try testOrderedDirectProducerCarry(false, 0, false, fixture);
+    }
+}
+
+test "ordered artifact inventory split bootstrap survives receiver work handoff" {
+    try testOrderedDirectProducerCarry(true, 0, true, .exact);
+    try testOrderedDirectProducerCarry(false, 0, true, .exact);
+}
+
+fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced: bool, bootstrap: ?SplitCarryFixture) !void {
     const alloc = std.testing.allocator;
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
     const publication = ordered_publication;
@@ -55699,6 +55747,7 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         work_generation: u8 = 1,
         follower: bool = false,
         handoff_on_embed: bool = false,
+        handoff_on_enqueue: bool = false,
         stale_submissions: usize = 0,
         pressure_on_dispatch: ?struct { runtime: *EnrichmentRuntime, manager: *resource_manager_mod.ResourceManager } = null,
         fn enqueue(ptr: *anyopaque, _: publication.Namespace, bytes: []const u8) !void {
@@ -55720,6 +55769,10 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         }
         fn enqueueOwned(ptr: *anyopaque, namespace: *const publication.Namespace, bytes: [*]const u8, len: usize, token: *const publication.WorkToken, receipt: *publication.DispatchReceipt) callconv(.c) @import("kernel_error_identity").Status {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.handoff_on_enqueue) {
+                self.handoff_on_enqueue = false;
+                self.work_generation += 1;
+            }
             if (!std.mem.allEqual(u8, token, self.work_generation)) {
                 self.stale_submissions += 1;
                 return @import("kernel_error_identity").statusFromError(error.NotLeader);
@@ -55862,7 +55915,7 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         try expect.expectError(error.ResourceTemporarilyUnavailable, enqueueProducerArtifact(runtime, &token, output, null));
         try expect.expectEqual(@as(usize, 0), harness.publications);
     }
-    if (fenced) {
+    if (fenced and bootstrap == null) {
         harness.follower = true;
         try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
         try expect.expectEqual(@as(usize, 0), harness.provider_calls);
@@ -55873,6 +55926,102 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         try expect.expectEqual(@as(usize, 1), harness.stale_submissions);
         try expect.expectEqual(@as(usize, 0), harness.publications);
         harness.provider_calls = 0;
+    }
+    if (bootstrap) |fixture| {
+        // This models the primary bytes after the document has been copied.
+        // There is deliberately no donor receipt, revision or coverage marker.
+        const other = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "other", "model");
+        defer alloc.free(other);
+        const revision: [32]u8 = @splat(if (fixture == .old_provider) 2 else 1);
+        const hash = retainedTextEmbeddingHashAtRevision(request, if (fixture == .old_source) "different" else "same", revision);
+        const carried = if (dense)
+            try enrichment_artifact_codec.encodeProducedDenseEmbeddingAlloc(alloc, hash, true, &.{ 8, 9 })
+        else
+            try enrichment_artifact_codec.encodeSparseEmbeddingAlloc(alloc, hash, &.{ 1, 13 }, &.{ 8, 9 });
+        defer alloc.free(carried);
+        const candidate = @import("../split_embeddings.zig").candidateKey(catalog.namespace, if (fixture == .other_document) other else output);
+        const primary = try documentSourceStoreKeyWithAllocator(runtime, alloc, request.doc_key);
+        defer alloc.free(primary);
+        const current = try db.core.store.get(alloc, primary);
+        defer alloc.free(current);
+        const timestamp_key = try internal_keys.ttlKeyAlloc(alloc, request.doc_key);
+        defer alloc.free(timestamp_key);
+        const timestamp_value = try db.core.store.get(alloc, timestamp_key);
+        defer alloc.free(timestamp_value);
+        const version = @import("../../ttl.zig").writeVersion(timestamp_value).?;
+        const ranges = @import("../range_state.zig");
+        var marker: ranges.SplitBootstrapMarker = .{
+            .transition_id = 4,
+            .attempt_epoch = 1,
+            .source_group_id = 2,
+            .destination_group_id = 5,
+            .bootstrap_complete = true,
+        };
+        const bytes = try @import("../split_embeddings.zig").candidateValue(alloc, marker, sourceRecordDigest(current), version, carried);
+        defer alloc.free(bytes);
+        if (fixture != .missing) try db.core.store.put(&candidate, bytes);
+        if (fixture == .old_attempt) marker.attempt_epoch += 1;
+        if (fixture != .missing_reservation) {
+            var buf: [33]u8 = undefined;
+            try db.core.store.put(ranges.split_bootstrap_marker_key, ranges.encodeSplitBootstrapMarker(marker, &buf));
+        }
+
+        if (fenced) {
+            // A follower can observe a carried vector but cannot publish it.
+            // On promotion, lose that first assignment between capture and
+            // submission. Neither turn may consume the reserved candidate.
+            harness.follower = true;
+            try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
+            harness.follower = false;
+            harness.handoff_on_enqueue = true;
+            try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
+            try expect.expectEqual(@as(usize, 1), harness.stale_submissions);
+            try expect.expectEqual(@as(usize, 0), harness.provider_calls);
+            try expect.expectEqual(@as(usize, 0), harness.publications);
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            try expect.expectEqualSlices(u8, bytes, try read.get(&candidate));
+            try expect.expectError(error.NotFound, read.get(output));
+            try expect.expectEqual(@as(u64, 0), try publication.historyHead(&read));
+        }
+
+        // Even an exact match requires a new ordered publication. A value
+        // for a sibling key or a different source/model cannot satisfy it.
+        try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
+        const calls: usize = if (fixture == .exact) 0 else 1;
+        try expect.expectEqual(calls, harness.provider_calls);
+        try expect.expectEqual(@as(usize, 1), harness.publications);
+        var decoded = try @import("../artifact_publication_transport_codec.zig").decodeBorrowed(alloc, harness.encoded.?);
+        defer decoded.deinit();
+        const command = decoded.command;
+        try expect.expectEqual(catalog.namespace, command.namespace);
+        try expect.expectEqual(catalog.binding.epoch, command.authority_epoch);
+        try expect.expectEqual(catalog.binding.digest, command.catalog_digest);
+        try expect.expectEqual(@as(usize, 1), command.mutation_preconditions.len);
+        const guard = command.mutation_preconditions[0];
+        try expect.expectEqualStrings(output, guard.key);
+        try expect.expect(guard.input_position == null);
+        if (fixture == .exact) {
+            try expect.expect(guard.content_digest == null);
+            try expect.expectEqualSlices(u8, carried, command.mutations[0].value.?);
+        }
+        {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            try expect.expectEqual(@as(u64, 0), try publication.historyHead(&read));
+        }
+        index += 1;
+        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = command }, .{ .term = 1, .index = index });
+        // The ordered receipt must also settle replay after stepping down.
+        harness.follower = fenced;
+        try Step.run(runtime, dense, request, &cache, &sources, &window);
+        try expect.expectEqual(calls, harness.provider_calls);
+        try expect.expectEqual(@as(usize, 1), harness.publications);
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try expect.expectEqual(@as(u64, 1), try publication.historyHead(&read));
+        if (fixture != .other_document) try expect.expectError(error.NotFound, read.get(&candidate));
+        return;
     }
     // The provider result publishes through ordered apply under the current assignment.
     try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));

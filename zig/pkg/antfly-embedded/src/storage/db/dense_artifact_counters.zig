@@ -22,12 +22,34 @@ const types = @import("types.zig");
 
 pub const dense_artifact_target_counter_prefix = "\x00\x00__metadata__:dense_artifact_target_count:";
 
+pub const dense_artifact_counter_bootstrap_prefix = "\x00\x00__metadata__:dense_artifact_counter_bootstrap:";
+
+pub fn denseArtifactCounterBootstrapKeyAlloc(alloc: Allocator, index_name: []const u8) ![]u8 {
+    return try std.fmt.allocPrint(alloc, "{s}{s}", .{ dense_artifact_counter_bootstrap_prefix, index_name });
+}
+
 pub fn denseArtifactNameForEntry(entry: anytype) []const u8 {
     return entry.embedding_name orelse entry.config.name;
 }
 
 pub fn denseArtifactTargetCounterKeyAlloc(alloc: Allocator, index_name: []const u8) ![]u8 {
     return try std.fmt.allocPrint(alloc, "{s}{s}", .{ dense_artifact_target_counter_prefix, index_name });
+}
+
+/// A synchronous scan already certified the count. Publish it alongside its
+/// catalog owner and remove any previous incarnation's bootstrap delta.
+pub fn stageScannedTarget(alloc: Allocator, txn: anytype, index_name: []const u8, target: u64) !void {
+    const key = try denseArtifactTargetCounterKeyAlloc(alloc, index_name);
+    defer alloc.free(key);
+    const bootstrap = try denseArtifactCounterBootstrapKeyAlloc(alloc, index_name);
+    defer alloc.free(bootstrap);
+    var value: [8]u8 = undefined;
+    std.mem.writeInt(u64, &value, target, .little);
+    try txn.put(key, &value);
+    txn.delete(bootstrap) catch |err| switch (err) {
+        error.NotFound => {},
+        else => return err,
+    };
 }
 
 pub const DenseArtifactCounterCatalog = struct {

@@ -204,21 +204,19 @@ def recover_copy(options, prepared, observed):
             # Keep the preflight mount and its selected target pinned across
             # every CLI invocation, even when authentication observes the
             # resolved path again after entering the staging directory.
-            recovery.observed.extend(
-                (*prepared.source_pins, prepared.staging, work_pin)
-            )
-            prior_count = len(recovery.observed)
-            evidence = recovery.restore(source, confirm_source, work=work)
-            # The disposable destination was checked before cleanup. Preserve
-            # the external input generations until the last copy completes.
-            observed.extend(
-                item
-                for item in recovery.observed[prior_count:]
-                if item[0] != work / "recovered.aflite" and item not in prepared.pins
-            )
+            with recovery.private_stage(
+                work_pin, inputs=(*prepared.source_pins, prepared.staging)
+            ):
+                evidence = recovery.restore(source, confirm_source, work=work)
         if not current_generations([work_pin]):
             raise VerificationError("private recovery scratch directory changed")
     remaining_seconds(args.deadline)
+    if not current_generations(prepared.pins):
+        raise VerificationError("local recovery inputs changed during scratch cleanup")
+    if recovery is not None:
+        # Include external observations from earlier interrupted attempts too.
+        recovery.check_inputs()
+        observed.extend(recovery.observed[len(prepared.authority) :])
     if prepared.lite_probe_sha256 is None:
         return evidence["managed_restore"]
     return evidence["lite_restore"]

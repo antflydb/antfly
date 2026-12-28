@@ -2300,6 +2300,18 @@ pub const Backend = struct {
         return self.current_directory_key;
     }
 
+    /// Mount and rewrap authenticate the exact envelope before publishing
+    /// this pointer. Capture it under the same lock as checkpoint readers
+    /// so a rewrap cannot mix identities or invalidate a returned receipt.
+    pub fn directoryKeyInventory(self: *Backend, a: Allocator) !directory_key.Inventory {
+        const locked = runtime_mod.lockBackend(Backend, self);
+        defer runtime_mod.unlockBackend(Backend, self, locked);
+        const encoded = self.directory_key_envelope orelse return error.LsmDirectoryKeyRequired;
+        const protection = self.owned_directory_protection orelse return error.LsmDirectoryKeyRequired;
+        const view = try @import("../common/secret_record.zig").decode(encoded);
+        return directory_key.Inventory.capture(a, .{ .identity = view.identity, .key_id = view.key_id, .cipher = view.cipher }, encoded, protection);
+    }
+
     pub fn releaseDirectoryKey(self: *Backend) void {
         if (self.directory_key_envelope) |bytes| self.allocator.free(bytes);
         if (self.owned_directory_protection) |scope| {
@@ -4822,10 +4834,17 @@ pub const Backend = struct {
         allocator: Allocator,
         namespace: backend_types.Namespace,
     ) !backend_erased.Store {
-        return try backend_erased.storeFrom(allocator, BoundStore{
+        var store = try backend_erased.storeFrom(allocator, BoundStore{
             .backend = self,
             .namespace = namespace,
         });
+        // A protected destination must cover both WAL and immutable runs.
+        if (repository_mod.manifest_set.directoryScope(self.options.wal_protection) != null) {
+            store.artifact_protection = .protected;
+        } else if (self.options.wal_protection == null and self.options.directory_key == null) {
+            store.artifact_protection = .plaintext;
+        }
+        return store;
     }
 
     pub fn maybeFlushMutable(self: *Backend) !void {
@@ -12225,6 +12244,11 @@ fn implementationTests() type {
             {
                 var backend = try Backend.open(a, root, options);
                 defer backend.abandonAfterCrash();
+                var runtime = try backend.runtimeStore(a, .{});
+                defer runtime.deinit();
+                try std.testing.expectEqual(.unclassified, runtime.artifact_protection);
+                try std.testing.expect(!runtime.artifact_protection.canCopyTo(.plaintext));
+                try std.testing.expect(!runtime.artifact_protection.canCopyTo(.unclassified));
                 var txn = try backend.beginWrite();
                 defer txn.abort();
                 try txn.put(.{}, "protected-doc", marker);
@@ -12387,7 +12411,7 @@ fn implementationTests() type {
                         try tmp.dir.writeFile(io, .{ .sub_path = case.name, .data = encoded });
                     },
                     .text_segment => {
-                        var main = text.directoryMainScope(&owner, "profiles");
+                        var main = try text.directoryMainScope(&owner, "profiles");
                         defer main.deinit();
                         var key = text.directorySegmentProtection(&main);
                         defer key.deinit();
@@ -12422,7 +12446,7 @@ fn implementationTests() type {
                         try sink.finish();
                     },
                     .hbc_posting_segment => {
-                        var key = postings.Scope.init(&owner, "profiles").derive();
+                        var key = (try postings.Scope.init(&owner, "profiles")).derive();
                         defer key.deinit();
                         var writer = vectorindex.posting_segment.Writer.init(a);
                         defer writer.deinit();
@@ -12500,14 +12524,21 @@ fn implementationTests() type {
             for (std.enums.values(backups.IndexLsmScope)) |scope_type| {
                 const scope_name = if (scope_type == .change_journal) "change_journal" else "profiles";
                 const wrong_name_error = if (scope_type == .change_journal) error.InvalidArgument else error.AuthenticationFailed;
+                try std.testing.expectError(error.InvalidArgument, scope_type.deriveEnrolled(&parent, ""));
+                parent.index_format = .primary;
+                if (scope_type == .change_journal) {
+                    var journal_scope = try scope_type.deriveEnrolled(&parent, scope_name);
+                    defer journal_scope.deinit();
+                    try std.testing.expectError(error.InvalidArgument, scope_type.deriveEnrolled(&parent, "another-index"));
+                } else {
+                    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, scope_type.deriveEnrolled(&parent, scope_name));
+                }
+                parent.index_format = .graph;
                 const dir_name = @tagName(scope_type);
                 try tmp.dir.createDir(io, dir_name, .default_dir);
                 const root = try tmp.dir.realPathFileAlloc(io, dir_name, a);
                 defer a.free(root);
-                var scope = if (scope_type == .change_journal)
-                    parent.deriveIndex("change_journal", "antfly/directory/change-journal/v1")
-                else
-                    scope_type.derive(&parent, scope_name);
+                var scope = try scope_type.deriveEnrolled(&parent, scope_name);
                 defer scope.deinit();
                 var db = try Backend.open(a, root, .{ .wal_protection = &scope, .compact_threshold_runs = 32 });
                 defer db.close();
@@ -12618,7 +12649,8 @@ fn implementationTests() type {
                 defer cut.deinit();
                 try std.testing.expectEqual(checkpoint_format.directory_aes_version, cut.artifactVersion());
                 try std.testing.expect(cut.directory_key_envelope == null);
-                var other_scope = scope_type.derive(&parent, "another-index");
+                const other_type = if (scope_type == .change_journal) backups.IndexLsmScope.sparse else scope_type;
+                var other_scope = try other_type.deriveEnrolled(&parent, "another-index");
                 defer other_scope.deinit();
                 try std.testing.expectError(error.AuthenticationFailed, checkpoint_format.open(a, &other_scope, cut.manifest_bytes));
                 try std.testing.expectError(error.LsmProtectionModeMismatch, checkpoint_format.open(a, &parent, cut.manifest_bytes));
@@ -12656,6 +12688,9 @@ fn implementationTests() type {
                     try std.testing.expectEqualStrings(scope_name, parsed.value.object.get("index_name").?.string);
                     try std.testing.expectEqualStrings(manifest_suite, parsed.value.object.get("manifest_cipher").?.string);
                     try std.testing.expectEqual(@as(i64, @intCast(cut.run_ids.len)), parsed.value.object.get("aes256_gcm_runs").?.integer);
+                    var manifest_digest: [32]u8 = undefined;
+                    std.crypto.hash.sha2.Sha256.hash(cut.manifest_bytes, &manifest_digest, .{});
+                    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(manifest_digest, .lower), parsed.value.object.get("manifest_sha256").?.string);
                     const ordered = parsed.value.object.get("run_ids").?.array.items;
                     try std.testing.expectEqual(cut.run_ids.len, ordered.len);
                     for (ordered, cut.run_ids) |id, expected| try std.testing.expectEqual(@as(i64, @intCast(expected)), id.integer);
@@ -12740,7 +12775,7 @@ fn implementationTests() type {
                 defer a.free(path);
                 var vector_parent = if (kind == .source_vector) parent.deriveSourceVectors().? else parent;
                 defer vector_parent.deinit();
-                var scope = if (is_posting) posting.Scope.init(&parent, "profiles").walOwner() else frames.vectorScope(&vector_parent);
+                var scope = if (is_posting) (try posting.Scope.init(&parent, "profiles")).walOwner() else frames.vectorScope(&vector_parent);
                 defer scope.deinit();
                 var appended = false;
                 try frames.appendScoped(a, storage, path, &scope, generation, 0, first, true, &appended, magic);
@@ -12829,7 +12864,7 @@ fn implementationTests() type {
                 try std.testing.expect(!metadata.value.object.contains("authority_sha256"));
                 if (is_posting) {
                     const store = @import("posting_segment_store.zig");
-                    const receipt = store.authorityReceipt(posting.Scope.init(&parent, "profiles"));
+                    const receipt = store.authorityReceipt(try posting.Scope.init(&parent, "profiles"));
                     try tmp.dir.writeFile(io, .{ .sub_path = "CURRENT", .data = control_wire });
                     try tmp.dir.writeFile(io, .{ .sub_path = store.authority_name, .data = receipt.bytes() });
                     var current = control_request;
@@ -12842,7 +12877,7 @@ fn implementationTests() type {
                     defer decoded.deinit();
                     std.crypto.hash.sha2.Sha256.hash(receipt.bytes(), &digest, .{});
                     try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), decoded.value.object.get("authority_sha256").?.string);
-                    const other = store.authorityReceipt(posting.Scope.init(&parent, "unrelated"));
+                    const other = store.authorityReceipt(try posting.Scope.init(&parent, "unrelated"));
                     try tmp.dir.writeFile(io, .{ .sub_path = store.authority_name, .data = other.bytes() });
                     try std.testing.expectError(error.BackupArtifactIntegrityMismatch, backups.verifyDirectoryIndexControl(a, io, current, 4096));
                 }
@@ -13012,7 +13047,22 @@ fn implementationTests() type {
                 defer a.free(raw);
                 try std.testing.expect(std.mem.indexOf(u8, raw, "row in an encrypted run") == null);
                 try std.testing.expectError(error.LsmRootWriterAlreadyOpen, Backend.rewrapClosedDirectoryKey(a, root, opts.directory_key.?, new.provider()));
+                var previous = try db.directoryKeyInventory(a);
+                defer previous.deinit(a);
                 try db.rewrapDirectoryKey(new.provider());
+                var updated = try db.directoryKeyInventory(a);
+                defer updated.deinit(a);
+                try std.testing.expectEqualStrings("a", previous.dependency.key_id);
+                try std.testing.expectEqualStrings("b", updated.dependency.key_id);
+                try std.testing.expectEqualStrings("table-784", updated.dependency.identity.key);
+                try std.testing.expectEqual(previous.store_id, updated.store_id);
+                try std.testing.expectEqual(previous.marker_digest, updated.marker_digest);
+                try std.testing.expect(!std.mem.eql(u8, &previous.digest, &updated.digest));
+                const source = try directory_key.verifyRetainedEnvelopeJson(a, opts.directory_key.?, before);
+                defer a.free(source);
+                const captured = try std.json.Stringify.valueAlloc(a, previous, .{});
+                defer a.free(captured);
+                try std.testing.expectEqualStrings(source, captured);
                 try std.testing.expectEqualSlices(u8, &id, &db.options.wal_protection.?.scope_id);
                 try std.testing.expect(!std.mem.eql(u8, before, db.directory_key_envelope.?));
                 const after = try db.storage.?.readFileAlloc(a, run, 1024 * 1024);

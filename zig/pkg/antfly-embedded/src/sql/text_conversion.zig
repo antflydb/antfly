@@ -18,29 +18,50 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 const Budget = @import("json_order.zig").Budget;
-const Encoding = enum { utf8, latin1, win1252, sql_ascii };
+const Encoding = enum { utf8, latin1, latin9, win1252, sql_ascii };
+
+// ISO-8859-15 reassigns eight LATIN1 bytes. Use the same mapping in
+// both directions so none of the displaced characters silently alias.
+const latin9_changes = [_]struct { byte: u8, point: u21 }{
+    .{ .byte = 0xa4, .point = '€' },
+    .{ .byte = 0xa6, .point = 'Š' },
+    .{ .byte = 0xa8, .point = 'š' },
+    .{ .byte = 0xb4, .point = 'Ž' },
+    .{ .byte = 0xb8, .point = 'ž' },
+    .{ .byte = 0xbc, .point = 'Œ' },
+    .{ .byte = 0xbd, .point = 'œ' },
+    .{ .byte = 0xbe, .point = 'Ÿ' },
+};
 const windows = [_]u21{ 0x20ac, 0, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017d, 0, 0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178 };
 fn encoding(label: []const u8) !Encoding {
     var buffer: [64]u8 = undefined;
+    // PostgreSQL's pg_char_to_encoding compares the ASCII letters and
+    // digits of a bounded charset name, e.g. "ISO 8859-1" and "ISO88591".
+    // Keep this normalization local to text conversion.
+    if (label.len >= buffer.len) return error.SqlInvalidParameterValue;
     var len: usize = 0;
     for (label) |byte| {
-        if (byte == '-' or byte == '_') continue;
-        if (len == buffer.len) return error.SqlInvalidParameterValue;
+        if (byte == 0 or !std.ascii.isAscii(byte)) return error.SqlInvalidParameterValue;
+        if (!std.ascii.isAlphanumeric(byte)) continue;
         buffer[len] = std.ascii.toUpper(byte);
         len += 1;
     }
     const name = buffer[0..len];
     if (std.mem.eql(u8, name, "UTF8") or std.mem.eql(u8, name, "UNICODE")) return .utf8;
     if (std.mem.eql(u8, name, "LATIN1") or std.mem.eql(u8, name, "ISO88591")) return .latin1;
+    if (std.mem.eql(u8, name, "LATIN9") or std.mem.eql(u8, name, "ISO885915")) return .latin9;
     if (std.mem.eql(u8, name, "WIN1252") or std.mem.eql(u8, name, "WINDOWS1252")) return .win1252;
     if (std.mem.eql(u8, name, "SQLASCII")) return .sql_ascii;
     // Recognized PostgreSQL charsets need strict native conversion tables.
     // Keep their activation guarded instead of replacing unmappable bytes.
-    for ([_][]const u8{ "EUCJP", "EUCCN", "EUCKR", "EUCTW", "EUCJIS2004", "SJIS", "SHIFTJIS2004", "BIG5", "GBK", "UHC", "GB18030", "JOHAB", "MULEINTERNAL", "KOI8R", "KOI8U", "WIN866", "WIN874", "WIN1250", "WIN1251", "WIN1253", "WIN1254", "WIN1255", "WIN1256", "WIN1257", "WIN1258", "LATIN2", "LATIN3", "LATIN4", "LATIN5", "LATIN6", "LATIN7", "LATIN8", "LATIN9", "LATIN10", "ISO88595", "ISO88596", "ISO88597", "ISO88598" }) |known| if (std.mem.eql(u8, name, known)) return error.UnsupportedSqlShape;
+    for ([_][]const u8{ "EUCJP", "EUCCN", "EUCKR", "EUCTW", "EUCJIS2004", "SJIS", "SHIFTJIS2004", "BIG5", "GBK", "UHC", "GB18030", "JOHAB", "MULEINTERNAL", "KOI8R", "KOI8U", "WIN866", "WIN874", "WIN1250", "WIN1251", "WIN1253", "WIN1254", "WIN1255", "WIN1256", "WIN1257", "WIN1258", "LATIN2", "LATIN3", "LATIN4", "LATIN5", "LATIN6", "LATIN7", "LATIN8", "LATIN10", "ISO88595", "ISO88596", "ISO88597", "ISO88598" }) |known| if (std.mem.eql(u8, name, known)) return error.UnsupportedSqlShape;
     return error.SqlInvalidParameterValue;
 }
 fn decodeByte(byte: u8, kind: Encoding) !u21 {
     if (byte == 0) return error.SqlInvalidCharacterEncoding;
+    if (kind == .latin9 and byte >= 0xa4 and byte <= 0xbe) {
+        inline for (latin9_changes) |change| if (byte == change.byte) return change.point;
+    }
     if (kind == .win1252 and byte >= 0x80 and byte < 0xa0) {
         const cp = windows[byte - 0x80];
         if (cp == 0) return error.SqlCharsetUntranslatableCharacter;
@@ -50,7 +71,13 @@ fn decodeByte(byte: u8, kind: Encoding) !u21 {
 }
 fn encodePoint(cp: u21, kind: Encoding) !u8 {
     if (cp == 0) return error.SqlInvalidCharacterEncoding;
-    if (kind == .latin1 and cp <= 255) return @intCast(cp);
+    if (kind == .latin9 and cp >= 0xa4) {
+        inline for (latin9_changes) |change| {
+            if (cp == change.point) return change.byte;
+            if (cp == change.byte) return error.SqlCharsetUntranslatableCharacter;
+        }
+    }
+    if ((kind == .latin1 or kind == .latin9) and cp <= 255) return @intCast(cp);
     if (kind == .win1252) {
         if (cp < 128 or (cp >= 160 and cp <= 255)) return @intCast(cp);
         for (windows, 0..) |value, index| if (value != 0 and value == cp) return @intCast(128 + index);
@@ -127,6 +154,19 @@ pub fn convertAlloc(a: A, bytes: []const u8, label: []const u8, to_utf8: bool, l
     return result;
 }
 
+test "SQL bytea charset names match PostgreSQL ASCII separator rules" {
+    try std.testing.expectEqual(Encoding.latin1, try encoding("ISO 8859-1"));
+    try std.testing.expectEqual(Encoding.win1252, try encoding("Windows 1252"));
+    try std.testing.expectEqual(Encoding.utf8, try encoding("u.t.f 8"));
+    try std.testing.expectEqual(Encoding.sql_ascii, try encoding("SQL ASCII"));
+    for ([_][]const u8{ "UTF.8x", "UTF\x008", "utf雪8", ".- _" }) |invalid|
+        try std.testing.expectError(error.SqlInvalidParameterValue, encoding(invalid));
+    var label: [64]u8 = @splat(' ');
+    @memcpy(label[0..4], "UTF8");
+    try std.testing.expectEqual(Encoding.utf8, try encoding(label[0..63]));
+    try std.testing.expectError(error.SqlInvalidParameterValue, encoding(&label));
+}
+
 test "SQL bytea charset conversion is strict bounded and preserves BOMs and LATIN1 C1 bytes" {
     const a = std.testing.allocator;
     const cases = .{
@@ -152,6 +192,25 @@ test "SQL bytea charset conversion is strict bounded and preserves BOMs and LATI
     try std.testing.expectError(error.SqlCharsetUntranslatableCharacter, convertAlloc(none.allocator(), "😀", "LATIN1", false, 32, &work));
     try std.testing.expectError(error.SqlProgramLimitExceeded, convertAlloc(none.allocator(), "é", "UTF8", true, 1, &work));
     try std.testing.expectError(error.SqlInvalidParameterValue, convertAlloc(none.allocator(), "", "bad", true, 32, &work));
+}
+
+test "pgcrypto SQL bytea LATIN9 round trips and rejects displaced LATIN1 characters" {
+    const a = std.testing.allocator;
+    var work: Budget = .{};
+    const octets = "\x80\xa4\xa6\xa8\xb4\xb8\xbc\xbd\xbe\xe9";
+    const text = "\xc2\x80€ŠšŽžŒœŸé";
+    const decoded = try convertAlloc(a, octets, "ISO 8859-15", true, text.len, &work);
+    defer a.free(decoded);
+    try std.testing.expectEqualStrings(text, decoded);
+    const encoded = try convertAlloc(a, text, "Latin-9", false, octets.len, &work);
+    defer a.free(encoded);
+    try std.testing.expectEqualSlices(u8, octets, encoded);
+
+    var none = std.heap.FixedBufferAllocator.init(&.{});
+    for ([_][]const u8{ "¤", "¦", "¨", "´", "¸", "¼", "½", "¾" }) |displaced|
+        try std.testing.expectError(error.SqlCharsetUntranslatableCharacter, convertAlloc(none.allocator(), displaced, "LATIN9", false, 1, &work));
+    try std.testing.expectError(error.SqlInvalidCharacterEncoding, convertAlloc(none.allocator(), "\x00", "LATIN9", true, 1, &work));
+    try std.testing.expectError(error.SqlProgramLimitExceeded, convertAlloc(none.allocator(), "\xa4", "LATIN9", true, 2, &work));
 }
 
 test "SQL bytea charset conversion polls shared cancellation and unwinds allocation failures" {

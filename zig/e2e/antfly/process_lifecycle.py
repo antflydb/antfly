@@ -39,6 +39,14 @@ def quepaxa_metadata_worker(
     log_paths: Sequence[Path], processes: Sequence[subprocess.Popen]
 ) -> int | None:
     """Identify the live worker from its last committed assignment."""
+    assignment = quepaxa_metadata_assignment(log_paths, processes)
+    return assignment[0] if assignment is not None else None
+
+
+def quepaxa_metadata_assignment(
+    log_paths: Sequence[Path], processes: Sequence[subprocess.Popen]
+) -> tuple[int, int] | None:
+    """Return the live worker's zero-based index and assignment generation."""
     newest = 0
     owner = None
     for index, path in enumerate(log_paths):
@@ -51,7 +59,7 @@ def quepaxa_metadata_worker(
             elif generation > newest or owner == index:
                 owner = None
             newest = generation
-    return owner
+    return (owner, newest) if owner is not None else None
 
 
 def metadata_quorum_leader_id(

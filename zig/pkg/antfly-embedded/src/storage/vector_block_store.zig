@@ -477,12 +477,16 @@ const BuildSpools = struct {
         const a = store.alloc;
         var scope: ?lsm_backend.WalProtection = null;
         var build_id: [16]u8 = undefined;
-        if (store.directoryScope()) |owner| {
+        if (store.directoryScope() != null or store.protected_scratch) {
+            const io = if (store.directoryScope()) |owner| owner.io else if (comptime builtin.os.tag == .freestanding)
+                return error.UnsupportedPlatform
+            else
+                std.Io.Threaded.global_single_threaded.io();
             var secret: [32]u8 = undefined;
             defer std.crypto.secureZero(u8, &secret);
-            try owner.io.randomSecure(&secret);
-            try owner.io.randomSecure(&build_id);
-            scope = .initForDirectory(owner.io, &secret, build_id);
+            try io.randomSecure(&secret);
+            try io.randomSecure(&build_id);
+            scope = .initForDirectory(io, &secret, build_id);
         }
         errdefer if (scope) |*value| value.deinit();
         const paths = try a.alloc([]u8, count);
@@ -504,6 +508,21 @@ const BuildSpools = struct {
             assigned += 1;
         }
         return .{ .store = store, .paths = paths, .lengths = lengths, .scope = scope };
+    }
+
+    fn ownsName(name: []const u8) bool {
+        if (!std.mem.endsWith(u8, name, ".tmp")) return false;
+        var parts = std.mem.splitScalar(u8, name[0 .. name.len - ".tmp".len], '-');
+        const prefix = parts.next() orelse return false;
+        const first = parts.next() orelse return false;
+        const shard = parts.next();
+        if (parts.next() != null or generation_publication.fileNumber(u32, shard orelse first, 0) == null) return false;
+        if (std.mem.eql(u8, prefix, "compact")) return shard != null and generation_publication.fileNumber(u64, first, 1) != null;
+        if (!std.mem.eql(u8, prefix, "spool")) return false;
+        if (shard == null) return true;
+        if (first.len != 32) return false;
+        for (first) |byte| if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return false;
+        return true;
     }
 
     fn deinit(self: *BuildSpools) void {
@@ -538,13 +557,20 @@ const BuildSpools = struct {
 
     fn read(self: *const BuildSpools, shard: usize) ![]u8 {
         if (self.lengths[shard] == 0) return self.store.alloc.alloc(u8, 0);
-        if (self.scope) |*scope| return (try protected_wal.read(self.store.alloc, scope, self.paths[shard], shard, .{ .exact = self.lengths[shard] }, true)).bytes;
+        if (self.scope) |*scope| return protected_wal.readSpool(self.store.alloc, scope, self.store.storage, self.paths[shard], shard, self.lengths[shard]);
         return self.store.storage.readFileAlloc(self.store.alloc, self.paths[shard], boundedReadLimit(max_block_bytes));
     }
     fn free(self: *const BuildSpools, bytes: []u8) void {
         if (self.scope != null) std.crypto.secureZero(u8, bytes);
         self.store.alloc.free(bytes);
     }
+};
+
+pub const StartupOwner = enum { exact, source };
+
+pub const Protection = struct {
+    directory: ?*const lsm_backend.WalProtection = null,
+    protected_scratch: bool = false,
 };
 
 pub const Store = struct {
@@ -554,6 +580,8 @@ pub const Store = struct {
     // Each writer or reader generation owns its key copy. Snapshot clones can
     // outlive the source payload service that issued them.
     directory_owner: ?lsm_backend.WalProtection = null,
+    protected_scratch: bool = false,
+    read_only: bool = false,
     manifest: ?vector_manifest.Manifest = null,
     manifest_segments: []vector_manifest.Segment = &.{},
     manifest_coverages: []vector_manifest.Coverage = &.{},
@@ -590,6 +618,20 @@ pub const Store = struct {
 
     pub fn directoryScope(self: *const Store) ?*const lsm_backend.WalProtection {
         return if (self.directory_owner) |*scope| scope else null;
+    }
+
+    fn protection(self: *const Store) Protection {
+        return .{ .directory = self.directoryScope(), .protected_scratch = self.protected_scratch };
+    }
+
+    fn requiresAuthenticatedBlockReads(self: *const Store) bool {
+        return self.directoryScope() != null or self.storage.vtable.authenticated_immutable_ranges;
+    }
+
+    /// The optional metadata image contains plaintext index data. A mapped
+    /// input block says nothing about the destination's storage policy.
+    pub fn canMapPlaintextBlocks(self: *const Store) bool {
+        return !self.requiresAuthenticatedBlockReads() and self.storage.vtable.direct_immutable_mapping;
     }
 
     fn shareManifest(self: *Store) !void {
@@ -641,19 +683,19 @@ pub const Store = struct {
     }
 
     pub fn open(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !Store {
-        return openWriter(alloc, storage, root_dir, null);
+        return openWriter(alloc, storage, root_dir, .{});
     }
 
-    pub fn openWriter(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, directory_owner: ?*const lsm_backend.WalProtection) !Store {
-        return openWriterInternal(alloc, storage, root_dir, directory_owner, false);
+    pub fn openWriter(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, binding: Protection) !Store {
+        return openWriterInternal(alloc, storage, root_dir, binding, false);
     }
 
-    pub fn openRepairWriter(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, directory_owner: ?*const lsm_backend.WalProtection) !Store {
-        return openWriterInternal(alloc, storage, root_dir, directory_owner, true);
+    pub fn openRepairWriter(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, binding: Protection) !Store {
+        return openWriterInternal(alloc, storage, root_dir, binding, true);
     }
 
-    fn openWriterInternal(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, directory_owner: ?*const lsm_backend.WalProtection, repair: bool) !Store {
-        var opened = try openInternalWithState(alloc, storage, root_dir, false, null, null, null, false, &.{}, directory_owner, repair);
+    fn openWriterInternal(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, binding: Protection, repair: bool) !Store {
+        var opened = try openInternalWithState(alloc, storage, root_dir, false, null, null, null, false, &.{}, binding, repair);
         defer for (opened.blocks) |*block| block.deinit(alloc);
         alloc.free(opened.blocks);
         opened.blocks = &.{};
@@ -671,12 +713,12 @@ pub const Store = struct {
     }
 
     pub fn openWithBlocks(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !Opened {
-        return openReaders(alloc, storage, root_dir, null, false, null);
+        return openReaders(alloc, storage, root_dir, .{}, false, null);
     }
 
     /// Reader opens never create missing authority or repair a writer's tail.
     pub fn openReadOnlyWithBlocks(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !Opened {
-        return openReaders(alloc, storage, root_dir, null, true, null);
+        return openReaders(alloc, storage, root_dir, .{}, true, null);
     }
 
     /// Opens the latest CURRENT/WAL while sharing unchanged immutable mmap
@@ -689,11 +731,11 @@ pub const Store = struct {
         root_dir: []const u8,
         previous: *const Opened,
     ) !Opened {
-        return openReaders(alloc, storage, root_dir, previous.store.directoryScope(), false, previous);
+        return openReaders(alloc, storage, root_dir, previous.store.protection(), false, previous);
     }
 
-    pub fn openReaders(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, directory_owner: ?*const lsm_backend.WalProtection, read_only: bool, previous: ?*const Opened) !Opened {
-        return openInternalWithState(alloc, storage, root_dir, true, previous, null, null, read_only, &.{}, directory_owner, false);
+    pub fn openReaders(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, binding: Protection, read_only: bool, previous: ?*const Opened) !Opened {
+        return openInternalWithState(alloc, storage, root_dir, true, previous, null, null, read_only, &.{}, binding, false);
     }
 
     pub fn deinit(self: *Store) void {
@@ -797,6 +839,75 @@ pub const Store = struct {
         try writer.appendCoverage(batch_id, covered_source_sequence);
         try writer.commit(batch_id, covered_source_sequence);
         return writer;
+    }
+
+    fn idleWalTip(self: *const Store) !?protected_wal.IdleWal.Tip {
+        const base = self.manifest orelse return null;
+        if (self.read_only or self.poisoned or self.directory_owner == null or base.requires_primary_rebuild or
+            self.wal_generation != base.wal_generation or self.wal_committed_bytes <= base.wal_committed_bytes) return null;
+        if (self.wal_committed_bytes > max_wal_bytes) return error.VectorWalTooLarge;
+        return .{
+            .base = base.latest_generation,
+            .generation = self.wal_generation,
+            .published = base.wal_committed_bytes,
+            .committed = self.wal_committed_bytes,
+            .sealed = try base.sealed_wals.bytes(),
+            .covered = self.covered_source_sequence,
+            .last_batch = self.last_committed_batch orelse return null,
+        };
+    }
+
+    pub fn needsIdleWalPublication(self: *const Store) !bool {
+        return (try self.idleWalTip()) != null;
+    }
+
+    pub fn captureIdleWal(self: *const Store) !?protected_wal.IdleWal {
+        const tip = try self.idleWalTip() orelse return null;
+        return .{
+            .alloc = self.alloc,
+            .path = try self.walPathAlloc(tip.generation),
+            .scope = protected_wal.vectorScope(&self.directory_owner.?),
+            .tip = tip,
+        };
+    }
+
+    /// CURRENT-only publication. Keep the serving generation, source cut,
+    /// revision and caches intact. A previous idle pass may have advanced the
+    /// on-disk floor beyond the immutable manifest inherited by an append.
+    pub fn publishIdleWal(self: *const Store, pending: *const protected_wal.IdleWal) !bool {
+        const tip = try self.idleWalTip() orelse return false;
+        const path = try self.walPathAlloc(tip.generation);
+        defer self.alloc.free(path);
+        var scope = protected_wal.vectorScope(&self.directory_owner.?);
+        defer scope.deinit();
+        if (!pending.matches(tip, path, &scope)) return false;
+        const current = try self.currentPathAlloc();
+        defer self.alloc.free(current);
+        const control = try self.storage.readFileAlloc(self.alloc, current, max_manifest_bytes + protected_wal.manifest_overhead);
+        defer self.freeWalBytes(control);
+        const plain = try protected_wal.openManifest(&self.directory_owner.?, control);
+        var decoded = try vector_manifest.decodeAlloc(self.alloc, plain);
+        defer decoded.deinit(self.alloc);
+        var durable = decoded.manifest;
+        if (durable.wal_committed_bytes < tip.published or durable.wal_committed_bytes > tip.committed)
+            return error.InvalidVectorBlockPublicationBoundary;
+        // Preserve every other field. In particular an ambiguous scope
+        // declaration must be reconciled by its owner, never overwritten.
+        var expected = self.manifest.?;
+        expected.wal_committed_bytes = durable.wal_committed_bytes;
+        const canonical = try expected.encodeAlloc(self.alloc);
+        defer self.freeWalBytes(canonical);
+        if (!std.mem.eql(u8, plain, canonical)) return error.InvalidVectorBlockPublicationBoundary;
+        try pending.fence(self.storage);
+        if (durable.wal_committed_bytes == tip.committed) {
+            try self.fenceCurrent();
+            return true;
+        }
+        durable.wal_committed_bytes = tip.committed;
+        const encoded = try self.encodeManifest(self.alloc, durable);
+        defer self.alloc.free(encoded);
+        try generation_publication.publishControlFile(self.alloc, self.storage, current, encoded);
+        return true;
     }
 
     /// Called on a preallocated successor under writer exclusion. The old
@@ -1422,7 +1533,7 @@ pub const Store = struct {
                     std.meta.eql(old.store.walPrefixBoundary(), self.boundary)) self.wal_reuse else null
             else
                 null;
-            return openInternalWithState(alloc, self.next.storage, self.next.root_dir, true, previous, &self.next, reuse_after, false, validated, self.next.directoryScope(), false);
+            return openInternalWithState(alloc, self.next.storage, self.next.root_dir, true, previous, &self.next, reuse_after, false, validated, self.next.protection(), false);
         }
         /// Only immutable names known obsolete at preparation time are
         /// reclaimed here. A directory sweep would race another staged build.
@@ -1754,6 +1865,7 @@ pub const Store = struct {
                 .alloc = self.alloc,
                 .storage = self.storage,
                 .directory_owner = self.directory_owner,
+                .protected_scratch = self.protected_scratch,
                 .root_dir = owned_root,
                 .manifest = next_manifest,
                 .manifest_segments = next_segments,
@@ -1786,28 +1898,33 @@ pub const Store = struct {
     /// The caller must own startup/publication exclusion from unpublished
     /// block builders; observational Store.open calls never invoke this.
     pub fn reclaimUnreferencedFiles(self: *const Store) !ReclaimStats {
-        return self.reclaimFiles(false);
+        return self.reclaimFiles(null);
     }
 
     /// The exclusive startup owner can also reclaim unpublished temporary files.
-    pub fn reclaimStartupFiles(self: *const Store) !ReclaimStats {
-        return self.reclaimFiles(true);
+    pub fn reclaimStartupFiles(self: *const Store, owner: StartupOwner) !ReclaimStats {
+        return self.reclaimFiles(owner);
     }
 
-    fn reclaimFiles(self: *const Store, include_temporary: bool) !ReclaimStats {
+    fn reclaimFiles(self: *const Store, startup: ?StartupOwner) !ReclaimStats {
         const names = try self.storage.listFileNamesAlloc(self.alloc, self.root_dir);
         defer lsm_backend.Storage.freeFileNames(self.alloc, names);
         var stats: ReclaimStats = .{};
         for (names) |name| {
-            const temporary = include_temporary and isTemporaryArtifactName(name);
-            if (!temporary and (!isManagedArtifactName(name) or self.artifactNameIsLive(name))) continue;
+            // No protected reader can use the optional plaintext mapping
+            // cache, even when its generation is still named by CURRENT.
+            const disposable = if (startup) |owner|
+                isTemporaryArtifactName(name, owner) or (self.requiresAuthenticatedBlockReads() and parseMetadataGeneration(name) != null)
+            else
+                false;
+            if (!disposable and (!isManagedArtifactName(name) or self.artifactNameIsLive(name))) continue;
             stats.observed_debt += 1;
             const path = try std.fs.path.join(self.alloc, &.{ self.root_dir, name });
             defer self.alloc.free(path);
             self.storage.deleteFileAbsolute(path) catch |err| switch (err) {
                 error.FileNotFound => {},
                 else => |cause| {
-                    if (temporary) return cause;
+                    if (disposable) return cause;
                     stats.remaining_debt += 1;
                     continue;
                 },
@@ -2064,7 +2181,14 @@ pub const Store = struct {
             .coverages = coverages,
             .scope_names = &scope_names,
         };
-        try doc_store.scanReadTxnWithContext(txn, "", "", .{ .physical_payloads = options.encoding == .artifact_reference }, &scan_context, ScanContext.scan);
+        // A split changes ownership without deleting predecessor payloads
+        // or advancing replay. Certify only members of this snapshot's range.
+        const ranges = @import("db/range_state.zig");
+        const owner = try ranges.loadRangeTxn(self.alloc, txn);
+        defer ranges.freeRange(self.alloc, owner);
+        var members = try ranges.vectorMemberRange(self.alloc, owner);
+        defer members.deinit(self.alloc);
+        try doc_store.scanReadTxnWithContext(txn, members.start, members.end, .{ .physical_payloads = options.encoding == .artifact_reference }, &scan_context, ScanContext.scan);
         for (0..options.shard_count) |shard| {
             try scan_context.flush(shard);
             try build_spools.sync(shard);
@@ -4606,7 +4730,7 @@ pub const Opened = struct {
     fn canBorrowBlock(self: *const Opened, located: LocatedValue) bool {
         const block = located.block;
         const owner = block.owner orelse self;
-        if (owner.store.directoryScope() != null or owner.store.storage.vtable.authenticated_immutable_ranges) return false;
+        if (owner.store.requiresAuthenticatedBlockReads()) return false;
         const reader = owner.readerForLocated(block.reader_index, block.reader_generation, block.reader_shard_id) catch return false;
         return !reader.range_backed;
     }
@@ -6377,9 +6501,10 @@ fn openInternalWithState(
     reuse_wal: ?Store.WalReuse,
     read_only: bool,
     validated: []const ValidatedBlock,
-    directory_owner: ?*const lsm_backend.WalProtection,
+    binding: Protection,
     repair: bool,
 ) !Opened {
+    const directory_owner = binding.directory;
     if (directory_owner) |owner| if (owner.index_format != .graph) return error.LsmDirectoryIndexProtectionRequired;
     if (directory_owner != null and !storage.supportsHostPathGenerationPublication() and
         (!read_only or !storage.vtable.authenticated_immutable_ranges)) return error.UnsupportedVectorBlockStorage;
@@ -6387,7 +6512,14 @@ fn openInternalWithState(
         const owned_root = try alloc.dupe(u8, root_dir);
         errdefer alloc.free(owned_root);
         if (!read_only) try storage.createDirPath(owned_root);
-        break :blk .{ .alloc = alloc, .storage = storage, .root_dir = owned_root, .directory_owner = if (directory_owner) |scope| scope.* else null };
+        break :blk .{
+            .alloc = alloc,
+            .storage = storage,
+            .root_dir = owned_root,
+            .directory_owner = if (directory_owner) |scope| scope.* else null,
+            .protected_scratch = binding.protected_scratch,
+            .read_only = read_only,
+        };
     };
     errdefer store.deinit();
 
@@ -6398,18 +6530,13 @@ fn openInternalWithState(
         const current = storage.readFileAlloc(alloc, current_path, max_manifest_bytes + if (directory_owner != null) protected_wal.manifest_overhead else @as(usize, 0)) catch |err| switch (err) {
             error.FileNotFound => blk: {
                 if (read_only) return error.MissingVectorBlockManifest;
+                if (directory_owner != null and
+                    try generation_publication.needsRecoveryWithoutCurrent(alloc, storage, store.root_dir, parseWalGeneration, null))
+                {
+                    return error.MissingVectorBlockManifest;
+                }
                 const wal_path = try store.walPathAlloc(1);
                 defer alloc.free(wal_path);
-                // A concurrent initial build can already have staged blocks or
-                // empty WAL generations before the first CURRENT publication.
-                // Preserve any existing transaction log at the initial path.
-                if (directory_owner != null) {
-                    const initial = storage.fileSize(wal_path) catch |size_err| switch (size_err) {
-                        error.FileNotFound => 0,
-                        else => return size_err,
-                    };
-                    if (initial != 0) return error.MissingVectorBlockManifest;
-                }
                 try atomicReplace(alloc, storage, wal_path, &.{});
                 fresh = true;
                 break :blk try alloc.alloc(u8, 0);
@@ -6449,7 +6576,7 @@ fn openInternalWithState(
     }
     const readers = try alloc.alloc(vector_block.Reader, blocks.len);
     errdefer alloc.free(readers);
-    if (blocks.len >= 64 and previous == null and validated.len == 0 and store.storage.vtable.direct_immutable_mapping) {
+    if (blocks.len >= 64 and previous == null and validated.len == 0) {
         if (try openColdMappedBlocks(&store, blocks, readers)) block_count = blocks.len;
     }
     var next_validated: usize = 0;
@@ -6609,18 +6736,15 @@ fn isManagedArtifactName(name: []const u8) bool {
 
 /// Only a startup owner with no active builders may remove these names.
 /// Ordinary publication reclamation deliberately excludes temporary outputs.
-pub fn isTemporaryArtifactName(name: []const u8) bool {
-    const separator = std.mem.lastIndexOf(u8, name, ".tmp-") orelse return false;
-    const nonce = name[separator + 5 ..];
-    if (nonce.len == 0) return false;
-    _ = std.fmt.parseInt(u64, nonce, 10) catch return false;
-    const base = name[0..separator];
+pub fn isTemporaryArtifactName(name: []const u8, owner: StartupOwner) bool {
+    const base = lsm_backend.storage_io.atomicSiblingTarget(name) orelse return BuildSpools.ownsName(name);
     return std.mem.eql(u8, base, current_name) or
-        std.mem.eql(u8, base, "SOURCE_CHECKPOINT") or isManagedArtifactName(base);
+        (owner == .source and std.meta.stringToEnum(@import("source_vector_control.zig").Name, base) != null) or
+        isManagedArtifactName(base) or BuildSpools.ownsName(base);
 }
 
 fn parseWalGeneration(name: []const u8) ?u64 {
-    return parseSingleNumberName(name, "wal-", ".afvw");
+    return generation_publication.fileGeneration(name, "wal-", ".afvw", 1);
 }
 
 fn parseBlockIdentity(name: []const u8) ?BlockIdentity {
@@ -6632,16 +6756,41 @@ fn parseBlockIdentity(name: []const u8) ?BlockIdentity {
     if (separator == 0 or separator + 1 == body.len or std.mem.indexOfScalar(u8, body[separator + 1 ..], '-') != null)
         return null;
     return .{
-        .generation = std.fmt.parseInt(u64, body[0..separator], 10) catch return null,
-        .shard_id = std.fmt.parseInt(u32, body[separator + 1 ..], 10) catch return null,
+        .generation = generation_publication.fileNumber(u64, body[0..separator], 1) orelse return null,
+        .shard_id = generation_publication.fileNumber(u32, body[separator + 1 ..], 0) orelse return null,
     };
 }
 
-fn parseSingleNumberName(name: []const u8, prefix: []const u8, suffix: []const u8) ?u64 {
-    if (!std.mem.startsWith(u8, name, prefix) or !std.mem.endsWith(u8, name, suffix)) return null;
-    const digits = name[prefix.len .. name.len - suffix.len];
-    if (digits.len == 0) return null;
-    return std.fmt.parseInt(u64, digits, 10) catch null;
+test "vector block startup recognizes only its own unpublished files" {
+    for ([_][]const u8{
+        "spool-0.tmp",
+        "compact-31-7.tmp",
+        "spool-1234567890abcdef1234567890abcdef-1.tmp",
+        "spool-1234567890abcdef1234567890abcdef-1.tmp.tmp-0",
+        "metadata-8.afvmeta.tmp-7",
+        "SOURCE_DIRECTORY.tmp-8",
+        "GC_DEADLINE.tmp-9",
+    }) |name| try std.testing.expect(isTemporaryArtifactName(name, .source));
+    try std.testing.expect(!isTemporaryArtifactName("GC_DEADLINE.tmp-9", .exact));
+    try std.testing.expect(!isTemporaryArtifactName("SOURCE_CHECKPOINT.tmp-2", .exact));
+    for ([_][]const u8{
+        "CURRENT",
+        "CURRENT.tmp-01",
+        "CURRENT.tmp-18446744073709551616",
+        "SOURCE_CHECKPOINT.tmp-1x",
+        "wal-007.afvw.tmp-2",
+        "wal-0.afvw.tmp-2",
+        "block-0-7.afvb.tmp-4",
+        "metadata-0.afvmeta.tmp-1",
+        "compact-0-1.tmp",
+        "metadata-1.afvmeta",
+        "spool-123-1.tmp",
+        "spool-z234567890abcdef1234567890abcdef-1.tmp",
+        "spool-4294967296.tmp",
+        "compact-2.tmp",
+        "compact-1-2-3.tmp",
+        "other-1.tmp",
+    }) |name| try std.testing.expect(!isTemporaryArtifactName(name, .source));
 }
 
 test "vector block store reclaims crash orphans from CURRENT" {
@@ -6663,7 +6812,7 @@ test "vector block store reclaims crash orphans from CURRENT" {
     try std.testing.expectEqual(@as(u64, 0), try storage.fileSize("/vector-gc/wal-1.afvw"));
     try std.testing.expectEqual(@as(u64, "keep".len), try storage.fileSize("/vector-gc/unmanaged"));
     try std.testing.expectEqual(@as(u64, "staged".len), try storage.fileSize("/vector-gc/block-88-0.afvb.tmp-7"));
-    _ = try store.reclaimStartupFiles();
+    _ = try store.reclaimStartupFiles(.exact);
     try std.testing.expectError(error.FileNotFound, storage.fileSize("/vector-gc/block-88-0.afvb.tmp-7"));
 }
 
@@ -6875,7 +7024,7 @@ pub fn metadataEnabled() bool {
 }
 
 fn parseMetadataGeneration(name: []const u8) ?u64 {
-    return parseSingleNumberName(name, "metadata-", ".afvmeta");
+    return generation_publication.fileGeneration(name, "metadata-", ".afvmeta", 1);
 }
 fn metadataPath(store: *const Store, generation: u64) ![]u8 {
     const name = try std.fmt.allocPrint(store.alloc, "metadata-{d}.afvmeta", .{generation});
@@ -7115,7 +7264,7 @@ pub const CheckpointSharing = struct {
 };
 
 pub fn cacheCheckpoint(store: *const Store, validated: []const ValidatedBlock, capture: ?*const CheckpointSharing) !void {
-    if (validated.len == 0 or !store.storage.vtable.direct_immutable_mapping) return;
+    if (validated.len == 0 or !store.canMapPlaintextBlocks()) return;
     if (capture) |c| if (c.worthwhile(validated)) {
         writeMetadata(store, validated, true, c) catch |err| switch (err) {
             error.MetadataTooLarge => return writeMetadata(store, validated, false, null),
@@ -7128,7 +7277,7 @@ pub fn cacheCheckpoint(store: *const Store, validated: []const ValidatedBlock, c
 
 // Offline retrofit only. Live checkpoints must never rescan cold payloads.
 pub fn cacheValidatedGeneration(store: *const Store, validated: []const ValidatedBlock) !void {
-    if (validated.len == 0 or !store.storage.vtable.direct_immutable_mapping) return;
+    if (validated.len == 0 or !store.canMapPlaintextBlocks()) return;
     if (sharingEnabled()) {
         writeMetadata(store, validated, true, null) catch |err| switch (err) {
             error.MetadataTooLarge => return writeMetadata(store, validated, false, null),
@@ -7315,7 +7464,7 @@ fn retainDigestMetadata(block: RetainedBlock, reader: *vector_block.Reader, used
 /// Workers own disjoint reader slots and optional private digest images.
 /// A stale descriptor or unavailable mapping takes the normal refresh/read path.
 fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vector_block.Reader) !bool {
-    if (store.directoryScope() != null) return false;
+    if (!store.canMapPlaintextBlocks()) return false;
     var mapped: usize = 0;
     var admitted = false;
     const use_metadata = metadataEnabled();
@@ -7619,6 +7768,27 @@ test "cold mapped vector blocks validate every shard before admission" {
             try std.testing.expectEqual(0, reader.compact.len);
             validated[i] = .{ .reader = reader, .block = opened.blocks[i] };
         }
+        // A retrofit or checkpoint may borrow an ordinary mapped input.
+        // Neither a directory owner nor an authenticated range provider
+        // permits publishing its plaintext digest and sharing sidecar.
+        {
+            var target = Store{ .alloc = alloc, .storage = storage, .root_dir = store.root_dir };
+            target.directory_owner = lsm_backend.WalProtection.initForDirectory(std.testing.io, &@splat(71), @splat(17));
+            target.directory_owner.?.index_format = .graph;
+            defer target.directory_owner.?.deinit();
+            try cacheValidatedGeneration(&target, &validated);
+            try cacheCheckpoint(&target, &validated, null);
+            try std.testing.expectError(error.FileNotFound, storage.fileSize(cache_path));
+        }
+        {
+            var adapter = storage.vtable.*;
+            adapter.authenticated_immutable_ranges = true;
+            var target = Store{ .alloc = alloc, .storage = storage, .root_dir = store.root_dir };
+            target.storage.vtable = &adapter;
+            try cacheValidatedGeneration(&target, &validated);
+            try cacheCheckpoint(&target, &validated, null);
+            try std.testing.expectError(error.FileNotFound, storage.fileSize(cache_path));
+        }
         try cacheValidatedGeneration(&store, &validated);
         // A v1 image has no representatives even when the new reader opts in.
         test_share_payloads = true;
@@ -7684,7 +7854,7 @@ test "cold mapped vector blocks validate every shard before admission" {
     const orphan = try metadataPath(&store, 99);
     defer alloc.free(orphan);
     try atomicReplace(alloc, storage, orphan, original);
-    _ = try store.reclaimStartupFiles();
+    _ = try store.reclaimStartupFiles(.exact);
     try std.testing.expectError(error.FileNotFound, storage.fileSize(orphan));
     try std.testing.expectEqual(original.len, try storage.fileSize(cache_path));
     const path = try store.blockPathAlloc(1, 63);
@@ -9232,6 +9402,45 @@ test "vector block store empty authority checkpoints directly in logical shards"
     }
 }
 
+test "db range cardinality vector block rebuild excludes retained aliases at the snapshot cut" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ranges = @import("db/range_state.zig");
+    const scope: ArtifactScope = .{ .name_hash = internal_keys.embeddingArtifactScopeHashForName("generated"), .dimensions = 3 };
+    const payload = try artifact_codec.encodeDenseEmbeddingAlloc(a, null, &.{ 1, 2, 3 });
+    defer a.free(payload);
+    for ([_]Encoding{ .float16, .float32, .artifact_reference }) |encoding| {
+        var backend = @import("mem_backend.zig").Backend.init(a, .{});
+        defer backend.close();
+        var primary = try @import("docstore.zig").DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+        defer primary.close();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var keys: [3][]const u8 = undefined;
+        for ([_][]const u8{ "a", "m\x00", "m\x00z" }, &keys) |document, *key| {
+            key.* = try internal_keys.embeddingArtifactKeyForDocumentAlloc(arena.allocator(), document, "generated");
+            if (encoding == .artifact_reference) {
+                const reference = try @import("artifact_payload.zig").Reference.forArtifact(key.*, payload);
+                try primary.put(key.*, &reference.encode());
+            } else try primary.put(key.*, payload);
+        }
+        const encoded = try ranges.encodeRangeAlloc(a, .{ .start = "m\x00", .end = "m\x00z" });
+        defer a.free(encoded);
+        try primary.put(ranges.range_key, encoded);
+        var memory = lsm_backend.MemoryStorage.init(a);
+        defer memory.deinit();
+        var writer = try Store.open(a, memory.storage(), "/split-vector-base");
+        defer writer.deinit();
+        const stats = try writer.buildBaseFromArtifacts(&primary, 1, 1, .{ .shard_count = 2, .encoding = encoding, .artifact_scopes = &.{scope} });
+        try t.expectEqual(1, stats.vectors);
+        var opened = try Store.openWithBlocks(a, memory.storage(), "/split-vector-base");
+        defer opened.deinit();
+        try t.expectEqual(1, opened.baseOnlyCoverage(scope.coverageHash()).?.vector_count);
+        try t.expect((try opened.get(keys[0], 1, null)) == .missing);
+        try t.expect((try opened.get(keys[2], 1, null)) == .missing);
+    }
+}
+
 test "vector block store bulk builder stages bounded shared shards" {
     const alloc = std.testing.allocator;
     const mem_backend = @import("mem_backend.zig");
@@ -10120,6 +10329,51 @@ test "storage.vector_block_store offline recovery requires the original artifact
     try std.testing.expectError(error.CorruptedVectorBlock, recovery.recover(a, io, input, dir, dir, output));
 }
 
+test "enrolled vector WAL idle publication binds the exact covered tail without advancing the base" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(31), @splat(19));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    var writer = try Store.openWriter(a, storage, root, .{ .directory = &parent });
+    defer writer.deinit();
+    try writer.publishEmptyBase(1, 0, .{ .shard_count = 1 });
+    try writer.appendCoverage(0, 1, .{});
+    try std.testing.expect(try writer.sealWal());
+    const floor = writer.manifest.?.wal_committed_bytes;
+    try writer.appendCoverage(1, 2, .{});
+    var stale = (try writer.captureIdleWal()).?;
+    defer stale.deinit();
+    try stale.verify(protected_wal.frame_magic);
+    try writer.appendCoverage(2, 3, .{ .sync = false });
+    try std.testing.expect(!try writer.publishIdleWal(&stale));
+    var reader = try Store.openReaders(a, storage, root, .{ .directory = &parent }, true, null);
+    defer reader.deinit();
+    try std.testing.expect(!try reader.store.needsIdleWalPublication());
+    try std.testing.expect((try reader.store.captureIdleWal()) == null);
+    var pending = (try writer.captureIdleWal()).?;
+    defer pending.deinit();
+    try std.testing.expectError(error.InvalidVectorWalExtent, writer.publishIdleWal(&pending));
+    try pending.verify(protected_wal.frame_magic);
+    try std.testing.expect(try writer.publishIdleWal(&pending));
+    try std.testing.expectEqual(floor, reader.store.manifest.?.wal_committed_bytes);
+    var fresh = try Store.openReaders(a, storage, root, .{ .directory = &parent }, true, null);
+    defer fresh.deinit();
+    const control = fresh.store.manifest.?;
+    try std.testing.expectEqual(writer.wal_committed_bytes, control.wal_committed_bytes);
+    try std.testing.expectEqual(floor, try control.sealed_wals.bytes());
+    try std.testing.expectEqual(@as(u64, 0), control.covered_source_sequence);
+    try std.testing.expectEqual(@as(u64, 3), fresh.store.covered_source_sequence);
+    try std.testing.expect((try fresh.store.captureIdleWal()) == null);
+}
+
 test "enrolled vector WAL protects sealed and active vectors and restores an exact ciphertext prefix" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -10136,18 +10390,22 @@ test "enrolled vector WAL protects sealed and active vectors and restores an exa
     const storage = native.storage();
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(83), @splat(71));
     defer parent.deinit();
-    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, Store.openWriter(a, storage, root, &parent));
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, Store.openWriter(a, storage, root, .{ .directory = &parent }));
     parent.index_format = .graph;
     parent.write_suite = .aes256_gcm;
     var other = lsm_backend.WalProtection.initForDirectory(io, &@splat(82), @splat(71));
     defer other.deinit();
     other.index_format = .graph;
+    // A staged empty generation and interrupted atomic write are safe to
+    // ignore before the first publication.
+    try tmp.dir.writeFile(io, .{ .sub_path = "live/wal-7.afvw", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "live/wal-7.afvw.tmp-1", .data = "staging" });
     const marker = "private-vector-patient-unique";
     const values = try a.alloc(f32, 20_000);
     defer a.free(values);
     for (values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i + 1)) * 0.731;
     {
-        var writer = try Store.openWriter(a, storage, root, &parent);
+        var writer = try Store.openWriter(a, storage, root, .{ .directory = &parent });
         defer writer.deinit();
         try writer.publishEmptyBase(1, 0, .{ .shard_count = 1 });
         try writer.appendBatch(0, &.{.{ .kind = .upsert, .key = marker, .source_sequence = 1, .revision = 1, .vector = values }}, 1, .{});
@@ -10168,10 +10426,15 @@ test "enrolled vector WAL protects sealed and active vectors and restores an exa
         receipt.wal_committed_bytes = logical;
         const current = try writer.encodeManifest(a, receipt);
         defer a.free(current);
-        try tmp.dir.writeFile(io, .{ .sub_path = "cut/CURRENT", .data = current });
         const cut_wal = try checkpointWalPathAlloc(a, cut, writer.wal_generation);
         defer a.free(cut_wal);
+        try std.testing.expect(writer.wal_generation > 1);
         try storage.writeFileAbsolute(cut_wal, captured);
+        // An interrupted restore can leave only a later WAL. Opening it as
+        // fresh would let the next publication replace that exact file.
+        try std.testing.expectError(error.MissingVectorBlockManifest, Store.openWriter(a, storage, cut, .{ .directory = &parent }));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "cut/wal-1.afvw", .{}));
+        try tmp.dir.writeFile(io, .{ .sub_path = "cut/CURRENT", .data = current });
         for (receipt.segments) |segment| {
             const from = try checkpointBlockPathAlloc(a, root, segment.generation, segment.shard_id);
             defer a.free(from);
@@ -10185,11 +10448,11 @@ test "enrolled vector WAL protects sealed and active vectors and restores an exa
         defer a.free(active);
         try storage.appendFileAbsolute(a, active, "AFV", false);
     }
-    try std.testing.expectError(error.AuthenticationFailed, Store.openReaders(a, storage, cut, &other, true, null));
+    try std.testing.expectError(error.AuthenticationFailed, Store.openReaders(a, storage, cut, .{ .directory = &other }, true, null));
     var manager = resource_manager_mod.ResourceManager.init(.{});
     defer manager.deinit(a);
     {
-        var snap = try Store.openReaders(a, storage, cut, &parent, true, null);
+        var snap = try Store.openReaders(a, storage, cut, .{ .directory = &parent }, true, null);
         defer snap.deinit();
         snap.attachServingMemory(&manager);
         try std.testing.expect(snap.replayBytes() >= std.mem.sliceAsBytes(values).len);
@@ -10199,12 +10462,12 @@ test "enrolled vector WAL protects sealed and active vectors and restores an exa
     }
     try std.testing.expectEqual(@as(u64, 0), manager.serving_wal.snapshot().replay);
     {
-        var live = try Store.openReaders(a, storage, root, &parent, false, null);
+        var live = try Store.openReaders(a, storage, root, .{ .directory = &parent }, false, null);
         defer live.deinit();
         try std.testing.expectEqual(@as(u64, 3), live.store.covered_source_sequence);
         try std.testing.expectEqual(live.store.wal_committed_bytes, live.store.manifest.?.wal_committed_bytes);
         {
-            var reader = try Store.openReaders(a, storage, root, &parent, true, null);
+            var reader = try Store.openReaders(a, storage, root, .{ .directory = &parent }, true, null);
             defer reader.deinit();
             try std.testing.expectEqual(live.store.wal_committed_bytes, reader.store.manifest.?.wal_committed_bytes);
         }
@@ -10219,7 +10482,7 @@ test "enrolled vector WAL protects sealed and active vectors and restores an exa
         byte[0] ^= 1;
         try file.writePositionalAll(io, &byte, 79);
     }
-    try std.testing.expectError(error.AuthenticationFailed, Store.openReaders(a, storage, root, &parent, true, null));
+    try std.testing.expectError(error.AuthenticationFailed, Store.openReaders(a, storage, root, .{ .directory = &parent }, true, null));
 }
 
 test "enrolled vector block reads inherit the resolved payload owner across mixed reference maps" {
@@ -10251,7 +10514,7 @@ test "enrolled vector block reads inherit the resolved payload owner across mixe
         const source_owner = if (protected_source) &protection else null;
         const map_owner = if (protected_source) null else &protection;
         for ([_]bool{ false, true }) |refs| {
-            var store = try Store.openWriter(a, native.storage(), if (refs) map_path else source_path, if (refs) map_owner else source_owner);
+            var store = try Store.openWriter(a, native.storage(), if (refs) map_path else source_path, .{ .directory = if (refs) map_owner else source_owner });
             defer store.deinit();
             var writer = try vector_block.Writer.initWithEncoding(a, 1, 0, 1, 1, if (refs) .artifact_reference else .float32);
             defer writer.deinit();
@@ -10265,9 +10528,9 @@ test "enrolled vector block reads inherit the resolved payload owner across mixe
             store.covered_source_sequence = 1;
             try store.publishGeneration(1, 1, &.{.{ .shard_id = 0, .bytes = bytes }}, true);
         }
-        var source = try Store.openReaders(a, native.storage(), source_path, source_owner, true, null);
+        var source = try Store.openReaders(a, native.storage(), source_path, .{ .directory = source_owner }, true, null);
         defer source.deinit();
-        var map = try Store.openReaders(a, native.storage(), map_path, map_owner, true, null);
+        var map = try Store.openReaders(a, native.storage(), map_path, .{ .directory = map_owner }, true, null);
         defer map.deinit();
         map.external_payloads = &source;
         map.resource_manager = &manager;
@@ -10308,7 +10571,7 @@ test "enrolled immutable vector blocks authenticate compact metadata and decode 
     defer a.free(vector);
     for (vector, 0..) |*v, i| v.* = @floatFromInt(i);
     {
-        var store = try Store.openWriter(a, storage, root, &owner);
+        var store = try Store.openWriter(a, storage, root, .{ .directory = &owner });
         defer store.deinit();
         var block = try store.beginStreamingBlock(1, 0, 0, 1, .float32);
         defer block.deinit();
@@ -10327,7 +10590,7 @@ test "enrolled immutable vector blocks authenticate compact metadata and decode 
     var wrong = lsm_backend.WalProtection.initForDirectory(io, &@splat(68), @splat(13));
     defer wrong.deinit();
     const logical_size = blk: {
-        var valid = try Store.openReaders(a, storage, root, &owner, true, null);
+        var valid = try Store.openReaders(a, storage, root, .{ .directory = &owner }, true, null);
         defer valid.deinit();
         const block = valid.blocks[0].shared.payload.protected;
         try std.testing.expect(block.directory.bytes.len < 1024);
@@ -10348,7 +10611,7 @@ test "enrolled immutable vector blocks authenticate compact metadata and decode 
         wire[64 * 1024] ^= 1;
         try tmp.dir.writeFile(io, .{ .sub_path = "block-1-0.afvb", .data = wire });
     }
-    var damaged = try Store.openReaders(a, storage, root, &owner, true, null);
+    var damaged = try Store.openReaders(a, storage, root, .{ .directory = &owner }, true, null);
     defer damaged.deinit();
     var buffer: ExactReadBuffer = .{};
     defer buffer.deinit(a);
@@ -10377,7 +10640,7 @@ test "enrolled vector block tiered checkpoint seals both shards before publicati
         if ((vector_block.keyHash(first) ^ vector_block.keyHash(candidate)) & 1 != 0) break candidate;
     } else return error.TestUnexpectedResult;
     {
-        var writer = try Store.openWriter(a, storage, root, &owner);
+        var writer = try Store.openWriter(a, storage, root, .{ .directory = &owner });
         defer writer.deinit();
         try writer.publishEmptyBase(1, 0, .{ .shard_count = 2, .encoding = .float32 });
         try writer.appendBatch(1, &.{
@@ -10386,11 +10649,11 @@ test "enrolled vector block tiered checkpoint seals both shards before publicati
         }, 1, .{});
     }
     {
-        var opened = try Store.openReaders(a, storage, root, &owner, false, null);
+        var opened = try Store.openReaders(a, storage, root, .{ .directory = &owner }, false, null);
         defer opened.deinit();
         try std.testing.expect(try opened.checkpointWalToDelta(true));
     }
-    var reopened = try Store.openReaders(a, storage, root, &owner, true, null);
+    var reopened = try Store.openReaders(a, storage, root, .{ .directory = &owner }, true, null);
     defer reopened.deinit();
     const manifest = reopened.store.manifest.?;
     try std.testing.expectEqual(@as(u64, 2), manifest.latest_generation);
@@ -10424,18 +10687,56 @@ test "vector block rebuild fence survives encrypted and ordinary cold opens" {
         const root = try tmp.dir.realPathFileAlloc(io, ".", a);
         defer a.free(root);
         {
-            var writer = try Store.openWriter(a, storage, root, owner);
+            var writer = try Store.openWriter(a, storage, root, .{ .directory = owner });
             defer writer.deinit();
             try writer.publishEmptyBase(1, 7, .{});
         }
         try Store.requirePrimaryRebuild(a, storage, root, owner);
         try Store.requirePrimaryRebuild(a, storage, root, owner);
-        try std.testing.expectError(error.VectorBlockPrimaryRebuildRequired, Store.openReaders(a, storage, root, owner, true, null));
-        try std.testing.expectError(error.VectorBlockPrimaryRebuildRequired, Store.openWriter(a, storage, root, owner));
-        var repair = try Store.openRepairWriter(a, storage, root, owner);
+        try std.testing.expectError(error.VectorBlockPrimaryRebuildRequired, Store.openReaders(a, storage, root, .{ .directory = owner }, true, null));
+        try std.testing.expectError(error.VectorBlockPrimaryRebuildRequired, Store.openWriter(a, storage, root, .{ .directory = owner }));
+        var repair = try Store.openRepairWriter(a, storage, root, .{ .directory = owner });
         defer repair.deinit();
         try std.testing.expect(repair.manifest.?.requires_primary_rebuild);
         try std.testing.expectEqual(@as(u64, 7), repair.covered_source_sequence);
+    }
+}
+
+test "vector block scratch-only builds preserve disposable protection through reader reuse and repair" {
+    const t = std.testing;
+    const a = t.allocator;
+    var memory = lsm_backend.MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const root = "/virtual/vector-spools";
+    const policy: Protection = .{ .protected_scratch = true };
+    var writer = try Store.openRepairWriter(a, storage, root, policy);
+    defer writer.deinit();
+    try writer.publishEmptyBase(1, 0, .{ .shard_count = 2 });
+    var reader = try Store.openReaders(a, storage, root, policy, false, null);
+    defer reader.deinit();
+    var refreshed = try Store.openWithBlocksReusing(a, storage, root, &reader);
+    defer refreshed.deinit();
+    for ([_]*Store{ &writer, &refreshed.store }, 0..) |store, i| {
+        try t.expect(store.directoryScope() == null);
+        var spill = try BuildSpools.init(store, 2, if (i == 0) null else 17);
+        defer spill.deinit();
+        try t.expect(spill.scope != null);
+        const marker = "vector-scratch-only-row";
+        var buffer: std.ArrayList(u8) = .empty;
+        defer buffer.deinit(a);
+        try buffer.appendSlice(a, marker);
+        try spill.flush(1, &buffer);
+        try spill.sync(1);
+        const wire = try storage.readFileAlloc(a, spill.paths[1], 4096);
+        defer a.free(wire);
+        try t.expect(std.mem.indexOf(u8, wire, marker) == null);
+        const decoded = try spill.read(1);
+        defer spill.free(decoded);
+        try t.expectEqualStrings(marker, decoded);
+        wire[wire.len - 1] ^= 1;
+        try atomicReplace(a, storage, spill.paths[1], wire);
+        try t.expectError(error.AuthenticationFailed, spill.read(1));
     }
 }
 
@@ -10452,7 +10753,7 @@ test "enrolled immutable vector builds seal concurrent shard spools and fail on 
     var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(63), @splat(9));
     defer owner.deinit();
     owner.index_format = .graph;
-    var store = try Store.openWriter(a, storage, root, &owner);
+    var store = try Store.openWriter(a, storage, root, .{ .directory = &owner });
     defer store.deinit();
     var first = try BuildSpools.init(&store, 2, null);
     defer first.deinit();

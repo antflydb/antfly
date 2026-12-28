@@ -119,7 +119,7 @@ fn resolveCatalogGroupsEventually(
     poll_interval_ms: u64,
 ) ![]u64 {
     const deadline_ns = catalog.budget(null).nowNs() +| timeout_ns;
-    return try resolveCatalogGroupsFencedUntil(alloc, catalog, table_name, from_key, to_key, deadline_ns, poll_interval_ms, null);
+    return try resolveCatalogGroupsFencedUntil(alloc, catalog, table_name, from_key, to_key, deadline_ns, poll_interval_ms, null, null);
 }
 
 fn resolveCatalogGroupsFencedUntil(
@@ -131,6 +131,7 @@ fn resolveCatalogGroupsFencedUntil(
     deadline_ns: u64,
     poll_interval_ms: u64,
     routing_fence: ?*u64,
+    owner_table_id: ?u64,
 ) ![]u64 {
     const budget = catalog.budget(deadline_ns);
     return switch (try table_catalog.resolveGroupsForSpanEventuallyUntil(
@@ -145,6 +146,7 @@ fn resolveCatalogGroupsFencedUntil(
         .found => |plan_value| blk: {
             var plan = plan_value;
             defer plan.deinit(alloc);
+            if (owner_table_id) |owner| if (plan.table_id != owner) return error.NotFound;
             const ids = try plan.groupIdsAllocUntil(alloc, budget);
             if (routing_fence) |fence| {
                 var digest = table_catalog.repairFenceDigest(plan.topology_epoch, plan.table_id);
@@ -155,6 +157,7 @@ fn resolveCatalogGroupsFencedUntil(
         },
         .not_found => blk: {
             try budget.checkpoint();
+            if (owner_table_id != null) return error.NotFound;
             const group_ids = try alloc.alloc(u64, 0);
             errdefer alloc.free(group_ids);
             try budget.checkpoint();
@@ -968,14 +971,7 @@ fn reprocessArtifactPages(
     }
 
     var handled_any = false;
-    const group_ids = if (req.shard_cursors.len > 0) blk: {
-        const ids = try alloc.alloc(u64, req.shard_cursors.len);
-        errdefer alloc.free(ids);
-        for (req.shard_cursors, ids) |cursor, *id| id.* = cursor.group_id orelse return error.InvalidArgument;
-        break :blk ids;
-    } else blk: {
-        break :blk resolveArtifactGroups(alloc, self.catalog, table_name, req) catch |err| return artifactReplayAdmissionError(err);
-    };
+    const group_ids = resolveArtifactGroups(alloc, self.catalog, table_name, req) catch |err| return artifactReplayAdmissionError(err);
     defer alloc.free(group_ids);
     if (group_ids.len == 0) return null;
 
@@ -1014,9 +1010,32 @@ fn reprocessArtifactPages(
 // Catalog spans have an exclusive end. Artifact scans include their
 // upper bound, including when it is the first key of the next shard.
 fn resolveArtifactGroups(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, table_name: []const u8, req: db_mod.types.DocumentArtifactTableReprocessRequest) ![]u64 {
+    const resumed = req.shard_cursors.len != 0;
+    const ids = if (resumed) try alloc.alloc(u64, req.shard_cursors.len) else null;
+    errdefer if (ids) |values| alloc.free(values);
+    if (ids) |values| {
+        for (req.shard_cursors, values) |cursor, *id| id.* = cursor.group_id orelse return error.InvalidArgument;
+        if (req.owner_table_id == null) return values;
+    }
     const end = if (req.to_key.len == 0) "" else try std.mem.concat(alloc, u8, &.{ req.to_key, "\x00" });
     defer if (end.len != 0) alloc.free(end);
-    return resolveCatalogGroupsEventually(alloc, catalog, table_name, req.from_key, end, 5 * std.time.ns_per_s, 10);
+    // Bind the owner and the selected groups to the same routing snapshot
+    // before admitting any page, including a resume with explicit cursors.
+    const deadline = catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
+    const budget = catalog.budget(deadline);
+    var route = (try resolveCatalogRouteEventuallyUntil(alloc, catalog, table_name, req.from_key, end, deadline, 10)) orelse {
+        if (req.owner_table_id != null) return error.NotFound;
+        try budget.checkpoint();
+        return alloc.alloc(u64, 0);
+    };
+    defer route.deinit(alloc);
+    if (req.owner_table_id) |owner| if (route.table_id != owner) return error.NotFound;
+    if (ids) |values| {
+        const selected = try route.selectGroupsUntil(alloc, values, budget);
+        alloc.free(selected);
+        return values;
+    }
+    return route.groupIdsAllocUntil(alloc, budget);
 }
 
 fn documentArtifactReprocessRequestForCursor(
@@ -1024,6 +1043,7 @@ fn documentArtifactReprocessRequestForCursor(
     cursor: db_mod.types.DocumentArtifactReprocessShardResume,
 ) db_mod.types.DocumentArtifactTableReprocessRequest {
     return .{
+        .owner_table_id = req.owner_table_id,
         .from_key = cursor.next_key,
         .resume_from_key = !(cursor.initial_bound orelse false),
         .to_key = req.to_key,
@@ -1107,10 +1127,24 @@ const ArtifactRepairRouteSelection = union(enum) {
     fence_only,
 };
 
+fn compactArtifactRepairRouting(
+    alloc: std.mem.Allocator,
+    route: table_catalog.RepairRoute,
+    group_id: ?u64,
+    owner_table_id: ?u64,
+) !ArtifactRepairRouting {
+    if (owner_table_id) |owner| if (route.table_id != owner) return error.NotFound;
+    return .{
+        .group_ids = if (route.group_present) try alloc.dupe(u64, &.{group_id.?}) else &.{},
+        .fence = route.fence,
+    };
+}
+
 fn resolveArtifactRepairRouting(
     alloc: std.mem.Allocator,
     catalog: table_catalog.CatalogSource,
     table_name: []const u8,
+    owner_table_id: ?u64,
     selection: ArtifactRepairRouteSelection,
 ) !ArtifactRepairRouting {
     const deadline_ns = catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
@@ -1118,21 +1152,18 @@ fn resolveArtifactRepairRouting(
     if (selection != .all) {
         const group_id: ?u64 = if (selection == .group) selection.group else null;
         if (catalog.vtable.repair_route) |resolve| {
-            const route = (try resolve(catalog.ptr, table_name, group_id, budget)) orelse
+            const route = (try resolve(catalog.ptr, table_name, group_id, budget)) orelse {
+                if (owner_table_id != null) return error.NotFound;
                 return .{ .group_ids = &.{}, .fence = null };
-            return .{
-                .group_ids = if (route.group_present) try alloc.dupe(u64, &.{group_id.?}) else &.{},
-                .fence = route.fence,
             };
+            return compactArtifactRepairRouting(alloc, route, group_id, owner_table_id);
         }
         if (catalog.vtable.await_route == null) {
             if (catalog.vtable.acquire_routing_generation) |acquire| {
                 const generation = try acquire(catalog.ptr, budget, false);
                 defer generation.release();
-                if (try generation.indexed.repairRoute(table_name, group_id, budget)) |route| return .{
-                    .group_ids = if (route.group_present) try alloc.dupe(u64, &.{group_id.?}) else &.{},
-                    .fence = route.fence,
-                };
+                if (try generation.indexed.repairRoute(table_name, group_id, budget)) |route|
+                    return compactArtifactRepairRouting(alloc, route, group_id, owner_table_id);
             }
         }
     }
@@ -1140,7 +1171,7 @@ fn resolveArtifactRepairRouting(
     // Keep the standard publication wait for a missing table and for
     // catalog sources without a retained routing generation.
     var fence: u64 = 0;
-    const ids = try resolveCatalogGroupsFencedUntil(alloc, catalog, table_name, "", "", deadline_ns, 10, &fence);
+    const ids = try resolveCatalogGroupsFencedUntil(alloc, catalog, table_name, "", "", deadline_ns, 10, &fence, owner_table_id);
     if (selection == .all) return .{ .group_ids = ids, .fence = if (ids.len != 0) fence else null };
     defer alloc.free(ids);
     return .{
@@ -1207,23 +1238,10 @@ fn artifactRepairRunRequestForShard(
     limit: u32,
     cursor: ?[]const u8,
 ) db_mod.types.ArtifactRepairRunRequest {
-    return .{
-        .target = req.target,
-        .artifact_kind = req.artifact_kind,
-        .index_name = req.index_name,
-        .limit = limit,
-        .cursor = cursor,
-        .force = req.force,
-        .control = req.control,
-        .repair_id = req.repair_id,
-        .repair_job_id = req.repair_job_id,
-        .repair_attempt_id = req.repair_attempt_id,
-        .repair_job_created_at_ms = req.repair_job_created_at_ms,
-        .repair_cancel_base_uri = req.repair_cancel_base_uri,
-        .operator_initiated = req.operator_initiated,
-        .observe_index_repair = req.observe_index_repair,
-        .resume_document_repair = req.resume_document_repair,
-    };
+    var shard = req;
+    shard.limit = limit;
+    shard.cursor = cursor;
+    return shard;
 }
 
 fn cloneArtifactRepairIssueAlloc(alloc: std.mem.Allocator, issue: db_mod.types.ArtifactRepairIssue) !db_mod.types.ArtifactRepairIssue {
@@ -1443,6 +1461,19 @@ pub fn encodeStorageKernelArtifactRangeRequest(
         .artifact_name = artifact_name,
         .request = request,
     }, .{ .emit_null_optional_fields = false });
+}
+
+pub fn encodeStorageKernelArtifactInvocationProbe(
+    alloc: std.mem.Allocator,
+    artifact_name: []const u8,
+    owner_table_id: ?u64,
+    probe: StorageKernelArtifactRangeRequest.ReplayProbe,
+) ![]u8 {
+    return std.json.Stringify.valueAlloc(alloc, StorageKernelArtifactRangeRequest{
+        .artifact_name = artifact_name,
+        .request = .{ .owner_table_id = owner_table_id },
+        .observe_invocation = probe,
+    }, .{});
 }
 
 pub fn encodeStorageKernelArtifactRepairListRequest(
@@ -15526,6 +15557,12 @@ pub const ProvisionedTableWriteSource = struct {
         );
         result.automatic_index_repair_discovery_pending = final_automatic_discovery_pending;
         const final_restore_repair_needed = try db.restoreRuntimeRepairNeeded();
+        // A bounded pass can stop before creating the intent, e.g. while
+        // waiting for a skipped-document receipt. Recheck under ownership.
+        // A follower gaining the assignment must keep the same local work.
+        const final_range_discovery_pending = metadata.advance_index_repairs and !final_restore_repair_needed and
+            metadata.index_repair_options.tracksGeneratedRangeSurplus(db.pendingWorkStats().generated_range_surplus_pending);
+        if (final_range_discovery_pending) result.cleared_debt = false;
         const final_broad_debt = metadata.advance_index_repairs and try managedDbHasNonRepairCatchUpDebt(
             alloc,
             db,
@@ -15552,9 +15589,9 @@ pub const ProvisionedTableWriteSource = struct {
             result.repair_health = .terminal_degraded;
             const terminal_status_published = try publishTerminalStartupRuntimeStatusSnapshot(self, alloc, table_name, group_id, db);
             startup_retirement_status_token = self.capturePublishedRuntimeStatusPreservation(table_name, terminal_status_published);
-            result.index_repair_pending = final_automatic_discovery_pending or !terminal_status_published;
+            result.index_repair_pending = final_automatic_discovery_pending or final_range_discovery_pending or !terminal_status_published;
             startup_status_active = false;
-        } else if (final_broad_debt) {
+        } else if (final_broad_debt or final_range_discovery_pending) {
             result.had_debt = true;
             result.index_repair_pending = true;
         } else {
@@ -17468,7 +17505,8 @@ pub const ProvisionedTableWriteSource = struct {
 
         if (resident) |*cached| {
             defer cached.deinit(std.heap.page_allocator);
-            if (cached.db.pendingWorkStats().repair_metadata_rebuild_pending) return .pending;
+            const stats = cached.db.pendingWorkStats();
+            if (stats.repair_metadata_rebuild_pending or stats.generated_range_surplus_pending) return .pending;
             // A durable-state read failure needs an authoritative repair pass
             // so it can be reported and backoff normally. Treating it as cache
             // contention would retain the fallback cursor forever without
@@ -24314,7 +24352,7 @@ pub const ProvisionedTableWriteSource = struct {
         encoded: []const u8,
     ) !void {
         if (comptime control_only_storage_sources) {
-            return try self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, null, 0, null, false, null);
+            return try self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, null, 0, null, .raft, null);
         }
         return try self.installRaftSnapshotGroupLocalLegacy(alloc, group_id, encoded);
     }
@@ -24329,7 +24367,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (expected_applied_index == 0) return error.InvalidGroupStateSnapshot;
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null, false, null);
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null, .raft, null);
     }
 
     pub fn installNativeQuePaxaSnapshotGroupLocal(
@@ -24342,7 +24380,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (expected_applied_index == 0) return error.InvalidGroupStateSnapshot;
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null, true, null);
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null, .quepaxa, null);
     }
 
     pub const QuePaxaSnapshotWitness = struct {
@@ -24361,7 +24399,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
         if (applied_index == 0 or witness.encoded.len == 0 or witness.committed_term == 0) return error.InvalidGroupStateSnapshot;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, applied_index, null, false, witness);
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, applied_index, null, .quepaxa, witness);
     }
 
     pub fn installNativeRaftImportGroupLocal(
@@ -24375,7 +24413,8 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
         if (cut == 0 or std.mem.allEqual(u8, &origin, 0)) return error.InvalidGroupStateSnapshot;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, cut, origin, false, null);
+        // A Raft import is repaired for its new QuePaxa owner.
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, cut, origin, .quepaxa, null);
     }
 
     fn installRaftSnapshotGroupLocalLegacy(
@@ -24532,7 +24571,7 @@ pub const ProvisionedTableWriteSource = struct {
         projection_store: ?*anyopaque,
         expected_applied_index: u64,
         import_origin: ?[32]u8,
-        allow_missing_bounds: bool,
+        recipient: enum { raft, quepaxa },
         quepaxa_witness: ?QuePaxaSnapshotWitness,
     ) !void {
         const snapshot_source = self.storage_snapshot_source orelse return error.StorageKernelSnapshotUnavailable;
@@ -24574,7 +24613,7 @@ pub const ProvisionedTableWriteSource = struct {
         const expected_range: shard_state_store.AppliedDataRange = .{ .start = catalog_contract.range.start_key, .end = catalog_contract.range.end_key orelse "" };
         const repaired = if (plaintext) |state| repaired: {
             if (std.mem.eql(u8, state.byte_range.start, expected_range.start) and std.mem.eql(u8, state.byte_range.end, expected_range.end)) break :repaired null;
-            if (!allow_missing_bounds) return error.SnapshotRangeMismatch;
+            if (recipient != .quepaxa or import_origin != null) return error.SnapshotRangeMismatch;
             // Preserve the staged package and its durable claim. The compiled
             // installer independently checks these bounds against the native
             // checkpoint before publishing either image.
@@ -24597,6 +24636,7 @@ pub const ProvisionedTableWriteSource = struct {
             .projection_store = projection_store,
             .expected_applied_index = expected_applied_index,
             .import_origin = import_origin,
+            .replicated_leann = recipient == .quepaxa,
             .raft_bounds = if (raft_transfer) .{ .start = expected_range.start, .end = expected_range.end } else null,
             .quepaxa_enrollment = if (quepaxa_witness) |witness| .{
                 .range_start = expected_range.start,
@@ -25915,7 +25955,7 @@ pub const ProvisionedTableWriteSource = struct {
             (try parseArtifactRepairTableCursor(req.cursor)) orelse return error.InvalidArgument
         else
             null;
-        const routing = try resolveArtifactRepairRouting(alloc, self.catalog, table_name, if (parked_cursor) |cursor| .{ .group = cursor.group_id } else .all);
+        const routing = try resolveArtifactRepairRouting(alloc, self.catalog, table_name, req.owner_table_id, if (parked_cursor) |cursor| .{ .group = cursor.group_id } else .all);
         const current_group_ids = routing.group_ids;
         defer alloc.free(current_group_ids);
         if (routing.fence == null) return null;
@@ -25989,7 +26029,7 @@ pub const ProvisionedTableWriteSource = struct {
         }
         if (durable_index_job) {
             if (!total.has_more and !total.observation_changed and total.in_progress == 0) {
-                const verified = try resolveArtifactRepairRouting(alloc, self.catalog, table_name, .fence_only);
+                const verified = try resolveArtifactRepairRouting(alloc, self.catalog, table_name, req.owner_table_id, .fence_only);
                 total.observation_changed = verified.fence != routing.fence;
             }
             if (track_pending) {
@@ -26040,8 +26080,7 @@ pub const ProvisionedTableWriteSource = struct {
     // own token when it starts and ordered apply fences the actual output.
     fn admitArtifactReplay(self: *ProvisionedTableWriteSource, group_id: u64) !void {
         const port = self.artifact_work orelse return;
-        const acquire = port.acquire_work_fn orelse return error.ArtifactPublicationPending;
-        const work = acquire(port.ptr, group_id) catch |err| return artifactReplayAdmissionError(err);
+        const work = port.acquireWork(group_id, .none) catch |err| return artifactReplayAdmissionError(err);
         if (work == null) return error.ArtifactPublicationPending;
     }
 
@@ -26507,6 +26546,13 @@ pub const ProvisionedTableWriteSource = struct {
             if (self.localWriteOwnerSource()) |owner| return try owner.repairArtifactIssuesGroupLocalControlled(alloc, group_id, table_name, req, effective_options);
         }
         const notify_cancellation = req.target == .index and req.control == .pause_automatic;
+        if (notify_cancellation and self.local_index_repair_debt_hook != null and req.owner_table_id != null) {
+            // A pause signals the maintenance owner before a writer can be
+            // acquired. Check the group as well as the durable table ID.
+            const route = try resolveArtifactRepairRouting(alloc, self.catalog, table_name, req.owner_table_id, .{ .group = group_id });
+            defer alloc.free(route.group_ids);
+            if (route.group_ids.len == 0) return error.NotFound;
+        }
         if (notify_cancellation) self.notifyLocalIndexRepairDebt(table_name, group_id, .cancel);
         errdefer if (notify_cancellation) self.notifyLocalIndexRepairDebt(table_name, group_id, .clear_cancel);
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
@@ -29225,7 +29271,7 @@ pub const HostedProvisionedTableWriteSource = struct {
             (try parseArtifactRepairTableCursor(req.cursor)) orelse return error.InvalidArgument
         else
             null;
-        const routing = try resolveArtifactRepairRouting(alloc, self.catalog, table_name, if (parked_cursor) |cursor| .{ .group = cursor.group_id } else .all);
+        const routing = try resolveArtifactRepairRouting(alloc, self.catalog, table_name, req.owner_table_id, if (parked_cursor) |cursor| .{ .group = cursor.group_id } else .all);
         const current_group_ids = routing.group_ids;
         defer alloc.free(current_group_ids);
         if (routing.fence == null) return null;
@@ -29330,7 +29376,7 @@ pub const HostedProvisionedTableWriteSource = struct {
 
         if (durable_index_job) {
             if (!total.has_more and !total.observation_changed and total.in_progress == 0) {
-                const verified = try resolveArtifactRepairRouting(alloc, self.catalog, table_name, .fence_only);
+                const verified = try resolveArtifactRepairRouting(alloc, self.catalog, table_name, req.owner_table_id, .fence_only);
                 total.observation_changed = verified.fence != routing.fence;
             }
             if (track_pending) {
@@ -30320,7 +30366,8 @@ fn recordLocalIndexCreateRepairDebt(
     repair_group_ids: ?*std.ArrayListUnmanaged(u64),
 ) void {
     const pending = repair_group_ids orelse return;
-    if (!db.pendingWorkStats().repair_metadata_rebuild_pending) {
+    const stats = db.pendingWorkStats();
+    if (!stats.repair_metadata_rebuild_pending and !stats.generated_range_surplus_pending) {
         const has_intents = db.hasPendingIndexRepairIntents(alloc) catch true;
         if (!has_intents) return;
     }
@@ -33312,14 +33359,18 @@ fn catchUpManagedDb(
     // the scheduler retain this exact route and apply its normal error
     // backoff instead of publishing a false completion edge.
     const initial_index_repair_intents = try db.hasPendingIndexRepairIntents(alloc);
-    const initial_index_repair_debt = initial_index_load_failure or initial_index_repair_intents;
+    const range_surplus = !restore_repair_needed and
+        index_repair_options.tracksGeneratedRangeSurplus(pending_work_before.generated_range_surplus_pending);
+    if (range_surplus) std.log.debug("generated range repair group={} local_only={} mode={s}", .{
+        group_id, replica_local_only, @tagName(mode),
+    });
+    const initial_index_repair_debt = initial_index_load_failure or initial_index_repair_intents or range_surplus;
     const initial_repair_debt = had_debt or
         repair_metadata_rebuild_pending or
         restore_repair_needed or
         needs_native_vector_projection or
         needs_dense_artifact_maintenance or
-        initial_index_load_failure or
-        initial_index_repair_intents;
+        initial_index_repair_debt;
     if (initial_repair_debt) {
         std.log.info(
             "managed startup catch-up debt classified table={s} replay={} repair_metadata={} restore={} native_vector_projection={} dense_artifacts={} index_load_failure={} index_repair_intents={}",
@@ -33608,7 +33659,7 @@ fn catchUpManagedDb(
         automatic_discovery_pending = discovery.automaticDiscoveryPending();
     }
     var repair_summary = try db.indexRepairIntentSummary(alloc);
-    if (repair_summary.runnable != 0) {
+    if (repair_summary.runnable != 0 or range_surplus) {
         progress_ctx.phase = .artifact_rebuild;
         try finishManagedMaintenanceStatusPublication(source, table_name, publishRuntimeStatusSnapshotWithStartupPhase(source, alloc, table_name, group_id, .artifact_rebuild, db));
         if (!advance_index_repairs) {
@@ -34082,17 +34133,7 @@ const resolveWritesForSchemaValidation = physical_local_write.resolveWritesForSc
 
 const transactionWritesToBatchWrites = @import("antfly_local_sources").api_local_table_writes.transactionWritesToBatchWrites;
 
-pub fn routedDocumentBatch(table: distributed_txn.TableCommitRequest, sync_level: db_mod.types.SyncLevel) db_mod.types.BatchRequest {
-    return .{
-        .source_producer = table.source_producer,
-        .seed_report = table.seed_report,
-        .commit_requires = table.commit_requires,
-        .writes = transactionWritesAsBatchWrites(table.writes),
-        .deletes = table.deletes,
-        .transforms = table.transforms,
-        .sync_level = sync_level,
-    };
-}
+pub const routedDocumentBatch = @import("antfly_local_sources").api_local_table_writes.routedDocumentBatch;
 
 const transactionWritesAsBatchWrites = @import("antfly_local_sources").api_local_table_writes.transactionWritesAsBatchWrites;
 
@@ -35753,6 +35794,7 @@ fn consumerTests() type {
 
         test "artifact repair shard run request preserves repair target" {
             const shard_req = artifactRepairRunRequestForShard(.{
+                .owner_table_id = 7,
                 .target = .index,
                 .artifact_kind = .embedding,
                 .index_name = "semantic",
@@ -35767,6 +35809,7 @@ fn consumerTests() type {
                 .repair_cancel_base_uri = "http://node-a",
             }, 2, "idx_c");
 
+            try std.testing.expectEqual(@as(u64, 7), shard_req.owner_table_id.?);
             try std.testing.expectEqual(db_mod.types.RepairTarget.index, shard_req.target);
             try std.testing.expectEqual(db_mod.types.ArtifactRepairKind.embedding, shard_req.artifact_kind.?);
             try std.testing.expectEqualStrings("semantic", shard_req.index_name.?);
@@ -43727,7 +43770,7 @@ fn implementationTests() type {
         test "privacy reprocess continuations preserve empty IDs across shard and owner transport" {
             const a = std.testing.allocator;
             for ([_][]const u8{ "", "\x00", "after" }) |key| {
-                const req = documentArtifactReprocessRequestForCursor(.{ .to_key = "end", .limit = 100, .selection = .incomplete }, .{ .group_id = 1, .next_key = key, .limit = 1 });
+                const req = documentArtifactReprocessRequestForCursor(.{ .owner_table_id = 7, .to_key = "end", .limit = 100, .selection = .incomplete }, .{ .group_id = 1, .next_key = key, .limit = 1 });
                 try std.testing.expect(req.resume_from_key);
                 try std.testing.expectEqual(@as(u32, 1), req.limit);
                 const raw = try encodeStorageKernelArtifactRangeRequest(a, "_privacy_document", req);
@@ -43735,6 +43778,7 @@ fn implementationTests() type {
                 var decoded = try std.json.parseFromSlice(StorageKernelArtifactRangeRequest, a, raw, .{});
                 defer decoded.deinit();
                 try std.testing.expect(decoded.value.request.resume_from_key);
+                try std.testing.expectEqual(@as(?u64, 7), decoded.value.request.owner_table_id);
                 try std.testing.expectEqual(.incomplete, decoded.value.request.selection);
                 try std.testing.expectEqualStrings(key, decoded.value.request.from_key);
                 try std.testing.expectEqualStrings("end", decoded.value.request.to_key);
@@ -43745,10 +43789,29 @@ fn implementationTests() type {
             const groups = try resolveArtifactGroups(a, catalog.fencedIface(), "docs", target);
             defer a.free(groups);
             try std.testing.expectEqualSlices(u64, &.{7002}, groups);
+            var job = target;
+            job.owner_table_id = 8;
+            try std.testing.expectError(error.NotFound, resolveArtifactGroups(a, catalog.fencedIface(), "docs", job));
+            job.shard_cursors = &.{.{ .group_id = 7002, .next_key = "doc:m" }};
+            try std.testing.expectError(error.NotFound, resolveArtifactGroups(a, catalog.fencedIface(), "docs", job));
+            job.owner_table_id = 7;
+            const resumed = try resolveArtifactGroups(a, catalog.fencedIface(), "docs", job);
+            defer a.free(resumed);
+            try std.testing.expectEqualSlices(u64, groups, resumed);
+            job.shard_cursors = &.{.{ .group_id = 7001, .next_key = "doc:m" }};
+            try std.testing.expectError(error.TopologyChanged, resolveArtifactGroups(a, catalog.fencedIface(), "docs", job));
+            job.shard_cursors = &.{};
             const raw_target = try encodeStorageKernelArtifactRangeRequest(a, "document_units_v1", target);
             defer a.free(raw_target);
+            const wire_job = try encodeStorageKernelArtifactRangeRequest(a, "document_units_v1", job);
+            defer a.free(wire_job);
+            try std.testing.expect(std.mem.indexOf(u8, raw_target, "owner_table_id") == null);
+            var parsed_job = try std.json.parseFromSlice(StorageKernelArtifactRangeRequest, a, wire_job, .{});
+            defer parsed_job.deinit();
+            try std.testing.expectEqual(@as(?u64, 7), parsed_job.value.request.owner_table_id);
             var parsed_target = try std.json.parseFromSlice(StorageKernelArtifactRangeRequest, a, raw_target, .{});
             defer parsed_target.deinit();
+            try std.testing.expect(parsed_target.value.request.owner_table_id == null);
             try std.testing.expect(parsed_target.value.request.exact);
             try std.testing.expectEqual(.needs_review, parsed_target.value.request.selection);
             const initial = try encodeStorageKernelArtifactRangeRequest(a, "_privacy_document", .{});
@@ -43761,6 +43824,59 @@ fn implementationTests() type {
             const bounded = try encodeStorageKernelArtifactRangeRequest(a, "_privacy_document", request);
             defer a.free(bounded);
             try std.testing.expect(bounded.len < id.len + 512);
+        }
+
+        test "privacy reprocess continuations bind the physical writer and replay probes" {
+            const a = std.testing.allocator;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/reprocess-owner", .{tmp.sub_path});
+            defer a.free(path);
+            var db = try db_mod.DB.open(a, path, .{
+                .identity_namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 },
+                .start_index_workers = false,
+                .start_optional_runtimes = false,
+            });
+            defer db.close();
+
+            // A stale page fails before range validation or publication.
+            try std.testing.expectError(error.NotFound, db.reprocessDocumentArtifactRange(a, "units", .{ .owner_table_id = 8, .exact = true }));
+            try std.testing.expectError(error.InvalidArgument, db.reprocessDocumentArtifactRange(a, "units", .{ .owner_table_id = 7, .exact = true }));
+            const stale: StorageKernelArtifactDocumentRequest = .{
+                .owner_table_id = 8,
+                .doc_key = "doc",
+                .artifact_name = "units",
+                .only_incomplete = true,
+            };
+            try std.testing.expectError(error.NotFound, db.submitExtractionReplay(a, &stale));
+
+            // Observations reacquire their own leases. Keep the owner while
+            // clearing the selective work flags on extraction probes.
+            for ([_]?u64{ null, 7, 8 }) |owner| {
+                var replay = stale;
+                replay.owner_table_id = owner;
+                const raw = try std.json.Stringify.valueAlloc(a, replay.extractionProbe(@splat(1)), .{});
+                defer a.free(raw);
+                const extraction = try std.json.parseFromSlice(StorageKernelArtifactDocumentRequest, a, raw, .{});
+                defer extraction.deinit();
+                try std.testing.expectEqual(owner, extraction.value.owner_table_id);
+                try std.testing.expect(extraction.value.observe_extraction != null and !extraction.value.selective());
+                const body = try encodeStorageKernelArtifactInvocationProbe(a, "units", owner, .{ .digest = @splat(2) });
+                defer a.free(body);
+                const invocation = try std.json.parseFromSlice(StorageKernelArtifactRangeRequest, a, body, .{});
+                defer invocation.deinit();
+                try std.testing.expectEqual(owner, invocation.value.request.owner_table_id);
+                try std.testing.expect(invocation.value.observe_invocation != null);
+                if (owner == null) {
+                    try std.testing.expect(std.mem.indexOf(u8, raw, "owner_table_id") == null);
+                    try std.testing.expect(std.mem.indexOf(u8, body, "owner_table_id") == null);
+                }
+                if (owner == 8) {
+                    try std.testing.expectError(error.NotFound, db_mod.types.requireArtifactTableOwner(owner, db.core.identity_namespace.table_id));
+                } else {
+                    try db_mod.types.requireArtifactTableOwner(owner, db.core.identity_namespace.table_id);
+                }
+            }
         }
 
         test "enrichment shorthand local PUT preserves and replaces producer forms" {
@@ -65603,6 +65719,7 @@ fn implementationTests() type {
 
                 fn execute(_: *anyopaque, request_alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
                     if (scenario != .parked_documents) return error.UnexpectedHttpRequest;
+                    try std.testing.expect(std.mem.indexOf(u8, req.body, "\"owner_table_id\":7") != null);
                     const body = if (std.mem.indexOf(u8, req.uri, "/7001/") != null)
                         "{\"scanned\":1,\"in_progress\":1,\"document_replay_in_progress\":1,\"has_more\":true,\"debt_remaining\":true}"
                     else if (std.mem.indexOf(u8, req.uri, "/7002/") != null)
@@ -65630,7 +65747,32 @@ fn implementationTests() type {
             defer source.invalidateManagedCache("docs");
 
             if (scenario == .parked_documents) {
+                // The same table name and group can resolve to a different
+                // owner after a worker has loaded a durable job.
+                const stale: db_mod.types.ArtifactRepairRunRequest = .{
+                    .owner_table_id = 8,
+                    .target = .index,
+                    .index_name = "text",
+                    .control = .pause_automatic,
+                    .repair_job_id = 1,
+                };
+                try std.testing.expectError(error.NotFound, source.source().repairArtifactIssuesControlled(alloc, "docs", stale, .{}));
+                var local = ProvisionedTableWriteSource.init(replica_root_dir, source.catalog);
+                defer local.deinit();
+                const Debt = struct {
+                    fn changed(ptr: *anyopaque, _: []const u8, _: u64, _: ProvisionedTableWriteSource.LocalIndexRepairDebtAction) void {
+                        const seen: *bool = @ptrCast(@alignCast(ptr));
+                        seen.* = true;
+                    }
+                };
+                var signaled = false;
+                local.setLocalIndexRepairDebtHook(.{ .ptr = &signaled, .on_change = Debt.changed });
+                try std.testing.expectError(error.NotFound, local.source().repairArtifactIssuesControlled(alloc, "docs", stale, .{}));
+                try std.testing.expectError(error.NotFound, local.source().repairArtifactIssuesGroupLocalControlled(alloc, 7001, "docs", stale, .{}));
+                try std.testing.expect(!signaled);
+
                 var result = (try source.source().repairArtifactIssuesControlled(alloc, "docs", .{
+                    .owner_table_id = 7,
                     .target = .index,
                     .index_name = "text",
                     .operator_initiated = true,
@@ -65645,16 +65787,25 @@ fn implementationTests() type {
                 try std.testing.expectEqualStrings("7001:", result.pending_document_pages.?[0]);
                 try std.testing.expect(result.next_cursor == null);
 
-                const routed = try resolveArtifactRepairRouting(alloc, source.catalog, "docs", .{ .group = 7001 });
+                var resumed = stale;
+                resumed.control = null;
+                resumed.cursor = "7001:";
+                try std.testing.expectError(error.NotFound, source.source().repairArtifactIssuesControlled(alloc, "docs", resumed, .{
+                    .resume_document_page = true,
+                    .expected_repair_groups = result.repair_groups,
+                }));
+                try std.testing.expectError(error.NotFound, resolveArtifactRepairRouting(alloc, source.catalog, "docs", 8, .fence_only));
+                const routed = try resolveArtifactRepairRouting(alloc, source.catalog, "docs", 7, .{ .group = 7001 });
                 defer alloc.free(routed.group_ids);
                 try std.testing.expectEqual(result.repair_groups, routed.fence);
                 try std.testing.expectEqualSlices(u64, &.{7001}, routed.group_ids);
-                const missing = try resolveArtifactRepairRouting(alloc, source.catalog, "docs", .{ .group = 7003 });
+                const missing = try resolveArtifactRepairRouting(alloc, source.catalog, "docs", 7, .{ .group = 7003 });
                 defer alloc.free(missing.group_ids);
                 try std.testing.expectEqual(result.repair_groups, missing.fence);
                 try std.testing.expectEqual(@as(usize, 0), missing.group_ids.len);
 
                 var settled = (try source.source().repairArtifactIssuesControlled(alloc, "docs", .{
+                    .owner_table_id = 7,
                     .target = .index,
                     .index_name = "text",
                     .operator_initiated = true,
@@ -65668,6 +65819,7 @@ fn implementationTests() type {
 
                 // A route can move between the fence check and the shard RPC.
                 var moved = (try source.source().repairArtifactIssuesControlled(alloc, "docs", .{
+                    .owner_table_id = 7,
                     .target = .index,
                     .index_name = "text",
                     .operator_initiated = true,
@@ -65701,7 +65853,21 @@ fn implementationTests() type {
                 const before = writer.db.executor.appliedSequence("text") orelse return error.MissingTextWorker;
                 if (before >= target) return error.ExpectedPendingReplay;
 
+                // Even a forwarded request that bypasses the table-level
+                // coordinator must match the physical writer.
+                const pending_before = try writer.db.hasPendingIndexRepairIntents(alloc);
+                try std.testing.expectError(error.NotFound, source.source().repairArtifactIssuesGroupLocalControlled(alloc, 7001, "docs", .{
+                    .owner_table_id = 8,
+                    .target = .index,
+                    .index_name = "text",
+                    .force = true,
+                    .repair_job_id = 1,
+                    .resume_document_repair = true,
+                }, .{ .defer_durable_index_repair_execution = true }));
+                try std.testing.expectEqual(pending_before, try writer.db.hasPendingIndexRepairIntents(alloc));
+
                 var dispatched = (try source.source().repairArtifactIssuesGroupLocalControlled(alloc, 7001, "docs", .{
+                    .owner_table_id = 7,
                     .target = .index,
                     .index_name = "text",
                     .operator_initiated = true,

@@ -24,7 +24,13 @@ import re
 from .authority import pin_file, read_bytes
 from .evidence import string_set, unique_fields
 from .generations import current_generations
-from .replica_directories import replica_table_path
+from .replica_directories import (
+    PRIVATE_HANDOFF_DIRS,
+    STANDALONE_METADATA_OWNER,
+    physical_table_role,
+    replica_table_path,
+    standby_activation_root,
+)
 
 
 MAX_REGISTER_BYTES = 32 * 1024 * 1024
@@ -36,6 +42,16 @@ def add_arguments(parser):
         nargs=2,
         metavar=("REGISTER", "SHA256"),
         help="require the exact independently approved live and retained envelope set",
+    )
+
+
+def retained_only(copy, path):
+    """Non-voter stores and private generations cannot attest a live voter."""
+    return (
+        copy.get("owner") == STANDALONE_METADATA_OWNER
+        or standby_activation_root(path.parent) is not None
+        or "managed_checkpoint_journal" in copy
+        or not PRIVATE_HANDOFF_DIRS.isdisjoint(path.parts)
     )
 
 
@@ -111,6 +127,8 @@ class EnvelopeRegister:
         if copy["format"] != "directory_key" or "disposition" in copy:
             return
         path = base / copy["path"]
+        if not retained and retained_only(copy, path):
+            raise ValueError("managed handoff directory cannot represent a live voter")
         row = self.remaining.pop(str(path), None)
         if row != {
             "use": "retained" if retained else "live",
@@ -139,7 +157,11 @@ class EnvelopeRegister:
                 continue
             parent = Path(copy["path"]).parent
             _, role = replica_table_path(parent)
-            historical = "quepaxa_history" in copy or bool(role and role["frozen"])
+            # A staged exchange keeps the live owner's keys but neither the
+            # staged primary nor its journal can represent a serving store.
+            historical = "quepaxa_history" in copy or (
+                role is not None and physical_table_role(parent, role)[1]
+            )
             self.record(copy, base, retained=retained or historical)
 
     def finish(self):

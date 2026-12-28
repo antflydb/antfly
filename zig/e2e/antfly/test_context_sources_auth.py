@@ -29,6 +29,7 @@ import json
 import os
 import secrets
 import threading
+from concurrent.futures import Future
 from pathlib import Path
 from urllib.parse import quote
 
@@ -149,20 +150,33 @@ _replicated_artifact_backends = pytest.mark.parametrize(
     _artifact_backends,
     indirect=True,
 )
-_projection_backends = pytest.mark.parametrize(
-    ("num_shards", "derived_artifact_auth_api", "populated"),
-    [
-        pytest.param(shards, backend, False, id=f"{shards}-{backend}")
+
+
+def _projection_cases(*, ranked_graph=False):
+    fields = ("num_shards", "derived_artifact_auth_api", "populated")
+    cases = [
+        (shards, backend, False, f"{shards}-{backend}")
         for shards in (1, NUM_SHARDS)
         for backend in _artifact_backends
     ]
-    + [
+    cases.append(
+        (NUM_SHARDS, "encrypted-quepaxa", True, "3-populated-encrypted-quepaxa")
+    )
+    params = [
         pytest.param(
-            NUM_SHARDS, "encrypted-quepaxa", True, id="3-populated-encrypted-quepaxa"
+            shards, backend, populated, *((False,) if ranked_graph else ()), id=name
         )
-    ],
-    indirect=["derived_artifact_auth_api"],
-)
+        for shards, backend, populated, name in cases
+    ]
+    if ranked_graph:
+        fields += ("ranked_graph",)
+        params.extend(
+            pytest.param(1, backend, False, True, id=f"ranked-graph-{backend}")
+            for backend in ("encrypted-raft", "encrypted-quepaxa")
+        )
+    return pytest.mark.parametrize(
+        fields, params, indirect=["derived_artifact_auth_api"]
+    )
 
 
 class _ProjectionTable:
@@ -229,36 +243,49 @@ def _setup_unavailable(response):
     return None
 
 
-def _public_graph_control(read, *, cold):
-    # Registration can precede distributed read readiness. Only a cold
-    # public control can wait, and only for the exact empty error envelope.
+def _public_graph_control(read, *, cold=False, initial=False):
+    # Registration can precede distributed read readiness. Initial manual
+    # edge backfill has a different transient. Neither applies to warm reads.
+    assert not (cold and initial)
+    pending = "index_rebuilding" if initial else "distributed_query_unavailable"
+
     def probe():
         response = read()
-        if cold and _setup_unavailable(response) == "distributed_query_unavailable":
+        if (cold or initial) and _setup_unavailable(response) == pending:
             return None
-        assert response.status_code == 200, response.status_code
+        assert response.status_code == 200, (pending, response.status_code)
         return response
 
-    response = _wait_until(probe, timeout=30) if cold else probe()
-    assert response is not None, "public graph control unavailable after restart"
+    response = _wait_until(probe, timeout=30) if cold or initial else probe()
+    assert response is not None, f"public graph control unavailable: {pending}"
     return response
 
 
-def test_public_graph_control_only_waits_for_cold_readiness():
+@pytest.mark.parametrize("phase", ["initial", "cold"])
+def test_public_graph_control_only_waits_for_matching_readiness(phase):
     from unittest.mock import Mock
 
-    pending = {
+    distributed = {
         "code": "distributed_query_unavailable",
         "message": "distributed query unavailable",
         "retryable": True,
     }
+    rebuilding = {
+        "code": "index_rebuilding",
+        "message": "required index is rebuilding",
+        "retryable": True,
+    }
+    pending, other = distributed, rebuilding
+    if phase == "initial":
+        pending, other = rebuilding, distributed
     unavailable = Mock(status_code=503)
     unavailable.json.return_value = pending
     success = Mock(status_code=200)
     read = Mock(side_effect=[unavailable, success])
-    assert _public_graph_control(read, cold=True) is success
-    for cold, status, body in (
+    assert _public_graph_control(read, **{phase: True}) is success
+    for wait, status, body in (
         (False, 503, pending),
+        (True, 503, other),
         (True, 503, dict(pending, graph_results={})),
         (True, 503, dict(pending, retryable=False)),
         (True, 403, pending),
@@ -268,7 +295,7 @@ def test_public_graph_control_only_waits_for_cold_readiness():
         failure.json.return_value = body
         read = Mock(side_effect=[failure, success])
         with pytest.raises(AssertionError):
-            _public_graph_control(read, cold=cold)
+            _public_graph_control(read, **{phase: wait})
         read.assert_called_once_with()
 
 
@@ -330,7 +357,11 @@ def _worker_error_counts(path):
     counts = {}
     with path.open("rb") as stream:
         for line in stream:
-            if b"ordered artifact plan mismatch " in line:
+            if b"QuePaxa follower stopped group=" in line:
+                category = "follower_stopped"
+            elif b"err=ApplicationRecoveryRequired" in line:
+                category = "recovery_required"
+            elif b"ordered artifact plan mismatch " in line:
                 category = (
                     "catalog_mismatch"
                     if b"catalog_matches=false" in line
@@ -360,6 +391,8 @@ def test_projection_error_counts_exclude_unrecognized_log_data(tmp_path):
         b"warning: enrichment request failed index=private: ArtifactCatalogDrift\n"
         b"warning: enrichment request failed index=private: private-value\xff\n"
         b"warning: unrelated request failed: WriterLocked\n"
+        b"warning: QuePaxa follower stopped group=1 voter=5 source=4 err=private\n"
+        b"warning: background durable job failed owner=1 err=ApplicationRecoveryRequired\n"
         b"warning: enrichment request failed index=private: ArtifactDependencyFailed\n"
         b"info: ordered artifact plan mismatch mode=census catalog_matches=false plan_matches=true\n"
         b"info: ordered artifact plan mismatch mode=census catalog_matches=true plan_matches=false\n"
@@ -367,6 +400,8 @@ def test_projection_error_counts_exclude_unrecognized_log_data(tmp_path):
     assert _worker_error_counts(log) == {
         "ArtifactCatalogDrift": 1,
         "catalog_drift_retry": 1,
+        "follower_stopped": 1,
+        "recovery_required": 1,
         "catalog_drift_worker_stopped": 1,
         "ArtifactDependencyFailed": 1,
         "catalog_mismatch": 1,
@@ -478,6 +513,12 @@ def derived_artifact_auth_api(request, monkeypatch, tmp_path):
             assert groups, "metadata voters did not agree on groups for storage audit"
             for index in range(len(cluster.data_procs)):
                 _stop(cluster, False, index)
+            # A serving majority can hide a failed follower. Check every
+            # stopped voter before accepting its storage coverage.
+            for path in cluster.data_log_paths:
+                counts = _worker_error_counts(path)
+                assert not counts.get("follower_stopped"), counts
+                assert not counts.get("recovery_required"), counts
             _assert_quepaxa_table_protection(
                 cluster, groups, _source_markers(api.markers)
             )
@@ -581,6 +622,11 @@ def _artifact_capture_params(key: str, name: str) -> dict:
 
 
 def _artifact_row_manifest(owner_url: str, key: str, name: str) -> dict | None:
+    manifest = _artifact_publication_manifest(owner_url, key, name)
+    return manifest if manifest and manifest["format"] in (3, 4) else None
+
+
+def _artifact_publication_manifest(owner_url: str, key: str, name: str) -> dict | None:
     response = requests.get(
         owner_url,
         headers=internal_service_headers(),
@@ -608,8 +654,7 @@ def _artifact_row_manifest(owner_url: str, key: str, name: str) -> dict | None:
     evidence = response.json()[0]
     if not isinstance(evidence, dict) or "bound" not in evidence:
         return None
-    manifest = json.loads(evidence["bound"]["manifest"])
-    return manifest if manifest["format"] in (3, 4) else None
+    return json.loads(evidence["bound"]["manifest"])
 
 
 def _artifact_identity(key, artifact):
@@ -630,14 +675,15 @@ def _assert_artifact_highlight(result, key, artifact, expected):
 
 
 @pytest.mark.e2e_resource("antfly_process")
+@_replicated_artifact_backends
 def test_context_asset_point_projection_requires_source_access(
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811 - imported pytest fixtures
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    api.create_table("proof_sources", {"num_shards": NUM_SHARDS})
-    api.create_table("proof_outputs", {"num_shards": NUM_SHARDS})
+    _ProjectionTable(api, "proof_sources", NUM_SHARDS, populated=False)
+    outputs = _ProjectionTable(api, "proof_outputs", NUM_SHARDS, populated=False)
     api.batch_write(
         "proof_sources",
         {"inserts": {"source:1": {"org": "one", "title": "Protected source"}}},
@@ -658,8 +704,8 @@ def test_context_asset_point_projection_requires_source_access(
             },
         ),
     )
-    api.post(
-        "/tables/proof_outputs/indexes/brief_search",
+    outputs.create_index(
+        "brief_search",
         {"type": "full_text", "sources": [{"artifact": "brief", "field": "statement"}]},
     )
     _create_user(api, "proof_output_reader", [("proof_outputs", "read")])
@@ -752,10 +798,8 @@ def test_context_asset_point_projection_requires_source_access(
     source_id = api.get("/tables/proof_sources")["table_id"]
     output_id = api.get("/tables/proof_outputs")["table_id"]
     audience_url = _artifact_owner_url(api, output_id, "out:1")
-    publication = 0
 
     def original_audience_recorded():
-        nonlocal publication
         evidence = requests.get(
             audience_url,
             headers=internal_service_headers(),
@@ -778,20 +822,7 @@ def test_context_asset_point_projection_requires_source_access(
         if evidence.status_code == 503:
             return None
         assert evidence.status_code == 200, evidence.text
-        if f"srv:{source_id}" in evidence.json():
-            return True
-        # Output binding and audience recording have separate Raft barriers.
-        # Publish again until the owner records the source audience.
-        publication += 1
-        api.batch_write(
-            "proof_sources",
-            {
-                "inserts": {
-                    "source:1": {"org": "one", "title": f"Original {publication}"}
-                }
-            },
-        )
-        return None
+        return f"srv:{source_id}" in evidence.json()
 
     assert _wait_until(original_audience_recorded, timeout=60, interval=1)
     capture_params = _artifact_capture_params("out:1", "brief")
@@ -809,7 +840,7 @@ def test_context_asset_point_projection_requires_source_access(
     assert captured["inherited_source_table_ids"] == [f"srv:{source_id}"], captured
     assert json.loads(captured["values_json"])["brief"] is not None, captured
 
-    api.create_table("proof_consumers", {"num_shards": 1})
+    consumers = _ProjectionTable(api, "proof_consumers", 1, populated=False)
     api.put(
         "/tables/proof_consumers/artifacts/digest/enrichment",
         _enrichment(
@@ -822,8 +853,8 @@ def test_context_asset_point_projection_requires_source_access(
             },
         ),
     )
-    api.post(
-        "/tables/proof_consumers/indexes/digest_search",
+    consumers.create_index(
+        "digest_search",
         {
             "type": "full_text",
             "sources": [{"artifact": "digest", "field": "statement"}],
@@ -846,22 +877,15 @@ def test_context_asset_point_projection_requires_source_access(
         observation = response.json()
         return observation if marker in observation["values_json"] else None
 
-    # Each publication can advance the durable protocol. Wait for its exact
-    # output before asking the next execution to capture the inherited audience.
-    manifest = None
-    for version in range(1, 9):
-        marker = f"consumer publication {version}"
-        api.batch_write(
-            "proof_consumers",
-            {"inserts": {"consumer:1": {"body": marker, "upstream": "out:1"}}},
-        )
-        downstream = _wait_until(lambda marker=marker: consumed(marker), timeout=30)
-        assert downstream is not None
-        if downstream["complete"]:
-            manifest = _artifact_row_manifest(consumer_url, "consumer:1", "digest")
-            if manifest is not None:
-                break
-    assert downstream["complete"], downstream
+    # The first consumer publication must already carry its dependency.
+    marker = "consumer publication 1"
+    api.batch_write(
+        "proof_consumers",
+        {"inserts": {"consumer:1": {"body": marker, "upstream": "out:1"}}},
+    )
+    downstream = _wait_until(lambda: consumed(marker), timeout=30)
+    assert downstream and downstream["complete"], downstream
+    manifest = _artifact_row_manifest(consumer_url, "consumer:1", "digest")
     assert manifest is not None
     assert [item["key"] for item in manifest["inputs"] if "row_digest" in item] == [
         "out:1"
@@ -917,7 +941,7 @@ def test_context_asset_point_projection_requires_source_access(
         assert "consumer publication" not in response.text.lower()
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
 
-    api.create_table("proof_replacement", {"num_shards": NUM_SHARDS})
+    _ProjectionTable(api, "proof_replacement", NUM_SHARDS, populated=False)
     api.batch_write(
         "proof_replacement",
         {"inserts": {"replacement:1": {"org": "one", "title": "replacement text"}}},
@@ -946,8 +970,8 @@ def test_context_asset_point_projection_requires_source_access(
             },
         ),
     )
-    api.post(
-        "/tables/proof_outputs/indexes/replacement_search",
+    outputs.create_index(
+        "replacement_search",
         {"type": "full_text", "sources": [{"artifact": "brief", "field": "statement"}]},
     )
     replacement_search = {
@@ -975,7 +999,7 @@ def test_context_asset_point_projection_requires_source_access(
         assert response.status_code == 403, response.text
 
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    api.create_table("proof_reports", {"num_shards": NUM_SHARDS})
+    reports = _ProjectionTable(api, "proof_reports", NUM_SHARDS, populated=False)
     api.put(
         "/tables/proof_reports/artifacts/digest/enrichment",
         _enrichment(
@@ -992,8 +1016,8 @@ def test_context_asset_point_projection_requires_source_access(
             },
         ),
     )
-    api.post(
-        "/tables/proof_reports/indexes/digest_search",
+    reports.create_index(
+        "digest_search",
         {
             "type": "full_text",
             "sources": [{"artifact": "digest", "field": "statement"}],
@@ -1092,8 +1116,10 @@ def test_artifact_row_filter_checks_bound_source_image(
     ordered = source_kind in ("ordered", "truncated")
     exhaustive = source_kind not in ("graph", "truncated")
     if source_kind == "graph":
-        api.post(
-            "/tables/row_sources/indexes/links",
+        create_index_with_retry(
+            api,
+            "row_sources",
+            "links",
             {"type": "graph", "edge_types": [{"name": "cites", "field": "links"}]},
         )
         api.batch_write(
@@ -1210,7 +1236,8 @@ def test_artifact_row_filter_checks_bound_source_image(
         {"term": {"org": "one"}},
     )
 
-    def publish(marker, key="out:1"):
+    def publish(marker):
+        key = "out:1"
         api.batch_write(
             "row_outputs",
             {
@@ -1238,12 +1265,6 @@ def test_artifact_row_filter_checks_bound_source_image(
             return manifest
         return None
 
-    warmup = None
-    for attempt in range(1, 9):
-        warmup = publish(f"row warmup {attempt}", key="warmup:1")
-        if warmup:
-            break
-    assert warmup is not None
     original = publish("row publication")
     assert original is not None
     assert len(original["inputs"]) == (3 if source_kind == "query" or ordered else 2)
@@ -1480,14 +1501,6 @@ def test_artifact_row_filter_checks_bound_source_image(
             assert api.request_raw("GET", report_path).status_code == 404
         return
 
-    # Activate on a different document. The document used for access checks
-    # needs its entire retained history to carry the qualified proof.
-    warmup = None
-    for attempt in range(1, 9):
-        warmup = publish_descendant("warmup:1", f"descendant warmup {attempt}")
-        if warmup and warmup["format"] == 4:
-            break
-    assert warmup and warmup["format"] == 4, warmup
     descendant = publish_descendant("descendant:1", "scoped descendant")
     assert descendant and descendant["format"] == 4, descendant
     assert {
@@ -1584,27 +1597,26 @@ def test_artifact_row_filter_checks_bound_source_image(
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
     ("derived_artifact_auth_api", "predicate"),
-    [
-        ("directory", "none"),
-        ("encrypted-volume", "none"),
-        ("encrypted-raft", "none"),
-        ("encrypted-raft", "term"),
-        ("encrypted-raft", "boolean"),
-        ("encrypted-raft", "unproven"),
-        ("encrypted-raft", "multiple"),
-        ("encrypted-raft", "partial"),
-        ("encrypted-raft", "document"),
-        ("encrypted-raft", "live"),
-        ("encrypted-raft", "generated_hit"),
-        ("encrypted-raft", "generated_document"),
-        ("encrypted-raft", "graph"),
-        ("encrypted-quepaxa", "graph"),
-        ("encrypted-raft", "generated_index"),
-        ("encrypted-quepaxa", "generated_index"),
-        ("encrypted-raft", "generated_live"),
-        ("encrypted-quepaxa", "generated_live"),
-        ("encrypted-raft", "generated_graph"),
-        ("encrypted-quepaxa", "generated_graph"),
+    [("directory", "none"), ("encrypted-volume", "none")]
+    + [
+        (backend, predicate)
+        for predicate in (
+            "none",
+            "term",
+            "boolean",
+            "unproven",
+            "multiple",
+            "partial",
+            "document",
+            "live",
+            "generated_hit",
+            "generated_document",
+            "graph",
+            "generated_index",
+            "generated_live",
+            "generated_graph",
+        )
+        for backend in ("encrypted-raft", "encrypted-quepaxa")
     ],
     indirect=["derived_artifact_auth_api"],
 )
@@ -1648,8 +1660,10 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             }
         }
         if uses_graph:
-            api.post(
-                "/tables/ranked_articles/indexes/links",
+            create_index_with_retry(
+                api,
+                "ranked_articles",
+                "links",
                 {"type": "graph", "edge_types": [{"name": "cites"}]},
             )
             for start, target in (("start", "middle"), ("middle", "article")):
@@ -1698,8 +1712,10 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             _enrichment(echo_generator, {"reference": reference}),
         )
         if generated_index:
-            api.post(
-                "/tables/ranked_inputs/indexes/notes",
+            create_index_with_retry(
+                api,
+                "ranked_inputs",
+                "notes",
                 {
                     "type": "full_text",
                     "sources": [{"artifact": "note", "field": "statement"}],
@@ -1849,8 +1865,10 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             },
         ),
     )
-    api.post(
-        "/tables/ranked_descendants/indexes/digest_search",
+    create_index_with_retry(
+        api,
+        "ranked_descendants",
+        "digest_search",
         {
             "type": "full_text",
             "sources": [{"artifact": "digest", "field": "statement"}],
@@ -2225,8 +2243,10 @@ def test_hierarchy_unit_scope_preserves_independent_source_grants(
             "chunk_overlap": 50,
         },
     )
-    api.post(
-        "/tables/unit_outputs/indexes/page_text",
+    create_index_with_retry(
+        api,
+        "unit_outputs",
+        "page_text",
         {"type": "full_text", "field": "text", "artifact_name": "chunks"},
     )
     pdf = (
@@ -2335,8 +2355,10 @@ def test_hierarchy_member_hint_requires_source_access(
             },
         ),
     )
-    api.post(
-        "/tables/member_outputs/indexes/brief_text",
+    create_index_with_retry(
+        api,
+        "member_outputs",
+        "brief_text",
         {
             "type": "full_text",
             "sources": [{"artifact": "brief", "field": "statement"}],
@@ -2395,6 +2417,63 @@ def test_hierarchy_member_hint_requires_source_access(
         assert '"hits"' not in denied.text
 
 
+def _record_revocation(request, step, *responses):
+    # Bind the observed status codes to the exact backend and scenario. Keep
+    # identifiers, credentials, model input and response bodies out of JUnit.
+    statuses = ":".join(str(response.status_code) for response in responses)
+    request.node.user_properties.append(
+        (f"query_revocation.{step}", f"{request.node.name}:{statuses}")
+    )
+
+
+def _assert_query_withheld(response, markers, statuses=(403,)):
+    """Even a partial page, a profile or an empty SSE frame is a release."""
+    assert response.status_code in statuses, response.status_code
+    content = response.text
+    for marker in (
+        '"responses"',
+        '"hits"',
+        '"total"',
+        '"profile"',
+        '"graph_results"',
+        '"_highlights"',
+        '"highlight"',
+        '"_source"',
+        '"_embeddings"',
+        '"aggregations"',
+        '"buckets"',
+        '"generation"',
+        '"research_state"',
+        "event:",
+        *markers,
+    ):
+        assert marker not in content
+
+
+def _assert_revoked_stream(response, expected_ids):
+    # An authorized hit may precede a grant change. The single terminal
+    # error must carry no model diagnostics, further data or completion.
+    assert response.status_code == 200
+    assert response.headers["Content-Type"].startswith("text/event-stream")
+    body = response.text.replace("\r\n", "\n")
+    assert body.endswith("\n\n")
+    ids = []
+    frames = body[:-2].split("\n\n")
+    for index, frame in enumerate(frames):
+        event, *data = frame.split("\n")
+        assert event.startswith("event: ") and data
+        assert all(line.startswith("data: ") for line in data)
+        assert event not in ("event: generation", "event: done")
+        if index == len(frames) - 1:
+            assert event == "event: error"
+            assert len(data) == 1 and json.loads(data[0][6:]) == {"error": "Forbidden"}
+        elif event == "event: hit":
+            ids.append(json.loads("\n".join(line[6:] for line in data))["_id"])
+        else:
+            assert event != "event: error"
+    assert sorted(ids) == sorted(expected_ids)
+
+
 def _check_model_revision(
     api, server, path, query, reader, filter_path, markers, *, downstream_reranker=None
 ):
@@ -2422,24 +2501,422 @@ def _check_model_revision(
         )
     finally:
         server.before_reply = None
-    assert updated.is_set(), blocked.text
-    assert blocked.status_code == 403, blocked.text
+    assert updated.is_set(), blocked.status_code
+    _assert_query_withheld(blocked, markers)
     if downstream_reranker is not None:
         assert downstream_reranker.requests_received == before
-    for marker in (
-        '"hits"',
-        '"graph_results"',
-        '"highlight"',
-        '"_highlights"',
-        *markers,
-    ):
-        assert marker not in blocked.text
     _as(api, reader, reader)
     fresh = api.post(path, query)["responses"][0]
     assert fresh["profile"]["reranker"]["documents_reranked"] > 0, fresh
     if downstream_reranker is not None:
         assert downstream_reranker.requests_received > before
-    return fresh
+    return fresh, blocked
+
+
+def _assert_compaction_blocked(response, source_ids, *, stream, revoked, status=403):
+    # Already delivered hits cannot be recalled. The summary was still in
+    # flight, so neither diagnostics nor another model call may follow it.
+    content = response.text
+    for fragment in (
+        "restricted summary fact",
+        "restricted final answer",
+        "context_management",
+        "event: generation",
+        "event: done",
+        '"generation"',
+        '"summary_model"',
+    ):
+        assert fragment not in content
+    if revoked and stream:
+        _assert_revoked_stream(response, source_ids)
+    else:
+        _assert_query_withheld(response, source_ids, (status,))
+
+
+def _check_compacted_answer(
+    api, generator, key, query, source_ids, *, stream=False, revoke=None, denied=None
+):
+    """Force protected hits through separate summarization and answer calls."""
+    summary = "gpt-4.1-mini"
+    answer = "gpt-4.1"
+    facts = "restricted summary fact"
+    completion = "restricted final answer"
+    calls = []
+    provider = {"provider": "openai", "url": generator.url, "api_key": "fixture-key"}
+    body = {
+        "query": "summarize the results",
+        "stream": stream,
+        "queries": [query],
+        "steps": {"generation": {}},
+        "generator": {**provider, "model": answer, "max_tokens": 100},
+        # Keep the records small. Only the rendered evidence exceeds the
+        # destination budget, just as it would for a large source document.
+        "document_renderer": "{{this.id}} {{encodeToon this.fields}} " + "x" * 6000,
+        "context_management": {
+            "context_window_tokens": 5000,
+            "target_input_tokens": 3800,
+            "reserved_output_tokens": 1000,
+            "summarizer_context_window_tokens": 64000,
+            "summarizer": {**provider, "model": summary},
+            "max_summary_batches": 1,
+        },
+    }
+    assert source_ids and not (revoke and denied)
+
+    def reply(payload):
+        calls.append(payload["model"])
+        if calls == [summary]:
+            text = payload["messages"][1]["content"]
+            frame = json.loads(
+                text.removeprefix("<compaction_input>").removesuffix(
+                    "</compaction_input>"
+                )
+            )
+            (tool,) = [m for m in frame["messages"] if m["role"] == "tool"]
+            assert tool["tool_call_id"] == "antfly_context_evidence"
+            assert sorted(tool["source_ids"]) == sorted(source_ids)
+            assert all(f"id={identity}" in tool["content"] for identity in source_ids)
+            value = json.dumps(
+                {
+                    "conversation": facts,
+                    "tool_evidence": [
+                        {
+                            "tool_call_id": tool["tool_call_id"],
+                            "tool_name": "assembled_evidence",
+                            "facts": facts,
+                            "source_ids": tool["source_ids"],
+                        }
+                    ],
+                    "unresolved_tool_calls": [],
+                }
+            )
+            if revoke:
+                revoke()
+        else:
+            assert calls == [summary, answer]
+            prompt = json.dumps(payload["messages"])
+            assert facts in prompt and "conversation_memory" in prompt
+            assert all(identity in prompt for identity in source_ids)
+            value = completion
+        return json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": value},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+            }
+        ).encode()
+
+    original = generator.reply
+    generator.reply = reply
+    try:
+        # Do not hold the admin client's request lock during the callback.
+        response = requests.post(
+            api.url + "/agents/retrieval",
+            headers={"Authorization": f"Bearer {key['encoded']}"},
+            json=body,
+            timeout=60,
+        )
+    finally:
+        generator.reply = original
+    assert not generator.errors, generator.errors
+    if revoke or denied:
+        assert calls == ([summary] if revoke else [])
+        _assert_compaction_blocked(
+            response,
+            source_ids,
+            stream=stream,
+            revoked=bool(revoke),
+            status=denied or 403,
+        )
+        return response
+    assert calls == [summary, answer], response.status_code
+    assert response.status_code == 200
+    if stream:
+        frames = response.text
+        assert frames.index("event: hit") < frames.index("event: context_management")
+        assert frames.index("event: context_management") < frames.index(
+            "event: generation"
+        )
+        assert completion in frames and "event: done" in frames
+        assert "event: error" not in frames
+    else:
+        result = response.json()
+        assert result["generation"] == completion
+        assert result["usage"]["llm_calls"] == 2
+        (event,) = result["context_management"]
+        assert event["summary_model"] == summary
+        assert event["diagnostics"]["batches"] == 1
+    return response
+
+
+def test_summary_revocation_rejects_partial_delivery_and_unavailable_responses():
+    from types import SimpleNamespace
+
+    def check(code, content, *, stream=False, revoked=True):
+        response = SimpleNamespace(
+            status_code=code,
+            text=content,
+            headers={"Content-Type": "text/event-stream"},
+        )
+        _assert_compaction_blocked(
+            response, ["af1:chunk:restricted"], stream=stream, revoked=revoked
+        )
+
+    failure = 'event: error\ndata: {"error":"Forbidden"}\n\n'
+    interrupted = 'event: hit\ndata: {"_id":"af1:chunk:restricted"}\n\n' + failure
+    check(403, '{"code":"Forbidden"}')
+    check(200, interrupted, stream=True)
+    for invalid in (
+        interrupted[:-1],
+        interrupted.replace("af1:chunk:restricted", "af1:chunk:other"),
+        interrupted.replace(failure, "") + interrupted,
+    ):
+        with pytest.raises(AssertionError):
+            check(200, invalid, stream=True)
+    for leaked in (
+        "event: context_management",
+        "event: generation",
+        "event: done",
+        "event: hit",
+        'data: {"_id":"af1:chunk:restricted"}',
+        failure,
+    ):
+        with pytest.raises(AssertionError):
+            check(200, interrupted + leaked, stream=True)
+    for invalid in ('{"error":"Forbidden","detail":"secret"}', '{"error":"Busy"}'):
+        with pytest.raises(AssertionError):
+            check(
+                200, interrupted.replace('{"error":"Forbidden"}', invalid), stream=True
+            )
+    with pytest.raises(AssertionError):
+        check(200, interrupted, stream=True, revoked=False)
+    with pytest.raises(AssertionError):
+        check(503, "unavailable")
+    for private in (
+        "restricted summary fact",
+        "restricted final answer",
+        "af1:chunk:restricted",
+        '"graph_results"',
+        '"_highlights"',
+        '"profile"',
+        '"_embeddings"',
+        '"buckets"',
+        '"total"',
+        "event: error",
+    ):
+        with pytest.raises(AssertionError):
+            check(403, private)
+
+
+def _check_compacted_vector_roles(api, embedder, reranker, ranking, request):
+    from test_context_sources import EchoGenerator
+
+    # QuePaxa writes and reads enter different data voters. Run this only
+    # after all three shards have finished producing their remote artifacts.
+    ingress = _retrieval_ingress(api)
+    _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    reader = "summary_reader"
+    _create_user(
+        ingress, reader, [("vector_inputs", "read"), ("vector_outputs", "read")]
+    )
+    owner = f"/auth/v1/users/{reader}"
+    token = ingress.post(f"{owner}/api-keys", {"name": "summary"})
+    role = "role:summary-input"
+    ingress.post(f"{owner}/roles", {"role": role})
+    policy = f"/auth/v1/subjects/{role}/row-filters/vector_inputs"
+    query = {
+        key: ranking[key]
+        for key in ("semantic_search", "indexes", "full_text_search", "reranker")
+    }
+    query["limit"] = 5
+
+    def ready():
+        response = ingress.request_raw(
+            "POST", "/tables/vector_outputs/query", json=query, timeout=15
+        )
+        if _setup_unavailable(response):
+            return None
+        assert response.status_code == 200, response.status_code
+        hits = response.json()["responses"][0]["hits"]["hits"]
+        if any("semantic" in hit.get("_index_scores", {}) for hit in hits):
+            return [hit["_id"] for hit in hits]
+        return None
+
+    ids = _wait_until(ready, timeout=30)
+    assert ids, "semantic projection not ready at the retrieval ingress"
+    generator = EchoGenerator()
+    original = embedder.before_reply
+
+    def retrieve(probe, **kwargs):
+        # A distinct search string makes an unexpected provider call
+        # observable even if the admitted request warmed the query cache.
+        text = f"protected summary {probe}"
+        embeddings = []
+        embedder.before_reply = lambda inputs: embeddings.extend(
+            item for item in inputs if item == text
+        )
+        before = reranker.requests_received
+        response = _check_compacted_answer(
+            ingress,
+            generator,
+            token,
+            {**query, "table": "vector_outputs", "semantic_search": text},
+            ids,
+            **kwargs,
+        )
+        if kwargs.get("denied"):
+            assert not embeddings and reranker.requests_received == before
+        else:
+            assert embeddings and reranker.requests_received > before
+        return response
+
+    def restrict():
+        ingress.put(policy, {"term": {"org": "unavailable"}})
+
+    def replace_and_restore():
+        restrict()
+        ingress.delete(policy)
+
+    try:
+        retrieve("allowed")
+        # Replacing the grant before the summarizer answers cannot permit
+        # a model handoff under a different authorization revision.
+        replaced = retrieve("regranted", revoke=replace_and_restore)
+        withdrawn = retrieve("withdrawn", stream=True, revoke=restrict)
+        public = requests.get(
+            ingress.url + "/tables/vector_outputs/documents/generated?fields=body",
+            headers={"Authorization": f"Bearer {token['encoded']}"},
+            timeout=15,
+        )
+        assert public.status_code == 200 and public.json()["body"] == "public owner"
+        denied = retrieve("blocked", denied=403)
+        ingress.delete(policy)
+        retrieve("restored", stream=True)
+        _record_revocation(request, "summary", replaced, withdrawn, denied)
+    finally:
+        embedder.before_reply = original
+        generator.stop()
+
+
+def _check_embedding_role_revocation(
+    api, embedder, reranker, path, query, markers, request
+):
+    # Issue the key before role membership. The source policy changes while
+    # embedding, with the key, direct grants and output owner left intact.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    owner = "/auth/v1/users/vector_reader"
+    token = api.post(f"{owner}/api-keys", {"name": "embedding-role"})
+    bearer = {"Authorization": f"Bearer {token['encoded']}"}
+    role = "role:vector-source"
+    policy = f"/auth/v1/subjects/{role}/row-filters/vector_inputs"
+    api.post(f"{owner}/roles", {"role": role})
+    before = reranker.requests_received
+    calls = []
+
+    def restrict_source(inputs):
+        # Ignore enrichment work sharing the same model endpoint.
+        if query["semantic_search"] in inputs:
+            api.put(policy, {"term": {"org": "unavailable"}})
+            calls.append("restricted")
+        elif retry["semantic_search"] in inputs:
+            calls.append("unexpected retry")
+
+    def denied(payload, **credentials):
+        response = requests.post(
+            api.url + path, json=payload, timeout=30, **credentials
+        )
+        _assert_query_withheld(response, markers)
+        assert reranker.requests_received == before
+        return response
+
+    retry = {**query, "semantic_search": "uncached vector role retry"}
+    embedder.before_reply = restrict_source
+    try:
+        restricted = denied(query, headers=bearer)
+        assert calls == ["restricted"]
+        public = requests.get(
+            api.url + "/tables/vector_outputs/documents/generated?fields=body",
+            headers=bearer,
+            timeout=15,
+        )
+        assert public.status_code == 200, public.text
+        assert public.json()["body"] == "public owner"
+        key_retry = denied(retry, headers=bearer)
+        owner_retry = denied(retry, auth=("vector_reader", "vector_reader"))
+        assert calls == ["restricted"]
+    finally:
+        embedder.before_reply = None
+    api.delete(policy)
+    restored = requests.post(api.url + path, headers=bearer, json=query, timeout=30)
+    assert restored.status_code == 200, restored.text
+    fresh = restored.json()["responses"][0]
+    assert fresh["profile"]["reranker"]["documents_reranked"] > 0, fresh
+    assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+    _record_revocation(request, "embedding-role", restricted, key_retry, owner_retry)
+    fresh, withdrawn, rejected = _withdraw_embedding_key(
+        api, embedder, reranker, path, query, "vector_reader", token, markers
+    )
+    assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+    _record_revocation(request, "embedding-key", withdrawn, rejected)
+
+
+def _withdraw_embedding_key(
+    api, embedder, reranker, path, query, reader, token, markers
+):
+    # Leave both the source and output grants intact. Withdrawing just this
+    # credential during query embedding must prevent the reranker from seeing
+    # candidates. Use distinct input on retry so a cache hit cannot hide work.
+    before = reranker.requests_received
+    pending = {**query, "semantic_search": "protected vector key probe"}
+    retry = {**query, "semantic_search": "uncached vector key retry"}
+    bearer = {"Authorization": f"Bearer {token['encoded']}"}
+    changed = Future()
+    calls = []
+
+    def withdraw_key(inputs):
+        if pending["semantic_search"] in inputs:
+            calls.append("withdrawn")
+            try:
+                response = api.request_raw(
+                    "DELETE",
+                    f"/auth/v1/users/{reader}/api-keys/{token['key_id']}",
+                    timeout=60,
+                )
+                assert response.status_code == 204, response.text
+            except Exception as exc:
+                changed.set_exception(exc)
+            else:
+                changed.set_result(None)
+        elif retry["semantic_search"] in inputs:
+            calls.append("unexpected retry")
+
+    embedder.before_reply = withdraw_key
+    denials = []
+    try:
+        for payload, statuses in ((pending, (401, 403)), (retry, (401,))):
+            blocked = requests.post(
+                api.url + path, json=payload, headers=bearer, timeout=60
+            )
+            assert changed.done(), blocked.text
+            changed.result()
+            _assert_query_withheld(blocked, markers, statuses)
+            denials.append(blocked)
+            assert reranker.requests_received == before
+        assert calls == ["withdrawn"]
+    finally:
+        embedder.before_reply = None
+    allowed = requests.post(
+        api.url + path, auth=(reader, reader), json=pending, timeout=30
+    )
+    assert allowed.status_code == 200, allowed.text
+    fresh = allowed.json()["responses"][0]
+    assert fresh["profile"]["reranker"]["documents_reranked"] > 0, fresh
+    assert reranker.requests_received > before
+    return fresh, *denials
 
 
 def _check_rerank_key_revocation(api, server, path, query, reader, markers):
@@ -2461,30 +2938,23 @@ def _check_rerank_key_revocation(api, server, path, query, reader, markers):
         blocked = requests.post(api.url + path, headers=bearer, json=query, timeout=30)
     finally:
         server.before_reply = None
-    assert revoked.is_set(), blocked.text
-    assert blocked.status_code in (401, 403), blocked.text
+    assert revoked.is_set(), blocked.status_code
+    _assert_query_withheld(blocked, markers, (401, 403))
     before = server.requests_received
     retry = requests.post(api.url + path, headers=bearer, json=query, timeout=30)
-    assert retry.status_code == 401, retry.text
+    _assert_query_withheld(retry, markers, (401,))
     assert server.requests_received == before
-    for response in (blocked, retry):
-        for marker in (
-            '"hits"',
-            '"graph_results"',
-            '"_highlights"',
-            '"profile"',
-            *markers,
-        ):
-            assert marker not in response.text, response.text
     _as(api, reader, reader)
     fresh = api.post(path, query)["responses"][0]
     assert fresh["profile"]["reranker"]["documents_reranked"] > 0, fresh
-    return fresh
+    assert server.requests_received > before
+    return fresh, blocked, retry
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@_projection_backends
+@_projection_cases()
 def test_artifact_vector_search_requires_source_access(
+    request,
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811 - imported pytest fixture
     progressive_openai_embedder,
@@ -2603,6 +3073,20 @@ def test_artifact_vector_search_requires_source_access(
             "sync_level": "enrichments",
         },
     )
+    # The very first publication must carry the source image needed by
+    # the matching row filter below, before any reader warms the indexes.
+    output_id = api.get("/tables/vector_outputs")["table_id"]
+    owner_url = _artifact_owner_url(api, output_id, "generated")
+    publication = _wait_until(
+        lambda: _artifact_publication_manifest(owner_url, "generated", "brief"),
+        timeout=30,
+    )
+    assert publication, "first vector brief lacks a bound input manifest"
+    assert any(
+        row["key"] == "source" and row.get("row_digest", "").startswith("sha256:")
+        for row in publication["inputs"]
+    ), ("missing first-publication source row digest", publication["format"])
+
     query_path = "/tables/vector_outputs/query"
     search = {
         "embeddings": {"semantic": [1.0, 0.0, 0.0]},
@@ -2671,22 +3155,36 @@ def test_artifact_vector_search_requires_source_access(
         **ranked({"group_by": {"level": "source", "matches": {"fields": ["text"]}}}),
         "reranker": {**reranked["reranker"], "field": "_artifacts.brief.statement"},
     }
+    grouped_embedding = ranked(
+        {
+            "group_by": {
+                "level": "source",
+                "matches": {"fields": ["text", "_embeddings.dense"]},
+            }
+        }
+    )
+    grouped = {
+        **grouped_embedding,
+        "reranker": {**reranked["reranker"], "field": "text"},
+        "profile": True,
+    }
     nested = (
         parent_rerank,
         {**ordinary, "highlight": {"fields": ["_artifacts.brief.statement"]}},
         ranked({"ancestors": {"source": {"fields": ["body", "_chunks.chunks"]}}}),
         ranked({"ancestors": {"unit": {"fields": ["text", "_artifacts.brief"]}}}),
-        ranked(
-            {
-                "group_by": {
-                    "level": "source",
-                    "matches": {"fields": ["text", "_embeddings.dense"]},
-                }
-            }
-        ),
+        grouped_embedding,
+        grouped,
     )
 
     vector_observations = {}
+
+    def has_generated_parent(hits):
+        return any(
+            (hit.get("hierarchy", {}).get("parent_doc_key") or hit["_id"])
+            == "generated"
+            for hit in hits["hits"]
+        )
 
     def vector_ready(query):
         response = api.request_raw("POST", query_path, json=query)
@@ -2696,13 +3194,48 @@ def test_artifact_vector_search_requires_source_access(
             return None
         assert response.status_code == 200, response.text
         hits = response.json()["responses"][0]["hits"]
-        if any(
-            (hit.get("hierarchy", {}).get("parent_doc_key") or hit["_id"])
-            == "generated"
-            for hit in hits["hits"]
-        ):
-            return hits
-        return None
+        return hits if has_generated_parent(hits) else None
+
+    seed_path = (
+        "/tables/vector_outputs/documents/generated?fields=body,"
+        "_chunks.chunks,_artifacts.dense,_artifacts.terms&artifact_view=seed"
+    )
+
+    def published_ids(seed):
+        chunks = seed.get("_chunks", {}).get("chunks", [])
+        if not chunks:
+            return None
+        chunk_ids = sorted(chunk["_chunk_id"] for chunk in chunks)
+        assert len(chunk_ids) == len(set(chunk_ids)) <= search["limit"]
+        for name in ("dense", "terms"):
+            values = seed.get("_artifacts", {}).get(name, {}).get("value", [])
+            if sorted(value["chunk_id"] for value in values) != chunk_ids:
+                return None
+        parent = _artifact_identity("generated", "chunks")
+        return sorted(f"af1:chunk:{parent}:{chunk_id}" for chunk_id in chunk_ids)
+
+    def complete_ranking():
+        # Index publication can surface the first chunk while the rest of
+        # this document is still being embedded. Establish the expected IDs
+        # independently from the seed before taking an exact count baseline.
+        hits = vector_ready(search)
+        if not hits:
+            return None
+        response = api.request_raw("GET", seed_path)
+        if _setup_unavailable(response):
+            return None
+        assert response.status_code == 200, response.status_code
+        expected = published_ids(response.json())
+        actual = sorted(hit["_id"] for hit in hits["hits"])
+        assert len(set(actual)) == len(actual)
+        if expected:
+            assert set(actual) <= set(expected)
+        if not expected or actual != expected:
+            vector_observations["indexed"] = len(actual)
+            vector_observations["published"] = len(expected or ())
+            return None
+        assert hits["total"] == {"relation": "exact", "value": len(expected)}
+        return hits
 
     def assert_projections(*, allowed):
         # The bound brief has row evidence. Its chunks and vectors have no
@@ -2717,10 +3250,9 @@ def test_artifact_vector_search_requires_source_access(
             "_embeddings": {"public_dense": combined["_embeddings"]["public_dense"]},
         }
         # Seed export includes the actual per-chunk vectors.
-        seed = api.get(
-            path + "_chunks.chunks,_artifacts.dense,_artifacts.terms&artifact_view=seed"
-        )
+        seed = api.get(seed_path)
         if allowed:
+            assert published_ids(seed)
             assert "Protected vector input" in json.dumps(seed["_chunks"]), seed
             assert seed["_artifacts"]["dense"]["value"][0]["vector"], seed
             terms = seed["_artifacts"]["terms"]["value"][0]
@@ -2742,12 +3274,39 @@ def test_artifact_vector_search_requires_source_access(
             if not allowed:
                 assert named == {"body": "public owner"}, named
 
-    def assert_search_denied():
-        # The same caller can rerank the public parent using the same
-        # provider and grouped request. Only the input selector changes.
+    def assert_search_denied(*, cold=False):
+        # Registration and a point lookup can both precede distributed
+        # index readiness. Only the first public control may wait, and
+        # only before the reranker has received a request.
+        phase = "cold" if cold else "warm"
+        can_wait = cold and isinstance(api, _QuePaxaArtifactApi)
+        pending = {}
         before = inference_reranker_server.requests_received
         public_parent = {**parent_rerank, "reranker": reranked["reranker"]}
-        assert vector_ready(public_parent)
+
+        def require_parent(response, label):
+            code = response.status_code
+            assert code == 200, (phase, label, code, pending)
+            hits = response.json()["responses"][0]["hits"]
+            if not has_generated_parent(hits):
+                pytest.fail(
+                    f"{phase} {label} missing generated parent: "
+                    f"hits={len(hits['hits'])}, pending={pending}"
+                )
+
+        def public_ready():
+            response = api.request_raw("POST", query_path, json=public_parent)
+            if can_wait and (reason := _setup_unavailable(response)):
+                pending[reason] = pending.get(reason, 0) + 1
+                assert inference_reranker_server.requests_received == before, pending
+                return False
+            require_parent(response, "public rerank")
+            return True
+
+        if can_wait:
+            assert _wait_until(public_ready, timeout=30), ("cold rerank", pending)
+        else:
+            public_ready()
         assert inference_reranker_server.requests_received > before
         before = inference_reranker_server.requests_received
         assert_projections(allowed=False)
@@ -2767,7 +3326,9 @@ def test_artifact_vector_search_requires_source_access(
             },
             "limit": 10,
         }
-        assert vector_ready(ordinary), api.post(query_path, ordinary)
+        require_parent(
+            api.request_raw("POST", query_path, json=ordinary), "public ancestors"
+        )
         for query in (
             search,
             semantic,
@@ -2782,18 +3343,13 @@ def test_artifact_vector_search_requires_source_access(
             *({**q, "count": True} for q in sparse_queries),
         ):
             response = api.request_raw("POST", query_path, json=query)
-            assert response.status_code == 403, (query, response.text)
-            assert '"generated"' not in response.text
-            assert "Protected vector input" not in response.text
-            assert '"hits"' not in response.text
-            assert '"aggregations"' not in response.text
-            assert '"buckets"' not in response.text
+            _assert_query_withheld(response, ('"generated"', "Protected vector input"))
 
         assert inference_reranker_server.requests_received == before
 
     def assert_search_allowed():
         vector_observations.clear()
-        vector_hits = _wait_until(lambda: vector_ready(search), timeout=30)
+        vector_hits = _wait_until(complete_ranking, timeout=30)
         assert vector_hits, (
             vector_observations,
             _projection_status(api, "vector_outputs", "semantic"),
@@ -2859,6 +3415,9 @@ def test_artifact_vector_search_requires_source_access(
         count_hits = counted["responses"][0]["hits"]
         current = vector_ready(search)
         assert current, counted
+        assert sorted(hit["_id"] for hit in current["hits"]) == sorted(
+            hit["_id"] for hit in vector_hits["hits"]
+        )
         assert count_hits["total"] == current["total"], (counted, current)
         assert count_hits["total"] == vector_hits["total"], (
             counted,
@@ -2873,73 +3432,148 @@ def test_artifact_vector_search_requires_source_access(
         _as(api, reader, reader)
         assert_search_denied()
 
+    # The owner warmed all indexes with an unrestricted credential. Restrict
+    # just this key on the upstream table, leaving the output table public
+    # to it. Neither cached owner admission nor a public candidate may grant
+    # access to the derived chunks, seed export, reranker or aggregate counts.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    keys = "/auth/v1/users/vector_reader/api-keys"
+    scoped = api.post(
+        keys,
+        {
+            "name": "restricted-vector-input",
+            "row_filter": {"vector_inputs": {"term": {"org": "public"}}},
+        },
+    )
+    try:
+        api.s.headers["Authorization"] = f"Bearer {scoped['encoded']}"
+        assert_search_denied()
+        brief = (
+            "/tables/vector_outputs/documents/generated?fields=body,_artifacts.brief"
+        )
+        assert api.get(brief) == {"body": "public owner"}
+        _as(api, "vector_reader", "vector_reader")
+        assert_projections(allowed=True)
+        assert vector_ready(search)
+    finally:
+        _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        api.delete(f"{keys}/{scoped['key_id']}")
+
     filter_path = "/auth/v1/users/vector_reader/row-filters/vector_inputs"
     # Use distinct query text to force a provider call even with a warm
     # embedding cache. A grant revision during query embedding must cut off
     # the next model before it sees any protected candidate or parent.
-    fresh = _check_model_revision(
+    embedding_query = {
+        **semantic,
+        "semantic_search": "protected vector revision probe",
+        "full_text_search": reranked["full_text_search"],
+        "aggregations": facets,
+        "reranker": reranked["reranker"],
+        "profile": True,
+    }
+    markers = (
+        "Protected vector input",
+        generated_marker,
+        '"generated"',
+    )
+    _check_embedding_role_revocation(
+        api,
+        progressive_openai_embedder,
+        inference_reranker_server,
+        query_path,
+        {**embedding_query, "semantic_search": "protected vector role probe"},
+        markers,
+        request,
+    )
+    fresh, blocked = _check_model_revision(
         api,
         progressive_openai_embedder,
         query_path,
-        {
-            **semantic,
-            "semantic_search": "protected vector revision probe",
-            "full_text_search": reranked["full_text_search"],
-            "aggregations": facets,
-            "reranker": reranked["reranker"],
-            "profile": True,
-        },
+        embedding_query,
         "vector_reader",
         filter_path,
-        (
-            "Protected vector input",
-            generated_marker,
-            '"generated"',
-            '"aggregations"',
-            '"buckets"',
-            '"profile"',
-        ),
+        markers,
         downstream_reranker=inference_reranker_server,
     )
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+    _record_revocation(request, "embedding-regrant", blocked)
 
-    fresh = _check_model_revision(
+    fresh, blocked = _check_model_revision(
         api,
         inference_reranker_server,
         query_path,
         reranked,
         "vector_reader",
         filter_path,
-        ("Protected vector input", '"generated"', '"aggregations"', '"buckets"'),
+        markers,
     )
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+    _record_revocation(request, "sparse-regrant", blocked)
 
-    fresh = _check_rerank_key_revocation(
+    # The index, parent and reranker text are public. Only the nested
+    # embedding selector binds this page to the remote source grant.
+    fresh, blocked = _check_model_revision(
+        api,
+        inference_reranker_server,
+        query_path,
+        grouped,
+        "vector_reader",
+        filter_path,
+        (*markers, '"hierarchy"', '"matches"', "public passage"),
+    )
+    hits = fresh["hits"]["hits"]
+    assert [hit["_id"] for hit in hits] == ["generated"], fresh
+    matches = hits[0]["hierarchy"]["matches"]
+    assert [match["_source"]["text"] for match in matches] == ["public passage"], fresh
+    _record_revocation(request, "nested-embedding", blocked)
+
+    fresh, blocked, retry = _check_rerank_key_revocation(
         api,
         inference_reranker_server,
         query_path,
         reranked,
         "vector_reader",
-        ("Protected vector input", '"generated"', '"aggregations"', '"buckets"'),
+        markers,
     )
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+    _record_revocation(request, "sparse-key", blocked, retry)
+
+    if (
+        isinstance(api, _EncryptedArtifactApi)
+        and num_shards == NUM_SHARDS
+        and not populated
+    ):
+        _check_compacted_vector_roles(
+            api,
+            progressive_openai_embedder,
+            inference_reranker_server,
+            embedding_query,
+            request,
+        )
 
     # A source filter that still admits the input row permits point projection
     # but must deny index-wide queries, including counts, on the warm index.
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.put(filter_path, {"term": {"org": "private"}})
+
+    def matching_brief():
+        response = api.request_raw(
+            "GET", "/tables/vector_outputs/documents/generated?fields=_artifacts.brief"
+        )
+        if _setup_unavailable(response):
+            return None
+        assert response.status_code == 200, response.status_code
+        return _statement_from_row(response.json(), "brief")
+
     for restart in (False, True):
         if restart:
             _restart_artifact_cluster(api)
         _as(api, "vector_reader", "vector_reader")
-        assert _wait_until(
-            lambda: (
-                "Protected vector input"
-                in (_statement(api, "vector_outputs", "generated", "brief") or "")
-            ),
-            timeout=30,
-        ), api._server.debug_logs()
-        assert_search_denied()
+        statement = _wait_until(matching_brief, timeout=30)
+        assert statement, ("cold" if restart else "warm", api._server.debug_logs())
+        assert statement.startswith(generated_marker)
+        assert "Protected vector input" in statement
+        assert_search_denied(cold=restart)
 
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     removed = api.request_raw("DELETE", filter_path)
@@ -2948,9 +3582,147 @@ def test_artifact_vector_search_requires_source_access(
     assert_search_allowed()
 
 
+def _statement_recipient(cluster, prefer_remote_from):
+    # QuePaxa's committed work assignment determines who generates the
+    # artifact. The API listener and metadata placement order do not.
+    snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+    ranges = [
+        row
+        for row in snapshot["ranges"]
+        if int(row["table_id"]) == cluster.table_ids["people"]
+    ]
+    assert ranges
+    with requests.Session() as session:
+        for row in ranges:
+            group = int(row["group_id"])
+            owner = cluster.wait_for_group_work_owner(
+                session, "people", group, snapshot=snapshot
+            )
+            if owner != prefer_remote_from:
+                break
+        identity, _ = cluster.group_work_assignment(
+            session, "people", group, snapshot, owner
+        )
+
+    def worker_generation():
+        with requests.Session() as probe:
+            current, generation = cluster.group_work_assignment(
+                probe, "people", group, snapshot, owner
+            )
+        # Activation of context work may advance the generation on this
+        # same worker. Pin its generation across the actual withdrawal.
+        unchanged = current == identity
+        assert unchanged, "statement recipient changed"
+        return generation
+
+    prefix = (row["start_key"] or "0000") + "-person:"
+    assert row["end_key"] is None or prefix + "withdrawn" < row["end_key"]
+    return owner, prefix, worker_generation
+
+
+def _statement_on_listeners(listeners, key, language, expected, denied):
+    # One deadline per language, including followers. A listener that serves
+    # the row but cannot prove the artifact must never satisfy this check.
+    pending = dict(enumerate(listeners))
+    artifact = f"org_{language}"
+    path = f"/tables/people/documents/{key}?fields=_artifacts.{artifact}&consistency=read_index"
+
+    def ready():
+        for voter, listener in list(pending.items()):
+            response = listener.request_raw(
+                "GET", path, timeout=10, allow_redirects=False
+            )
+            if _setup_unavailable(response) == "storage_read_temporarily_unavailable":
+                continue
+            assert response.status_code == 200, (language, voter, response.status_code)
+            row = response.json()
+            if artifact not in row.get("_artifacts", {}):
+                continue
+            value = _statement_from_row(row, artifact)
+            permitted = (
+                isinstance(value, str)
+                and expected in value
+                and denied not in value
+                and "Beta" not in value
+            )
+            assert permitted, (language, voter)
+            del pending[voter]
+        return not pending
+
+    return ready, pending
+
+
+def _check_statement_key_withdrawal(
+    api, issuer, key, worker, recipient, generator, listeners
+):
+    # The same source remains readable as the writer. Only the credential
+    # sealed into both statements is revoked.
+    source = "/tables/orgs/documents/org:alpha:silver"
+    bearer = {"Authorization": f"Bearer {key['encoded']}"}
+    allowed = issuer.request_raw("GET", source, headers=bearer, timeout=10)
+    assert allowed.status_code == 200 and allowed.json()["title"] == "Alpha Silver"
+    issuer.delete(f"/auth/v1/users/writer/api-keys/{key['key_id']}")
+    revoked = issuer.request_raw("GET", source, headers=bearer, timeout=10)
+    assert revoked.status_code == 401
+    writer = issuer.request_raw(
+        "GET",
+        source,
+        headers={"Authorization": _basic_auth("writer", "writer")},
+        timeout=10,
+    )
+    assert writer.status_code == 200 and writer.json()["title"] == "Alpha Silver"
+
+    # Require a new, explicit refusal from each producer on this worker.
+    # Only this fresh row has this key length. A missing worker or an
+    # unrelated failure cannot satisfy the check by timing out.
+    log = api._server.data_log_paths[worker]
+    offset = log.stat().st_size
+    required = {
+        (
+            f"context source capture deferred artifact=org_{language} "
+            f"doc_key_bytes={len(recipient.encode())}: StoredDestinationAuthorizationRevoked"
+        ).encode()
+        for language in ("sql", "cypher")
+    }
+    api.batch_write(
+        "people",
+        {"inserts": {recipient: {"body": recipient}}, "sync_level": "write"},
+    )
+
+    observed = set()
+
+    def both_refused():
+        api._server.assert_processes_alive()
+        assert not generator.errors
+        assert generator.calls_for(recipient) == 0
+        with log.open("rb") as stream:
+            stream.seek(offset)
+            for line in stream:
+                for refusal in required:
+                    if line.rstrip().endswith(refusal):
+                        observed.add(refusal)
+        return observed == required
+
+    assert _wait_until(both_refused, timeout=15), required - observed
+    for voter, listener in enumerate(listeners):
+        response = listener.request_raw(
+            "GET",
+            f"/tables/people/documents/{recipient}?fields=body,_artifacts&consistency=read_index",
+            timeout=10,
+            allow_redirects=False,
+        )
+        assert response.status_code == 200, (voter, response.status_code)
+        row = response.json()
+        assert row["body"] == recipient, voter
+        assert not row.get("_artifacts"), voter
+    assert generator.calls_for(recipient) == 0 and not generator.errors
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("shards", [1, NUM_SHARDS])
+@_replicated_artifact_backends
 def test_statement_producer_uses_current_owner_and_api_key_filters(
+    request,
     shards,
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811
@@ -2958,7 +3730,7 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     for table in ("orgs", "people"):
-        api.create_table(table, {"num_shards": shards})
+        _ProjectionTable(api, table, shards, populated=False)
     api.batch_write(
         "orgs",
         {
@@ -2978,34 +3750,62 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
         "/graphs/org_graph",
         {"labels": [{"name": "Org", "table": "orgs"}], "relationships": []},
     )
+    issuer = api
+    prefix = "person:"
+    if isinstance(api, _QuePaxaArtifactApi):
+        cluster = api._server
+        worker, prefix, worker_generation = _statement_recipient(cluster, 0)
+        # Prefer the normal gateway. If it owns every range, issue from
+        # another listener instead of disturbing the cluster to force a move.
+        issuer_index = 0 if worker != 0 else 1
+        if issuer_index != 0:
+            issuer = AuthApi(cluster.data_api_urls[issuer_index], cluster)
+            request.addfinalizer(issuer.s.close)
+            _as(issuer, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        assert issuer.url != cluster.data_api_urls[worker]
     _create_user(
-        api,
+        issuer,
         "writer",
         [("people", "admin"), ("orgs", "read"), ("org_graph", "read", "graph")],
     )
     policy = "/auth/v1/users/writer/row-filters/orgs"
-    api.put(policy, {"term": {"tier": "gold"}})
-    key = api.post(
+    issuer.put(policy, {"term": {"tier": "gold"}})
+    key = issuer.post(
         "/auth/v1/users/writer/api-keys",
         {
             "name": "statement-reader",
             "row_filter": {"orgs": {"term": {"org": "alpha"}}},
         },
     )
-    api.s.headers["Authorization"] = f"Bearer {key['encoded']}"
+    issuer.s.headers["Authorization"] = f"Bearer {key['encoded']}"
     statements = {
         "sql": {"statement": "SELECT _id FROM orgs ORDER BY _id"},
         "cypher": {"graph": "org_graph", "query": "MATCH (o:Org) RETURN o"},
     }
     for language, statement in statements.items():
         source = {"query": {"table": "orgs", language: statement}, "fields": ["title"]}
-        registered = api.put(
+        registered = issuer.put(
             f"/tables/people/artifacts/org_{language}/enrichment",
             _enrichment(echo_generator, {"orgs": source}),
         )
         assert registered["context_sources"]["orgs"]["reason"] == language
 
-    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    _as(issuer, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    if isinstance(api, _QuePaxaArtifactApi):
+        remote = AuthApi(cluster.data_api_urls[worker], cluster)
+        with remote.s:
+            _as(remote, "admin", AUTH_BOOTSTRAP_PASSWORD)
+            absent = remote.request_raw("GET", "/auth/v1/users/writer", timeout=10)
+        assert absent.status_code == 404
+
+    listeners = [api]
+    if isinstance(api, _QuePaxaArtifactApi):
+        assert len(cluster.data_api_urls) == len(set(cluster.data_api_urls)) == 3
+        for url in cluster.data_api_urls[1:]:
+            listener = AuthApi(url, cluster)
+            request.addfinalizer(listener.s.close)
+            _as(listener, "admin", AUTH_BOOTSTRAP_PASSWORD)
+            listeners.append(listener)
 
     def check(key, expected, denied):
         start = len(echo_generator.inputs)
@@ -3014,18 +3814,71 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
             {"inserts": {key: {"body": key}}, "sync_level": "enrichments"},
         )
         for language in statements:
-            assert _wait_until(
-                _statement_containing(api, "people", key, f"org_{language}", expected),
-                timeout=60,
-            ), api._server.debug_logs()
+            if isinstance(api, _QuePaxaArtifactApi):
+                ready, pending = _statement_on_listeners(
+                    listeners, key, language, expected, denied
+                )
+            else:
+                ready = _statement_containing(
+                    api, "people", key, f"org_{language}", expected
+                )
+                pending = {0: api}
+            if _wait_until(ready, timeout=60):
+                continue
+            # Summarize the read and generation stage without including source data.
+            observed = {}
+            listener = next(iter(pending.values()))
+            for name in statements:
+                row = listener.request_raw(
+                    "GET",
+                    f"/tables/people/documents/{key}?fields=_artifacts.org_{name}",
+                    timeout=10,
+                )
+                value = (
+                    _statement_from_row(row.json(), f"org_{name}")
+                    if row.status_code == 200
+                    else None
+                )
+                observed[name] = (
+                    row.status_code,
+                    value is not None,
+                    expected in (value or ""),
+                )
+            invoked = echo_generator.calls_for(key)
+            prompts = echo_generator.inputs[start:]
+            matched = sum(expected in item for item in prompts)
+            forbidden = sum(denied in item or "Beta" in item for item in prompts)
+            workers = []
+            if isinstance(api, _QuePaxaArtifactApi):
+                worker_generation()
+                workers = [
+                    _worker_error_counts(path) for path in cluster.data_log_paths
+                ]
+            pytest.fail(
+                f"statement publication {language} timed out, pending listeners={sorted(pending)}, {observed=}, "
+                f"{invoked=}, {matched=}, {forbidden=}, {workers=}"
+            )
         for prompt in echo_generator.inputs[start:]:
             assert denied not in prompt and "Beta" not in prompt
         assert not echo_generator.errors
 
-    check("person:1", "Alpha Gold", "Alpha Silver")
-    api.put(policy, {"term": {"tier": "silver"}})
-    api._server.restart()
-    check("person:2", "Alpha Silver", "Alpha Gold")
+    check(prefix + "1", "Alpha Gold", "Alpha Silver")
+    if isinstance(api, _QuePaxaArtifactApi):
+        worker_generation()
+    issuer.put(policy, {"term": {"tier": "silver"}})
+    _restart_artifact_cluster(api)
+    if isinstance(api, _QuePaxaArtifactApi):
+        worker, prefix, worker_generation = _statement_recipient(cluster, issuer_index)
+    check(prefix + "2", "Alpha Silver", "Alpha Gold")
+    if isinstance(api, _QuePaxaArtifactApi):
+        generation = worker_generation()
+        _check_statement_key_withdrawal(
+            api, issuer, key, worker, prefix + "withdrawn", echo_generator, listeners
+        )
+        assert worker_generation() == generation
+        request.node.user_properties.append(
+            ("quepaxa_statement_grants", "remote-warm-current-cold-both-revoked")
+        )
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -3107,14 +3960,16 @@ def test_encrypted_write_during_producer_backfill(
     check()
 
 
+@pytest.mark.e2e_resource("antfly_process")
+@_replicated_artifact_backends
 def test_context_sources_honor_auth_and_row_policies(
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811 - imported pytest fixtures
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    api.create_table("orgs", {"num_shards": NUM_SHARDS})
-    api.create_table("people", {"num_shards": NUM_SHARDS})
+    _ProjectionTable(api, "orgs", NUM_SHARDS, populated=False)
+    _ProjectionTable(api, "people", NUM_SHARDS, populated=False)
     api.batch_write(
         "orgs",
         {
@@ -3183,30 +4038,6 @@ def test_context_sources_honor_auth_and_row_policies(
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     people_id = api.get("/tables/people")["table_id"]
     owner_url = _artifact_owner_url(api, people_id, "person:1")
-    warmup_key = "person:warmup"
-    assert _artifact_owner_url(api, people_id, warmup_key) == owner_url
-    # Activate row evidence on the same shard before creating the publication
-    # whose retained history the row-filtered writer needs to read.
-    for attempt in range(1, 9):
-        body = f"writer proof warmup {attempt}"
-        api.batch_write(
-            "people",
-            {
-                "inserts": {warmup_key: {"org": "acme", "body": body}},
-                "sync_level": "enrichments",
-            },
-        )
-        assert _wait_until(
-            lambda body=body: (
-                body in (_statement(api, "people", warmup_key, "brief") or "")
-            ),
-            timeout=30,
-        ), api._server.debug_logs()
-        if _artifact_row_manifest(owner_url, warmup_key, "brief") is not None:
-            break
-    else:
-        pytest.fail("row evidence was not activated on the people shard")
-
     api.batch_write(
         "people",
         {
@@ -3561,9 +4392,182 @@ def _check_manual_match(api, path, *, allowed, marker, target_table=None):
                 assert result["computed"] == [{"found": True}], result
 
 
+def _ranked_graph_source(api, generator):
+    """Generate one ranked note from a walk whose middle hop can be revoked."""
+    create_index_with_retry(
+        api,
+        "inputs",
+        "links",
+        {"type": "graph", "edge_types": [{"name": "cites"}]},
+    )
+    rows = {"end": {"org": "permitted", "title": "protected moon reference"}}
+    for start, target in (("start", "middle"), ("middle", "end")):
+        rows[start] = {
+            "org": "restricted" if start == "middle" else "permitted",
+            "_edges": {"links": {"cites": [{"target": target}]}},
+        }
+    api.batch_write("inputs", {"inserts": rows, "sync_level": "full_index"})
+    walk = {
+        "table": "inputs",
+        "graph_queries": {
+            "walk": {
+                "index": "links",
+                "traverse": {
+                    "start": {"keys": [{"$source": "/start"}]},
+                    "edge_types": ["cites"],
+                    "max_depth": 2,
+                },
+            }
+        },
+    }
+    ranking = {
+        "table": "notes",
+        "full_text_index": "lookup",
+        "full_text_search": {"field": "statement", "match": "moon"},
+        "limit": 1,
+    }
+
+    api.put(
+        "/tables/notes/artifacts/note/enrichment",
+        _enrichment(generator, {"reference": {"query": walk, "fields": ["title"]}}),
+    )
+    create_index_with_retry(
+        api,
+        "notes",
+        "lookup",
+        {
+            "type": "full_text",
+            "sources": [{"artifact": "note", "field": "statement"}],
+        },
+    )
+    api.batch_write(
+        "notes",
+        {
+            "inserts": {"note": {"body": "context", "start": "start"}},
+            "sync_level": "full_index",
+        },
+    )
+
+    def ready():
+        result = api.request_raw(
+            "POST",
+            "/tables/notes/query",
+            json={k: v for k, v in ranking.items() if k != "table"},
+        )
+        if result.status_code == 503:
+            return False
+        assert result.status_code == 200, result.text
+        return "protected moon reference" in result.text
+
+    assert _wait_until(ready, timeout=30)
+    return {"query": ranking, "fields": ["statement"]}
+
+
+def _check_ranked_graph_path(api, *, middle):
+    """Distinguish loss of the intermediate hop from loss of the ranking table."""
+    for key in ("start", "end"):
+        assert api.get(f"/tables/inputs/documents/{key}")["org"] == "permitted"
+    point = api.request_raw("GET", "/tables/inputs/documents/middle")
+    if middle:
+        assert point.status_code == 200 and point.json()["org"] == "restricted"
+    else:
+        assert point.status_code == 404, point.text
+    query = {
+        "graph_queries": {
+            "path": {
+                "index": "links",
+                "traverse": {
+                    "start": {"keys": ["start"]},
+                    "edge_types": ["cites"],
+                    "max_depth": 2,
+                },
+            }
+        },
+        "limit": 10,
+    }
+    result = api.post("/tables/inputs/query", query)["responses"][0]
+    nodes = result["graph_results"]["path"]["nodes"]
+    assert {node["key"] for node in nodes} == ({"middle", "end"} if middle else set())
+
+
+def _check_ranked_note(api, revoked):
+    """Read the generated ranking input directly under the same credential."""
+    base = "/tables/notes/documents/note"
+    row = api.request_raw("GET", base + "?fields=body,_artifacts.note")
+    report = api.request_raw("GET", base + "/artifacts/note/dependencies")
+    ranked = api.request_raw(
+        "POST",
+        "/tables/notes/query",
+        json={
+            "full_text_index": "lookup",
+            "full_text_search": {"field": "statement", "match": "moon"},
+            "highlight": {"fields": ["statement"]},
+            "limit": 1,
+        },
+    )
+    assert "row_digest" not in report.text and "evidence_ref" not in report.text
+    # Losing the briefs' other input cannot remove access to the note.
+    if revoked is None or revoked == "edge_inputs":
+        for response in (row, report, ranked):
+            assert response.status_code == 200
+        note = row.json()
+        assert note["body"] == "context"
+        assert "protected moon reference" in (_statement_from_row(note, "note") or "")
+        inputs = report.json()["versions"][-1]["inputs"]
+        assert {source["key"] for source in inputs} == {"middle", "end"}
+        _assert_artifact_highlight(ranked.json(), "note", "note", "moon")
+        return
+
+    if revoked == "notes":
+        assert row.status_code == 403
+        assert '"body"' not in row.text and '"_artifacts"' not in row.text
+    else:
+        # The graph source or only its middle hop is hidden. The ranking
+        # table remains readable but its generated statement must disappear.
+        assert row.status_code == 200
+        assert row.json() == {"body": "context"}
+    assert report.status_code == (404 if revoked == "middle" else 403)
+    assert "versions" not in report.text
+    assert "moon" not in row.text and "moon" not in report.text
+    _assert_query_withheld(ranked, ("moon", "af1:asset:"))
+
+
+def _check_ranked_graph_impact(api, output, keys, *, revoked=None):
+    """Check the note and each reverse edge from the graph to both briefs."""
+    _check_ranked_note(api, revoked)
+    # The ranked snapshot records the hit by its artifact ID.
+    ranked = "af1:asset:" + _artifact_identity("note", "note")
+    note = [("notes", "note", "note")]
+    briefs = sorted((output, key, "brief") for key in keys)
+    for source, key, expected in (
+        ("inputs", "middle", note),
+        ("inputs", "end", note),
+        ("notes", ranked, briefs),
+    ):
+        response = api.request_raw(
+            "POST", f"/tables/{source}/dependencies/impact", json={"key": key}
+        )
+        assert "evidence_ref" not in response.text and "row_digest" not in response.text
+        if source == revoked or key == revoked:
+            assert response.status_code == (403 if source == revoked else 404)
+            assert "dependents" not in response.text and "moon" not in response.text
+            continue
+        assert response.status_code == 200, response.text
+        impact = response.json()
+        assert impact["input"]["key"] == key
+        # Even the visible end row must not reveal a note produced via the
+        # hidden middle hop. Only the final briefs depend on edge_inputs.
+        complete = revoked is None or (source == "inputs" and revoked == "edge_inputs")
+        assert impact["complete"] is complete, impact
+        assert sorted(
+            (row["table"], row["key"], row["artifact"]) for row in impact["dependents"]
+        ) == (expected if complete else []), impact
+
+
 @pytest.mark.e2e_resource("antfly_process")
-@_projection_backends
+@_projection_cases(ranked_graph=True)
 def test_generated_graph_and_ranked_index_recheck_source_grants(
+    request,
     derived_artifact_auth_api,
     echo_generator,  # noqa: F811 - imported pytest fixture
     inference_reranker_server,
@@ -3571,6 +4575,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     inference_embedder,
     num_shards,
     populated,
+    ranked_graph,
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -3585,17 +4590,21 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             }
         },
     )
+    sources = {
+        "source": {
+            "document": {"table": "edge_inputs", "key_from": "/source"},
+            "fields": ["title"],
+        }
+    }
+    grants = [("edge_inputs", "read"), ("edge_outputs", "read")]
+    if ranked_graph:
+        for table in ("inputs", "notes"):
+            api.create_table(table, {"num_shards": num_shards})
+            grants.append((table, "read"))
+        sources["reference"] = _ranked_graph_source(api, echo_generator)
     api.put(
         "/tables/edge_outputs/artifacts/brief/enrichment",
-        _enrichment(
-            echo_generator,
-            {
-                "source": {
-                    "document": {"table": "edge_inputs", "key_from": "/source"},
-                    "fields": ["title"],
-                }
-            },
-        ),
+        _enrichment(echo_generator, sources),
     )
     output.create_index(
         "relations",
@@ -3653,7 +4662,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             {"type": "embeddings", "sparse": sparse, "sources": [{"artifact": index}]},
         )
     reader = "generated_reader"
-    _create_user(api, reader, [("edge_inputs", "read"), ("edge_outputs", "read")])
+    _create_user(api, reader, grants)
     keys = f"/auth/v1/users/{reader}/api-keys"
     inherited = api.post(keys, {"name": "inherit-source"})
     output_only = api.post(
@@ -3942,7 +4951,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         assert response.status_code == 200, response.text
         return response.json()["responses"][0]["hits"]["hits"]
 
-    def visible():
+    def visible(*, initial=False):
         _as(api, reader, reader)
         assert "classified comet" in str(api.get(path)["_artifacts"]["brief"])
         # Graph contributors publish asynchronously after the generator responds.
@@ -3963,9 +4972,16 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             assert rejected.status_code == 422, rejected.text
             assert '"fact"' not in rejected.text
         for projection in (manual_public, manual_generated, manual_all):
-            manual = api.post(query_path, projection)["responses"][0]["graph_results"][
-                "walk"
-            ]
+            if initial and projection is manual_public:
+                # The generated relations graph can be ready before the
+                # separate manual edge index has finished backfilling.
+                result = _public_graph_control(
+                    lambda: api.request_raw("POST", query_path, json=manual_public),
+                    initial=True,
+                ).json()
+            else:
+                result = api.post(query_path, projection)
+            manual = result["responses"][0]["graph_results"]["walk"]
             assert {node["key"] for node in manual["nodes"]} == {"fact"}, manual
             document = manual["nodes"][0]["document"]
             if projection is manual_public:
@@ -4068,8 +5084,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             fused,
         ):
             response = api.request_raw("POST", query_path, json=query)
-            assert response.status_code == 403, (query, response.text)
-            assert "classified" not in response.text and '"fact"' not in response.text
+            _assert_query_withheld(response, ("classified", '"fact"'))
         assert api.get(path)["body"] == "public document"
 
     # The two generated documents can publish on different shards.
@@ -4104,7 +5119,13 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
 
     await_statement("origin", "classified comet")
     await_statement("fact", "public")
-    visible()
+    if ranked_graph:
+        swap(api.s, api.url, "edge_outputs", "brief_search", "ranked-graph")
+        inherited_tables = {
+            "srv:" + str(api.get(f"/tables/{table}")["table_id"])
+            for table in ("inputs", "notes")
+        }
+    visible(initial=populated)
 
     # The same owner can alternate keys on a warm connection. A key
     # restricted to the output or one source row cannot read the corpus.
@@ -4114,6 +5135,103 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         _assert_artifact_highlight(result, "origin", "brief", "classified")
         walk = result["responses"][0]["graph_results"]["walk"]
         assert [node["key"] for node in walk["nodes"]] == ["fact"]
+
+    def check_ranked_chain(status, *, revoked=None):
+        api.s.headers["Authorization"] = f"Bearer {inherited['encoded']}"
+        anchor = api.get(path)
+        assert anchor["body"] == "public document"
+        assert api.get("/tables/edge_outputs/documents/fact?fields=body") == {
+            "body": "public target"
+        }
+        report = api.request_raw(
+            "GET", "/tables/edge_outputs/documents/origin/artifacts/brief/dependencies"
+        )
+        assert report.status_code == status, report.text
+        if status == 200:
+            assert "protected moon reference" in str(anchor["_artifacts"]["brief"])
+            assert inherited_tables <= set(
+                report.json()["versions"][-1]["inherited_source_table_ids"]
+            )
+        else:
+            assert "brief" not in anchor.get("_artifacts", {})
+            assert "versions" not in report.text and "moon" not in report.text
+        _check_ranked_graph_impact(
+            api, "edge_outputs", ("origin", "fact"), revoked=revoked
+        )
+        # The public manual edge still works. A generated edge, even when
+        # read independently of the ranked page, requires both upstream grants.
+        public = api.post(query_path, manual_public)["responses"][0]
+        assert [n["key"] for n in public["graph_results"]["walk"]["nodes"]] == ["fact"]
+        # Both briefs use the same ranked note. Only the title reached
+        # through the middle hop contributes "moon" to their statements.
+        title_search = {
+            **search,
+            "full_text_index": "live",
+            "full_text_search": {"field": "statement", "match": "moon"},
+        }
+        for query in (
+            graph,
+            {**search, "full_text_index": "live"},
+            {**ranked_walk, "full_text_index": "live"},
+            title_search,
+        ):
+            result = api.request_raw("POST", query_path, json=query)
+            if status != 200:
+                assert result.status_code == 403, result.text
+                for marker in (
+                    "moon",
+                    "classified",
+                    '"_highlights"',
+                    '"hits"',
+                    '"graph_results"',
+                ):
+                    assert marker not in result.text
+                continue
+            assert result.status_code == 200, result.text
+            if query is title_search:
+                hits = result.json()["responses"][0]["hits"]["hits"]
+                assert sorted(hit["_id"] for hit in hits) == sorted(
+                    "af1:asset:" + _artifact_identity(key, "brief")
+                    for key in ("origin", "fact")
+                )
+                for hit in hits:
+                    assert any(
+                        "moon" in fragment["text"].lower()
+                        for fragment in hit["_highlights"]["statement"]
+                    )
+            elif "full_text_index" in query:
+                _assert_artifact_highlight(
+                    result.json(), "origin", "brief", "classified"
+                )
+            if "graph_queries" in query:
+                walk = result.json()["responses"][0]["graph_results"]["walk"]
+                assert [node["key"] for node in walk["nodes"]] == ["fact"]
+
+    if ranked_graph:
+        # Keep one warmed key and all destination grants. Revoke each
+        # upstream dependency in isolation and restore it before the next.
+        check_ranked_chain(200)
+        policy = f"/auth/v1/users/{reader}/row-filters/inputs"
+        _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        api.put(policy, {"term": {"org": "permitted"}})
+        check_ranked_chain(404, revoked="middle")
+        _check_ranked_graph_path(api, middle=False)
+        _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        api.delete(policy)
+        check_ranked_chain(200)
+        permissions = f"/auth/v1/users/{reader}/permissions"
+        for table in ("notes", "inputs"):
+            _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+            api.delete(f"{permissions}?resource={table}&resourceType=table")
+            check_ranked_chain(403, revoked=table)
+            if table == "notes":
+                _check_ranked_graph_path(api, middle=True)
+            _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+            api.post(
+                permissions,
+                {"resource": table, "resource_type": "table", "type": "read"},
+            )
+            check_ranked_chain(200)
 
     inherited_visible()
     denied(output_only)
@@ -4125,8 +5243,18 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     # Reverse the dependency for the last case. The generated text
     # supplies a highlighted snippet and the graph reads public edges.
     # A grant change during reranking must invalidate both result sets.
-    for seeded_walk in (primary_walk, *vector_walks, ranked_manual):
-        fresh = _check_model_revision(
+    private = (
+        "classified",
+        '"fact"',
+        '"origin"',
+        _artifact_identity("origin", "brief"),
+    )
+    for step, seeded_walk in (
+        ("text-walk", primary_walk),
+        *((walk["indexes"][0], walk) for walk in vector_walks),
+        ("snippet-walk", ranked_manual),
+    ):
+        fresh, blocked = _check_model_revision(
             api,
             inference_reranker_server,
             query_path,
@@ -4143,7 +5271,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             },
             reader,
             f"/auth/v1/users/{reader}/row-filters/edge_inputs",
-            ("classified", '"fact"', '"origin"'),
+            private,
         )
         if seeded_walk is ranked_manual:
             _assert_artifact_highlight(
@@ -4152,10 +5280,11 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         else:
             assert [hit["_id"] for hit in fresh["hits"]["hits"]] == ["origin"]
         assert [n["key"] for n in fresh["graph_results"]["walk"]["nodes"]] == ["fact"]
+        _record_revocation(request, step, blocked)
     # Invalidate a bearer credential while reranking the protected text.
     # The same response carries a generated MATCH and two dependent manual
     # traversals. None of their bindings may survive the revocation.
-    fresh = _check_rerank_key_revocation(
+    fresh, blocked, retry = _check_rerank_key_revocation(
         api,
         inference_reranker_server,
         query_path,
@@ -4171,13 +5300,14 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             },
         },
         reader,
-        ("classified", '"fact"', '"origin"', '"rows"', '"nodes"'),
+        (*private, '"rows"', '"nodes"'),
     )
     _assert_artifact_highlight({"responses": [fresh]}, "origin", "brief", "classified")
     results = fresh["graph_results"]
     assert {row["b"]["key"] for row in results["seed"]["rows"]} == {"fact"}
     assert [node["key"] for node in results["back"]["nodes"]] == ["origin"]
     assert [node["key"] for node in results["forward"]["nodes"]] == ["fact"]
+    _record_revocation(request, "snippet-match-key", blocked, retry)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     permissions = f"/auth/v1/users/{reader}/permissions"
     removed = api.request_raw(
@@ -4188,8 +5318,13 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     assert "brief" not in api.get(path).get("_artifacts", {})
     denied(inherited)
     _restart_artifact_cluster(api)
-    denied(cold=isinstance(api, _QuePaxaArtifactApi))
+    # Both backends can register before the first distributed graph read.
+    # Only the public control may wait for the cold readiness envelope.
+    denied(cold=True)
     denied(inherited)
+    if ranked_graph:
+        check_ranked_chain(403, revoked="edge_inputs")
+        _check_ranked_graph_path(api, middle=True)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.post(
         permissions,
@@ -4197,6 +5332,8 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     )
     visible()
     inherited_visible()
+    if ranked_graph:
+        check_ranked_chain(200)
     denied(output_only)
     denied(filtered_source)
 
@@ -4240,9 +5377,32 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
     )
     table_id = api.get(f"/tables/{table}")["table_id"]
     physical = _physical_table(api, table_id)
+    # Exercise a join across distinct ranges instead of letting all three
+    # documents land on the last shard of the replicated fixture.
+    origin, peer, other = "origin", "peer", "other"
+    if num_shards == NUM_SHARDS:
+        ranges = sorted(
+            (
+                row
+                for row in _artifact_metadata(api)["ranges"]
+                if int(row["table_id"]) == int(table_id)
+            ),
+            key=lambda row: row["start_key"],
+        )
+        assert len({row["group_id"] for row in ranges}) == 3
+        origin, peer, other = [
+            (row["start_key"] or "0000") + "-" + suffix
+            for row, suffix in zip(ranges, (origin, peer, other), strict=True)
+        ]
+        for row, key in zip(ranges, (origin, peer, other), strict=True):
+            assert row["start_key"] <= key
+            assert row["end_key"] is None or key < row["end_key"]
+
     forms = {"logical": table, "physical": physical, "local": None}
-    api.post(
-        f"/tables/{table}/indexes/manual",
+    create_index_with_retry(
+        api,
+        table,
+        "manual",
         {"type": "graph", "edge_types": [{"name": name} for name in forms]},
     )
     edges = {}
@@ -4252,19 +5412,19 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
                 "target": key,
                 **({"metadata": {"target_table": qualifier}} if qualifier else {}),
             }
-            for key in ("peer", "other")
+            for key in (peer, other)
         ]
     api.batch_write(
         table,
         {
             "inserts": {
-                "origin": {
+                origin: {
                     "body": "public anchor",
                     "org": "alpha",
                     "_edges": {"manual": edges},
                 },
-                "peer": {"body": "public neighbor", "org": "alpha"},
-                "other": {
+                peer: {"body": "public neighbor", "org": "alpha"},
+                other: {
                     "body": "private comet",
                     "title": secrets.token_hex(24),
                     "org": "beta",
@@ -4277,7 +5437,10 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
     )
     reader = "source_link_reader"
     _create_user(api, reader, [(table, "read")])
+    observer = "source_link_observer"
+    _create_user(api, observer, [(table, "read")])
     keys = f"/auth/v1/users/{reader}/api-keys"
+    inherited = api.post(keys, {"name": "inherited"})
     limited = api.post(
         keys, {"name": "scoped", "row_filter": {table: {"term": {"org": "alpha"}}}}
     )
@@ -4307,32 +5470,38 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
     # qualifiers. Its independent anchors ignore retrieval filters but
     # both bindings must stay inside the source row grant.
     match = _manual_match(mode="return", target_table=table)["graph_queries"]["matches"]
-    match["match"]["nodes"]["a"] = {"filter": {"ids": ["origin"]}}
+    match["match"]["nodes"]["a"] = {"filter": {"ids": [origin]}}
     match["match"]["edges"][0]["types"] = ["physical"]
     match["return"]["fields"] = ["body"]
     query["graph_queries"]["matches"] = match
 
     def check(expected, authorized, **filters):
         page = api.post(f"/tables/{table}/query", {**query, **filters})["responses"][0]
-        assert [hit["_id"] for hit in page["hits"]["hits"]] == ["origin"]
+        assert [hit["_id"] for hit in page["hits"]["hits"]] == [origin]
         for name in forms:
             nodes = page["graph_results"][name]["nodes"]
             assert {node["key"] for node in nodes} == expected, (name, nodes)
         rows = page["graph_results"]["matches"]["rows"]
         assert {(row["a"]["key"], row["b"]["key"]) for row in rows} == {
-            ("origin", key) for key in authorized
+            (origin, key) for key in authorized
         }
-        if "other" not in authorized:
+        for row in rows:
+            target = row["b"]
+            expected_body = (
+                "private comet" if target["key"] == other else "public neighbor"
+            )
+            assert target["document"]["body"] == expected_body
+        if other not in authorized:
             assert "private comet" not in str(page)
 
     _as(api, reader, reader)
-    both = {"peer", "other"}
+    both = {peer, other}
     check(both, both)
-    check({"peer"}, both, filter_query={"query": "body:public"})
-    check({"peer"}, both, exclusion_query={"query": "body:private"})
+    check({peer}, both, filter_query={"query": "body:public"})
+    check({peer}, both, exclusion_query={"query": "body:private"})
     api.s.headers["Authorization"] = f"Bearer {limited['encoded']}"
-    check({"peer"}, {"peer"})
-    check(set(), {"peer"}, exclusion_query={"query": "body:neighbor"})
+    check({peer}, {peer})
+    check(set(), {peer}, exclusion_query={"query": "body:neighbor"})
 
     def denied_anchor(token):
         api.s.headers["Authorization"] = f"Bearer {token['encoded']}"
@@ -4344,19 +5513,35 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
         assert "public anchor" not in str(page)
 
     denied_anchor(no_anchor)
-    # Reuse the same token and query after narrowing the owner's policy.
-    # Its alpha-only scope must intersect the new beta-only owner grant.
+    # Alternate two principals on a warm gateway. Narrowing the owner must
+    # drop only the beta neighbor from traversal and MATCH for its live key.
     policy = f"/auth/v1/users/{reader}/row-filters/{table}"
+    api.s.headers["Authorization"] = f"Bearer {inherited['encoded']}"
+    check(both, both)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.put(policy, {"term": {"org": "alpha"}})
+    api.s.headers["Authorization"] = f"Bearer {inherited['encoded']}"
+    check({peer}, {peer})
+    _as(api, observer, observer)
+    check(both, both)
+    _as(api, reader, reader)
+    check({peer}, {peer})
+
+    # Replace the policy without a grant gap. The alpha-only key must
+    # intersect the new beta-only owner grant and lose its anchor too.
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.put(policy, {"term": {"org": "beta"}})
+    denied_anchor(inherited)
     denied_anchor(limited)
     if isinstance(api, _QuePaxaArtifactApi):
         api.restart()
         denied_anchor(limited)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     assert api.request_raw("DELETE", policy).status_code == 204
+    api.s.headers["Authorization"] = f"Bearer {inherited['encoded']}"
+    check(both, both)
     api.s.headers["Authorization"] = f"Bearer {limited['encoded']}"
-    check({"peer"}, {"peer"})
+    check({peer}, {peer})
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.delete(f"{keys}/{limited['key_id']}")
     api.s.headers["Authorization"] = f"Bearer {limited['encoded']}"
@@ -4419,8 +5604,10 @@ def test_graph_target_rechecks_its_own_artifact_sources(
             "sync_level": "enrichments",
         },
     )
-    api.post(
-        "/tables/links/indexes/manual",
+    create_index_with_retry(
+        api,
+        "links",
+        "manual",
         {
             "type": "graph",
             "edge_types": [
@@ -4795,13 +5982,14 @@ def test_graph_target_rechecks_its_own_artifact_sources(
     ],
 )
 def test_retrieval_rechecks_grant_after_model_call(
+    request,
     derived_artifact_auth_api,
     regrant,
     ranked,
     echo_generator,  # noqa: F811 - imported pytest fixture
 ):
     _exercise_retrieval_revocation(
-        derived_artifact_auth_api, regrant, ranked, echo_generator
+        derived_artifact_auth_api, regrant, ranked, echo_generator, request
     )
 
 
@@ -4812,13 +6000,14 @@ def test_retrieval_rechecks_grant_after_model_call(
 @pytest.mark.parametrize("regrant", [False, True], ids=["revoked", "regranted"])
 @pytest.mark.parametrize("ranked", [False, True], ids=["direct", "ranked"])
 def test_quepaxa_retrieval_revocation(
+    request,
     derived_artifact_auth_api,
     regrant,
     ranked,
     echo_generator,  # noqa: F811 - imported pytest fixture
 ):
     _exercise_retrieval_revocation(
-        derived_artifact_auth_api, regrant, ranked, echo_generator
+        derived_artifact_auth_api, regrant, ranked, echo_generator, request
     )
 
 
@@ -4832,7 +6021,307 @@ def _retrieval_ingress(api):
     return api
 
 
-def _exercise_retrieval_revocation(api, regrant, ranked, generator):
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize(
+    "derived_artifact_auth_api", ["encrypted-raft", "encrypted-quepaxa"], indirect=True
+)
+def test_shuffle_join_rechecks_right_row_grants(
+    derived_artifact_auth_api: AuthApi,
+    inference_reranker_server,
+    echo_generator,  # noqa: F811 - imported pytest fixture
+    request,
+):
+    api = derived_artifact_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    for table in ("join_orders", "join_customers"):
+        api.create_table(table, {"num_shards": NUM_SHARDS})
+    customers = {
+        "1000-first": {"tier": "gold", "title": secrets.token_hex(24)},
+        "f000-last": {"tier": "silver", "title": secrets.token_hex(24)},
+    }
+    # Whichever side loses access, the second line must rerank an
+    # independently readable table. Only the buffered join uses both.
+    for customer in customers.values():
+        customer["body"] = "shipment"
+    # The non-projected lane restriction retains 72 rows, above the
+    # 64-row shuffle threshold, evenly split between the two customers.
+    orders = {
+        f"{i * 819:04x}-order": {
+            "customer": "1000-first" if i % 2 else "f000-last",
+            "body": "shipment",
+            "lane": "hidden" if i % 20 < 2 else "open",
+        }
+        for i in range(80)
+    }
+    for table, rows in (("join_customers", customers), ("join_orders", orders)):
+        api.batch_write(table, {"inserts": rows, "sync_level": "full_text"})
+
+    ingress = _retrieval_ingress(api)
+    for user in ("join_reader", "join_control"):
+        _create_user(
+            ingress, user, [("join_orders", "read"), ("join_customers", "read")]
+        )
+    query = {
+        "full_text_search": {"field": "body", "match": "shipment"},
+        "fields": ["body"],
+        "limit": 128,
+        "profile": True,
+        "join": {
+            "right_table": "join_customers",
+            "join_type": "inner",
+            "strategy_hint": "shuffle",
+            "on": {"left_field": "customer", "right_field": "_id", "operator": "eq"},
+            "right_fields": ["tier", "title"],
+        },
+    }
+
+    joined = {key: customers[order["customer"]] for key, order in orders.items()}
+
+    def check(user, tier=None, *, lane=None):
+        _as(ingress, user, user)
+
+        def read():
+            response = ingress.request_raw(
+                "POST", "/tables/join_orders/query", json=query, timeout=30
+            )
+            if _setup_unavailable(response) is not None:
+                return None
+            assert response.status_code == 200, response.status_code
+            return response
+
+        result = _wait_until(read)
+        assert result is not None
+        check_join(result, tier, lane)
+
+    def check_join(result, tier, lane):
+        response = result.json()["responses"][0]
+        profile = response["profile"]["join"]
+        assert profile["distributed_execution"] is True
+        assert profile["strategy_used"] == "shuffle"
+        attempts = profile["worker_attempts"]
+        assert attempts and all(
+            isinstance(item["worker_group_id"], int) for item in attempts
+        )
+        hits = response["hits"]["hits"]
+        assert len(hits) == int(profile["rows_matched"])
+        check_hits(result, hits, tier, lane)
+
+    def expected_join(tier, lane=None):
+        return {
+            key: (customer["tier"], customer["title"])
+            for key, customer in joined.items()
+            if (tier is None or customer["tier"] == tier)
+            and (lane is None or orders[key]["lane"] == lane)
+        }
+
+    def check_hits(result, hits, tier, lane=None):
+        expected = expected_join(tier, lane)
+        assert len(hits) == len(expected)
+        assert {
+            hit["_id"]: (
+                hit["_source"]["join_customers.tier"],
+                hit["_source"]["join_customers.title"],
+            )
+            for hit in hits
+        } == expected
+        if lane is not None:
+            for key, order in orders.items():
+                if order["lane"] != lane:
+                    assert key not in result.text
+        for customer in customers.values():
+            if tier is not None and customer["tier"] != tier:
+                assert customer["title"] not in result.text
+
+    check("join_reader")
+    policy = "/auth/v1/users/join_reader/row-filters/join_customers"
+    _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    credentials = "/auth/v1/users/join_reader/api-keys"
+    token = ingress.post(credentials, {"name": "shuffle"})
+    server = inference_reranker_server
+
+    def buffered(*, rerank_right=False):
+        lines = [
+            {"table": "join_orders", **query},
+            {
+                "table": "join_customers" if rerank_right else "join_orders",
+                "full_text_search": query["full_text_search"],
+                "fields": ["body"],
+                "profile": True,
+                "limit": 1,
+                "reranker": {
+                    "provider": "antfly",
+                    "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+                    "url": server.url,
+                    "field": "body",
+                },
+            },
+        ]
+        return requests.post(
+            ingress.url + "/query",
+            headers={
+                "Authorization": f"Bearer {token['encoded']}",
+                "Content-Type": "application/x-ndjson",
+            },
+            data="".join(json.dumps(line) + "\n" for line in lines),
+            timeout=30,
+        )
+
+    def check_buffered(tier, *, lane=None, rerank_right=False):
+        result = buffered(rerank_right=rerank_right)
+        assert result.status_code == 200, result.text
+        check_join(result, tier, lane)
+        _, ranked = result.json()["responses"]
+        assert ranked["profile"]["reranker"]["documents_reranked"] > 0
+        assert ranked["hits"]["hits"][0]["_source"]["body"] == "shipment"
+        return result
+
+    private = (
+        '"worker_attempts"',
+        '"rows_matched"',
+        '"join_customers.tier"',
+        "shipment",
+        *orders,
+        *(customer["title"] for customer in customers.values()),
+    )
+
+    def deny_during_reply(change, statuses, *, rerank_right=False):
+        changed = threading.Event()
+
+        def interrupt():
+            server.before_reply = None
+            change()
+            changed.set()
+
+        server.before_reply = interrupt
+        try:
+            blocked = buffered(rerank_right=rerank_right)
+        finally:
+            server.before_reply = None
+        assert changed.is_set(), blocked.status_code
+        _assert_query_withheld(blocked, private, statuses)
+        return blocked
+
+    # Keep the same bearer and both table grants. Change only the left
+    # row policy while the unrelated customer rerank is awaiting a reply.
+    left = "/auth/v1/users/join_reader/row-filters/join_orders"
+    check_buffered(None, rerank_right=True)
+    revoked = deny_during_reply(
+        lambda: ingress.put(left, {"term": {"lane": "open"}}),
+        (403,),
+        rerank_right=True,
+    )
+    narrowed = check_buffered(None, lane="open", rerank_right=True)
+    check("join_reader", lane="open")
+    check("join_control")
+    _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    ingress.delete(left)
+    restored = check_buffered(None, rerank_right=True)
+    _record_revocation(request, "shuffle-left", revoked, narrowed, restored)
+
+    def replace_and_restore():
+        ingress.put(policy, {"term": {"tier": "silver"}})
+        ingress.put(policy, {"term": {"tier": "gold"}})
+
+    ingress.put(policy, {"term": {"tier": "gold"}})
+    check_buffered("gold")
+    replaced = deny_during_reply(replace_and_restore, (403,))
+
+    def check_isolation(tier):
+        check_buffered(tier)
+        check("join_reader", tier)
+        check("join_control")
+        check("join_reader", tier)
+
+    check_isolation("gold")
+    _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    ingress.put(policy, {"term": {"tier": "silver"}})
+    check_isolation("silver")
+
+    # The model sees a title projected from the right side. Change only
+    # that side's filter before its reply, leaving both read grants intact.
+    _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
+
+    def joined_answer(tier, *, replace=None, stream=False):
+        answer = secrets.token_hex(24)
+        prompts = []
+
+        def reply(payload):
+            prompt = json.dumps(payload["messages"])
+            prompts.append(
+                {c["tier"] for c in customers.values() if c["title"] in prompt}
+            )
+            if replace is not None:
+                ingress.put(policy, {"term": {"tier": replace}})
+            return json.dumps(
+                {
+                    "choices": [{"message": {"role": "assistant", "content": answer}}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                }
+            ).encode()
+
+        echo_generator.reply = reply
+        result = requests.post(
+            ingress.url + "/agents/retrieval",
+            headers={"Authorization": f"Bearer {token['encoded']}"},
+            json={
+                "query": "find shipment titles",
+                "stream": stream,
+                "generator": {
+                    "provider": "openai",
+                    "model": "gpt-4.1",
+                    "url": echo_generator.url,
+                    "api_key": "fixture-key",
+                },
+                "steps": {"generation": {}},
+                "queries": [{"table": "join_orders", **query}],
+            },
+            timeout=30,
+        )
+        assert prompts == [{tier}] and not echo_generator.errors, result.status_code
+        if replace is None:
+            assert result.status_code == 200
+            page = result.json()
+            assert page["generation"] == answer
+            check_hits(result, page["hits"], tier)
+        elif stream:
+            # Only the previously admitted hits may precede the terminal
+            # refusal. No generated text or newly visible row may follow.
+            _assert_revoked_stream(result, expected_join(tier))
+            assert answer not in result.text
+            for customer in customers.values():
+                if customer["tier"] != tier:
+                    assert customer["title"] not in result.text
+        else:
+            _assert_query_withheld(result, (*private, answer))
+        return result
+
+    withheld = joined_answer("silver", replace="gold")
+    fresh = joined_answer("gold")
+    interrupted = joined_answer("gold", replace="silver", stream=True)
+    recovered = joined_answer("silver")
+    _record_revocation(
+        request, "shuffle-generation", withheld, fresh, interrupted, recovered
+    )
+
+    # Keep the reader's grants and right-hand filter unchanged. Withdrawing
+    # only the credential must also withhold the already-buffered first line.
+    _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    withdrawn = deny_during_reply(
+        lambda: ingress.delete(f"{credentials}/{token['key_id']}"), (401, 403)
+    )
+    before = server.requests_received
+    retry = buffered()
+    _assert_query_withheld(retry, private, (401,))
+    assert server.requests_received == before
+    check("join_reader", "silver")
+    _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    ingress.delete(policy)
+    check("join_reader")
+    _record_revocation(request, "shuffle-regrant", replaced)
+    _record_revocation(request, "shuffle-key", withdrawn, retry)
+
+
+def _exercise_retrieval_revocation(api, regrant, ranked, generator, request):
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.create_table("answers", {"num_shards": 1})
     marker = "restricted nebula"
@@ -4866,8 +6355,10 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
                 },
             ),
         )
-        api.post(
-            "/tables/answers/indexes/brief_search",
+        create_index_with_retry(
+            api,
+            "answers",
+            "brief_search",
             {
                 "type": "full_text",
                 "sources": [{"artifact": "brief", "field": "statement"}],
@@ -4974,10 +6465,11 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
 
     generator.reply = reply
 
-    def run(stream=False):
+    def run(stream=False, *, bearer=None):
         return requests.post(
             api.url + "/agents/retrieval",
-            auth=(reader, reader),
+            auth=(reader, reader) if bearer is None else None,
+            headers=bearer,
             json={
                 "query": "find nebula",
                 "stream": stream,
@@ -4994,17 +6486,27 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
             timeout=30,
         )
 
+    hit_id = hits[0]["_id"] if ranked else "doc:a"
+    private = (answer, marker, "doc:a", document["body"], hit_id)
+
+    def check_blocked(response, stream, *, deleted_key=False):
+        if stream:
+            _assert_revoked_stream(response, [hit_id])
+            assert answer not in response.text
+        else:
+            _assert_query_withheld(
+                response, private, (401, 403) if deleted_key else (403,)
+            )
+
     accepted = run()
     assert accepted.status_code == 200, (accepted.text, generator.errors)
     assert accepted.json()["generation"] == answer
     revoke.set()
     denied = run()
     assert removed.is_set(), (denied.text, generator.errors)
-    assert denied.status_code == 403, denied.text
-    assert answer not in denied.text and marker not in denied.text
+    check_blocked(denied, False)
 
     if ranked:
-        assert hits[0]["_id"] not in denied.text
         if not regrant:
             _as(api, reader, reader)
             try:
@@ -5015,8 +6517,7 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
                     "/tables/answers/query",
                     json={k: v for k, v in query.items() if k != "table"},
                 )
-                assert forbidden.status_code == 403, forbidden.text
-                assert hits[0]["_id"] not in forbidden.text
+                _assert_query_withheld(forbidden, private)
             finally:
                 _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
 
@@ -5026,15 +6527,8 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
         grant()
     removed.clear()
     with run(stream=True) as events:
-        assert events.status_code == 200
-        assert events.headers["Content-Type"].startswith("text/event-stream")
-        content = events.content.decode()
-        assert "event: error" in content and '"Forbidden"' in content
-        assert removed.is_set(), (content, generator.errors)
-        assert "event: hit" in content
-        assert answer not in content
-        assert "event: generation" not in content
-        assert "event: done" not in content
+        check_blocked(events, True)
+        assert removed.is_set(), generator.errors
 
     revoke.clear()
     if not regrant:
@@ -5042,6 +6536,143 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
     fresh = run()
     assert fresh.status_code == 200, (fresh.text, generator.errors)
     assert fresh.json()["generation"] == answer
+    _record_revocation(request, "generation", denied, events)
+
+    # Keep the owner's grants unchanged. Withdrawing just the credential
+    # after model dispatch must also stop delivery, even after an SSE hit.
+    keys = f"/auth/v1/users/{reader}/api-keys"
+    if not regrant:
+        for stream in (False, True):
+            token = api.post(keys, {"name": f"generation-{stream}"})
+            bearer = {"Authorization": f"Bearer {token['encoded']}"}
+            dispatched = []
+
+            def withdraw(payload):
+                dispatched.append(True)
+                result = reply(payload)
+                api.delete(f"{keys}/{token['key_id']}")
+                return result
+
+            generator.reply = withdraw
+            with run(stream, bearer=bearer) as blocked:
+                check_blocked(blocked, stream, deleted_key=True)
+                assert dispatched == [True] and not generator.errors, generator.errors
+            with run(stream, bearer=bearer) as retry:
+                _assert_query_withheld(retry, private, (401,))
+            assert dispatched == [True]
+            generator.reply = reply
+            assert run().json()["generation"] == answer
+            step = "generation-stream-key" if stream else "generation-key"
+            _record_revocation(request, step, blocked, retry)
+
+    else:
+        # The inherited key stays valid, but the replaced grant cannot
+        # authorize the answer generated under the previous revision.
+        token = api.post(keys, {"name": "generation-regrant"})
+        bearer = {"Authorization": f"Bearer {token['encoded']}"}
+        revoke.set()
+        replaced = []
+        for stream in (False, True):
+            removed.clear()
+            with run(stream, bearer=bearer) as changed:
+                check_blocked(changed, stream)
+                assert removed.is_set() and not generator.errors
+                replaced.append(changed)
+        revoke.clear()
+        assert run(bearer=bearer).json()["generation"] == answer
+        _record_revocation(request, "generation-regrant", *replaced)
+
+        if ranked:
+            # The bearer predates role membership. Keep the key and both
+            # table grants intact while narrowing the foreign source alone.
+            # The public returned document is still independently readable.
+            owner = f"/auth/v1/users/{reader}"
+            role = "role:answer-source"
+            policy = f"/auth/v1/subjects/{role}/row-filters/{resource}"
+            roles = f"{owner}/roles"
+            observer = "answer_observer"
+            _create_user(api, observer, grants)
+
+            def join_role():
+                api.post(roles, {"role": role})
+
+            def leave_role():
+                api.delete(f"{roles}?role={quote(role, safe='')}")
+
+            def restrict_role():
+                api.put(policy, {"term": {"title": "different"}})
+
+            def check_change(step, restrict, restore, stream):
+                restrictions = []
+
+                def restrict_source(payload):
+                    result = reply(payload)
+                    restrict()
+                    restrictions.append(True)
+                    return result
+
+                def replace_source(payload):
+                    # Restoring the exact inherited policy before delivery must
+                    # not resurrect a model response from a previous revision.
+                    result = restrict_source(payload)
+                    restore()
+                    return result
+
+                generator.reply = restrict_source
+                with run(stream, bearer=bearer) as restricted:
+                    check_blocked(restricted, stream)
+                assert restrictions == [True] and not generator.errors, generator.errors
+                assert api.get(roles) == [role]
+                assert api.get(f"{owner}/row-filters") == []
+                public = requests.get(
+                    api.url + "/tables/answers/documents/doc:a?fields=body",
+                    headers=bearer,
+                    timeout=15,
+                )
+                assert public.status_code == 200, public.text
+                assert public.json()["body"] == document["body"]
+                # Both credential paths must stop before another model call.
+                for headers in (bearer, None):
+                    check_blocked(run(bearer=headers), False)
+                assert restrictions == [True] and not generator.errors, generator.errors
+                # The same ranked source remains visible to another reader.
+                visible = requests.post(
+                    api.url + "/tables/answers/query",
+                    auth=(observer, observer),
+                    json={k: v for k, v in query.items() if k != "table"},
+                    timeout=15,
+                )
+                assert visible.status_code == 200, visible.text
+                other_hits = visible.json()["responses"][0]["hits"]["hits"]
+                assert [hit["_id"] for hit in other_hits] == [hits[0]["_id"]]
+                restore()
+                generator.reply = replace_source
+                restrictions.clear()
+                with run(stream, bearer=bearer) as changed:
+                    check_blocked(changed, stream)
+                assert restrictions == [True] and not generator.errors, generator.errors
+                generator.reply = reply
+                assert run(bearer=bearer).json()["generation"] == answer
+                _record_revocation(
+                    request, step + ("-stream" if stream else ""), restricted, changed
+                )
+
+            join_role()
+            assert api.get(roles) == [role]
+            assert run(bearer=bearer).json()["generation"] == answer
+            for stream in (False, True):
+                check_change(
+                    "role-filter", restrict_role, lambda: api.delete(policy), stream
+                )
+
+            # Now keep the role filter fixed. Membership alone changes while
+            # a response is pending, including a join/leave in one model call.
+            restrict_role()
+            leave_role()
+            assert run(bearer=bearer).json()["generation"] == answer
+            for stream in (False, True):
+                check_change("membership", join_role, leave_role, stream)
+                assert api.get(roles) == []
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -5051,6 +6682,7 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
     indirect=True,
 )
 def test_retrieval_rechecks_grant_before_retry_and_fallback(
+    request,
     derived_artifact_auth_api,
     echo_generator,  # noqa: F811 - imported pytest fixture
 ):
@@ -5076,6 +6708,8 @@ def test_retrieval_rechecks_grant_before_retry_and_fallback(
     answer = "classified fallback answer"
     calls = []
     regrant = threading.Event()
+    keys = f"/auth/v1/users/{reader}/api-keys"
+    withdraw = threading.Event()
 
     class RateLimited(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -5094,6 +6728,9 @@ def test_retrieval_rechecks_grant_before_retry_and_fallback(
                     {"resource": "answers", "resource_type": "table", "type": "read"},
                 )
                 regrant.clear()
+            elif withdraw.is_set():
+                api.delete(f"{keys}/{token['key_id']}")
+                withdraw.clear()
             body = b'{"error":"rate limit"}'
             self.send_response(429)
             self.send_header("Content-Type", "application/json")
@@ -5109,12 +6746,13 @@ def test_retrieval_rechecks_grant_before_retry_and_fallback(
 
     echo_generator.reply = fallback
 
-    def run(attempts):
+    def run(attempts, *, bearer=None):
         calls.clear()
         generator = {"provider": "openai", "model": "gpt-4.1", "api_key": "fixture-key"}
         return requests.post(
             api.url + "/agents/retrieval",
-            auth=(reader, reader),
+            auth=(reader, reader) if bearer is None else None,
+            headers=bearer,
             json={
                 "query": "find nebula",
                 "stream": False,
@@ -5155,16 +6793,165 @@ def test_retrieval_rechecks_grant_before_retry_and_fallback(
                 denied = run(attempts)
                 assert not regrant.is_set()
                 assert calls == [("primary", True)], (denied.status_code, calls)
-                assert denied.status_code == 403, denied.text
-                assert marker not in denied.text and answer not in denied.text
+                private = (marker, answer, "doc:a")
+                _assert_query_withheld(denied, private)
+                step = "retry" if attempts > 1 else "fallback"
+                _record_revocation(request, f"{step}-regrant", denied)
+
+                # Withdraw only the API key after the first prompt. The owner
+                # retains read access, including permission to start a new chain.
+                token = api.post(keys, {"name": f"retry-{attempts}"})
+                bearer = {"Authorization": f"Bearer {token['encoded']}"}
+                withdraw.set()
+                denied = run(attempts, bearer=bearer)
+                assert not withdraw.is_set()
+                assert calls == [("primary", True)], (denied.status_code, calls)
+                _assert_query_withheld(denied, private, (401, 403))
+                retry = run(attempts, bearer=bearer)
+                _assert_query_withheld(retry, private, (401,))
+                assert calls == []
+                assert run(attempts).json()["generation"] == answer
+                _record_revocation(request, f"{step}-key", denied, retry)
         finally:
             server.shutdown()
             thread.join(timeout=5)
 
 
+def _check_lineage_jobs(ingress):
+    """Job bounds and cursors cover a range even when a single row is visible."""
+    admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+    reader = "job_reader"
+    _create_user(ingress, reader, [("people", "read"), ("orgs", "read")])
+    marker = "private-maintenance-bound"
+    queued = []
+    for path, field in (
+        ("artifacts/brief/reprocess-jobs", "from_key"),
+        ("repair/jobs", "cursor"),
+    ):
+        url = f"{ingress.url}/tables/people/{path}"
+        response = requests.post(
+            url, json={"advance": False, field: marker}, auth=admin, timeout=30
+        )
+        assert response.status_code == 202
+        job = response.json()
+        assert job["phase"] == "queued" and job[field] == marker
+        assert "owner_table_id" not in job
+        queued.append((f"{url}/{job['job_id']}", field))
+
+    def check(user, phase=None):
+        for url, field in queued:
+            response = requests.get(url, auth=(user, user), timeout=30)
+            if phase is None:
+                assert response.status_code == 404
+                for private in (marker, '"job_id"', '"phase"', '"remaining_failures"'):
+                    assert private not in response.text
+            else:
+                assert response.status_code == 200
+                job = response.json()
+                assert job["phase"] == phase and job[field] == marker
+                assert "owner_table_id" not in job
+
+    check(reader, "queued")
+    check("observer")  # Has both grants, but sees only one destination tenant.
+    check("people_only")  # Has no grant on the producer.
+    permissions = f"/auth/v1/users/{reader}/permissions"
+    removed = ingress.request_raw(
+        "DELETE", permissions + "?resource=orgs&resourceType=table"
+    )
+    assert removed.status_code == 204
+    check(reader)
+    for url, _ in queued:
+        cancelled = requests.post(url + "/cancel", json={}, auth=admin, timeout=30)
+        assert cancelled.status_code == 200
+        assert cancelled.json()["phase"] == "cancelled"
+        assert "owner_table_id" not in cancelled.json()
+    check(reader)
+    ingress.post(
+        permissions,
+        {"resource": "orgs", "resource_type": "table", "type": "read"},
+    )
+    check(reader, "cancelled")
+
+
+def _check_lineage_manifests(ingress, *, moved, statement):
+    """Exercise both manifest views on the listener serving the row policy."""
+    subject = ingress.url + "/tables/people/documents/person"
+    listing = subject + "/artifacts"
+    named = listing + "/brief"
+    artifact_id = "af1:asset:" + _artifact_identity("person", "brief")
+    reader = ("observer", "observer")
+
+    def withheld(response, status):
+        assert response.status_code == status
+        for marker in (
+            artifact_id,
+            '"document_id"',
+            '"artifact_id"',
+            '"artifact_name"',
+            '"artifacts"',
+            '"source_fingerprint"',
+            '"manifest_json"',
+            '"state_json"',
+            statement,
+        ):
+            assert marker not in response.text
+
+    if not moved:
+        # This reader sees the destination but lacks the producer's orgs grant.
+        limited = ("people_only", "people_only")
+        public = requests.get(
+            subject, params={"fields": "body"}, auth=limited, timeout=30
+        )
+        assert public.status_code == 200 and public.json() == {"body": "subject"}
+        withheld(requests.get(named, auth=limited, timeout=30), 404)
+        empty = requests.get(listing, auth=limited, timeout=30)
+        assert empty.status_code == 200
+        assert empty.json() == {"document_id": "person", "artifacts": []}
+
+    for url in (named, listing):
+        summary = requests.get(url, auth=reader, timeout=30)
+        if moved:
+            # The same row now belongs to another tenant. Check that a real
+            # refreshed asset is present, so a storage miss cannot pass.
+            withheld(summary, 404)
+            visible = requests.get(
+                url,
+                params={"detail": "raw"},
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                timeout=30,
+            )
+        else:
+            visible = summary
+            withheld(
+                requests.get(url, params={"detail": "raw"}, auth=reader, timeout=30),
+                403,
+            )
+        assert visible.status_code == 200
+        payload = visible.json()
+        assert payload["document_id"] == "person"
+        if url == listing:
+            (item,) = payload["artifacts"]
+        else:
+            item = payload
+        assert item["document_id"] == "person"
+        assert item["artifact_name"] == "brief"
+        assert item["artifact_id"] == artifact_id
+        if moved:
+            assert statement in json.loads(item["manifest_json"])["statement"]
+        else:
+            assert "manifest_json" not in item and "state_json" not in item
+            assert statement not in visible.text
+
+
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize("derived_artifact_auth_api", ["encrypted-raft"], indirect=True)
-def test_lineage_wait_loses_admission_across_regrant(
+@pytest.mark.parametrize(
+    "derived_artifact_auth_api",
+    ["encrypted-raft", "encrypted-volume", "encrypted-quepaxa"],
+    indirect=True,
+)
+@pytest.mark.parametrize("change", ["regrant", "withdraw-key", "move-row"])
+def test_lineage_wait_loses_admission(
+    change,
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811
     monkeypatch,
@@ -5176,7 +6963,15 @@ def test_lineage_wait_loses_admission_across_regrant(
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     for name in ("orgs", "people"):
         api.create_table(name, {"num_shards": 1})
-    _create_user(api, "observer", [("people", "read"), ("orgs", "read")])
+    ingress = _retrieval_ingress(api)
+    _create_user(ingress, "observer", [("people", "read"), ("orgs", "read")])
+    moved = change == "move-row"
+    if moved:
+        _create_user(ingress, "people_only", [("people", "read")])
+        ingress.put(
+            "/auth/v1/users/observer/row-filters/people",
+            {"term": {"tenant": "original"}},
+        )
     source = "org-confidential"
     initial = "Original private organization"
     updated = "Replacement private organization"
@@ -5195,28 +6990,40 @@ def test_lineage_wait_loses_admission_across_regrant(
             },
         ),
     )
+    subject = {"body": "subject", "ref": source, "tenant": "original"}
     api.batch_write(
         "people",
-        {
-            "inserts": {"person": {"body": "subject", "ref": source}},
-            "sync_level": "enrichments",
-        },
+        {"inserts": {"person": subject}, "sync_level": "enrichments"},
     )
     assert _wait_until(
         _statement_containing(api, "people", "person", "brief", initial), timeout=60
     )
-    path = api.url + "/tables/people/documents/person/artifacts/brief/dependencies"
+    keys = "/auth/v1/users/observer/api-keys"
+    withdraw_key = change == "withdraw-key"
+    if withdraw_key:
+        token = ingress.post(keys, {"name": "lineage"})
+    path = ingress.url + "/tables/people/documents/person/artifacts/brief/dependencies"
 
-    def dependencies(wait_ms):
+    def dependencies(wait_ms, *, owner=False):
+        bearer = withdraw_key and not owner
+        credentials = (
+            ("admin", AUTH_BOOTSTRAP_PASSWORD)
+            if moved and owner
+            else ("observer", "observer")
+        )
         return requests.get(
             path,
-            auth=("observer", "observer"),
+            auth=None if bearer else credentials,
+            headers={"Authorization": f"Bearer {token['encoded']}"} if bearer else None,
             params={"freshness": "require_current", "wait_timeout_ms": wait_ms},
             timeout=30,
         )
 
     fresh = dependencies(5000)
     assert fresh.status_code == 200 and source in fresh.text, fresh.text
+    if moved:
+        _check_lineage_manifests(ingress, moved=False, statement=initial)
+        _check_lineage_jobs(ingress)
     started = threading.Event()
     resume = threading.Event()
     reply = echo_generator.reply
@@ -5240,30 +7047,54 @@ def test_lineage_wait_loses_admission_across_regrant(
             short = pool.submit(dependencies, 3000)
             long = pool.submit(dependencies, 20000)
             # A separate short poll must observe the stale dependency before
-            # changing grants. Keep the generator blocked until the first
+            # changing visibility. Keep the generator blocked until the first
             # in-flight request would have returned a timeout with lineage.
             pending = dependencies(500)
             assert pending.status_code == 409 and source in pending.text, pending.text
             assert not short.done() and not long.done()
-            removed = api.request_raw(
-                "DELETE", permissions + "?resource=orgs&resourceType=table"
-            )
-            assert removed.status_code == 204, removed.text
-            assert dependencies(0).status_code == 403
-            api.post(
-                permissions,
-                {"resource": "orgs", "resource_type": "table", "type": "read"},
-            )
-            assert dependencies(0).status_code == 409
+            if moved:
+                # The credential and its row policy never change. Only the
+                # destination row changes while both readers wait for it.
+                api.batch_write(
+                    "people",
+                    {
+                        "inserts": {"person": {**subject, "tenant": "other"}},
+                        "sync_level": "write",
+                    },
+                )
+                rejected = dependencies(0)
+                assert rejected.status_code == 404 and source not in rejected.text
+            elif withdraw_key:
+                ingress.delete(f"{keys}/{token['key_id']}")
+                rejected = dependencies(0)
+                assert rejected.status_code == 401 and source not in rejected.text
+            else:
+                removed = ingress.request_raw(
+                    "DELETE", permissions + "?resource=orgs&resourceType=table"
+                )
+                assert removed.status_code == 204, removed.text
+                assert dependencies(0).status_code == 403
+                ingress.post(
+                    permissions,
+                    {"resource": "orgs", "resource_type": "table", "type": "read"},
+                )
+            assert dependencies(0, owner=True).status_code == 409
             denied = short.result(timeout=10)
-            assert denied.status_code == 403 and source not in denied.text, denied.text
+            expected = 404 if moved else 403
+            assert denied.status_code == expected and source not in denied.text, (
+                denied.text
+            )
             assert not long.done()
         finally:
             resume.set()
         denied = long.result(timeout=25)
-        assert denied.status_code == 403 and source not in denied.text, denied.text
-    fresh = dependencies(5000)
+        assert denied.status_code == expected and source not in denied.text, denied.text
+    fresh = dependencies(5000, owner=True)
     assert fresh.status_code == 200 and source in fresh.text, fresh.text
+    if moved:
+        rejected = dependencies(0)
+        assert rejected.status_code == 404 and source not in rejected.text
+        _check_lineage_manifests(ingress, moved=True, statement=updated)
     assert not echo_generator.errors
 
 
@@ -5425,8 +7256,10 @@ def _exercise_restore_binding(
             )
 
     seed(source, sources, "full_text")
-    api.post(
-        f"/tables/{output}/indexes/brief_search",
+    create_index_with_retry(
+        api,
+        output,
+        "brief_search",
         {"type": "full_text", "sources": [{"artifact": "brief", "field": "statement"}]},
     )
     if cluster is not None:
@@ -5669,8 +7502,10 @@ def test_vector_backfill_with_unrelated_rows(
             },
         },
     )
-    api.post(
-        "/tables/historical/indexes/semantic",
+    create_index_with_retry(
+        api,
+        "historical",
+        "semantic",
         {
             "type": "embeddings",
             # Title-only documents are intentional. Strict coverage would

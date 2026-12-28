@@ -19,17 +19,26 @@ import json
 import os
 import re
 import stat
+from copy import copy, deepcopy
+from itertools import chain
 
 from recovery.evidence import canonical_json_sha256 as digest
 from recovery.evidence import (
     file_generation,
+    nested_voter_use,
     publish_checkpoint_bytes,
     string_set,
     timestamp,
     verify_checkpoint_publication,
 )
 from recovery.generations import current_generations
-from recovery.quepaxa import DataProgress, Shard, parse_consensus_owner
+from recovery.key_dependency import valid_nonempty_pin, valid_transfer_scope
+from recovery.quepaxa import (
+    DataProgress,
+    RestartCheckpointCapture,
+    Shard,
+    parse_consensus_owner,
+)
 from recovery.replica_roster import (
     PLACEMENT_FORMAT,
     RAFT_CATALOG_GROUP,
@@ -45,6 +54,9 @@ from recovery.replica_roster import (
     planned_node,
 )
 from recovery.retirement_targets import RetirementTargets
+
+
+_REJOIN_CHECKS = ("cold_reopen", "local_read", "quorum_healthy")
 
 
 def _confirm_checkpoint(directory, path, expected, resume_from, check_current):
@@ -470,7 +482,6 @@ def rotation_step(
             step.update(
                 next_check="membership_transition",
                 from_membership_sha256=handoff[0],
-                required_local_reads=sorted(order),
             )
         if "nonvoting" in stage:
             step["nonvoting"] = sorted(stage["nonvoting"])
@@ -480,7 +491,7 @@ def rotation_step(
             if "outgoing" in group
         }
         if joint:
-            step["joint_groups"] = joint
+            step["joint_groups"] = deepcopy(joint)
         if "placement" in stage:
             step["required_placement_survivors"] = _survivors(stage, voter)
         step["expected_before_process"] = pin["initial_processes"][voter]
@@ -489,7 +500,10 @@ def rotation_step(
         step.update(next_check="final_local_reads", required_ready=sorted(order))
     else:
         step["next_check"] = "verify_retirement"
-    if step["next_check"] in {"membership_transition", "final_local_reads"}:
+    if step["next_check"] == "before_restart":
+        step["required_rejoin_checks"] = list(_REJOIN_CHECKS)
+    elif step["next_check"] in {"membership_transition", "final_local_reads"}:
+        step["required_local_reads"] = sorted(order)
         step["required_live_inputs"] = sorted(order)
     return step
 
@@ -590,12 +604,13 @@ class MountedCheckpoints:
             count,
             step["mounted_data_checkpoints"],
             stage["placement"]["generations"],
+            step.get("mounted_data_prefixes"),
         )
 
     def sample(self, cluster, key_index, members, data):
         current = self.read(cluster, key_index, members)
-        data.sample(current, members)
-        self.latest[cluster] = current
+        positions = data.sample(current, members)
+        self.latest[cluster] = current, data.prefixes.between(data.shards, positions)
 
     def receipt_history(self):
         # Only independently replayed samples can advance without changing
@@ -606,50 +621,277 @@ class MountedCheckpoints:
         for cluster in self.latest:
             step = clusters[cluster].copy()
             del step["mounted_data_checkpoints"]
+            del step["mounted_data_prefixes"]
             clusters[cluster] = step
         return dict(self.previous, clusters=clusters)
 
     def attach(self, progress):
-        for cluster, sample in self.latest.items():
-            progress["clusters"][cluster]["mounted_data_checkpoints"] = sample
+        for cluster, (sample, prefixes) in self.latest.items():
+            progress["clusters"][cluster].update(
+                mounted_data_checkpoints=sample, mounted_data_prefixes=prefixes
+            )
 
 
-def _restart_placement_floor(step, pin, voter, cluster, evidence):
-    """Recover progress from the last verified receipt or approved handoff."""
-    schedule = membership_schedule(pin, set(pin["order"]), cluster=cluster)
-    index = pin["order"].index(voter)
+def _restart_history(step, order, schedule, index):
+    """Require exactly the receipt and handoff history for this stop boundary."""
+    receipts = step.get("receipt_sha256")
+    transitions = step.get("transition_sha256", {})
+    # A joint entry and exit at one boundary share a single proof digest.
+    # Earlier handoffs remain part of the cut after their voters restart.
+    expected = {order[n] for n in schedule if 0 < n <= index}
+    if (
+        not isinstance(receipts, list)
+        or len(receipts) != index
+        or not isinstance(transitions, dict)
+        or transitions.keys() != expected
+        or "final_sha256" not in step
+        or step["final_sha256"] is not None
+        or step.get("required_rejoin_checks") != list(_REJOIN_CHECKS)
+        or not step.keys().isdisjoint(
+            {
+                "from_membership_sha256",
+                "joint_membership_sha256",
+                "required_local_reads",
+                "required_live_inputs",
+            }
+        )
+    ):
+        raise ValueError("inconsistent restart receipt or membership history")
+    seen = set()
+    for value in chain(receipts, transitions.values()):
+        if (
+            not isinstance(value, str)
+            or not re.fullmatch("[0-9a-f]{64}", value)
+            or value in seen
+        ):
+            raise ValueError("invalid or repeated restart evidence digest")
+        seen.add(value)
+
+
+def _restart_stage(step, pin, voter, cluster):
+    """Reconstruct the restart boundary for every consensus and placement mode."""
+    order = pin["order"]
+    voters = string_set(order)
+    schedule = membership_schedule(pin, voters, cluster=cluster)
+    index = order.index(voter)
+    _restart_history(step, order, schedule, index)
     stage = schedule[max(n for n in schedule if n <= index)][-1][0]
+    initial = pin["initial_processes"]
+    processes = step["expected_processes"]
+    joint = {
+        name: group for name, group in stage["groups"].items() if "outgoing" in group
+    }
     if (
         stage["membership_sha256"] != step["membership_sha256"]
-        or step["completed"] != pin["order"][:index]
-        or len(step["receipt_sha256"]) != index
+        or step["completed"] != order[:index]
+        or step["required_ready"] != sorted(voters)
+        or type(step.get("voter_count")) is not int
+        or step["voter_count"] != len(voters)
+        or digest(step.get("group_quorums"))
+        != digest({name: group["quorum"] for name, group in stage["groups"].items()})
+        or digest(step.get("joint_groups", {})) != digest(joint)
+        or step.get("nonvoting", []) != sorted(stage.get("nonvoting", []))
+        or initial.keys() != voters
+        or processes.keys() != voters
+        or step["expected_before_process"] != initial[voter]
+        or any(processes[node] != initial[node] for node in order[index:])
     ):
         raise ValueError("wrong restart placement stage")
+    original = string_set(list(initial.values()))
+    current = string_set(list(processes.values()))
+    if current & original != {initial[node] for node in order[index:]}:
+        raise ValueError("restart process identities do not match completed voters")
+    return stage, schedule, index
+
+
+class _RestartPackages:
+    """Keep one cut and one set of roles per physical snapshot at the stop gate."""
+
+    def __init__(self):
+        self.wals = {}
+        self.packages = {}
+
+    def add(self, ref, use):
+        backend = use.get("backend")
+        group = use.get("group")
+        position = use.get("snapshot_index")
+        scope = use.get("transfer_scope")
+        package = use.get("package_sha256")
+        if (
+            backend not in ("raft", "quepaxa")
+            or "restore_scope" in use
+            or "spool_sha256" in use
+            or any(type(n) is not int or not 0 < n < 2**64 for n in (group, position))
+            or not valid_transfer_scope(scope)
+            or not valid_nonempty_pin(package)
+            or self.wals.setdefault(ref, (backend, group)) != (backend, group)
+        ):
+            raise ValueError("invalid restart snapshot binding")
+        if backend == "raft":
+            # Many snapshots may share a WAL. Each file has a unique
+            # inventory reference within its scope and a single WAL owner.
+            name = use.get("snapshot_ref")
+            generation = use.get("snapshot_term")
+            if (
+                not isinstance(name, str)
+                or not name.strip()
+                or type(generation) is not int
+                or not 0 < generation < 2**64
+                or "generation_id" in use
+                or "selector_sha256" in use
+            ):
+                raise ValueError("invalid Raft restart snapshot")
+            identity = backend, ref[0], name
+        else:
+            # One QuePaxa selector (or a bare successor) per WAL.
+            selector = use.get("selector_sha256")
+            identifier = use.get("generation_id")
+            if (
+                "snapshot_ref" in use
+                or "snapshot_term" in use
+                or "generation_id" not in use
+                or "selector_sha256" not in use
+                or (identifier is None) != (selector is None)
+                or (
+                    identifier is not None
+                    and (
+                        not isinstance(identifier, str)
+                        or not re.fullmatch("[0-9a-f]{32}", identifier)
+                        or not valid_nonempty_pin(selector)
+                    )
+                )
+            ):
+                raise ValueError("invalid QuePaxa restart snapshot")
+            generation = identifier, selector
+            identity = backend, *ref
+        cut = ref, position, generation, scope, package
+        prior, roles = self.packages.setdefault(identity, (cut, set()))
+        role = use["transfer_role"]
+        if (
+            prior != cut
+            or role not in ("primary", "frozen", "payload", "witness", "envelope")
+            or role in roles
+        ):
+            raise ValueError("conflicting restart snapshot roles")
+        roles.add(role)
+
+    def check(self):
+        for (backend, _, _), (_, roles) in self.packages.items():
+            if backend == "raft":
+                if not {"envelope", "payload"} <= roles or (
+                    roles & {"frozen", "witness"} and "primary" not in roles
+                ):
+                    raise ValueError("incomplete Raft restart snapshot roles")
+            elif not {"primary", "payload", "witness"} <= roles or "envelope" in roles:
+                raise ValueError("incomplete QuePaxa restart snapshot roles")
+
+
+def _restart_dependencies(step, pin, cluster, key_index):
+    """Rebuild the next voter's exact key set and recheck every peer's ring."""
+    order = {node: index for index, node in enumerate(pin["order"])}
+    rings = {node: string_set(ring) for node, ring in pin["keyrings"].items()}
+    if rings.keys() != order.keys():
+        raise ValueError("incomplete voter keyring coverage")
+    live = {}
+    envelopes = {}
+    live_stores = set()
+    packages = _RestartPackages()
+    nested = set()
+    required = set()
+    for key, uses in key_index.items():
+        for use in uses:
+            if use["cluster"] != cluster:
+                continue
+            node = use["voter"]
+            if (
+                node not in order
+                or type(use.get("restart_index")) is not int
+                or use["restart_index"] != order[node]
+                or key not in rings[node]
+            ):
+                raise ValueError("restart key use differs from approved voter or ring")
+            if node == step["voter"]:
+                required.add(key)
+            scope = use["scope_id"]
+            ref = scope, use["ref"]
+            store = use["store_id"]
+            retained = use.get("retained", False)
+            if type(retained) is not bool:
+                raise ValueError("invalid restart envelope role")
+            owner = node, store, use["envelope_sha256"], retained
+            if nested_voter_use(use):
+                if "transfer_role" in use:
+                    packages.add(ref, use)
+                nested.add((ref, owner))
+                continue
+            if ref in envelopes:
+                raise ValueError("duplicate restart envelope")
+            envelopes[ref] = owner
+            if not retained:
+                if store in live_stores or live.setdefault(node, scope) != scope:
+                    raise ValueError("inconsistent live voter scope or store")
+                live_stores.add(store)
+    packages.check()
+    if (
+        live.keys() != order.keys()
+        or live[step["voter"]] != step["scope_id"]
+        or not nested <= envelopes.items()
+        or step["required_keys"] != sorted(required)
+        or step["expected_available_keys"] != sorted(rings[step["voter"]])
+    ):
+        raise ValueError("restart decision differs from audited voter dependencies")
+
+
+def _restart_placement_floor(step, stage, schedule, index, voter, evidence, cluster):
+    """Recover progress from the last verified receipt or approved handoff."""
     if step.get("required_placement_survivors") != _survivors(stage, voter):
         raise ValueError("wrong restart placement survivors")
     if not index:
         if evidence is not None:
             raise ValueError("unexpected prior placement evidence")
-        return stage, None, None
-    previous = schedule[max(n for n in schedule if n < index)][-1][0]
+        return None, None
+    previous, groups = schedule[max(n for n in schedule if n < index)][-1]
+    processes = step["expected_processes"]
     if index in schedule:
         expected = step.get("transition_sha256", {}).get(voter)
         if not expected or digest(evidence) != expected:
             raise ValueError("missing or changed prior placement handoff")
         last = evidence[-1] if isinstance(evidence, list) else evidence
+        if (
+            not isinstance(last, dict)
+            or last.get("membership_sha256") != stage["membership_sha256"]
+            or last.get("processes") != processes
+            or string_set(last.get("ready")) != processes.keys()
+            or string_set(last.get("local_reads")) != processes.keys()
+        ):
+            raise ValueError("prior placement handoff differs from confirmed processes")
         reports = last["committed_placements"]
         check_committed_placements(reports, stage)
-        return stage, committed_positions(reports), previous
+        return committed_positions(reports), previous
     if digest(evidence) != step["receipt_sha256"][-1]:
         raise ValueError("missing or changed prior placement receipt")
-    return (
-        stage,
-        check_placement_sample(evidence["restart"]["placement_after"], stage),
-        previous,
-    )
+    # Readiness can recover after an interrupted rejoin. The currently
+    # observed process must be the one that actually confirmed a cold read.
+    returning = step["completed"][-1]
+    _require_rejoin(evidence, cluster, returning, processes.keys(), groups)
+    restart = evidence["restart"]
+    if (
+        evidence.get("rollout") != step["rollout"]
+        or restart.get("membership_sha256") != stage["membership_sha256"]
+        or restart.get("after_process") != processes[returning]
+        or restart.get("processes_after_sha256") != digest(processes)
+    ):
+        raise ValueError("prior placement receipt differs from confirmed processes")
+    return check_placement_sample(restart["placement_after"], stage), previous
 
 
-def require_restart_ready(
+def require_restart_ready(step, pin, **kwargs):
+    """Validate the live boundary for callers that only need the sample."""
+    sample, _ = prepare_restart(step, pin, **kwargs)
+    return sample
+
+
+def prepare_restart(
     step,
     pin,
     *,
@@ -660,11 +902,18 @@ def require_restart_ready(
     restart_files,
     prior_evidence=None,
     prior_data_receipt=None,
+    check_current=None,
 ):
     """Collect a live restart sample between the file audit and its final recheck.
 
-    The first scan can hash large snapshots. Ask for process, readiness,
-    membership and keyring observations only after that work finishes.
+    The first scan can hash large snapshots. After that scan, call observe
+    at least twice for fresh process, readiness, membership and keyring
+    observations surrounding the mounted inventory and approval checks.
+    Reconfirm up to twice if an active QuePaxa cursor advances before
+    the last approval check. Immutable file pins span all observations.
+    As for checkpoint publication, check_current must raise if the operator
+    cancelled the rollout or its approval expired. Retry from the verified
+    step with fresh file and quorum observations.
     """
     if (
         step["next_check"] != "before_restart"
@@ -673,10 +922,13 @@ def require_restart_ready(
         or step["voter"] != voter
     ):
         raise ValueError("restart decision no longer matches the live roster")
+    decision = digest(step)
+    stage, schedule, index = _restart_stage(step, pin, voter, cluster)
+    _restart_dependencies(step, pin, cluster, key_index)
     placement = pin.get("membership_format") == PLACEMENT_FORMAT
     if placement:
-        stage, floor, previous = _restart_placement_floor(
-            step, pin, voter, cluster, prior_evidence
+        floor, previous = _restart_placement_floor(
+            step, stage, schedule, index, voter, prior_evidence, cluster
         )
     data = _data_progress(pin, cluster, key_index)
     if data and step["completed"]:
@@ -692,50 +944,115 @@ def require_restart_ready(
             prior["restart"]["data_checkpoints"]["after"],
             previous["placement"]["generations"],
         )
-    if data and "mounted_data_checkpoints" in step:
-        data.sample(step["mounted_data_checkpoints"], stage["placement"]["generations"])
-    files = list(restart_files.check(cluster, step["expected_processes"], key_index))
-    sample = observe()
-    if (
-        not isinstance(sample, dict)
-        or sample.keys()
-        != {"membership_sha256", "processes", "ready", "keyrings"}
-        | ({"placement_reports"} if placement else set())
-        | ({"data_checkpoints"} if data and "data_checkpoints" in sample else set())
-        or step["membership_sha256"] != sample["membership_sha256"]
-        or step["expected_processes"] != sample["processes"]
-        or string_set(sample["ready"]) != string_set(step["required_ready"])
-    ):
-        raise ValueError("restart decision no longer matches the live roster")
-    if placement:
-        check_placement_sample(sample["placement_reports"], stage, floor)
+    if data and ("mounted_data_checkpoints" in step or "mounted_data_prefixes" in step):
+        data.resume_mounted(
+            step.get("mounted_data_checkpoints"),
+            stage["placement"]["generations"],
+            step.get("mounted_data_prefixes"),
+        )
     if data:
+        # The controller can lag the physical cursor. Track the two readers'
+        # positions independently, sharing the same witnessed log prefixes.
+        controller = copy(data)
+        controller.positions = data.positions.copy()
         members = stage["placement"]["generations"]
-        if "data_checkpoints" in sample:
-            data.sample(sample["data_checkpoints"], members)
-        # Capture the actual pre-stop boundary after the roster observation.
-        # A controller's earlier sample may advance but cannot replace this read.
-        mounted = restart_files.data_checkpoints(
-            cluster, key_index, members, sources=files
+    if check_current is not None:
+        check_current()
+    files = list(restart_files.check(cluster, step["expected_processes"], key_index))
+    if check_current is not None:
+        check_current()
+    # A controller normally returns a detached snapshot. Its first response
+    # can still look valid after the mounted reads or a lease renewal outlast
+    # a peer. Sample again before returning and keep the same inventory pins
+    # across all calls. Allow up to two new confirmations if a serving
+    # checkpoint advances during the final inventory walk. Keep every
+    # witnessed prefix and position, including in a discarded observation.
+    for attempt in range(4):
+        confirming = attempt > 0
+        cursors = []
+        sample = observe()
+        # Any observation can wait on quorum. Check for withdrawn approval
+        # before using even an incomplete reply or reading mounted cursors.
+        observed = digest(sample) if isinstance(sample, dict) else None
+        if check_current is not None:
+            check_current()
+        if (
+            not isinstance(sample, dict)
+            or sample.keys()
+            != {"membership_sha256", "processes", "ready", "keyrings"}
+            | ({"placement_reports"} if placement else set())
+            | ({"data_checkpoints"} if data and "data_checkpoints" in sample else set())
+            or step["membership_sha256"] != sample["membership_sha256"]
+            or step["expected_processes"] != sample["processes"]
+            or string_set(sample["ready"]) != string_set(step["required_ready"])
+        ):
+            raise ValueError("restart decision no longer matches the live roster")
+        processes = sample["processes"]
+        keyrings = sample["keyrings"]
+        if (
+            not isinstance(keyrings, dict)
+            or keyrings.keys() != processes.keys()
+            or keyrings.keys() != pin["keyrings"].keys()
+            or any(
+                string_set(keys) != string_set(pin["keyrings"][node])
+                for node, keys in keyrings.items()
+            )
+        ):
+            raise ValueError("live voter keyrings differ from restart plan")
+        if placement:
+            floor = check_placement_sample(sample["placement_reports"], stage, floor)
+        if data:
+            positions = {}
+            if "data_checkpoints" in sample:
+                positions = controller.sample(sample["data_checkpoints"], members)
+            # Never release inventory or WAL selector pins on a retry. Only
+            # the active application cursor may be replaced by a later cut.
+            mounted = restart_files.data_checkpoints(
+                cluster,
+                key_index,
+                members,
+                sources=files,
+                cursor_sources=cursors,
+            )
+            if confirming:
+                mounted = deepcopy(mounted)
+            physical = data.sample(mounted, members)
+            if any(physical[key] < index for key, index in positions.items()):
+                raise ValueError("mounted QuePaxa checkpoint trails live progress")
+        if not current_generations(files):
+            raise ValueError("restart files changed during live observation")
+        confirm_cursors = confirming and bool(cursors)
+        cursor_changed = confirm_cursors and not current_generations(cursors)
+        if check_current is not None:
+            check_current()
+            # The operator may have refreshed mounts while checking its lease.
+            if not current_generations(files) or (
+                confirm_cursors
+                and not cursor_changed
+                and not current_generations(cursors)
+            ):
+                raise ValueError("restart files changed during approval")
+        # Keep the receipt independent of mutable controller caches, including
+        # nested process and keyring observations.
+        receipt = deepcopy(sample)
+        if (
+            digest(step) != decision
+            or restart_inputs_digest(cluster, pin, digest(key_index))
+            != step["restart_inputs_sha256"]
+            or digest(receipt) != observed
+        ):
+            raise ValueError("restart inputs changed during live observation")
+        if confirming and not cursor_changed:
+            break
+    else:
+        raise ValueError("QuePaxa application checkpoint changed during confirmation")
+    capture = None
+    if data:
+        receipt["data_checkpoints"] = mounted
+        capture = RestartCheckpointCapture(
+            data, voter, nonvoting=stage.get("nonvoting", ())
         )
-        data.sample(mounted, members)
-        sample = dict(sample, data_checkpoints=mounted)
-    processes = sample["processes"]
-    keyrings = sample["keyrings"]
-    if (
-        not isinstance(keyrings, dict)
-        or keyrings.keys() != processes.keys()
-        or keyrings.keys() != pin["keyrings"].keys()
-        or any(
-            string_set(keys) != string_set(pin["keyrings"][node])
-            for node, keys in keyrings.items()
-        )
-        or sorted(keyrings[voter]) != step["expected_available_keys"]
-    ):
-        raise ValueError("live voter keyrings differ from restart plan")
-    if not current_generations(files):
-        raise ValueError("restart files changed during live observation")
-    return sample
+    return receipt, capture
 
 
 def restart_keys(planned, key_index):
@@ -835,9 +1152,7 @@ def voter_rows(rows, *, observed, rolling=False):
         fields |= {
             "inventory_sha256",
             "recovered_at",
-            "cold_reopen",
-            "local_read",
-            "quorum_healthy",
+            *_REJOIN_CHECKS,
         }
     if not isinstance(rows, list) or not rows:
         raise ValueError("expected a nonempty voter roster")
@@ -970,6 +1285,28 @@ def require_raft_catalog_restart(
     ):
         raise ValueError("Raft catalog did not apply the restart cut")
     return cut
+
+
+def _require_rejoin(row, cluster, voter, voters, groups):
+    """Only a cold read on this voter and a surviving quorum finish a restart."""
+    if (
+        row.get("cluster") != cluster
+        or row.get("voter") != voter
+        or any(row.get(field) is not True for field in _REJOIN_CHECKS)
+    ):
+        raise ValueError("missing voter cold reopen, local read or quorum confirmation")
+    restart = row["restart"]
+    during = string_set(restart["ready_during"])
+    # A global majority can hide an unavailable shard. Use the voters
+    # continuously ready during the whole outage for each group.
+    if (
+        string_set(restart["ready_before"]) != voters
+        or string_set(restart["ready_after"]) != voters
+        or not during <= voters - {voter}
+        or any(len(during & members) < quorum for members, quorum in groups)
+    ):
+        raise ValueError("incomplete readiness or lost group quorum")
+    return during
 
 
 def check_rolling_recovery(
@@ -1166,8 +1503,10 @@ def check_rolling_recovery(
                     "available_keys",
                 }
                 or restart["membership_sha256"] != stage["membership_sha256"]
+                or row.get("scope_id") != planned[cluster, voter]["scope_id"]
             ):
                 raise ValueError("missing restart evidence or changed membership")
+            ready_during = _require_rejoin(row, cluster, voter, voters, groups)
             if voter in quepaxa:
                 previous_prefix = require_quepaxa_catalog_restart(
                     restart[catalog_kind],
@@ -1216,10 +1555,11 @@ def check_rolling_recovery(
                     positions,
                     stage,
                     voter,
+                    ready=ready_during,
                 )
             if data:
                 if prior_mount and prior_mount[0] == completed_count - 1:
-                    data.sample(*prior_mount[1:])
+                    data.resume_mounted(*prior_mount[1:])
                     prior_mount = None
                 data.restart(
                     restart["data_checkpoints"],
@@ -1262,22 +1602,9 @@ def check_rolling_recovery(
                 or not set(planned[cluster, voter]["stores"].values()) <= available
             ):
                 raise ValueError("incomplete successor-only recovery key set")
-            before, during, after = (
-                string_set(restart[field])
-                for field in ("ready_before", "ready_during", "ready_after")
-            )
-            # A global majority can hide an unavailable shard. Use the voters
-            # continuously ready during the whole outage for each group.
-            if (
-                before != voters
-                or after != voters
-                or not during <= voters - {voter}
-                or any(len(during & members) < quorum for members, quorum in groups)
-            ):
-                raise ValueError("incomplete readiness or lost group quorum")
 
         if prior_mount and prior_mount[0] == completed_count:
-            data.sample(*prior_mount[1:])
+            data.resume_mounted(*prior_mount[1:])
             prior_mount = None
         mounted_stage = stage
         if progress or record_steps:
@@ -1353,7 +1680,7 @@ def check_rolling_recovery(
             data.sample(result["data_checkpoints"], members)
             if mounted_checkpoints is not None:
                 if prior_mount:
-                    data.sample(*prior_mount[1:])
+                    data.resume_mounted(*prior_mount[1:])
                 mounted_checkpoints.sample(cluster, key_index, members, data)
         check_live_inputs(result["live_inputs"], live, rings)
     summary = {"cluster_count": len(clusters), "group_count": group_count}

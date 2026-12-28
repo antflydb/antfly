@@ -307,7 +307,7 @@ pub fn main(init: std.process.Init) !void {
         // open its application projection. Keep both owners through sealing.
         var source: HandoffSource = .{ .projection = projection };
         defer source.deinit();
-        var held = try raft.storage.WalReplicaState.prepareQuePaxaHandoff(a, root, node_id, package.value.plan, key, &source);
+        var held = try raft.storage.WalReplicaState.prepareQuePaxaHandoff(a, root, node_id, .{}, package.value.plan, key, &source);
         defer held.deinit();
         var stop_after_seal = false;
         if (std.mem.eql(u8, mode, "prepare")) {

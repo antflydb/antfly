@@ -33,6 +33,14 @@ class RootVerificationError(ValueError):
     pass
 
 
+def artifact_generation(root, limit, *, independent):
+    # Each restored tree stays on its root device. Retained live trees
+    # may span devices and must still count toward key retirement.
+    return root_generation(
+        root.absolute(), limit, independent=independent, single_filesystem=independent
+    )
+
+
 def authenticate_artifact_root(
     copy,
     args,
@@ -49,7 +57,7 @@ def authenticate_artifact_root(
     if profile_generation is not None:
         observed.append(profile_generation)
     limit = DEFAULT_ROOT_BYTES if args.max_input_bytes is None else args.max_input_bytes
-    generation = root_generation(root.absolute(), limit, independent=independent)
+    generation = artifact_generation(root, limit, independent=independent)
     if expected_tree is not None and generation != expected_tree:
         raise RootVerificationError("source_changed")
     if not current_generations(authorities) or not current_generations(observed):
@@ -60,7 +68,7 @@ def authenticate_artifact_root(
         "storage",
         ARTIFACT_ROOTS[copy["format"]][0],
         root,
-        copy["namespace"],
+        copy["owner"] if copy["format"] == "workflow_artifacts" else copy["namespace"],
         keyring,
     ]
     if args.max_input_bytes is not None:
@@ -78,6 +86,8 @@ def authenticate_artifact_root(
     ):
         raise RootVerificationError("root_inventory_mismatch")
     proof = {field: report[field] for field in ("format", "sha256", *ROOT_EVIDENCE)}
+    if copy["format"] == "workflow_artifacts":
+        proof["owner"] = copy["owner"]
     proof.update(descriptor_fields(report))
     retained_dependencies(proof, False)
     return proof, observed

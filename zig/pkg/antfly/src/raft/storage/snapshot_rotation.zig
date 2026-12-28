@@ -20,16 +20,14 @@ const fs = @import("antfly_runtime_fs").fs_paths;
 const RaftOwner = @import("../../storage/replica_protection.zig").Raft;
 const replica = @import("../../replication/replica_root.zig");
 const encrypted = @import("snapshot_payload_encryption.zig");
+const snapshot_files = @import("../../storage/snapshot_files.zig");
 const Dir = std.Io.Dir;
 const File = std.Io.File;
 const A = std.mem.Allocator;
 
 const apply_snapshot = @import("../../data/storage/managed_apply_snapshot.zig");
 
-pub const Transfer = struct {
-    keyring: []const u8,
-    scope: [16]u8,
-};
+pub const Transfer = apply_snapshot.RetainedCheckpoint.Transfer;
 
 pub const Input = struct {
     transfer: ?Transfer = null,
@@ -43,22 +41,19 @@ pub const Input = struct {
 };
 
 fn requireSameFile(before: File.Stat, after: File.Stat) !void {
-    if (before.kind != after.kind or before.inode != after.inode or before.size != after.size or
-        !std.meta.eql(before.mtime, after.mtime) or !std.meta.eql(before.ctime, after.ctime)) return error.SourceFileChanged;
+    if (!snapshot_files.sameVersion(before, after)) return error.SourceFileChanged;
 }
 
 fn openSource(dir: Dir, io: std.Io, name: []const u8, limit: u64, original: *File.Stat) !File {
-    const info = try dir.statFile(io, name, .{ .follow_symlinks = false });
-    if (info.kind != .file) return error.InvalidSnapshot;
-    if (info.size > limit) return error.SnapshotPayloadTooLarge;
-    const file = try dir.openFile(io, name, .{ .follow_symlinks = false, .allow_directory = false });
-    errdefer file.close(io);
-    try requireSameFile(info, try file.stat(io));
-    original.* = info;
-    return file;
+    const source = try snapshot_files.Published.openFile(io, dir, name, limit, error.InvalidSnapshot);
+    original.* = source.before;
+    return source.file;
 }
 
-fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, keys: ?apply_snapshot.TransferKeys) ![]u8 {
+fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, keys: ?apply_snapshot.TransferReport) ![]u8 {
+    if (keys) |report| {
+        if (report.index != result.receipt.identity.index) return error.SnapshotPayloadIdentityMismatch;
+    }
     const fields = .{
         .format = "raft_snapshot",
         .owner = input.owner,
@@ -70,14 +65,14 @@ fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, 
         .ciphertext_digest = std.fmt.bytesToHex(result.ciphertext_digest, .lower),
         .cipher = result.cipher,
         .changed = result.changed,
-        .transfer_scope = if (input.transfer) |transfer| std.fmt.bytesToHex(transfer.scope, .lower) else null,
-        .transfer_ciphers = if (keys) |ids| ids.ciphers else null,
-        .transfer_dependencies = if (keys) |ids| ids.descriptors() else null,
-        .transfer_materialization = if (keys) |ids| std.fmt.bytesToHex(ids.materialization, .lower) else null,
-        .payload_key_id = if (keys) |ids| ids.payload.key_id else null,
-        .witness_key_id = if (keys != null and keys.?.witness != null) keys.?.witness.?.key_id else null,
-        .primary_key_id = if (keys != null and keys.?.primary != null) keys.?.primary.?.key_id else null,
-        .frozen_key_id = if (keys != null and keys.?.frozen != null) keys.?.frozen.?.key_id else null,
+        .transfer_scope = if (keys) |ids| ids.transfer_scope else null,
+        .transfer_ciphers = if (keys) |ids| ids.transfer_ciphers else null,
+        .transfer_dependencies = if (keys) |ids| ids.transfer_dependencies else null,
+        .transfer_materialization = if (keys) |ids| ids.transfer_materialization else null,
+        .payload_key_id = if (keys) |ids| ids.payload_key_id else null,
+        .witness_key_id = if (keys) |ids| ids.witness_key_id else null,
+        .primary_key_id = if (keys) |ids| ids.primary_key_id else null,
+        .frozen_key_id = if (keys) |ids| ids.frozen_key_id else null,
     };
     const dep = result.dependency();
     if (keys != null) return dep.reportJson(a, .raft_snapshot, fields, .{});
@@ -85,29 +80,31 @@ fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, 
 }
 
 const TransferInspection = struct {
-    retained: apply_snapshot.RetainedTransfer,
+    checkpoint: *apply_snapshot.RetainedCheckpoint,
     group: u64,
     input: Input,
-    keys: ?apply_snapshot.TransferKeys = null,
 
     pub fn inspect(self: *@This(), reader: *std.Io.Reader, witness: []const u8) !void {
-        self.keys = try self.retained.verify(.raft, self.group, self.input.index, self.input.term, reader, witness, self.input.max_bytes);
+        try self.checkpoint.verifyTransfer(self.group, self.input.index, self.input.term, reader, witness, self.input.max_bytes);
     }
 };
 
 pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
+    var checkpoint = try apply_snapshot.RetainedCheckpoint.begin(a, io, .raft, .{
+        .journal = input.keyring,
+        .replacement = input.replacement,
+        .transfer = input.transfer,
+    });
+    defer checkpoint.deinit();
     var inspection: TransferInspection = undefined;
-    const inspector: ?*TransferInspection = if (input.transfer) |transfer| blk: {
+    const inspector: ?*TransferInspection = if (input.transfer != null) blk: {
         inspection = .{
             .group = (try RaftOwner.parse(input.owner)).group,
-            .retained = try apply_snapshot.RetainedTransfer.begin(a, io, transfer.keyring, transfer.scope),
+            .checkpoint = &checkpoint,
             .input = input,
         };
         break :blk &inspection;
     } else null;
-    defer if (inspector) |visitor| {
-        if (visitor.keys) |keys| keys.deinit(a);
-    };
     const current: encrypted.Config = .{ .owner = input.owner, .keyring_path = input.keyring };
     const replacement = input.replacement orelse {
         var before: File.Stat = undefined;
@@ -115,7 +112,7 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
         defer file.close(io);
         const verified = try encrypted.verifyInspected(a, io, file, input.index, input.term, current, inspector);
         try requireSameFile(before, try Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false }));
-        return encode(a, input, &verified, before.size, if (inspector) |v| v.keys.? else null);
+        return encode(a, input, &verified, before.size, try checkpoint.report(false));
     };
 
     // Catalog-managed cohort snapshots have additional pinned evidence.
@@ -127,8 +124,7 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
     const base = if (retained) std.fs.path.dirname(parent) orelse return error.InvalidSnapshot else parent;
     if (!std.mem.eql(u8, std.fs.path.basename(base), "snapshots")) return error.InvalidSnapshot;
     if (retained) {
-        if (name.len != 69 or !std.mem.endsWith(u8, name, ".snap")) return error.InvalidSnapshotRetention;
-        for (name[0..64]) |byte| if (!std.ascii.isHex(byte)) return error.InvalidSnapshotRetention;
+        if (!@import("snapshot_payload_store.zig").isRetainedPayloadName(name)) return error.InvalidSnapshotRetention;
     } else {
         var buf: [64]u8 = undefined;
         const expected = try std.fmt.bufPrint(&buf, "state-{d}-{d}.snap", .{ input.index, input.term });
@@ -154,7 +150,7 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
         input.index, input.term, std.mem.readInt(u64, &random, .little),
     });
     var pending = false;
-    defer if (pending) snapshots.deleteFile(io, tmp) catch {};
+    defer if (pending) snapshot_files.discardFile(io, snapshots, tmp);
     var candidate: File.Stat = undefined;
     var original: File.Stat = undefined;
     const result = blk: {
@@ -170,14 +166,22 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
     };
     try requireSameFile(original, try dir.statFile(io, name, .{ .follow_symlinks = false }));
     try requireSameFile(candidate, try snapshots.statFile(io, tmp, .{ .follow_symlinks = false }));
+    try checkpoint.requireStable(result.changed);
     if (result.changed) {
         try Dir.rename(snapshots, tmp, dir, name, io);
     } else {
         try snapshots.deleteFile(io, tmp);
     }
     pending = false;
+    // Rename can advance ctime. Match the staged inode and contents first,
+    // then pin its installed generation across both directory barriers.
+    const installed = try dir.statFile(io, name, .{ .follow_symlinks = false });
+    var expected = if (result.changed) candidate else original;
+    if (result.changed) expected.ctime = installed.ctime;
+    try requireSameFile(expected, installed);
     // Retry both directory barriers even if a previous rename succeeded.
     if (retained) try fs.syncDirectoryHandlePortable(io, dir);
     try fs.syncDirectoryHandlePortable(io, snapshots);
-    return encode(a, input, &result, if (result.changed) candidate.size else original.size, if (inspector) |v| v.keys.? else null);
+    try requireSameFile(installed, try Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false }));
+    return encode(a, input, &result, installed.size, try checkpoint.report(result.changed));
 }
