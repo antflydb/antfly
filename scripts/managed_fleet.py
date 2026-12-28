@@ -92,8 +92,9 @@ class Member:
             before_reclaim=before_reclaim,
             verify_phase=verify_phase,
             # A durable member can be ahead of an interrupted coordinator.
-            # Keep its source until the entire rotation has been verified.
-            require_rotation_source=not completed_fleet,
+            # Keep its source through fleet verification for both field
+            # rotation and file rewrap, even after local completion.
+            require_cutover_source=not completed_fleet,
         )
 
 

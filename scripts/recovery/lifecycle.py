@@ -1084,7 +1084,14 @@ def _verify_rewrap_cancellation(plan, state, candidate, files, policy, active):
 
 
 def _rewrap_observation(
-    table, plan, secret, pin_active=None, pin_predecessor=None, *, cancellation=None
+    table,
+    plan,
+    secret,
+    pin_active=None,
+    pin_predecessor=None,
+    *,
+    cancellation=None,
+    require_source=True,
 ):
     """Identify the original pair or the authorized successor, including native fences."""
     scope = plan["scope"]
@@ -1125,6 +1132,7 @@ def _rewrap_observation(
             if (None if row["version"] is None else _raw(row["version"]).hex())
             == previous
         ]
+        predecessor = next((row for row in files if row["version"] == previous), None)
         _require(
             version is not None
             and version != previous
@@ -1132,15 +1140,14 @@ def _rewrap_observation(
             and _raw(prior[0]["keys"]["file_id"]).hex() == active["file_id"]
             and _raw(prior[0]["keys"]["file_envelope_sha256"]).hex()
             == plan["file_envelope_sha256"]
-            and any(
-                item["role"] == "retired"
-                and item["version"] == previous
-                and item["presence"] == "file"
-                for item in files
-            ),
+            and predecessor is not None
+            and predecessor["role"] == "retired"
+            and (not require_source or predecessor["presence"] == "file"),
             "rewrap predecessor changed",
         )
-        retained = previous, "file"
+        # A completed receipt can outlive a separate predecessor reclaim.
+        # Keep the observed absence pinned through close and peer checks.
+        retained = previous, predecessor["presence"]
     else:
         _require(version == previous, "rewrap source version changed")
     if job is not None:
@@ -1856,7 +1863,7 @@ def advance_offline(
     verify_phase=None,
     before_reclaim=None,
     store_pin=None,
-    require_rotation_source=False,
+    require_cutover_source=False,
 ):
     """Keep the same authority and receipt around each blocking SDK boundary."""
     plan = deepcopy(plan)
@@ -1913,7 +1920,7 @@ def advance_offline(
             pin_active=store_pin.pin_cold_active if store_pin is not None else None,
             pin_candidate=store_pin.pin_active if store_pin is not None else None,
             pin_stage=store_pin.pin_stage if store_pin is not None else None,
-            require_rotation_source=require_rotation_source,
+            require_cutover_source=require_cutover_source,
         )
 
 
@@ -1936,7 +1943,7 @@ def advance(
     pin_active=None,
     pin_candidate=None,
     pin_stage=None,
-    require_rotation_source=False,
+    require_cutover_source=False,
 ):
     """Validate a plan or advance one durable step. Cancel only before publication."""
     # The caller may retain and edit the plan while opening a table or
@@ -2071,6 +2078,7 @@ def advance(
                     pin_active,
                     pin_predecessor,
                     cancellation=state if state["phase"] == "cancelled" else None,
+                    require_source=require_cutover_source,
                 )
                 _require(
                     not pending and published == (state["phase"] == "complete"),
@@ -2156,7 +2164,7 @@ def advance(
                     operator_secret,
                     pin_active,
                     pin_predecessor,
-                    require_source=require_rotation_source,
+                    require_source=require_cutover_source,
                 )
                 _bind_active(state, active)
             else:

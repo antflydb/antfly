@@ -224,6 +224,30 @@ def test_offline_rewrap_pins_a_cold_file_through_close(
         assert rewrap_plan(db.protected_table("docs"), secret, "field", "new") == after
     assert file_generation(file.stat()) == cut
 
+    # Reopen at every boundary. Reclaiming the old file must leave the
+    # authenticated rewrap receipt usable on both document and column stores.
+    def step(plan, **flags):
+        with lifecycle.open_offline(root, {}, options, secret, lambda: None) as db:
+            return advance(
+                db, plan, tmp_path / plan["operation"], operator_secret=secret, **flags
+            )
+
+    rewrap = dict(after, scope="file")
+    complete = step(rewrap)
+    assert complete["phase"] == "complete"
+    retire = dict(
+        operation="retire",
+        table=rewrap["table"],
+        version=rewrap["version"],
+        expected_file_id=rewrap["expected_file_id"],
+        envelope_sha256=rewrap["file_envelope_sha256"],
+    )
+    assert step(retire)["phase"] == "verified"
+    assert step(retire, reclaim=True)["phase"] == "complete"
+    assert not file.exists()
+    assert step(rewrap) == complete
+    assert not file.exists()
+
 
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
@@ -517,6 +541,57 @@ def test_rewrap_resume_checks_signed_predecessor_before_finishing_fence(
             step(cancel=True, dry_run=preview)
     assert table.rewrap_key.call_count == 2
     assert path.read_bytes() == complete
+
+
+@pytest.mark.parametrize("version", [None, "cc" * 16])
+def test_file_rewrap_retry_after_reclaim_requires_completed_receipt(
+    tmp_path, rewrap_table, version
+):
+    db = Mock()
+    db.protected_table.return_value = table = rewrap_table
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "checkpoint"
+    source = table.file_inventory.return_value["file_generations"][0]
+    source["version"] = version
+    plan = rewrap_plan(table, secret, "file", "new")
+
+    def step(**options):
+        return advance(db, plan, path, operator_secret=secret, **options)
+
+    def publish(*args, **kwargs):
+        publish_rewrap(table)
+        raise OSError("lost publication reply")
+
+    table.rewrap_key.side_effect = publish
+    with pytest.raises(OSError, match="lost publication reply"):
+        step()
+    # Even with no pending writer fence, publication still needs the
+    # original source until the receipt itself is durable.
+    intent = path.read_bytes()
+    source["presence"] = "missing"
+    with pytest.raises(ValueError, match="rewrap predecessor"):
+        step()
+    assert path.read_bytes() == intent
+    source["presence"] = "file"
+    complete = step()
+    assert complete["phase"] == "complete"
+    receipt = path.read_bytes()
+
+    # A separate retirement can then remove the file. The signed
+    # history and exact predecessor identity must still be available.
+    source["presence"] = "missing"
+    pin = Mock()
+    assert step(pin_predecessor=pin) == complete
+    pin.assert_called_once_with(2, version, "missing")
+    history = table.policy.return_value["retired_generations"]["files"]
+    history[0]["keys"]["file_envelope_sha256"] = [12] * 32
+    with pytest.raises(ValueError, match="rewrap predecessor"):
+        step()
+    history.clear()
+    with pytest.raises(ValueError, match="rewrap predecessor"):
+        step()
+    assert path.read_bytes() == receipt
+    table.rewrap_key.assert_called_once()
 
 
 def test_published_rewrap_fence_blocks_fleet_inventory(rewrap_table):
@@ -7092,8 +7167,29 @@ def test_fleet_rewrap_pins_predecessor_through_cold_reopen(
         call()
     assert (state / "fleet.json").read_bytes() == previous
     right.key_dependencies.side_effect = None
+    retained = left.file_inventory.return_value["file_generations"][0]
+    source.unlink()
+    retained["presence"] = "missing"
+    with pytest.raises(ValueError, match="rewrap predecessor"):
+        call()
+    assert (state / "fleet.json").read_bytes() == previous
+    source.write_bytes(b"source")
+    retained["presence"] = "file"
     assert call()["phase"] == "complete"
+    complete = (state / "fleet.json").read_bytes()
+    source.unlink()
+    retained["presence"] = "missing"
     assert call("--verify-phase", "complete")["verified_members"] == 2
+    assert call()["phase"] == "complete"
+
+    def restore_source(**kwargs):
+        source.write_bytes(b"source")
+        return right.key_dependencies.return_value
+
+    right.key_dependencies.side_effect = restore_source
+    with pytest.raises(ValueError, match="managed predecessor changed"):
+        call("--verify-phase", "complete")
+    assert (state / "fleet.json").read_bytes() == complete
     left.rewrap_key.assert_called_once()
     right.rewrap_key.assert_called_once()
 
