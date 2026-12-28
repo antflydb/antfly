@@ -150,7 +150,20 @@ pub const SourceAction = enum { fence, install, cancel };
 /// Initial FK-bearing CREATE has no prior child catalog. Metadata keeps the
 /// candidate and owner descriptors hidden until every parent has accepted the
 /// new generation and each child owner has a durable provision/release proof.
-pub const InitialChildAction = enum { provision, release, cancel };
+pub const InitialChildAction = enum {
+    provision,
+    release,
+    cancel,
+
+    // Only phases that can publish a child root attest that root. Cancellation
+    // records the applied tombstone. Physical retirement has its own proof.
+    pub fn attestsChildRoot(self: InitialChildAction) bool {
+        return switch (self) {
+            .provision, .release => true,
+            .cancel => false,
+        };
+    }
+};
 
 pub const InitialChildRequest = struct {
     plan_id: [16]u8,
@@ -179,7 +192,7 @@ pub const InitialChildRequest = struct {
             self.child_group_id == 0 or self.child_group_id != group_id or
             self.child_table_name.len == 0 or self.child_table_name.len > 256 or
             !std.unicode.utf8ValidateSlice(self.child_table_name) or
-            (self.request_mldsa87 and self.action == .cancel)) return error.InvalidGenerationPublication;
+            (self.request_mldsa87 and !self.action.attestsChildRoot())) return error.InvalidGenerationPublication;
     }
 };
 
@@ -283,7 +296,7 @@ pub const InitialChildReceipt = struct {
         const scope = binding.creation_scope orelse return error.InvalidGenerationPublication;
         const image = binding.binding;
         if (self.root_attestation != null or self.applied_term != 0 or self.applied_index != 0 or
-            self.action == .cancel or (self.action == .provision and binding.kind != .initialized) or image.descriptor.kind != .unlogged or
+            !self.action.attestsChildRoot() or (self.action == .provision and binding.kind != .initialized) or image.descriptor.kind != .unlogged or
             image.has_user_data or image.has_transaction_state or image.schema_version != self.schema_version or
             image.table_id != self.namespace.table_id or image.shard_id != self.namespace.shard_id or image.range_id != self.namespace.range_id or
             !std.mem.eql(u8, &scope.plan_id, &self.plan_id) or !std.mem.eql(u8, &scope.plan_digest, &self.plan_digest))
@@ -303,7 +316,10 @@ pub const InitialChildReceipt = struct {
             try requireCapturedPosition(self, request.native_owner, self.namespace);
             if (request.request_mldsa87 and (if (request.native_owner != null) self.fk_generation_mldsa87 == null else self.root_attestation == null or self.root_attestation.?.mldsa87 == null))
                 return error.InvalidGenerationPublication;
-            if (self.root_attestation) |proof| try proof.verify(self.digest());
+            if (self.root_attestation) |proof| {
+                if (!self.action.attestsChildRoot()) return error.InvalidGenerationPublication;
+                try proof.verify(self.digest());
+            }
         }
         if (!std.mem.eql(u8, &self.plan_id, &request.plan_id) or
             self.child_table_id != request.child_table_id or
@@ -660,6 +676,30 @@ test "initial FK child receipt binds hidden owner and empty state" {
     var first_epoch = receipt;
     first_epoch.schema_version = 0;
     try first_epoch.validate(request);
+    var cancel = request;
+    cancel.action = .cancel;
+    var canceled = receipt;
+    canceled.action = .cancel;
+    try canceled.validate(cancel);
+    // Even a correctly signed root is not part of the cancellation receipt.
+    const seed: [32]u8 = @splat(7);
+    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const root: root_signing.State = .{ .root_incarnation = 11, .seed = seed, .public_key = pair.public_key.toBytes() };
+    const proof: @import("../metadata/initial_child_root_attestation.zig").Attestation = .{
+        .identity = .{ .metadata_incarnation = @splat('a'), .node_id = 9, .store_id = 11, .root_incarnation = root.root_incarnation, .public_key = root.public_key },
+        .reporter_incarnation = 3,
+        .replica_id = 1,
+        .root_generation = 1,
+        .signature = @splat(0),
+    };
+    canceled.root_attestation = try proof.sign(root, canceled.digest());
+    try canceled.root_attestation.?.verify(canceled.digest());
+    try std.testing.expectError(error.InvalidGenerationPublication, canceled.validate(cancel));
+    cancel.request_mldsa87 = true;
+    try std.testing.expectError(error.InvalidGenerationPublication, cancel.validate(9));
+    try std.testing.expect(InitialChildAction.provision.attestsChildRoot());
+    try std.testing.expect(InitialChildAction.release.attestsChildRoot());
+    try std.testing.expect(!InitialChildAction.cancel.attestsChildRoot());
     var changed = receipt;
     changed.row_count = 1;
     try std.testing.expectError(error.InvalidGenerationPublication, changed.validate(request));

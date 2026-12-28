@@ -30,6 +30,7 @@ const Request = local.api_distributed_txn_contract.TableCommitRequest;
 const Statement = struct { statement: S, parameters: []const Json = &.{} };
 const Payload = struct { id: S, statements: []const Statement };
 const Receipt = @import("tenant_receipt.zig").Receipt;
+var receipt_diagnostic_gate: local.api_bounded_diagnostic_gate.Gate = .{};
 const Participant = struct {
     name: S,
     x: docs.Access,
@@ -56,7 +57,8 @@ const ReceiptProbe = struct {
     key: S,
 
     pub fn read(self: ReceiptProbe) !?Receipt {
-        const prior = (try docs.Stream.read(self.access, self.control, self.key)) orelse return null;
+        const prior = (docs.Stream.read(self.access, self.control, self.key) catch |err|
+            return local.sql_errors.catalogReadError(err)) orelse return null;
         return try std.json.parseFromSliceLeaky(Receipt, self.access.a, prior.json, .{});
     }
 
@@ -170,25 +172,43 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         request.* = try docs.prepareParticipant(part.x, cuts, .{ .table = part.name, .op = .transaction }, part.batch, part.guards.items, stream, &.{}, &tx);
     }
     requests[parts.count()] = .{ .table_name = control, .writes = tx.writes.items, .deletes = tx.deletes, .predicates = tx.guards.items };
-    for (parts.values()) |part| {
-        try authorize(part.x, part.name);
-        try adapter.verify(a, part.x.table);
-    }
-    try cuts.validate(adapter);
-    try x.grant.recheck(try grants.capture(a, x.server, caller, x.context));
-    try x.context.ensureActive();
-    const writer = x.server.table_writes orelse return error.ReadUnavailable;
-    const result = writer.commitTransactionWithCancellation(a, requests, .write, x.context.cancellation) catch |err| {
-        const failure = switch (err) {
-            error.CommitDecisionUnknown, error.AbortDecisionNotDurable, error.RaftBatchWriteOutcomeUnknown, error.SqlMutationOutcomeUnknown, error.UnexpectedHttpStatus => error.SqlMutationOutcomeUnknown,
-            error.VersionConflict, error.UniqueConstraintViolation, error.IntentConflict => err,
-            else => return err,
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        // The participant predicates, receipt key and stream fragment guards
+        // stay fixed across a proven abort. Recheck the original authorization
+        // and catalog cut on every attempt, using the same request deadline.
+        try x.context.ensureActive();
+        for (parts.values()) |part| {
+            try authorize(part.x, part.name);
+            try adapter.verify(a, part.x.table);
+        }
+        try cuts.validate(adapter);
+        try x.grant.recheck(try grants.capture(a, x.server, caller, x.context));
+        try x.context.ensureActive();
+        var commit_arena = std.heap.ArenaAllocator.init(x.scratchAllocator());
+        defer commit_arena.deinit();
+        const commit = commitOnce(x, commit_arena.allocator(), requests) catch |err| {
+            const reconciled = receipt.resolveAttempt(probe, err, attempt) catch |resolution| {
+                if (resolution == error.SqlMutationOutcomeUnknown and receipt_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
+                    std.log.warn("tenant transaction outcome unresolved attempt={} err={s}", .{ attempt + 1, @errorName(err) });
+                return resolution;
+            };
+            if (reconciled) |rows|
+                return respond(x, input.id, rows, "recorded");
+            continue;
         };
-        return respond(x, input.id, try receipt.reconcile(probe, failure), "recorded");
-    };
-    const commit = switch (result orelse return respond(x, input.id, try receipt.reconcile(probe, error.SqlMutationOutcomeUnknown), "recorded")) {
-        .conflict => return respond(x, input.id, try receipt.reconcile(probe, error.VersionConflict), "recorded"),
+        return respond(x, input.id, plans.len, if (commit.visibility_repair_required) "committed_repair_required" else if (commit.propagation_pending or commit.visibility_pending) "committed_pending" else "committed");
+    }
+}
+
+fn commitOnce(x: docs.Access, a: std.mem.Allocator, requests: []const Request) !local.api_distributed_txn_contract.ExecuteResult {
+    const writer = x.server.table_writes orelse return error.ReadUnavailable;
+    const result = try writer.commitTransactionWithContext(a, requests, .write, x.context);
+    return switch (result orelse return error.SqlMutationOutcomeUnknown) {
+        .conflict => |conflict| if (conflict.participant_unavailable)
+            error.TransactionPrepareAbortedUnavailable
+        else
+            error.VersionConflict,
         .committed => |c| c,
     };
-    return respond(x, input.id, plans.len, if (commit.visibility_repair_required) "committed_repair_required" else if (commit.propagation_pending or commit.visibility_pending) "committed_pending" else "committed");
 }

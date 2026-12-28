@@ -837,7 +837,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     graph_resolver_activation_step.dependOn(&graph_resolver_activation_run.step);
     const initial_fk_admission_step = b.step("antfly-metadata-initial-fk-admission-test", "Run initial-FK preflight and stale-begin metadata fault regressions");
     initial_fk_admission_step.dependOn(&addFilteredTestRunArtifact(b, initial_fk_admission_tests).step);
-    const hidden_quepaxa_placement_filters = &.{ "reserves hidden identity for QuePaxa placement", "native Raft return placement requires its approved plan", "native Raft return cutover atomically replaces placement" };
+    const hidden_quepaxa_placement_filters = &.{ "reserves hidden identity for QuePaxa placement", "metadata raft apply store QuePaxa repair reaches the last pool on a bounded page", "native Raft return placement requires its approved plan", "native Raft return cutover atomically replaces placement" };
     const hidden_quepaxa_placement_tests = b.addTest(.{
         .root_module = initial_fk_admission_tests.root_module,
         .filters = hidden_quepaxa_placement_filters,
@@ -969,6 +969,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "initial child physical attestation",
             "native primary readiness commits exact enrolled voters",
             "QuePaxa restore topology admits audience bindings",
+            "QuePaxa native relation decoder activation",
             "QuePaxa proof decoder advertisement",
             "QuePaxa split vector registration",
             "SELinux approvals and authority updates require the ML-DSA-87 decoder",
@@ -1181,6 +1182,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&b.addRunArtifact(graph_authority_tests).step);
     const cypher_metadata_merge_filters = &.{
         "metadata durable job state and transaction sessions retain distinct command frames",
+        "metadata session apply retains exact concurrent outcomes",
+        "replicated session results survive a concurrent apply",
         "resolver curation namespace propagation snapshot registry retains document jobs and scheduling",
         "metadata durable job state snapshot retains scheduling quotas and group isolation",
     };
@@ -1319,6 +1322,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "system catalog schema validation reads bind projection and never serialize authority",
         "system catalog schema validation recovery token binds immutable metadata table and plan identity without granting authority",
         "system catalog schema validation admission waits for known nonsends with one prepared identity and never retries uncertainty",
+        "system catalog schema validation admission preserves the submission budget and caller deadline",
         "system catalog schema validation observes late admission without replay and rejects foreign receipts",
         "system catalog schema validation administrative observations use the read transport without weakening authority",
         "system catalog read identity avoids diagnostic inventories and fences replacement",
@@ -1378,6 +1382,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     for ([_][]const u8{
         "SQL relation lifetime source outbox owns TEMP through discard generation failure and retired cleanup",
         "SQL command producer native idle renewal during admission grants exactly one command",
+        "SQL command producer native cleanup preserves one bounded live budget and an expired fallback",
+        "SQL command producer native failure cleanup requires the exact participant control receipt",
         "SQL command producer native upkeep resumes after a changed session cut",
         "SQL command producer native begin observation cannot erase TEMP namespace cleanup ownership",
         "SQL command producer native cold recovery never replays SQL and retires bound scopes incrementally",
@@ -1395,6 +1401,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "SQL command producer native retired sources preserve independent connection begin and terminal reconciliation",
         "SQL command producer native scoped COMMIT survives every metadata delivery boundary and cold adoption",
         "SQL command producer native scoped rollback retains its durable abort and releases only transaction locks",
+        "SQL command producer native scoped rollback checks the routed connection before releasing the command",
         "SQL command producer native advisory effect delivery is exact across cold lost replies and key spaces",
         "SQL command producer native completion cancels abandoned waiter across cold replies preserving prior session grants",
         "SQL command producer native advisory SQL pipeline uses real receipts and bound transaction scope",
@@ -1568,7 +1575,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const quepaxa_mounted_tests = @import("linked_tests.zig").add(b, .{
         .name = "quepaxa-mounted-table",
         .root_module = data_consumer_module,
-        .filters = &.{ "QuePaxa coalesces document writes with uncustomized full-text indexes", "QuePaxa resumes committed restore pages", "QuePaxa coalesces passive cancellation", "QuePaxa holds a returned shard route until Raft publishes it", "QuePaxa orders scoped restore controls", "QuePaxa routed rows survive a linked owner restart", "QuePaxa scheduled followers share bounded executor capacity across shards", "QuePaxa shard work transfers between voters", "QuePaxa data voter resumes selected snapshot", "QuePaxa successor publishes a retained cross-shard commit after coordinator loss", "QuePaxa online merge ", "QuePaxa split destination voters keep data private", "QuePaxa hosted split source uses fenced transition actions", "QuePaxa metadata history survives a linked owner restart", "QuePaxa scoped metadata voter publishes", "QuePaxa catalog sessions", "replica protection ", "QuePaxa policy installs reject ordinary ingress", "QuePaxa rechecks write coalescing after a catalog revision changes", "QuePaxa coalesces ordered counter transforms", "QuePaxa slot admission distinguishes", "QuePaxa index owner controls require current shard work", "QuePaxa automatic compaction backs off", "packed receipt snapshots reconstruct original success and rejection outcomes", "QuePaxa sparse snapshot restores expired and retained outcomes against the compacted log", "QuePaxa streams and authenticates a native package above the legacy snapshot limit", "QuePaxa negotiates earlier snapshot transfer limits before accepting bytes", "QuePaxa learner resumes interrupted copy only for the same plan and cut", "QuePaxa rewrite donor writes require both current work assignments", "QuePaxa graph receipt decoder activation survives a linked catalog restart" },
+        .filters = &.{ "QuePaxa coalesces document writes with uncustomized full-text indexes", "QuePaxa backup decoder admission", "QuePaxa resumes committed restore pages", "QuePaxa coalesces passive cancellation", "QuePaxa holds a returned shard route until Raft publishes it", "QuePaxa orders scoped restore controls", "QuePaxa routed rows survive a linked owner restart", "QuePaxa scheduled followers share bounded executor capacity across shards", "QuePaxa shard work transfers between voters", "QuePaxa data voter resumes selected snapshot", "QuePaxa successor publishes a retained cross-shard commit after coordinator loss", "QuePaxa online merge ", "QuePaxa split destination voters keep data private", "QuePaxa hosted split source uses fenced transition actions", "QuePaxa metadata history survives a linked owner restart", "QuePaxa scoped metadata voter publishes", "QuePaxa catalog sessions", "replica protection ", "QuePaxa policy installs reject ordinary ingress", "QuePaxa rechecks write coalescing after a catalog revision changes", "QuePaxa coalesces ordered counter transforms", "QuePaxa slot admission distinguishes", "QuePaxa index owner controls require current shard work", "QuePaxa automatic compaction backs off", "packed receipt snapshots reconstruct original success and rejection outcomes", "QuePaxa sparse snapshot restores expired and retained outcomes against the compacted log", "QuePaxa streams and authenticates a native package above the legacy snapshot limit", "QuePaxa negotiates earlier snapshot transfer limits before accepting bytes", "QuePaxa learner resumes interrupted copy only for the same plan and cut", "QuePaxa rewrite donor writes require both current work assignments", "QuePaxa graph receipt decoder activation survives a linked catalog restart" },
         .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
     });
     const quepaxa_mounted_run = quepaxa_mounted_tests.run(b);
@@ -3915,10 +3922,17 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "HTTP connection directory",
         "HTTP connection recovers",
         "remote transaction sessions share commits",
+        "remote transaction compare retries only a proven refusal",
+        "hosted SQL issuer routes fresh transactions after handoff",
+        "replicated session adapter retains cuts",
+        "QuePaxa session authority reports a transient quorum repair before submission",
         "HTTP connection keeps",
         "HTTP connection reconciles",
         "HTTP connection publishes",
         "durable SQL session rejects malformed connection id without leaking principal",
+        "durable SQL session retries only a rejected compare or witnessed non-submission",
+        "managed write recovery requires read-specific retry evidence",
+        "SQL prepared resources follow journal ownership",
         "httpx SQL connection routes preserve settings and retire prepared resources",
         "SQL pgwire native HTTP resources forward",
         "SQL pgwire native HTTP connection capacity proves no execution and failed forwarding stays unknown",
@@ -4326,7 +4340,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     test_imports.configure(b, managed_raft_recovery_mod, true);
     managed_raft_recovery_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
-    const managed_raft_recovery_tests = b.addTest(.{
+    // The combined pgwire and storage suite exceeds the arm64 Mach-O
+    // branch range. Let the native final linker insert branch islands.
+    const managed_raft_recovery = @import("linked_tests.zig").add(b, .{
         .name = "managed-raft-recovery-tests",
         .root_module = managed_raft_recovery_mod,
         // The macOS Debug pgwire and storage fixtures peaked at 16.89 GB.
@@ -4384,6 +4400,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed coordinator retries only definitely unsubmitted writes",
             "managed point routing requires an unambiguous",
             "managed point write rechecks the admission cut",
+            "managed cohort peer executor shares a bounded pool",
             "managed point progress follows checkpoint replacement",
             "managed point write budget is shared",
             "managed write recovery requires the original committed decision",
@@ -4443,6 +4460,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     // Initial FK placement exercises the catalog and storage apply paths
     // together and exceeds the default 16 MiB main stack in Debug.
+    const managed_raft_recovery_tests = managed_raft_recovery.executable;
     if (optimize == .debug) managed_raft_recovery_tests.stack_size = 32 * 1024 * 1024;
     // The full recovery root links the physical storage and inference
     // libraries. Proof fixtures only need enrollment and transport code.
@@ -4494,12 +4512,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed checkpoint snapshot routes negotiate",
             "managed conditional decoder activation",
         },
-        .test_runner = managed_raft_recovery_tests.test_runner,
+        .test_runner = managed_raft_recovery.object.test_runner,
     });
     b.step("antfly-managed-raft-proof-test", "Verify managed voter activation and checkpoint proofs without the recovery cluster")
         .dependOn(&b.addRunArtifact(managed_proof_tests).step);
-    const run_managed_raft_recovery_tests = @import("../../../build_support/antfly/test_support.zig").addRequiredTestRunArtifact(b, managed_raft_recovery_tests, 15 * 60 * 1000);
-    const install_managed_raft_recovery = b.addInstallArtifact(managed_raft_recovery_tests, .{ .dest_sub_path = "managed-raft-recovery-tests" });
+    const run_managed_raft_recovery_tests = managed_raft_recovery.run(b);
+    run_managed_raft_recovery_tests.addArgs(&.{ "--require-no-skips", "--timeout-ms=900000" });
+    const install_managed_raft_recovery = b.addInstallBinFile(managed_raft_recovery_tests.getEmittedBin(), "managed-raft-recovery-tests");
     b.step("install-managed-raft-recovery-tests", "Install the Raft test driver for mixed-package recovery qualification").dependOn(&install_managed_raft_recovery.step);
     b.step("antfly-managed-raft-recovery-test", "Verify encrypted Raft quorum, enrollment, bootstrap and cold recovery").dependOn(&run_managed_raft_recovery_tests.step);
 
@@ -5495,9 +5514,17 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "schema projection expectation uses",
             "api http server create table with local writes",
             "catalog creation keeps the same recovery handle",
+            "catalog creation observes only the exact",
             "initial foreign-key create distinguishes unknown admission",
             "FK publication distinguishes unavailable preflight",
             "api http server serves table create and drop",
+            "tenant transaction reconciles a concurrent winner",
+            "tenant transaction only retries proven refusals",
+            "api restore rollback ",
+            "api http server durability-pending restore preserves committed metadata",
+            "busy staged restore owner retains its pinned attempt",
+            "restore cutover readiness waits without exponential retry",
+            "staged restore worker publishes a dependency complete mixed native cohort",
             "api http server table visibility helper prefers",
             "api http server drop table observes metadata absence",
             "api http server retries only pre-admission public table drop failures",
@@ -5543,14 +5570,29 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = antfly_test_mod,
         .filters = &.{
             "metadata node lifecycle preserves non-admission proof only before its first mutation",
+            "metadata node registration separates its initial snapshot",
+            "metadata node registration distinguishes definite decoder preflight from unknown rejection",
+            "store report conflicts preserve non-application and unknown outcomes separately",
             "metadata reconciliation sequential plans fence rejection proofs after a transition",
             "metadata mutation non-admission classification excludes ambiguous authority failures",
             "metadata http client preserves transport ambiguity for forwarded table mutations",
             "metadata http client classifies a provably unsent table mutation",
+            "metadata http client never replays ambiguous lifecycle writes",
+            "metadata http client forwards table create and drop to the internal route",
+            "metadata http client takes one exact table ID from a committed create reply",
+            "metadata http client round-trips server endpoints",
             "metadata http client does not replay schema mutations after ambiguous transport failures",
+            "metadata http client preserves unrecognized server outcomes for forwarded table mutations",
+            "metadata http client does not replay reallocation after ambiguous transport failures",
+            "metadata http client uses the reallocation route and maps upgrade gating",
+            "metadata http client replays reallocation only with explicit mutation non-admission proof",
+            "privacy transport retries a stale connection only with proof of non-delivery",
+            "index alias and table definition replacements retry only proved non-application",
             "metadata http server preserves extension-owned table drop conflicts",
             "metadata http client preserves extension ownership across forwarding",
             "metadata http server maps source split merge doc identity conflicts",
+            "metadata authority retry classification is fail closed",
+            "table workflow proves no topology submission on lease and placement read failure",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -7990,6 +8032,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "runtime lease watchdog prefers a DNS-verified Kubernetes API host and retains the injected port",
             "Lease executor rejects unscoped request shapes",
             "Lease executor accepts optional CertificateRequest with projected CA and verified hostname",
+            "Lease executor requires hybrid key exchange even with optional CertificateRequest",
             "Lease executor accepts TLS 1.2 optional CertificateRequest",
             "Lease executor rejects optional CertificateRequest hostname mismatch",
         }),

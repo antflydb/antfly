@@ -659,9 +659,9 @@ def _install_tenant_policy(
         # This POST only observes the committed policy. A voter can briefly
         # lack a consistent snapshot while publication advances. Keep polling
         # under the existing deadline without reissuing any policy DDL.
-        if (
-            response.status_code == 503
-            and response.text == "MetadataSnapshotUnavailable"
+        if response.status_code == 503 and response.text in (
+            "MetadataSnapshotUnavailable",
+            "DeadlineExceeded",
         ):
             last_publication = (response.status_code, response.text)
             return None
@@ -728,6 +728,40 @@ def _install_tenant_policy(
     return pin
 
 
+def test_policy_status_retries_reads_without_repeating_ddl(monkeypatch):
+    from unittest.mock import Mock
+
+    cluster = Mock(backend="raft", metadata_admin_urls=["http://metadata"])
+    cluster.metadata_stable_leader_id.return_value = 1
+    admin = Mock()
+    admin.post.return_value = Mock(status_code=202)
+    active = Mock(status_code=200, ok=True)
+    active.json.return_value = {
+        "phase": "active",
+        "table_id": 17,
+        "generation": 4,
+        "catalog_epoch": 25,
+    }
+    observe = Mock(
+        side_effect=[
+            Mock(status_code=503, ok=False, text="DeadlineExceeded"),
+            Mock(status_code=503, ok=False, text="MetadataSnapshotUnavailable"),
+            active,
+        ]
+    )
+    monkeypatch.setattr(requests, "post", observe)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    assert _install_tenant_policy(cluster, admin, 17)["policy_generation"] == 4
+    assert admin.post.call_count == 3
+    assert observe.call_count == 3
+    for request in observe.call_args_list:
+        assert request.kwargs["json"] == {"policy_publication_status": 17}
+
+    observe.side_effect = [Mock(status_code=503, ok=False, text="OtherFailure")]
+    with pytest.raises(AssertionError, match="OtherFailure"):
+        _install_tenant_policy(cluster, admin, 17)
+
+
 def _install_document_cluster(
     c,
     n,
@@ -751,6 +785,7 @@ def _install_document_cluster(
     migration_rows=0,
     gateway_writes=False,
     placement=None,
+    wait_for_roster=False,
 ):
     column = "account" if documents else "tenant_id"
     schema = {
@@ -782,6 +817,19 @@ def _install_document_cluster(
         _create_cluster_table_when_admitted(
             c, admin, "tenant_docs", {"num_shards": shards, "schema": schema}
         )
+        if wait_for_roster:
+            # Start the outage workload from a healthy group. Table publication
+            # can precede both voter admission and the first leader report.
+            # The unkeyed seed below still takes its normal gateway route and
+            # must never be replayed after an ambiguous response.
+            for table, count in (("tenant_grants", 1), ("tenant_docs", shards)):
+                topology = wait_until(
+                    lambda table=table, count=count: c.fully_replicated_topology(
+                        table, shard_count=count
+                    ),
+                    timeout_s=60,
+                )
+                assert topology and topology[0] == c.table_ids[table], c.debug_logs()
         if staging_rule is not None:
             _create_cluster_table_when_admitted(
                 c, admin, "tenant_stage", {"num_shards": 1, "schema": schema}
@@ -846,7 +894,17 @@ def _install_document_cluster(
                     **({"export_rows": True} if delivery and i == 0 else {}),
                 }
             for table, data in (("tenant_docs", docs), ("tenant_grants", grants)):
-                _seed_cluster_docs_when_writable(c, admin, table, data, timeout_s=60)
+                # A single page can span 250 keys. If the write response is
+                # lost, give the complete pass of strong point reads its own
+                # budget. The observation phase cannot resubmit the batch.
+                _batch_cluster_docs_when_writable(
+                    c,
+                    admin,
+                    table,
+                    inserts=data,
+                    timeout_s=60,
+                    observation_timeout_s=90,
+                )
             if staging_rule is not None:
                 _seed_cluster_docs_when_writable(c, admin, "tenant_stage", docs)
         if seed_extra:
@@ -1068,6 +1126,8 @@ def _activate_tenant_tables(
         config["tenant_isolation"]["transaction_limits"] = transaction_limits
     if placement is not None:
         config["tenant_isolation"]["placement"] = placement
+    if grant_epoch is not None:
+        config["tenant_isolation"]["grant_epoch"] = grant_epoch
     c.config_path.write_text(json.dumps(config))
     if isinstance(c, PgwireBackupCluster):
         for path in c.data_configs:
@@ -7815,7 +7875,7 @@ def _check_document_grant_withdrawal(c):
 @_tenant_ingress_backends("tenant_cluster", quorum_ranked_sql=True)
 def test_tenant_outage_observation(tenant_cluster):
     c = tenant_cluster
-    endpoints = _install_document_cluster(c, 3)
+    endpoints = _install_document_cluster(c, 3, wait_for_roster=True)
     # The probe orders by cosine similarity. Live compatibility mode needs
     # every catalog voter for ranked SQL, so commit quorum activation while
     # all voters are present, before timing the simultaneous owner loss.

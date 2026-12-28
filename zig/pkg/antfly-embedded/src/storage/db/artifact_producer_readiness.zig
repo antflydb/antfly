@@ -39,6 +39,8 @@ const State = struct {
     raw: []u8,
     authority: publication.Authority,
     root: u128,
+    // Enrollment high-water mark at the start of a verification sweep.
+    // This is a scheduling hint only. Each witness still fences its own row.
     revision: u64,
     baseline: bool,
     requirements: []const u8,
@@ -169,6 +171,21 @@ pub fn matchesDurableCatalog(txn: anytype, plan: *const Manager.WritePlanSnapsho
 
 fn register(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan: *const Manager.WritePlanSnapshot) !void {
     const requirements = if (plan.completion_plan) |*value| value else return;
+    // A steady-state witness page needs no writer to rediscover an immutable
+    // enrollment. Recheck authority and the pinned catalog in the same cut,
+    // and repeat the checks under the writer when enrollment is needed.
+    {
+        var read = try store_handle.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer read.abort();
+        const authority = (try publication.authority(&read)) orelse return;
+        if (try loadAt(alloc, &read, enrollment_key)) |current| {
+            defer current.deinit(alloc);
+            if (std.meta.eql(current.authority, authority) and current.root == root) {
+                if (!try matchesDurableCatalog(&read, plan, authority)) return error.ArtifactCatalogDrift;
+                return;
+            }
+        }
+    }
     var txn = try store_handle.beginWriteTxn();
     errdefer txn.abort();
     const authority = (try publication.authority(&txn)) orelse {
@@ -299,6 +316,21 @@ pub fn collectLegacyPage(alloc: std.mem.Allocator, store_handle: anytype) !void 
     try write.commit();
 }
 
+fn sweepRevision(txn: anytype, state: State) !u64 {
+    if (state.work_cursor.len != 0) return state.revision;
+    return count(txn, &scopedPrefix(revision_prefix, state.authority, state.root));
+}
+
+fn advanceSweep(txn: anytype, state: *State, start: u64, next: []const u8) !bool {
+    state.work_cursor = next;
+    state.revision = start;
+    if (next.len != 0) return true;
+    // mark() may have re-enrolled a row behind the cursor, including while
+    // the final page was being verified. Give it another sweep without
+    // waiting for the idle poll. A stable, unresolved sweep still backs off.
+    return try sweepRevision(txn, state.*) != start;
+}
+
 pub fn advance(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan: *const Manager.WritePlanSnapshot) !bool {
     {
         var read = try store_handle.beginReadTxn();
@@ -321,11 +353,14 @@ pub fn advance(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan
     var items: std.ArrayList(Item) = .empty;
     defer for (items.items) |*item| if (item.witness) |*witness| witness.deinit();
     var before: State = undefined;
+    var start_revision: u64 = undefined;
     var next: []const u8 = "";
     {
         var read = try store_handle.beginReadTxnWithBlockCacheAdmission(.transient);
         defer read.abort();
         before = (try load(a, &read)) orelse return false;
+        if (before.root != root or !std.meta.eql(try publication.authority(&read), @as(?publication.Authority, before.authority))) return error.ArtifactCatalogDrift;
+        start_revision = try sweepRevision(&read, before);
         const prefix = scopedPrefix(pending_prefix, before.authority, before.root);
         var cursor = try read.openPhysicalCursorAdapter();
         defer cursor.close();
@@ -376,7 +411,7 @@ pub fn advance(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan
     var txn = try store_handle.beginWriteTxn();
     errdefer txn.abort();
     var current = (try load(a, &txn)) orelse return error.ArtifactCatalogDrift;
-    if (!std.meta.eql(current.authority, before.authority) or !std.meta.eql((try publication.authority(&txn)), @as(?publication.Authority, current.authority))) return error.ArtifactCatalogDrift;
+    if (current.root != root or !std.meta.eql(current.authority, before.authority) or !std.meta.eql((try publication.authority(&txn)), @as(?publication.Authority, current.authority))) return error.ArtifactCatalogDrift;
     var settled = false;
     for (items.items) |item| if (item.witness) |witness| {
         if (try optionalRevision(&txn, item.key) != item.revision) continue;
@@ -389,10 +424,10 @@ pub fn advance(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan
         };
         settled = (try settle(&txn, current.authority, current.root, item.key, item.revision)) or settled;
     };
-    current.work_cursor = next;
+    const more = try advanceSweep(&txn, &current, start_revision, next);
     try store(a, &txn, current);
     try txn.commit();
-    return settled or next.len != 0 or !current.baseline;
+    return settled or more or !current.baseline;
 }
 
 pub fn pending(alloc: std.mem.Allocator, store_handle: anytype, root: u128) !bool {
@@ -409,7 +444,28 @@ pub fn pending(alloc: std.mem.Allocator, store_handle: anytype, root: u128) !boo
     return false;
 }
 
-// Only advance() may call this after revalidating a native completion witness.
+/// A receiver can observe a pending row in the same snapshot as a stream
+/// witness. Its key and revision stay local to the prepared page. Neither the
+/// proposer nor a previous receiver can supply evidence for this root.
+pub const PendingRow = struct {
+    key: []const u8,
+    revision: u64,
+
+    pub fn capture(arena: std.mem.Allocator, txn: anytype, authority: publication.Authority, root: u128, requirement: [32]u8, document: []const u8) !?PendingRow {
+        const prefix = scopedPrefix(pending_prefix, authority, root);
+        const key = try std.mem.concat(arena, u8, &.{ &prefix, &requirement, document });
+        const revision = (try optionalRevision(txn, key)) orelse return null;
+        return .{ .key = key, .revision = revision };
+    }
+
+    /// The caller has checked every witness against this writer. A concurrent
+    /// enrollment leaves its new debt for the next local verification page.
+    pub fn settleVerified(self: PendingRow, txn: anytype, authority: publication.Authority, root: u128) !bool {
+        return settle(txn, authority, root, self.key, self.revision);
+    }
+};
+
+// Call only after revalidating a native completion witness.
 fn settle(txn: anytype, authority: publication.Authority, root: u128, selected: []const u8, revision: u64) !bool {
     return removePending(txn, authority, root, selected, revision);
 }
@@ -1070,6 +1126,32 @@ const TestStore = struct {
         self.entries.deinit(std.testing.allocator);
     }
 };
+
+test "privacy ordered artifact inventory producer readiness revisits enrollment behind a persisted cursor exactly once" {
+    const a = std.testing.allocator;
+    const authority: publication.Authority = .{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) };
+    const id: [32]u8 = @splat(3);
+    var memory: TestStore = .{};
+    defer memory.deinit();
+    var state: State = .{ .raw = &.{}, .authority = authority, .root = 1, .revision = 0, .baseline = true, .requirements = &id, .cursor = "", .work_cursor = "", .bound = "" };
+    try storeEnrollment(a, &memory, state);
+    try putNumber(&memory, &scopedPrefix(revision_prefix, authority, 1), 0);
+    try putNumber(&memory, &counterKey(authority, 1, id), 0);
+    try mark(a, &memory, authority, "z");
+    const start = try sweepRevision(&memory, state);
+    try std.testing.expect(try advanceSweep(&memory, &state, start, "z"));
+    try store(a, &memory, state);
+    try mark(a, &memory, authority, "a");
+    var resumed = (try load(a, &memory)).?;
+    defer resumed.deinit(a);
+    try std.testing.expect(try advanceSweep(&memory, &resumed, try sweepRevision(&memory, resumed), ""));
+    try std.testing.expect(!try advanceSweep(&memory, &resumed, try sweepRevision(&memory, resumed), ""));
+    // A single-page sweep can also race with a fresh publication.
+    const last = try sweepRevision(&memory, resumed);
+    try mark(a, &memory, authority, "a");
+    try std.testing.expect(try advanceSweep(&memory, &resumed, last, ""));
+    try std.testing.expectEqual(@as(u64, 2), try count(&memory, &counterKey(authority, 1, id)));
+}
 
 test "ordered artifact inventory rollback withdraws only retained producer readiness" {
     const a = std.testing.allocator;

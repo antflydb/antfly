@@ -40,6 +40,100 @@ fn digest(value: []const u8) ![32]u8 {
     return result;
 }
 
+// Retry only observations and the idempotent release of a transaction
+// receipt. An interrupted commit must be resolved against the owner's
+// durable fingerprint before we can acknowledge it.
+fn observationInterrupted(err: anyerror) bool {
+    return switch (err) {
+        error.Timeout, error.ReadIndexTimeout, error.CatalogRoutingSnapshotTimeout, error.MetadataSnapshotUnavailable, error.StorageReadTemporarilyUnavailable => true,
+        else => false,
+    };
+}
+
+fn catalogSnapshot(source: anytype, request: operation.RequestContext) !@import("../../metadata/api.zig").AdminSnapshot {
+    for (0..2) |_| {
+        try request.ensureActive();
+        return (source.adminSnapshot() catch |err| {
+            if (observationInterrupted(err)) continue;
+            return err;
+        }) orelse error.Unavailable;
+    }
+    try request.ensureActive();
+    return error.Unavailable;
+}
+
+const Owner = struct {
+    alloc: std.mem.Allocator,
+    reader: reads.TableReadSource,
+    writer: writes.TableWriteSource,
+    table: []const u8,
+    command: native.Command,
+    range_end: []const u8,
+    lookup: []const u8,
+    request: operation.RequestContext,
+
+    fn alreadyApplied(self: Owner) !bool {
+        for (0..2) |_| {
+            try self.request.ensureActive();
+            var observed = (self.reader.lookup(self.alloc, self.table, self.command.routing_key, .{
+                .relational_index_status_json = self.lookup,
+                .execution_deadline_ns = self.request.deadline_ns,
+                .execution_io = self.request.deadline_io,
+                .cancellation = self.request.cancellation,
+            }, .read_index) catch |err| {
+                if (observationInterrupted(err)) continue;
+                return err;
+            }) orelse return error.Unavailable;
+            defer observed.deinit(self.alloc);
+            if (observed.json.len > status_wire.max_response_bytes) return error.ResourceBudgetExceeded;
+            var status = try std.json.parseFromSlice(status_wire.Status, self.alloc, observed.json, .{});
+            defer status.deinit();
+            try validateObservation(self.command, status.value, self.range_end);
+            return std.mem.eql(u8, &status.value.last_maintenance_request, &self.command.fingerprint());
+        }
+        try self.request.ensureActive();
+        return error.Unavailable;
+    }
+
+    fn acknowledge(self: Owner, txn_id: [16]u8) !void {
+        // The native receipt now proves admission. The first ACK may have
+        // reclaimed the transaction even if the gateway missed its reply.
+        for (0..2) |_| {
+            try self.request.ensureActive();
+            _ = self.writer.acknowledgeTransactionCommit(self.alloc, txn_id, self.command.owner_group_id, self.table) catch |err| {
+                if (err == error.TxnNotFound) return;
+                if (observationInterrupted(err)) continue;
+                return err;
+            };
+            return;
+        }
+        try self.request.ensureActive();
+        return error.Unavailable;
+    }
+
+    fn apply(self: Owner, control: *const @import("../index_maintenance_control.zig").Control) !void {
+        const txn_id = self.command.fingerprint()[0..16].*;
+        if (try self.alreadyApplied()) return self.acknowledge(txn_id);
+        try self.request.ensureActive();
+        const mutations = [_]contract.TableCommitRequest{.{ .table_name = self.table, .relational_schema_version = self.command.schema_version, .relational_index_maintenance = self.command }};
+        const outcome = (self.writer.commitTransactionWithIdAndCancellation(self.alloc, txn_id, 1, &mutations, .write, control.cancellation()) catch |err| {
+            try self.request.ensureActive();
+            switch (err) {
+                error.Timeout, error.TransactionOutcomeUnknown, error.CommitDecisionUnknown => {
+                    if (!try self.alreadyApplied()) return error.Unavailable;
+                    return self.acknowledge(txn_id);
+                },
+                else => return err,
+            }
+        }) orelse return error.MethodNotAllowed;
+        switch (outcome) {
+            .conflict => return error.PreparedGenerationChanged,
+            .committed => |committed| if (committed.visibility_pending) return error.Unavailable,
+        }
+        return self.acknowledge(txn_id);
+    }
+};
+
 pub fn execute(alloc: std.mem.Allocator, source: anytype, reader: reads.TableReadSource, writer: writes.TableWriteSource, table_name: []const u8, index_name: []const u8, action: native.Action, body: []const u8, request: operation.RequestContext) ![]u8 {
     try request.ensureActive();
     const control = @import("../index_maintenance_control.zig").Control{ .request = request };
@@ -53,7 +147,7 @@ pub fn execute(alloc: std.mem.Allocator, source: anytype, reader: reads.TableRea
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const temporary = arena.allocator();
-    var snapshot = (try source.adminSnapshot()) orelse return error.Unavailable;
+    var snapshot = try catalogSnapshot(source, request);
     defer source.freeAdminSnapshot(&snapshot);
     const table = tables.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
     if (table.table_id != table_id) return error.PreparedGenerationChanged;
@@ -102,43 +196,15 @@ pub fn execute(alloc: std.mem.Allocator, source: anytype, reader: reads.TableRea
     const lookup = try std.json.Stringify.valueAlloc(temporary, status_wire.Request{ .name = index_name, .schema_version = schema_version }, .{});
     for (commands.items) |command| {
         try request.ensureActive();
-        var current = (try source.adminSnapshot()) orelse return error.Unavailable;
+        var current = try catalogSnapshot(source, request);
         defer source.freeAdminSnapshot(&current);
         const current_table = tables.findTableByName(&current, table_name) orelse return error.TableNotFound;
         if (current_table.table_id != table_id or !std.mem.eql(u8, current_table.schema_json, table.schema_json) or current_table.restore_backup_id.len != 0 or current_table.relational_retirement_json.len != 0) return error.PreparedGenerationChanged;
         const range = for (current.ranges) |range| {
             if (range.table_id == table_id and range.group_id == command.owner_group_id and std.mem.eql(u8, range.start_key, command.routing_key) and range.restore_backup_id.len == 0) break range;
         } else return error.TopologyChanged;
-        var observed = (try reader.lookup(alloc, table_name, command.routing_key, .{ .relational_index_status_json = lookup, .execution_deadline_ns = request.deadline_ns, .execution_io = request.deadline_io, .cancellation = request.cancellation }, .read_index)) orelse return error.Unavailable;
-        defer observed.deinit(alloc);
-        if (observed.json.len > status_wire.max_response_bytes) return error.ResourceBudgetExceeded;
-        var status = try std.json.parseFromSlice(status_wire.Status, alloc, observed.json, .{});
-        defer status.deinit();
-        try validateObservation(command, status.value, range.end_key orelse "");
-        const fingerprint = command.fingerprint();
-        const txn_id: [16]u8 = fingerprint[0..16].*;
-        if (std.mem.eql(u8, &status.value.last_maintenance_request, &fingerprint)) {
-            _ = writer.acknowledgeTransactionCommit(alloc, txn_id, command.owner_group_id, table_name) catch |err| switch (err) {
-                error.TxnNotFound => null,
-                else => return err,
-            };
-            continue;
-        }
-        try request.ensureActive();
-        const mutations = [_]contract.TableCommitRequest{.{ .table_name = table_name, .relational_schema_version = command.schema_version, .relational_index_maintenance = command }};
-        const outcome = (writer.commitTransactionWithIdAndCancellation(alloc, txn_id, 1, &mutations, .write, control.cancellation()) catch |err| {
-            try request.ensureActive();
-            return err;
-        }) orelse return error.MethodNotAllowed;
-        switch (outcome) {
-            .conflict => return error.PreparedGenerationChanged,
-            .committed => |committed| {
-                if (committed.visibility_pending) return error.Unavailable;
-                // The native ticket receipt now provides replay identity. Do not
-                // retain an unbounded second copy in transaction terminal state.
-                _ = try writer.acknowledgeTransactionCommit(alloc, txn_id, command.owner_group_id, table_name);
-            },
-        }
+        const owner: Owner = .{ .alloc = alloc, .reader = reader, .writer = writer, .table = table_name, .command = command, .range_end = range.end_key orelse "", .lookup = lookup, .request = request };
+        try owner.apply(&control);
     }
     return response;
 }
@@ -175,7 +241,16 @@ test "index maintenance resumes partial acknowledgements and fences stale owners
         cancelled: bool = false,
         cancel_after_first: bool = false,
         changed_topology: bool = false,
+        catalog_timeouts: u8 = 0,
+        lookup_timeouts: u8 = 0,
+        lose_commit: enum { none, before_apply, after_apply } = .none,
+        lose_ack: bool = false,
+        lost_ack_id: ?[16]u8 = null,
         pub fn adminSnapshot(self: *@This()) !?metadata.AdminSnapshot {
+            if (self.catalog_timeouts != 0) {
+                self.catalog_timeouts -= 1;
+                return error.Timeout;
+            }
             return .{
                 .status = .{ .metadata_group_id = 1, .metrics = .{} },
                 .tables = @constCast(&[_]@import("antfly_local_sources").common_topology_records.TableRecord{.{ .table_id = 7, .name = "rows", .schema_json = schema_json }}),
@@ -193,6 +268,10 @@ test "index maintenance resumes partial acknowledgements and fences stale owners
         fn lookup(ptr: *anyopaque, allocator: std.mem.Allocator, _: []const u8, key: []const u8, _: db_types.LookupOptions, consistency: @import("../../raft/read_gate.zig").ReadConsistency) !?reads.LookupResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqual(.read_index, consistency);
+            if (self.lookup_timeouts != 0) {
+                self.lookup_timeouts -= 1;
+                return error.ReadIndexTimeout;
+            }
             return .{ .version = 0, .json = try std.json.Stringify.valueAlloc(allocator, self.statuses[@intFromBool(key.len != 0)], .{}) };
         }
         fn scan(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, _: db_types.ScanOptions, _: @import("../../raft/read_gate.zig").ReadConsistency) !?reads.ScanResponse {
@@ -216,16 +295,28 @@ test "index maintenance resumes partial acknowledgements and fences stale owners
             const slot: usize = @intFromBool(command.owner_group_id == 12);
             if (slot == 1 and self.fail_second) return error.Unavailable;
             self.commits += 1;
+            if (self.lose_commit == .before_apply) return error.Timeout;
             self.statuses[slot].maintenance_epoch += 1;
             self.statuses[slot].last_maintenance_request = fingerprint;
             self.statuses[slot].state = .building;
             self.statuses[slot].progress_digest = @splat(99);
+            if (self.lose_commit == .after_apply) return error.TransactionOutcomeUnknown;
             if (self.cancel_after_first) self.cancelled = true;
             return .{ .committed = .{ .participant_count = 1 } };
         }
-        fn acknowledge(ptr: *anyopaque, _: std.mem.Allocator, _: [16]u8, _: u64, _: []const u8) !?void {
+        fn acknowledge(ptr: *anyopaque, _: std.mem.Allocator, txn_id: [16]u8, _: u64, _: []const u8) !?void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.acknowledgements += 1;
+            if (self.lose_ack) {
+                self.lose_ack = false;
+                self.lost_ack_id = txn_id;
+                return error.Timeout;
+            }
+            if (self.lost_ack_id) |id| {
+                try std.testing.expectEqual(id, txn_id);
+                self.lost_ack_id = null;
+                return error.TxnNotFound;
+            }
             return {};
         }
         fn cancelledFn(ptr: *const anyopaque) bool {
@@ -268,6 +359,37 @@ test "index maintenance resumes partial acknowledgements and fences stale owners
     fixture.cancel_after_first = true;
     try std.testing.expectError(error.Canceled, execute(alloc, &fixture, reader, writer, "rows", "by_id", .retry, body, .{ .cancellation = .{ .ptr = &fixture, .is_cancelled_fn = Fixture.cancelledFn } }));
     try std.testing.expectEqual(@as(usize, 3), fixture.commits);
+
+    // A timeout before the receipt is visible must not retry the commit.
+    fixture.cancelled = false;
+    fixture.cancel_after_first = false;
+    fixture.statuses[0] = initial;
+    fixture.lose_commit = .before_apply;
+    const prior_acks = fixture.acknowledgements;
+    try std.testing.expectError(error.Unavailable, execute(alloc, &fixture, reader, writer, "rows", "by_id", .retry, body, .{}));
+    try std.testing.expectEqual(@as(usize, 4), fixture.commits);
+    try std.testing.expectEqual(prior_acks, fixture.acknowledgements);
+
+    // An identical submission can resolve a lost commit reply by reading
+    // the fingerprint. The second ACK finds the first one already applied.
+    fixture.lose_commit = .after_apply;
+    fixture.lose_ack = true;
+    const resolved = try execute(alloc, &fixture, reader, writer, "rows", "by_id", .retry, body, .{});
+    defer alloc.free(resolved);
+    try std.testing.expectEqualStrings(resumed, resolved);
+    try std.testing.expectEqual(@as(usize, 5), fixture.commits);
+    try std.testing.expectEqual(prior_acks + 3, fixture.acknowledgements);
+    fixture.catalog_timeouts = 1;
+    fixture.lookup_timeouts = 1;
+    fixture.lose_ack = true;
+    const replayed = try execute(alloc, &fixture, reader, writer, "rows", "by_id", .retry, body, .{});
+    defer alloc.free(replayed);
+    try std.testing.expectEqualStrings(resumed, replayed);
+    try std.testing.expectEqual(@as(usize, 5), fixture.commits);
+    fixture.lookup_timeouts = 3;
+    try std.testing.expectError(error.Unavailable, execute(alloc, &fixture, reader, writer, "rows", "by_id", .retry, body, .{}));
+    try std.testing.expectEqual(@as(u8, 1), fixture.lookup_timeouts);
+    try std.testing.expectEqual(@as(usize, 5), fixture.commits);
 }
 
 fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *const [bytes.len * repetitions:0]u8 {

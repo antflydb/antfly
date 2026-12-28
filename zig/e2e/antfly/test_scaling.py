@@ -1230,6 +1230,27 @@ class MultiNodeScalingCluster:
         self._start_data_node(node)
         return True
 
+    @property
+    def cli_binary(self) -> str:
+        configured = self.process_env.get("ANTFLY_CLI_BIN")
+        return (
+            resolve_binary_path(configured) if configured else _scaling_antfly_binary()
+        )
+
+    def enroll_topology_voters(self, nodes) -> None:
+        if self.backend != "quepaxa":
+            return
+        from test_backup_restore import _enroll_internal_store_root, _store_root_proof
+
+        cli = self.cli_binary
+        for node in nodes:
+            proof = _store_root_proof(
+                cli, self.root, int(node["id"]), self.catalog_incarnation
+            )
+            _enroll_internal_store_root(
+                proof, lambda: self.metadata_urls, self.debug_logs
+            )
+
     def add_data_node(self) -> dict[str, int]:
         node = self._new_data_node(
             max(int(existing["id"]) for existing in self.data_nodes) + 1
@@ -1251,6 +1272,7 @@ class MultiNodeScalingCluster:
             max_timeout_s=60.0,
             label="Added data node public API",
         )
+        self.enroll_topology_voters([node])
         return node
 
     def _wait_for_data_nodes_http(
@@ -1345,6 +1367,24 @@ class MultiNodeScalingCluster:
                     f"{label} {node_id} exited while waiting for registration rc={proc.returncode}\n"
                     f"{self.debug_logs()}"
                 )
+
+    def assert_processes_alive(self, *, offline_data=()) -> None:
+        for index, proc in enumerate(self.metadata_procs):
+            if proc.poll() is not None:
+                raise AssertionError(
+                    f"metadata node {index + 1} exited with {proc.returncode}\n"
+                    f"{self.debug_logs()}"
+                )
+        # data_procs also retains the old processes killed by the test.
+        # Inspect the current process for each API address after recovery.
+        self._ensure_data_nodes_running(
+            {
+                int(node["id"])
+                for index, node in enumerate(self.data_nodes)
+                if index not in offline_data
+            },
+            label="data node",
+        )
 
     def stop_data_node(self, node_id: int) -> None:
         proc = self.data_proc_by_node_id.get(node_id)
@@ -1455,21 +1495,25 @@ class MultiNodeScalingCluster:
             json_body=json_body,
         )
 
-    def metadata_snapshot_from(
-        self, index: int, *, timeout_s: float = 10, annotate_names: bool = True
-    ) -> dict[str, Any]:
+    def metadata_snapshot_response(
+        self, index: int, *, request_timeout_s: float
+    ) -> requests.Response:
         url = self.metadata_urls[index]
         if self.backend == "quepaxa":
-            response = requests.post(
+            return requests.post(
                 f"{url}/internal/v1/catalog/linearizable-snapshot",
                 json={},
                 headers=internal_service_headers(),
-                timeout=timeout_s,
+                timeout=request_timeout_s,
             )
-        else:
-            response = requests.get(
-                f"{url}/metadata/v1/admin/snapshot", timeout=timeout_s
-            )
+        return requests.get(
+            f"{url}/metadata/v1/admin/snapshot", timeout=request_timeout_s
+        )
+
+    def metadata_snapshot_from(
+        self, index: int, *, timeout_s: float = 10, annotate_names: bool = True
+    ) -> dict[str, Any]:
+        response = self.metadata_snapshot_response(index, request_timeout_s=timeout_s)
         response.raise_for_status()
         payload = response.json()
         assert isinstance(payload, dict)
@@ -1694,19 +1738,22 @@ class MultiNodeScalingCluster:
         _retry_metadata_mutation_until_admitted(self.trigger_reallocate_once)
 
     def request_split(self, table_name: str, split_key: str) -> None:
-        from urllib.parse import quote
+        from test_backup_restore import _admit_table_split
 
+        snapshot = self.metadata_snapshot()
         table = next(
             table
-            for table in self.metadata_snapshot()["tables"]
+            for table in snapshot["tables"]
             if table.get("logical_name", table["name"]) == table_name
         )
-        physical_name = quote(table["name"], safe="")
-        response = self.post_metadata(
-            f"/internal/v1/tables/{physical_name}/split",
-            json_body={"split_key": split_key},
+        _admit_table_split(
+            requests,
+            self.metadata_urls,
+            self.metadata_snapshot_response,
+            snapshot,
+            int(table["table_id"]),
+            split_key,
         )
-        response.raise_for_status()
 
     def metadata_statuses(self) -> list[dict[str, Any]]:
         statuses: list[dict[str, Any]] = []
@@ -1956,6 +2003,7 @@ def _replicated_scaling_cluster(
         data_binary=resolve_binary_path(data) if data else None,
     )
     try:
+        cluster.enroll_topology_voters(cluster.data_nodes)
         yield cluster
     finally:
         report = getattr(request.node, "rep_call", None)
@@ -3138,7 +3186,7 @@ def test_cancel_prepared_split_with_unavailable_destination(
     quepaxa_split_cluster: MultiNodeScalingCluster,
 ) -> None:
     from test_backup_restore import (
-        _constraint_probe_outcome,
+        _assert_constraint_rejected,
         _wait_for_constraints_enforced,
     )
     from test_relational_integrity_recovery import _schema
@@ -3168,14 +3216,15 @@ def test_cancel_prepared_split_with_unavailable_destination(
     def assert_claim_retained():
         # An attempted duplicate on the left probes an original claim whose
         # row belongs to the right-hand range after the successful retry.
-        response = requests.post(
-            f"{cluster.data_api_urls[0]}/tables/{table}/batch",
-            json={"inserts": {"doc:c": {"id": docs["doc:z"]["id"]}}},
-            timeout=20,
-        )
-        assert _constraint_probe_outcome(response, "UniqueConstraintViolation"), (
-            response.text
-        )
+        with requests.Session() as probe:
+            _assert_constraint_rejected(
+                cluster,
+                probe,
+                table,
+                {"doc:c": {"id": docs["doc:z"]["id"]}},
+                "UniqueConstraintViolation",
+                timeout_s=30,
+            )
 
     cluster.request_split(table, "doc:m")
     prepared = wait_until(

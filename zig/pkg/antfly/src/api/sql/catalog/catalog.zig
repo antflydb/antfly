@@ -862,7 +862,7 @@ fn rewriteCallFailure(receipt: catalog.DdlReceipt, err: anyerror, submitted: boo
     // Preserve unknown outcomes only once persistence may have started.
     if (!submitted) return switch (err) {
         error.StoredDestinationAuthorizationRevoked => error.Forbidden,
-        error.GroupLeaderUnavailable, error.MetadataSnapshotUnavailable => error.RestoreValidationPending,
+        error.GroupLeaderUnavailable, error.MetadataSnapshotUnavailable, error.NotLeader, error.QuorumUnavailable => error.RestoreValidationPending,
         error.RelationalRewriteTypeChange => error.UnsupportedSqlShape,
         else => err,
     };
@@ -921,6 +921,10 @@ test "SQL rewrite response retains admitted and uncertain restore handles" {
     try std.testing.expectError(error.RestoreValidationPending, rewriteCallFailure(receipt, error.GroupLeaderUnavailable, false));
     try std.testing.expectError(error.RestoreValidationPending, rewriteCallFailure(receipt, error.MetadataSnapshotUnavailable, false));
     try std.testing.expectEqual(.admission_unknown, (try rewriteCallFailure(receipt, error.MetadataSnapshotUnavailable, true)).receipt.?.state);
+    for ([_]anyerror{ error.NotLeader, error.QuorumUnavailable }) |failure| {
+        try std.testing.expectError(error.RestoreValidationPending, rewriteCallFailure(receipt, failure, false));
+        try std.testing.expectEqual(.admission_unknown, (try rewriteCallFailure(receipt, failure, true)).receipt.?.state);
+    }
     try std.testing.expectError(error.Forbidden, rewriteCallFailure(receipt, error.StoredDestinationAuthorizationRevoked, false));
     try std.testing.expectError(error.OutOfMemory, rewriteCallFailure(receipt, error.OutOfMemory, false));
     try std.testing.expectError(error.DeadlineExceeded, rewriteCallFailure(receipt, error.DeadlineExceeded, false));

@@ -860,14 +860,37 @@ pub fn pointWrite(statement: local.sql_ast.Statement) ?PointWrite {
 /// PREPARE and OBSERVE take a fresh catalog cut and read the receipt. A
 /// transient quorum failure says nothing about the original write's outcome.
 pub fn receiptReadError(err: anyerror) anyerror {
-    if (err == error.QuorumUnavailable or @import("../catalog/ddl_read.zig").unavailable(err))
-        return error.SqlStatementReadUnavailable;
-    return err;
+    // A receipt-only command can finish reading and then lose its session
+    // compare before proposal. Preserve the SQL admission witness even at
+    // that late boundary. EXECUTE has its own post-effect handling.
+    return local.sql_errors.catalogReadError(err);
+}
+
+/// The point client distinguishes a failed preimage read from uncertain
+/// delivery. For both ordinary DML and ticketed commands, even a no-match
+/// receipt can precede a later session or result encoding failure.
+pub fn commandError(err: anyerror, state: struct { tracked: bool, applied: bool }) anyerror {
+    if (state.applied or err == error.ManagedWriteOutcomeUnknown) return error.SqlMutationOutcomeUnknown;
+    return if (state.tracked) receiptReadError(err) else err;
 }
 
 test "managed write recovery requires read-specific retry evidence" {
-    for ([_]anyerror{ error.QuorumUnavailable, error.MetadataSnapshotUnavailable, error.ReadUnavailable }) |err|
-        try std.testing.expectEqual(error.SqlStatementReadUnavailable, receiptReadError(err));
+    for ([_]anyerror{ error.QuorumUnavailable, error.MetadataSnapshotUnavailable, error.MetadataSnapshotHeadMismatch, error.ReadUnavailable, error.SessionWriteUnavailableBeforeProposal, error.SessionWriteNotLeaderBeforeProposal }) |err| {
+        const diagnostic = local.sql_errors.describe(receiptReadError(err));
+        try std.testing.expectEqualStrings("53300", diagnostic.code);
+        try std.testing.expectEqual(@as(?bool, true), diagnostic.retryable);
+        try std.testing.expectEqual(error.SqlStatementReadUnavailable, commandError(err, .{ .tracked = true, .applied = false }));
+        try std.testing.expectEqual(err, commandError(err, .{ .tracked = false, .applied = false }));
+        for ([_]bool{ false, true }) |tracked|
+            try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, commandError(err, .{ .tracked = tracked, .applied = true }));
+    }
+    try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, commandError(error.SqlStatementReadUnavailable, .{ .tracked = false, .applied = true }));
+    try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, commandError(error.ManagedWriteOutcomeUnknown, .{ .tracked = false, .applied = false }));
+    for ([_]anyerror{ error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown, error.ManagedWriteOutcomeUnknown, error.SqlMutationOutcomeUnknown }) |err| {
+        const diagnostic = local.sql_errors.describe(commandError(err, .{ .tracked = true, .applied = false }));
+        try std.testing.expectEqualStrings("40003", diagnostic.code);
+        try std.testing.expectEqual(@as(?bool, false), diagnostic.retryable);
+    }
     for ([_]anyerror{ error.Forbidden, error.DeadlineExceeded, error.ManagedWriteOutcomeUnknown, error.ManagedOperationIdExpired, error.InvalidCatalogRecord }) |err|
         try std.testing.expectEqual(err, receiptReadError(err));
 }
@@ -896,6 +919,7 @@ pub const TrackedWrite = struct {
     /// Only an operation still inside its retained window can enter execution.
     pub fn admit(self: TrackedWrite, root: *Adapter, a: A, token: []const u8) !?ManagedOperation.Observation {
         root.managed_operation = null;
+        root.managed_operation_affected = null;
         const result = try self.observe(root, a, token);
         switch (result.observation) {
             .unknown => root.managed_operation = .{
@@ -909,12 +933,14 @@ pub const TrackedWrite = struct {
         return null;
     }
 
-    pub fn resultCount(receipt: ManagedOperation.Observation) !u64 {
+    pub fn recoverCount(self: TrackedWrite, root: *Adapter, a: A, token: []const u8) !?u64 {
+        const receipt = (try self.admit(root, a, token)) orelse return null;
         const written = @import("../../managed_point_operations.zig").WriteReceipt.fromObservation(receipt) catch |err| switch (err) {
             error.ManagedWriteOutcomeUnknown => return error.InvalidManagedReadResult,
             error.ManagedPrivateValueTooLarge => return error.SqlProgramLimitExceeded,
             else => return err,
         };
+        root.managed_operation_affected = written.rows_affected;
         return written.rows_affected.?;
     }
 };

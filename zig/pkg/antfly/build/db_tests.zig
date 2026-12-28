@@ -199,6 +199,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "protected directory text native backup",
             "db dense shadow activation rejects surplus candidate coverage",
             "db paused dense repair resumes its durable candidate after restart",
+            "replica local authored vector repair",
+            "replica local graph repair",
             "db dense repair durably yields and resumes",
             "db full text repair yields resumes after reopen",
             "db cooperative text repair",

@@ -22,6 +22,7 @@ const admission = @import("connection_admission.zig");
 const A = std.mem.Allocator;
 const RequestContext = @import("antfly_local_sources").api_operation.RequestContext;
 pub const Runtime = @import("advisory_execution.zig").Runtime;
+var admission_conflict_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
 
 pub const Controller = struct {
     store: *@import("../../transactions.zig").DurableSessionStore,
@@ -177,7 +178,18 @@ pub const Controller = struct {
                     if (err != error.SqlConnectionChanged) return err;
                     var current = try self.load(a);
                     defer current.deinit();
-                    if (!try source.idleRenewalOf(a, prior, current.value)) return err;
+                    if (!try source.idleRenewalOf(a, prior, current.value)) {
+                        if (admission_conflict_gate.admit(@import("antfly_platform").time.monotonicNs()))
+                            std.log.warn("SQL command admission changed phase={s} revisions={} pending={s} renewed={} recovery={} advanced={}", .{
+                                @tagName(current.value.phase),
+                                current.value.revision -| prior.revision,
+                                if (current.value.pending) |pending| @tagName(pending.operation) else "none",
+                                current.value.registration.lease.expires_at_ms > prior.registration.lease.expires_at_ms,
+                                current.value.recovery,
+                                current.value.next_command != prior.next_command,
+                            });
+                        return err;
+                    }
                     if (current.value.pending != null) try self.advance(a, current.value);
                     relation_owner = try self.validateConnection(a, null);
                     continue;
@@ -442,7 +454,18 @@ pub const Native = struct {
     pub fn controllerForRegistration(self: *Native, connection: [32]u8, identity: ?@import("../../http_server.zig").AuthenticatedIdentity, standalone: bool) !Controller {
         const server = self.server;
         const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-        return .{ .store = store, .connection = connection, .principal = @import("../../http_server.zig").transactionPrincipal(identity) orelse "", .actor = try @import("../recovery/authorization_recovery.zig").lockActor(server, identity), .instance = try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io), .node = server.localSessionNodeId(), .standalone = standalone, .port = .{ .ptr = self, .call = call, .retire_temporary = retireTemporary }, .runtime = .{ .ptr = self, .now_ms = now, .nonce = nonce, .active = active, .pause = pause }, .request_context = &self.context };
+        return .{
+            .store = store,
+            .connection = connection,
+            .principal = @import("../../http_server.zig").transactionPrincipal(identity) orelse "",
+            .actor = try @import("../recovery/authorization_recovery.zig").lockActor(server, identity),
+            .instance = try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io),
+            .node = server.localSessionNodeId(),
+            .standalone = standalone,
+            .port = .{ .ptr = self, .call = call, .journal_context = &self.context, .retire_temporary = retireTemporary },
+            .runtime = .{ .ptr = self, .now_ms = now, .nonce = nonce, .active = active, .pause = pause },
+            .request_context = &self.context,
+        };
     }
     fn call(raw: *anyopaque, a: A, input: @import("../../../system_catalog/server_call.zig").Call) anyerror![]u8 {
         const self: *Native = @ptrCast(@alignCast(raw));

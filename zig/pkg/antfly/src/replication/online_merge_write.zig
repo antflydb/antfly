@@ -189,6 +189,26 @@ pub fn catalogRecord(snapshot: *const AdminSnapshot, assigned: routing.Request, 
     return error.OnlineMergeRevisionChanged;
 }
 
+/// A history seal is irreversible. A leader receiving a forwarded batch must
+/// derive permission from its own linearizable catalog read. Once the exact
+/// final cut reaches cutover the transition can no longer roll back. The donor
+/// also checks the fenced scope and digest against its durable state on apply.
+pub fn validateHistorySeal(snapshot: *const AdminSnapshot, table: []const u8, group: u64, req: types.BatchRequest) !void {
+    const command = req.online_source orelse return error.InvalidOnlineMergeCommand;
+    if (command != .seal_merge_history) return error.InvalidOnlineMergeCommand;
+    if (snapshot.peer_view or snapshot.planning_view or snapshot.status.metadata_group_id == 0 or
+        snapshot.status.metadata_incarnation == null) return error.TopologyChanged;
+    for (snapshot.merge_transitions) |record| {
+        if (record.transition_id != command.seal_merge_history.scope.fence.transition_id) continue;
+        if (record.donor_group_id != group or !std.mem.eql(u8, record.table_contract.table_name, table))
+            return error.OnlineMergeRevisionChanged;
+        const state = record.online orelse return error.OnlineMergeRevisionChanged;
+        try state.validateRecord(record);
+        return validate(req, state, group);
+    }
+    return error.OnlineMergeRevisionChanged;
+}
+
 pub fn catalogProducerRecord(snapshot: *const AdminSnapshot, assigned: routing.Request, group: u64, transition: u64, namespace: [24]u8) !MergeTransition {
     try requireCatalogPlacement(snapshot, assigned, group);
     const manager = @import("../metadata/table_manager.zig");
