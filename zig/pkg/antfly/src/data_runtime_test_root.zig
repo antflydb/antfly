@@ -6294,7 +6294,7 @@ const QuePaxaWorkHandoff = struct {
             const floor = try frozen.observed.progress.progress.closed.next();
             var encoded_floor: [16]u8 = undefined;
             std.mem.writeInt(u128, &encoded_floor, @backingInt(floor), .big);
-            schedule.committed(binding.table, encoded_floor, 1235);
+            schedule.committed(binding.table, binding.table_id, encoded_floor, 1235);
             schedule.dispatch(1);
             _ = schedule.sweepTime(1235);
             const detached = schedule.target(binding.table, true);

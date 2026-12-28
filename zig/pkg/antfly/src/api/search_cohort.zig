@@ -3493,6 +3493,10 @@ test "retained read client search cohort preserves idle close slices across look
     try @import("../data/statement_close.zig").checkCloseSchedule();
 }
 
+test "retained read client search cohort keeps both close ticks across clock rollback" {
+    try @import("../data/statement_close.zig").checkObservedCloseRollback();
+}
+
 test "retained read client search cohort checks idle close leadership and active ownership" {
     try @import("../data/statement_close.zig").checkAdmission();
 }

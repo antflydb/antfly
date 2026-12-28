@@ -419,18 +419,27 @@ pub const CloseSchedule = struct {
         if (progress.seal == null) self.observeAssignment(table, @backingInt(progress.last));
     }
 
-    // Keep just the best eligible observation and the next physical tick
-    // that could become eligible. A rotating voter may report a logical
-    // suffix only on the low half of an oscillating clock. A high outlier
-    // (including an aborted local reservation) must not displace that tick.
+    // Remember the previous distinct eligible tick as well as the next
+    // future tick. A rotating voter may report the lower assignment only
+    // while the clock is high. After rollback the current maximum becomes
+    // ineligible and a higher outlier must not mask either assignment.
+    // All three entries are scheduling hints, never visibility evidence.
     const Observed = struct {
+        lower: u128 = 0,
         ready: u128 = 0,
         ahead: u128 = 0,
 
         fn record(self: *Observed, at: u128, physical_ns: u64) void {
             const tick = at >> 64;
             if (tick <= physical_ns) {
-                self.ready = @max(self.ready, at);
+                if (tick > self.ready >> 64) {
+                    self.lower = self.ready;
+                    self.ready = at;
+                } else if (tick == self.ready >> 64) {
+                    self.ready = @max(self.ready, at);
+                } else {
+                    self.lower = @max(self.lower, at);
+                }
             } else if (self.ahead == 0 or tick < self.ahead >> 64) {
                 self.ahead = at;
             } else if (tick == self.ahead >> 64) {
@@ -442,6 +451,7 @@ pub const CloseSchedule = struct {
             // A rollback can change eligibility in either direction.
             const prior = self.*;
             self.* = .{};
+            self.record(prior.lower, physical_ns);
             self.record(prior.ready, physical_ns);
             self.record(prior.ahead, physical_ns);
             return self.ready;
@@ -980,7 +990,7 @@ fn checkBusyClose(progress: visibility.Progress) !void {
     schedule.dispatch(quantum);
     _ = schedule.sweepTime(5 * quantum);
     const retry = schedule.target("docs", true);
-    try std.testing.expectEqual(at, (try retry.through(progress)).?);
+    try std.testing.expectEqual(@as(?Time, at), try retry.through(progress));
     var covered = progress;
     covered.closed = at;
     try std.testing.expect(try retry.through(covered) == null);
@@ -1007,7 +1017,7 @@ fn checkPendingVisits(progress: visibility.Progress, mounted: bool, same_tick: b
     schedule.dispatch(1);
     _ = schedule.sweepTime(10);
     const base = schedule.target("docs", mounted);
-    try std.testing.expectEqual(first, base.decision.?);
+    try std.testing.expectEqual(@as(?Time, first), base.decision);
 
     var ranges: [16]visibility.Progress = @splat(progress);
     ranges[0].closed = first;
@@ -1027,7 +1037,7 @@ fn checkPendingVisits(progress: visibility.Progress, mounted: bool, same_tick: b
         if (index == 6) {
             // The visit can retry without suppressing the pending decision.
             try std.testing.expect(try schedule.retryBusy("docs", base, error.StorageBusy, 0, q));
-            try std.testing.expectEqual(second, goal.decision.?);
+            try std.testing.expectEqual(@as(?Time, second), goal.decision);
             schedule.retry("docs", base);
         }
         if (try goal.through(item.*)) |at| {
@@ -1037,14 +1047,14 @@ fn checkPendingVisits(progress: visibility.Progress, mounted: bool, same_tick: b
         try std.testing.expectEqual(if (index < 6) first else second, item.closed);
     }
     try std.testing.expectEqual(14, closes);
-    try std.testing.expectEqual(first, schedule.target("docs", mounted).decision.?);
+    try std.testing.expectEqual(@as(?Time, first), schedule.target("docs", mounted).decision);
     schedule.finish(2);
     const next = 1 + CloseSchedule.minimum_spacing;
     try std.testing.expect(schedule.due(next));
     schedule.dispatch(next);
     _ = schedule.sweepTime(13);
     const follow = schedule.target("docs", mounted);
-    try std.testing.expectEqual(second, follow.decision.?);
+    try std.testing.expectEqual(@as(?Time, second), follow.decision);
     try std.testing.expect(schedule.pendingVisit("docs", 13) == null);
     for (&ranges) |*item| {
         if (try follow.through(item.*)) |at| {
@@ -1058,6 +1068,25 @@ fn checkPendingVisits(progress: visibility.Progress, mounted: bool, same_tick: b
     try std.testing.expectEqual(0, schedule.pendingSlots());
     schedule.committed("docs", 1, hint, second_clock);
     try std.testing.expect(!schedule.due(next + CloseSchedule.minimum_spacing));
+}
+
+pub fn checkObservedCloseRollback() !void {
+    const low = @backingInt(try Time.tick(9).next());
+    const high = @backingInt(try Time.tick(10).next());
+    for ([_]bool{ false, true }) |lower_first| {
+        var seen: CloseSchedule.Observed = .{};
+        seen.record(if (lower_first) low else high, 10);
+        seen.record(if (lower_first) high else low, 10);
+        seen.record(@backingInt(Time.tick(99)), 10);
+        seen.record(@backingInt(Time.tick(9)), 10);
+        try std.testing.expectEqual(high, seen.sample(10));
+        // No more observations. Only the physical clock advances or
+        // retreats. Repeated transitions must preserve both logical suffixes.
+        for (0..4) |_| {
+            try std.testing.expectEqual(low, seen.sample(9));
+            try std.testing.expectEqual(high, seen.sample(10));
+        }
+    }
 }
 
 fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
@@ -1084,19 +1113,19 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     schedule.committed("docs", 1, d, physical);
     schedule.dispatch(1);
     _ = schedule.sweepTime(physical);
-    try std.testing.expectEqual(decision, (try schedule.target("docs", mounted).through(idle)).?);
+    try std.testing.expectEqual(@as(?Time, decision), try schedule.target("docs", mounted).through(idle));
     schedule.finish(1);
     try std.testing.expect(!schedule.due(q + 1));
     schedule.dispatch(period);
     _ = schedule.sweepTime(physical);
     const retry = schedule.target("docs", mounted);
-    try std.testing.expectEqual(decision, (try retry.through(idle)).?);
+    try std.testing.expectEqual(@as(?Time, decision), try retry.through(idle));
     var current = idle;
     current.closed = decision;
     current.last = decision;
     try std.testing.expect(try retry.through(current) == null);
     current.last = try decision.next();
-    try std.testing.expectEqual(current.last, (try retry.through(current)).?);
+    try std.testing.expectEqual(@as(?Time, current.last), try retry.through(current));
     schedule.finish(period);
 
     // A fresh worker with no hints learns the same target from an
@@ -1110,7 +1139,7 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     schedule.finish(0);
     schedule.dispatch(period);
     _ = schedule.sweepTime(physical);
-    try std.testing.expectEqual(decision, (try schedule.target("docs", mounted).through(idle)).?);
+    try std.testing.expectEqual(@as(?Time, decision), try schedule.target("docs", mounted).through(idle));
 
     // Retry a cold owner's observed assignment. The first real delivery
     // after replacement is a new visit, even if the clocks coincide.
@@ -1124,7 +1153,7 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     schedule.dispatch(period + 2 * q);
     _ = schedule.sweepTime(physical);
     try std.testing.expect(schedule.includes("docs"));
-    try std.testing.expectEqual(decision, (try schedule.target("docs", mounted).through(idle)).?);
+    try std.testing.expectEqual(@as(?Time, decision), try schedule.target("docs", mounted).through(idle));
 
     // Independent workers with disjoint placements. The participant
     // never owns the idle shard. Restart both after snapshot restore.
@@ -1151,7 +1180,7 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     sibling.dispatch(2 * period);
     _ = sibling.sweepTime(physical);
     const recovered = sibling.target("docs", mounted);
-    try std.testing.expectEqual(decision, (try recovered.through(idle)).?);
+    try std.testing.expectEqual(@as(?Time, decision), try recovered.through(idle));
     try std.testing.expect(try recovered.through(current) == null);
     sibling.finish(2 * period);
     sibling.dispatch(3 * period);
@@ -1174,7 +1203,7 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     sibling.finish(4 * period);
     sibling.dispatch(5 * period);
     _ = sibling.sweepTime(physical);
-    try std.testing.expectEqual(decision, (try sibling.target("docs", mounted).through(idle)).?);
+    try std.testing.expectEqual(@as(?Time, decision), try sibling.target("docs", mounted).through(idle));
 
     // A clock can oscillate across the same two physical samples.
     // Only the high end can accept a same-tick remote logical suffix.
@@ -1190,7 +1219,7 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
             try std.testing.expectEqual(turn - 1, alternating.clock_round);
             alternating.observeAssignment("docs", @backingInt(decision));
         }
-        if (turn == 4) try std.testing.expectEqual(decision, (try alternating.target("docs", mounted).through(idle)).?);
+        if (turn == 4) try std.testing.expectEqual(@as(?Time, decision), try alternating.target("docs", mounted).through(idle));
         alternating.finish(at);
         // Dirtying every hash slot cannot substitute for a periodic
         // dispatch or move the next peer sample forward.
@@ -1219,8 +1248,8 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
             _ = rolled.sweepTime(if (high) physical + 1 else physical);
             try std.testing.expect(rolled.needsPeerClock());
             const through = try rolled.target("docs", mounted).through(idle);
-            if (high and turn == 2 * cadence) try std.testing.expectEqual(suffix, through.?);
-            if (!high and turn > 1) try std.testing.expectEqual(decision, through.?);
+            if (high and turn == 2 * cadence) try std.testing.expectEqual(@as(?Time, suffix), through);
+            if (!high and turn > 1) try std.testing.expectEqual(@as(?Time, decision), through);
             rolled.observeAssignment("docs", @backingInt(decision));
             // Two peers, both current. Or three rotating voters where the
             // only stale voter always coincides with the higher clock.
@@ -1254,7 +1283,7 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     schedule.dispatch(2 * q);
     try std.testing.expect(schedule.includes("docs"));
     _ = schedule.sweepTime(physical + 1);
-    try std.testing.expectEqual(later, (try schedule.target("docs", mounted).through(idle)).?);
+    try std.testing.expectEqual(@as(?Time, later), try schedule.target("docs", mounted).through(idle));
     schedule.finish(2 * q);
     // A recreated table can have the same name and logical time.
     var recreated = schedule;
@@ -1274,12 +1303,12 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
             rolled.dispatch(3 * q);
             _ = rolled.sweepTime(physical);
             try std.testing.expect(rolled.includes("docs"));
-            try std.testing.expectEqual(decision, (try rolled.target("docs", mounted).through(idle)).?);
+            try std.testing.expectEqual(@as(?Time, decision), try rolled.target("docs", mounted).through(idle));
             rolled.finish(3 * q);
             try std.testing.expect(!rolled.due(4 * q));
             rolled.dispatch(3 * q + period);
             _ = rolled.sweepTime(physical + 1);
-            try std.testing.expectEqual(later, (try rolled.target("docs", mounted).through(current)).?);
+            try std.testing.expectEqual(@as(?Time, later), try rolled.target("docs", mounted).through(current));
         }
     }
 
@@ -1299,7 +1328,7 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     try std.testing.expect(!schedule.due(q + 1));
     schedule.dispatch(period);
     _ = schedule.sweepTime(physical + 1);
-    try std.testing.expectEqual(ahead, (try schedule.target("docs", mounted).through(idle)).?);
+    try std.testing.expectEqual(@as(?Time, ahead), try schedule.target("docs", mounted).through(idle));
 
     // Receiving the same timestamp when it becomes attainable for
     // the first time is meaningful, even after a follower tried it.
@@ -1314,7 +1343,7 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     try std.testing.expect(schedule.due(q + 1));
     schedule.dispatch(q + 1);
     _ = schedule.sweepTime(physical + 1);
-    try std.testing.expectEqual(ahead, (try schedule.target("docs", mounted).through(idle)).?);
+    try std.testing.expectEqual(@as(?Time, ahead), try schedule.target("docs", mounted).through(idle));
     schedule.finish(q + 1);
     schedule.committed("docs", 1, higher, physical + 1);
     schedule.dispatch(2 * q + 1);
@@ -1334,7 +1363,7 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     schedule.finish(0);
     schedule.dispatch(1);
     _ = schedule.sweepTime(physical + 1);
-    try std.testing.expectEqual(ahead, (try schedule.target("docs", mounted).through(idle)).?);
+    try std.testing.expectEqual(@as(?Time, ahead), try schedule.target("docs", mounted).through(idle));
     schedule.finish(1);
     try std.testing.expect(!schedule.due(q + 1));
 
@@ -1356,7 +1385,7 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
         schedule.committed("docs", 1, d, physical);
         schedule.dispatch(q + 1);
         _ = schedule.sweepTime(physical);
-        try std.testing.expectEqual(decision, (try schedule.target("docs", mounted).through(idle)).?);
+        try std.testing.expectEqual(@as(?Time, decision), try schedule.target("docs", mounted).through(idle));
         schedule.finish(q + 1);
         try std.testing.expectEqual(0, schedule.pendingSlots());
         try std.testing.expect(!schedule.due(2 * q + 1));
@@ -1367,7 +1396,7 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
         try std.testing.expect(!schedule.due(period + q));
         schedule.dispatch(2 * period);
         _ = schedule.sweepTime(physical + 1);
-        try std.testing.expectEqual(future, (try schedule.target("docs", mounted).through(current)).?);
+        try std.testing.expectEqual(@as(?Time, future), try schedule.target("docs", mounted).through(current));
         try std.testing.expectEqual(0, schedule.pendingSlots());
     }
 }
@@ -1402,7 +1431,7 @@ fn checkDecisionSchedule(progress: visibility.Progress) !void {
     schedule.dispatch(1);
     _ = schedule.sweepTime(8);
     const behind = schedule.target("docs", false);
-    try std.testing.expectEqual(at, behind.decision.?);
+    try std.testing.expectEqual(@as(?Time, at), behind.decision);
     try std.testing.expectError(error.StatementClockBehind, behind.through(progress));
     schedule.retry("docs", behind);
     schedule.finish(1);
@@ -1415,7 +1444,7 @@ fn checkDecisionSchedule(progress: visibility.Progress) !void {
     _ = schedule.sweepTime(19);
     for ([_]bool{ false, true }) |mounted| {
         const goal = schedule.target("docs", mounted);
-        try std.testing.expectEqual(at, (try goal.through(progress)).?);
+        try std.testing.expectEqual(@as(?Time, at), try goal.through(progress));
         var covered = progress;
         covered.closed = at;
         try std.testing.expect(try goal.through(covered) == null);
@@ -1437,7 +1466,7 @@ fn checkDecisionSchedule(progress: visibility.Progress) !void {
     try std.testing.expect(schedule.due(next));
     schedule.dispatch(next);
     _ = schedule.sweepTime(30);
-    try std.testing.expectEqual(Time.tick(12), schedule.target("docs", false).decision.?);
+    try std.testing.expectEqual(@as(?Time, Time.tick(12)), schedule.target("docs", false).decision);
     schedule.finish(next);
     try std.testing.expectEqual(3 * quantum, schedule.nextNotice(next, 3 * quantum));
 
@@ -1452,7 +1481,7 @@ fn checkDecisionSchedule(progress: visibility.Progress) !void {
     schedule.finish(3 * quantum);
     schedule.dispatch(4 * quantum);
     _ = schedule.sweepTime(5 * quantum);
-    try std.testing.expectEqual(Time.tick(4 * quantum), schedule.target("docs", true).decision.?);
+    try std.testing.expectEqual(@as(?Time, Time.tick(4 * quantum)), schedule.target("docs", true).decision);
     schedule.finish(4 * quantum);
     try std.testing.expect(schedule.due(std.time.ns_per_s));
 
@@ -1465,8 +1494,8 @@ fn checkDecisionSchedule(progress: visibility.Progress) !void {
     schedule.dispatch(std.time.ns_per_s);
     _ = schedule.sweepTime(at_ns + 1);
     const mounted = schedule.target("docs", true);
-    try std.testing.expectEqual(Time.tick(at_ns), mounted.decision.?);
-    try std.testing.expectEqual(Time.tick(at_ns), (try mounted.through(progress)).?);
+    try std.testing.expectEqual(@as(?Time, Time.tick(at_ns)), mounted.decision);
+    try std.testing.expectEqual(@as(?Time, Time.tick(at_ns)), (try mounted.through(progress)));
     const raft = schedule.target("docs", false);
     try std.testing.expect(raft.decision == null);
     try std.testing.expectEqual(at_ns + 1, raft.physical_ns);
@@ -1477,7 +1506,7 @@ fn checkDecisionSchedule(progress: visibility.Progress) !void {
     // the same goal on the next periodic pass until the rounded clock
     // covers it. An already covered voter suppresses a duplicate close.
     const recovered = schedule.target("docs", true);
-    try std.testing.expectEqual(Time.tick(at_ns), recovered.decision.?);
+    try std.testing.expectEqual(@as(?Time, Time.tick(at_ns)), recovered.decision);
     var caught_up = progress;
     caught_up.closed = Time.tick(at_ns);
     try std.testing.expect(try recovered.through(caught_up) == null);
@@ -1495,7 +1524,7 @@ fn checkDecisionSchedule(progress: visibility.Progress) !void {
     try std.testing.expect(!schedule.due(3 * std.time.ns_per_s + quantum));
     schedule.dispatch(4 * std.time.ns_per_s);
     _ = schedule.sweepTime(at_ns + 10);
-    try std.testing.expectEqual(Time.tick(at_ns + 9), schedule.target("docs", true).decision.?);
+    try std.testing.expectEqual(@as(?Time, Time.tick(at_ns + 9)), schedule.target("docs", true).decision);
     try std.testing.expectEqual(at_ns + 10, schedule.target("docs", false).physical_ns);
 }
 
