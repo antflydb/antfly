@@ -1497,7 +1497,9 @@ For example, two copies of a WAL can have identical bytes and distinct uses.
 
 Include all enrolled stores in the scope. Use `retained` for historical
 disk images, frozen table generations and sealed QuePaxa history even
-when stored alongside an active replica. Keep the register outside the
+when stored alongside an active replica. Register both the staged primary
+under `table-db.restore-stage-*` and its `change_journal` as `retained`.
+They may share owners with the live pair. Keep the register outside the
 scanned directories. Pin the SHA-256 of its exact JSON bytes.
 
 For independent fleet verification, set `replica_envelopes` to the

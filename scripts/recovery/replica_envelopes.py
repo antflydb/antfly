@@ -27,6 +27,7 @@ from .generations import current_generations
 from .replica_directories import (
     PRIVATE_HANDOFF_DIRS,
     STANDALONE_METADATA_OWNER,
+    physical_table_role,
     replica_table_path,
     standby_activation_root,
 )
@@ -156,7 +157,11 @@ class EnvelopeRegister:
                 continue
             parent = Path(copy["path"]).parent
             _, role = replica_table_path(parent)
-            historical = "quepaxa_history" in copy or bool(role and role["frozen"])
+            # A staged exchange keeps the live owner's keys but neither the
+            # staged primary nor its journal can represent a serving store.
+            historical = "quepaxa_history" in copy or (
+                role is not None and physical_table_role(parent, role)[1]
+            )
             self.record(copy, base, retained=retained or historical)
 
     def finish(self):

@@ -33,14 +33,21 @@ def voter(request, tmp_path):
         live = enrolled_voter(tmp_path)
         group = live[0].parent
 
-        def collect():
-            return raft.collect([live], tables=[(live[0], "table")])
+        def collect(register=None):
+            return raft.collect(
+                [live],
+                tables=[(live[0], "table")],
+                members=[4] if register else None,
+                replica_envelopes_pin=register,
+            )
     else:
         live = replica(tmp_path, 4)
         group = live[1] / "group-12"
 
-        def collect():
-            return quepaxa.collect(SCOPE, [4], SHARDS, [live])
+        def collect(register=None):
+            return quepaxa.collect(
+                SCOPE, [4], SHARDS, [live], replica_envelopes_pin=register
+            )
 
     return backend, group, collect
 
@@ -174,6 +181,45 @@ def test_staged_pair_keeps_its_physical_journal(voter, frozen):
     (staged / "change_journal/directory.key").unlink()
     with pytest.raises(ValueError):
         collect()
+
+
+def test_envelope_register_distinguishes_staged_table_pair_from_live(voter, tmp_path):
+    from recovery.replica_envelopes import EnvelopeRegister
+
+    _, group, collect = voter
+    source = group / "table-db"
+    # The staged exchange has identical owners and envelope bytes to the live pair.
+    entries = {
+        row["path"]: dict(use="live", owner=row["owner"], sha256=row["sha256"])
+        for row in collect()["copies"]
+        if row["format"] == "directory_key"
+    }
+    staged = shutil.copytree(source, group / "table-db.restore-stage-1-a")
+    paths = [staged / "directory.key", staged / "change_journal/directory.key"]
+    for path in paths:
+        live = entries[str(source / path.relative_to(staged))]
+        entries[str(path)] = dict(live, use="retained")
+
+    def register():
+        file = tmp_path / "register.json"
+        raw = json.dumps(dict(version=1, envelopes=entries)).encode()
+        file.write_bytes(raw)
+        return file, hashlib.sha256(raw).hexdigest()
+
+    pin = register()
+    copies = collect(pin)["copies"]
+    retained = [row["ref"] for row in copies if Path(row["path"]) in paths]
+    assert len(retained) == 2
+    EnvelopeRegister.load(pin).audit(
+        copies,
+        dict(id="disk", inventory=tmp_path / "inventory.json"),
+        dict(retained_directories=dict(disk=retained)),
+    )
+    for path in paths:
+        entries[str(path)]["use"] = "live"
+        with pytest.raises(ValueError, match="independent registration"):
+            collect(register())
+        entries[str(path)]["use"] = "retained"
 
 
 @pytest.mark.parametrize("stage", [False, True])
