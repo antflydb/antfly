@@ -331,9 +331,6 @@ pub const WeightSource = enum(u8) {
     derived,
     /// A reduced-precision matrix in its checkpoint encoding (`load_matrix`).
     matrix,
-    /// `input`, an activation another stage produced, as a strict F32 device
-    /// tensor of its own (`resident_f32`; `half_input` converts F16).
-    activation,
 };
 
 pub const WeightCall = struct {
@@ -344,7 +341,12 @@ pub const WeightCall = struct {
     rows: usize = 0,
     columns: usize = 0,
     precision: WeightPrecision = .f32,
-    input: ?CT = null,
+};
+
+/// `input`, an activation another stage produced, as a strict F32 device
+/// tensor of its own (`resident_f32`; `half_input` converts F16).
+pub const ActivationCall = struct {
+    input: CT,
     half_input: bool = false,
 };
 

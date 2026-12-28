@@ -40,6 +40,11 @@ pub const Entry = struct {
         // On a backend whose frames hold buffers (Metal) it stays a node of
         // the segment, where the frame takes the copy.
         immediate,
+        // An immutable model tensor named by host data only (a weight, a
+        // derived table): the plan's first call runs it and later calls with
+        // the same operands, in this forward or later ones, get the same
+        // handle, without a node. Freed when the plan is unbound.
+        persistent,
     } = .ordinary,
     trace: ?[]const u8 = null,
     tensor: ?@import("ml").graph.calls.Instruction = null,
@@ -89,7 +94,8 @@ pub fn entry(comptime op: Op) Entry {
         .disentangledRelativeAttentionBackward => .{ .trace = "debertaBackwardOp" },
         .compactDebertaRelativeProjectionEnabled => .{ .behavior = .query },
         .boundaryUpload => .{ .behavior = .immediate },
-        .boundaryWeight, .boundaryLinear, .boundaryEmbedding, .boundaryKernel, .relativeBoundaryAttention, .boundaryFusedFfn => .{ .behavior = .pure },
+        .boundaryWeight => .{ .behavior = .persistent },
+        .boundaryActivation, .boundaryLinear, .boundaryEmbedding, .boundaryKernel, .relativeBoundaryAttention, .boundaryFusedFfn => .{ .behavior = .pure },
         .boundaryFusedFfnAvailable => .{ .behavior = .query },
         .stageReadback => .{ .behavior = .pure },
         .windowedSelfAttention => .{ .trace = "windowedSelfAttentionOp" },

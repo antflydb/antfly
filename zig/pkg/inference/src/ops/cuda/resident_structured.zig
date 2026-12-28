@@ -645,7 +645,6 @@ pub fn boundaryWeight(ctx: *anyopaque, call: *const boundary.WeightCall) anyerro
     return switch (call.source) {
         .resident => boundaryPlanned(ctx, .{ .load_f32_weight = .{ .name = call.name, .shape = call.shape } }),
         .derived => error.UnsupportedGlinerBoundaryDevice,
-        .activation => boundaryPlanned(ctx, .{ .resident_f32 = .{ .input = call.input orelse return error.InvalidBoundaryDeviceShape, .source_precision = if (call.half_input) .f16 else .f32 } }),
         .matrix => boundaryPlanned(ctx, .{ .load_matrix = .{ .name = call.name, .rows = call.rows, .columns = call.columns, .precision = call.precision } }),
         .checkpoint => blk: {
             const original = try api.acquireWeight(self, call.name);
@@ -654,6 +653,10 @@ pub fn boundaryWeight(ctx: *anyopaque, call: *const boundary.WeightCall) anyerro
             break :blk boundaryPlanned(ctx, .{ .resident_f32 = .{ .input = original, .allow_host_weight = true } });
         },
     };
+}
+
+pub fn boundaryActivation(ctx: *anyopaque, call: *const boundary.ActivationCall) anyerror!CT {
+    return boundaryPlanned(ctx, .{ .resident_f32 = .{ .input = call.input, .source_precision = if (call.half_input) .f16 else .f32 } });
 }
 
 pub fn boundaryLinear(ctx: *anyopaque, call: *const boundary.LinearCall) anyerror!CT {

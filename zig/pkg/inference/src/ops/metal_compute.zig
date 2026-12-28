@@ -12093,7 +12093,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return switch (call.source) {
             .resident => self.boundaryPlanned(.{ .load_f32_weight = .{ .name = call.name, .shape = call.shape } }),
             .derived => self.boundaryPlanned(.{ .load_f32_derived = .{ .key = call.derived, .shape = call.shape } }),
-            .activation => self.boundaryPlanned(.{ .resident_f32 = .{ .input = call.input orelse return error.InvalidBoundaryDeviceShape, .source_precision = if (call.half_input) .f16 else .f32 } }),
             .matrix => self.boundaryPlanned(.{ .load_matrix = .{ .name = call.name, .rows = call.rows, .columns = call.columns, .precision = call.precision } }),
             .checkpoint => blk: {
                 const original = try acquireWeightOp(ctx, call.name);
@@ -12104,6 +12103,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 break :blk self.boundaryPlanned(.{ .resident_f32 = .{ .input = original, .allow_host_weight = true } });
             },
         };
+    }
+
+    fn boundaryActivationOp(ctx: *anyopaque, call: *const ops.gliner_boundary_device.ActivationCall) anyerror!CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        return self.boundaryPlanned(.{ .resident_f32 = .{ .input = call.input, .source_precision = if (call.half_input) .f16 else .f32 } });
     }
 
     fn boundaryLinearOp(ctx: *anyopaque, call: *const ops.gliner_boundary_device.LinearCall) anyerror!CT {
@@ -43606,6 +43610,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.cumulativeSum = cumulativeSumOp;
         vt.boundaryUpload = boundaryUploadOp;
         vt.boundaryWeight = boundaryWeightOp;
+        vt.boundaryActivation = boundaryActivationOp;
         vt.boundaryLinear = boundaryLinearOp;
         vt.boundaryEmbedding = boundaryEmbeddingOp;
         vt.boundaryKernel = boundaryKernelOp;

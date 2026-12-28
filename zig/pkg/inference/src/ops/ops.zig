@@ -4780,6 +4780,7 @@ pub const ComputeBackend = struct {
         /// on the same kernels as `regions.relative_boundary.device`.
         boundaryUpload: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.UploadCall) anyerror!CT = null,
         boundaryWeight: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.WeightCall) anyerror!CT = null,
+        boundaryActivation: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.ActivationCall) anyerror!CT = null,
         boundaryLinear: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.LinearCall) anyerror!CT = null,
         boundaryEmbedding: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.EmbeddingCall) anyerror!CT = null,
         boundaryKernel: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.KernelCall) anyerror!CT = null,
@@ -7114,7 +7115,7 @@ pub const ComputeBackend = struct {
     /// Whether this backend has every planned boundary entry.
     pub fn hasBoundaryOps(self: *const ComputeBackend) bool {
         const v = self.vtable;
-        return v.boundaryUpload != null and v.boundaryWeight != null and v.boundaryLinear != null and
+        return v.boundaryUpload != null and v.boundaryWeight != null and v.boundaryActivation != null and v.boundaryLinear != null and
             v.boundaryKernel != null and v.relativeBoundaryAttention != null;
     }
 
@@ -7125,6 +7126,11 @@ pub const ComputeBackend = struct {
 
     pub fn boundaryWeight(self: *const ComputeBackend, call: *const gliner_boundary_device.WeightCall) !CT {
         const op = self.vtable.boundaryWeight orelse return error.UnsupportedGlinerBoundaryDevice;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryActivation(self: *const ComputeBackend, call: *const gliner_boundary_device.ActivationCall) !CT {
+        const op = self.vtable.boundaryActivation orelse return error.UnsupportedGlinerBoundaryDevice;
         return op(self.ptr, call);
     }
 

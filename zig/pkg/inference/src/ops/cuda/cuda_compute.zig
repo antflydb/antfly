@@ -39958,6 +39958,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     },
     .boundaryUpload = &resident_structured.boundaryUpload,
     .boundaryWeight = &resident_structured.boundaryWeight,
+    .boundaryActivation = &resident_structured.boundaryActivation,
     .boundaryLinear = &resident_structured.boundaryLinear,
     .boundaryEmbedding = &resident_structured.boundaryEmbedding,
     .boundaryKernel = &resident_structured.boundaryKernel,

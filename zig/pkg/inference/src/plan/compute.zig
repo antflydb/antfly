@@ -765,8 +765,7 @@ pub const PlanCompute = struct {
         self.static_keys.deinit(allocator);
         self.outcomes.deinit(allocator);
         self.remembered_slots.deinit(allocator);
-        var weight_it = self.weights.valueIterator();
-        while (weight_it.next()) |handle| self.destroyHandle(handle.*);
+        self.dropWeights();
         self.weights.deinit(allocator);
         var foreign_it = self.foreign.valueIterator();
         while (foreign_it.next()) |handle| self.destroyHandle(handle.*);
@@ -787,8 +786,7 @@ pub const PlanCompute = struct {
     /// schedules, optional outcomes, frame declines and relaunch keys.
     pub fn unbind(self: *PlanCompute) void {
         self.abandon();
-        var weight_it = self.weights.valueIterator();
-        while (weight_it.next()) |handle| self.destroyHandle(handle.*);
+        self.dropWeights();
         self.weights.clearRetainingCapacity();
         var foreign_it = self.foreign.valueIterator();
         while (foreign_it.next()) |handle| self.destroyHandle(handle.*);
@@ -2519,6 +2517,25 @@ pub const PlanCompute = struct {
         return handle;
     }
 
+    /// The plan's weight handles. A `persistent` entry's result is the
+    /// plan's own tensor of the wrapped backend, freed here.
+    fn dropWeights(self: *PlanCompute) void {
+        var it = self.weights.valueIterator();
+        while (it.next()) |handle| {
+            if (!handle.*.external) if (handle.*.inner) |tensor| self.inner.vtable.freeTensor(self.inner.ptr, tensor);
+            self.destroyHandle(handle.*);
+        }
+    }
+
+    /// A `persistent` entry: run once per plan for its operands, then the
+    /// same handle. Its operands are host data only (checked at comptime).
+    fn persistentHandle(self: *PlanCompute, id: u64, tensor: CT) !CT {
+        const handle = try self.allocator.create(Handle);
+        handle.* = .{ .id = id, .inner = tensor, .persistent = true };
+        try self.weights.put(self.allocator, id, handle);
+        return @ptrCast(handle);
+    }
+
     fn destroyHandle(self: *PlanCompute, handle: *Handle) void {
         handle.magic = 0;
         self.allocator.destroy(handle);
@@ -3052,7 +3069,7 @@ fn classify(comptime op: Op) Class {
         else => {},
     };
     const R = info.return_type.?;
-    if (behavior == .immediate) {
+    if (behavior == .immediate or behavior == .persistent) {
         inline for (info.param_types[1..]) |param| switch (comptime paramKind(param.?)) {
             .tensor, .opt_tensor, .tensors, .opt_tensors => @compileError("an immediate entry reads no tensor: " ++ name),
             .request => if (comptime requestHoldsTensor(param.?)) @compileError("an immediate entry reads no tensor: " ++ name),
@@ -3751,6 +3768,20 @@ fn Wrapper(comptime op: Op) type {
                 .lazy => return lazy(self, &args),
                 .effect => return effect(self, &args),
                 .eager => {
+                    if (comptime traits.entry(op).behavior == .persistent) {
+                        if (comptime info.param_types.len != 2 or paramKind(P(1)) != .request or R != anyerror!CT)
+                            @compileError("a persistent entry takes one request of host data and returns a tensor: " ++ name);
+                        var hasher = std.hash.Wyhash.init(0x70657273 ^ @as(u64, @backingInt(op)));
+                        std.hash.autoHashStrat(&hasher, args[1].*, .Deep);
+                        // Tagged apart from `weight`'s names and the forward's own ids.
+                        const id = (hasher.final() >> 3) | (@as(u64, 3) << 61);
+                        if (self.weights.get(id)) |handle| return @ptrCast(handle);
+                        var direct = args;
+                        direct[0] = self.inner.ptr;
+                        const tensor = try @call(.auto, innerFn(self), direct);
+                        errdefer self.inner.vtable.freeTensor(self.inner.ptr, tensor);
+                        return self.persistentHandle(id, tensor);
+                    }
                     // A frame that holds its buffers (Metal) takes a host
                     // copy as one more command; run outside it, the copy
                     // would be a command buffer and a wait of its own.

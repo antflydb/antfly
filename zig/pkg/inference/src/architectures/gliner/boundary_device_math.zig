@@ -474,7 +474,7 @@ pub const Context = struct {
         return switch (request) {
             .upload_f32 => |r| cb.boundaryUpload(&.{ .float_values = r.values, .shape = r.shape }),
             .upload_i32 => |r| cb.boundaryUpload(&.{ .integer_values = r.values, .shape = r.shape }),
-            .resident_f32 => |r| cb.boundaryWeight(&.{ .source = .activation, .input = r.input, .half_input = r.source_precision == .f16 }),
+            .resident_f32 => |r| cb.boundaryActivation(&.{ .input = r.input, .half_input = r.source_precision == .f16 }),
             .load_f32_weight => |r| cb.boundaryWeight(&.{ .source = if (self.resident_weights) .resident else .checkpoint, .name = r.name, .shape = r.shape }),
             .load_f32_derived => |r| cb.boundaryWeight(&.{ .source = .derived, .derived = r.key, .shape = r.shape }),
             .load_matrix => |r| cb.boundaryWeight(&.{ .source = .matrix, .name = r.name, .rows = r.rows, .columns = r.columns, .precision = r.precision }),
