@@ -1067,7 +1067,24 @@ def test_managed_fixture_publication_preserves_private_config(tmp_path):
     ]
 
 
+def _managed_read_refusal(error):
+    # Only classify the public diagnostics, never include statements or tickets.
+    primary = error.diag.message_primary
+    messages = {
+        "The metadata group could not admit the SQL command.": "admission",
+        "SQL execution capacity is temporarily exhausted.": "capacity",
+        "A consistent SQL statement read is temporarily unavailable.": "read",
+        "Durable SQL connection storage is unavailable.": "connection",
+    }
+    if isinstance(primary, str):
+        for message, category in messages.items():
+            if primary.startswith(message):
+                return category
+    return "other"
+
+
 class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
+    pgwire_idle_timeout_ms = None
     enroll_quepaxa_roots = True
     auth_enabled = True
     previous_metadata_index = 2
@@ -1140,6 +1157,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         for node_id, port in enumerate(self.pgwire_ports, start=1):
             path = self.root / f"pgwire-metadata-{node_id}.json"
             pgwire = {"enabled": True, "bind_host": self.host, "bind_port": port}
+            if self.pgwire_idle_timeout_ms is not None:
+                pgwire["idle_timeout_ms"] = self.pgwire_idle_timeout_ms
             if self.pgwire_retained_bytes is not None:
                 pgwire["max_retained_bytes"] = self.pgwire_retained_bytes
             _write_private_json(
@@ -4506,6 +4525,11 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
     ]
 
     class StrictTlsEnrollmentCluster(ManagedEnrollmentCluster):
+        # Retain the same prepared reader and writer through the other
+        # client's receipt checks and voter failover. Leave transaction
+        # idle, statement and receipt reconciliation deadlines unchanged.
+        pgwire_idle_timeout_ms = 300_000
+
         def _write_config(self):
             super()._write_config()
             self.snapshot_keyrings = self.root / "snapshot-keyrings"
@@ -4944,10 +4968,12 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 except psycopg.errors.QueryCanceled:
                     # This fixture sends no CancelRequest. Reads can expire
                     # during recovery. A ticketed write must observe first.
+                    refusals["deadline"] += 1
                     return None
                 except psycopg.errors.StatementCompletionUnknown:
                     if observe is None:
                         raise
+                    refusals[_managed_read_refusal(error)] += 1
                     return None
                 except psycopg.errors.TooManyConnections as error:
                     if (
@@ -4955,10 +4981,11 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                         is not True
                     ):
                         raise
+                    refusals["ambiguous"] += 1
                     return None
 
             result = wait_until(run, timeout_s=20, interval_s=0.25)
-            assert result is not None, cluster.debug_logs()
+            assert result is not None, (dict(refusals), cluster.debug_logs())
             return result
 
         http_sql_url = cluster.metadata_public_urls[origin - 1] + "/sql"
@@ -4977,6 +5004,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 url = http_sql_url + f"/prepared/{prepared_id}/execute"
 
             reconcile = False
+            refusals = Counter()
 
             def call():
                 nonlocal reconcile
@@ -5346,8 +5374,15 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                     with requests.Session() as session, ExitStack() as connections:
                         sql_writer = None
 
-                        def write_row(key):
+                        def connect_writer():
                             nonlocal sql_writer
+                            cluster.assert_processes_alive()
+                            sql_writer = connections.enter_context(
+                                connect(origin, writer, password)
+                            )
+                            return sql_writer
+
+                        def write_row(key):
                             # Keep the long compaction load at the data owner.
                             # Use pgwire for the first compacted key and the
                             # writes that drive catch-up after the donor restarts.
@@ -5355,14 +5390,13 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                                 "checkpoint-after-"
                             ):
                                 if sql_writer is None:
-                                    sql_writer = connections.enter_context(
-                                        connect(origin, writer, password)
-                                    )
+                                    connect_writer()
                                 _verified_managed_write(
                                     sql_writer,
                                     pg_insert,
                                     (key, 31, notes),
                                     tag="INSERT 0 1",
+                                    reconnect=connect_writer,
                                 )
                                 return
 
@@ -7310,12 +7344,15 @@ def test_clustered_relational_column_replacement(
         )
 
 
-def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
+def _verified_managed_write(
+    writer, statement, params, *, tag="UPDATE 1", reconnect=None
+):
     """Require a durable one-row receipt even if pgwire loses the completion tag."""
     psycopg = pytest.importorskip("psycopg")
 
     attempts = {"PREPARE": 0, "EXECUTE": 0, "OBSERVE": 0}
-    retryable = ambiguous = unknown = 0
+    retryable = ambiguous = unknown = disconnects = 0
+    refusals = Counter()
 
     def command(prefix):
         attempts[prefix.split()[0]] += 1
@@ -7334,6 +7371,13 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
         except psycopg.errors.QueryCanceled:
             # PREPARE and OBSERVE only read authority and receipts. The
             # fixture sends no CancelRequest, so retry this read on expiry.
+            refusals["deadline"] += 1
+            retryable += 1
+            return None
+        except psycopg.errors.StatementCompletionUnknown:
+            # The session journal can lose the completion of a read too.
+            # Reissue only that read. It cannot establish an absent write.
+            refusals["read_completion"] += 1
             retryable += 1
             return None
         assert cursor.description[0].name == "managed_write"
@@ -7341,7 +7385,7 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
         return json.loads(row[0])
 
     def available(fn):
-        nonlocal retryable
+        nonlocal retryable, writer, disconnects
         try:
             return fn()
         except psycopg.errors.TooManyConnections as error:
@@ -7350,7 +7394,23 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
                 is not True
             ):
                 raise
+            refusals[_managed_read_refusal(error)] += 1
             retryable += 1
+            return None
+        except psycopg.OperationalError as error:
+            # Only a broken transport without a server SQLSTATE can use
+            # this path. The new connection must have the same principal.
+            # Returning None for EXECUTE forces OBSERVE on the original
+            # ticket before any further submission, even across reconnects.
+            if (
+                reconnect is None
+                or error.sqlstate is not None
+                or not writer.broken
+                or disconnects >= 2
+            ):
+                raise
+            disconnects += 1
+            writer = reconnect()
             return None
 
     # pgwire allows each statement 30 seconds. Give the read after an
@@ -7362,7 +7422,7 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
         timeout_s=read_budget_s,
         interval_s=0.25,
     )
-    assert prepared and prepared["state"] == "prepared"
+    assert prepared and prepared["state"] == "prepared", dict(refusals)
     ticket = prepared["ticket"]
 
     def observe():
@@ -7400,7 +7460,8 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
 
     raise AssertionError(
         f"managed write did not yield a committed receipt {attempts=} "
-        f"{retryable=} {ambiguous=} {acknowledged=} {unknown=}"
+        f"{retryable=} {ambiguous=} {acknowledged=} {unknown=} {disconnects=} "
+        f"refusals={dict(refusals)}"
     )
 
 
@@ -7471,10 +7532,53 @@ def test_managed_update_ticket_recovery(monkeypatch, statement, params, tag):
     observe = "OBSERVE 'original'"
     unknown = (observe, receipt("unknown"))
     applied = (observe, receipt("committed", outcome="applied", term="3", index="7"))
+    # Lose the connection after submission and again during reconciliation.
+    # The replacement sessions can only inspect the retained original ticket.
+    disconnected = psycopg.OperationalError("connection lost")
+    first, second, third = Mock(broken=True), Mock(broken=True), Mock(broken=False)
+    first.execute.side_effect = [prepare[1], disconnected]
+    second.execute.side_effect = disconnected
+    third.execute.return_value = applied[1]
+    reopen = Mock(side_effect=[second, third])
+    recovered = _verified_managed_write(
+        first, statement, params, tag=tag, reconnect=reopen
+    )
+    assert recovered == 7
+    assert reopen.call_count == 2
+    assert first.execute.call_count == 2
+    for connection in (second, third):
+        connection.execute.assert_called_once_with(
+            f"MANAGED WRITE {observe} {statement}", params, prepare=False
+        )
+    # A typed rejection or a failure on a live connection cannot be
+    # reinterpreted as a missing reply.
+    for broken, failure in (
+        (False, disconnected),
+        (True, psycopg.errors.AdminShutdown()),
+    ):
+        writer = Mock(broken=broken)
+        writer.execute.side_effect = [prepare[1], failure]
+        reopen = Mock()
+        with pytest.raises(type(failure)):
+            _verified_managed_write(
+                writer, statement, params, tag=tag, reconnect=reopen
+            )
+        reopen.assert_not_called()
     read_deadline = psycopg.errors.QueryCanceled()
     run([("PREPARE", read_deadline), prepare, lost, (observe, read_deadline), applied])
     run([prepare, acknowledged, (observe, read_deadline), applied])
     run([prepare, ("EXECUTE 'original'", psycopg.errors.QueryCanceled()), applied])
+    interrupted_read = psycopg.errors.StatementCompletionUnknown()
+    run([prepare, acknowledged, (observe, interrupted_read), applied])
+    run(
+        [
+            ("PREPARE", interrupted_read),
+            prepare,
+            lost,
+            (observe, interrupted_read),
+            applied,
+        ]
+    )
 
     class AdmissionBusy(psycopg.errors.TooManyConnections):
         diag = Mock(message_detail='{"retryable":true}')
