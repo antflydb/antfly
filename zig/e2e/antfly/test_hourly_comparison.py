@@ -3923,6 +3923,69 @@ def comparison_coverage_fixture():
     return runner, runs, order
 
 
+def test_delivery_replay_pairs_unrounded_clocks_without_native_profiles():
+    runner = comparison_runner()
+    route = "normal/materialized_temporal"
+    samples = dict(
+        client=[56_000_003] * 100,
+        delivery=[4_000_001] * 99 + [56_000_003],
+        admission=[None] * 100,
+    )
+    report = dict(
+        arm="upstream",
+        size="release",
+        read_samples_ns={route: samples},
+        latency_by_route={route: dict(count=100)},
+        reader_streams=[dict(kind="normal", issued=100)],
+    )
+    targets = p99_observations(report)
+    assert targets["materialized"]["below_target"] is False
+    assert targets["acquisition"]["p99_ns"] is None
+    replay = runner["delivery_p99_by_route"]
+    observed = replay(json.loads(json.dumps(report)))
+    assert (
+        observed["normal"]
+        == observed[route]
+        == dict(expected=100, samples=100, p99_ns=4_000_001, p99_ms=4.000001)
+    )
+    # Never substitute client time for a missing delivery, or silently
+    # re-pair the remaining clocks after dropping a sample.
+    for invalid in (None, False, 0, -1, 56_000_004):
+        samples["delivery"][0] = invalid
+        paired = replay(report)
+        assert paired["normal"]["samples"] == 99
+        assert paired[route]["p99_ns"] is None
+    samples["delivery"].pop(0)
+    assert replay(report)[route]["p99_ns"] is None
+    del samples["delivery"]
+    assert replay(report) == {}
+    assert p99_observations(report) == targets
+
+
+def test_delivery_coverage_requires_verified_matching_routes_on_every_repeat():
+    runner, runs, order = comparison_coverage_fixture()
+    coverage = runner["comparison_coverage"]
+    original = coverage(runs, order)["upstream"]["comparable_to_fresh"]
+    route = "normal/materialized_temporal"
+    for run in runs:
+        report = run["metrics"]
+        for samples in report["read_samples_ns"].values():
+            samples["delivery"] = [wall - 1 for wall in samples["client"]]
+        report["delivery_p99_by_route"] = runner["delivery_p99_by_route"](report)
+    controls = coverage(runs, order)["upstream"]
+    assert route in controls["delivery_comparable_to_fresh"]
+    assert "forced/scan" in controls["delivery_comparable_to_fresh"]
+    # The original p99 remains valid. Its delivery-only sibling cannot use
+    # stale summaries or substitute the ordinary client's fallback samples.
+    runs[1]["metrics"]["read_samples_ns"][route]["delivery"] = [1, 2]
+    controls = coverage(runs, order)["upstream"]
+    assert controls["comparable_to_fresh"] == original
+    assert route not in controls["delivery_comparable_to_fresh"]
+    assert "forced/scan" in controls["delivery_comparable_to_fresh"]
+    runs[-1]["metrics"]["competing_zig_by_batch"] = {1: 1}
+    assert coverage(runs, order)["upstream"]["delivery_comparable_to_fresh"] == []
+
+
 def test_target_evidence_replays_strict_nearest_ranks_without_tracing():
     report = dict(
         read_samples_ns={
@@ -5352,9 +5415,9 @@ def test_hourly_comparison(stateful_api):
     native = NativePhases()
     by_route = defaultdict(NativePhases)
     admission_samples = dict(normal=Counter(), forced=Counter())
-    # Preserve the anonymous raw clocks only after the timed work. A
-    # missing server profile keeps its place alongside its client duration.
-    read_samples_ns = defaultdict(lambda: dict(client=[], admission=[]))
+    # Preserve anonymous raw clocks after the timed work. A failed POST and
+    # a missing server profile retain their positions beside client latency.
+    read_samples_ns = defaultdict(lambda: dict(client=[], admission=[], delivery=[]))
     for i, future in enumerate(futures):
         times, counts, routes, completions, phases, admissions = future.result()
         kind = "forced" if i == 3 and reader_mode == "mixed" else "normal"
@@ -5368,12 +5431,15 @@ def test_hourly_comparison(stateful_api):
         for key, measurements in phases.items():
             by_route[kind + "/" + key].merge(measurements)
             native.merge(measurements)
-        for (started, finished, _, key), observed in zip(
-            completions, admissions, strict=True
+        for (started, finished, _, key), observed, delivered in zip(
+            completions, admissions, deliveries[i], strict=True
         ):
             samples = read_samples_ns[kind + "/" + (key or "failed")]
             samples["client"].append(finished - started)
             samples["admission"].append(observed)
+            samples["delivery"].append(
+                None if delivered is None else delivered - started
+            )
             if finished < writer_start:
                 window["before"] += 1
             elif finished >= clock[1]:
@@ -5612,7 +5678,9 @@ def test_hourly_comparison(stateful_api):
         report["retirement_observations"] = retirement_observations(
             report["slow_write_windows"], controls
         )
-    report["p99_observations"] = p99_observations(report)
+    replay = comparison_runner()
+    report["p99_observations"] = replay["p99_observations"](report)
+    report["delivery_p99_by_route"] = replay["delivery_p99_by_route"](report)
     if drain is not None:
         report["drain"] = drain
     with record_workload(

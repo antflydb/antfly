@@ -180,6 +180,12 @@ means insufficient evidence. Missing slots receive no latency or route.
 Compare dispatch delay and scheduled-to-finish times for issued slots
 in `reader_clocks`. Compare delivery times across arms separately
 from client validation because the fresh arm checks additional proofs.
+`read_samples_ns` pairs each buffered HTTP delivery with the full client
+clock and any admission measurement. Use `delivery_comparable_to_fresh`
+to choose comparably covered `delivery_p99_by_route` samples across all
+repeats. Compare `forced` for matched requests and `forced/scan` for a
+matched execution route. Delivery includes transport and client scheduling.
+Keep the full checked client time for the latency targets.
 The primary percentiles include connection setup. Use `latency_by_start`
 to inspect first requests separately from later requests. For successful
 requests over budget, inspect `native_phases_by_route` and its

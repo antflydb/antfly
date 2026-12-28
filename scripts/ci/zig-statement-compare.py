@@ -190,6 +190,79 @@ def p99_observations(report):
     }
 
 
+def delivery_p99_by_route(report):
+    """Replay buffered HTTP times before local validation, paired by request.
+
+    Compare the same query intent and the same actual route separately. Older
+    servers need no internal clocks. A missing delivery stays missing even
+    when a whole-client clock or a rounded delivery histogram is available.
+    """
+    raw = report.get("read_samples_ns", {})
+    if not any("delivery" in samples for samples in raw.values()):
+        return {}
+
+    def observation(expected, values):
+        count = len(values)
+        rank = (99 * count + 99) // 100
+        valid = count and count == expected
+        value = sorted(values)[rank - 1] if valid else None
+        return dict(
+            expected=expected,
+            samples=count,
+            p99_ns=value,
+            p99_ms=value / 1_000_000 if valid else None,
+        )
+
+    result = {}
+    clients = {}
+    for key, samples in raw.items():
+        kind, route = key.split("/", 1)
+        client = samples["client"]
+        delivery = samples.get("delivery")
+        expected = report.get("latency_by_route", {}).get(key, {}).get("count")
+        pairs = []
+        if (
+            route != "failed"
+            and isinstance(delivery, list)
+            and type(expected) is int
+            and len(delivery) == len(client) == expected
+        ):
+            pairs = [
+                ns
+                for wall, ns in zip(client, delivery, strict=True)
+                if type(wall) is int and type(ns) is int and 0 < ns <= wall
+            ]
+        result[key] = observation(expected, pairs)
+        clients.setdefault(kind, []).extend(pairs)
+    for kind, values in clients.items():
+        issued = sum(
+            s["issued"] for s in report.get("reader_streams", ()) if s["kind"] == kind
+        )
+        result[kind] = observation(issued, values)
+    return result
+
+
+def covered_deliveries(metrics, covered):
+    """Supplement the existing coverage verdict without changing its gates."""
+    saved = metrics.get("delivery_p99_by_route")
+    if not covered or not saved:
+        return set()
+    routes = set()
+    for key, item in delivery_p99_by_route(metrics).items():
+        kind, _, route = key.partition("/")
+        target = "exact" if kind == "forced" else "normal"
+        if kind == "normal" and route == "materialized_temporal":
+            target = "materialized"
+        if (
+            target in covered
+            and item["p99_ns"] is not None
+            and (metrics.get("size") != "release" or item["samples"] >= 100)
+            and item == saved.get(key)
+        ):
+            routes.add(key)
+    return routes
+
+
 def unmet_targets(metrics):
     # Presence of a successful profile on one route cannot qualify another.
     observations = metrics.get("p99_observations", {})
@@ -360,24 +433,31 @@ def comparison_coverage(runs, order):
     for arm in dict.fromkeys(order):
         # Preserve issued-request evidence on each run. If one stream missed
         # its offered rank, all operations experienced a different load.
-        repeats = [
-            covered_metrics(run)
-            if offered_p99_observable(run.get("metrics", {})) is not False
-            else set()
-            for run in runs
-            if run["arm"] == arm
-        ]
-        covered = (
-            set.intersection(*repeats) if len(repeats) == order.count(arm) else set()
-        )
+        repeats, deliveries = [], []
+        for run in runs:
+            if run["arm"] != arm:
+                continue
+            metrics = run.get("metrics", {})
+            observed = offered_p99_observable(metrics)
+            supported = covered_metrics(run) if observed is not False else set()
+            repeats.append(supported)
+            deliveries.append(covered_deliveries(metrics, supported))
+        complete = len(repeats) == order.count(arm)
         coverage[arm] = dict(
-            runs=len(repeats), expected_runs=order.count(arm), covered=sorted(covered)
+            runs=len(repeats),
+            expected_runs=order.count(arm),
+            covered=sorted(set.intersection(*repeats)) if complete else [],
+            delivery_covered=sorted(set.intersection(*deliveries)) if complete else [],
         )
     fresh = set(coverage["fresh"]["covered"])
+    fresh_delivery = set(coverage["fresh"]["delivery_covered"])
     for arm, summary in coverage.items():
         if arm != "fresh":
             summary["comparable_to_fresh"] = sorted(
                 fresh.intersection(summary["covered"])
+            )
+            summary["delivery_comparable_to_fresh"] = sorted(
+                fresh_delivery.intersection(summary["delivery_covered"])
             )
     return coverage
 
@@ -741,6 +821,7 @@ def main():
                     "arm": arm,
                     "outcomes": metrics.get("outcomes"),
                     "p99_observations": metrics.get("p99_observations"),
+                    "delivery_p99_by_route": metrics.get("delivery_p99_by_route"),
                     "pacing_by_intent": metrics.get("pacing_by_intent"),
                     "delivery": {
                         kind: clocks["delivery"]
