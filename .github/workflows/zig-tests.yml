@@ -741,6 +741,10 @@ jobs:
       - name: Test optional OpenBLAS dispatch and fallback
         run: python3 zig/tools/verify_runtime_openblas.py --openblas-library /usr/lib/x86_64-linux-gnu/libopenblas.so.0
 
+      - name: Test process allocator against the Linux release glibc baseline
+        working-directory: zig
+        run: ANTFLY_TEST_GLIBC_MALLOPT=1 zig test lib/platform/src/allocator.zig -lc -target x86_64-linux-gnu.2.28
+
       - name: Test native static-musl process execution
         working-directory: zig
         run: |

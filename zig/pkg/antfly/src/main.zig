@@ -44,6 +44,9 @@ fn failMain(err: anyerror) noreturn {
 fn mainImpl(init: std.process.Init) !void {
     structlog.init(.{ .formatter = .json, .level = .info });
 
+    @import("antfly_platform").allocator.configureProcessAllocator(init.environ_map) catch
+        std.log.warn("glibc rejected one or both malloc thresholds", .{});
+
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
     defer args.deinit();
 

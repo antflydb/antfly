@@ -116,15 +116,74 @@ pub const PressureAllocator = struct {
 /// The operation is advisory: `false` means either that this target has no
 /// supported process allocator purge or that glibc did not release pages.
 pub fn reclaimUnusedProcessMemory() bool {
-    if (comptime builtin.os.tag == .linux and builtin.link_libc and builtin.abi.isGnu()) {
+    if (comptime is_glibc) {
         return glibc.malloc_trim(0) != 0;
     }
     return false;
 }
 
-const glibc = if (builtin.os.tag == .linux and builtin.link_libc and builtin.abi.isGnu()) struct {
+const is_glibc = builtin.os.tag == .linux and builtin.link_libc and builtin.abi.isGnu();
+const glibc = if (is_glibc) struct {
+    const M_TRIM_THRESHOLD = -1;
+    const M_MMAP_THRESHOLD = -3;
+    extern "c" fn mallopt(param: c_int, value: c_int) c_int;
     extern "c" fn malloc_trim(pad: usize) c_int;
 } else struct {};
+
+/// Called once by the executable before runtime dispatch. Embedded callers
+/// own their process allocator. Pinning both thresholds keeps large transient
+/// buffers from raising the adaptive mmap cutoff for later allocations.
+pub fn configureProcessAllocator(env: *const std.process.Environ.Map) error{MalloptFailed}!void {
+    if (comptime !is_glibc) return;
+    if (!shouldTune(env)) return;
+    const threshold = 128 * 1024;
+    const mmap_ok = glibc.mallopt(glibc.M_MMAP_THRESHOLD, threshold) != 0;
+    const trim_ok = glibc.mallopt(glibc.M_TRIM_THRESHOLD, threshold) != 0;
+    if (!mmap_ok or !trim_ok) return error.MalloptFailed;
+}
+
+fn shouldTune(env: *const std.process.Environ.Map) bool {
+    if (env.get("ANTFLY_GLIBC_MALLOC_TUNING")) |value| {
+        if (!@import("env.zig").truthy(value)) return false;
+    }
+    // Either setting disables dynamic tuning. Leave the pair to the operator.
+    if (env.get("MALLOC_MMAP_THRESHOLD_") != null or env.get("MALLOC_TRIM_THRESHOLD_") != null) return false;
+    var entries = std.mem.tokenizeScalar(u8, env.get("GLIBC_TUNABLES") orelse "", ':');
+    while (entries.next()) |entry| {
+        if (std.mem.startsWith(u8, entry, "glibc.malloc.mmap_threshold=") or
+            std.mem.startsWith(u8, entry, "glibc.malloc.trim_threshold=")) return false;
+    }
+    return true;
+}
+
+test "process allocator defaults respect either operator threshold and opt-out" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expect(shouldTune(&env));
+    try env.put("ANTFLY_GLIBC_MALLOC_TUNING", "off");
+    try std.testing.expect(!shouldTune(&env));
+    try configureProcessAllocator(&env);
+    try env.put("ANTFLY_GLIBC_MALLOC_TUNING", "on");
+    try env.put("GLIBC_TUNABLES", "glibc.malloc.arena_max=2:other.glibc.malloc.trim_threshold=1");
+    try std.testing.expect(shouldTune(&env));
+    for ([_][]const u8{ "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_" }) |key| {
+        try env.put(key, "0");
+        try std.testing.expect(!shouldTune(&env));
+        try std.testing.expect(env.swapRemove(key));
+    }
+    for ([_][]const u8{ "glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1", "glibc.malloc.trim_threshold=0:glibc.malloc.arena_max=2" }) |value| {
+        try env.put("GLIBC_TUNABLES", value);
+        try std.testing.expect(!shouldTune(&env));
+    }
+}
+
+test "glibc accepts both startup thresholds" {
+    // Only exercise the global setting in the dedicated allocator test process.
+    if (!is_glibc or !@import("env.zig").getenvBool("ANTFLY_TEST_GLIBC_MALLOPT")) return error.SkipZigTest;
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try configureProcessAllocator(&env);
+}
 
 test "process allocator reclamation is a portable best-effort operation" {
     _ = reclaimUnusedProcessMemory();
