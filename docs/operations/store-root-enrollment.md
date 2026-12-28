@@ -5,16 +5,22 @@ journal-backed logical replication and replica retirement bind owner receipts
 to an administrator-approved physical store root. Registration advertises a
 key. An administrator must enroll each participating data store.
 
-For fresh Raft and QuePaxa tables, enroll the stores **before CREATE**.
-An unenrolled owner prevents the metadata leader from preparing the table.
-The activation log reports `StatementStoreRootEnrollmentRequired`. A committed
-CREATE can return HTTP 202 with `committed_visibility_pending`. Read the
-existing table by name and record its table ID. Complete enrollment below
-and wait for `statement_ready` to become true on that same ID. The leader
-resumes activation from durable state, even after restart. Do not repeat
-the CREATE. A pending table can also indicate other placement or recovery
-work. Check the activation log before changing any enrollment.
+For distributed Raft and QuePaxa tables, enroll the stores **before CREATE**.
+New document tables using local storage require statement activation even
+with one shard. CREATE requests it automatically. Placement can finish
+while the table is still waiting for its owners to prove their identities.
 Standalone Lite needs no distributed enrollment for ordinary table creation.
+
+If CREATE returns HTTP 202 with `committed_visibility_pending` or
+`committed_repair_required`, the catalog has committed the table. **Do not
+repeat CREATE.** Read `GET /db/v1/tables/{name}` and record the `table_id`
+as soon as it is available. Stop if the ID changes. For a table awaiting
+activation, wait for `statement_ready` to become true on that same ID.
+
+Check the logs before changing any enrollment. If the activation log
+reports `StatementStoreRootEnrollmentRequired`, complete the missing
+enrollment below. The leader resumes activation from durable state, even
+after restart. A pending table can also require placement or local repair.
 
 ## Enroll a store
 
