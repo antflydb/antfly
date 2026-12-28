@@ -176,6 +176,12 @@ def _ready(cluster, group, voters, *, after=0, ballot=None):
             for _, status in reports
         }
         leaders = [node for node, status in reports if status["local_leader"]]
+        if ballot is not None and any(term > ballot["leader_term"] for term, _ in cuts):
+            # The publication requires this exact term. Waiting for a new
+            # leader or collecting a replacement ballot would change the cut.
+            raise AssertionError(
+                ("checkpoint ballot superseded", group, ballot["leader_term"], latest)
+            )
         if len(cuts) != 1 or len(leaders) != 1:
             return None
         term, index = cuts.pop()
@@ -683,6 +689,7 @@ def test_ballot_waits_for_successor_reports_at_the_measured_term(monkeypatch):
                 snapshot(8, 6, 42, missing=7),
                 snapshot(8, 6, 42, joint=True),
                 snapshot(7, 6, 42),
+                snapshot(8, None, 42),
                 snapshot(8, 4, 42),
                 snapshot(8, 6, 41),
                 snapshot(8, 6, 42, replay=False),
@@ -704,7 +711,7 @@ def test_ballot_waits_for_successor_reports_at_the_measured_term(monkeypatch):
             return response
 
     def poll(observe, **kwargs):
-        for _ in range(8):
+        for _ in range(9):
             assert observe() is None
         return observe()
 
@@ -718,6 +725,9 @@ def test_ballot_waits_for_successor_reports_at_the_measured_term(monkeypatch):
     assert _ready(Reports(), group, voters, after=41, ballot=ballot) == (6, 42)
     with pytest.raises(AssertionError):
         _ready(Reports(), group + 1, voters, after=41, ballot=ballot)
+    Reports.samples = iter([snapshot(9, 6, 43)])
+    with pytest.raises(AssertionError, match="checkpoint ballot superseded"):
+        _ready(Reports(), group, voters, after=41, ballot=ballot)
 
 
 def _resume_pending_checkpoint(invoke, action, previous, report):
@@ -1265,19 +1275,27 @@ class _Change:
         )
         op.run("refresh", "install", slot=1)
         op.confirm(installed, "file", self.successors, self.staged)
+
         # File receipts do not guarantee metadata has seen the post-exit
         # Raft reports required for this exact ballot. Observe before submit.
-        _ready(
-            self.case.cluster,
-            self.case.group,
-            self.successors,
-            after=seal["cut"]["index"] - 1,
-            ballot=cut,
-        )
+        def require_ballot():
+            _ready(
+                self.case.cluster,
+                self.case.group,
+                self.successors,
+                after=seal["cut"]["index"] - 1,
+                ballot=cut,
+            )
+
+        require_ballot()
         collected = op.run("collect", "approve", slot=1, ballot=ballot)["confirmed"]
         assert collected["decision"] == decision and collected["installed"] == 3
         approvals = {n: self.step(n, "approve")["progress"] for n in self.successors}
         op.confirm(approvals, "approval", self.successors, self.staged)
+        # Approval and per-slot confirmation span multiple RPCs. Check the
+        # leader again before first submission. Once submitted, the pinned
+        # retry must be able to observe a committed archive after a handoff.
+        require_ballot()
         published = op.run("publish", "verify")["confirmed"]
         floor = published["published"]
         assert floor["scope"] == decision["predecessor"]["scope"]

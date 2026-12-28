@@ -82,6 +82,14 @@ passed nine tests. The 46 publication retry tests included rejecting a
 second generation conflict, another table, a different token and a
 superseded schema. The index observer never replays DDL.
 
+On the same build the [managed SQL range case](../../zig/e2e/antfly/test_managed_enrollment.py)
+passed in 1,005 seconds on encrypted APFS. It checked a 256-row sparse
+join across leader failover, revoked decrypt access, retained public
+access and checked spill cleanup. Nine stripped Debug tests at
+`0789382a3c` exercised the mounted SQL index and catalog recovery paths.
+They accept a refreshed status only for the acknowledged owner and
+schema. This measurement includes fixture setup and correctness checks.
+
 Commit `a923f5afe1` includes [PR #2284](https://github.com/antflydb/antfly/pull/2284)
 at `5edcd14af2`. The table owner can be remote even when the caller
 owns the metadata catalog. A local read on that metadata voter had two
@@ -125,6 +133,21 @@ and the prepare response at `73117f2225`. All 282 architecture checks
 passed. With CLI `e6e5f5364e81` and library `0c86f58887bf`, the local
 transport, kind recovery and kind receipt tests passed 1,673 checks.
 These include packaged controls and simulated Kubernetes responses.
+
+On the same CLI, all five [peer recovery cases](../../zig/e2e/antfly/test_post_quantum_ingress.py)
+passed in 457 seconds. The runner verified five encrypted APFS remounts.
+Raft covered both listener layouts and a rolling TLS change. QuePaxa
+covered cold recovery and a rolling change.
+
+One [Raft voter replacement](../../zig/e2e/antfly/test_managed_checkpoint_replacement.py)
+returned `MetadataMutationOutcomeUnknown` both at publication and on the
+retry pinned to the operator journal. The fresh Raft run passed in 118
+seconds. There was no evidence establishing the first publication's
+outcome. The fixture now checks the approved leader, term and installed
+index again after collecting approvals and before the first publication.
+It never changes the ballot during retry. Both backends passed on fresh
+clusters in 213 seconds and on encrypted APFS in 222 seconds. These
+new runs do not certify recovery of the first journal.
 
 After replacing a data voter, QuePaxa rejected an installation proposal
 with a definite `MetadataMutationNotApplied`. The owner now retries the
