@@ -22,11 +22,10 @@ different arm's page cache. Only the synthetic fixture and sampler enter it.
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 from passage_memory_cycles import transition_summary
-
 
 # Keep the sampler in the workload cgroup. Reads here are after each marker,
 # separate from the exact device intervals printed within Zig.
@@ -189,31 +188,31 @@ def run(args):
         raise ValueError("expect a .json receipt path")
     if args.output.exists():
         raise FileExistsError(args.output)
-    env = dict(
-        ROWS=args.rows,
-        CYCLES=1,
-        SEED_OFFSET=args.seed,
-        TRANSITION_QUERIES=args.queries,
-        IDLE_MS=args.quiet_ms,
-        SYNC=1,
-        COLLECT=1,
-        TRUTH=1,
-        FILTERED=1,
-        CHECK_ORDER=1,
-        CACHE_MIB=args.cache_mib,
-        RELEASE_BLOCKS=int(args.release),
-        TRANSIENT_BUILD=int(args.transient),
-        ORIGINS=int(args.owners),
-        SITES=int(args.owners),
-        PAGE_CLASS={
+    env = {
+        "ROWS": args.rows,
+        "CYCLES": 1,
+        "SEED_OFFSET": args.seed,
+        "TRANSITION_QUERIES": args.queries,
+        "IDLE_MS": args.quiet_ms,
+        "SYNC": 1,
+        "COLLECT": 1,
+        "TRUTH": 1,
+        "FILTERED": 1,
+        "CHECK_ORDER": 1,
+        "CACHE_MIB": args.cache_mib,
+        "RELEASE_BLOCKS": int(args.release),
+        "TRANSIENT_BUILD": int(args.transient),
+        "ORIGINS": int(args.owners),
+        "SITES": int(args.owners),
+        "PAGE_CLASS": {
             "ordinary": 0,
             "slabs": 1,
             "construction": 1,
             "medium": 2,
             "large": 3,
         }[args.allocator],
-        RECYCLE=int(args.allocator in ("slabs", "construction")),
-    )
+        "RECYCLE": int(args.allocator in ("slabs", "construction")),
+    }
     settings = {"ANTFLY_BENCH_MEMORY_" + k: v for k, v in env.items()}
     if args.allocator == "construction":
         settings["ANTFLY_EXPERIMENT_CONSTRUCTION_SLABS"] = 1
