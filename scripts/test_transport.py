@@ -1165,6 +1165,9 @@ def shared_proxy_routes(gcs, s3):
         ("split_control_permitted", False),
         ("split_control_mldsa", False),
         ("split_control_other_session", False),
+        ("split_negative_signature", True),
+        ("split_negative_group", True),
+        ("split_negative_match", False),
         ("split_different_session", False),
         ("later_split_leaf", False),
     ],
@@ -1285,7 +1288,7 @@ def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
             hop["server_spki_sha256"] = (
                 "7" * 64
                 if claim in ("different_key", "shared_proxy")
-                or claim.startswith("split_control_")
+                or claim.startswith(("split_control_", "split_negative_"))
                 else key
             )
             if index:
@@ -1321,6 +1324,17 @@ def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
                 overlap["server_signature"] = "Ed25519"
             if claim == "split_control_other_session":
                 overlap["connection_id"] = "independent"
+        if claim.startswith("split_negative_"):
+            # Same negotiated signature and group. Check the independently
+            # reported negative controls even on a hybrid-only route.
+            field = (
+                "mlkem768_rejected"
+                if claim == "split_negative_group"
+                else "classical_signature_rejected"
+            )
+            events["hops"][0].update(server_signature="ML-DSA-87")
+            events["hops"][0][field] = True
+            google_route[1]["hops"][-1][field] = claim == "split_negative_match"
         if claim == "split_both":
             split(google_route, (plan, events))
     if claim == "shared_proxy":

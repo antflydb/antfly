@@ -205,6 +205,10 @@ def identity_bindings(verified):
             "cipher_suite",
             "server_signature",
             "chain_mldsa87",
+            # A weaker policy may omit a negative control. When both
+            # collectors report its outcome for one session they must agree.
+            "mlkem768_rejected",
+            "classical_signature_rejected",
         ):
             if field in row:
                 bindings[(*session, field)] = row[field]
