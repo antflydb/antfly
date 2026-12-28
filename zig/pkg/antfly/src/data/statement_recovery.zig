@@ -75,7 +75,8 @@ pub const HintAdmission = struct {
         const capacity = retirementCapacity(workers);
         // Leave at least half of this allowance for independent decisions.
         const count: u8 = @intCast(@min(requested, capacity / 2 -| used, capacity -| parents -| used));
-        if (count < 2) return 0;
+        // The parent runs one delivery itself. Even one child can overlap it.
+        if (count == 0) return 0;
         _ = self.followers.fetchAdd(count, .acq_rel);
         return count;
     }
@@ -132,7 +133,8 @@ test "retained read client search cohort charges retirement followers without co
     const key: HintAdmission.Key = .{ .coordinator = 7, .id = @splat(0) };
     const parent = try slots.retirement(key, 12);
     defer slots.release(parent);
-    try std.testing.expectEqual(0, slots.borrowFollowers(12, 1));
+    try std.testing.expectEqual(1, slots.borrowFollowers(12, 1));
+    slots.returnFollowers(1);
     const group = slots.borrowFollowers(12, 8);
     try std.testing.expectEqual(3, group);
     try std.testing.expectEqual(0, slots.borrowFollowers(12, 2));

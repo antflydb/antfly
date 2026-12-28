@@ -8476,20 +8476,22 @@ fn sealAndRetireStatementParticipants(delivery: StatementDelivery, participants:
             // Reserve only between a confirmed seal and the join. Release
             // before rediscovery, coordinator retirement or cancellation.
             const requested = @min(limit, participants.len - start);
+            // Maintenance already charged the parent. Let it deliver the
+            // last member of the window while its children make progress.
             var borrowed = if (delivery.follower_lane) |lane|
-                if (requested > 1) lane.borrow(lane.ptr, requested) else 0
+                if (requested > 1) lane.borrow(lane.ptr, requested - 1) else 0
             else
                 0;
             defer if (borrowed != 0) {
                 const lane = delivery.follower_lane.?;
                 lane.give_back(lane.ptr, borrowed);
             };
-            const width = if (delivery.follower_lane == null) requested else @max(1, borrowed);
+            const width = if (delivery.follower_lane == null) requested else 1 + @as(usize, borrowed);
             std.debug.assert(width <= requested);
             var stop = start + width;
             var group: std.Io.Group = .init;
             for (start..stop) |i| {
-                if (width == 1) {
+                if (width == 1 or (delivery.follower_lane != null and i + 1 == stop)) {
                     delivery.task(&participants[i], ids, &failures[i]);
                     break;
                 }
@@ -9869,21 +9871,22 @@ fn implementationTests() type {
                 retired: bool = false,
                 arrived: std.atomic.Value(u8) = .init(0),
                 paired: std.Io.Event = .unset,
-                done: [2]bool = @splat(false),
+                members: usize = 3,
+                done: [3]bool = @splat(false),
                 borrowed: u8 = 0,
                 returns: u8 = 0,
 
                 fn borrow(raw: *anyopaque, requested: usize) u8 {
                     const self: *@This() = @ptrCast(@alignCast(raw));
-                    std.debug.assert(self.sealed and !self.retired and self.borrowed == 0 and requested == 2);
-                    self.borrowed = 2;
-                    return 2;
+                    std.debug.assert(self.sealed and !self.retired and self.borrowed == 0 and requested == 1);
+                    self.borrowed = 1;
+                    return 1;
                 }
 
                 fn giveBack(raw: *anyopaque, count: u8) void {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     std.debug.assert(self.done[0] and self.done[1] and !self.retired);
-                    std.debug.assert(count == self.borrowed and count == 2);
+                    std.debug.assert(count == self.borrowed and count == 1);
                     self.borrowed = 0;
                     self.returns += 1;
                 }
@@ -9894,12 +9897,13 @@ fn implementationTests() type {
                             try std.testing.expect(!self.sealed);
                             self.sealed = true;
                         } else {
-                            try std.testing.expect(self.done[0] and self.done[1]);
+                            try std.testing.expect(count == self.members);
+                            for (self.done[0 .. self.members - 1]) |finished| try std.testing.expect(finished);
                             self.retired = true;
                         }
                         return;
                     }
-                    try std.testing.expect(self.sealed and !self.retired and count == 3);
+                    try std.testing.expect(self.sealed and !self.retired and count == self.members);
                     if (self.arrived.fetchAdd(1, .acq_rel) == 1) self.paired.set(self.io);
                     try self.paired.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
                     self.done[@intCast(group - 8)] = true;
@@ -10165,9 +10169,10 @@ fn implementationTests() type {
                 cancel: ?*std.atomic.Value(bool) = null,
                 fn reserve(ptr: *anyopaque, requested: usize) u8 {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
-                    std.debug.assert(requested == 2 and self.permits == 0);
-                    self.permits = 2;
-                    return 2;
+                    const expected: usize = if (self.recorder == null) 2 else 1;
+                    std.debug.assert(requested == expected and self.permits == 0);
+                    self.permits = @intCast(requested);
+                    return self.permits;
                 }
                 fn release(ptr: *anyopaque, count: u8) void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -10201,13 +10206,17 @@ fn implementationTests() type {
             }
             {
                 // The first child waits for the second in send(), forcing
-                // one accepted child and one inline delivery.
+                // one accepted child and one inline delivery. The third
+                // follower must run in a new window after the join.
                 var one = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
                 defer one.deinit();
-                var joined: Parallel = .{ .io = one.io(), .lose_reply = false };
+                var joined: Parallel = .{ .io = one.io(), .lose_reply = false, .members = 4 };
                 var mixed = Recorder{ .parallel = &joined };
                 var dispatch = Dispatch{};
-                try ack_job.run(std.testing.allocator, mixed.worker(), dispatch.lane(one.io()), until, .none);
+                var wider = ack_job;
+                wider.count = 4;
+                wider.groups[3] = 10;
+                try wider.run(std.testing.allocator, mixed.worker(), dispatch.lane(one.io()), until, .none);
                 try std.testing.expectEqual(2, dispatch.returns);
                 try std.testing.expectEqual(0, dispatch.permits);
                 try std.testing.expect(joined.retired);

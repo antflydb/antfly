@@ -1129,8 +1129,9 @@ until the last acknowledgement is sealed.
 Background retirement uses the durable maintenance executor. A parent
 occupies one slot. After the coordinator seal, follower workers may
 borrow at most half the retirement budget. Count all parents and
-followers together against the same ceiling. A parent sends inline
-when no parallel capacity is available. If dispatch accepts only a prefix,
+followers together against the same ceiling. The parent sends the last
+delivery of each window inline. One free child slot lets it progress
+with two deliveries at once. If dispatch accepts only a prefix,
 return capacity for the unsubmitted suffix before the parent attempts
 inline delivery. Hold each accepted worker’s permit through the join.
 Return all permits before rediscovery, failure propagation or retirement.
