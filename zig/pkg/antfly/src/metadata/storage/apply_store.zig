@@ -9625,6 +9625,22 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             const final_owner = try index_progress.OwnerState.decode(try txn.get(try index_publication.ownerKey(&buf, group, head.table_id, owner.owner.ordinal)));
             _ = try index_delivery.verifyOwner(a, &txn, group, final_head, final_owner, proof.identity.metadata_incarnation);
             _ = try index_delivery.frozenTarget(a, &txn, group, final_head, final_owner, proof.identity.metadata_incarnation);
+
+            // A pre-activation closure and a countersigned completion share
+            // one retained root. Delivery, owner ACK and snapshot readers
+            // must all accept the full enrollment record size.
+            const identity_key = try store_root_enrollment.key(&buf, group, proof.identity.store_id, proof.identity.root_incarnation);
+            const limit = store_root_enrollment.Identity.max_record_bytes;
+            const padded = try a.alloc(u8, limit + 1);
+            @memset(padded, ' ');
+            const original = try txn.get(identity_key);
+            const original_len = original.len;
+            @memcpy(padded[0..original_len], original);
+            try txn.put(identity_key, padded[0..limit]);
+            try std.testing.expectEqualDeep(final_head, try index_publication.verifyJob(a, &txn, group, head.table_id));
+            try txn.put(identity_key, padded);
+            try std.testing.expectError(error.InvalidCatalogRecord, index_publication.verifyJob(a, &txn, group, head.table_id));
+            try txn.put(identity_key, padded[0..original_len]);
         } else {
             var completed = try index_delivery.prepareCompletion(store.alloc, &txn, group, .{ .query = query, .consumed = consumed }, ApplyStore.SourceDeliveryAuthority{ .store = store });
             defer completed.deinit();
@@ -22489,6 +22505,12 @@ test "schema validation publication preserves replacement fences across snapshot
         const link: store_root_enrollment.Authority = .{ .origin = 5, .generation = gen, .successor = if (gen == 2) null else roots[gen + 1] };
         try txn.put(try store_root_enrollment.authorityKey(&buf, group, 1, root.root_incarnation), try std.json.Stringify.valueAlloc(scratch, link, .{}));
     }
+    var outdated = activation;
+    outdated.version -= 1;
+    try txn.put(try ApplyStore.topologyActivationKeyForGroup(&buf, group), try std.json.Stringify.valueAlloc(scratch, outdated, .{}));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, store.buildMetadataSnapshotTxn(scratch, &txn, group, null));
+    try std.testing.expectError(error.InvalidMetadataHACheckpoint, store.validateHotStandbyRootEnrollments(&txn));
+    try txn.put(try ApplyStore.topologyActivationKeyForGroup(&buf, group), try std.json.Stringify.valueAlloc(scratch, activation, .{}));
     _ = try store.buildMetadataSnapshotTxn(scratch, &txn, group, null);
     try std.testing.expect(!try store.validateHotStandbyRootEnrollments(&txn));
     for ([_]store_root_enrollment.Authority{
@@ -24059,13 +24081,8 @@ pub const ApplyStore = struct {
             };
             _ = try self.requireTopologyActivationTxn(&txn, descriptor.group_id, version);
         }
-        if (authority_changed) {
+        if (authority_changed)
             _ = try self.requireTopologyActivationTxn(&txn, descriptor.group_id, topology_protocol.store_root_replacement_version);
-            _ = self.validateHotStandbyRootEnrollments(&txn) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => return err,
-                else => return error.InvalidMetadataHAEffect,
-            };
-        }
         pending_root.verify(self.alloc, &txn, descriptor.group_id) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => return error.InvalidMetadataHAEffect,
@@ -75827,18 +75844,15 @@ const RootAuthorityChains = struct {
 
     fn observe(self: *@This(), a: std.mem.Allocator, group: u64, row: anytype, values: anytype) !bool {
         var buf: [192]u8 = undefined;
-        const prefix = try store_root_enrollment.authorityPrefix(&buf, group);
-        if (!std.mem.startsWith(u8, row.key, prefix)) return false;
+        const address = (try store_root_enrollment.authorityAddress(row.key)) orelse return false;
+        if (address.group != group) return error.InvalidMetadataSnapshot;
         self.rows += 1;
-        const address = row.key[prefix.len..];
-        if (address.len != 49 or address[16] != ':') return error.InvalidMetadataSnapshot;
-        const store = try std.fmt.parseInt(u64, address[0..16], 16);
-        const root = try std.fmt.parseInt(u128, address[17..], 16);
-        if (!std.mem.eql(u8, row.key, try store_root_enrollment.authorityKey(&buf, group, store, root))) return error.InvalidMetadataSnapshot;
+        const store = address.store;
+        const root = address.root;
         const first = try std.json.parseFromSlice(store_root_enrollment.Authority, a, row.value, .{});
         defer first.deinit();
         if (first.value.generation != 0) return true;
-        if (root == 0 or first.value.origin != root or first.value.successor == null) return error.InvalidMetadataSnapshot;
+        if (first.value.origin != root or first.value.successor == null) return error.InvalidMetadataSnapshot;
         const raw = try ApplyStore.relationOptional(values, try store_root_enrollment.key(&buf, group, store, root)) orelse return error.InvalidMetadataSnapshot;
         const origin = try store_root_enrollment.Identity.decodeRecord(a, raw);
         if (origin.store_id != store or origin.root_incarnation != root) return error.InvalidMetadataSnapshot;
@@ -77806,7 +77820,7 @@ fn validateNativeRestartSnapshot(alloc: std.mem.Allocator, group_id: u64, values
         };
         const reader = Reader{ .rows = values };
         const hybrid = @import("../hybrid_proof.zig");
-        const confirmed = hybrid.lookupEnrollment(alloc, reader, group_id, request.identity, 4096) catch return error.InvalidMetadataSnapshot;
+        const confirmed = hybrid.lookupEnrollment(alloc, reader, group_id, request.identity) catch return error.InvalidMetadataSnapshot;
         if (confirmed.pq_key_id == null) return error.InvalidMetadataSnapshot;
         break :blk hybrid.lookupVerifier(reader, group_id, confirmed) catch return error.InvalidMetadataSnapshot;
     } else null;

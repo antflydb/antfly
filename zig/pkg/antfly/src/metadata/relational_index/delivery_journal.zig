@@ -770,8 +770,7 @@ pub fn frozenTargetForRecovery(alloc: std.mem.Allocator, reader: anytype, group:
 fn requireEnrollment(alloc: std.mem.Allocator, reader: anytype, group: u64, proof: publication.RootProof, incarnation: Digest, encoded: ?[]const u8) !void {
     if (!equal(proof.identity.metadata_incarnation, incarnation)) return error.InvalidCatalogRecord;
     const hybrid_proof = @import("../hybrid_proof.zig");
-    const identity = try hybrid_proof.retainedEnrollment(alloc, reader, group, proof.identity, 1024);
-    const public = try hybrid_proof.retainedVerifier(reader, group, identity, encoded != null);
+    const public = try hybrid_proof.retainedRootVerifier(alloc, reader, group, proof.identity, encoded != null);
     hybrid_proof.requireVerifier(encoded, public) catch return error.InvalidCatalogRecord;
 }
 pub const Counts = struct { sources: usize = 0, targets: usize = 0, completed: u16 = 0, source_rows: u64 = 0, target_rows: u64 = 0 };

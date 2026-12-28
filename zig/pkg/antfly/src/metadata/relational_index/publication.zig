@@ -3316,7 +3316,7 @@ pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified
             // Usually all stages share one grant. Cache only a fixed-size
             // immutable identity in this pinned view, never a borrowed value.
             if (cached_enrollment == null or !cached_enrollment.?.matchesClaim(signed.proof.identity)) {
-                cached_enrollment = try hybrid_proof.retainedEnrollment(a, txn, group, signed.proof.identity, 1024);
+                cached_enrollment = try hybrid_proof.retainedEnrollment(a, txn, group, signed.proof.identity);
             }
             const verifier = try hybrid_proof.retainedVerifier(txn, group, cached_enrollment.?, signed.mldsa87 != null);
             signed.requireVerifier(verifier) catch return error.InvalidCatalogRecord;

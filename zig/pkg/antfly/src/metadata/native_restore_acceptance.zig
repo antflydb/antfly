@@ -167,7 +167,7 @@ pub const Acceptance = struct {
         const claim = self.proof.identity;
         const historical = self.native_restore_mldsa87 == null;
         if (historical) try self.verify();
-        const confirmed = proofs.lookupEnrollment(a, reader, group, claim, 4096) catch |err| switch (err) {
+        const confirmed = proofs.lookupEnrollment(a, reader, group, claim) catch |err| switch (err) {
             // A released receipt may predate enrollment. If its original
             // root is recorded, that pin is authoritative even after rotation.
             error.NotFound => {

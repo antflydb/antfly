@@ -340,15 +340,16 @@ pub fn requireBinding(binding: ?Binding, trusted: ?*const keys.PqPublicKey) !voi
 /// Resolve only the original root, even when the store has a newer reporter.
 /// Return a value copy before another lookup can invalidate the borrowed row.
 /// Only formats explicitly predating enrollment may handle NotFound as legacy.
-pub fn lookupEnrollment(a: std.mem.Allocator, reader: anytype, group: u64, claim: enrollment.Identity, comptime max_bytes: usize) !enrollment.Identity {
+/// Identity.decodeRecord owns the same size bound for every proof reader,
+/// snapshot installation and standby replay.
+pub fn lookupEnrollment(a: std.mem.Allocator, reader: anytype, group: u64, claim: enrollment.Identity) !enrollment.Identity {
     var buf: [256]u8 = undefined;
     const raw = try reader.get(try enrollment.key(&buf, group, claim.store_id, claim.root_incarnation));
-    if (raw.len > max_bytes) return error.StoreRootEnrollmentChanged;
     return claim.confirmedIdentity(a, raw);
 }
 
-pub fn retainedEnrollment(a: std.mem.Allocator, reader: anytype, group: u64, claim: enrollment.Identity, comptime max_bytes: usize) !enrollment.Identity {
-    return lookupEnrollment(a, reader, group, claim, max_bytes) catch |err| switch (err) {
+pub fn retainedEnrollment(a: std.mem.Allocator, reader: anytype, group: u64, claim: enrollment.Identity) !enrollment.Identity {
+    return lookupEnrollment(a, reader, group, claim) catch |err| switch (err) {
         error.NotFound, error.StoreRootEnrollmentChanged => return error.InvalidCatalogRecord,
         else => return err,
     };
@@ -368,7 +369,7 @@ pub fn retainedVerifier(reader: anytype, group: u64, identity: enrollment.Identi
 /// receipt still requires its original enrollment, even after PQ promotion.
 /// The returned verifier is borrowed until the reader's next operation.
 pub fn retainedRootVerifier(a: std.mem.Allocator, reader: anytype, group: u64, claim: enrollment.Identity, hybrid: bool) !?*const keys.PqPublicKey {
-    const confirmed = try retainedEnrollment(a, reader, group, claim, 4096);
+    const confirmed = try retainedEnrollment(a, reader, group, claim);
     return retainedVerifier(reader, group, confirmed, hybrid);
 }
 
