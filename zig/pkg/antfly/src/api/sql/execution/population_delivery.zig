@@ -119,14 +119,14 @@ const Delivery = struct {
             error.SqlRelationRecoveryIncomplete => if (destination.native_execution == null) return failure,
             else => return failure,
         }
-        try self.context.ensureActive();
-        // Reads and mutations spend the same retry budget. Some local
-        // producers have no request deadline, so also bound the attempt count.
-        if (attempts.* >= 24) return failure;
+        // Private placements can still be electing their initial leader.
+        // The original producer and its borrowed page stay live until the
+        // request expires. Only callers without a deadline need a count cap.
+        const remaining = try self.context.remainingTimeoutMs();
+        if (remaining == null and attempts.* >= 24) return failure;
         const delay_ms = @as(u32, 10) << @intCast(@min(attempts.*, 4));
-        attempts.* += 1;
-        const remaining = try self.context.remainingTimeoutMs() orelse delay_ms;
-        try io.sleep(.fromMilliseconds(@min(delay_ms, remaining)), .awake);
+        attempts.* +|= 1;
+        try io.sleep(.fromMilliseconds(@min(delay_ms, remaining orelse delay_ms)), .awake);
     }
 
     fn observe(self: Delivery, destination: Destination, attempts: *u8) !owners.Response {
@@ -437,6 +437,7 @@ const CohortFixture = struct {
     source_completed: bool = false,
     calls: usize = 0,
     readiness_failures: usize = 0,
+    readiness_error: anyerror = error.StorageBusy,
     reject_begin: ?anyerror = null,
     reject_page: bool = false,
     reject_seal: bool = false,
@@ -499,7 +500,7 @@ const CohortFixture = struct {
                 if (state.phase == .reserved and self.readiness_failures != 0) {
                     self.readiness_failures -= 1;
                     try std.testing.expectEqual(@as(usize, 0), self.producer_calls);
-                    return error.StorageBusy;
+                    return self.readiness_error;
                 }
                 if (state.phase == .reserved) self.ready_groups += 1;
             },
@@ -592,6 +593,30 @@ test "restore owner SQL population never retries changed progress or a rejected 
     try std.testing.expectError(error.RestoreStagingScopeChanged, deliverCohort(a, &rejected.destinations, rejected.source(), .{}, .{ .readiness_io = std.testing.io }));
     try std.testing.expectEqual(@as(usize, 1), rejected.begin_calls);
     try std.testing.expectEqual(@as(usize, 0), rejected.producer_calls);
+}
+
+test "restore owner SQL population waits for placement within the original request budget" {
+    var fixture: CohortFixture = .{ .readiness_failures = 1, .readiness_error = error.GroupLeaderUnavailable };
+    fixture.init();
+    var delivery: Delivery = .{ .alloc = std.testing.allocator, .io = std.testing.io, .context = .{} };
+    // Start at the old retry boundary. A local producer without a deadline
+    // must still terminate if the target never becomes available.
+    var attempts: u8 = 24;
+    try std.testing.expectError(error.GroupLeaderUnavailable, delivery.observe(fixture.destinations[0], &attempts));
+    delivery.context.deadline_ns = 1;
+    try std.testing.expectError(error.DeadlineExceeded, delivery.observe(fixture.destinations[0], &attempts));
+    try std.testing.expectEqual(1, fixture.calls);
+    // Even a long-running request saturates its backoff counter. The next
+    // status read may succeed without touching the source or issuing BEGIN.
+    fixture.readiness_failures = 1;
+    attempts = std.math.maxInt(u8);
+    delivery.context.deadline_ns = @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s;
+    const ready = try delivery.observe(fixture.destinations[0], &attempts);
+    try std.testing.expectEqual(.reserved, ready.phase);
+    try std.testing.expectEqual(std.math.maxInt(u8), attempts);
+    try std.testing.expectEqual(3, fixture.calls);
+    try std.testing.expectEqual(0, fixture.producer_calls);
+    try std.testing.expectEqual(0, fixture.begin_calls);
 }
 
 test "restore owner SQL population waits for each target once before consuming the producer" {
