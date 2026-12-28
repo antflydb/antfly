@@ -2133,9 +2133,34 @@ def exercise_local_write_batches(binary, previous, directory, *, native_first=Fa
         if not reply.startswith("ok "):
             raise AssertionError(f"intent release failed: {reply}")
 
+        # Batch widths depend on admission order. The quiescent prefix can
+        # exceed the process reader's 128-entry window. A local inspection
+        # witnesses forward progress only. Require a successful quorum read
+        # covering the acknowledged leader cursor before using any values.
+        target = json.loads(leader.request("inspect"))["cursor"]
+
+        def read_follower(phase):
+            follower = nodes[1]
+            cursor = json.loads(follower.request("inspect"))["cursor"]
+            while True:
+                reply = follower.request("read", retry_writer=True)
+                if reply == "error ReadApplyBudgetExhausted":
+                    progress = json.loads(follower.request("inspect"))["cursor"]
+                    if cursor < progress <= target:
+                        cursor = progress
+                        continue
+                if reply.startswith("error "):
+                    raise AssertionError(
+                        f"follower read {phase} at {cursor}/{target} failed: {reply}"
+                    )
+                state = json.loads(reply)
+                if state["cursor"] < target:
+                    raise AssertionError(f"follower read {phase} missed cut {target}")
+                return state
+
         # Reopen one current result journal with the older reader. The
         # other surviving voter can recover the commands from the WAL.
-        json.loads(nodes[1].request("read", retry_writer=True))
+        before_restart = read_follower("before restart")
         follower_journal = nodes[1].root / journal.name
         if not any(
             frame[223] == 1 for frame in intent_rejections_since(follower_journal, 0)
@@ -2147,7 +2172,9 @@ def exercise_local_write_batches(binary, previous, directory, *, native_first=Fa
             for node in nodes[1:]:
                 node.binary = previous
         start((1, 2), "table-recover")
-        json.loads(nodes[1].request("read", retry_writer=True))
+        recovered = read_follower("after restart")
+        if recovered["cursor"] < before_restart["cursor"]:
+            raise AssertionError("the cold follower lost applied commands")
         expected = {
             key: {"count": row["count"] + (key not in held)}
             for key, row in inserts.items()

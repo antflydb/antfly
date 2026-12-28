@@ -1193,19 +1193,26 @@ test "QuePaxa HTTP follower resumes the same slot after apply admission is defer
     const Sink = struct {
         index: u64 = 0,
         failure: ?anyerror = null,
+        once: bool = false,
+        attempts: usize = 0,
+        retryable: bool = true,
 
         pub fn appliedIndex(self: *@This(), group: u64) !u64 {
             try std.testing.expectEqual(group_id, group);
             return self.index;
         }
 
-        pub fn isApplyRetryable(_: *@This(), err: anyerror) bool {
-            return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending;
+        pub fn isApplyRetryable(self: *@This(), err: anyerror) bool {
+            return self.retryable and (err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending);
         }
 
         pub fn applyEntry(self: *@This(), entry: anytype) !void {
             try std.testing.expectEqual(self.index + 1, entry.slot.index);
-            if (self.failure) |err| return err;
+            self.attempts += 1;
+            if (self.failure) |err| {
+                if (self.once) self.failure = null;
+                return err;
+            }
             try std.testing.expectEqualStrings(if (entry.slot.index == 1) "first" else "second", entry.content.bytes());
             self.index = entry.slot.index;
         }
@@ -1232,6 +1239,28 @@ test "QuePaxa HTTP follower resumes the same slot after apply admission is defer
     sink.failure = null;
     try std.testing.expectEqual(Group.FollowStatus.idle, try follower.followOnce(2, &sink, 8));
     try std.testing.expectEqual(@as(u64, 2), sink.index);
+
+    // Read repair may yield the writer without acquiring another quorum or
+    // resetting the number of entries this request can durably apply.
+    follower.config.batch_read_probes = true;
+    const rounds = follower.read_probes.rounds;
+    var repairing: Sink = .{ .failure = error.RaftApplyWriterUnavailable, .once = true };
+    try std.testing.expectError(error.ReadApplyBudgetExhausted, follower.readBarrier(&repairing, rng.random(), 1, 0));
+    try std.testing.expectEqual(1, repairing.index);
+    try std.testing.expectEqual(2, repairing.attempts);
+    try std.testing.expectEqual(rounds + 1, follower.read_probes.rounds);
+    repairing.failure = error.StorageOwnerAdmissionPending;
+    try std.testing.expectEqual(2, try follower.readBarrier(&repairing, rng.random(), 1, 0));
+    try std.testing.expectEqual(4, repairing.attempts);
+    try std.testing.expectEqual(rounds + 2, follower.read_probes.rounds);
+
+    var busy: Sink = .{ .failure = error.RaftApplyWriterUnavailable };
+    try std.testing.expectError(error.RaftApplyWriterUnavailable, follower.readBarrier(&busy, rng.random(), 1, 0));
+    try std.testing.expectEqual(2, busy.attempts);
+    busy.retryable = false;
+    try std.testing.expectError(error.RaftApplyWriterUnavailable, follower.readBarrier(&busy, rng.random(), 1, 0));
+    try std.testing.expectEqual(3, busy.attempts);
+    try std.testing.expectEqual(0, busy.index);
 }
 
 test "QuePaxa HTTP follower batches cold catch-up within the response budget and rejects invalid range requests" {

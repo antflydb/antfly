@@ -2024,10 +2024,14 @@ pub fn Peer(comptime Log: type) type {
         fn readPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype, required: u64, all: bool, prefix: ?*[32]u8) !u64 {
             const upper = try self.readQuorum(required, all);
             var entries = max_entries;
+            // A cold follower can yield the native writer between consecutive
+            // entries. Keep the quorum bound and repair budget across those
+            // yields. A busy writer must not start an unbounded apply loop.
+            var writer_retries = @min(max_entries, 32);
             var repair: ReadRepair = .{ .rounds = max_rounds };
             defer if (repair.batch) |*pending| pending.response.deinit(self.alloc);
             while (true) {
-                const progress = blk: {
+                const progress: ?ApplyProgress = blk: {
                     try self.io.checkCancel();
                     try self.mutex.lock(self.io);
                     defer self.mutex.unlock(self.io);
@@ -2036,7 +2040,14 @@ pub fn Peer(comptime Log: type) type {
                     // local entry before opening a cross-store view.
                     const target = if (@TypeOf(capture) == @TypeOf(null)) upper else @max(upper, self.log.committed);
                     if (self.log.raftReturnCut() != null) return error.ConfigurationSealed;
-                    const progress = try self.advanceApplicationLocked(sink, target, &entries);
+                    const progress = self.advanceApplicationLocked(sink, target, &entries) catch |err| {
+                        const Sink = @typeInfo(@TypeOf(sink)).pointer.child;
+                        if (comptime !@hasDecl(Sink, "isApplyRetryable")) return err;
+                        if ((err != error.RaftApplyWriterUnavailable and err != error.StorageOwnerAdmissionPending) or
+                            writer_retries == 0 or !sink.isApplyRetryable(err)) return err;
+                        writer_retries -= 1;
+                        break :blk null;
+                    };
                     if (progress == .ready) {
                         if (self.log.sealed != null) return error.ConfigurationSealed;
                         if (prefix) |hash| hash.* = try self.log.prefixHash(progress.ready);
@@ -2045,7 +2056,12 @@ pub fn Peer(comptime Log: type) type {
                     }
                     break :blk progress;
                 };
-                switch (progress) {
+                // Let the writer and inbound peers run without the replica
+                // lock. Cancellation remains observable between entries.
+                switch (progress orelse {
+                    try self.io.sleep(.fromMilliseconds(1), .awake);
+                    continue;
+                }) {
                     .ready => unreachable,
                     .advanced => continue,
                     .missing => |slot| {

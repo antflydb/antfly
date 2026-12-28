@@ -774,6 +774,14 @@ bound of 0. The invocation coverage invariant rejected that trace.
 
 The reader fills its prefix up to that index. It can learn an existing decision from a peer or re-propose a recorder's retained candidate at the original slot and wait for consensus. It applies entries in order and checks the state machine's durable cursor. Callers must open a fresh, consistent snapshot of the same local state machine after the barrier succeeds. Every subsequent linearizable read needs its own barrier. An isolated reader returns an error even with a current local cursor. An unfinished write can be completed during repair. The entry and round budgets limit work per call and a retry keeps durable progress. With Antfly's concurrent HTTP executor, a replica missing a candidate or its payload queries the other voters concurrently. The first usable authenticated reply supplies the bytes. The normal consensus round still determines the outcome when that reply contains only a vote.
 
+A cold reader may yield the replica lock when a storage writer is busy.
+The apply sink must confirm that retrying the entry is safe. The reader
+resumes at the durable cursor using the same quorum bound, entry budget
+and repair rounds. It waits at most 32 times per read, capped by the
+entry budget, and checks cancellation between attempts. An uncertain
+checkpoint or an exhausted retry budget returns the error to the caller
+without opening a snapshot.
+
 The routed table mount supplies Antfly’s existing `ReadSafetyBarrier` to both the provisioned read source and the linked storage owner. A strong document lookup or range scan repairs the local applied prefix and checks the table ID, metadata group and incarnation against authoritative routing before opening the local read. Both `read_index` and `leader_lease` require a fresh quorum on this mount. An explicit stale read can use the local projection during quorum loss. Deadlines and cancellation interrupt peer waits. An in-flight local WAL mutation or application checkpoint finishes before the canceled operation releases its resources. For a frozen SQL read the mount binds the applied index and prefix hash to the
 replica incarnation and configuration. Validation checks the local prefix
 before and after a fresh quorum probe. It cannot advance the state machine
@@ -2875,13 +2883,17 @@ restart.
 
 ## Verification
 
-From `zig/`, run:
+Run the protocol, recovery and transport checks in stripped Debug from `zig/`.
 
 ```sh
-zig build quepaxa-test quepaxa-wal-test quepaxa-http-test raft-metadata-snapshot-compat-test quepaxa-process-test shard-consensus-bench -Doptimize=ReleaseSafe -Dstrip=true
+zig build quepaxa-test quepaxa-wal-test quepaxa-http-test raft-metadata-snapshot-compat-test quepaxa-process-test quepaxa-successor-reconciliation-test -Dstrip=true
 make tla-check-quepaxa-round tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-membership
 ```
 
 The separate migration experiments use `zig build quepaxa-raft-handoff-test -Doptimize=ReleaseSafe -Dstrip=true` and `make tla-check-quepaxa-raft-handoff`.
 
-The library also builds independently with `zig build test` from this directory. The [comparison and methodology](../../bench/consensus/README.md) describe the seeded three-replica schedules and their timing assumptions.
+The library also builds independently with `zig build test -Dstrip=true` from
+this directory. Run the comparison from `zig/` with
+`zig build shard-consensus-bench -Doptimize=ReleaseFast -Dstrip=true`.
+The [comparison and methodology](../../bench/consensus/README.md) describe
+the seeded three-replica schedules and their timing assumptions.
