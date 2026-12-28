@@ -436,6 +436,37 @@ const RaftLocalWork = struct {
     }
 };
 
+// Encoding a large document can occupy the Raft progress lock for an entire
+// election interval. Only a plain write may encode without that lock. Reject
+// a stale encoding even if this node still leads, since another append may
+// have advanced the history clock or activated a different batch protocol.
+const RaftEncodingPosition = struct {
+    owner: RaftLocalWork,
+    last_index: u64,
+    protocol: u16,
+
+    fn matches(self: @This(), current: ?@This()) bool {
+        return std.meta.eql(self, current orelse return false);
+    }
+
+    fn eligible(req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute) bool {
+        if (req.writes.len == 0 or route.write_identity != null or route.required_local_work != null or
+            route.index_owner_permission != null or route.initial_child_bootstrap != null or
+            (req.source_producer != .unlabelled and req.source_producer != .ordinary)) return false;
+        var bytes: usize = 0;
+        for (req.writes) |write| {
+            bytes +|= write.value.len;
+            if (bytes >= 1024 * 1024) break;
+        } else return false;
+        // These fields describe the origin and local reporting sink. Keep
+        // both on the real command and classify only the requested effects.
+        var effects = req;
+        effects.source_producer = .unlabelled;
+        effects.seed_report = null;
+        return antfly.public_api.table_writes.ProvisionedTableWriteSource.isPlainDocumentBatch(effects);
+    }
+};
+
 const IndexOwnerWork = struct {
     token: @import("quepaxa_table.zig").WorkToken,
     mount_generation: u64,
@@ -11558,6 +11589,16 @@ pub const DataServer = struct {
         const status = host.raftStatus(group_id) orelse return null;
         const replica_epoch = host.runtime_host.group_incarnations.get(group_id) orelse return null;
         return .{ .term = status.hard.current_term, .replica_epoch = replica_epoch };
+    }
+
+    fn encodingPositionLocked(self: *DataServer, group_id: u64, activation: *DataRaftProtocolActivationEntry) ?RaftEncodingPosition {
+        const owner = self.localRaftWorkLocked(group_id) orelse return null;
+        const status = self.data_raft.?.host.http_host.host.raftStatus(group_id) orelse return null;
+        return .{
+            .owner = owner,
+            .last_index = status.last_index,
+            .protocol = @max(activation.protocol_version.load(.acquire), activation.pendingForLeader(owner.term)),
+        };
     }
 
     fn runQuePaxaGraphCleanup(job: *GraphCleanupJob, mounted: *@import("quepaxa_table.zig").TableHost) !void {
@@ -31611,8 +31652,26 @@ pub const DataServer = struct {
                             if (restore_owner_descriptor) |*value| value.view() else storage_owner_descriptor.?.view()
                         else
                             null;
-                        const encoded = try encodeAdmittedTableBatch(alloc, table_name, proposal_req, active_protocol_version, proposal_time, descriptor);
+                        // The route admission and owned descriptor outlive
+                        // encoding. Keep the proposal and waiter registration
+                        // in one uninterrupted critical section below.
+                        const position: ?RaftEncodingPosition = if (RaftEncodingPosition.eligible(req, route))
+                            self.encodingPositionLocked(group_id, protocol_activation_entry.?) orelse return error.LeaderUnavailable
+                        else
+                            null;
+                        const encoded = encode: {
+                            if (position != null) self.data_raft_mutex.unlock();
+                            defer if (position != null) lockAtomic(&self.data_raft_mutex);
+                            break :encode try encodeAdmittedTableBatch(alloc, table_name, proposal_req, active_protocol_version, proposal_time, descriptor);
+                        };
                         defer alloc.free(encoded);
+                        if (position) |before| {
+                            try ensureDataRaftBatchRouteActive(route);
+                            try route.visibility_cancellation.check();
+                            if (self.dataRaftMonotonicNs() >= deadline_ns) return error.DeadlineExceeded;
+                            if (before.protocol != active_protocol_version or
+                                !before.matches(self.encodingPositionLocked(group_id, protocol_activation_entry.?))) continue;
+                        }
                         if (route.row_dispatch) |state| state.* = .submitted;
                         const receipt = if (route.write_identity) |identity| identified: {
                             const requests = @import("../replication/request_identity.zig");
@@ -76390,6 +76449,42 @@ fn consumerTests() type {
             clock.monotonic_ns = context.deadline_ns.?;
             try std.testing.expectEqual(@as(?u64, null), DataServer.preDecisionLeaderWaitNs(context));
             try std.testing.expectError(error.DeadlineExceeded, RemoteMetadataSource.requestDeadlineOnClock(request, remote_origin, 5 * std.time.ns_per_s));
+        }
+
+        test "data raft batch forwarding bounds large document encoding to one append position" {
+            const bytes = try std.testing.allocator.alloc(u8, 1024 * 1024);
+            defer std.testing.allocator.free(bytes);
+            var req: antfly.db.types.BatchRequest = .{
+                .source_producer = .ordinary,
+                .writes = &.{.{ .key = "row", .value = bytes }},
+                .reject_graph_transform_projections = true,
+                .sync_level = .write,
+            };
+            const route: DataRaftBatchRoute = .{ .discovery = .catalog };
+            try std.testing.expect(RaftEncodingPosition.eligible(req, route));
+            try std.testing.expect(!RaftEncodingPosition.eligible(req, .{ .discovery = .catalog, .write_identity = .{ .id = 5, .canonical = "row" } }));
+            try std.testing.expect(!RaftEncodingPosition.eligible(req, .{ .discovery = .cached, .required_local_work = .{ .term = 7, .replica_epoch = 1 } }));
+            req.activate_range_tracking = true;
+            try std.testing.expect(!RaftEncodingPosition.eligible(req, route));
+            req.activate_range_tracking = false;
+            req.writes = &.{.{ .key = "row", .value = "{}" }};
+            try std.testing.expect(!RaftEncodingPosition.eligible(req, route));
+
+            const before: RaftEncodingPosition = .{ .owner = .{ .term = 7, .replica_epoch = 1 }, .last_index = 31, .protocol = 48 };
+            try std.testing.expect(before.matches(before));
+            try std.testing.expect(!before.matches(null));
+            var moved = before;
+            moved.owner.term += 1;
+            try std.testing.expect(!before.matches(moved));
+            moved = before;
+            moved.owner.replica_epoch += 1;
+            try std.testing.expect(!before.matches(moved));
+            moved = before;
+            moved.last_index += 1;
+            try std.testing.expect(!before.matches(moved));
+            moved = before;
+            moved.protocol += 1;
+            try std.testing.expect(!before.matches(moved));
         }
 
         test "data raft batch forwarding bounds routing campaigns deadlines and deterministic fallback" {
