@@ -40063,27 +40063,7 @@ pub const IndexManager = struct {
 
     fn keyInRangeOr(self: *const IndexManager, key: []const u8, comptime malformed: bool) bool {
         if (!internal_keys.isInternalUserKey(key)) return self.byte_range.contains(key);
-        const end = internal_keys.findComponentTerminator(key, 1) orelse return malformed;
-        const body = key[1..end];
-        const Compare = struct {
-            fn order(encoded: []const u8, bound: []const u8) ?std.math.Order {
-                var i: usize = 0;
-                var j: usize = 0;
-                while (i < encoded.len and j < bound.len) : (j += 1) {
-                    const b = encoded[i];
-                    if (b == 0) {
-                        if (i + 1 >= encoded.len or encoded[i + 1] != 0xff) return null;
-                        i += 2;
-                    } else i += 1;
-                    if (b != bound[j]) return if (b < bound[j]) .lt else .gt;
-                }
-                if (i == encoded.len and j == bound.len) return .eq;
-                return if (i == encoded.len) .lt else .gt;
-            }
-        };
-        if (self.byte_range.start.len != 0 and (Compare.order(body, self.byte_range.start) orelse return malformed) == .lt) return false;
-        if (self.byte_range.end.len != 0 and (Compare.order(body, self.byte_range.end) orelse return malformed) != .lt) return false;
-        return true;
+        return internal_keys.documentComponentInRange(key, self.byte_range.start, self.byte_range.end) orelse malformed;
     }
 
     fn findTextIndexEntry(self: *IndexManager, name: []const u8) ?*TextIndex {

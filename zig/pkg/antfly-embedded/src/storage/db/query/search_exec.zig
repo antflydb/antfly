@@ -17874,7 +17874,7 @@ fn searchTextQueryScoped(
             }) orelse return false;
             if (self.range.start.len != 0 or self.range.end.len != 0) {
                 const scope: ownership.Scope = .{ .range = self.range, .members = self.members };
-                if (!try scope.contains(fallback.allocator(), key)) return false;
+                if (!try scope.contains(key)) return false;
             }
             if (self.predicate) |policy| return policy.allows(policy.ptr, key);
             return true;
@@ -19107,6 +19107,25 @@ pub fn collectExplicitTextStats(
     return out;
 }
 
+test "db range cardinality text counts check binary member bounds without allocating per candidate" {
+    const a = std.testing.allocator;
+    const bounds = types.ByteRange{ .start = "owner\x00a", .end = "owner\x00z" };
+    const scope = ownership.Scope{ .range = bounds, .members = true };
+    for ([_][]const u8{ "owner", "owner\x00", "owner\x00a", "owner\x00a\x00", "owner\x00y\xff", "owner\x00z", "owner\x00z\x00", "owner0" }) |doc| {
+        const chunk = try internal_keys.chunkArtifactKeyAlloc(a, doc, "chunks", 0);
+        defer a.free(chunk);
+        const unit = try internal_keys.documentUnitArtifactKeyAlloc(a, doc, "pages", "one");
+        defer a.free(unit);
+        const child = try internal_keys.documentUnitChunkArtifactKeyAlloc(a, doc, "pages", "one", 1);
+        defer a.free(child);
+        const asset = try internal_keys.artifactNamedPrefixAlloc(a, doc, "asset", "summary");
+        defer a.free(asset);
+        for ([_][]const u8{ doc, chunk, unit, child, asset }) |key| {
+            try std.testing.expectEqual(bounds.contains(doc), try scope.contains(key));
+        }
+    }
+}
+
 fn segmentOwnership(seg: *const index_mod.SegmentEntry, scope: ownership.Scope, scratch: *segment_mod.SegmentReadScratch, executor: SearchTextStatsExecutor) !*ownership.Projection {
     const cell = seg.physicalShared();
     if (cell.text_ownership.get(scope)) |p| return p;
@@ -19131,7 +19150,7 @@ fn segmentOwnership(seg: *const index_mod.SegmentEntry, scope: ownership.Scope, 
         if (i % 256 == 0) try executor.check();
         scratch.reset();
         const key = (try seg.reader.storedIdScoped(scratch.allocator(), @intCast(i))) orelse return error.InvalidSegment;
-        if (try scope.contains(scratch.allocator(), key)) {
+        if (try scope.contains(key)) {
             mask.set(i);
             p.count += 1;
         }
@@ -19193,7 +19212,7 @@ fn collectFilteredExplicitTextStats(
 
                     identity_scratch.reset();
                     const stored = .{ .id = (try snapshot.storedIdScoped(identity_scratch.allocator(), doc_id)) orelse continue };
-                    if (scope) |bound| if (!try bound.contains(identity_scratch.allocator(), stored.id)) continue;
+                    if (scope) |bound| if (!try bound.contains(stored.id)) continue;
                     global_doc_count += 1;
                     try appendOwnedDocIdUnchecked(alloc, &selected_doc_keys, stored.id);
                 }
@@ -19395,7 +19414,7 @@ pub fn collectExplicitBackgroundTextStats(
             if (scope) |bound| {
                 identity_scratch.reset();
                 const key = (try snapshot.storedIdScoped(identity_scratch.allocator(), hit.doc_id)) orelse return error.InvalidSegment;
-                if (!try bound.contains(identity_scratch.allocator(), key)) continue;
+                if (!try bound.contains(key)) continue;
             }
             if (request.resolved_doc_filter) |filter| {
                 identity_scratch.reset();
