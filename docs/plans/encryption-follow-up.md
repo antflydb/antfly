@@ -56,9 +56,10 @@ suite membership.
   Check rankings, stopped files, retained copies and provider request counts.
 - [ ] Verify QuePaxa restore authority, merge outcomes and session deadlines
   across membership changes. Include stale authority and interrupted recovery.
-- [ ] Audit inherited protection for secondary indexes, scratch, derived
+- [x] Audit inherited protection for secondary indexes, scratch, derived
   artifacts and checkpoints. Require each retained generation to appear in
   the key inventory and block retirement when evidence is incomplete.
+  See the [local coverage and limits](#december-28-utc-index-protection-and-retained-generations).
 - [ ] Check row and field revocation across remote reads, joins, graph and
   ranked search, embeddings, snippets, generated answers and standby promotion.
 - [x] Reconcile durable proof families with mandatory ML-DSA-87 and historical
@@ -4116,3 +4117,38 @@ volume report `8d9a5b1f706a` and the 55-second Lite report
 with the shared evidence window produced identical results. These
 reports qualify local recovery only. Hosted GCP volumes, recovery
 identities and network connections require their own evidence.
+
+### December 28 UTC index protection and retained generations
+
+The local audit covers the storage constructors and physical formats
+registered on this branch. [The architecture suite](../../scripts/ci/test_zig_scratch_policy.py)
+checks mounted index children, private scratch runs and additions to
+checkpoint or retention paths. The following runs supplement that
+source review.
+
+| Fixture | Result and scope |
+|---|---|
+| [Cold storage](../../zig/pkg/antfly/build/tests.zig) at `54447103f0` | All 75 tests passed on Linux arm64 under Docker with networking disabled. A separate four-test run required zero skips. It covered reserved extents beyond physical EOF, torn active suffixes and authenticated idle WAL publication for vector and posting stores. The stripped Debug runner SHA-256 starts with `a3e68b7a2942`. |
+| [Embedded directories](../../py/packages/embedded/tests) on macOS arm64 | All 33 vector WAL, LEANN, sparse and graph encryption tests passed with stripped Debug library `615bd4790519`. The matching CLI `f0f46c6d7e81` and library passed 268 [physical inventory tests](../../scripts/test_collect_vector_inventory.py). |
+| [Retained secondary generations](../../scripts/test_verify_key_retirement_evidence.py) at `929186f7df` | Three tests covered an active table, a restore stage and a frozen archive. A repair shadow with the same segment number required its own dependency. Dropping its entry from both exports blocked mounted and detached verification, even with updated document digests. These tests simulate the native receipts. |
+| [Evidence windows](../../scripts/recovery/evidence.py) at `e48b24389a` | The offline kind, Google Cloud, AWS, transport and retirement suites passed 4,396 tests and 323 subtests. The full operation must fit the evidence window. Freshness starts at the earliest observation, including for transport receipts. |
+
+An inventory proves coverage only within its declared roots. Cloud
+copies and operator-retained volumes require separate reconciliation
+before retiring keys.
+
+### December 28 UTC protected SQL and byte values
+
+The [planner](../../zig/pkg/antfly-embedded/src/sql/index_access.zig)
+at `8785c678ce` can restrict a join scan for up to 256 equality
+alternatives on the same public text column. It still evaluates the
+original expression. A different alias, an unsuitable type or a larger
+disjunction leaves the full scan in place. The focused SQL tests
+covered cancellation, bounded planning memory and outer joins.
+
+With `b3420fcf0d`, all 70 pgcrypto and 35 managed projection tests
+passed. The [wire test](../../zig/e2e/antfly/test_pgcrypto.py)
+on `f0f46c6d7e81` passed against a temporary PostgreSQL 18.7 server
+in 45 seconds. The [supported byte functions](../reference/sql-cryptography.md)
+include `get_bit`, `set_bit` and `bit_count` on `bytea`.
+PostgreSQL bit-string overloads are outside this subset.
