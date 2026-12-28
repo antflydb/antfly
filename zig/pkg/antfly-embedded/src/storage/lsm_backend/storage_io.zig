@@ -3350,41 +3350,59 @@ var append_sync_demand: @import("../wal_io_policy.zig").Demand = .{};
 
 fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8, sync: bool, may_have_appended: ?*bool) !void {
     const trace = @import("../db/write_stall_trace.zig");
+    const AppendTimer = @import("../db/operation_trace.zig").IoTimer;
+    // Keep failure time in the actual syscall phase. A stalled write or
+    // open must not be reported as fsync time or subsumed by retention.
+    var phase = AppendTimer.begin();
     trace.sourcePhase("lsm_append_open");
     var file = openFilePathForWriteWithIo(io, path, .{ .truncate = false }) catch |err| {
+        phase.end(.append_open_ns);
         std.log.err("lsm appendFileAbsolute create failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(err) });
         return err;
     };
-    defer file.close(io);
+    phase.advance(.append_open_ns);
+    defer {
+        const closing = AppendTimer.begin();
+        file.close(io);
+        closing.end(.append_close_ns);
+    }
 
     trace.sourcePhase("lsm_append_stat");
-    const size = (try file.stat(io)).size;
+    const size = (file.stat(io) catch |err| {
+        phase.end(.append_position_ns);
+        return err;
+    }).size;
     trace.sourcePhase("lsm_append_seek");
     var file_buf: [4096]u8 = undefined;
     var writer = file.writer(io, &file_buf);
     writer.seekTo(size) catch |err| {
+        phase.end(.append_position_ns);
         const actual = if (err == error.WriteFailed) writer.err orelse err else err;
         std.log.err("lsm appendFileAbsolute seek failed path={s} offset={} err={s}", .{ path, size, @errorName(actual) });
         return actual;
     };
+    phase.advance(.append_position_ns);
     trace.sourcePhase("lsm_append_write");
     if (may_have_appended) |outcome| outcome.* = true;
     writer.interface.writeAll(contents) catch |err| {
+        phase.end(.append_write_ns);
         const actual = if (err == error.WriteFailed) writer.err orelse err else err;
         std.log.err("lsm appendFileAbsolute write failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(actual) });
         return actual;
     };
     writer.end() catch |err| {
+        phase.end(.append_write_ns);
         const actual = if (err == error.WriteFailed) writer.err orelse err else err;
         std.log.err("lsm appendFileAbsolute finish failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(actual) });
         return actual;
     };
+    phase.end(.append_write_ns);
     trace.sourcePhase("lsm_append_written");
     if (sync) {
         append_sync_demand.enter();
         defer append_sync_demand.leave();
         trace.sourcePhase("lsm_append_fsync");
-        const timer = @import("../db/operation_trace.zig").IoTimer.begin();
+        const timer = AppendTimer.begin();
         const synced = file.sync(io);
         timer.end(.append_fsync_ns);
         synced catch |err| {

@@ -14638,8 +14638,14 @@ pub const ProvisionedKernelOwnerSource = struct {
                         if (self.cancellation) |token| try token.check();
                         if (request.cancellation) |token| try token.check();
                         try budget.checkpoint();
-                        try self.source.validateRoutedRead(scratch, route, self.group, self.table);
-                        _ = observe(barrier.ptr, self.group, prior) catch |err| {
+                        const Timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer;
+                        var phase = Timer.begin();
+                        const checked = self.source.validateRoutedRead(scratch, route, self.group, self.table);
+                        phase.advance(.reader_route_ns);
+                        try checked;
+                        const progress = observe(barrier.ptr, self.group, prior);
+                        phase.end(.reader_prefix_ns);
+                        _ = progress catch |err| {
                             if (err != error.PublishedPrefixBusy) return err;
                             try budget.sleepNs(std.time.ns_per_ms);
                             continue;

@@ -238,10 +238,22 @@ def observe_worker_io(line, counts):
     except (ValueError, RecursionError):
         return
     op = event.get("operation")
-    if op not in ("consensus_apply", "consensus_projection", "replay"):
+    if op in ("statement_admission", "ranked_execution"):
+        fields = ("reader_route_ns", "reader_prefix_ns")
+    elif op in ("consensus_apply", "consensus_projection", "replay"):
+        fields = (
+            "wal_lock_ns",
+            "wal_append_ns",
+            "append_open_ns",
+            "append_position_ns",
+            "append_write_ns",
+            "append_fsync_ns",
+            "append_close_ns",
+        )
+    else:
         return
     counts[op] += 1
-    for name in ("wal_lock_ns", "wal_append_ns", "append_fsync_ns"):
+    for name in fields:
         value = event.get(name)
         if type(value) is int and 0 < value < 2**64:
             counts[op + "_" + name] += value
@@ -254,7 +266,16 @@ def test_worker_io_coverage_is_numeric_and_bounded():
         b'{"event":"slow_operation","operation":"consensus_apply","wal_append_ns":12,"wal_lock_ns":true,"append_fsync_ns":-1}',
         counts,
     )
+    observe_worker_io(
+        b'{"event":"slow_operation","operation":"statement_admission","reader_route_ns":212,"reader_prefix_ns":12,"wal_append_ns":100}',
+        counts,
+    )
     assert counts == {
+        "statement_admission": 1,
+        "statement_admission_reader_route_ns": 212,
+        "statement_admission_reader_route_ns_samples": 1,
+        "statement_admission_reader_prefix_ns": 12,
+        "statement_admission_reader_prefix_ns_samples": 1,
         "consensus_apply": 1,
         "consensus_apply_wal_append_ns": 12,
         "consensus_apply_wal_append_ns_samples": 1,

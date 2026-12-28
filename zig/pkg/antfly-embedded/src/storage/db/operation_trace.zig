@@ -26,7 +26,15 @@ pub const flight = @import("flight.zig");
 const IoCounters = struct {
     wal_lock_ns: u64 = 0,
     wal_append_ns: u64 = 0,
+    // Append syscall phases are inclusive across files on this worker.
+    // WAL preparation, retention and index publication run outside them.
+    append_open_ns: u64 = 0,
+    append_position_ns: u64 = 0,
+    append_write_ns: u64 = 0,
     append_fsync_ns: u64 = 0,
+    append_close_ns: u64 = 0,
+    reader_route_ns: u64 = 0,
+    reader_prefix_ns: u64 = 0,
     capture_yield_ns: u64 = 0,
     consensus_apply_wait_ns: u64 = 0,
     statement_admission_ns: u64 = 0,
@@ -45,14 +53,20 @@ const IoCounters = struct {
     index_status_ns: u64 = 0,
     index_report_ns: u64 = 0,
 };
-const WorkerIo = @import("operation_state.zig").shared("antfly_operation_worker_io_v8", IoCounters, .{}, true);
+const WorkerIo = @import("operation_state.zig").shared("antfly_operation_worker_io_v9", IoCounters, .{}, true);
 pub const IoTimer = struct {
     start: u64,
     pub fn begin() IoTimer {
         return .{ .start = time.monotonicNs() };
     }
     pub fn end(self: IoTimer, comptime field: std.meta.FieldEnum(IoCounters)) void {
-        @field(WorkerIo.get().*, @tagName(field)) +%= time.monotonicNs() -| self.start;
+        var last = self;
+        last.advance(field);
+    }
+    pub fn advance(self: *IoTimer, comptime field: std.meta.FieldEnum(IoCounters)) void {
+        const now = time.monotonicNs();
+        @field(WorkerIo.get().*, @tagName(field)) +%= now -| self.start;
+        self.start = now;
     }
 };
 test "worker IO counters measure span deltas across wrap" {
@@ -938,7 +952,13 @@ pub const Span = struct {
             .capture_yield_ns = if (self.op == .write) self.ioElapsed(.capture_yield_ns) else null,
             .wal_lock_ns = self.ioElapsed(.wal_lock_ns),
             .wal_append_ns = self.ioElapsed(.wal_append_ns),
+            .append_open_ns = self.ioElapsed(.append_open_ns),
+            .append_position_ns = self.ioElapsed(.append_position_ns),
+            .append_write_ns = self.ioElapsed(.append_write_ns),
             .append_fsync_ns = self.ioElapsed(.append_fsync_ns),
+            .append_close_ns = self.ioElapsed(.append_close_ns),
+            .reader_route_ns = self.ioElapsed(.reader_route_ns),
+            .reader_prefix_ns = self.ioElapsed(.reader_prefix_ns),
             .backend_lock_wait_ns = if (self.thread == std.Thread.getCurrentId()) lockWaitTotal() -% self.backend_start else null,
             .cause = if (self.failure) |err| @errorName(err) else null,
             .execution = execution,
