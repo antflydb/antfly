@@ -493,7 +493,7 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
         except (AssertionError, pytest.fail.Exception) as exc:
             observations = {
                 cluster.data_node_ids[i]: backups._replay_observation(
-                    cluster.data_log_paths[i], offsets[i]
+                    cluster.data_log_paths[i], offsets[i], groups=split_ranges
                 )
                 for i in active
             }

@@ -8606,6 +8606,9 @@ def test_local_recovery_reads_refresh_service_identity(monkeypatch):
 
 # Only fixed error and rejection names can leave a recovery log. Producer
 # names and table names on these lines may contain tenant data.
+_PUBLICATION_DEFERRALS = frozenset(
+    b"NotLeader ArtifactCatalogDrift ResourceLimitExceeded Canceled InvalidBatchRequest".split()
+)
 _REPLAY_CAUSES = {
     "apply_deferred": frozenset(
         b"RaftApplyWriterUnavailable WriterLocked StorageOwnerAdmissionPending "
@@ -8615,9 +8618,8 @@ _REPLAY_CAUSES = {
         b"PersistentDescriptorAdmissionExhausted StorageDescriptorPressure "
         b"ProcessFdQuotaExceeded SystemFdQuotaExceeded".split()
     ),
-    "publication_deferred": frozenset(
-        b"NotLeader ArtifactCatalogDrift ResourceLimitExceeded Canceled InvalidBatchRequest".split()
-    ),
+    "publication_deferred": _PUBLICATION_DEFERRALS,
+    "proposal_deferred": _PUBLICATION_DEFERRALS,
     "publication_rejected": frozenset(
         b"stale_source stale_catalog sealed_source invalid_output baseline_pending "
         b"graph_cycle graph_constraint_capacity graph_constraint_pending".split()
@@ -8625,9 +8627,21 @@ _REPLAY_CAUSES = {
 }
 
 
-def _replay_observation(path, offset=0):
+# Match the emitter's fixed prefix. Never infer a group from a table name,
+# producer, rejected command, or index diagnostic lacking a group ID.
+_REPLAY_GROUP = re.compile(
+    rb'(?:^|: |\] |"msg":")(?:data raft (?:document apply deferred|owner retry) group_id='
+    rb"|artifact publication (?:admission|proposal) deferred group_id="
+    rb"|provisioned index repair (?:group pass failed|operator activity|pass) group="
+    rb"|antfly_stall_owner_(?:open|close) group=|QuePaxa follower stopped group=)"
+    rb"([0-9]{1,20}) "
+)
+
+
+def _replay_observation(path, offset=0, *, groups=()):
     """Report replica progress without returning document keys or log payloads."""
     counts = {}
+    by_group = {group: {} for group in groups}
     with path.open("rb") as stream:
         stream.seek(offset)
         for line in stream:
@@ -8656,10 +8670,6 @@ def _replay_observation(path, offset=0):
                         counts[flag] = counts.get(flag, 0) + 1
             elif b"data raft document apply deferred " in line:
                 event = "apply_deferred"
-                if match := re.search(rb" index=([0-9]{1,20}) ", line):
-                    index = int(match[1])
-                    counts.setdefault("first_deferred_index", index)
-                    counts["last_deferred_index"] = index
             elif (
                 b"public table query read failed " in line
                 and b"EnrichmentRetryInProgress" in line
@@ -8671,6 +8681,28 @@ def _replay_observation(path, offset=0):
                 line,
             ):
                 event = "query_failed_" + match[1].decode("ascii")
+            elif (
+                b"dense generation repair intent created index=generated "
+                b"trigger=artifact_coverage_mismatch reason=dense_artifact_coverage_surplus"
+                in line
+            ):
+                event = "generated_surplus_repair_intent"
+            elif b"dense split projection discovery deferred err=" in line:
+                event = "split_discovery_deferred"
+            elif b"provisioned index repair group pass failed group=" in line:
+                event = "repair_pass_failed"
+            elif b"provisioned index repair " in line and (
+                match := re.search(
+                    rb"provisioned index repair (pass|operator activity) group=\d{1,20} "
+                    rb"table=.* duration_ms=\d{1,20} "
+                    rb"activity=(noop|deferred|attempted|progressed|repaired) repair_health=",
+                    line,
+                )
+            ):
+                # The debug pass and the operator notification can describe
+                # the same turn. Keep them distinct when counting activity.
+                prefix = "repair_pass" if match[1] == b"pass" else "repair_operator"
+                event = f"{prefix}_{match[2].decode('ascii')}"
             elif b"dense replay target advance deferred " in line:
                 event = "dense_pending"
                 index = re.search(rb" index=(generated|profiles)(?:\s|$)", line)
@@ -8771,24 +8803,41 @@ def _replay_observation(path, offset=0):
                 continue
             elif b"artifact publication admission deferred " in line:
                 event = "publication_deferred"
+            elif b"artifact publication proposal deferred " in line:
+                event = "proposal_deferred"
             elif b"artifact publication rejected " in line:
                 event = "publication_rejected"
             else:
                 continue
+            labels = [event]
             if event in _REPLAY_CAUSES:
                 _, _, cause = line.rstrip().rpartition(b"=")
                 if cause in _REPLAY_CAUSES[event]:
                     label = f"{event}_{cause.decode('ascii')}"
-                    counts[label] = counts.get(label, 0) + 1
+                    labels.append(label)
                     if event == "publication_rejected" and (
                         mode := re.search(
                             rb"artifact publication rejected mode=(publish|census|complete_streams|reconcile_units|append_chunks|prune_chunks|request_extraction) producer=",
                             line,
                         )
                     ):
-                        label += "_" + mode[1].decode("ascii")
-                        counts[label] = counts.get(label, 0) + 1
-            counts[event] = counts.get(event, 0) + 1
+                        labels.append(label + "_" + mode[1].decode("ascii"))
+            targets = [counts]
+            if by_group and (group := _REPLAY_GROUP.search(line)):
+                shard = by_group.get(int(group[1]))
+                if shard is not None:
+                    targets.append(shard)
+            for target in targets:
+                for label in labels:
+                    target[label] = target.get(label, 0) + 1
+                if event == "apply_deferred" and (
+                    match := re.search(rb" index=([0-9]{1,20}) ", line)
+                ):
+                    index = int(match[1])
+                    target.setdefault("first_deferred_index", index)
+                    target["last_deferred_index"] = index
+    if by_group:
+        counts["by_group"] = by_group
     return counts
 
 
@@ -8862,6 +8911,82 @@ def test_replay_observation_classifies_only_known_causes(tmp_path):
         "publication_rejected": 2,
         "publication_rejected_stale_source": 1,
         "publication_rejected_stale_source_publish": 1,
+    }
+
+
+def test_replay_observation_distinguishes_split_owners(tmp_path):
+    path = tmp_path / "node.log"
+    path.write_bytes(
+        b"artifact publication admission deferred group_id=31 error=NotLeader\n"
+    )
+    cut = path.stat().st_size
+    with path.open("ab") as log:
+        log.write(
+            b"2026-12-28T07:00:00Z debug [default] artifact publication admission deferred group_id=50 error=NotLeader\n"
+            b"data raft document apply deferred group_id=31 index=12 table=private err=WriterLocked\n"
+            b"data raft document apply deferred group_id=50 index=123 table=private err=RaftApplyWriterUnavailable\n"
+            b"artifact publication proposal deferred group_id=31 chunk=0 error=NotLeader\n"
+            b"artifact publication admission deferred group_id=31 error=private\n"
+            b"data raft document apply deferred group_id=31 index=14 table=private err=private\n"
+            b"antfly_stall_owner_open group=31 historical_apply=true phase=begin at_ns=12\n"
+            b"artifact publication admission deferred group_id=310 error=NotLeader\n"
+            b"artifact publication rejected mode=publish producer=private group_id=31 index=55 reason=stale_source\n"
+            b"dense replay target advance deferred to artifact maintenance index=generated indexed=2 expected_docs=1\n"
+        )
+    summary = _replay_observation(path, cut, groups=(50, 31))
+    assert summary.pop("by_group") == {
+        50: {
+            "publication_deferred": 1,
+            "publication_deferred_NotLeader": 1,
+            "apply_deferred": 1,
+            "apply_deferred_RaftApplyWriterUnavailable": 1,
+            "first_deferred_index": 123,
+            "last_deferred_index": 123,
+        },
+        31: {
+            "publication_deferred": 1,
+            "proposal_deferred": 1,
+            "proposal_deferred_NotLeader": 1,
+            "apply_deferred": 2,
+            "apply_deferred_WriterLocked": 1,
+            "first_deferred_index": 12,
+            "last_deferred_index": 14,
+            "historical_open": 1,
+        },
+    }
+    assert summary == _replay_observation(path, cut)
+    assert summary["publication_deferred"] == 3
+    assert summary["generated_last"] == (2, 1)
+    assert "private" not in repr(summary)
+
+
+def test_replay_observation_separates_projection_repair_from_discovery(tmp_path):
+    path = tmp_path / "node.log"
+    path.write_bytes(
+        b"dense generation repair intent created index=generated trigger=artifact_coverage_mismatch reason=dense_artifact_coverage_surplus\n"
+        b"dense generation repair intent created index=private trigger=artifact_coverage_mismatch reason=dense_artifact_coverage_surplus\n"
+        b"dense split projection discovery deferred err=private\n"
+        b"provisioned index repair group pass failed group=50 table=private duration_ms=3 retry_applied=true retry_at_monotonic_ms=17 err=private\n"
+        b"provisioned index repair pass group=31 table=private duration_ms=3 activity=deferred repair_health=unknown pending=true\n"
+        b"provisioned index repair pass group=50 table=private duration_ms=8 activity=repaired repair_health=non_terminal attempted=true\n"
+        b"provisioned index repair operator activity group=50 table=private duration_ms=8 activity=repaired repair_health=non_terminal attempted=true\n"
+        b"provisioned index repair operator activity group=31 table=private duration_ms=8 activity=private repair_health=private\n"
+    )
+    assert _replay_observation(path, groups=(50, 31)) == {
+        "generated_surplus_repair_intent": 1,
+        "split_discovery_deferred": 1,
+        "repair_pass_failed": 1,
+        "repair_pass_deferred": 1,
+        "repair_pass_repaired": 1,
+        "repair_operator_repaired": 1,
+        "by_group": {
+            50: {
+                "repair_pass_failed": 1,
+                "repair_pass_repaired": 1,
+                "repair_operator_repaired": 1,
+            },
+            31: {"repair_pass_deferred": 1},
+        },
     }
 
 
