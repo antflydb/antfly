@@ -74,6 +74,7 @@ if [[ "$stage" == release ]]; then
         "lsm physical usage capture unwinds allocation failures"
         "lsm physical usage reclaims a cancelled checkpoint after closing and reopening its owner"
         "statement repair full index resolution drains once at the confirmed transaction without chasing later writes"
+        "statement repair rolls back a full algebraic page when the resume key cannot be allocated"
         "statement repair publishes a replica local temporal generation after reopening"
         "statement repair pins a grouped hourly count before clipping and through pending changes"
         "statement repair corrects paused temporal deletes and replacements on the pinned generation"
@@ -526,6 +527,8 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
     ANTFLY_E2E_QUEPAXA=1 run_case 'test_single_range_hourly_activation[quepaxa]' single-quepaxa test_mounted_statement
     run_case test_raft_hourly_activation raft-voters test_mounted_statement
     ANTFLY_E2E_QUEPAXA=1 run_case test_mounted_hourly_activation mounted test_mounted_statement
+    run_case 'test_statement_delivery[raft]' delivery-raft test_statement_delivery
+    ANTFLY_E2E_QUEPAXA=1 run_case 'test_statement_delivery[quepaxa]' delivery-quepaxa test_statement_delivery
 )
 [[ "$stage" != isolation ]] || exit 0
 # Require read-your-writes from a durable proposal through live rotations

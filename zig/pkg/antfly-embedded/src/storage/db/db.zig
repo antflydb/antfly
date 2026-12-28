@@ -87334,6 +87334,59 @@ const AlgebraicRebuildSliceResult = struct {
     }
 };
 
+const AlgebraicRebuildPage = struct {
+    alloc: Allocator,
+    index_manager: *index_manager_mod.IndexManager,
+    batch_size: usize,
+    documents: std.ArrayListUnmanaged(derived_types.DerivedDocument) = .empty,
+    resume_key: ?[]u8 = null,
+
+    pub fn deinit(state: *@This()) void {
+        for (state.documents.items) |doc| derived_types.deinitDerivedDocument(state.alloc, doc);
+        state.documents.deinit(state.alloc);
+        if (state.resume_key) |key| state.alloc.free(key);
+    }
+
+    fn scanEntry(scan_ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
+        const state: *@This() = @ptrCast(@alignCast(scan_ctx orelse return error.InvalidArgument));
+        // Once appended the page owns both buffers. The resume-key
+        // allocation below can still fail after the final row.
+        {
+            const logical_key = (try internal_keys.decodeStoredDocumentRowKeyAlloc(state.alloc, key)) orelse
+                return .@"continue";
+            errdefer state.alloc.free(logical_key);
+            const cleaned_value = try state.index_manager.materializeStoredValueAlloc(state.alloc, key, value);
+            errdefer state.alloc.free(cleaned_value);
+            try state.documents.append(state.alloc, .{
+                .key = logical_key,
+                .cleaned_value = cleaned_value,
+            });
+        }
+        if (state.documents.items.len < state.batch_size) return .@"continue";
+        state.resume_key = try state.alloc.dupe(u8, key);
+        return .stop;
+    }
+};
+
+test "statement repair rolls back a full algebraic page when the resume key cannot be allocated" {
+    const a = std.testing.allocator;
+    var manager = try index_manager_mod.IndexManager.init(a, ".");
+    defer manager.deinit();
+    const key = try internal_keys.documentKeyAlloc(a, "row");
+    defer a.free(key);
+    const Probe = struct {
+        fn run(alloc: Allocator, indexes: *index_manager_mod.IndexManager, row: []const u8) !void {
+            var page = AlgebraicRebuildPage{ .alloc = alloc, .index_manager = indexes, .batch_size = 1 };
+            defer page.deinit();
+            try std.testing.expect(try AlgebraicRebuildPage.scanEntry(&page, row, "{}") == .stop);
+            try std.testing.expectEqualStrings(row, page.resume_key.?);
+            try std.testing.expectEqual(1, page.documents.items.len);
+            try std.testing.expectEqualStrings("row", page.documents.items[0].key);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Probe.run, .{ &manager, key });
+}
+
 fn rebuildAlgebraicIndexFromSnapshotSliceContext(
     ctx: *AsyncContext,
     index_name: []const u8,
@@ -87350,37 +87403,7 @@ fn rebuildAlgebraicIndexFromSnapshotSliceContext(
     const cooperative = ctx.repair_options.yield_check != null;
 
     while (true) {
-        const ScanState = struct {
-            alloc: Allocator,
-            index_manager: *index_manager_mod.IndexManager,
-            batch_size: usize,
-            documents: std.ArrayListUnmanaged(derived_types.DerivedDocument) = .empty,
-            resume_key: ?[]u8 = null,
-
-            pub fn deinit(state: *@This()) void {
-                for (state.documents.items) |doc| derived_types.deinitDerivedDocument(state.alloc, doc);
-                state.documents.deinit(state.alloc);
-                if (state.resume_key) |key| state.alloc.free(key);
-            }
-
-            fn scanEntry(scan_ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
-                const state: *@This() = @ptrCast(@alignCast(scan_ctx orelse return error.InvalidArgument));
-                const logical_key = (try internal_keys.decodeStoredDocumentRowKeyAlloc(state.alloc, key)) orelse
-                    return .@"continue";
-                errdefer state.alloc.free(logical_key);
-                const cleaned_value = try state.index_manager.materializeStoredValueAlloc(state.alloc, key, value);
-                errdefer state.alloc.free(cleaned_value);
-                try state.documents.append(state.alloc, .{
-                    .key = logical_key,
-                    .cleaned_value = cleaned_value,
-                });
-                if (state.documents.items.len < state.batch_size) return .@"continue";
-                state.resume_key = try state.alloc.dupe(u8, key);
-                return .stop;
-            }
-        };
-
-        var state = ScanState{
+        var state = AlgebraicRebuildPage{
             .alloc = ctx.alloc,
             .index_manager = ctx.index_manager,
             .batch_size = rebuild_batch_size,
@@ -87392,7 +87415,7 @@ fn rebuildAlgebraicIndexFromSnapshotSliceContext(
             upper,
             rebuildScanOptions(lower_exclusive, .primary),
             &state,
-            ScanState.scanEntry,
+            AlgebraicRebuildPage.scanEntry,
         );
         if (state.documents.items.len > 0) {
             try checkAsyncRepairCancelled(ctx);
