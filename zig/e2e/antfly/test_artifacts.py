@@ -3167,6 +3167,9 @@ def test_pdf_auto_ocr_only_renders_pages_without_usable_embedded_text_e2e(
     assert reader_stats["jpeg_requests"] == 0, reader_stats
 
 
+# The distributed case exercises the replicated chunk producer in
+# test_distributed_query_finalization instead of waiting for a PDF worker.
+@pytest.mark.usefixtures("_local_pdf_publication")
 @pytest.mark.parametrize("migrate", [False, True], ids=["fresh", "schema-rebuild"])
 def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
     stateful_api, migrate
@@ -3326,6 +3329,17 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
             h for h in canonical if literal in h["text"]
         ]
     assert members("MISSING") == []
+    # Filters qualify the parent. A matching parent must retain both pages
+    # on the same cursor, even when the literal hint also restricts members.
+    visible = {"equals": "two.pdf", "field": "filename"}
+    hidden = {"equals": "other.pdf", "field": "filename"}
+    assert members(predicate=visible) == canonical
+    assert members(predicate=hidden) == []
+    assert members("PAGE", visible) == members("PAGE")
+    assert members("PAGE", hidden) == []
+    assert (
+        members(predicate={"equals": canonical[0]["unit_id"], "field": "unit_id"}) == []
+    )
     assert members("PAGE", {"equals": "hidden", "field": "source_id"}) == []
     for predicate in [
         {"contains": "IRS", "field": "text"},
