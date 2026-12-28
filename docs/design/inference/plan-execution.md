@@ -8196,7 +8196,22 @@ page, 0.2% and 0.9% slower on the dense and 8,160-row pages, 0.05% on the
 16 Mpx page. Its device peak was 336 MiB and 1.3 GB higher because of the
 planned device arena; without the arena (the direct column) it is 79 and
 192 MiB above the block loop. b713e73384 takes the tower's plan out of the
-arena: its effect is not measured yet (the release build with it was still queued at the time of writing).
+arena. Measured after it (c2d07c74a9 tree with the LightOnOCR-3
+commits, same sweep, its own session under the GPU lock with a quiet GPU):
+
+| Page | Planned, no device arena | Device MiB, peak |
+|------|--------------------------|------------------|
+| 1,024 rows | 5,275.2 | 3,301 |
+| dense, 4,096 rows | 84,597.2 | 3,301 |
+| 8,160 rows | 51,160.0 | 5,206 |
+| 16,384 rows | 98,691.2 | 5,206 |
+
+The planned tower is now 0.4 to 1.2% faster than the block loop on every
+page. Its device peak is 24 MiB below the block loop's on the 1,024 and dense
+pages, and below vLLM's fair 4,454. On the full-size pages it is 219 MiB
+(4.4%) above the block loop's 4,987 and 25% above vLLM's fair 4,180. Not yet
+traced: the ops forward's live set on a chunked page (the direct forward
+showed the same 5,179).
 
 All four pages are behind vLLM, as on 2026-12-26 (1.09 and 1.27 times),
 and more at depth: the 16 Mpx page's 16,398-token context decodes 3,800
@@ -8217,7 +8232,14 @@ the finetune test binary matched no filter). It includes `LightOnOCR3
 Metal and CUDA pages encode up to the checkpoint's 16,384 merged tokens
 with a row-chunked MLP budget` (the CUDA cap is now 16,384) and `media
 residency Qwen3 VL positions and prompt Metal parity`.
-CUDA: the same filters plus `a plan segment's failed recording` were queued on glowworm and had not run at the time of writing.
+CUDA, Debug, glowworm (a14f475f45, the LightOnOCR-3 commits on c2d07c74a9):
+`zig build install-test-lightonocr3 -Dstrip=true -Dcuda=true`, then
+`lightonocr3-tests` under the GPU lock (filters LightOnOCR3, Qwen3-VL,
+media residency Qwen3 VL, plan compute, a plan segment, PlannedBatch, Qwen 3.5
+decode RoPE): 288 selected, 263 passed, 25 skipped (Metal-only and
+checkpoint tests), none failed. It includes `a plan segment's failed
+recording leaves decode graph capture on`, the 16,384-token cap test and 50
+`plan compute` tests.
 
 ### What is not done
 
