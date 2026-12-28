@@ -160,8 +160,11 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
     baseline, candidate = tmp_path / "baseline", tmp_path / "candidate"
     baseline.write_bytes(b"old")
     candidate.write_bytes(b"new")
-    for name in ("backup.afe", "fixture.json", "archive-key.json", "restore-key.json"):
+    for name in ("backup.afe", "archive-key.json", "restore-key.json"):
         (tmp_path / name).write_text("test")
+    info = {"rows": 8, "value_bytes": 4096, "without_text": True}
+    fixture = tmp_path / "fixture.json"
+    fixture.write_text(json.dumps(info))
 
     order = []
     observed = []
@@ -200,14 +203,15 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
                         "peak_through_import_bytes",
                         "peak_through_verification_bytes",
                         "peak_rss_bytes",
-                        "archive_restore_bytes_per_second",
                         "restored_file_bytes",
                     ),
                     len(order),
                 )
+                | info
                 | {
                     "verified_source_sha256": pins[-1],
                     "archive_bytes": 4,
+                    "archive_restore_bytes_per_second": 4 / len(order),
                     "integrity_verified": True,
                 }
             ),
@@ -299,6 +303,27 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
         str(p.resolve()) for p in (baseline, candidate, candidate, baseline)
     ]
     assert result["median"]["baseline"]["peak_rss_bytes"] == 2.5
+    assert result["fixture_sha256"] == hashlib.sha256(fixture.read_bytes()).hexdigest()
+    assert result["archive_bytes"] == 4
+    assert result["rows"] == 8 and result["raw_value_bytes_per_row"] == 4096
+    assert result["payload_encoding"] == "hex"
+    # Rates are medians of trial rates, not reciprocals of median times.
+    baseline_rates = result["median"]["baseline"]
+    assert baseline_rates["archive_restore_bytes_per_second"] == 2.5
+    assert baseline_rates["restore_rows_per_second"] == 5
+    assert baseline_rates["raw_value_restore_bytes_per_second"] == 5 * 4096
+    assert result["max_peak_rss_bytes"] == {
+        "baseline": {
+            "through_import": 4,
+            "through_close": 4,
+            "through_verification": 4,
+        },
+        "candidate": {
+            "through_import": 3,
+            "through_close": 3,
+            "through_verification": 3,
+        },
+    }
     for metrics in result["median"].values():
         assert metrics["restore_minor_faults"] == 2.5
         assert metrics["restore_major_faults"] == 2.5
@@ -1088,6 +1113,8 @@ def mixed_reader():
         "segments": [2],
         "graph_verify_seconds": 0.2,
         "peak_rss_bytes": 20,
+        "peak_through_search_bytes": 20,
+        "peak_through_verification_bytes": 20,
     }
     for name in ("search", "profiles_search", "terms_search"):
         result[name] = {
@@ -1138,12 +1165,58 @@ def test_mixed_measurement_requires_complete_independent_readers(cold, path, val
         mixed_index_metrics(info, report)
 
 
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("rows", 2.0),
+        ("value_bytes", 512),
+        ("restore_seconds", 0),
+        ("restore_seconds", float("inf")),
+        ("archive_restore_bytes_per_second", float("nan")),
+        ("archive_restore_bytes_per_second", 4095),
+        ("peak_through_import_bytes", 13),
+        ("peak_through_verification_bytes", None),
+        ("cold_reopen", {"integrity_verified": True, "peak_rss_bytes": 9}),
+    ],
+)
+def test_nonindexed_comparison_requires_matching_work_and_independent_peaks(
+    field, value
+):
+    from embedded_archive_restore import restore_trial_metrics
+
+    info = {"rows": 2, "value_bytes": 1024}
+    report = {
+        **info,
+        "archive_bytes": 8192,
+        "restore_seconds": 2,
+        "archive_restore_bytes_per_second": 4096,
+        "integrity_verified": True,
+        "peak_through_import_bytes": 10,
+        "peak_rss_bytes": 12,
+        "peak_through_verification_bytes": 40,
+        "cold_reopen": {
+            "integrity_verified": True,
+            "peak_through_verification_bytes": 8,
+            "peak_rss_bytes": 9,
+        },
+    }
+    assert restore_trial_metrics(info, report, cold_reopen=True) == {
+        "restore_rows_per_second": 1,
+        "raw_value_restore_bytes_per_second": 1024,
+        "cold_peak_rss_bytes": 9,
+    }
+    report[field] = value
+    with pytest.raises(ValueError):
+        restore_trial_metrics(info, report, cold_reopen=True)
+
+
 def test_paired_mixed_qualification_checks_all_trials(tmp_path, monkeypatch):
     import json
     import embedded_archive_restore as bench
 
     info = dict(
         rows=33,
+        value_bytes=256,
         graph=True,
         index_searches=8,
         vector_dimensions=128,
@@ -1191,8 +1264,6 @@ def test_paired_mixed_qualification_checks_all_trials(tmp_path, monkeypatch):
                 "publication_ns",
                 "publication_rss_change_bytes",
                 "publication_new_peak_bytes",
-                "peak_through_verification_bytes",
-                "archive_restore_bytes_per_second",
                 "restored_file_bytes",
             ),
             1,
@@ -1201,9 +1272,16 @@ def test_paired_mixed_qualification_checks_all_trials(tmp_path, monkeypatch):
             info,
             **mixed_reader(),
             archive_bytes=len("backup.afe"),
+            archive_restore_bytes_per_second=len("backup.afe"),
             cold_reopen=mixed_reader(),
         )
-        report["cold_reopen"]["graph_verify_seconds"] = value
+        report["peak_through_verification_bytes"] += 3 * value
+        report["cold_reopen"].update(
+            graph_verify_seconds=value,
+            peak_through_search_bytes=12,
+            peak_through_verification_bytes=14,
+            peak_rss_bytes=15 + 2 * value,
+        )
         if value == 8:
             report["cold_reopen"]["segments"] = [3]
         return report
@@ -1225,6 +1303,12 @@ def test_paired_mixed_qualification_checks_all_trials(tmp_path, monkeypatch):
         for position in (0, 4)
         for name in ("backup.afe", "baseline", "candidate")
     ]
+    assert result["payload_encoding"] == "base64"
+    maxima = result["max_peak_rss_bytes"]
+    assert maxima["baseline"]["through_verification"] == 32
+    assert maxima["candidate"]["through_verification"] == 29
+    assert maxima["baseline"]["cold_reopen"] == 23
+    assert maxima["candidate"]["cold_reopen"] == 21
     for values in result["median"].values():
         assert values["cold_graph_verify_seconds"] == 2.5
         assert values["restore_default_dense_self_hits"] == 7
@@ -1251,6 +1335,7 @@ def test_comparison_rejects_identical_generation_replacement(
         "restore-key.json",
     ):
         (tmp_path / filename).write_text(filename)
+    (tmp_path / "fixture.json").write_text('{"rows": 8, "value_bytes": 4096}')
 
     def replace(*args, **kwargs):
         replacement = tmp_path / "replacement"

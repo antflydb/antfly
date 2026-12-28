@@ -27,6 +27,11 @@ The candidate limits apply independently through close (--max-peak-rss-bytes),
 through the integrity walk (--max-verification-rss-bytes), and to the separate
 reader (--cold-reopen --max-cold-reopen-rss-bytes). These are high-water marks
 within each process. The harness checks them after the workers finish.
+
+Compare computes rates for each trial before taking medians. Raw values
+count the random input before hex or base64 encoding.
+max_peak_rss_bytes records the worst import, close, verification and optional
+independent reader peaks for each build. Do not sum these high-water marks.
 """
 
 import argparse
@@ -843,6 +848,7 @@ class RestoreInputs:
             path: file_generation(path.lstat())
             for path in (*self.files, *libraries.values())
         }
+        self.archive_bytes = self.generations[self.files[0]][2]
 
     def fingerprints(self):
         cache = {}
@@ -862,11 +868,7 @@ class RestoreInputs:
         if report is None:
             return
         size = report.get("archive_bytes")
-        if (
-            type(size) is not int
-            or size <= 0
-            or size != self.generations[self.files[0]][2]
-        ):
+        if type(size) is not int or size <= 0 or size != self.archive_bytes:
             raise ValueError("unexpected restore archive size")
         if report.get("integrity_verified") is not True or (
             cold_reopen
@@ -903,6 +905,40 @@ def measure_profile(root, destination, file_keyring, **options):
     }
 
 
+def restore_trial_metrics(info, report, *, cold_reopen):
+    """Use one pinned workload and restore-through-close timer for all rates."""
+    if any(
+        key not in report
+        or type(report[key]) is not type(value)
+        or report[key] != value
+        for key, value in info.items()
+    ):
+        raise ValueError("restore differs from prepared fixture")
+    seconds = report.get("restore_seconds")
+    rate = report.get("archive_restore_bytes_per_second")
+    if (
+        type(seconds) not in (int, float)
+        or not math.isfinite(seconds)
+        or seconds <= 0
+        or type(rate) not in (int, float)
+        or not math.isfinite(rate)
+        or rate != report["archive_bytes"] / seconds
+    ):
+        raise ValueError("invalid restore timing or inconsistent archive throughput")
+    raw_bytes = info["rows"] * info["value_bytes"]
+    metrics = {
+        "restore_rows_per_second": info["rows"] / seconds,
+        "raw_value_restore_bytes_per_second": raw_bytes / seconds,
+    }
+    indexed = bool(info.get("index_searches"))
+    verified_peak(report, indexed=indexed)
+    if cold_reopen:
+        metrics["cold_peak_rss_bytes"] = verified_peak(
+            report.get("cold_reopen", {}), cold=True, indexed=indexed
+        )
+    return metrics
+
+
 def compare(
     root,
     baseline,
@@ -932,8 +968,13 @@ def compare(
             raise ValueError("cannot compare pin overhead with both imports pinned")
         if source_sha256 != original[0]:
             raise ValueError("fixture differs from trusted archive digest")
+    info = json.loads((root / "fixture.json").read_text())
+    if not isinstance(info, dict) or any(
+        type(info.get(key)) is not int or info[key] <= 0
+        for key in ("rows", "value_bytes")
+    ):
+        raise ValueError("invalid restore fixture dimensions")
     if require_mixed_indexes:
-        info = json.loads((root / "fixture.json").read_text())
         if (
             not cold_reopen
             or not info.get("source_dense_recall")
@@ -959,7 +1000,13 @@ def compare(
             raise ValueError("mode comparison requires the same library build")
     elif digests["baseline"] == digests["candidate"]:
         raise ValueError("expected two distinct library builds")
-    mixed_keys = ()
+    peak_fields = {
+        "through_import": "peak_through_import_bytes",
+        "through_close": "peak_rss_bytes",
+        "through_verification": "peak_through_verification_bytes",
+    }
+    if cold_reopen:
+        peak_fields["cold_reopen"] = "cold_peak_rss_bytes"
     runs = {name: [] for name in libraries}
     order = []
     pair = ("candidate", "baseline") if candidate_first else ("baseline", "candidate")
@@ -979,10 +1026,10 @@ def compare(
                 else source_sha256,
             )
             inputs.check(report, cold_reopen)
+            metrics = restore_trial_metrics(info, report, cold_reopen=cold_reopen)
             if require_mixed_indexes:
-                metrics = mixed_index_metrics(info, report)
-                mixed_keys = metrics.keys()
-                report.update(metrics)
+                metrics.update(mixed_index_metrics(info, report))
+            report.update(metrics)
             runs[name].append(report)
     # Check metadata around every worker and stream the inputs only at the
     # suite boundaries. Rehashing a large archive before each trial warms it.
@@ -995,6 +1042,11 @@ def compare(
             if require_mixed_indexes
             else {}
         ),
+        "rows": info["rows"],
+        "raw_value_bytes_per_row": info["value_bytes"],
+        "payload_encoding": "base64" if info.get("index_searches") else "hex",
+        "fixture_sha256": original[1],
+        "archive_bytes": inputs.archive_bytes,
         "archive_sha256": original[0],
         "trusted_source_sha256": source_sha256,
         "comparison": (
@@ -1008,6 +1060,13 @@ def compare(
         ),
         "library_sha256": digests,
         "run_order": order,
+        "max_peak_rss_bytes": {
+            name: {
+                stage: max(row[key] for row in rows)
+                for stage, key in peak_fields.items()
+            }
+            for name, rows in runs.items()
+        },
         "median": {
             name: {
                 key: statistics.median(row[key] for row in rows)
@@ -1032,7 +1091,7 @@ def compare(
                     "peak_through_verification_bytes",
                     "archive_restore_bytes_per_second",
                     "restored_file_bytes",
-                    *mixed_keys,
+                    *metrics,
                 )
             }
             for name, rows in runs.items()
