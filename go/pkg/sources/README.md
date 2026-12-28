@@ -1062,6 +1062,14 @@ Catalog bindings advertise media document version 2; text consumers skip media
 bindings and continue accepting version-1 text. Older pre-hash media descriptors
 are revoked; resync to issue verified descriptors after upgrading.
 
+Resource transcription and extraction presets bind the native producer to
+`content.resource.version` and `content.resource.mime_type`. This lets a new
+search index reuse a published transcript or document when the source and
+recipe still match. Explicit extraction source mappings take precedence.
+A receipt without verifiable input identity can require reprocessing.
+To update an older saved recipe, preview the preset again and apply the
+new declaration. The mappings participate in the artifact name.
+
 ### Opting a text stream into indexed substring search
 
 Use `substring_index: true` in a processing preset, or set

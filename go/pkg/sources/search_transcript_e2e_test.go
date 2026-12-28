@@ -37,6 +37,12 @@ import (
 // Exercise the actual native transcription/unit publication path with a small
 // deterministic remote-provider fixture. No model download or relevance claim.
 func TestNativeTranscriptSearchEvidence(t *testing.T) {
+	t.Run("concurrent", func(t *testing.T) { testTranscriptEvidence(t, false) })
+	t.Run("late-consumer", func(t *testing.T) { testTranscriptEvidence(t, true) })
+}
+
+func testTranscriptEvidence(t *testing.T, lateConsumer bool) {
+	t.Helper()
 	endpoint := os.Getenv("ANTFLY_SOURCES_E2E_URL")
 	if endpoint == "" {
 		t.Skip("set ANTFLY_SOURCES_E2E_URL")
@@ -61,6 +67,7 @@ func TestNativeTranscriptSearchEvidence(t *testing.T) {
 		switch r.URL.Path {
 		case "/recording.wav":
 			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("ETag", "\"r1\"")
 			_, _ = w.Write(wav)
 		case "/v1/audio/transcriptions":
 			if _, err := io.Copy(io.Discard, r.Body); err != nil {
@@ -80,15 +87,33 @@ func TestNativeTranscriptSearchEvidence(t *testing.T) {
 	preview, err := PreviewProcessing(management.ProcessingPreset{Name: "speech", Kind: "transcription", SubstringIndex: true, ProducerConfig: map[string]any{"provider": "openai", "model": "whisper-1", "base_url": fixture.URL + "/v1"}})
 	require.NoError(t, err)
 	require.NoError(t, p.EnsureProcessingTable(ctx, table, &preview.Processing))
+	base := preview.Processing
 	chunkName := "speech_passages"
 	preview.Processing.Indexes = append(preview.Processing.Indexes, management.NativeIndexDeclaration{Name: "speech_passages_text", Config: map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": chunkName, "field": "text"}}, "enrichments": []any{map[string]any{"kind": "chunk", "name": chunkName, "source_artifact_name": preview.Stream.Artifact, "field": "text", "chunk_size": 16, "chunk_overlap": 8}}}})
-	require.NoError(t, ReconcileProcessing(ctx, p, table, &preview.Processing))
-	doc := map[string]any{"source_id": testSourceID, "doc_type": "source_item", "source": map[string]any{"uri": "local:///recording.wav", "path": "recording.wav", "revision": "r1"}, "content": map[string]any{"resource": map[string]any{"type": "source", "uri": fixture.URL + "/recording.wav", "version": "r1", "mime_type": "audio/wav"}}, "permissions": map[string]any{"public": true}, "metadata": map[string]any{}}
+	initial := &preview.Processing
+	if lateConsumer {
+		initial = &base
+	}
+	require.NoError(t, ReconcileProcessing(ctx, p, table, initial))
+	doc := map[string]any{"source_id": testSourceID, "doc_type": "source_item", "source": map[string]any{"uri": "local:///recording.wav", "path": "recording.wav", "revision": "r1"}, "content": map[string]any{"resource": map[string]any{"type": "source", "uri": fixture.URL + "/recording.wav", "version": "\"r1\"", "version_kind": "strong_etag", "length": len(wav), "mime_type": "audio/wav"}}, "permissions": map[string]any{"public": true}, "metadata": map[string]any{}}
 	_, err = p.call(ctx, "POST", tablePath(table)+"/batch", map[string]any{"inserts": map[string]any{"recording": doc}, "sync_level": "write"})
 	require.NoError(t, err)
 	passages := SearchStream{Name: "passages", Artifact: chunkName, Field: "text", LocationField: "provenance", Boundary: "unit", Retrieval: &RetrievalBindings{FullText: &management.FullTextRetrieval{Index: "speech_passages_text"}}}
 	until := time.Now().Add(2 * time.Minute).Unix()
 	binding := Binding{ID: testSourceID, Table: table, SearchVersion: 2, Fields: CanonicalDocumentFields(), Streams: []SearchStream{preview.Stream, passages}, Filter: SourceFilter(testSourceID), Status: "searchable", ValidUntil: &until}
+	if lateConsumer {
+		// Force a second, receipt-only reconciliation after publication. This
+		// also occurs when ordinary index construction races the first batch.
+		primary := binding
+		primary.Streams = primary.Streams[:1]
+		require.EventuallyWithT(t, func(attempt *assert.CollectT) {
+			raw, err := p.Search(ctx, primary, SearchRequest{Stream: "speech", Mode: "full_text", Text: "launch"})
+			require.NoError(attempt, err)
+			assert.Contains(attempt, string(raw), "launch at dawn")
+		}, 60*time.Second, 100*time.Millisecond)
+		require.Equal(t, int32(1), transcriptions.Load())
+		require.NoError(t, ReconcileProcessing(ctx, p, table, &preview.Processing))
+	}
 	require.EventuallyWithT(t, func(attempt *assert.CollectT) {
 		observed := ObserveSearch(ctx, p, binding)
 		assert.Len(attempt, observed.Streams, len(binding.Streams))
@@ -146,7 +171,7 @@ func TestNativeTranscriptSearchEvidence(t *testing.T) {
 	require.Len(t, result.Responses[0].Hits.Hits, 1)
 	require.Contains(t, result.Responses[0].Hits.Hits[0].Source["text"], "launch")
 
-	require.GreaterOrEqual(t, transcriptions.Load(), int32(1))
+	require.Equal(t, int32(1), transcriptions.Load(), "all consumers must share the immutable recording")
 	// Reconciliation observes the existing recipe; it must not invoke STT again.
 	before := transcriptions.Load()
 	require.NoError(t, ReconcileProcessing(ctx, p, table, &preview.Processing))

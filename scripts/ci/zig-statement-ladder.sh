@@ -290,6 +290,7 @@ for required in \
     "execution separates queue and disjoint page costs across repair yields" \
     "statement repair admits ranked captures during drain and teardown and yields before publication" \
     "statement repair retries missing worker after interrupted pointer activation" \
+    "statement repair scoped receipt replay requires the same pinned resource version" \
     "statement repair split drains foreground enrichment before consumers" \
     "statement repair split drains workers before apply and resumes after an overtaking write" \
     "statement repair manual barriers require a durable checkpoint after a sealed generation swap" \
