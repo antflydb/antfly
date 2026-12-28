@@ -209708,6 +209708,73 @@ test "highlight deferred unit expansion keeps private parent out of evidence" {
     try std.testing.expectEqualStrings("alpha bird", chunks[0].highlights[0].fragments[0].text);
 }
 
+test "time series pinned pending ordered row recovers its assignment after a lost apply acknowledgment" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("ordered-row-lost-ack");
+    defer tmp.cleanup();
+    const options: OpenOptions = .{
+        .ttl_cleanup = .{ .enabled = false },
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .executor = .{ .backend = .manual },
+        .start_independent_maintenance = false,
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+    };
+    var db = try DB.open(a, tmp.path(), options);
+    var opened = true;
+    defer if (opened) db.close();
+    const owner = apply_receipts.visibility.Owner{ .lineage = @splat(1), .incarnation = db.statementBinding().domain().? };
+    const active = db.core.byteRange();
+    const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end);
+    const T = @import("../statement_timeline.zig").Time;
+    const baseline = T.tick(7);
+    _ = try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, baseline, bounds);
+    const receipt = types.OrderedApplyReceipt{ .term = 1, .index = 2 };
+    const mutation = types.BatchRequest{
+        .timestamp_ns = 7,
+        .writes = &.{.{ .key = "row", .value = "{\"value\":7}" }},
+        .sync_level = .write,
+    };
+    const clock = apply_receipts.visibility.RowClock{ .lineage = owner.lineage, .physical = 7 };
+    const hooks = @import("mutation_commit.zig");
+    const Fault = struct {
+        fn fail(_: *anyopaque) !void {
+            return error.NoSpaceLeft;
+        }
+    };
+    var context: u8 = 0;
+    hooks.test_before_primary_commit = .{ .ptr = &context, .run = Fault.fail };
+    defer hooks.test_before_primary_commit = null;
+    try std.testing.expectError(error.NoSpaceLeft, db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true));
+    try std.testing.expect(hooks.test_before_primary_commit == null);
+    try std.testing.expect((try db.get(a, "row")) == null);
+    const unchanged = (try db.probeMountedTimeline(owner.lineage, bounds)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(baseline, unchanged.progress.last);
+    try std.testing.expectEqual(1, unchanged.progress.position.index);
+
+    hooks.test_fail_after_primary_commit = error.InjectedPostCommitFailure;
+    defer hooks.test_fail_after_primary_commit = null;
+    try std.testing.expectError(error.InjectedPostCommitFailure, db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true));
+    try std.testing.expect(hooks.test_fail_after_primary_commit == null);
+    const durable = (try db.probeMountedTimeline(owner.lineage, bounds)) orelse return error.TestUnexpectedResult;
+    const assigned = try baseline.next();
+    try std.testing.expectEqual(assigned, durable.progress.last);
+    try std.testing.expectEqual(assigned, durable.progress.closed);
+    try std.testing.expectEqual(receipt.index, durable.progress.position.index);
+    // A replacement owner relies on durable progress without the failed
+    // caller's scheduler hint. Redelivery cannot announce a new assignment.
+    db.close();
+    opened = false;
+    db = try DB.open(a, tmp.path(), options);
+    opened = true;
+    const row = (try db.get(a, "row")) orelse return error.TestUnexpectedResult;
+    defer a.free(row);
+    try std.testing.expectEqualStrings(mutation.writes[0].value, row);
+    try std.testing.expect(try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true) == null);
+    const recovered = (try db.probeMountedTimeline(owner.lineage, bounds)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualDeep(durable.progress, recovered.progress);
+}
+
 test "time series pinned pending ordered rows preserve replay until the full index barrier" {
     try checkOrderedTemporalBarrier(false);
 }
