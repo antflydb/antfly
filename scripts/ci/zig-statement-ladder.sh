@@ -331,9 +331,9 @@ for required in \
     "statement protocol preflight shares one authoritative route per roster" \
     "recovery rejects busy driver before catalog discovery" \
     "ordered worker drains overlapping readers without blocking driver" \
-    "lsm writers finish bulk mode once" \
-    "lsm publication keeps candidate charged" \
-    "keeps derived release at the coordinator" \
+    "lsm writers finish bulk mode once when deferred work fails after publication" \
+    "lsm publication keeps candidate charged through pinned snapshot retirement" \
+    "keeps derived release at the coordinator through graph rebinding" \
     "ordered late publication contention preserves the staged batch before WAL" \
     "docstore statement timeline current primary verifies receipt once and rejects a stale cut" \
     "docstore statement timeline skips retired votes and rejects a missing head" \

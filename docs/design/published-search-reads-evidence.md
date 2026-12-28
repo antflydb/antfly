@@ -9,6 +9,32 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- The 2116 replicated cluster tests passed owner replacement, restore
+  isolation, catalog activation, both `hourly_pinned_ranked_join`
+  variants, revocation and displaced delivery. Graph tests remained
+  placement dependent. `2116graph26p2` rejected inclusion, exclusion,
+  both together, and the same clauses without projection or profiling.
+  Plain text and a two-ID filter returned 200 on the same seed. All
+  eight failures recorded `blocking_field=derived_release` at pin.
+  The local owner saw a borrowed HTTP callback absent from the wire.
+  `17a74bc28f` keeps it on the coordinator, with the authorization
+  filter and policy version on both owner requests. Repeat from every
+  node. Do not infer a production cause from this local reproduction.
+- The last embedded component in 2116 passed 154 of 155 checks without
+  leaks. Three isolated repeats of the parent-manifest test returned
+  `IndexRebuilding`. Background workers are disabled in this fixture.
+  `f34040ed18` requires indexed completion on the final write, verifies
+  the durable cursor crossed the suffix and retains the pre-reopen
+  journal and pinned-reader assertions. This test change needs a rerun.
+- In the 2116 backfill trace, 50 manifest estimates consumed 1.58 s
+  in total with a maximum of 181 ms. `029b3b579e` estimates the private
+  overlay before late writer admission. A refusal can retain the size
+  bound until mutation. Debt admission and WAL publication still use
+  live backend state. `05494b93d4` separates candidate costs in traces,
+  preserves the memory charge during root exchange and closes failed
+  bulk writers without releasing a second writer's mode. Measure
+  actual effects under matched load.
+
 - Integration through `23f5333abc` introduces a pinned rebuild page
   and an `index_repair` span. The page uses the source transaction for
   postimages and ordinal lookup and the destination transaction for
