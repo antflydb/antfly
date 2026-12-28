@@ -15,6 +15,8 @@
 
 """Authenticate physical index files on stopped encrypted replicas."""
 
+import hashlib
+import shutil
 from pathlib import Path
 
 import pytest
@@ -308,22 +310,8 @@ def test_cleared_field_requires_empty_forward_and_reverse_probes():
         edge.documents()
 
 
-@pytest.mark.parametrize(
-    "field,other",
-    [
-        ("aes256_gcm_records", True),
-        ("aes256_gcm_records", -1),
-        ("lane", "change_journal"),
-        ("segment", 3),
-        ("kind", "text_segment"),
-        ("artifact_id", 5),
-        ("lsm_scope", "graph_reverse"),
-        ("format", "directory_index_control"),
-    ],
-)
-def test_index_lsm_matches_receipt_to_physical_file(
-    tmp_path, monkeypatch, field, other, probe_args
-):
+@pytest.fixture
+def sparse_probe(tmp_path, monkeypatch):
     store = tmp_path / "retained/indexes/terms"
     (store / "wal").mkdir(parents=True)
     (store / "runs").mkdir()
@@ -364,6 +352,26 @@ def test_index_lsm_matches_receipt_to_physical_file(
         return reports[command]
 
     monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
+    return store, reports, verify
+
+
+@pytest.mark.parametrize(
+    "field,other",
+    [
+        ("aes256_gcm_records", True),
+        ("aes256_gcm_records", -1),
+        ("lane", "change_journal"),
+        ("segment", 3),
+        ("kind", "text_segment"),
+        ("artifact_id", 5),
+        ("lsm_scope", "graph_reverse"),
+        ("format", "directory_index_control"),
+    ],
+)
+def test_index_lsm_matches_receipt_to_physical_file(
+    sparse_probe, field, other, probe_args
+):
+    _, reports, _ = sparse_probe
     args = (*probe_args, "terms", "sparse")
     encrypted_indexes.verify_index_lsm(*args)
     for receipt in reports.values():
@@ -371,6 +379,73 @@ def test_index_lsm_matches_receipt_to_physical_file(
             receipt[field] = other
     with pytest.raises(ValueError):
         encrypted_indexes.verify_index_lsm(*args)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "wrong_pointer",
+        "wrong_generation",
+        "missing_generation",
+        "wrong_kind",
+        "wrong_format",
+        "unprotected_payload",
+        "missing_active_payload",
+        "missing_pointer",
+    ],
+)
+def test_index_lsm_follows_authenticated_active_generation(
+    tmp_path, monkeypatch, probe_args, sparse_probe, fault
+):
+    retained, _, verify = sparse_probe
+    canonical = tmp_path / "indexes/terms"
+    (canonical / "wal").mkdir(parents=True)
+    (canonical / "runs").mkdir()
+    active = tmp_path / ".repair-shadow-5/indexes/terms"
+    # An unrelated, completely authenticated retained store must never
+    # supply missing evidence for the selected generation.
+    shutil.copytree(retained, active)
+    pointer = canonical / encrypted_indexes.ROOT_POINTER
+    generation = active / encrypted_indexes.GENERATION
+    if fault != "missing_pointer":
+        pointer.touch()
+    if fault != "missing_generation":
+        generation.touch()
+    if fault == "unprotected_payload":
+        (canonical / "wal/00000000000000000001.log").write_bytes(b"data")
+    if fault == "missing_active_payload":
+        (active / "runs/0004.tbl").unlink()
+    verified = set()
+
+    def verify_with_controls(binary, primary, owner, ring, name, command, path, *args):
+        if path not in (pointer, generation):
+            return verify(binary, primary, owner, ring, name, command, path, *args)
+        kind = "active_index_root" if path == pointer else "index_generation"
+        assert command == "index-artifact" and args == (kind, "0", "terms")
+        verified.add(path)
+        digest = hashlib.sha256(b".repair-shadow-5/indexes/terms").hexdigest()
+        if (fault == "wrong_pointer" and path == pointer) or (
+            fault == "wrong_generation" and path == generation
+        ):
+            digest = "f" * 64
+        return {
+            "format": "directory_index_artifact",
+            "kind": "lsm_run" if fault == "wrong_kind" else kind,
+            "artifact_id": 0,
+            "native_v2": fault == "wrong_format",
+            "target_sha256": digest,
+            "index_cipher": "aes256-gcm",
+        }
+
+    monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify_with_controls)
+    args = (*probe_args, "terms", "sparse")
+    if fault is None:
+        encrypted_indexes.verify_index_lsm(*args)
+        assert verified == {pointer, generation}
+    else:
+        with pytest.raises(ValueError):
+            encrypted_indexes.verify_index_lsm(*args)
 
 
 @pytest.mark.parametrize(
