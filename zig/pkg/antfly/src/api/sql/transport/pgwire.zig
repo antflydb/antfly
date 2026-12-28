@@ -4001,6 +4001,30 @@ fn resolvePublicationMembers(
     return members;
 }
 
+// A later session or encoding failure can already have installed a wire
+// diagnostic. Override any retry hint after a write receipt, retaining the
+// original reconciliation identity and connection state.
+fn markManagedCompletionLost(diagnostic: *wire.Diagnostic, tracked: bool) void {
+    diagnostic.set("40003", if (tracked)
+        "Managed write completion was lost. Observe the original ticket."
+    else
+        "Managed write completion was lost. Do not replay this statement.", diagnostic.transaction_id, false);
+}
+
+test "managed write recovery requires read-specific retry evidence on the wire after a receipt" {
+    const id: [32]u8 = @splat('1');
+    for ([_]bool{ false, true }) |tracked| {
+        var diagnostic: wire.Diagnostic = .{ .transaction_status = .idle };
+        diagnostic.set("53300", "statement read unavailable", id, true);
+        markManagedCompletionLost(&diagnostic, tracked);
+        try std.testing.expectEqualStrings("40003", &diagnostic.code.?);
+        try std.testing.expectEqual(@as(?bool, false), diagnostic.retryable);
+        try std.testing.expectEqual(@as(?[32]u8, id), diagnostic.transaction_id);
+        try std.testing.expectEqual(wire.TransactionStatus.idle, diagnostic.transaction_status.?);
+        try std.testing.expectEqual(tracked, std.mem.indexOf(u8, diagnostic.message[0..diagnostic.message_len], "ticket") != null);
+    }
+}
+
 const Job = struct {
     var receipt_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
     adapter: *Adapter,
@@ -4169,17 +4193,22 @@ const Job = struct {
         }
         const managed_write = try @import("../../../pgwire/session_commands.zig").managedWrite(self.alloc, self.request.statement);
         self.runStatement(managed_write) catch |err| {
+            const mapped = @import("../execution/managed_relation.zig").commandError(err, .{
+                .tracked = managed_write != null,
+                .applied = self.managed_write_applied,
+            });
+            if (self.managed_write_applied) {
+                if (self.request.diagnostics) |diagnostic| markManagedCompletionLost(diagnostic, managed_write != null);
+            }
             if (managed_write) |request| {
-                const mapped = @import("../execution/managed_relation.zig").trackedCommandError(err, self.managed_write_applied);
                 // Report the failing boundary without logging statement text,
                 // credentials, parameters or a replayable ticket.
                 if ((mapped == error.InvalidSqlBackendResponse or mapped == error.SqlStatementReadUnavailable or mapped == error.SqlCommandAdmissionUnavailable or
                     mapped == error.SqlMutationOutcomeUnknown or mapped == error.SqlWriteCapacityUnavailable or mapped == error.SqlConnectionChanged) and
                     receipt_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
                     std.log.warn("managed SQL {s} action={s} stage={s} err={s}", .{ if (mapped == error.InvalidSqlBackendResponse) "failed" else "deferred", @tagName(request.action), @tagName(self.managed_stage), @errorName(err) });
-                return mapped;
             }
-            return err;
+            return mapped;
         };
     }
 

@@ -11729,8 +11729,11 @@ pub const AntflyApiHandler = struct {
             // A tenant SELECT is fully buffered until the final grant and
             // policy reads succeed. Losing a leader anywhere in that window
             // can safely restart the entire read. Never reclassify a write.
-            const err = if (job.managed_write != null)
-                @import("sql/execution/managed_relation.zig").trackedCommandError(failure, job.adapter.managed_operation_affected != null)
+            const err = if (job.managed_write != null or job.adapter.managed_operation_affected != null)
+                @import("sql/execution/managed_relation.zig").commandError(failure, .{
+                    .tracked = job.managed_write != null,
+                    .applied = job.adapter.managed_operation_affected != null,
+                })
             else if (tenant_lease != null and job.execution_entered and !job.is_write)
                 sql_execution.statementReadAdmissionError(job.adapter.context, failure)
             else

@@ -54,7 +54,7 @@ from conftest import (
 )
 from e2e_scheduler import e2e_resource
 from encrypted_volumes import record_volume_evidence
-from helpers import wait_until
+from helpers import retryable_precommit_read, wait_until
 from recovery_files import assert_no_cleartext, assert_same_contents, file_sha256
 from test_backup_restore import (
     BACKUP_CONNECTION,
@@ -1176,6 +1176,87 @@ def test_managed_fixture_publication_preserves_private_config(tmp_path):
         "active",
         "next",
     ]
+
+
+def _prepared_managed_point(connection, statement, params):
+    """Repeat ordinary DML only if pgwire proves it refused a precommit read."""
+    psycopg = pytest.importorskip("psycopg")
+    deadline = time.monotonic() + 20
+    for attempt in range(3):
+        try:
+            return connection.execute(statement, params, prepare=True)
+        except psycopg.errors.TooManyConnections as error:
+            delay = 0.25 * (attempt + 1)
+            try:
+                detail = json.loads(error.diag.message_detail or "{}")
+            except ValueError:
+                detail = None
+            if (
+                attempt == 2
+                or not connection.autocommit
+                or connection.info.transaction_status
+                != psycopg.pq.TransactionStatus.IDLE
+                or detail != {"retryable": True}
+                or not retryable_precommit_read(
+                    {
+                        **detail,
+                        "code": error.sqlstate,
+                        "message": error.diag.message_primary,
+                        "transaction_status": "idle",
+                    }
+                )
+                or time.monotonic() + delay >= deadline
+            ):
+                raise
+            time.sleep(delay)
+
+
+def test_prepared_managed_point_preserves_uncertain_outcomes(monkeypatch):
+    psycopg = pytest.importorskip("psycopg")
+    monkeypatch.setattr(time, "sleep", Mock())
+    sql = "DELETE FROM enrolled_records WHERE _id = %s"
+    params = ("pgwire-visit",)
+    message = "A consistent SQL statement read is temporarily unavailable."
+
+    class Refused(psycopg.errors.TooManyConnections):
+        def __init__(self, primary=message, detail='{"retryable":true}'):
+            super().__init__()
+            self._diagnostic = Mock(message_primary=primary, message_detail=detail)
+
+        @property
+        def diag(self):
+            return self._diagnostic
+
+    conn = Mock(autocommit=True)
+    conn.info.transaction_status = psycopg.pq.TransactionStatus.IDLE
+    result = Mock(statusmessage="DELETE 1")
+    conn.execute.side_effect = [Refused(), result]
+    assert _prepared_managed_point(conn, sql, params) is result
+    assert conn.execute.call_args_list == [call(sql, params, prepare=True)] * 2
+    for error in (
+        Refused("SQL execution capacity is temporarily exhausted."),
+        Refused(detail='{"retryable":true,"transaction_id":"pending"}'),
+        Refused(detail='{"retryable":false}'),
+        Refused(detail="truncated"),
+        psycopg.errors.StatementCompletionUnknown(),
+        psycopg.errors.QueryCanceled(),
+        psycopg.OperationalError(),
+    ):
+        conn.execute.reset_mock()
+        conn.execute.side_effect = [error, result]
+        with pytest.raises(type(error)):
+            _prepared_managed_point(conn, sql, params)
+        conn.execute.assert_called_once()
+    conn.execute.reset_mock()
+    conn.execute.side_effect = Refused()
+    with pytest.raises(Refused):
+        _prepared_managed_point(conn, sql, params)
+    assert conn.execute.call_count == 3
+    conn.execute.reset_mock()
+    conn.info.transaction_status = psycopg.pq.TransactionStatus.INTRANS
+    with pytest.raises(Refused):
+        _prepared_managed_point(conn, sql, params)
+    conn.execute.assert_called_once()
 
 
 def _managed_read_refusal(error):
@@ -5671,8 +5752,8 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 verify_pgwire_retry()
 
             assert (
-                writer_conn.execute(
-                    pg_update, (12, "pgwire-visit"), prepare=True
+                _prepared_managed_point(
+                    writer_conn, pg_update, (12, "pgwire-visit")
                 ).statusmessage
                 == "UPDATE 1"
             )
@@ -5682,10 +5763,10 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             assert select(reader_conn, pg_readback).fetchall() == [(12, notes)]
             replacement = notes + b"\xfe"
             assert (
-                writer_conn.execute(
+                _prepared_managed_point(
+                    writer_conn,
                     "UPDATE enrolled_records SET notes = %s WHERE _id = %s",
                     (replacement, "pgwire-visit"),
-                    prepare=True,
                 ).statusmessage
                 == "UPDATE 1"
             )
@@ -5694,14 +5775,14 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 select(writer_conn, pg_readback)
             pg_delete = "DELETE FROM enrolled_records WHERE _id = %s"
             assert (
-                writer_conn.execute(
-                    pg_delete, ("pgwire-visit",), prepare=True
+                _prepared_managed_point(
+                    writer_conn, pg_delete, ("pgwire-visit",)
                 ).statusmessage
                 == "DELETE 1"
             )
             assert (
-                writer_conn.execute(
-                    pg_delete, ("pgwire-visit",), prepare=True
+                _prepared_managed_point(
+                    writer_conn, pg_delete, ("pgwire-visit",)
                 ).statusmessage
                 == "DELETE 0"
             )

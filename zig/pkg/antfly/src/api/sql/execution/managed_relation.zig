@@ -684,14 +684,12 @@ pub fn receiptReadError(err: anyerror) anyerror {
     return local.sql_errors.catalogReadError(err);
 }
 
-/// A tracked EXECUTE also reads the catalog, checks its ticket and may
-/// fetch a preimage before proposing anything. The point client turns any
-/// unconfirmed delivery into ManagedWriteOutcomeUnknown. A positive receipt
-/// (including zero affected rows) can also precede a later session or
-/// encoding failure. Neither path may advertise safe statement replay.
-pub fn trackedCommandError(err: anyerror, applied: bool) anyerror {
-    if (applied or err == error.ManagedWriteOutcomeUnknown) return error.SqlMutationOutcomeUnknown;
-    return receiptReadError(err);
+/// The point client distinguishes a failed preimage read from uncertain
+/// delivery. For both ordinary DML and ticketed commands, even a no-match
+/// receipt can precede a later session or result encoding failure.
+pub fn commandError(err: anyerror, state: struct { tracked: bool, applied: bool }) anyerror {
+    if (state.applied or err == error.ManagedWriteOutcomeUnknown) return error.SqlMutationOutcomeUnknown;
+    return if (state.tracked) receiptReadError(err) else err;
 }
 
 test "managed write recovery requires read-specific retry evidence" {
@@ -699,11 +697,15 @@ test "managed write recovery requires read-specific retry evidence" {
         const diagnostic = local.sql_errors.describe(receiptReadError(err));
         try std.testing.expectEqualStrings("53300", diagnostic.code);
         try std.testing.expectEqual(@as(?bool, true), diagnostic.retryable);
-        try std.testing.expectEqual(error.SqlStatementReadUnavailable, trackedCommandError(err, false));
-        try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, trackedCommandError(err, true));
+        try std.testing.expectEqual(error.SqlStatementReadUnavailable, commandError(err, .{ .tracked = true, .applied = false }));
+        try std.testing.expectEqual(err, commandError(err, .{ .tracked = false, .applied = false }));
+        for ([_]bool{ false, true }) |tracked|
+            try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, commandError(err, .{ .tracked = tracked, .applied = true }));
     }
+    try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, commandError(error.SqlStatementReadUnavailable, .{ .tracked = false, .applied = true }));
+    try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, commandError(error.ManagedWriteOutcomeUnknown, .{ .tracked = false, .applied = false }));
     for ([_]anyerror{ error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown, error.ManagedWriteOutcomeUnknown, error.SqlMutationOutcomeUnknown }) |err| {
-        const diagnostic = local.sql_errors.describe(trackedCommandError(err, false));
+        const diagnostic = local.sql_errors.describe(commandError(err, .{ .tracked = true, .applied = false }));
         try std.testing.expectEqualStrings("40003", diagnostic.code);
         try std.testing.expectEqual(@as(?bool, false), diagnostic.retryable);
     }
