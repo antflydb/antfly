@@ -2661,6 +2661,23 @@ pub const IndexSnapshot = struct {
             }
             try self.target.add(doc, ordinal);
         }
+
+        // Read keys and build candidates without the deletion lock. Subtract
+        // the whole segment's current mask at one cut, including on cache hits.
+        fn publishMembers(self: LiveGraphFrontier, local: *roaring.RoaringBitmap) !void {
+            if (local.isEmpty()) return;
+            {
+                try self.shared.lockDeletionSharedWithControl(self.control);
+                defer self.shared.unlockDeletionShared();
+                if (self.shared.deleted) |*mask| local.andNotWith(mask);
+            }
+            if (local.isEmpty()) return;
+            try self.control.check();
+            if (self.offset == 0) return self.target.bitmap.orWith(local);
+            var shifted = try local.addOffset(self.offset);
+            defer shifted.deinit();
+            try self.target.bitmap.orWith(&shifted);
+        }
     };
 
     fn seekGraphSegmentFrontier(
@@ -2748,10 +2765,34 @@ pub const IndexSnapshot = struct {
         return try self.collectKeyDocNumsAlloc(alloc, frontier, control, true, null);
     }
 
+    const KeyMembership = struct {
+        keys: std.StringHashMapUnmanaged(void),
+        result_alloc: Allocator,
+    };
+
+    /// Document filters need membership only. A single parent can match
+    /// millions of members, so never materialize a doc-to-ordinal hash table.
+    /// Only the resulting bitmap lives beyond the lookup.
+    pub fn storedKeyMembershipAlloc(
+        self: *const IndexSnapshot,
+        result_alloc: Allocator,
+        scratch: Allocator,
+        keys: std.StringHashMapUnmanaged(void),
+        control: query_mod.ExecutionControl,
+        match_parent: bool,
+    ) !roaring.RoaringBitmap {
+        const input = KeyMembership{ .keys = keys, .result_alloc = result_alloc };
+        var docs = try self.collectKeyDocNumsAlloc(scratch, input, control, match_parent, null);
+        defer docs.ordinals.deinit(docs.alloc);
+        return docs.bitmap;
+    }
+
     fn storedProjectionKey(alloc: Allocator, key: []const u8, match_parent: bool) ![]const u8 {
         const internal_keys = @import("storage/internal_keys.zig");
         if (match_parent and (internal_keys.isChunkArtifactRecordKey(key) or internal_keys.isAssetArtifactKey(key) or internal_keys.isDocumentUnitArtifactRecordKey(key))) {
-            return (try internal_keys.decodeDocumentComponentAlloc(alloc, key)) orelse error.InvalidSegment;
+            const end = internal_keys.findComponentTerminator(key, 1) orelse return error.InvalidSegment;
+            const body = key[1..end];
+            return try internal_keys.decodeBodyView(body) orelse try internal_keys.decodeBodyAlloc(alloc, body);
         }
         return key;
     }
@@ -2923,9 +2964,14 @@ pub const IndexSnapshot = struct {
         return directory;
     }
 
-    fn collectKeyDocNumsAlloc(self: *const IndexSnapshot, alloc: Allocator, frontier: std.AutoHashMapUnmanaged(u32, []const u8), control: query_mod.ExecutionControl, match_parent: bool, sort_projection: ?*SortOrdinalBatchProjection) !GraphFrontierDocs {
-        const prefer_directory = sort_projection != null;
-        var docs = GraphFrontierDocs.init(alloc);
+    fn collectKeyDocNumsAlloc(self: *const IndexSnapshot, alloc: Allocator, input: anytype, control: query_mod.ExecutionControl, match_parent: bool, sort_projection: ?*SortOrdinalBatchProjection) !GraphFrontierDocs {
+        // Graph/sort lookups retain the caller's ordinal for each key.
+        // Membership already owns a deduplicated key set for both directory
+        // probes and scan fallback. No secondary maps in that specialization.
+        const membership = @TypeOf(input) == KeyMembership;
+        const frontier = if (membership) input.keys else input;
+        const prefer_directory = !membership and sort_projection != null;
+        var docs = GraphFrontierDocs.init(if (membership) input.result_alloc else alloc);
         errdefer docs.deinit();
         if (frontier.count() == 0) return docs;
         var newest_by_key: std.AutoHashMapUnmanaged(u32, u32) = .empty;
@@ -2950,7 +2996,7 @@ pub const IndexSnapshot = struct {
                 .control = control,
                 .newest_by_key = if (prefer_directory) &newest_by_key else null,
             };
-            if (sort_projection) |projection| {
+            if (!membership) if (sort_projection) |projection| {
                 if (!projection.spill_disabled) {
                     if (projection.key_ranges[index]) |range| {
                         if (sorted_keys == null) sorted_keys = try SortOrdinalBatchProjection.sortWantedKeys(alloc, frontier);
@@ -2961,7 +3007,9 @@ pub const IndexSnapshot = struct {
                         }
                     }
                 }
-            }
+            };
+            var local = roaring.RoaringBitmap.init(alloc);
+            defer local.deinit();
             if (prefer_directory or frontier.count() *| 8 < segment.reader.doc_count) {
                 const cached = self.storedKeyDirectory(lease.entry, &scratch, match_parent, control, sort_projection) catch |err| switch (err) {
                     error.QueryCandidateBudgetExceeded => null,
@@ -2972,7 +3020,7 @@ pub const IndexSnapshot = struct {
                     var wanted = frontier.iterator();
                     while (wanted.next()) |entry| {
                         try control.check();
-                        const key = entry.value_ptr.*;
+                        const key = if (membership) entry.key_ptr.* else entry.value_ptr.*;
                         const hash = std.hash.Wyhash.hash(0, key);
                         var low: usize = 0;
                         var high = directory.entries.len;
@@ -2986,20 +3034,22 @@ pub const IndexSnapshot = struct {
                             scratch.reset();
                             const stored = (try lease.entry.reader.storedIdScoped(scratch.allocator(), candidate.doc)) orelse continue;
                             const projected = try storedProjectionKey(scratch.allocator(), stored, match_parent);
-                            if (std.mem.eql(u8, key, projected)) try live.add(offset + candidate.doc, entry.key_ptr.*);
+                            if (!std.mem.eql(u8, key, projected)) continue;
+                            if (membership) try local.add(candidate.doc) else try live.add(offset + candidate.doc, entry.key_ptr.*);
                         }
                     }
+                    if (membership) try live.publishMembers(&local);
                     continue;
                 }
             }
-            if (keys.count() == 0) {
+            if (!membership and keys.count() == 0) {
                 var wanted = frontier.iterator();
                 while (wanted.next()) |entry| {
                     try control.check();
                     try keys.put(alloc, entry.value_ptr.*, entry.key_ptr.*);
                 }
             }
-            if (sort_projection) |projection| {
+            if (!membership) if (sort_projection) |projection| {
                 if (!projection.spill_disabled and segment.reader.doc_count > projection.remaining_scan_rows) {
                     if (projection.buildKeySpill(alloc, self, lease.entry, offset, control)) |range| {
                         projection.key_ranges[index] = range;
@@ -3014,11 +3064,11 @@ pub const IndexSnapshot = struct {
                     }
                 }
                 if (!projection.spill_disabled) try projection.chargeScan(segment.reader.doc_count);
-            }
+            };
             for (0..segment.reader.doc_count) |i| {
                 if (i % 256 == 0) try control.check();
                 const doc: u32 = @intCast(i);
-                {
+                if (!membership) {
                     try lease.entry.shared.lockDeletionSharedWithControl(control);
                     defer lease.entry.shared.unlockDeletionShared();
                     if (lease.entry.shared.deleted) |deleted| if (deleted.contains(doc)) continue;
@@ -3026,8 +3076,11 @@ pub const IndexSnapshot = struct {
                 scratch.reset();
                 const key = (try lease.entry.reader.storedIdScoped(scratch.allocator(), doc)) orelse continue;
                 const projected = try storedProjectionKey(scratch.allocator(), key, match_parent);
-                if (keys.get(projected)) |slot| try live.add(offset + doc, slot);
+                if (membership) {
+                    if (frontier.contains(projected)) try local.add(doc);
+                } else if (keys.get(projected)) |slot| try live.add(offset + doc, slot);
             }
+            if (membership) try live.publishMembers(&local);
         }
         var newest = newest_by_key.iterator();
         while (newest.next()) |match| try docs.add(match.value_ptr.*, match.key_ptr.*);

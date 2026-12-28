@@ -2354,6 +2354,10 @@ const NativeDocIdConstraints = struct {
     exclude_doc_ids: []const []const u8 = &.{},
     filter_doc_nums: []const u32 = &.{},
     exclude_doc_nums: []const u32 = &.{},
+    // Own projected text membership. Search clauses borrow these stable
+    // addresses until the last scoring, sorting or counting window returns.
+    text_include: ?*roaring.RoaringBitmap = null,
+    text_exclude: ?*roaring.RoaringBitmap = null,
     broad_live_exclude_doc_nums: []const u32 = &.{},
     filter_doc_ids_owned: bool = false,
     exclude_doc_ids_owned: bool = false,
@@ -2364,7 +2368,25 @@ const NativeDocIdConstraints = struct {
     filter_query_json_resolved: bool = false,
     exclusion_query_json_resolved: bool = false,
 
+    fn emptyPositive(self: *const NativeDocIdConstraints) bool {
+        return self.positive_filter and self.filter_doc_ids.len == 0 and self.filter_doc_nums.len == 0 and self.text_include == null and !self.primary_include_compact;
+    }
+
+    fn clearTextMasks(self: *NativeDocIdConstraints) void {
+        releaseTextMask(&self.text_include);
+        releaseTextMask(&self.text_exclude);
+    }
+
+    fn textIncludeCount(self: *const NativeDocIdConstraints) usize {
+        return if (self.text_include) |members| members.cardinality() else self.filter_doc_nums.len;
+    }
+
+    fn textExcludeCount(self: *const NativeDocIdConstraints) usize {
+        return if (self.text_exclude) |members| members.cardinality() else self.exclude_doc_nums.len;
+    }
+
     pub fn deinit(self: *NativeDocIdConstraints, alloc: Allocator) void {
+        self.clearTextMasks();
         if (self.filter_doc_ids_owned) freeDocIdSlice(alloc, self.filter_doc_ids);
         if (self.exclude_doc_ids_owned) freeDocIdSlice(alloc, self.exclude_doc_ids);
         if (self.filter_doc_nums_owned and self.filter_doc_nums.len > 0) alloc.free(@constCast(self.filter_doc_nums));
@@ -2897,7 +2919,7 @@ fn collectStructuredFilterWithinConstraints(
             scope.include = .{ .ordinals = constraints.filter_doc_nums };
             if (constraints.exclude_doc_nums.len != 0) scope.exclude = .{ .ordinals = constraints.exclude_doc_nums };
         }
-    } else if (constraints.filter_doc_ids.len == 0) {
+    } else if (constraints.filter_doc_ids.len == 0 and constraints.text_include == null) {
         if (constraints.legacy_filter == .none and !constraints.primary_include_compact) return .none;
         scope.include = constraints.primary_include;
     }
@@ -3171,15 +3193,7 @@ fn deriveNativeDocIdConstraintsAlloc(
                 try collectBoolMustNotExactDocIds(arena_alloc, compiled, &excluded_doc_ids);
                 if (excluded_doc_ids.items.len > 0) {
                     const owned_excludes = try dupeDocIdSliceAlloc(alloc, excluded_doc_ids.items);
-                    if (out.exclude_doc_ids.len > 0) {
-                        const merged = try unionDocIdsAlloc(alloc, out.exclude_doc_ids, owned_excludes);
-                        if (out.exclude_doc_ids_owned) freeDocIdSlice(alloc, out.exclude_doc_ids);
-                        freeDocIdSlice(alloc, owned_excludes);
-                        out.exclude_doc_ids = merged;
-                    } else {
-                        out.exclude_doc_ids = owned_excludes;
-                    }
-                    out.exclude_doc_ids_owned = true;
+                    try mergeNativeNegativeKeys(alloc, &out, owned_excludes);
                 }
             }
         }
@@ -3220,15 +3234,7 @@ fn deriveNativeDocIdConstraintsAlloc(
             try applyResolvedDocFilterToNativeConstraintsAlloc(alloc, &out, &filter, application);
             out.exclusion_query_json_resolved = true;
         } else if (try collectStructuredFilterDocIdsAlloc(alloc, req, active_executor, req.exclusion_query_json)) |doc_ids| {
-            if (out.exclude_doc_ids.len > 0) {
-                const merged = try unionDocIdsAlloc(alloc, out.exclude_doc_ids, doc_ids);
-                if (out.exclude_doc_ids_owned) freeDocIdSlice(alloc, out.exclude_doc_ids);
-                freeDocIdSlice(alloc, doc_ids);
-                out.exclude_doc_ids = merged;
-            } else {
-                out.exclude_doc_ids = doc_ids;
-            }
-            out.exclude_doc_ids_owned = true;
+            try mergeNativeNegativeKeys(alloc, &out, doc_ids);
             out.resolved_stored_filters = true;
             out.exclusion_query_json_resolved = true;
         } else {
@@ -3242,15 +3248,7 @@ fn deriveNativeDocIdConstraintsAlloc(
                 defer doc_ids.deinit(arena_alloc);
                 if (try collectExactDocIds(arena_alloc, compiled, &doc_ids)) {
                     const owned_excludes = try dupeDocIdSliceAlloc(alloc, doc_ids.items);
-                    if (out.exclude_doc_ids.len > 0) {
-                        const merged = try unionDocIdsAlloc(alloc, out.exclude_doc_ids, owned_excludes);
-                        if (out.exclude_doc_ids_owned) freeDocIdSlice(alloc, out.exclude_doc_ids);
-                        freeDocIdSlice(alloc, owned_excludes);
-                        out.exclude_doc_ids = merged;
-                    } else {
-                        out.exclude_doc_ids = owned_excludes;
-                    }
-                    out.exclude_doc_ids_owned = true;
+                    try mergeNativeNegativeKeys(alloc, &out, owned_excludes);
                     out.exclusion_query_json_resolved = true;
                     out.resolved_stored_filters = true;
                 }
@@ -3267,7 +3265,7 @@ fn deriveNativeDocIdConstraintsAlloc(
     }
 
     if (active_executor.text_snapshot_for_doc_num_projection) |snapshot| {
-        const control = query_mod.ExecutionControl{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
+        const control = query_mod.ExecutionControl{ .worker_stop = active_executor.control.worker_stop, .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
         try mergeLegacyResidualTextDocNumsAlloc(alloc, snapshot, &out, control, active_executor.text_project_parent_keys);
     }
 
@@ -3384,15 +3382,7 @@ fn applyResolvedTextDocNumFilterAlloc(
         .all, .none => {},
         .doc_nums => |doc_nums| {
             const owned = try alloc.dupe(u32, doc_nums);
-            if (out.exclude_doc_nums.len > 0) {
-                const merged = try unionDocNumsAlloc(alloc, out.exclude_doc_nums, owned);
-                if (out.exclude_doc_nums_owned and out.exclude_doc_nums.len > 0) alloc.free(@constCast(out.exclude_doc_nums));
-                alloc.free(owned);
-                out.exclude_doc_nums = merged;
-            } else {
-                out.exclude_doc_nums = owned;
-            }
-            out.exclude_doc_nums_owned = true;
+            try mergeNativeNegativeNumbers(alloc, out, owned);
             out.resolved_stored_filters = true;
         },
     }
@@ -3409,15 +3399,19 @@ fn mergeLegacyResidualTextDocNumsAlloc(
     const excludes = if (out.legacy_exclude == .doc_keys) out.legacy_exclude.doc_keys else &.{};
     if (includes.len == 0 and excludes.len == 0) return;
     if (parent_keys) {
-        const added = try textDocNumsForParentKeysAlloc(alloc, snapshot, includes, control);
-        defer alloc.free(added);
-        const removed = try textDocNumsForParentKeysAlloc(alloc, snapshot, excludes, control);
-        defer alloc.free(removed);
-        var surviving: std.ArrayListUnmanaged(u32) = .empty;
-        defer surviving.deinit(alloc);
-        for (added) |doc| if (!containsSortedU32(removed, doc)) try surviving.append(alloc, doc);
-        try mergeResidualDocNumsAlloc(alloc, &out.filter_doc_nums, &out.filter_doc_nums_owned, surviving.items);
-        try mergeResidualDocNumsAlloc(alloc, &out.exclude_doc_nums, &out.exclude_doc_nums_owned, removed);
+        const scratch = platform.allocator.reclaimingScratch(alloc);
+        var removed = if (excludes.len == 0) roaring.RoaringBitmap.init(scratch) else try textKeyMembershipAlloc(scratch, scratch, snapshot, excludes, control, true);
+        defer removed.deinit();
+        if (includes.len != 0 and out.positive_filter) {
+            // The ordinal and key predicates above are conjuncts. Fold
+            // them first, then admit the disjoint legacy population.
+            try foldTextNumbers(alloc, out, control, .include);
+            var added = try textKeyMembershipAlloc(scratch, scratch, snapshot, includes, control, true);
+            defer added.deinit();
+            added.andNotWith(&removed);
+            try mergeTextMask(&out.text_include, &added, .unite);
+        }
+        if (removed.cardinality() != 0) try mergeTextMask(&out.text_exclude, &removed, .unite);
         return;
     }
     var slots: std.StringHashMapUnmanaged(u32) = .empty;
@@ -3521,15 +3515,7 @@ fn applyResolvedDocFilterAlloc(
     var exclude_represented = exclude_set.* == .none;
     if (!executor.project_ordinals_to_doc_ids) {
         if (try docNumsForResolvedDocSetWithExecutorAlloc(alloc, exclude_set, executor)) |doc_nums| {
-            if (out.exclude_doc_nums.len > 0) {
-                const merged = try unionDocNumsAlloc(alloc, out.exclude_doc_nums, doc_nums);
-                if (out.exclude_doc_nums_owned and out.exclude_doc_nums.len > 0) alloc.free(@constCast(out.exclude_doc_nums));
-                alloc.free(doc_nums);
-                out.exclude_doc_nums = merged;
-            } else {
-                out.exclude_doc_nums = doc_nums;
-            }
-            out.exclude_doc_nums_owned = true;
+            try mergeNativeNegativeNumbers(alloc, out, doc_nums);
             out.resolved_stored_filters = true;
             exclude_represented = true;
         }
@@ -3543,15 +3529,7 @@ fn applyResolvedDocFilterAlloc(
         exclude_represented = true;
     } else if (executor.project_ordinals_to_doc_ids or resolvedSetHasDocKeys(exclude_set)) {
         if (try docIdsForResolvedDocSetAlloc(alloc, exclude_set, executor)) |ids| {
-            if (out.exclude_doc_ids.len > 0) {
-                const merged = try unionDocIdsAlloc(alloc, out.exclude_doc_ids, ids);
-                if (out.exclude_doc_ids_owned) freeDocIdSlice(alloc, out.exclude_doc_ids);
-                freeDocIdSlice(alloc, ids);
-                out.exclude_doc_ids = merged;
-            } else {
-                out.exclude_doc_ids = ids;
-            }
-            out.exclude_doc_ids_owned = true;
+            try mergeNativeNegativeKeys(alloc, out, ids);
             out.resolved_stored_filters = true;
             exclude_represented = true;
         }
@@ -3691,10 +3669,36 @@ fn applyResolvedDocFilterToNativeConstraintsAlloc(
     return try applyResolvedDocFilterAlloc(alloc, out, filter, executor);
 }
 
-// A positive constraint with neither representation is the canonical empty
-// set. Populated representations are independent conjuncts.
+// Both helpers take ownership of the incoming exclusion, including on
+// failure. Do not release or replace the previous set until union succeeds.
+fn mergeNativeNegativeKeys(alloc: Allocator, out: *NativeDocIdConstraints, keys: []const []const u8) !void {
+    if (out.exclude_doc_ids.len == 0) {
+        out.exclude_doc_ids = keys;
+    } else {
+        defer freeDocIdSlice(alloc, keys);
+        const merged = try unionDocIdsAlloc(alloc, out.exclude_doc_ids, keys);
+        if (out.exclude_doc_ids_owned) freeDocIdSlice(alloc, out.exclude_doc_ids);
+        out.exclude_doc_ids = merged;
+    }
+    out.exclude_doc_ids_owned = true;
+}
+
+fn mergeNativeNegativeNumbers(alloc: Allocator, out: *NativeDocIdConstraints, numbers: []const u32) !void {
+    if (out.exclude_doc_nums.len == 0) {
+        out.exclude_doc_nums = numbers;
+    } else {
+        defer alloc.free(numbers);
+        const merged = try unionDocNumsAlloc(alloc, out.exclude_doc_nums, numbers);
+        if (out.exclude_doc_nums_owned) alloc.free(out.exclude_doc_nums);
+        out.exclude_doc_nums = merged;
+    }
+    out.exclude_doc_nums_owned = true;
+}
+
+// An empty positive constraint is the canonical empty set. Populated
+// representations are independent conjuncts.
 fn mergeNativePositiveKeys(alloc: Allocator, out: *NativeDocIdConstraints, keys: []const []const u8, owned: bool) !void {
-    if (keys.len == 0 or (out.positive_filter and out.filter_doc_ids.len == 0 and out.filter_doc_nums.len == 0 and !out.primary_include_compact)) {
+    if (keys.len == 0 or out.emptyPositive()) {
         if (owned) freeDocIdSlice(alloc, keys);
         markNativeDocIdConstraintsEmpty(out, alloc);
         return;
@@ -3718,7 +3722,7 @@ fn mergeNativePositiveKeys(alloc: Allocator, out: *NativeDocIdConstraints, keys:
 }
 
 fn mergeNativePositiveNumbers(alloc: Allocator, out: *NativeDocIdConstraints, numbers: []const u32) !void {
-    if (numbers.len == 0 or (out.positive_filter and out.filter_doc_ids.len == 0 and out.filter_doc_nums.len == 0 and !out.primary_include_compact)) {
+    if (numbers.len == 0 or out.emptyPositive()) {
         alloc.free(numbers);
         markNativeDocIdConstraintsEmpty(out, alloc);
         return;
@@ -3755,6 +3759,7 @@ test "optional numeric range intersects native constraints across identity repre
 }
 
 fn markNativeDocIdConstraintsEmpty(out: *NativeDocIdConstraints, alloc: Allocator) void {
+    out.clearTextMasks();
     if (out.primary_include_compact) out.primary_include.deinit(alloc);
     if (out.filter_doc_ids_owned) freeDocIdSlice(alloc, out.filter_doc_ids);
     if (out.exclude_doc_ids_owned) freeDocIdSlice(alloc, out.exclude_doc_ids);
@@ -3809,9 +3814,12 @@ fn applyResolvedDocFilterToTextDocNumsAlloc(
     }
 
     if (!include_represented and executor.text_project_parent_keys) {
-        const ids = (try docIdsForResolvedDocSetAlloc(alloc, include_set, executor)) orelse return error.UnsupportedQueryRequest;
-        defer freeDocIdSlice(alloc, ids);
-        try mergeNativePositiveNumbers(alloc, out, try textDocNumsForParentKeysAlloc(alloc, snapshot, ids, executor.control));
+        if (!out.emptyPositive()) {
+            var members = try resolvedParentMembershipAlloc(alloc, snapshot, include_set, executor);
+            defer members.deinit();
+            try mergeTextMask(&out.text_include, &members, .intersect);
+            out.positive_filter = true;
+        }
         out.resolved_stored_filters = true;
         include_represented = true;
     }
@@ -3827,40 +3835,22 @@ fn applyResolvedDocFilterToTextDocNumsAlloc(
     var exclude_represented = exclude_set.* == .none;
     if (can_project_ordinals) {
         if (try textDocNumsForResolvedDocSetAlloc(alloc, snapshot, exclude_set)) |doc_nums| {
-            if (out.exclude_doc_nums.len > 0) {
-                const merged = try unionDocNumsAlloc(alloc, out.exclude_doc_nums, doc_nums);
-                if (out.exclude_doc_nums_owned and out.exclude_doc_nums.len > 0) alloc.free(@constCast(out.exclude_doc_nums));
-                alloc.free(doc_nums);
-                out.exclude_doc_nums = merged;
-            } else {
-                out.exclude_doc_nums = doc_nums;
-            }
-            out.exclude_doc_nums_owned = true;
+            try mergeNativeNegativeNumbers(alloc, out, doc_nums);
             out.resolved_stored_filters = true;
             exclude_represented = true;
         }
     }
 
     if (!exclude_represented and executor.text_project_parent_keys) {
-        const ids = (try docIdsForResolvedDocSetAlloc(alloc, exclude_set, executor)) orelse return error.UnsupportedQueryRequest;
-        defer freeDocIdSlice(alloc, ids);
-        const numbers = try textDocNumsForParentKeysAlloc(alloc, snapshot, ids, executor.control);
-        defer alloc.free(numbers);
-        try mergeResidualDocNumsAlloc(alloc, &out.exclude_doc_nums, &out.exclude_doc_nums_owned, numbers);
+        var members = try resolvedParentMembershipAlloc(alloc, snapshot, exclude_set, executor);
+        defer members.deinit();
+        if (members.cardinality() != 0) try mergeTextMask(&out.text_exclude, &members, .unite);
         out.resolved_stored_filters = true;
         exclude_represented = true;
     }
     if (!exclude_represented) {
         if (try docIdsForResolvedDocSetAlloc(alloc, exclude_set, executor)) |ids| {
-            if (out.exclude_doc_ids.len > 0) {
-                const merged = try unionDocIdsAlloc(alloc, out.exclude_doc_ids, ids);
-                if (out.exclude_doc_ids_owned) freeDocIdSlice(alloc, out.exclude_doc_ids);
-                freeDocIdSlice(alloc, ids);
-                out.exclude_doc_ids = merged;
-            } else {
-                out.exclude_doc_ids = ids;
-            }
-            out.exclude_doc_ids_owned = true;
+            try mergeNativeNegativeKeys(alloc, out, ids);
             out.resolved_stored_filters = true;
             exclude_represented = true;
         }
@@ -3868,38 +3858,100 @@ fn applyResolvedDocFilterToTextDocNumsAlloc(
     if (!exclude_represented) return error.UnsupportedQueryRequest;
 }
 
-fn textDocNumsForParentKeysAlloc(
-    alloc: Allocator,
+fn textKeyMembershipAlloc(
+    result_alloc: Allocator,
+    scratch: Allocator,
     snapshot: *const index_mod.IndexSnapshot,
     keys: []const []const u8,
     control: query_mod.ExecutionControl,
-) ![]u32 {
-    var frontier: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
-    defer frontier.deinit(alloc);
+    match_parent: bool,
+) !roaring.RoaringBitmap {
+    try control.check();
+    var frontier: std.StringHashMapUnmanaged(void) = .empty;
+    defer frontier.deinit(scratch);
+    try frontier.ensureTotalCapacity(scratch, @intCast(@min(keys.len, 256)));
+    var has_exact = false;
     for (keys, 0..) |key, i| {
+        if (i % 256 == 0) try control.check();
+        try frontier.put(scratch, key, {});
+        if (match_parent and internal_keys.isInternalUserKey(key)) has_exact = true;
+    }
+    var members = try snapshot.storedKeyMembershipAlloc(result_alloc, scratch, frontier, control, match_parent);
+    errdefer members.deinit();
+    if (has_exact) {
+        // Parent projection substitutes the source identity on physical
+        // members. Also match any such input literally, without expanding
+        // that key into its siblings.
+        frontier.clearRetainingCapacity();
+        for (keys, 0..) |id, i| {
+            if (i % 256 == 0) try control.check();
+            if (internal_keys.isChunkArtifactRecordKey(id) or internal_keys.isAssetArtifactKey(id) or internal_keys.isDocumentUnitArtifactRecordKey(id))
+                frontier.putAssumeCapacity(id, {});
+        }
+        if (frontier.count() != 0) {
+            var exact = try snapshot.storedKeyMembershipAlloc(scratch, scratch, frontier, control, false);
+            defer exact.deinit();
+            try members.orWith(&exact);
+        }
+    }
+    return members;
+}
+
+fn resolvedParentMembershipAlloc(
+    alloc: Allocator,
+    snapshot: *const index_mod.IndexSnapshot,
+    set: *const doc_set.ResolvedDocSet,
+    executor: StructuredFilterResolverExecutor,
+) !roaring.RoaringBitmap {
+    const scratch = platform.allocator.reclaimingScratch(alloc);
+    // Already-resolved key bytes outlive this probe. Only reverse-map
+    // ordinal sets when a segment lacks complete ordinal coverage.
+    const ids = if (set.* == .doc_keys) set.doc_keys else (try docIdsForResolvedDocSetAlloc(scratch, set, executor)) orelse return error.UnsupportedQueryRequest;
+    defer if (set.* != .doc_keys) freeDocIdSlice(scratch, ids);
+    return textKeyMembershipAlloc(scratch, scratch, snapshot, ids, executor.control, true);
+}
+
+fn releaseTextMask(slot: *?*roaring.RoaringBitmap) void {
+    const bitmap = slot.* orelse return;
+    const owner = bitmap.alloc;
+    bitmap.deinit();
+    owner.destroy(bitmap);
+    slot.* = null;
+}
+
+// Move the first projection into the constraints and consume subsequent
+// operands in place. The caller always deinitializes its input.
+fn mergeTextMask(slot: *?*roaring.RoaringBitmap, operand: *roaring.RoaringBitmap, comptime op: enum { intersect, unite }) !void {
+    if (slot.*) |current| {
+        if (op == .intersect) current.andWith(operand) else try current.orWith(operand);
+        return;
+    }
+    const owned = try operand.alloc.create(roaring.RoaringBitmap);
+    owned.* = operand.*;
+    operand.* = roaring.RoaringBitmap.init(owned.alloc);
+    slot.* = owned;
+}
+
+fn foldTextNumbers(alloc: Allocator, out: *NativeDocIdConstraints, control: query_mod.ExecutionControl, comptime side: enum { include, exclude }) !void {
+    const numbers = if (side == .include) &out.filter_doc_nums else &out.exclude_doc_nums;
+    const owned = if (side == .include) &out.filter_doc_nums_owned else &out.exclude_doc_nums_owned;
+    if (numbers.*.len == 0) return;
+    try normalizeNativeDocNumSliceAlloc(alloc, numbers, owned);
+    var previous = roaring.RoaringBitmap.init(platform.allocator.reclaimingScratch(alloc));
+    defer previous.deinit();
+    var start: usize = 0;
+    while (start < numbers.*.len) : (start += 4096) {
         try control.check();
-        try frontier.put(alloc, std.math.cast(u32, i) orelse return error.InvalidData, key);
+        try previous.addSortedAscending(numbers.*[start..@min(numbers.*.len, start + 4096)]);
     }
-    var documents = try snapshot.collectParentKeyDocNumsAlloc(alloc, frontier, control);
-    defer documents.deinit();
-    var exact: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
-    defer exact.deinit(alloc);
-    var wanted = frontier.iterator();
-    while (wanted.next()) |key| {
-        try control.check();
-        const id = key.value_ptr.*;
-        if (internal_keys.isChunkArtifactRecordKey(id) or internal_keys.isAssetArtifactKey(id) or internal_keys.isDocumentUnitArtifactRecordKey(id))
-            try exact.put(alloc, key.key_ptr.*, id);
+    if (side == .include) {
+        try mergeTextMask(&out.text_include, &previous, .intersect);
+    } else {
+        try mergeTextMask(&out.text_exclude, &previous, .unite);
     }
-    if (exact.count() != 0) {
-        var matches = try snapshot.collectGraphKeyFrontierDocNumsAlloc(alloc, exact, control);
-        defer matches.deinit();
-        try documents.bitmap.orWith(&matches.bitmap);
-    }
-    const numbers = try alloc.alloc(u32, documents.bitmap.cardinality());
-    var members = documents.bitmap.iterator();
-    for (numbers) |*number| number.* = members.next().?;
-    return numbers;
+    if (owned.*) alloc.free(numbers.*);
+    numbers.* = &.{};
+    owned.* = false;
 }
 
 fn textDocNumsForResolvedDocSetAlloc(
@@ -4089,7 +4141,7 @@ fn boundedU32(count: anytype) u32 {
 }
 
 fn effectiveTextCandidateLimit(snapshot_doc_count: u64, constraints: NativeDocIdConstraints) u32 {
-    if (constraints.positive_filter) return boundedU32(constraints.filter_doc_nums.len);
+    if (constraints.positive_filter) return boundedU32(constraints.textIncludeCount());
     return boundedU32(snapshot_doc_count);
 }
 
@@ -17581,7 +17633,8 @@ fn searchTextQueryScoped(
     const member_mode_for_filter = effective_req.return_mode == .member or effective_req.return_mode == .chunk;
     const suppress_native_resolved_doc_filter = chunk_backed and member_mode_for_filter;
 
-    var arena = std.heap.ArenaAllocator.init(alloc);
+    const query_scratch = platform.allocator.reclaimingScratch(alloc);
+    var arena = std.heap.ArenaAllocator.init(query_scratch);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
     // The trusted lake coordinator prepared this exact text query once under
@@ -17590,7 +17643,15 @@ fn searchTextQueryScoped(
     var value_execution = ValueExecution{ .a = alloc, .scope = text_source.valueProjectionScope(), .snapshot = text_source.snapshot, .req = effective_req, .load_ctx = executor.ctx, .load = executor.load_stored, .load_many = executor.load_many_stored_values, .open_projected = executor.open_logical_sources };
     defer value_execution.deinit();
     var base_search_query = if (effective_req.text_navigation_plan) |prepared| prepared.query else try textQueryToSearchQueryWithValues(arena_alloc, text_query, text_source.text_analysis, text_source.runtime_schema, &value_execution);
-    const keys = TextKeyProjection{ .arena = arena_alloc, .ctx = executor.ctx, .provider = executor.native_key, .artifacts = executor.native_artifact_ids };
+    const keys = TextKeyProjection{
+        .arena = arena_alloc,
+        .scratch = query_scratch,
+        .snapshot = text_source.snapshot,
+        .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns },
+        .ctx = executor.ctx,
+        .provider = executor.native_key,
+        .artifacts = executor.native_artifact_ids,
+    };
     if (keys.active()) base_search_query = try keys.projectQuery(base_search_query);
     // Full-text projection publishes replacement snapshots independently of
     // query execution. Pin this generation for the entire request: a borrowed
@@ -17784,8 +17845,7 @@ fn searchTextQueryScoped(
     }
     const resolved_filter_ns = if (bench_query_profile) platform_time.monotonicNs() - resolved_filter_start_ns else 0;
     const convert_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
-    try convertNativeDocIdsToTextDocNumsAlloc(alloc, effective_req, snapshot, &native_constraints, keys);
-    try normalizeNativeDocNumConstraintsAlloc(alloc, &native_constraints);
+    try convertNativeDocIdsToTextDocNumsAlloc(alloc, &native_constraints, keys);
     const convert_constraints_ns = if (bench_query_profile) platform_time.monotonicNs() - convert_start_ns else 0;
     // Replicated splits can retain source postings after ownership moves.
     // Exclude them before scoring and paging, alongside any caller policy.
@@ -17834,7 +17894,7 @@ fn searchTextQueryScoped(
     );
 
     if ((indexed_include != null and indexed_include.?.producer == null and indexed_include.?.bitmap.cardinality() == 0) or
-        (native_constraints.positive_filter and native_constraints.filter_doc_ids.len == 0 and native_constraints.filter_doc_nums.len == 0))
+        (native_constraints.positive_filter and native_constraints.filter_doc_ids.len == 0 and native_constraints.textIncludeCount() == 0))
     {
         const score_profile = if (collect_score_profile) sortResultProfile(effective_req, .{
             .kind = .score_top_k,
@@ -18124,7 +18184,9 @@ fn searchTextQueryScoped(
                     .text_navigation_plan = effective_req.text_navigation_plan,
                     .tie_rank = effective_req.native_text_tie_rank orelse text_source.logical_tie_rank,
                     .filter_doc_nums = native_constraints.filter_doc_nums,
-                    .filter_doc_nums_positive = native_constraints.positive_filter,
+                    .filter_doc_nums_positive = native_constraints.positive_filter and native_constraints.text_include == null,
+                    .filter_doc_bitmap = native_constraints.text_include,
+                    .exclude_doc_bitmap = native_constraints.text_exclude,
                     .exclude_doc_nums = native_constraints.exclude_doc_nums,
                 });
         };
@@ -18377,9 +18439,9 @@ fn searchTextQueryScoped(
                     nsToUs(hits_ns),
                     nsToUs(postprocess_ns),
                     native_constraints.positive_filter,
-                    native_constraints.filter_doc_nums.len,
+                    native_constraints.textIncludeCount(),
                     native_constraints.filter_doc_ids.len,
-                    native_constraints.exclude_doc_nums.len,
+                    native_constraints.textExcludeCount(),
                     native_constraints.exclude_doc_ids.len,
                     snapshot.liveDocCount(),
                     candidate_limit,
@@ -18401,11 +18463,11 @@ fn textSearchQueryWithNativeDocIdsAlloc(
     include_doc_nums: bool,
 ) !search_mod.SearchQuery {
     const has_include_doc_ids = constraints.positive_filter and constraints.filter_doc_ids.len > 0;
-    const has_include_doc_nums = include_doc_nums and constraints.positive_filter and constraints.filter_doc_nums.len > 0;
+    const has_include_doc_nums = include_doc_nums and constraints.positive_filter and (constraints.filter_doc_nums.len > 0 or constraints.text_include != null);
     const has_exclude_doc_ids = constraints.exclude_doc_ids.len > 0;
-    const has_exclude_doc_nums = include_doc_nums and constraints.exclude_doc_nums.len > 0;
+    const has_exclude_doc_nums = include_doc_nums and (constraints.exclude_doc_nums.len > 0 or constraints.text_exclude != null);
     const has_native_doc_nums = !include_doc_nums and
-        ((constraints.positive_filter and constraints.filter_doc_nums.len > 0) or constraints.exclude_doc_nums.len > 0);
+        ((constraints.positive_filter and (constraints.filter_doc_nums.len > 0 or constraints.text_include != null)) or (constraints.exclude_doc_nums.len > 0 or constraints.text_exclude != null));
     const has_include = has_include_doc_ids or has_include_doc_nums;
     const has_exclude = has_exclude_doc_ids or has_exclude_doc_nums;
     if (!has_include and !has_exclude and !has_native_doc_nums) return base;
@@ -18421,7 +18483,7 @@ fn textSearchQueryWithNativeDocIdsAlloc(
         must_i += 1;
     }
     if (has_include_doc_nums) {
-        must[must_i] = .{ .doc_num = .{ .ids = constraints.filter_doc_nums } };
+        must[must_i] = .{ .doc_num = .{ .ids = constraints.filter_doc_nums, .bitmap = constraints.text_include } };
         must_i += 1;
     }
 
@@ -18436,7 +18498,7 @@ fn textSearchQueryWithNativeDocIdsAlloc(
             i += 1;
         }
         if (has_exclude_doc_nums) {
-            items[i] = .{ .doc_num = .{ .ids = constraints.exclude_doc_nums } };
+            items[i] = .{ .doc_num = .{ .ids = constraints.exclude_doc_nums, .bitmap = constraints.text_exclude } };
             i += 1;
         }
         break :blk items;
@@ -18451,6 +18513,9 @@ fn textSearchQueryWithNativeDocIdsAlloc(
 
 const TextKeyProjection = struct {
     arena: Allocator,
+    scratch: Allocator,
+    snapshot: *const index_mod.IndexSnapshot,
+    control: query_mod.ExecutionControl,
     ctx: ?*anyopaque,
     provider: ?*const fn (?*anyopaque, Allocator, []const u8) anyerror![]u8,
     artifacts: bool,
@@ -18470,24 +18535,40 @@ const TextKeyProjection = struct {
         }
         if (!self.artifacts) return ids;
         var aliases: usize = 0;
-        for (ids) |id| aliases += @intFromBool(artifact_ids.isPublicArtifactId(id));
+        for (ids, 0..) |id, i| {
+            if (i % 256 == 0) try self.control.check();
+            aliases += @intFromBool(artifact_ids.isPublicArtifactId(id));
+        }
         if (aliases == 0) return ids;
         const expanded = try self.arena.alloc([]const u8, ids.len + aliases);
         @memcpy(expanded[0..ids.len], ids);
         var n = ids.len;
-        for (ids) |id| {
-            var ref = (try artifact_ids.possibleArtifactRef(self.arena, id)) orelse continue;
-            defer ref.deinit(self.arena);
+        for (ids, 0..) |id, i| {
+            if (i % 256 == 0) try self.control.check();
+            var ref = (try artifact_ids.possibleArtifactRef(self.scratch, id)) orelse continue;
+            defer ref.deinit(self.scratch);
             expanded[n] = try artifact_ids.internalKeyForArtifactRefAlloc(self.arena, ref);
             n += 1;
         }
         return expanded[0..n];
     }
 
+    fn exactMembership(self: @This(), ids: []const []const u8) !*const roaring.RoaringBitmap {
+        const bitmap = try self.arena.create(roaring.RoaringBitmap);
+        bitmap.* = try textKeyMembershipAlloc(self.arena, self.scratch, self.snapshot, try self.project(ids), self.control, false);
+        return bitmap;
+    }
+
     fn projectQuery(self: @This(), query: search_mod.SearchQuery) anyerror!search_mod.SearchQuery {
         var mapped = query;
         switch (query) {
-            .doc_id => |ids| mapped.doc_id.ids = try self.project(ids.ids),
+            .doc_id => |ids| {
+                if (self.artifacts and self.provider == null) {
+                    // This is an exact scoring clause, even inside a Boolean
+                    // query. Keep the boost and the clause's own membership.
+                    mapped = .{ .doc_num = .{ .ids = &.{}, .bitmap = try self.exactMembership(ids.ids), .boost = ids.boost } };
+                } else mapped.doc_id.ids = try self.project(ids.ids);
+            },
             .bool_query => |boolean| {
                 inline for (.{ "must", "should", "must_not" }) |field| {
                     const previous = @field(boolean, field);
@@ -18526,44 +18607,32 @@ fn projectConstraintKeys(alloc: Allocator, ctx: ?*anyopaque, project: ?*const fn
 
 fn convertNativeDocIdsToTextDocNumsAlloc(
     alloc: Allocator,
-    req: types.SearchRequest,
-    snapshot: *const index_mod.IndexSnapshot,
     constraints: *NativeDocIdConstraints,
     keys: TextKeyProjection,
 ) !void {
     if (constraints.filter_doc_ids.len > 0) {
-        const mapped = try textDocNumsForDocIdsAlloc(alloc, req, snapshot, try keys.project(constraints.filter_doc_ids));
-        errdefer alloc.free(mapped);
-        if (constraints.filter_doc_nums.len > 0) {
-            const intersected = try intersectDocNumsAlloc(alloc, constraints.filter_doc_nums, mapped);
-            if (constraints.filter_doc_nums_owned and constraints.filter_doc_nums.len > 0) alloc.free(@constCast(constraints.filter_doc_nums));
-            alloc.free(mapped);
-            constraints.filter_doc_nums = intersected;
-        } else {
-            constraints.filter_doc_nums = mapped;
-        }
-        constraints.filter_doc_nums_owned = true;
+        var included = try textKeyMembershipAlloc(keys.scratch, keys.scratch, keys.snapshot, try keys.project(constraints.filter_doc_ids), keys.control, true);
+        defer included.deinit();
+        try mergeTextMask(&constraints.text_include, &included, .intersect);
         if (constraints.filter_doc_ids_owned) freeDocIdSlice(alloc, constraints.filter_doc_ids);
         constraints.filter_doc_ids = &.{};
         constraints.filter_doc_ids_owned = false;
     }
-
     if (constraints.exclude_doc_ids.len > 0) {
-        const mapped = try textDocNumsForDocIdsAlloc(alloc, req, snapshot, try keys.project(constraints.exclude_doc_ids));
-        errdefer alloc.free(mapped);
-        if (constraints.exclude_doc_nums.len > 0) {
-            const merged = try unionDocNumsAlloc(alloc, constraints.exclude_doc_nums, mapped);
-            if (constraints.exclude_doc_nums_owned and constraints.exclude_doc_nums.len > 0) alloc.free(@constCast(constraints.exclude_doc_nums));
-            alloc.free(mapped);
-            constraints.exclude_doc_nums = merged;
-        } else {
-            constraints.exclude_doc_nums = mapped;
-        }
-        constraints.exclude_doc_nums_owned = true;
+        var excluded = try textKeyMembershipAlloc(keys.scratch, keys.scratch, keys.snapshot, try keys.project(constraints.exclude_doc_ids), keys.control, true);
+        defer excluded.deinit();
+        if (excluded.cardinality() != 0) try mergeTextMask(&constraints.text_exclude, &excluded, .unite);
         if (constraints.exclude_doc_ids_owned) freeDocIdSlice(alloc, constraints.exclude_doc_ids);
         constraints.exclude_doc_ids = &.{};
         constraints.exclude_doc_ids_owned = false;
     }
+    // Preserve the slice fast path when no key expansion was necessary.
+    if (constraints.text_include != null) {
+        try foldTextNumbers(alloc, constraints, keys.control, .include);
+    } else try normalizeNativeDocNumSliceAlloc(alloc, &constraints.filter_doc_nums, &constraints.filter_doc_nums_owned);
+    if (constraints.text_exclude != null) {
+        try foldTextNumbers(alloc, constraints, keys.control, .exclude);
+    } else try normalizeNativeDocNumSliceAlloc(alloc, &constraints.exclude_doc_nums, &constraints.exclude_doc_nums_owned);
 }
 
 fn normalizeNativeDocNumConstraintsAlloc(
@@ -18595,67 +18664,40 @@ fn normalizeNativeDocNumSliceAlloc(
     }
 }
 
-fn textDocNumsForDocIdsAlloc(
-    alloc: Allocator,
-    req: types.SearchRequest,
-    snapshot: *const index_mod.IndexSnapshot,
-    doc_ids: []const []const u8,
-) ![]const u32 {
-    var identity_scratch = segment_mod.SegmentReadScratch.init(alloc, 64 * 1024);
-    defer identity_scratch.deinit();
-    var doc_id_set = try BorrowedDocIdSet.initAlloc(alloc, doc_ids);
-    defer doc_id_set.deinit(alloc);
-
-    var out = std.ArrayListUnmanaged(u32).empty;
-    errdefer out.deinit(alloc);
-    var doc_offset: u32 = 0;
-    var scanned_count: u64 = 0;
-    for (snapshot.segments, 0..) |_, segment_index| {
-        var segment_lease = try snapshot.leaseSegment(segment_index);
-        defer segment_lease.deinit();
-        const seg = segment_lease.entry;
-        {
-            seg.shared.lockDeletionShared();
-            defer seg.shared.unlockDeletionShared();
-            for (0..seg.reader.doc_count) |local_doc_usize| {
-                scanned_count +|= 1;
-                if (scanned_count == 1 or scanned_count % 1024 == 0) try checkSearchRequestDeadline(req);
-                const local_doc: u32 = @intCast(local_doc_usize);
-                if (seg.shared.deleted) |deleted| {
-                    if (deleted.contains(local_doc)) continue;
-                }
-                identity_scratch.reset();
-                const scratch = identity_scratch.allocator();
-                const id = (try seg.reader.storedIdScoped(scratch, local_doc)) orelse continue;
-                if (!(try storedDocumentMatchesPublicDocIdFilterAlloc(scratch, id, &doc_id_set))) continue;
-                // Every segment contributes its own disjoint, increasing range.
-                try out.append(alloc, doc_offset + local_doc);
-            }
-        }
-        doc_offset += seg.reader.doc_count;
-    }
-    return try out.toOwnedSlice(alloc);
+fn expectTextMembers(bitmap: *const roaring.RoaringBitmap, expected: []const u32) !void {
+    try std.testing.expectEqual(expected.len, bitmap.cardinality());
+    var it = bitmap.iterator();
+    for (expected) |doc| try std.testing.expectEqual(doc, it.next().?);
 }
 
-/// A public document-id filter targets both the primary document and records
-/// derived from it. Chunk-backed text indexes store canonical artifact IDs, so
-/// exact ID comparison alone would make a source-level filter silently empty.
-/// Keep artifact identity decoding here at the shared text-ID boundary rather
-/// than teaching hierarchy grouping about a particular index representation.
-fn storedDocumentMatchesPublicDocIdFilterAlloc(
-    alloc: Allocator,
-    stored_id: []const u8,
-    doc_ids: *const BorrowedDocIdSet,
-) !bool {
-    if (doc_ids.contains(stored_id)) return true;
-    if (!internal_keys.isInternalUserKey(stored_id)) return false;
-    const end = internal_keys.findComponentTerminator(stored_id, 1) orelse return false;
-    if (end + 2 >= stored_id.len or stored_id[end + 2] != internal_keys.artifact_kind) return false;
-    const body = stored_id[1..end];
-    if (try internal_keys.decodeBodyView(body)) |id| return doc_ids.contains(id);
-    const decoded = try internal_keys.decodeBodyAlloc(alloc, body);
-    defer alloc.free(decoded);
-    return doc_ids.contains(decoded);
+test "text doc id conversion releases merged key exclusions on failure" {
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            var constraints = NativeDocIdConstraints{ .exclude_doc_ids = &.{"source-a"} };
+            defer constraints.deinit(a);
+            const executor = StructuredFilterResolverExecutor{ .ctx = null, .text_index_entry = testTextIndexEntryCallback };
+            for ([_][]const u8{ "source-b", "source-c" }) |id| {
+                try applyResolvedDocFilterAlloc(a, &constraints, &.{ .exclude = .{ .doc_keys = &.{ id, "source-a" } } }, executor);
+            }
+            try std.testing.expectEqual(3, constraints.exclude_doc_ids.len);
+            try std.testing.expectEqualStrings("source-a", constraints.exclude_doc_ids[0]);
+            try std.testing.expectEqualStrings("source-c", constraints.exclude_doc_ids[2]);
+        }
+    };
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
+test "text doc id conversion releases merged numeric exclusions on failure" {
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            var constraints = NativeDocIdConstraints{ .exclude_doc_nums = &.{1} };
+            defer constraints.deinit(a);
+            try applyResolvedTextDocNumFilterAlloc(a, &constraints, &.{ .exclude = .{ .doc_nums = &.{ 7, 1 } } });
+            try applyResolvedTextDocNumFilterAlloc(a, &constraints, &.{ .exclude = .{ .doc_nums = &.{ 3, 7 } } });
+            try std.testing.expectEqualSlices(u32, &.{ 1, 3, 7 }, constraints.exclude_doc_nums);
+        }
+    };
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "text doc id conversion checks deadline while scanning" {
@@ -18672,9 +18714,192 @@ test "text doc id conversion checks deadline while scanning" {
     try writer.addSegment(seg_bytes);
     const snapshot = writer.snapshot();
 
-    try std.testing.expectError(error.Timeout, textDocNumsForDocIdsAlloc(alloc, .{
-        .execution_deadline_ns = 0,
-    }, snapshot, &.{"doc:a"}));
+    try std.testing.expectError(error.Timeout, textKeyMembershipAlloc(alloc, alloc, snapshot, &.{"doc:a"}, .{ .deadline_ns = 0 }, true));
+    var stop = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, textKeyMembershipAlloc(alloc, alloc, snapshot, &.{"doc:a"}, .{ .worker_stop = &stop }, true));
+}
+
+test "text doc id conversion keeps dense parent filters compact through search" {
+    const a = std.testing.allocator;
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    const count = 32768;
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var segment = segment_mod.SegmentWriter.init(scratch);
+        defer segment.deinit();
+        for (0..count) |i| {
+            const id = try internal_keys.chunkArtifactKeyAlloc(scratch, "source", "body", @intCast(i));
+            try segment.addStoredDoc(id, "{}");
+        }
+        try segment.addStoredDoc("other", "{}");
+        const bytes = try segment.build();
+        try writer.addSegment(bytes);
+    }
+    const snapshot = writer.snapshot();
+    for ([_]bool{ true, false }) |positive| {
+        // One u32 per match alone would take 128 KiB. The positive and
+        // negative cases must both fit, on cold and warm directory probes.
+        var buffer: [96 * 1024]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+        const alloc = fixed.allocator();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const keys = TextKeyProjection{ .arena = arena.allocator(), .scratch = alloc, .snapshot = snapshot, .control = .{}, .ctx = null, .provider = null, .artifacts = true };
+        const ids = &[_][]const u8{ "source", "source" };
+        var constraints: NativeDocIdConstraints = if (positive)
+            .{ .positive_filter = true, .filter_doc_ids = ids }
+        else
+            .{ .exclude_doc_ids = ids };
+        defer constraints.deinit(alloc);
+        try convertNativeDocIdsToTextDocNumsAlloc(alloc, &constraints, keys);
+        const query = try textSearchQueryWithNativeDocIdsAlloc(keys.arena, .{ .match_all = {} }, constraints, true);
+        const selected = if (positive) query.bool_query.must[1].doc_num else query.bool_query.must_not[0].doc_num;
+        try std.testing.expectEqual(0, selected.ids.len);
+        const members = selected.bitmap orelse return error.MissingMembership;
+        try std.testing.expectEqual(count, members.cardinality());
+        try std.testing.expect(members.contains(count - 1) and !members.contains(count));
+        const expected = if (positive) @as(u32, count) else 1;
+        try std.testing.expectEqual(expected, try search_mod.countMatchesPreparedWithControl(a, snapshot, query, null, .{}));
+        try std.testing.expectEqual(if (positive) @as(u32, count) else count + 1, effectiveTextCandidateLimit(count + 1, constraints));
+    }
+
+    // A resolved key set and an older index with no ordinal sidecar must
+    // have the same memory bound. Excluding a single physical key from a
+    // parent must not drop any of its siblings.
+    const first = try internal_keys.chunkArtifactKeyAlloc(a, "source", "body", 0);
+    defer a.free(first);
+    const filters = [_]doc_set.ResolvedDocFilter{
+        .{ .include = .{ .doc_keys = &.{"source"} }, .exclude = .{ .doc_keys = &.{first} } },
+        .{ .include = .none, .legacy_include = .{ .doc_keys = &.{"source"} }, .legacy_exclude = .{ .doc_keys = &.{first} } },
+        .{ .exclude = .{ .doc_keys = &.{"source"} } },
+    };
+    for (&filters, 0..) |*filter, i| {
+        var buffer: [96 * 1024]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+        const alloc = fixed.allocator();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const keys = TextKeyProjection{ .arena = arena.allocator(), .scratch = alloc, .snapshot = snapshot, .control = .{}, .ctx = null, .provider = null, .artifacts = false };
+        var constraints = try deriveNativeDocIdConstraintsAlloc(alloc, .{ .resolved_doc_filter = filter }, .{
+            .ctx = null,
+            .text_index_entry = testTextIndexEntryCallback,
+            .retain_legacy_union = true,
+            .text_snapshot_for_doc_num_projection = snapshot,
+            .text_project_parent_keys = true,
+        });
+        defer constraints.deinit(alloc);
+        try convertNativeDocIdsToTextDocNumsAlloc(alloc, &constraints, keys);
+        const query = try textSearchQueryWithNativeDocIdsAlloc(keys.arena, .{ .match_all = {} }, constraints, true);
+        const expected: u32 = if (i == 2) 1 else count - 1;
+        try std.testing.expectEqual(expected, try search_mod.countMatchesPreparedWithControl(a, snapshot, query, null, .{}));
+        try std.testing.expectEqual(0, constraints.filter_doc_nums.len);
+        try std.testing.expectEqual(0, constraints.exclude_doc_nums.len);
+        try std.testing.expect(constraints.text_exclude.?.contains(0));
+        try std.testing.expectEqual(i == 2, constraints.text_exclude.?.contains(1));
+    }
+}
+
+test "text doc id conversion probes live parent and exact keys across repeated lookups" {
+    const a = std.testing.allocator;
+    const parent = "source\x00id";
+    const physical = try artifact_ids.internalKeyForArtifactRefAlloc(a, .{
+        .document_id = @constCast(parent),
+        .name = @constCast("paragraphs"),
+        .kind = .chunk,
+        .chunk_id = 3,
+    });
+    defer a.free(physical);
+    var member = try artifact_ids.resolvePublicArtifactIdentityAlloc(a, physical);
+    defer member.deinit(a);
+    var segment = segment_mod.SegmentWriter.init(a);
+    defer segment.deinit();
+    try segment.addStoredDoc(physical, "{}");
+    try segment.addStoredDoc(member.id, "{}");
+    try segment.addStoredDoc(parent, "{}");
+    for (0..64) |i| {
+        var buf: [16]u8 = undefined;
+        try segment.addStoredDoc(try std.fmt.bufPrint(&buf, "other-{d}", .{i}), "{}");
+    }
+    const bytes = try segment.build();
+    defer a.free(bytes);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegment(bytes);
+
+    // Two rows force a scan in the second segment. Their native offsets must
+    // be combined with matches found via the first segment's directory.
+    var tail = segment_mod.SegmentWriter.init(a);
+    defer tail.deinit();
+    try tail.addStoredDoc(physical, "{}");
+    try tail.addStoredDoc(parent, "{}");
+    const tail_bytes = try tail.build();
+    defer a.free(tail_bytes);
+    try writer.addSegment(tail_bytes);
+
+    // The directory indexes physical rows. A later deletion must be visible
+    // on the warm lookup while the colliding primary remains addressable.
+    for ([_]bool{ false, true }) |deleted| {
+        if (deleted) try std.testing.expect(try writer.deleteById(physical));
+        const snapshot = writer.snapshot();
+        var by_parent = try textKeyMembershipAlloc(a, a, snapshot, &.{parent}, .{}, true);
+        defer by_parent.deinit();
+        try expectTextMembers(&by_parent, if (deleted) &.{ 2, 68 } else &.{ 0, 2, 67, 68 });
+        try std.testing.expect(snapshot.segments[0].shared.stored_key_directories[1] != null);
+        var exact = try textKeyMembershipAlloc(a, a, snapshot, &.{ physical, member.id, member.id }, .{}, true);
+        defer exact.deinit();
+        const literal_docs: []const u32 = if (deleted) &.{1} else &.{ 0, 1, 67 };
+        try expectTextMembers(&exact, literal_docs);
+        try std.testing.expect(snapshot.segments[0].shared.stored_key_directories[0] != null);
+
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const projection = TextKeyProjection{
+            .arena = arena.allocator(),
+            .scratch = a,
+            .snapshot = snapshot,
+            .control = .{},
+            .ctx = null,
+            .provider = null,
+            .artifacts = true,
+        };
+        const query = try projection.projectQuery(.{ .bool_query = .{
+            .should = &.{.{ .doc_id = .{ .ids = &.{member.id}, .boost = 2.5 } }},
+            .must_not = &.{.{ .doc_id = .{ .ids = &.{parent} } }},
+        } });
+        const include = query.bool_query.should[0].doc_num;
+        try std.testing.expectEqual(2.5, include.boost);
+        try expectTextMembers(include.bitmap.?, literal_docs);
+        const exclude = query.bool_query.must_not[0].doc_num.bitmap.?;
+        try std.testing.expectEqual(2, exclude.cardinality());
+        try std.testing.expect(exclude.contains(2) and exclude.contains(68));
+
+        if (!deleted) {
+            const Check = struct {
+                fn run(alloc: Allocator, snap: *const index_mod.IndexSnapshot) !void {
+                    var temporary = std.heap.ArenaAllocator.init(alloc);
+                    defer temporary.deinit();
+                    const lookup = TextKeyProjection{ .arena = temporary.allocator(), .scratch = alloc, .snapshot = snap, .control = .{}, .ctx = null, .provider = null, .artifacts = true };
+                    var constraints: NativeDocIdConstraints = .{
+                        .positive_filter = true,
+                        .filter_doc_ids = &.{ parent, parent },
+                        .exclude_doc_ids = &.{"other-0"},
+                        .filter_doc_nums = &.{ 68, 2, 4, 2 },
+                        .exclude_doc_nums = &.{ 4, 68, 4 },
+                    };
+                    defer constraints.deinit(alloc);
+                    try convertNativeDocIdsToTextDocNumsAlloc(alloc, &constraints, lookup);
+                    try std.testing.expectEqual(2, constraints.textIncludeCount());
+                    try std.testing.expectEqual(3, constraints.textExcludeCount());
+                    try std.testing.expect(constraints.text_include.?.contains(2) and constraints.text_include.?.contains(68));
+                    try std.testing.expect(constraints.text_exclude.?.contains(3) and constraints.text_exclude.?.contains(4) and constraints.text_exclude.?.contains(68));
+                }
+            };
+            try platform.allocator.checkAllAllocationFailures(a, Check.run, .{snapshot});
+        }
+    }
 }
 
 test "text doc id conversion resolves source ids to derived artifacts" {
@@ -18704,12 +18929,12 @@ test "text doc id conversion resolves source ids to derived artifacts" {
     try writer.addSegment(seg_bytes);
     const snapshot = writer.snapshot();
 
-    const mapped = try textDocNumsForDocIdsAlloc(alloc, .{}, snapshot, &.{"doc:a"});
-    defer alloc.free(mapped);
-    try std.testing.expectEqualSlices(u32, &.{0}, mapped);
-    const exact = try textDocNumsForDocIdsAlloc(alloc, .{}, snapshot, &.{ member.id, "af1:bad" });
-    defer alloc.free(exact);
-    try std.testing.expectEqualSlices(u32, &.{ 2, 3 }, exact);
+    var mapped = try textKeyMembershipAlloc(alloc, alloc, snapshot, &.{"doc:a"}, .{}, true);
+    defer mapped.deinit();
+    try expectTextMembers(&mapped, &.{0});
+    var exact = try textKeyMembershipAlloc(alloc, alloc, snapshot, &.{ member.id, "af1:bad" }, .{}, true);
+    defer exact.deinit();
+    try expectTextMembers(&exact, &.{ 2, 3 });
 }
 
 pub fn collectSearchRequestTextStats(
@@ -40533,8 +40758,8 @@ test "optional numeric range text projects mixed parent identity to artifact mem
     });
     defer constraints.deinit(alloc);
     try std.testing.expect(constraints.positive_filter);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, constraints.filter_doc_nums);
-    try std.testing.expectEqualSlices(u32, &.{2}, constraints.exclude_doc_nums);
+    try expectTextMembers(constraints.text_include.?, &.{ 0, 1 });
+    try expectTextMembers(constraints.text_exclude.?, &.{2});
 }
 
 test "text native constraints fall back for mixed ordinal sidecar coverage" {
