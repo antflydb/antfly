@@ -19,7 +19,7 @@ import pytest
 from embedded_archive_restore import parse_profile
 
 
-def profile():
+def profile(*, rss=4, peak=9):
     events = [
         ("prepare_generation", None),
         ("stage_primary", 4096),
@@ -34,7 +34,7 @@ def profile():
         ("publish_generation", None),
     ]
     return "\n".join(
-        f"antfly_lite_restore phase={name} ns={n} rss_bytes=4 peak_rss_bytes=9 file_bytes={size or 'null'}"
+        f"antfly_lite_restore phase={name} ns={n} rss_bytes={rss} peak_rss_bytes={peak} file_bytes={size or 'null'}"
         for n, (name, size) in enumerate(events)
     )
 
@@ -64,6 +64,10 @@ def test_profile_preserves_retries_and_forwards_unrelated_diagnostics(capsys):
         profile().replace("runUntilIdle", "unknown"),
         profile().replace("file_bytes=4096", "file_bytes=null"),
         profile().replace("rss_bytes=4", "rss_bytes=-1"),
+        profile(rss=0),
+        profile(peak=0),
+        profile().replace("peak_rss_bytes=9", "peak_rss_bytes=10", 1),
+        profile().replace("peak_rss_bytes=9", "peak_rss_bytes=10 peak_rss_bytes=9", 1),
     ],
 )
 def test_profile_rejects_missing_or_invalid_evidence(stderr):
@@ -172,7 +176,7 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
     emit_mode = False
 
     def run(command, *, env, **kwargs):
-        diagnostics = profile()
+        diagnostics = profile(rss=1, peak=1)
         if emit_mode:
             mode = env["ANTFLY_LITE_RESTORE_LOW_MEMORY"]
             observed.append(mode)
@@ -334,7 +338,7 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
         assert metrics["activation_rss_change_bytes"] == 0
         assert metrics["drain_ns"] == 4 + 7
         assert metrics["dense_rebuild_ns"] == metrics["sparse_rebuild_ns"] == 0
-        assert metrics["peak_through_primary_bytes"] == 9
+        assert metrics["peak_through_primary_bytes"] == 1
         assert metrics["staged_primary_file_bytes"] == 4096
     assert result["run_order"] == ["baseline", "candidate", "candidate", "baseline"]
     order.clear()
@@ -1175,6 +1179,7 @@ def test_mixed_measurement_requires_complete_independent_readers(cold, path, val
         ("archive_restore_bytes_per_second", float("nan")),
         ("archive_restore_bytes_per_second", 4095),
         ("peak_through_import_bytes", 13),
+        ("restore_phases", parse_profile(profile(peak=11))),
         ("peak_through_verification_bytes", None),
         ("cold_reopen", {"integrity_verified": True, "peak_rss_bytes": 9}),
     ],
@@ -1191,6 +1196,7 @@ def test_nonindexed_comparison_requires_matching_work_and_independent_peaks(
         "restore_seconds": 2,
         "archive_restore_bytes_per_second": 4096,
         "integrity_verified": True,
+        "restore_phases": parse_profile(profile(peak=10)),
         "peak_through_import_bytes": 10,
         "peak_rss_bytes": 12,
         "peak_through_verification_bytes": 40,

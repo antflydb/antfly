@@ -59,18 +59,27 @@ def archive_operation_costs(samples_by_variant, rows, value_bytes):
     summaries = {}
     for variant, samples in samples_by_variant.items():
         summaries[variant] = {}
+        sizes = checked_bytes([sample.get("archive_bytes") for sample in samples])
         for operation in ("export", "restore", "inspect", "verify"):
             if not any(operation in sample for sample in samples):
                 continue
             costs = [sample[operation] for sample in samples]
-            seconds = [cost["seconds"] for cost in costs]
+            seconds = [cost.get("seconds") for cost in costs]
+            if any(
+                type(elapsed) not in (int, float)
+                or not math.isfinite(elapsed)
+                or elapsed <= 0
+                for elapsed in seconds
+            ):
+                raise ValueError(f"invalid {operation} timing")
+            peaks = checked_bytes([cost.get("peak_rss_bytes") for cost in costs])
             summary = {
                 "seconds": statistics.median(seconds),
                 "archive_mib_per_second": statistics.median(
-                    sample["archive_bytes"] / (1024**2 * elapsed)
-                    for sample, elapsed in zip(samples, seconds, strict=True)
+                    size / (1024**2 * elapsed)
+                    for size, elapsed in zip(sizes, seconds, strict=True)
                 ),
-                "peak_rss_bytes": max(cost["peak_rss_bytes"] for cost in costs),
+                "peak_rss_bytes": max(peaks),
             }
             if operation in ("export", "restore"):
                 # Count source rows once, before base64, framing and replication.
@@ -83,7 +92,9 @@ def archive_operation_costs(samples_by_variant, rows, value_bytes):
             if any("server_rss_sampled_peak_bytes" in cost for cost in costs):
                 # Server samples are independent of the CLI's wait4 high-water mark.
                 summary["server_rss_sampled_peak_bytes"] = max(
-                    cost["server_rss_sampled_peak_bytes"] for cost in costs
+                    checked_bytes(
+                        [cost.get("server_rss_sampled_peak_bytes") for cost in costs]
+                    )
                 )
             summaries[variant][operation] = summary
     return summaries
@@ -399,6 +410,7 @@ def benchmark(args, root, check_inputs, reader_library):
         if args.cipher:
             entry["cipher"] = args.cipher
         with path.open("x") as stream:
+            os.fchmod(stream.fileno(), 0o600)
             json.dump({"active": name, "keys": [entry]}, stream)
 
     keyring(key, "archive")
@@ -432,6 +444,7 @@ def benchmark(args, root, check_inputs, reader_library):
             )
             report.seek(0)
             search = json.load(report)
+            checked_bytes([worker.get("peak_rss_bytes")])
             verified_search_metrics(search, args.index_searches, "indexed_read")
             # Check coverage after the timed reader so status cannot warm its caches.
             status = json.loads(
@@ -595,18 +608,39 @@ def benchmark(args, root, check_inputs, reader_library):
             ):
                 raise ValueError(f"document {index} differs from the generated fixture")
 
-    def verify_destination_key(database, *, cli=lite):
-        for credentials in ([], source_credentials):
+    def verify_restored(database, file_credentials, *, cli=lite, paired=False):
+        # Keep the measured reader, status, value checks and denial probes
+        # bound to the same published generation.
+        check_file = generation_guard([database], "restored Lite file")
+        reads = verify_index_reads(database, file_credentials, cli=cli)
+        if paired:
+            verify_all_rows(database, file_credentials, cli=cli)
+        else:
+            verify(database, file_credentials)
+        verify_index_configuration(database, file_credentials, cli=cli)
+        if file_credentials:
+            verify_destination_key(database, cli)
+        check_file()
+        return reads
+
+    def verify_destination_key(database, cli):
+        from recovery.drills import verify_denial_diagnostic
+
+        # A crash, unrelated failure or output alongside a denial is not
+        # evidence of a destination protected by an independent file key.
+        for credentials, reason in (
+            ([], "LiteFileKeyRequired"),
+            (source_credentials, "Unavailable"),
+            (["--file-keyring", key], "Unavailable"),
+        ):
             probe = subprocess.run(
                 [*cli, *credentials, "lookup", database, "--key", "0", "--readonly"],
                 check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
             )
-            if probe.returncode == 0:
-                raise ValueError(
-                    "restored Lite file opened without its destination key"
-                )
+            if probe.returncode != 1:
+                raise ValueError("expected a verified Lite destination key rejection")
+            verify_denial_diagnostic(probe.stdout, probe.stderr, "lite", reason)
 
     verify(source, source_credentials)
     samples = []
@@ -667,13 +701,9 @@ def benchmark(args, root, check_inputs, reader_library):
                         ]
                     )
                     check_archive()
-                    indexed_read = verify_index_reads(
-                        restored, file_credentials, cli=cli
+                    indexed_read = verify_restored(
+                        restored, file_credentials, cli=cli, paired=True
                     )
-                    verify_all_rows(restored, file_credentials, cli=cli)
-                    verify_index_configuration(restored, file_credentials, cli=cli)
-                    if encrypted:
-                        verify_destination_key(restored, cli=cli)
                     if scratch.stat().st_size != 0:
                         raise ValueError("the reserved staging path was modified")
                     samples.append(
@@ -770,6 +800,10 @@ def benchmark(args, root, check_inputs, reader_library):
         }
 
     modes = (("afb", None), ("afe", args.cipher))
+    fixture_files = [source, key]
+    if destination_credentials:
+        fixture_files.extend([source_key, destination_key])
+    check_fixture = generation_guard(fixture_files, "Lite source or keyring")
     for trial in range(args.repeats):
         # Rotate the first export through the modes to balance source cache effects.
         start = trial % len(modes)
@@ -783,6 +817,7 @@ def benchmark(args, root, check_inputs, reader_library):
                 if mode == "afe" and args.encrypted_files:
                     staging = destination / "unusable-scratch"
                     staging.touch()
+                check_fixture()
                 export = timed(
                     [
                         *lite,
@@ -840,11 +875,7 @@ def benchmark(args, root, check_inputs, reader_library):
                         raise ValueError(
                             "verified archive differs from the exported fixture"
                         )
-                indexed_read = verify_index_reads(restored, destination_credentials)
-                verify(restored, destination_credentials)
-                verify_index_configuration(restored, destination_credentials)
-                if destination_credentials:
-                    verify_destination_key(restored)
+                indexed_read = verify_restored(restored, destination_credentials)
                 sample = {
                     "trial": trial + 1,
                     "format": mode,
@@ -888,6 +919,7 @@ def benchmark(args, root, check_inputs, reader_library):
                 ):
                     raise ValueError("the reserved staging path was modified")
                 check_archive()
+                check_fixture()
                 samples.append(sample)
     samples_by_variant = {}
     for sample in samples:

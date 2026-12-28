@@ -94,6 +94,30 @@ def test_restore_only_and_archive_metadata_operations_stay_distinct():
     )
 
 
+@pytest.mark.parametrize(
+    "field, bad",
+    [
+        ("archive_bytes", 0),
+        ("seconds", True),
+        ("seconds", float("nan")),
+        ("seconds", -1),
+        ("peak_rss_bytes", 0),
+        ("peak_rss_bytes", None),
+        ("server_rss_sampled_peak_bytes", False),
+    ],
+)
+def test_aggregate_cannot_hide_invalid_trial(field, bad):
+    cost = {"seconds": 1, "peak_rss_bytes": 42, "server_rss_sampled_peak_bytes": 90}
+    sample = {"archive_bytes": 4096, "restore": cost}
+    invalid = (
+        sample | {field: bad}
+        if field == "archive_bytes"
+        else sample | {"restore": cost | {field: bad}}
+    )
+    with pytest.raises(ValueError, match="invalid"):
+        bench.archive_operation_costs({"afe": [sample, invalid, sample]}, 8, 128)
+
+
 @pytest.fixture
 def healthy_index():
     return {
@@ -272,7 +296,15 @@ def paired_kit(tmp_path, monkeypatch):
         elif "init" in command:
             Path(command[command.index("init") + 1]).touch()
         elif "lookup" in command:
-            return SimpleNamespace(returncode=1)
+            assert kwargs.get("capture_output")
+            reason = (
+                "Unavailable" if "--file-keyring" in command else "LiteFileKeyRequired"
+            )
+            return SimpleNamespace(
+                returncode=1,
+                stdout=b"",
+                stderr=f"antfly lite: failed (error.{reason})\n".encode(),
+            )
         else:
             assert "batch" in command or "run-until-idle" in command
 
@@ -296,6 +328,111 @@ def paired_kit(tmp_path, monkeypatch):
     monkeypatch.setattr(bench.subprocess, "check_output", scan)
     monkeypatch.setattr(bench, "measure", measure)
     return argv, calls
+
+
+@pytest.mark.parametrize("probe", ["absent", "source-key.json", "key.json"])
+@pytest.mark.parametrize(
+    "failure", ["success", "signal", "argument", "output", "other"]
+)
+def test_destination_requires_actual_key_denial(
+    paired_kit, monkeypatch, capsys, probe, failure
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from recovery.evidence import VerificationError
+
+    run = bench.subprocess.run
+
+    def fault(command, **kwargs):
+        result = run(command, **kwargs)
+        if "lookup" in command:
+            key = (
+                Path(command[command.index("--file-keyring") + 1]).name
+                if "--file-keyring" in command
+                else "absent"
+            )
+            if key == probe:
+                if failure == "output":
+                    result.stdout = b"unexpected document"
+                elif failure == "other":
+                    result.stderr = b"antfly lite: failed (error.CorruptInput)\n"
+                else:
+                    result.returncode = {"success": 0, "signal": -9, "argument": 2}[
+                        failure
+                    ]
+        return result
+
+    monkeypatch.setattr(bench.subprocess, "run", fault)
+    with pytest.raises((ValueError, VerificationError), match="rejection") as caught:
+        bench.main()
+    assert "unexpected document" not in str(caught.value)
+    assert not capsys.readouterr().out
+
+
+def test_restored_generation_must_survive_verification(paired_kit, monkeypatch):
+    scan = bench.subprocess.check_output
+
+    def replace(command):
+        result = scan(command)
+        target = Path(command[command.index("scan") + 1])
+        if target.name == "restored.aflite":
+            fresh = target.with_suffix(".new")
+            fresh.write_bytes(target.read_bytes())
+            fresh.replace(target)
+        return result
+
+    monkeypatch.setattr(bench.subprocess, "check_output", replace)
+    with pytest.raises(ValueError, match="restored Lite file changed"):
+        bench.main()
+
+
+@pytest.mark.parametrize(
+    "drift", [None, "source.aflite", "key.json", "destination-key.json"]
+)
+def test_archive_formats_use_one_protected_fixture(
+    paired_kit, monkeypatch, capsys, drift
+):
+    argv, calls = paired_kit
+    argv[argv.index("--compare-file-encryption")] = "--compare-archive-formats"
+    original = bench.measure
+
+    def measure(command, *, stdout=None):
+        if "restore" in command:
+            return original(command)
+        if "verify" in command:
+            archive = Path(command[command.index("--input") + 1])
+            stdout.write(
+                json.dumps(
+                    dict(
+                        cipher="aes256-gcm",
+                        size_bytes=archive.stat().st_size,
+                        sha256=bench.archive_sha256(archive),
+                    )
+                ).encode()
+            )
+        else:
+            assert "backup" in command
+            source = Path(command[command.index("backup") + 1])
+            archive = Path(command[command.index("--out") + 1])
+            archive.write_bytes(b"archive")
+            if drift and not calls:
+                path = source.parent / drift
+                fresh = path.with_suffix(".new")
+                fresh.write_bytes(path.read_bytes())
+                fresh.replace(path)
+        return {"seconds": 1.0, "peak_rss_bytes": 10}
+
+    monkeypatch.setattr(bench, "measure", measure)
+    if drift:
+        with pytest.raises(ValueError, match="Lite source or keyring changed"):
+            bench.main()
+        assert not capsys.readouterr().out
+        return
+    bench.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["encrypted_source_and_destination"]
+    assert report["verified_values_per_output"] == report["rows"] == 1
+    assert [row["format"] for row in report["samples"]] == ["afb", "afe", "afe", "afb"]
+    assert ["verify" in row for row in report["samples"]] == [False, True, True, False]
 
 
 @pytest.mark.parametrize("field", ["restore", "--keyring", "executable"])

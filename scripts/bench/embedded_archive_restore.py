@@ -507,7 +507,10 @@ def parse_profile(stderr):
         if not line.startswith("antfly_lite_restore "):
             print(line, file=sys.stderr)
             continue
-        fields = dict(item.split("=", 1) for item in line.split()[1:])
+        pairs = line.split()[1:]
+        fields = dict(item.split("=", 1) for item in pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate restore profile field")
         event = {"phase": fields["phase"]}
         if "low_memory" in fields:
             if fields["phase"] != "open_generation" or fields["low_memory"] not in (
@@ -523,6 +526,14 @@ def parse_profile(stderr):
             if not value.isdecimal():
                 raise ValueError(f"invalid restore profile counter {key}")
             event[key] = int(value)
+        # Native pressure snapshots return zero counters when unavailable.
+        # A process high-water mark spans every phase, including retries.
+        if (
+            not event["rss_bytes"]
+            or not event["peak_rss_bytes"]
+            or (events and event["peak_rss_bytes"] < events[-1]["peak_rss_bytes"])
+        ):
+            raise ValueError("missing or decreasing native restore RSS")
         # A snapshot belongs to the shared manager. Its high water marks
         # span phases and are independent of the resident process peak.
         if any(key in fields or key + "_peak" in fields for key in RESERVATIONS):
@@ -1149,6 +1160,10 @@ def verified_peak(report, *, cold=False, indexed=False):
     if cold:
         phases.append("peak_rss_bytes")
     previous = 0
+    if not cold and report.get("restore_phases"):
+        # Both the native profiler and the Python worker read ru_maxrss for
+        # this process. Publication finished before import returned to Python.
+        previous = report["restore_phases"][-1]["peak_rss_bytes"]
     for phase in phases:
         value = report.get(phase)
         if type(value) is not int or value <= 0 or value < previous:
