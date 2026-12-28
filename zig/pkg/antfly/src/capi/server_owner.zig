@@ -4372,40 +4372,26 @@ fn metadataSessionReadPrefixPage(read: *MetadataSessionRead, prefix: []const u8,
     defer scope.close();
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(read.alloc);
-    var entry = try cursor.seekAtOrAfter(if (after.len == 0) prefix else after);
-    if (entry != null and after.len != 0 and std.mem.eql(u8, entry.?.key, after)) entry = try cursor.next();
-    const session_record = @import("../metadata/transaction_session_record.zig");
-    var checked_generation = false;
-    var cache_generation: ?u64 = null;
-    var count: usize = 0;
-    while (entry) |row| {
-        if (!std.mem.startsWith(u8, row.key, prefix)) break;
-        const value = scope.getRange(row.key, 0, length) catch |err| switch (err) {
-            error.EndOfStream, error.NotFound => &.{},
-            error.Unsupported => cached: {
-                if (!checked_generation) {
-                    cache_generation = try session_record.cachedPrefixGeneration(&scope, read.alloc, read.group);
-                    checked_generation = true;
-                }
-                const generation = cache_generation orelse break :cached &.{};
-                const cached = session_record.cachedRangeForGeneration(&scope, read.alloc, read.group, row.key[read.prefix.len..], 0, length, generation) catch |cache_err| switch (cache_err) {
-                    error.EndOfStream => null,
-                    else => return cache_err,
-                };
-                break :cached cached orelse &.{};
-            },
-            else => return err,
-        };
-        var lengths: [4]u8 = undefined;
-        std.mem.writeInt(u16, lengths[0..2], @intCast(row.key.len), .little);
-        std.mem.writeInt(u16, lengths[2..4], @intCast(value.len), .little);
-        try bytes.appendSlice(read.alloc, &lengths);
-        try bytes.appendSlice(read.alloc, row.key);
-        try bytes.appendSlice(read.alloc, value);
-        count += 1;
-        if (count == 64) break;
-        entry = try cursor.next();
-    }
+    const Encoder = struct {
+        alloc: std.mem.Allocator,
+        output: *std.ArrayList(u8),
+
+        pub fn add(self: @This(), key: []const u8, value: []const u8) !void {
+            var lengths: [4]u8 = undefined;
+            std.mem.writeInt(u16, lengths[0..2], std.math.cast(u16, key.len) orelse return error.InvalidTransactionSessionRecord, .little);
+            std.mem.writeInt(u16, lengths[2..4], @intCast(value.len), .little);
+            try self.output.appendSlice(self.alloc, &lengths);
+            try self.output.appendSlice(self.alloc, key);
+            try self.output.appendSlice(self.alloc, value);
+        }
+    };
+    const page: @import("../metadata/transaction_session_record.zig").PrefixPage = .{
+        .group = read.group,
+        .prefix = prefix,
+        .after = if (after.len == 0) null else after,
+        .length = length,
+    };
+    try page.visit(read.alloc, &cursor, &scope, Encoder{ .alloc = read.alloc, .output = &bytes });
     const owned = try bytes.toOwnedSlice(read.alloc);
     out.* = .{ .ptr = if (owned.len == 0) null else owned.ptr, .len = @intCast(owned.len) };
 }

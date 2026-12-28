@@ -134,7 +134,7 @@ const Read = struct {
     arena: std.heap.ArenaAllocator,
     refs: std.atomic.Value(usize) = .init(1),
 
-    const vtable: erased.ReadTxn.VTable = .{ .abort = abort, .get = get, .open_cursor = cursor, .open_read_scope = scope, .count_prefix = count };
+    const vtable: erased.ReadTxn.VTable = .{ .abort = abort, .get = get, .open_cursor = cursor, .open_read_scope = scope, .count_prefix = count, .read_prefix_page = prefixPage };
 
     fn cast(ptr: *anyopaque) *Read {
         return @ptrCast(@alignCast(ptr));
@@ -178,6 +178,8 @@ const Read = struct {
         const value = try std.json.parseFromSlice(wire.ReadResult, a, response, .{ .allocate = .alloc_always });
         errdefer value.deinit();
         if (!std.meta.eql(value.value.cut.identity, self.cut.identity)) return error.CatalogGenerationChanged;
+        if (value.value.page != null and (input.selection != .prefix_page or value.value.entry != null or value.value.count != null))
+            return error.InvalidTransactionSessionRecord;
         return value;
     }
 
@@ -242,6 +244,49 @@ const Read = struct {
         const entry = result.entry orelse return null;
         if (!std.mem.eql(u8, entry.key, encoded)) return error.InvalidTransactionSessionRecord;
         return try wire.decodeBytes(a, entry.value, record.max_bytes + record.max_receipt_growth);
+    }
+
+    // Scan SQL session headers at a single journal epoch. A changed cut
+    // invalidates the entire page, even if every returned key is unchanged.
+    fn prefixPage(ptr: *anyopaque, alloc: A, prefix: []const u8, after: ?[]const u8, length: usize) ![]erased.Entry {
+        if (length == 0 or length > record.cached_prefix_bytes) return error.Unsupported;
+        const self = cast(ptr);
+        const a = self.arena.child_allocator;
+        var buffer: [96]u8 = undefined;
+        const logical = try self.logicalKey(prefix, &buffer);
+        if (!std.mem.startsWith(u8, logical, record.session_prefix)) return error.Unsupported;
+        if (after) |key| if (!std.mem.startsWith(u8, key, prefix)) return error.InvalidTransactionSessionRecord;
+        const start = try wire.encodeBytes(a, logical);
+        defer a.free(start);
+        const continuation = if (after) |key| try wire.encodeBytes(a, try self.logicalKey(key, &buffer)) else null;
+        defer if (continuation) |encoded| a.free(encoded);
+        const response = try self.query(a, .{ .prefix_page = .{ .prefix = start, .after = continuation, .length = @intCast(length) } });
+        defer response.deinit();
+        const page = response.value.page orelse return error.InvalidTransactionSessionRecord;
+        if (page.len > record.PrefixPage.max_rows) return error.InvalidTransactionSessionRecord;
+        const rows = try alloc.alloc(erased.Entry, page.len);
+        errdefer alloc.free(rows);
+        var initialized: usize = 0;
+        errdefer for (rows[0..initialized]) |row| {
+            alloc.free(row.key);
+            alloc.free(row.value);
+        };
+        var previous = after;
+        for (rows, page) |*row, item| {
+            const suffix = try wire.decodeBytes(a, item.key, 512);
+            defer a.free(suffix);
+            if (!std.mem.startsWith(u8, suffix, logical)) return error.InvalidTransactionSessionRecord;
+            const key = try record.keyAlloc(alloc, self.cut.identity.group, suffix);
+            errdefer alloc.free(key);
+            if (previous) |bound| if (std.mem.order(u8, key, bound) != .gt) return error.InvalidTransactionSessionRecord;
+            const bytes = try wire.decodeBytes(alloc, item.value, length);
+            errdefer alloc.free(bytes);
+            if (bytes.len != 0 and bytes.len != length) return error.InvalidTransactionSessionRecord;
+            row.* = .{ .key = key, .value = bytes };
+            initialized += 1;
+            previous = key;
+        }
+        return rows;
     }
 
     fn contains(ptr: *anyopaque, key: []const u8) !bool {
@@ -734,6 +779,67 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     defer opened.deinit();
     try std.testing.expectEqual(.beginning, opened.value.state);
     try std.testing.expectEqual(begin.begin.txn_id, opened.value.active_txn.?);
+
+    // Maintenance consumes up to 64 bounded headers in one pinned read.
+    // An intervening heartbeat invalidates a continuation even when none
+    // of the returned keys changed. One gateway cannot skip another's row.
+    const page_prefix = record.session_prefix ++ "page/";
+    {
+        var edit = try first.store.beginWrite();
+        errdefer edit.abort();
+        for (0..65) |i| {
+            var buf: [96]u8 = undefined;
+            const key = try std.fmt.bufPrint(&buf, page_prefix ++ "{d:0>3}", .{i});
+            try edit.put(key, if (i == 1) "x" else "head-staged-payload");
+        }
+        try edit.commit();
+    }
+    var reader = try second.store.beginRead();
+    defer reader.abort();
+    var page_arena = std.heap.ArenaAllocator.init(a);
+    defer page_arena.deinit();
+    const arena = page_arena.allocator();
+    const before_page = fixture.reads;
+    const page = try reader.readPrefixPage(arena, page_prefix, null, 4);
+    try std.testing.expectEqual(before_page + 1, fixture.reads);
+    try std.testing.expectEqual(64, page.len);
+    try std.testing.expectEqualStrings(page_prefix ++ "000", page[0].key);
+    try std.testing.expectEqualStrings("head", page[0].value);
+    try std.testing.expectEqualStrings("", page[1].value);
+    try std.testing.expectEqualStrings(page_prefix ++ "063", page[63].key);
+    const last = try reader.readPrefixPage(arena, page_prefix, page[63].key, 4);
+    try std.testing.expectEqual(1, last.len);
+    try std.testing.expectEqualStrings(page_prefix ++ "064", last[0].key);
+    try std.testing.expectEqual(0, (try reader.readPrefixPage(arena, page_prefix, last[0].key, 4)).len);
+    try std.testing.expectEqual(before_page + 3, fixture.reads);
+    const page_cut: wire.Cut = blk: {
+        var txn = try physical.beginRead();
+        defer txn.abort();
+        break :blk .{ .identity = Fixture.identity, .epoch = try record.readEpoch(&txn, arena, Fixture.identity.group) };
+    };
+    const row: wire.ReadResult.Entry = .{ .key = try wire.encodeBytes(arena, page[0].key), .value = try wire.encodeBytes(arena, "head") };
+    const repeated: [65]wire.ReadResult.Entry = @splat(row);
+    for ([_][]const wire.ReadResult.Entry{
+        &.{ row, row },
+        &repeated,
+        &.{.{ .key = try wire.encodeBytes(arena, "other"), .value = row.value }},
+        &.{.{ .key = row.key, .value = try wire.encodeBytes(arena, "h") }},
+    }) |invalid| {
+        fixture.malformed = .{ .cut = page_cut, .page = invalid };
+        try std.testing.expectError(error.InvalidTransactionSessionRecord, reader.readPrefixPage(arena, page_prefix, null, 4));
+    }
+    fixture.malformed = .{ .cut = page_cut, .page = &.{row} };
+    try std.testing.expectError(error.InvalidTransactionSessionRecord, reader.readPrefixPage(arena, page_prefix, page[0].key, 4));
+    fixture.malformed = null;
+    try std.testing.expectError(error.Unsupported, reader.readPrefixPage(arena, page_prefix, null, record.cached_prefix_bytes + 1));
+    try std.testing.expectError(error.InvalidTransactionSessionRecord, reader.readPrefixPage(arena, page_prefix, "other", 4));
+    {
+        var edit = try first.store.beginWrite();
+        errdefer edit.abort();
+        try edit.put("other-heartbeat", "changed");
+        try edit.commit();
+    }
+    try std.testing.expectError(error.SessionLeaseLost, reader.readPrefixPage(arena, page_prefix, page[63].key, 4));
 }
 
 test "remote transaction compare retries only a proven refusal within the original budget" {

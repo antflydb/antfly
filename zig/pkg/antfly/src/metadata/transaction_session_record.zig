@@ -220,6 +220,54 @@ fn generation(txn: anytype, marker_key: []const u8, epoch: u64) !?u64 {
 
 pub const RangeRead = enum { ordinary, bounded_probe };
 
+/// One bounded scan of a pinned session journal. Both the storage owner
+/// and an in-process catalog use the same exclusive continuation and cache
+/// generation. An unavailable prefix leaves the key visible to the reader.
+pub const PrefixPage = struct {
+    pub const max_rows = 64;
+    group: u64,
+    prefix: []const u8,
+    after: ?[]const u8,
+    length: usize,
+
+    pub fn visit(self: PrefixPage, alloc: std.mem.Allocator, cursor: anytype, scope: anytype, sink: anytype) !void {
+        var buffer: [96]u8 = undefined;
+        const namespace = try prefixForGroup(&buffer, self.group);
+        if (self.length > cached_prefix_bytes or !std.mem.startsWith(u8, self.prefix, namespace)) return error.InvalidTransactionSessionRecord;
+        if (self.after) |key| if (!std.mem.startsWith(u8, key, self.prefix)) return error.InvalidTransactionSessionRecord;
+        var entry = try cursor.seekAtOrAfter(self.after orelse self.prefix);
+        if (self.after) |key| if (entry != null and std.mem.eql(u8, entry.?.key, key)) {
+            entry = try cursor.next();
+        };
+        var checked_generation = false;
+        var cache_generation: ?u64 = null;
+        var count: usize = 0;
+        while (entry) |row| {
+            if (!std.mem.startsWith(u8, row.key, self.prefix)) break;
+            const value = scope.getRange(row.key, 0, self.length) catch |err| switch (err) {
+                error.EndOfStream, error.NotFound => &.{},
+                error.Unsupported => cached: {
+                    if (!checked_generation) {
+                        cache_generation = try cachedPrefixGeneration(scope, alloc, self.group);
+                        checked_generation = true;
+                    }
+                    const gen = cache_generation orelse break :cached &.{};
+                    const cached = cachedRangeForGeneration(scope, alloc, self.group, row.key[namespace.len..], 0, self.length, gen) catch |cache_err| switch (cache_err) {
+                        error.EndOfStream => null,
+                        else => return cache_err,
+                    };
+                    break :cached cached orelse &.{};
+                },
+                else => return err,
+            };
+            try sink.add(row.key, value);
+            count += 1;
+            if (count == max_rows) break;
+            entry = try cursor.next();
+        }
+    }
+};
+
 pub fn readRange(scope: anytype, a: std.mem.Allocator, group: u64, physical: []const u8, logical: []const u8, offset: u64, length: usize, mode: RangeRead) ![]const u8 {
     return scope.getRange(physical, offset, length) catch |err| switch (err) {
         error.Unsupported => {

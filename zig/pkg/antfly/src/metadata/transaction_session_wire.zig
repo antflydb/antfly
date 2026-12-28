@@ -41,9 +41,16 @@ pub const Read = struct {
         epoch,
         get: []const u8,
         prefix: struct { key: []const u8, length: u16 },
+        prefix_page: PrefixPage,
         scan: Scan,
         count: []const u8,
     },
+};
+
+pub const PrefixPage = struct {
+    prefix: []const u8,
+    after: ?[]const u8,
+    length: u16,
 };
 
 pub const Scan = struct {
@@ -58,6 +65,7 @@ pub const ReadResult = struct {
     cut: Cut,
     entry: ?Entry = null,
     count: ?u64 = null,
+    page: ?[]const Entry = null,
 
     pub const Entry = struct {
         key: []const u8,
@@ -138,7 +146,11 @@ pub fn read(a: A, txn: *erased.ReadTxn, identity: Identity, request: Read) ![]u8
             const physical = try record.keyAlloc(scratch, identity.group, key);
             var scope = try txn.openReadScope(scratch);
             defer scope.close();
-            if (record.readRange(&scope, scratch, identity.group, physical, key, 0, probe.length, .ordinary)) |value| {
+            const observed = if (std.mem.startsWith(u8, key, record.session_prefix))
+                probeHeader(&scope, scratch, identity.group, physical, key, probe.length)
+            else
+                record.readRange(&scope, scratch, identity.group, physical, key, 0, probe.length, .ordinary);
+            if (observed) |value| {
                 result.entry = .{ .key = probe.key, .value = try encodeBytes(scratch, value) };
             } else |err| switch (err) {
                 error.NotFound => {},
@@ -148,12 +160,63 @@ pub fn read(a: A, txn: *erased.ReadTxn, identity: Identity, request: Read) ![]u8
             }
         },
         .scan => |selection| result.entry = try scan(scratch, txn, identity.group, selection),
+        .prefix_page => |page| result.page = try prefixPage(scratch, txn, identity.group, page),
         .count => |encoded| {
             const key = try decodeBytes(scratch, encoded, 512);
             result.count = try txn.countPrefix(try record.keyAlloc(scratch, identity.group, key));
         },
     }
     return std.json.Stringify.valueAlloc(a, result, .{});
+}
+
+fn probeHeader(scope: *erased.ReadScope, a: A, group: u64, physical: []const u8, logical: []const u8, length: usize) ![]const u8 {
+    // The storage owner supports a bounded probe independently of its full
+    // value range reader. A cold legacy header can use the normal SQL fallback.
+    return scope.probePrefix(physical, length) catch |err| switch (err) {
+        error.Unsupported => (try record.cachedRange(scope, a, group, logical, 0, length)) orelse error.EndOfStream,
+        else => err,
+    };
+}
+
+/// This is a range observation. It always requires the exact original epoch,
+/// including when the reader asks for the next page of an existing scan.
+fn prefixPage(a: A, txn: *erased.ReadTxn, group: u64, request: PrefixPage) ![]const ReadResult.Entry {
+    if (request.length == 0 or request.length > record.cached_prefix_bytes) return error.InvalidTransactionSessionRecord;
+    const logical = try decodeBytes(a, request.prefix, 512);
+    if (!std.mem.startsWith(u8, logical, record.session_prefix)) return error.InvalidTransactionSessionRecord;
+    const prefix = try record.keyAlloc(a, group, logical);
+    const after = if (request.after) |encoded| try record.keyAlloc(a, group, try decodeBytes(a, encoded, 512)) else null;
+    if (after) |key| if (!std.mem.startsWith(u8, key, prefix)) return error.InvalidTransactionSessionRecord;
+    const Encoder = struct {
+        alloc: A,
+        namespace_len: usize,
+        rows: std.ArrayList(ReadResult.Entry) = .empty,
+
+        pub fn add(self: *@This(), key: []const u8, value: []const u8) !void {
+            if (self.rows.items.len == record.PrefixPage.max_rows or key.len < self.namespace_len or key.len > self.namespace_len + 512 or value.len > record.cached_prefix_bytes) return error.InvalidTransactionSessionRecord;
+            try self.rows.append(self.alloc, .{
+                .key = try encodeBytes(self.alloc, key[self.namespace_len..]),
+                .value = try encodeBytes(self.alloc, value),
+            });
+        }
+    };
+    var encoder: Encoder = .{ .alloc = a, .namespace_len = prefix.len - logical.len };
+    if (txn.readPrefixPage(a, prefix, after, request.length)) |rows| {
+        for (rows) |row| {
+            if (!std.mem.startsWith(u8, row.key, prefix)) return error.InvalidTransactionSessionRecord;
+            try encoder.add(row.key, row.value);
+        }
+    } else |err| {
+        if (err != error.Unsupported) return err;
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        cursor.setKeysOnly();
+        var scope = try txn.openReadScope(a);
+        defer scope.close();
+        const page: record.PrefixPage = .{ .group = group, .prefix = prefix, .after = after, .length = request.length };
+        try page.visit(a, &cursor, &scope, &encoder);
+    }
+    return encoder.rows.items;
 }
 
 fn scan(a: A, txn: *erased.ReadTxn, group: u64, request: Scan) !?ReadResult.Entry {
