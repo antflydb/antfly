@@ -12601,7 +12601,7 @@ pub const DataServer = struct {
         // A failed observation may be retried by the next durable scan.
         // Keep the stage of the final failure without logging the table,
         // transaction, owner or request. This never controls retry policy.
-        const Stage = enum { hint, initial_proof, route, descriptor, binding, continuation, driver_busy, completed_prefix, leader_term, coordinator, read_resolve, read_retire, read_purge, destination, resolve, seal, retire, purge, abort };
+        const Stage = enum { hint, initial_proof, route, binding, continuation, driver_busy, completed_prefix, leader_term, coordinator, read_resolve, read_retire, read_purge, destination, resolve, seal, retire, purge, abort };
 
         fn mark(job: *@This(), stage: Stage) void {
             if (trace_statement_rounds or @import("builtin").is_test) job.stage = stage;
@@ -12657,16 +12657,10 @@ pub const DataServer = struct {
             const fence = driver.peers.fence;
             const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
             if (!std.meta.eql(job.lineage, timeline.lineage)) return error.InvalidTimelineOwner;
-            const owner = server.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-            job.mark(.descriptor);
-            var desc = try owner.loadDescriptorWithContext(server.alloc, group, job.table, .{
-                .deadline_ns = deadline,
-                .cancellation = driver.peers.cancellation,
-            });
-            defer desc.deinit(server.alloc);
-            job.mark(.binding);
-            const binding = try owner.statementVerifier(group, job.table, desc, deadline).statementBindingWithCancellation(driver.peers.cancellation);
-            if (!std.meta.eql(binding.domain() orelse return error.InvalidTimelineOwner, job.incarnation)) return error.InvalidTimelineOwner;
+            // Both expiry and terminal recovery start with coordinator().
+            // It checks the queued domain on the same cut as the participant.
+            if (server.kernel_owner_source == null) return error.StorageKernelOwnerUnavailable;
+            if (platform_time.monotonicNs() >= deadline) return error.Timeout;
             const recovery = @import("statement_recovery.zig");
             if (job.decision.phase == .begun or job.decision.phase == .prepared) {
                 const limits = @import("../storage/server_transaction_recovery_contract.zig").Config{};
@@ -12810,12 +12804,11 @@ pub const DataServer = struct {
         if (!owner.hasDurableTimelineRecovery()) return error.ReadUnavailable;
         const group = fence.route.group_id;
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
-        const decision = try readStatementParticipantControlled(ptr, alloc, group, table, id, fence, deadline, cancellation);
+        const observed = try readStatementParticipantOwner(ptr, alloc, group, table, id, fence, deadline, cancellation, .decision);
+        if (self.kernel_owner_source != owner) return error.InvalidTimelineOwner;
+        const decision = observed.participant;
         const instant = try committedDecisionInstant(decision, group, version, groups);
-        var desc = try owner.loadDescriptorWithContext(alloc, group, table, .{ .deadline_ns = deadline, .cancellation = cancellation });
-        defer desc.deinit(alloc);
-        const binding = try owner.statementVerifier(group, table, desc, deadline).statementBindingWithCancellation(cancellation);
-        const incarnation = binding.domain() orelse return error.InvalidTimelineOwner;
+        const incarnation = try observed.recoveryIncarnation(timeline.lineage, null);
         if (platform_time.monotonicNs() >= deadline) return error.Timeout;
         try cancellation.check();
         // A concurrent hint can be an earlier phase or an older term.
@@ -12958,13 +12951,16 @@ pub const DataServer = struct {
             self.job.mark(.coordinator);
             var budget = ObservationBudget{ .deadline = self.peers.deadline };
             const result = while (true) {
-                break readStatementParticipantControlled(self.job.server, self.peers.alloc, self.job.decision.groups[0], self.job.table, self.job.id, self.peers.fence, self.peers.deadline, self.peers.cancellation) catch |err| {
+                break readStatementParticipantOwner(self.job.server, self.peers.alloc, self.job.decision.groups[0], self.job.table, self.job.id, self.peers.fence, self.peers.deadline, self.peers.cancellation, .decision) catch |err| {
                     try self.job.server.waitForStatementObservation(&budget, err);
                     continue;
                 };
             };
             try self.check();
-            return result;
+            self.job.mark(.binding);
+            _ = try result.recoveryIncarnation(self.job.lineage, self.job.incarnation);
+            self.job.mark(.coordinator);
+            return result.participant;
         }
 
         pub fn read(self: *@This(), group: u64, action: @import("statement_recovery.zig").Action) !@import("statement_entry.zig").ParticipantProbe {
@@ -13503,7 +13499,7 @@ pub const DataServer = struct {
                 const started = platform_time.monotonicNs();
                 self.statement_stats.add(.delivered_projection_checks, 1);
                 defer self.statement_stats.add(.delivered_projection_check_ns, platform_time.monotonicNs() -| started);
-                const current = ParticipantOwner{ .target = .{ .root = sample.probe.binding.root, .sequence = sample.replay_sequence }, .participant = held };
+                const current = ParticipantOwner{ .target = .{ .root = sample.probe.binding.root, .sequence = sample.replay_sequence }, .participant = held, .history = sample.probe.progress.owner };
                 if (sample.probe.progress.seal == null and try current.coversDelivery(alloc, table_name, group_id, req)) {
                     try self.validateDeliveredProjection(group_id, fence, sample, probe_deadline, route.visibility_cancellation);
                     self.statement_stats.add(.delivered_projection_bound, 1);
@@ -32342,6 +32338,25 @@ pub const DataServer = struct {
     const ParticipantOwner = struct {
         participant: @import("kernel_owner_abi").StatementParticipantResult,
         target: AppliedTarget,
+        history: @import("antfly_local_sources").storage_db_apply_receipts.visibility.Owner,
+
+        // Only a local linearizable observation supplies recovery identity.
+        // The owner checked the lineage and root/namespace domain for both
+        // probes under one lease. A later lookup could name a different root.
+        fn fromObservation(observed: *const antfly.public_api.ProvisionedKernelOwnerSource.StatementObservation) !@This() {
+            return .{
+                .participant = observed.participant orelse return error.ReadUnavailable,
+                .target = .{ .root = observed.progress.binding.root, .sequence = observed.replay_sequence },
+                .history = observed.progress.progress.owner,
+            };
+        }
+
+        fn recoveryIncarnation(self: *const @This(), lineage: [16]u8, expected: ?[16]u8) ![16]u8 {
+            if (self.target.root == 0 or !std.meta.eql(lineage, self.history.lineage) or
+                std.mem.allEqual(u8, &self.history.incarnation, 0)) return error.InvalidTimelineOwner;
+            if (expected) |prior| if (!std.meta.eql(prior, self.history.incarnation)) return error.InvalidTimelineOwner;
+            return self.history.incarnation;
+        }
 
         fn coversDelivery(self: *const @This(), alloc: std.mem.Allocator, table: []const u8, group: u64, req: antfly.db.types.BatchRequest) !bool {
             if (self.target.root == 0 or self.participant.phase != .committed or self.participant.retired != 0) return false;
@@ -32402,10 +32417,7 @@ pub const DataServer = struct {
                 try barrier.vtable.validate_frozen.?(barrier.ptr, group_id, cut.proof, deadline_ns, cancellation);
                 try cancellation.check();
                 if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
-                return .{
-                    .participant = cut.observed.participant orelse return error.ReadUnavailable,
-                    .target = .{ .root = cut.observed.progress.binding.root, .sequence = cut.observed.replay_sequence },
-                };
+                return ParticipantOwner.fromObservation(&cut.observed);
             },
             .raft => {},
         };
@@ -32437,10 +32449,7 @@ pub const DataServer = struct {
         // Exact Raft position alone cannot detect a local catalog swap
         // while the owner observed the participant.
         try @import("statement_recovery.zig").checkParticipantCatalog(sample, completed);
-        return .{
-            .participant = observed.participant orelse return error.ReadUnavailable,
-            .target = .{ .root = observed.progress.binding.root, .sequence = observed.replay_sequence },
-        };
+        return ParticipantOwner.fromObservation(&observed);
     }
 
     fn localRaftTxnStatusTargetUri(
@@ -71042,7 +71051,7 @@ fn consumerTests() type {
                 .transaction = .{ .resolve = .{ .txn_id = @splat(9), .commit_version = 19, .status = .committed } },
                 .sync_level = .full_index,
             };
-            var current: DataServer.ParticipantOwner = .{ .target = .{ .root = 27 }, .participant = .{
+            var current: DataServer.ParticipantOwner = .{ .target = .{ .root = 27 }, .history = .{ .lineage = @splat(1), .incarnation = @splat(2) }, .participant = .{
                 .phase = .committed,
                 .count = 2,
                 .ordinal = 1,
@@ -75937,6 +75946,50 @@ fn consumerTests() type {
             try std.testing.expectError(error.InvalidTimelineDecision, DataServer.committedDecisionInstant(observed, 16, 19, roster));
         }
 
+        test "statement protocol preflight binds recovery to the participant's exact owner" {
+            const T = @import("antfly_local_sources").storage_statement_read_fence.timeline.Time;
+            const lineage: [16]u8 = @splat(1);
+            const binding = @import("antfly_local_sources").storage_db_apply_receipts.visibility.Binding{
+                .root = 27,
+                .namespace = .{ .table_id = 7, .shard_id = 8, .range_id = 9 },
+            };
+            const incarnation = binding.domain() orelse return error.TestUnexpectedResult;
+            var cut: antfly.public_api.ProvisionedKernelOwnerSource.StatementObservation = .{
+                .progress = .{
+                    .binding = binding,
+                    .progress = .{
+                        .owner = .{ .lineage = lineage, .incarnation = incarnation },
+                        .position = .{ .term = 2, .index = 10 },
+                        .last = T.tick(8),
+                        .closed = T.tick(7),
+                    },
+                },
+                .participant = .{ .phase = .committed, .timestamp = 19, .count = 1 },
+                .replay_sequence = 37,
+            };
+            cut.participant.?.groups[0] = 8;
+            std.mem.writeInt(u128, &cut.participant.?.logical, 123, .big);
+            const submitted = try DataServer.ParticipantOwner.fromObservation(&cut);
+            const queued = try submitted.recoveryIncarnation(lineage, null);
+            try std.testing.expectEqual(incarnation, queued);
+            try std.testing.expectEqual(37, submitted.target.sequence);
+            try std.testing.expectError(error.InvalidTimelineOwner, submitted.recoveryIncarnation(@splat(2), queued));
+
+            // A later observation can have identical participant bytes but
+            // a different physical owner after restore or range replacement.
+            for (0..2) |i| {
+                cut.progress.binding = binding;
+                if (i == 0) cut.progress.binding.root += 1 else cut.progress.binding.namespace.range_id += 1;
+                cut.progress.progress.owner.incarnation = cut.progress.binding.domain() orelse return error.TestUnexpectedResult;
+                const replaced = try DataServer.ParticipantOwner.fromObservation(&cut);
+                try std.testing.expectEqual(@as(u128, 123), try DataServer.committedDecisionInstant(replaced.participant, 8, 19, &.{8}));
+                try std.testing.expectError(error.InvalidTimelineOwner, replaced.recoveryIncarnation(lineage, queued));
+            }
+            try std.testing.expectEqual(incarnation, try submitted.recoveryIncarnation(lineage, queued));
+            cut.participant = null;
+            try std.testing.expectError(error.ReadUnavailable, DataServer.ParticipantOwner.fromObservation(&cut));
+        }
+
         test "statement protocol preflight rejects expiry authority after a same-term remount" {
             const work = try RaftLocalWork.fromProof(.{ .term = 5, .local_mount = 8 });
             try work.requireCurrent(.{ .term = 5, .replica_epoch = 8 });
@@ -76228,7 +76281,7 @@ fn consumerTests() type {
                 fn owner(s: *@This()) !DataServer.ParticipantOwner {
                     s.calls += 1;
                     if (s.calls == 1) return s.failure;
-                    var result = DataServer.ParticipantOwner{ .participant = .{ .phase = .committed, .count = 1, .timestamp = 37 }, .target = .{ .root = 77 } };
+                    var result = DataServer.ParticipantOwner{ .participant = .{ .phase = .committed, .count = 1, .timestamp = 37 }, .target = .{ .root = 77 }, .history = .{ .lineage = @splat(1), .incarnation = @splat(2) } };
                     result.participant.groups[0] = 11;
                     std.mem.writeInt(u128, &result.participant.logical, 37, .big);
                     try result.participant.validate(11);
