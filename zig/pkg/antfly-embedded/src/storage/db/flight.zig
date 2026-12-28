@@ -137,6 +137,19 @@ pub const Recorder = struct {
     incident: Snapshot = .{},
     generation: u64 = 0,
 
+    // A timed-out request can fill the first tail before its worker
+    // completes. Preserve one more severe event and its neighbors until
+    // the consumer drains the first incident. Keep both windows bounded.
+    follow: [2 * follow_head]Event = undefined,
+    follow_count: usize = 0,
+
+    const follow_head = 8; // Includes the trigger.
+    fn nextId(self: *Recorder) u64 {
+        self.generation +%= 1;
+        if (self.generation == 0) self.generation = 1;
+        return self.generation;
+    }
+
     fn enter(self: *Recorder) bool {
         return self.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null;
     }
@@ -156,9 +169,7 @@ pub const Recorder = struct {
         if (saved.trigger_id == 0 and severe) {
             // First severe event wins. Reserve tail space even if the
             // rolling ring already wrapped. Later triggers cannot evict it.
-            self.generation +%= 1;
-            if (self.generation == 0) self.generation = 1;
-            saved.trigger_id = self.generation;
+            saved.trigger_id = self.nextId();
             saved.count = @min(self.current.count, capacity - post_trigger);
             self.current.copyLatest(saved.entries[0..saved.count]);
             saved.trigger_index = saved.count - 1;
@@ -167,6 +178,16 @@ pub const Recorder = struct {
             saved.entries[saved.count] = event;
             saved.count += 1;
             saved.remaining -= 1;
+        } else if (self.follow_count != 0) {
+            if (self.follow_count < self.follow.len) {
+                self.follow[self.follow_count] = event;
+                self.follow_count += 1;
+            }
+        } else if (severe) {
+            // The first tail has already supplied at least post_trigger
+            // events, so the rolling ring contains a complete short head.
+            self.current.copyLatest(self.follow[0..follow_head]);
+            self.follow_count = follow_head;
         }
         return true;
     }
@@ -208,23 +229,39 @@ pub const Recorder = struct {
         if (saved.remaining != 0 and now -| saved.entries[trigger].end_ns < 30 * std.time.ns_per_s) return false;
         out.* = saved.*;
         out.dropped = self.dropped.load(.monotonic);
-        saved.* = .{};
+        self.advanceIncident();
         return true;
+    }
+
+    // Caller holds the guard. Never overwrite an incident already handed
+    // to a consumer or reuse its id for a queued completion.
+    fn advanceIncident(self: *Recorder) void {
+        const saved = &self.incident;
+        if (self.follow_count == 0) {
+            saved.trigger_id = 0;
+            saved.trigger_index = null;
+            saved.remaining = 0;
+            saved.count = 0;
+            return;
+        }
+        saved.trigger_id = self.nextId();
+        saved.trigger_index = follow_head - 1;
+        saved.count = self.follow_count;
+        saved.remaining = self.follow.len - self.follow_count;
+        @memcpy(saved.entries[0..saved.count], self.follow[0..saved.count]);
+        self.follow_count = 0;
     }
 
     pub fn releaseIncident(self: *Recorder, trigger_id: u64) bool {
         if (trigger_id == 0 or !self.enter()) return false;
         defer self.leave();
         if (trigger_id != self.incident.trigger_id) return false;
-        self.incident.trigger_id = 0;
-        self.incident.remaining = 0;
-        self.incident.count = 0;
-        self.incident.trigger_index = null;
+        self.advanceIncident();
         return true;
     }
 };
 
-const FlightState = @import("operation_state.zig").shared("antfly_operation_flight_v6", Recorder, .{}, false);
+const FlightState = @import("operation_state.zig").shared("antfly_operation_flight_v7", Recorder, .{}, false);
 
 pub fn provideState() void {
     FlightState.provide();
@@ -258,12 +295,44 @@ test "flight recorder preserves preceding and following operations across wraps"
     try std.testing.expectEqual(capacity * 2, out.items()[0].end_ns);
     try std.testing.expect(out.trigger_index == null);
     try std.testing.expect(r.releaseIncident(first_id));
+    try std.testing.expect(r.snapshot(.incident, &out));
+    try std.testing.expect(!r.releaseIncident(first_id));
+    try std.testing.expectEqual(trigger + post_trigger + 1, out.items()[out.trigger_index.?].end_ns);
+    try std.testing.expect(r.releaseIncident(out.trigger_id));
     try std.testing.expect(!r.snapshot(.incident, &out));
     try std.testing.expect(r.record(.{ .op = .query, .end_ns = 900, .wall_ns = 5, .outcome = .timeout }, true));
     try std.testing.expect(!r.releaseIncident(first_id));
     try std.testing.expect(r.snapshot(.incident, &out));
     try std.testing.expectEqual(post_trigger, out.remaining);
     try std.testing.expectEqual(Outcome.timeout, out.items()[out.trigger_index.?].outcome);
+}
+
+test "flight recorder preserves ordered apply after the timed-out write tail fills" {
+    var r = Recorder{};
+    var copy: Snapshot = undefined;
+    const second: u64 = std.time.ns_per_s;
+    try std.testing.expect(r.record(.{ .op = .write, .end_ns = 5 * second, .wall_ns = 5 * second, .outcome = .failed }, true));
+    for (0..post_trigger) |i| {
+        try std.testing.expect(r.record(.{ .op = .statement_close, .end_ns = 6 * second + i, .wall_ns = 1 }, false));
+    }
+    const worker = Event{ .op = .consensus_apply, .shard = 41, .rows_or_index = 7, .end_ns = 10 * second, .wall_ns = 10 * second };
+    try std.testing.expect(r.record(worker, true));
+    try std.testing.expect(r.takeReady(11 * second, &copy));
+    try std.testing.expectEqual(Operation.write, copy.items()[copy.trigger_index.?].op);
+    try std.testing.expectEqual(1 + post_trigger, copy.count);
+    try std.testing.expect(!r.releaseIncident(copy.trigger_id));
+    try std.testing.expect(!r.takeReady(12 * second, &copy));
+    // The old tail and the new trigger must both survive a rolling wrap.
+    for (0..capacity) |i| {
+        try std.testing.expect(r.record(.{ .op = .flush, .end_ns = 13 * second + i, .wall_ns = 1 }, false));
+    }
+    try std.testing.expect(r.takeReady(14 * second, &copy));
+    try std.testing.expectEqual(2, copy.trigger_id);
+    const trigger = copy.trigger_index.?;
+    try std.testing.expectEqual(Operation.statement_close, copy.items()[trigger - 1].op);
+    try std.testing.expectEqualDeep(worker, copy.items()[trigger]);
+    try std.testing.expectEqual(Operation.flush, copy.items()[trigger + 1].op);
+    try std.testing.expect(!r.takeReady(std.math.maxInt(u64), &copy));
 }
 
 test "flight recorder drops contended writes and never waits for snapshots" {

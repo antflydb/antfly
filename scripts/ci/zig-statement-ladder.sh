@@ -338,6 +338,7 @@ for required in \
     "retained read client search cohort intersects native primary pins after coordinator loss" \
     "retained read client search cohort binds the first projection wait to the terminal owner" \
     "retained read client search cohort binds primary attachments before graph traversal" \
+    "flight recorder preserves ordered apply after the timed-out write tail fills" \
     "retained read client search cohort resumes the committed replay cut after a publication yield" \
     "graph admission reserves SQL cursor cleanup storage before opening an owner" \
     "relational statement retries unavailable capture and releases fences before pages or deadline" \
