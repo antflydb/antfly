@@ -9,11 +9,42 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+### Main run 2127m1
+
+Merge `4218d9e659` includes `ff15a3270c` from upstream main. This changes
+native directory protection, split and merge machinery, owner descriptors,
+worker authorization for joins and managed checkpoint recovery. Rebuild
+all participants. A successful pre-merge run cannot qualify those changes.
+Use this upstream revision as the baseline for the controlled comparison.
+
+The first build exposed two protocol collisions. Retain upstream error
+identity 1330 and checkpoint successor log tag 134. The experimental
+publication command now uses 146. Use fresh clusters for these checks.
+
+### Main run 2127m2
+
+On Stinkbug, the pre-fix storage test at `5196627697` passed 224 of
+226 tests without leaks. Both new negative controls failed as intended.
+
+- A match-all hourly histogram with stored hits disabled saw
+  `CatalogGenerationChanged` after declining a stale materialization.
+  The row scanner consulted the caller’s hit projection while the fold
+  expected full input. Both paths must use the normalized internal page.
+- With the aggregation slice fully reserved, the clean index still returned
+  an encoded partial. Charge corrected and clean shard work and coordinator
+  merging through the last result allocation. A budget decline must still
+  pass the live policy check.
+
+Reproduce with `statement-admission-test` and the ladder’s fresh flags.
+The private payload session test passed. It requires one reference per
+transaction and reads an external vector after releasing both ancestors.
+
 ### Main run 2127k4
 
 The stripped Debug build at `2c8729ab89` includes upstream `dc690a91c2`.
 It used the ladder's fresh timeline, fault injection and terminal tracing
-with one Zig job. The server, lineage and data targets passed. The 15
+with one Zig job. The server built and the focused groups passed 2 lineage,
+61 data, 574 storage and API, and 142 ranked tests. The 15
 focused integration cases passed, including four joins, graph predicates,
 three-range feeds after a cold restart, manual splits, restore and a
 cold majority on the split middle range of a restored table. Both Raft
@@ -35,6 +66,12 @@ The medium stage completed 761 reads across 32 replacements on a
 60 checks while a decision was unresolved, then observed abort and
 retirement. The COMMIT and seal crash cases passed. The host was also
 compiling unrelated code. These are functional results only.
+
+The second selection completed 90 more integration cases with zero
+failures. It includes rollback after writes overtook the split copy with
+and without an election, lost successor and split acknowledgments, and
+participant loss during resolution. In total, 105 cases passed. This
+excludes the recovery-only binary and does not qualify the next merge.
 
 The proposal change in `9ab25228d0` follows the
 [write protocol](statement-visibility.md#write-protocol). It bounds

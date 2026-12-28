@@ -52,6 +52,11 @@ ambiguous metadata outcomes. Earlier failures, including the medium 504,
 remain in the evidence. Reproduce or explain each failure before clearing
 its gate. Qualify the revised password, control and clock paths together.
 
+The [next candidate](published-search-reads-evidence.md#main-run-2127m1)
+includes the upstream encryption and worker authorization changes at
+`ff15a3270c`. Repeat the native checks and verify revocation through the
+last delivery boundary on both buffered and typed responses.
+
 **Release is blocked** pending the checks below on one revision.
 The [2125 profile](published-search-reads-evidence.md#main-runs-2124-and-2125)
 verified 6,438 reads and 1,200 indexed replacements on the full skewed
