@@ -14781,19 +14781,7 @@ pub const DataServer = struct {
             if (apply.statement_permit != null or apply.statement_server != self or
                 apply.kernel_owner_source != self.kernel_owner_source) return error.ReadUnavailable;
             try @import("statement_recovery.zig").checkParticipantCatalog(sample.before, proof);
-            break :raft .{
-                .group_id = group,
-                .local_leader = true,
-                .incarnation = proof.incarnation,
-                .mount = proof.local_mount,
-                .term = proof.term,
-                .committed = proof.applied_index,
-                .completed = proof.applied_index,
-                .current_term_barrier = .{ .term = proof.term, .index = proof.applied_index },
-                .activation = timeline,
-                .maintenance_allowed = true,
-                .outstanding_index = null,
-            };
+            break :raft close.Admission.atRaftBarrier(group, timeline, proof, proof.applied_index, true);
         };
         try cancellation.check();
         if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
@@ -15235,19 +15223,8 @@ pub const DataServer = struct {
         const apply = self.data_raft_apply orelse return;
         if (status.conf_state.voters_outgoing.len != 0 or
             apply.statement_permit != null or apply.statement_server != self or apply.kernel_owner_source != owner) return;
-        if (!try commands.admitsClose(target, before, probe, .{
-            .group_id = group,
-            .local_leader = true,
-            .incarnation = proof.incarnation,
-            .mount = proof.local_mount,
-            .term = proof.term,
-            .committed = status.hard.commit_index,
-            .completed = proof.applied_index,
-            .current_term_barrier = .{ .term = proof.term, .index = proof.applied_index },
-            .activation = timeline,
-            .maintenance_allowed = true,
-            .outstanding_index = null,
-        }, status.last_index)) return error.ReadUnavailable;
+        const current = @import("statement_close.zig").Admission.atRaftBarrier(group, timeline, proof, status.hard.commit_index, true);
+        if (!try commands.admitsClose(target, before, probe, current, status.last_index)) return error.ReadUnavailable;
         if (self.background_jobs_shutdown.load(.acquire)) return;
         if (self.dataRaftMonotonicNs() >= deadline) return error.ReadUnavailable;
         apply.statement_permit = .{ .group = group, .completed = proof.applied_index, .bytes = encoded, .target = digest };
@@ -37776,19 +37753,9 @@ pub const DataServer = struct {
             apply.kernel_owner_source != self.kernel_owner_source or status.conf_state.voters_outgoing.len != 0 or
             proof.applied_index != status.last_index or proof.local_catalog != sample.before.local_catalog)
             return error.ReadUnavailable;
-        if (!try @import("statement_close.zig").admitsProposal(fence, sample.before, sample.probe.binding, sample.probe.progress, .{
-            .group_id = group,
-            .local_leader = true,
-            .incarnation = proof.incarnation,
-            .mount = proof.local_mount,
-            .term = proof.term,
-            .committed = status.hard.commit_index,
-            .completed = proof.applied_index,
-            .current_term_barrier = .{ .term = proof.term, .index = proof.applied_index },
-            .activation = fence.statement_timeline,
-            .maintenance_allowed = true,
-            .outstanding_index = null,
-        })) return error.ReadUnavailable;
+        const close = @import("statement_close.zig");
+        const current = close.Admission.atRaftBarrier(group, fence.statement_timeline, proof, status.hard.commit_index, true);
+        if (!try close.admitsProposal(fence, sample.before, sample.probe.binding, sample.probe.progress, current)) return error.ReadUnavailable;
         apply.statement_permit = .{ .group = group, .completed = proof.applied_index, .bytes = bytes, .target = sample.route_digest };
     }
 
@@ -39245,19 +39212,7 @@ pub const DataServer = struct {
                             const timeline = fence.statement_timeline.?;
                             const commands = @import("statement_entry.zig");
                             const target: commands.Target = .{ .table = table_name, .fence = &fence, .descriptor = storage_owner_descriptor.?.view() };
-                            const current: @import("statement_close.zig").Admission = .{
-                                .group_id = group_id,
-                                .local_leader = true,
-                                .incarnation = proof.incarnation,
-                                .mount = proof.local_mount,
-                                .term = proof.term,
-                                .committed = status.hard.commit_index,
-                                .completed = proof.applied_index,
-                                .current_term_barrier = .{ .term = proof.term, .index = proof.applied_index },
-                                .activation = timeline,
-                                .maintenance_allowed = routed_write_admission != null,
-                                .outstanding_index = null,
-                            };
+                            const current = @import("statement_close.zig").Admission.atRaftBarrier(group_id, timeline, proof, status.hard.commit_index, routed_write_admission != null);
                             const bytes = (if (vote) |*pending|
                                 pending.take(target, current, status.last_index, proposal_req, input.digest)
                             else

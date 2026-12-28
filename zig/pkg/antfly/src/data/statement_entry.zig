@@ -1699,19 +1699,7 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
         .closed = Time.tick(2),
     } };
     const proof = Proof{ .incarnation = 77, .term = 2, .applied_index = 7, .local_mount = 5 };
-    const ready = admission.Admission{
-        .group_id = 2,
-        .local_leader = true,
-        .incarnation = 77,
-        .mount = 5,
-        .term = 2,
-        .committed = 7,
-        .completed = 7,
-        .current_term_barrier = .{ .term = 2, .index = 7 },
-        .activation = timeline,
-        .maintenance_allowed = true,
-        .outstanding_index = null,
-    };
+    const ready = admission.Admission.atRaftBarrier(2, timeline, proof, 7, true);
     const clock = visibility.RowClock{ .lineage = timeline.lineage, .physical = 3 * std.time.ns_per_s + 127 };
     var observed = ParticipantProbe{ .phase = .begun, .count = 1, .timestamp = 10 };
     observed.groups[0] = 2;

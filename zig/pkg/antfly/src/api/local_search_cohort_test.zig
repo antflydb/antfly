@@ -648,19 +648,9 @@ test "retained read client search cohort intersects native primary pins after co
     }
     const leader = try receipts.visibility.TimelineProbe.require(&left, timeline.lineage);
     const proof12: imports.storage_read_consistency.ReadSafetyBarrier.FrozenProof = .{ .incarnation = 77, .term = 2, .applied_index = 7, .local_mount = 5 };
-    var admission: @import("../data/statement_close.zig").Admission = .{
-        .group_id = 21,
-        .local_leader = true,
-        .incarnation = 77,
-        .mount = 5,
-        .term = 2,
-        .committed = 7,
-        .completed = 7,
-        .current_term_barrier = null,
-        .activation = timeline,
-        .maintenance_allowed = true,
-        .outstanding_index = null,
-    };
+    const Admission = @import("../data/statement_close.zig").Admission;
+    var admission = Admission.atRaftBarrier(21, timeline, proof12, 7, true);
+    admission.current_term_barrier = null;
     const clock12: receipts.visibility.RowClock = .{ .lineage = timeline.lineage, .physical = 12, .dependency = T.tick(10) };
     try std.testing.expectError(error.ReadUnavailable, ordered.proposeRows(a, target, proof12, leader, admission, clock12, rows));
     admission.current_term_barrier = .{ .term = 2, .index = 7 };
@@ -682,20 +672,9 @@ test "retained read client search cohort intersects native primary pins after co
     try std.testing.expectEqualDeep(idle, probe.progress.owner);
     const idle_target: ordered.Target = .{ .table = "docs", .fence = &right_route, .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 34, .range_id = 34 } } };
     const idle_proof: imports.storage_read_consistency.ReadSafetyBarrier.FrozenProof = .{ .incarnation = 78, .term = 3, .applied_index = 94, .local_mount = 6 };
-    const idle_admission: @import("../data/statement_close.zig").Admission = .{
-        .group_id = 34,
-        .local_leader = true,
-        .incarnation = 78,
-        .mount = 6,
-        .term = 3,
-        .committed = 94,
-        .completed = 94,
-        .current_term_barrier = .{ .term = 3, .index = 94 },
-        .activation = timeline,
-        .maintenance_allowed = true,
-        .outstanding_index = null,
-    };
-    // A replacement scheduler lost its in-memory outstanding index.
+    const idle_admission = Admission.atRaftBarrier(34, timeline, idle_proof, 94, true);
+    // The previous close lost its reply. Even a fresh leader with commit
+    // and application caught up must reject a non-empty suffix.
     try std.testing.expect(!try ordered.admitsClose(idle_target, idle_proof, probe, idle_admission, 95));
     try std.testing.expect(try ordered.admitsClose(idle_target, idle_proof, probe, idle_admission, 94));
     const close = try ordered.encode(a, idle_target, .{ .close = probe.progress.idleClose(15) orelse return error.ExpectedIdleClose }, null);

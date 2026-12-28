@@ -39,11 +39,27 @@ pub const Admission = struct {
     /// Require stable ownership, no topology/restore fence, compatible
     /// membership and active format. The normal write gate still applies.
     maintenance_allowed: bool,
-    /// Accepted close for this group and term, even on a lost reply.
-    outstanding_index: ?u64,
     // Captured under the mounted peer snapshot. submitAtPrefix checks
     // this exact predecessor again under the peer's mutation lock.
     mounted: ?Proof.QuePaxaCut = null,
+
+    /// Called with the current-term proof from statementBarrierLocked.
+    /// The committed prefix may be ahead of application. The log tail is
+    /// checked separately by proposals that need an empty suffix.
+    pub fn atRaftBarrier(group: u64, active: ?Timeline, current: Proof, committed: u64, maintenance_allowed: bool) Admission {
+        return .{
+            .group_id = group,
+            .local_leader = true,
+            .incarnation = current.incarnation,
+            .mount = current.local_mount,
+            .term = current.term,
+            .committed = committed,
+            .completed = current.applied_index,
+            .current_term_barrier = .{ .term = current.term, .index = current.applied_index },
+            .activation = active,
+            .maintenance_allowed = maintenance_allowed,
+        };
+    }
 
     pub fn atPrefix(group: u64, active: Timeline, current: Proof) !Admission {
         const cut = current.quepaxa orelse return error.InvalidTimelinePosition;
@@ -62,7 +78,6 @@ pub const Admission = struct {
             .current_term_barrier = null,
             .activation = active,
             .maintenance_allowed = true,
-            .outstanding_index = null,
             .mounted = cut,
         };
     }
@@ -104,7 +119,6 @@ pub fn admitsProposal(
         if (progress.position.index == 0 or progress.position.term == 0 or
             progress.position.index > now.completed or progress.position.term > now.term) return error.InvalidTimelinePosition;
     }
-    if (now.outstanding_index) |index| if (index > now.completed) return false;
 
     const ns = fence.route.identity_namespace;
     if (!binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }) or
@@ -2390,7 +2404,7 @@ fn checkLocalPeriodicTargets(fence: *const Fence, seed: visibility.Progress, mou
     }
 }
 
-pub fn checkAdmission() !void { // idle close requires a stable activated leader and suppresses outstanding proposals
+pub fn checkAdmission() !void { // idle close requires a stable activated leader caught up to commit
     const realm: [32]u8 = @splat('a');
     const timeline = try Timeline.derive(realm, 1, 3);
     var fence: Fence = .{
@@ -2410,21 +2424,9 @@ pub fn checkAdmission() !void { // idle close requires a stable activated leader
         .last = Time.tick(8),
         .closed = Time.tick(8),
     };
-    var now: Admission = .{
-        .group_id = 2,
-        .local_leader = true,
-        .incarnation = 5,
-        .mount = 7,
-        .term = 6,
-        .committed = 12,
-        .completed = 12,
-        .current_term_barrier = .{ .term = 6, .index = 12 },
-        .activation = timeline,
-        .maintenance_allowed = true,
-        .outstanding_index = 13,
-    };
+    var now = Admission.atRaftBarrier(2, timeline, proof, 13, true);
     try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, now, .{ .physical_ns = 9 }) == null);
-    now.outstanding_index = 12;
+    now = Admission.atRaftBarrier(2, timeline, proof, 12, true);
     try std.testing.expectEqual(Time.tick(9), (try eligibleThrough(&fence, proof, binding, progress, now, .{ .physical_ns = 9 })).?);
     try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, now, .{ .physical_ns = 7 }) == null);
     const voter: Proof = .{ .applied_index = 11, .quepaxa = .{
