@@ -40,6 +40,7 @@ pub const AppliedReadTracker = struct {
         complete: bool = false,
         // A zero reference count is an ordinary, single-consumer gate.
         shared_refs: usize = 0,
+        submissions: u64 = 0,
         next_attempt_ns: u64 = 0,
         retry_ns: u64 = 0,
     };
@@ -151,7 +152,7 @@ pub const AppliedReadTracker = struct {
         return self.counts;
     }
 
-    pub const Pending = struct { index: ?u64, due: bool };
+    pub const Pending = struct { index: ?u64, due: bool, submissions: u64 };
 
     /// Non-consuming. Each waiter releases its reference on every exit.
     pub fn pending(self: *AppliedReadTracker, token: Token, now_ns: u64) error{Canceled}!Pending {
@@ -162,6 +163,7 @@ pub const AppliedReadTracker = struct {
         return .{
             .index = if (waiter.complete) waiter.target_index else null,
             .due = waiter.target_index == null and now_ns >= waiter.next_attempt_ns,
+            .submissions = waiter.submissions,
         };
     }
 
@@ -176,6 +178,7 @@ pub const AppliedReadTracker = struct {
         if (waiter.target_index != null or now_ns < waiter.next_attempt_ns) return false;
         if (waiter.retry_ns != 0) self.counts.retries +|= 1;
         self.counts.submissions +|= 1;
+        waiter.submissions +|= 1;
         waiter.retry_ns = if (waiter.retry_ns == 0) initial_ns else @min(waiter.retry_ns *| 2, cap_ns);
         waiter.next_attempt_ns = now_ns +| waiter.retry_ns;
         return true;

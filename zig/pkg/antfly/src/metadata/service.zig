@@ -15771,17 +15771,19 @@ pub const MetadataHttpService = struct {
             }
             try tracker.io.sleep(.fromMilliseconds(1), .awake);
         }
-        if ((try tracker.poll(registration.token, request)).index) |index| {
+        const final_progress = try tracker.poll(registration.token, request);
+        if (final_progress.index) |index| {
             try requireCatalogReadAssignment(self, request);
             return index;
         }
-        self.logLinearizableReadTimeout(registration.token.request_id, request_attempts, not_leader_count, raft_rounds, slowest_round, latest_raft_diagnostics_snapshot);
+        self.logLinearizableReadTimeout(registration.token.request_id, final_progress.submissions, request_attempts, not_leader_count, raft_rounds, slowest_round, latest_raft_diagnostics_snapshot);
         return error.MetadataLinearizableReadTimeout;
     }
 
     fn logLinearizableReadTimeout(
         self: *MetadataHttpService,
         request_id: u64,
+        submissions: u64,
         request_attempts: usize,
         not_leader_count: usize,
         raft_rounds: usize,
@@ -15790,13 +15792,15 @@ pub const MetadataHttpService = struct {
     ) void {
         const ready = slowest_round.slowest_ready_group;
         std.log.warn(
-            "metadata linearizable read timeout request_id={d} group_id={d} attempts={d} not_leader={d} raft_rounds={d} pending_updates={d} node_id={d} role={s} has_leader={} leader_id={d} term={d} commit_index={d} applied_index={d} last_index={d} election_elapsed={d} slowest_round_ms={d} slowest_inbound_ms={d} slowest_tick_ms={d} slowest_drain_ready_ms={d} slowest_drain_scan_ms={d} slowest_apply_flush_ms={d} slowest_transport_flush_ms={d} slowest_transport_advance_ms={d} slowest_ticked_groups={d} slowest_processed_groups={d} slowest_processed_ready_steps={d} slowest_ready_group_id={d} slowest_ready_group_ms={d}",
+            "metadata linearizable read timeout request_id={d} group_id={d} shared_submissions={d} waiter_attempts={d} waiter_not_leader={d} waiter_raft_rounds={d} waiter_observed_raft={} pending_updates={d} node_id={d} role={s} has_leader={} leader_id={d} term={d} commit_index={d} applied_index={d} last_index={d} election_elapsed={d} slowest_round_ms={d} slowest_inbound_ms={d} slowest_tick_ms={d} slowest_drain_ready_ms={d} slowest_drain_scan_ms={d} slowest_apply_flush_ms={d} slowest_transport_flush_ms={d} slowest_transport_advance_ms={d} slowest_ticked_groups={d} slowest_processed_groups={d} slowest_processed_ready_steps={d} slowest_ready_group_id={d} slowest_ready_group_ms={d}",
             .{
                 request_id,
                 self.metadata_group_id,
+                submissions,
                 request_attempts,
                 not_leader_count,
                 raft_rounds,
+                request_attempts != 0 or raft_rounds != 0,
                 snapshot.pending_updates,
                 snapshot.node_id,
                 snapshot.role,
@@ -27722,11 +27726,14 @@ test "metadata read batches close before submission and retain the first applied
     try std.testing.expectEqualDeep(next.token, peer.token);
     try std.testing.expect(try tracker.claimPending(peer.token, 101, 50, 400));
     try std.testing.expect(!try tracker.claimPending(next.token, 101, 50, 400));
+    try std.testing.expectEqual(@as(u64, 1), (try tracker.pending(next.token, 101)).submissions);
+    try std.testing.expectEqual(@as(u64, 1), (try tracker.pending(peer.token, 101)).submissions);
     try std.testing.expect(!try tracker.claimPending(survivor.token, 149, 50, 400));
     try std.testing.expect(try tracker.claimPending(survivor.token, 150, 50, 400));
     try std.testing.expect(!try tracker.claimPending(survivor.token, 249, 50, 400));
     tracker.observeReadStates(42, &.{.{ .index = 9, .request_ctx = @constCast(survivor.request_ctx) }});
     try std.testing.expect(!try tracker.claimPending(survivor.token, 250, 50, 400));
+    try std.testing.expectEqual(@as(u64, 2), (try tracker.pending(survivor.token, 250)).submissions);
     try std.testing.expect((try tracker.pending(survivor.token, 250)).index == null);
     try tracker.noteApplied(42, 9);
     try std.testing.expectEqual(@as(?u64, 9), (try tracker.pending(survivor.token, 250)).index);

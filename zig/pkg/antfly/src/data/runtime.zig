@@ -13550,7 +13550,9 @@ pub const DataServer = struct {
             peers.routing = peer_routes.*;
             peer_routes.* = null;
             defer peers.deinit();
-            defer if (peers.selected_route) {
+            // Retirement and sealing always route independently. Measure only
+            // resolutions that can reuse the validated decision projection.
+            defer if (txn == .resolve and peers.selected_route) {
                 self.statement_stats.add(if (handed_off) .decision_projection_reuses else .decision_projection_loads, 1);
             };
             const ordered = @import("statement_entry.zig");
