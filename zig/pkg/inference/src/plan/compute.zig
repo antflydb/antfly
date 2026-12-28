@@ -441,6 +441,11 @@ pub const Stats = struct {
     /// Relaunching recorded frames, and opening frames to record.
     relaunch_ns: u64 = 0,
     frame_begin_ns: u64 = 0,
+    /// A flush before its first node runs (frame keys, the relaunch
+    /// check, uploads hoisted out of the frame), and the bookkeeping after
+    /// each node (results produced, inputs released, scratch reset).
+    pre_ns: u64 = 0,
+    post_ns: u64 = 0,
 };
 
 /// What a backend adds to the generic call-by-call replay. A CUDA graph
@@ -686,6 +691,8 @@ pub const PlanCompute = struct {
     /// Calls between handing a command frame's encoded part to the device
     /// (`streamInterval`); null until first asked.
     stream_interval: ?usize = null,
+    /// Profiling: where the current flush's preparation ended.
+    pre_end: u64 = 0,
     /// A guided forward runs its pending calls every this many nodes
     /// instead of only where the host needs an answer, so the device starts
     /// while the host is still recording. 0 waits for the segment's end.
@@ -788,6 +795,9 @@ pub const PlanCompute = struct {
     /// request). What the plan learned about its forwards stays: local
     /// schedules, optional outcomes, frame declines and relaunch keys.
     pub fn unbind(self: *PlanCompute) void {
+        const unbind_start = if (self.options.profile) monotonicNs() else 0;
+        const weight_count = self.weights.count();
+        defer if (self.options.profile) std.log.info("plan unbind us: {d} ({d} weights)", .{ (monotonicNs() -| unbind_start) / 1000, weight_count });
         self.abandon();
         self.dropWeights();
         self.weights.clearRetainingCapacity();
@@ -1640,6 +1650,11 @@ pub const PlanCompute = struct {
             node.done = true;
             self.produced(node.out, true);
         };
+        const pre_start = if (self.options.profile) monotonicNs() else 0;
+        defer if (self.options.profile) {
+            self.stats.pre_ns += self.pre_end -| pre_start;
+        };
+        self.pre_end = pre_start;
         var frame: ops.ComputeBackend.PlanSegmentFrame = .{ .key = place };
         var survivors: []*Handle = &.{};
         if (may_frame and self.inner.vtable.regions.plan_segment.relaunch != null and self.segmentStatic(nodes)) static: {
@@ -1671,6 +1686,7 @@ pub const PlanCompute = struct {
             if (self.frame_scope and self.options.parallel_row_kernels) self.inner.decoderRuntimeSetParallelRowKernels(true);
         }
         const begin_start = if (self.options.profile) monotonicNs() else 0;
+        if (self.options.profile) self.pre_end = begin_start;
         const framed = continued or (may_frame and self.beginFrame(nodes, &frame));
         if (self.options.profile) self.stats.frame_begin_ns += monotonicNs() -| begin_start;
         errdefer if (framed) self.cancelFrame();
@@ -1726,12 +1742,14 @@ pub const PlanCompute = struct {
                 self.discard(node);
                 continue;
             };
+            const post_start = if (self.options.profile) monotonicNs() else 0;
             _ = self.scratch.reset(.retain_capacity);
             if (!fused) {
                 self.produced(node.out, index + 1 < nodes.len);
                 for (node.extra) |other| self.produced(other, index + 1 < nodes.len);
             }
             self.releaseInputs(node, index + 1 < nodes.len);
+            if (self.options.profile) self.stats.post_ns += monotonicNs() -| post_start;
             unstreamed += 1;
         }
         if (failure) |err| {
