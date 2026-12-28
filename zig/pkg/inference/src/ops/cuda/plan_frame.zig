@@ -238,6 +238,32 @@ fn enabled() bool {
     return !std.mem.eql(u8, value, "0");
 }
 
+/// Cached executables `executableFor` keeps, at most `max_execs`.
+/// `ANTFLY_INFERENCE_PLAN_CUDA_GRAPH_EXECS=<n>` keeps fewer (measuring what
+/// their device memory costs).
+fn execSlots() usize {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_CUDA_GRAPH_EXECS") orelse return max_execs;
+    const count = std.fmt.parseInt(usize, value, 10) catch return max_execs;
+    return std.math.clamp(count, 1, max_execs);
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first instantiations of
+/// cached executables: their node count and how many are cached.
+var instantiations_logged: u8 = 0;
+fn noteInstantiated(slots: []const Cached, nodes: usize) void {
+    if (instantiations_logged >= 48) return;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    instantiations_logged += 1;
+    var held: usize = 0;
+    var held_nodes: usize = 0;
+    for (slots) |cached| if (cached.exec != null) {
+        held += 1;
+        held_nodes += cached.nodes;
+    };
+    std.log.info("cuda plan frames: instantiated {d} nodes; {d} executables cached, {d} nodes", .{ nodes, held, held_nodes });
+}
+
 fn compute(ctx: *anyopaque) *CudaCompute {
     return @ptrCast(@alignCast(ctx));
 }
@@ -846,8 +872,9 @@ fn executableFor(self: *CudaCompute, graph: driver_mod.CUgraph) !driver_mod.CUgr
     const started = platform.time.monotonicNs();
     const exec = try self.ctx.instantiateGraph(graph);
     state.stats.instantiate_ns += platform.time.monotonicNs() -| started;
-    var slot = &state.execs[0];
-    for (&state.execs) |*cached| {
+    const slots = state.execs[0..execSlots()];
+    var slot = &slots[0];
+    for (slots) |*cached| {
         if (cached.exec == null) {
             slot = cached;
             break;
@@ -858,6 +885,7 @@ fn executableFor(self: *CudaCompute, graph: driver_mod.CUgraph) !driver_mod.CUgr
     slot.* = .{ .exec = exec, .nodes = nodes, .used = state.clock, .key = state.frame_key };
     state.stats.instantiated += 1;
     noteStats(self);
+    noteInstantiated(slots, nodes);
     return exec;
 }
 
