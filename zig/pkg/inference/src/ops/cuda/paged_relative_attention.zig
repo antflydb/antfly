@@ -30,6 +30,10 @@ const Program = embedded.EmbeddedModule(struct {
 const head_dim = 128;
 const partial_width = head_dim + 2;
 const keys_per_split = 128;
+/// Two to this many rows without a replay position split each row's keys
+/// as the row's own one-row call does (`key_tile` zero tells the kernel),
+/// so a speculative verifier's rows equal one-row decode steps bit for bit.
+const per_row_max_rows = 8;
 /// One block per KV head shares each key with its three query heads; the
 /// per-head `parallel_chunks` reads it three times. Both give the same
 /// partial bits, and on a GB10 the shared program is level at 136 keys and
@@ -102,7 +106,8 @@ fn plan(query: Query, visible_start: usize, visible_end: usize) !Plan {
     const coverage = try query.coverage(visible_start, visible_end);
     const row_heads = coverage.row_heads;
     const live = coverage.live_keys;
-    const splits = @min(if (query.rows >= 8) @as(u32, 16) else 64, (live - 1) / keys_per_split + 1);
+    // Up to `per_row_max_rows` rows split like a one-row call (see `run`).
+    const splits = @min(if (query.rows > per_row_max_rows) @as(u32, 16) else 64, (live - 1) / keys_per_split + 1);
     const records = try std.math.mul(usize, row_heads, splits);
     return .{
         .rows_by_heads = row_heads,
@@ -344,6 +349,13 @@ pub const Module = struct {
         };
         var args = [_]?*anyopaque{&params};
         const tuned = !self.use_serial_chunks and ctx.info.compute_major == 12 and ctx.info.compute_minor <= 1;
+        const per_row = replay_bytes == 0 and !fuse_relative and q.rows > 1 and q.rows <= per_row_max_rows;
+        if (per_row) {
+            params.key_tile = 0;
+            const parallel_rows = tuned and g.key_tile <= keys_per_split;
+            try self.program.launch(ctx, if (parallel_rows) .parallel_chunks else .chunks, g.splits, g.rows_by_heads, if (parallel_rows) 256 else 32, &args);
+            return self.program.launch(ctx, .combine, g.rows_by_heads, 1, 32, &args);
+        }
         const parallel = tuned and q.rows == 1 and g.key_tile <= keys_per_split;
         const eager_sm121 = tuned and ctx.info.compute_minor == 1 and replay_bytes == 0;
         // Initial-window capture plans from the window bound. At replay the
