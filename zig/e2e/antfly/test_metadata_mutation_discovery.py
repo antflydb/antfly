@@ -68,6 +68,8 @@ def metadata_transport_fault(monkeypatch, request):
     drop_sequence = mode == "sequence_reply"
     drop_schema = mode == "schema_reply"
     drop_table = mode == "drop_reply"
+    drop_create = mode in ("create_reply", "create_unconfirmed")
+    table_reply = drop_create or drop_schema or drop_table
     withheld_outcome = (
         "sql_sequence_outcome"
         if drop_sequence
@@ -87,9 +89,7 @@ def metadata_transport_fault(monkeypatch, request):
             with fault_lock:
                 stall = (
                     enabled.is_set()
-                    and not (
-                        prepared_action or drop_sequence or drop_schema or drop_table
-                    )
+                    and not (prepared_action or drop_sequence or table_reply)
                     and (stall_all or not observed.is_set())
                     and self.command == "GET"
                     and self.path == fault_path
@@ -107,18 +107,24 @@ def metadata_transport_fault(monkeypatch, request):
             # progress even when catalog requests have ordinary network latency.
             if (
                 enabled.is_set()
-                and not (drop_sequence or drop_schema or drop_table)
+                and not (drop_sequence or table_reply)
                 and self.path.startswith("/internal/v2/catalog/")
             ):
                 time.sleep(0.05)
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             call = (
                 json.loads(body)
-                if (prepared_action or drop_sequence)
-                and enabled.is_set()
+                if (prepared_action or drop_sequence or drop_create)
+                and (enabled.is_set() or (drop_create and observed.is_set()))
                 and self.command == "POST"
                 and self.path == "/internal/v1/system-catalog"
                 else {}
+            )
+            create = call.get("mutate", {}).get("mutation", {})
+            create_request = (
+                drop_create
+                and create.get("kind") == "table"
+                and create.get("action") == "create"
             )
             schema_request = (
                 drop_schema
@@ -144,7 +150,8 @@ def metadata_transport_fault(monkeypatch, request):
             ) == LOST_REPLY_SEQUENCE and "create" in sequence.get("operation", {})
             with fault_lock:
                 if committed_reply and (
-                    schema_request
+                    create_request
+                    or schema_request
                     or drop_request
                     or target_create
                     or mutation == committed_reply[0].mutation
@@ -154,6 +161,12 @@ def metadata_transport_fault(monkeypatch, request):
                     withheld_outcome is not None
                     and bool(committed_reply)
                     and call.get(withheld_outcome) == committed_reply[0].mutation
+                ) or (
+                    mode == "create_unconfirmed"
+                    and enabled.is_set()
+                    and bool(committed_reply)
+                    and call.get("resolve", {}).get("table")
+                    == committed_reply[0].mutation["mutate"]["mutation"]["name"]
                 )
             if block_outcome:
                 # Prevent the initiating API from confirming this command.
@@ -172,7 +185,7 @@ def metadata_transport_fault(monkeypatch, request):
                 },
                 timeout=10,
             ) as response:
-                if (schema_request or drop_request) and response.ok:
+                if (create_request or schema_request or drop_request) and response.ok:
                     with fault_lock:
                         if not committed_reply:
                             committed_reply.append(
@@ -349,6 +362,54 @@ def test_catalog_mutations_do_not_wait_for_diagnostic_status(
             timeout=15,
         )
         assert response.ok, (response.status_code, response.text)
+
+
+@backups.both_replication_backends
+@pytest.mark.parametrize(
+    "metadata_transport_fault,confirmed",
+    [
+        pytest.param("create_reply", True, id="create_reply"),
+        pytest.param("create_unconfirmed", False, id="create_unconfirmed"),
+    ],
+    indirect=["metadata_transport_fault"],
+)
+def test_create_commit_lost_reply_is_observed_without_redelivery(
+    metadata_transport_fault, three_by_three_backup_cluster, replicated_api, confirmed
+):
+    cluster = three_by_three_backup_cluster
+    enabled, dropped, blocked, replies = metadata_transport_fault
+    api = replicated_api
+    table = "create_lost_reply"
+    enabled.set()
+    # Issue exactly one request. The gateway can prove the outcome with the
+    # private storage name that it generated before proposing the mutation.
+    response = api._request("POST", f"/tables/{table}", {"num_shards": 1})
+    assert dropped.is_set(), (response.status_code, response.text, cluster.debug_logs())
+    if confirmed:
+        assert response.status_code in (200, 201, 202), response.text
+    else:
+        assert blocked.is_set(), response.text
+        assert_catalog_outcome(response, "unknown-v1")
+        enabled.clear()
+    receipt = replies[0]
+    assert not receipt.replayed
+    resource = receipt.success["resource"]
+    assert resource["name"] == table
+    assert resource["storage_name"] == receipt.mutation["mutate"]["physical_name"]
+    assert resource["id"] > 0
+    topology = wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=1), timeout_s=90
+    )
+    assert topology and topology[0] == resource["id"], cluster.debug_logs()
+    lost = cluster.metadata_admin_urls.index(receipt.upstream)
+    survivors = tuple(i for i in range(len(cluster.metadata_procs)) if i != lost)
+    cluster.restart_cold_majority(metadata=True, voters=survivors)
+    assert wait_until(
+        lambda: cluster.refresh_table_identity(table, api.s), timeout_s=60
+    )
+    assert cluster.table_ids[table] == resource["id"]
+    assert api._request("GET", f"/tables/{table}").status_code == 200
+    assert not receipt.replayed
 
 
 @backups.both_replication_backends

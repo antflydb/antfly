@@ -28935,12 +28935,7 @@ pub const ApiHttpServer = struct {
             error.MetadataMutationOutcomeUnknown => {
                 // Provision the control row only after a fresh catalog read
                 // identifies the service-owned binding for this attempt.
-                const observed = self.source.systemCatalog(alloc, context, .{ .resolve = target }) catch return err;
-                defer alloc.free(observed);
-                var resolved = try std.json.parseFromSlice(?system_catalog.ResolvedTable, alloc, observed, .{ .ignore_unknown_fields = true });
-                defer resolved.deinit();
-                const bound = resolved.value orelse return err;
-                if (bound.native_service != .memory or !std.mem.eql(u8, bound.name, physical)) return err;
+                if (!catalog_create.observeCreatedBinding(self.source, alloc, context, target, physical, .memory)) return err;
                 return;
             },
             else => return err,

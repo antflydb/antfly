@@ -27,6 +27,7 @@ const tables = @import("tables.zig");
 const responses = @import("contextual_operations.zig");
 const initial = @import("fk_initial_create_plan_builder.zig");
 const publication = @import("../metadata/fk_generation_publication.zig");
+const authority = @import("../metadata/authority.zig");
 
 pub const Kind = enum { ordinary, initial_fk };
 
@@ -72,7 +73,20 @@ pub fn submit(
     if (request.tablespace_name) |tablespace| if (identity) |value| {
         if (!http.permissionsAllow(value.permissions, .tablespace, tablespace, .read)) return error.Forbidden;
     };
-    alloc.free(try submitScoped(server, alloc, scope, physical_name, request, context));
+    const result = submitScoped(server, alloc, scope, physical_name, request, context) catch |err| {
+        // Both ingresses mint a fresh physical name once per create. Only
+        // this attempt can have published that binding. Never replay a DDL
+        // whose reply was lost, even if the observation fails or finds null.
+        if (err == error.MetadataMutationOutcomeUnknown or err == error.UnexpectedHttpStatus or
+            err == error.MetadataProposalApplyTimeout or
+            (authority.isRetryableError(err) and !authority.isMutationNotAdmittedError(err)))
+        {
+            if (observeCreatedBinding(server.source, alloc, context, scope, physical_name, null)) return;
+            return error.MetadataMutationOutcomeUnknown;
+        }
+        return err;
+    };
+    alloc.free(result);
 }
 
 fn submitScoped(server: *Server, alloc: std.mem.Allocator, scope: catalog.Target, physical_name: []const u8, request: tables.CreateTableRequest, context: Context) ![]u8 {
@@ -212,19 +226,73 @@ pub fn matchesInitialAdmission(a: std.mem.Allocator, bytes: []const u8, expected
         std.mem.eql(u8, &proof.plan.id, &expected.plan_id) and std.mem.eql(u8, &proof.plan_digest, &digest);
 }
 
+/// Reconciliation is read-only and shares the original request's budget.
+fn observationContext(request: Context) ?Context {
+    var read = request.platformDeadline() catch return null;
+    read.deadline_ns = @min(read.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| std.time.ns_per_s);
+    read.deadline_io = null;
+    read.sql_completion_submission = null;
+    read.ensureActive() catch return null;
+    return read;
+}
+
+/// For server-generated per-attempt physical names only. This proves the
+/// create was published, never the receipt needed to roll back a restore.
+pub fn observeCreatedBinding(source: anytype, a: std.mem.Allocator, request: Context, target: catalog.Target, physical_name: []const u8, service: ?catalog.ServiceOwner) bool {
+    const read = observationContext(request) orelse return false;
+    const bytes = source.systemCatalog(a, read, .{ .resolve = target }) catch return false;
+    defer a.free(bytes);
+    const parsed = std.json.parseFromSlice(?catalog.ResolvedTable, a, bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    read.ensureActive() catch return false;
+    const bound = parsed.value orelse return false;
+    return bound.table_id != 0 and bound.native_service == service and std.mem.eql(u8, bound.name, physical_name);
+}
+
 /// A lost BEGIN response permits one consistent observation, never a new
 /// reservation. The caller already owns both public response buffers.
 pub fn observeInitialAdmission(source: anytype, a: std.mem.Allocator, request: Context, expected: Server.FkInitialCreateBegin, digest: publication.Digest) Server.FkInitialCreateBegin {
     var unknown = expected;
     unknown.state = .admission_unknown;
-    var read = request.platformDeadline() catch return unknown;
-    read.deadline_ns = @min(read.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| std.time.ns_per_s);
-    read.deadline_io = null;
-    read.sql_completion_submission = null;
+    const read = observationContext(request) orelse return unknown;
     const bytes = source.systemCatalog(a, read, .{ .fk_initial_create_status = expected.child_table_id }) catch return unknown;
     defer a.free(bytes);
     read.ensureActive() catch return unknown;
     return if (matchesInitialAdmission(a, bytes, expected, digest)) expected else unknown;
+}
+
+test "catalog creation observes only the exact scoped physical binding after a lost response" {
+    const scoped: catalog.Target = .{ .database = "app", .namespace = "media", .table = "docs" };
+    const physical = "table:0123456789abcdef0123456789abcdef";
+    const Source = struct {
+        reads: usize = 0,
+        answer: ?catalog.ResolvedTable = .{ .table_id = 27, .name = physical },
+        failure: ?anyerror = null,
+
+        pub fn systemCatalog(self: *@This(), a: std.mem.Allocator, context: Context, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            self.reads += 1;
+            try std.testing.expect(call == .resolve);
+            try std.testing.expectEqualDeep(scoped, call.resolve);
+            try std.testing.expect(context.deadline_ns != null and context.sql_completion_submission == null);
+            if (self.failure) |err| return err;
+            return std.json.Stringify.valueAlloc(a, self.answer, .{});
+        }
+    };
+    const a = std.testing.allocator;
+    var submitted = true;
+    const context: Context = .{ .sql_completion_submission = &submitted };
+    var source: Source = .{};
+    try std.testing.expect(observeCreatedBinding(&source, a, context, scoped, physical, null));
+    try std.testing.expect(!observeCreatedBinding(&source, a, context, scoped, "table:replacement", null));
+    try std.testing.expect(!observeCreatedBinding(&source, a, context, scoped, physical, .memory));
+    source.answer.?.table_id = 0;
+    try std.testing.expect(!observeCreatedBinding(&source, a, context, scoped, physical, null));
+    source.answer = null;
+    try std.testing.expect(!observeCreatedBinding(&source, a, context, scoped, physical, null));
+    source.failure = error.MetadataLinearizableReadTimeout;
+    try std.testing.expect(!observeCreatedBinding(&source, a, context, scoped, physical, null));
+    try std.testing.expect(!observeCreatedBinding(&source, a, .{ .deadline_ns = 1 }, scoped, physical, null));
+    try std.testing.expectEqual(@as(usize, 6), source.reads);
 }
 
 test "catalog creation observes only the exact initial FK reservation after a lost response" {
