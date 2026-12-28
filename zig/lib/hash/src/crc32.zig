@@ -108,6 +108,16 @@ fn Crc(comptime castagnoli: bool) type {
     };
 }
 
+test "CRC32 shares its tables across a catalog of compile-time identifiers" {
+    const hashes = comptime blk: {
+        @setEvalBranchQuota(50_000);
+        var table: [256]u32 = undefined;
+        for (&table, 0..) |*entry, i| entry.* = Crc32.hash(&.{@intCast(i)});
+        break :blk table;
+    };
+    for (hashes, 0..) |expected, i| try std.testing.expectEqual(expected, Crc32.hash(&.{@intCast(i)}));
+}
+
 test "CRC32 and CRC32C preserve known vectors and comptime hashing" {
     try std.testing.expectEqual(@as(u32, 0xcbf43926), Crc32.hash("123456789"));
     try std.testing.expectEqual(@as(u32, 0xe3069283), Crc32c.hash("123456789"));

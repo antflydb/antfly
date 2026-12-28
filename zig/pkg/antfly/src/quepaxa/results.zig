@@ -50,33 +50,29 @@ pub const TagCodec = struct {
     /// during compilation rather than giving an existing ID a new meaning.
     pub fn fromEnum(comptime Tags: type) TagCodec {
         const Codec = struct {
-            fn id(name: []const u8) u31 {
-                return @truncate(std.hash.Crc32.hash(name));
-            }
+            const entries = blk: {
+                @setEvalBranchQuota(200_000);
+                const names = @typeInfo(Tags).@"enum".field_names;
+                var items: [names.len]struct { []const u8, u31 } = undefined;
+                for (names, 0..) |name, i| {
+                    const code: u31 = @truncate(@import("antfly_hash").Crc32.hash(name));
+                    if (code == 0) @compileError("QuePaxa rejection tag uses the success ID");
+                    for (items[0..i]) |previous| if (code == previous[1]) @compileError("QuePaxa rejection tag ID collision");
+                    items[i] = .{ name, code };
+                }
+                break :blk items;
+            };
+            const codes = std.StaticStringMap(u31).initComptime(entries);
 
             fn encode(name: []const u8) ?u31 {
-                const tag = std.meta.stringToEnum(Tags, name) orelse return null;
-                return id(@tagName(tag));
+                return codes.get(name);
             }
 
             fn decode(code: u31) ?[]const u8 {
-                inline for (@typeInfo(Tags).@"enum".field_names) |name| {
-                    if (id(name) == code) return name;
-                }
+                for (entries) |entry| if (entry[1] == code) return entry[0];
                 return null;
             }
         };
-        comptime {
-            @setEvalBranchQuota(200_000);
-            const names = @typeInfo(Tags).@"enum".field_names;
-            var ids: [names.len]u31 = undefined;
-            for (names, 0..) |name, i| {
-                const code = Codec.id(name);
-                if (code == 0) @compileError("QuePaxa rejection tag uses the success ID");
-                for (ids[0..i]) |previous| if (code == previous) @compileError("QuePaxa rejection tag ID collision");
-                ids[i] = code;
-            }
-        }
         return .{ .encode = Codec.encode, .decode = Codec.decode };
     }
 };
@@ -1359,6 +1355,12 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     try std.testing.expectError(error.InvalidApplicationResult, prefix.writePackedTo(&changed_writer.writer));
 
     const tags = TagCodec.fromEnum(enum { Conflict });
+    const expanded = TagCodec.fromEnum(enum { Busy, Conflict, Timeout });
+    try std.testing.expectEqual(@as(?u31, 0x340cfff9), tags.encode("Conflict"));
+    try std.testing.expectEqual(tags.encode("Conflict"), expanded.encode("Conflict"));
+    try std.testing.expectEqualStrings("Conflict", expanded.decode(0x340cfff9).?);
+    try std.testing.expectEqual(null, tags.encode("Busy"));
+    try std.testing.expectEqual(null, expanded.decode(0));
     const compact_file = try dir.dir.createFile(io, "compact", .{ .read = true });
     defer compact_file.close(io);
     var compact_buffer: [128]u8 = undefined;

@@ -128,7 +128,7 @@ const Builder = struct {
     }
 
     fn checksum(raw: *anyopaque, offset: usize, length: usize) !u32 {
-        return from(raw).spool.checksum(offset, length, std.hash.Crc32);
+        return from(raw).spool.checksum(offset, length, @import("antfly_hash").Crc32);
     }
 
     fn destroy(raw: *anyopaque) void {

@@ -607,7 +607,7 @@ fn inflate(alloc: Allocator, packet: []const u8, output: *SecretWriter, work: *C
     var decoder = std.compress.flate.Decompress.init(&input.reader, algorithm.container(), history);
     var chunk: [4096]u8 = undefined;
     defer std.crypto.secureZero(u8, &chunk);
-    var adler: std.hash.Adler32 = .{};
+    var adler = @import("antfly_hash").Adler32.init();
     while (true) {
         try work.poll();
         const count = decoder.reader.readSliceShort(&chunk) catch return work.failure orelse error.InvalidPgpMessage;
@@ -617,7 +617,7 @@ fn inflate(alloc: Allocator, packet: []const u8, output: *SecretWriter, work: *C
         if (count < chunk.len) break;
     }
     if (input.reader.seek != data.len) return error.InvalidPgpMessage;
-    if (algorithm == .zlib and adler.adler != std.mem.readInt(u32, data[data.len - 4 ..][0..4], .big)) return error.InvalidPgpMessage;
+    if (algorithm == .zlib and adler.final() != std.mem.readInt(u32, data[data.len - 4 ..][0..4], .big)) return error.InvalidPgpMessage;
 }
 
 const hashPart = @import("pgcrypto_hash.zig").update;
