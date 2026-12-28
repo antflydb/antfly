@@ -382,6 +382,14 @@ A newer applied prefix alone can carry the same immutable vote through
 an idle close. The proposal gate validates that refreshed prefix again
 at append. An ambiguous mutation response never licenses a fresh write.
 
+A decision attempt may borrow the ordered range map to choose its
+participants. Every Raft and QuePaxa receiver validates the assignment
+both before reading storage and after the read. Only then does it confirm
+the mount and applied prefix. A split can keep the old group ID while
+moving the key to its successor. Discard that observation, release the
+borrow and resolve the original transaction before any new attempt.
+Never substitute a different group in a prepared roster.
+
 The leader encodes a literal PREPARE outside the shared Raft mutex.
 It validates duplicate keys and serializes borrowed immutable rows once
 per attempt. Encoding grants no authority to append. Inside the lock,
@@ -1581,6 +1589,12 @@ until a matching ordered release (STR1) or a verified successor replaces
 the head. A lost reply can be recovered after reopening. Release is valid
 only under the committed decision for that same plan. A stale seal by
 itself cannot authorize a child after rollback.
+
+A controller poll can deliver a rollback while the executor has already
+advanced beyond the phase in that poll. For the same split attempt, keep
+the local phase and latch the first rollback request. Clear the forward
+retry delay once. A subsequent stale projection cannot undo rollback or
+restart the retry clock. A new attempt discards the old observations.
 
 Derive a split from the active Raft receipt and the original ordered
 range cover. Replace exactly one range by its left and right intervals.

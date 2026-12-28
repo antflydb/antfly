@@ -215,6 +215,15 @@ current policy and pin release. Missing values indicate unmeasured stages.
 The full post-execution interval can also include encoding, caller
 authorization, delivery and cleanup.
 
+The diagnostic report groups terminal events in `logged_execution` by
+the route that supplied the result. Each successful sample partitions its
+own inclusive wall time. A worker wave contributes its elapsed time once
+even when workers run concurrently. Merge time includes work discarded
+during a fallback. Compare the number of complete events with failures,
+truncated events and events with missing or inconsistent clocks.
+These percentiles describe only logged requests. Use the client responses
+for the release targets.
+
 For diagnostic runs with `ANTFLY_SLOW_OPERATION_MS=0`, compare
 `temporal_scan.scan.cpu` with the elapsed time of each phase on that
 same operation. This splits worker CPU into ordinal lookup, visibility
@@ -224,8 +233,8 @@ sample leaves the breakdown unavailable. Page timings stay in internal
 diagnostics because even the number of scanned pages can disclose rows
 excluded by policy. `logged_scan_projections` counts complete logged samples,
 projected rows reused and dictionary saturation within the measurement
-window. Higher log thresholds can omit fast scans. Use ordinary logging
-for performance comparisons.
+window. Failed scans count separately. Higher log thresholds can omit fast
+scans. Use ordinary logging for performance comparisons.
 
 Capture setup, sampled and teardown host load. Sample competing processes
 every second independently of disk walks and write progress. The resource
