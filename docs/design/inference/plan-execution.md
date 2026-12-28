@@ -10058,6 +10058,50 @@ tensor-core prefill tiles use at most 2 (about 390 MB to save).
 - **Serving features** of the resident session absent from the ops one:
   DSpark, prompt lookup, KV matching, concurrent requests, admission.
 
+### Batched decode on the ops session: design, 2026-12-28
+
+Target: greedy decode throughput at or above the resident CUDA session at
+its `decode_batch_rows` (4 requests), through a recorded plan.
+
+What a step keeps per sequence (`inkling2_ops.Sequence`): the KV pages and
+page table of each group, and per visit the three-row stencil histories
+of key, value, attention output and expert output. The residual stack,
+prelude and bank are rebuilt from the embedding every step, so they are
+step scratch, not sequence state.
+
+The batched step, `stepBatch(lanes: []*Sequence, tokens)`, mirrors the
+resident `stepGreedyBatch`:
+
+- One row per lane, `rows = lanes.len`, stacked `[lanes, hidden]` in the
+  first lane's stack, prelude and bank (`max_append_rows` already at least
+  4). Row-wise ops run once over all lanes: embedding and its norm, the
+  depth mixes and gated controllers, every projection, the router and the
+  routed experts, the final norm and head. Each lane's tokens match its
+  one-sequence decode only where these ops are row-consistent; the
+  `--check-ops` per-op check covers them and is the gate.
+- Per lane, on one-row views: `logScaledHeadNorm` (it takes the row's
+  position), the two `causalTapConv` stencils (each lane's own history),
+  and `pagedRelativeAttention` with that lane's planes, page ids, staged
+  range and K/V histories. That is the request the row-by-row verification
+  path already builds, with the lane's sequence in place of one sequence.
+- Each lane prepares its own KV append; the step commits each lane's append
+  and adopts its histories, as `Rows.commit` does for one sequence.
+
+Plan interface: plan key `inkling2-ops-step-batch` with the lane count.
+Each lane contributes the three step values one sequence has today
+(position, live length, local-window start), so `beginStepWithExtra` needs
+`3 * lanes` dynamic values; per-lane page tables are adopted as they are
+now. This is to agree with the plan memory owner.
+
+Serving: `max_active_requests = 4`. Greedy requests at a decode step join
+a cohort under a step scheduler like the resident one; a request in
+prefill, or with sampling, steps alone.
+
+Agreements needed before code: the step interface with the fused-kernels
+agent (it owns the decode step); the dynamic-value count with the plan
+memory owner. No new kernels are needed: the per-lane calls are the
+existing ops.
+
 ## Decider and DiffusionGemma at depth on the GB10, 2026-12-25
 
 Follow-up to the references above, on the same GB10 (glowworm) with
