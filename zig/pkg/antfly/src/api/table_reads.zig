@@ -300,6 +300,12 @@ fn checkLookupOptionsActive(opts: db_mod.types.LookupOptions) !void {
     if (opts.executionNowNs() >= deadline_ns) return error.Timeout;
 }
 
+fn requireCapturedGroupRead(fence: metadata_api.CatalogRouteFence, group_id: u64, key: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !void {
+    try checkLookupOptionsActive(opts);
+    if (group_id != fence.route.group_id or consistency != .read_index or
+        !table_read_source.PrivateLookup.isCapturedGroupRead(key, opts)) return error.InvalidArgument;
+}
+
 fn lookupRemainingTimeoutMs(opts: db_mod.types.LookupOptions) !?u32 {
     try checkLookupOptionsActive(opts);
     const deadline_ns = opts.execution_deadline_ns orelse return null;
@@ -5874,12 +5880,22 @@ pub const ProvisionedTableReadSource = struct {
 
     fn lookupGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, key: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?LookupResponse {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
+        var local_opts = opts;
+        if (opts.route_captured_group) {
+            try self.ensureHotStandbyReadAllowed(consistency);
+            if (self.distributed_router != null) {
+                var hosted = self.routedHostedSource();
+                return HostedProvisionedTableReadSource.lookupGroupLocalRouted(&hosted, alloc, fence, group_id, table_name, key, opts, consistency);
+            }
+            try requireCapturedGroupRead(fence, group_id, key, opts, consistency);
+            local_opts.route_captured_group = false;
+        }
         if (opts.restore_staging_scope != null) return self.lookupRestoreStaging(alloc, group_id, table_name, key, opts, fence);
         var route_storage: [1]table_catalog.CatalogGroupRoute = undefined;
         var pinned: RoutePinnedCatalog = undefined;
         var routed: ProvisionedTableReadSource = undefined;
         try self.bindRouteFence(table_name, fence, &route_storage, &pinned, &routed);
-        return try lookupGroupLocal(&routed, alloc, group_id, table_name, key, opts, consistency);
+        return try lookupGroupLocal(&routed, alloc, group_id, table_name, key, local_opts, consistency);
     }
 
     fn documentArtifactManifestGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, doc_key: []const u8, artifact_name: []const u8, consistency: raft_mod.ReadConsistency) !?db_mod.types.DocumentArtifactManifest {
@@ -6045,6 +6061,7 @@ pub const ProvisionedTableReadSource = struct {
         consistency: raft_mod.ReadConsistency,
     ) !?LookupResponse {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
+        if (opts.route_captured_group) return error.CatalogRouteFenceRequired;
         if (opts.restore_staging_scope != null) return self.lookupRestoreStaging(alloc, group_id, table_name, key, opts, null);
         try self.ensureHotStandbyReadAllowed(consistency);
         var attempt: usize = 0;
@@ -7502,6 +7519,7 @@ pub const HostedProvisionedTableReadSource = struct {
 
     fn lookupGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, key: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?LookupResponse {
         const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
+        if (opts.route_captured_group) try requireCapturedGroupRead(fence, group_id, key, opts, consistency);
         if (opts.restore_staging_scope != null and
             (fence.route.execution != .native_local or fence.route.execution.native_local.owner_node_id == self.router.localNodeId()))
         {
@@ -7514,6 +7532,26 @@ pub const HostedProvisionedTableReadSource = struct {
         var pinned: RoutePinnedCatalog = undefined;
         var routed: HostedProvisionedTableReadSource = undefined;
         try self.bindRouteFence(alloc, table_name, fence, &route_storage, &pinned, &routed);
+        // Only the coordinator resolves the owner. A metadata voter may
+        // have no local data group, even when it owns the catalog itself.
+        if (opts.route_captured_group) {
+            var destination = (try table_router.resolveCapturedGroupRoute(alloc, routed.catalog, routed.router.withBudget(.fromRequest(opts)), fence, .prefer_leader)) orelse
+                return error.StorageReadTemporarilyUnavailable;
+            defer destination.deinit(alloc);
+            var forwarded = opts;
+            forwarded.route_captured_group = false;
+            try checkLookupOptionsActive(forwarded);
+            // A coordinator must never send a private control anonymously,
+            // even to an older peer that accepts unauthenticated lookups.
+            if (destination == .remote) {
+                const secret = routed.internal_service_secret orelse return error.StorageReadTemporarilyUnavailable;
+                if (secret.len == 0) return error.StorageReadTemporarilyUnavailable;
+            }
+            return switch (destination) {
+                .local => lookupGroupLocal(&routed, alloc, group_id, table_name, key, forwarded, .read_index),
+                .remote => |remote| lookupRemote(routed.internalExecutor(), alloc, remote.base_uri, group_id, table_name, key, forwarded, .read_index),
+            };
+        }
         // Activation controls use the pinned group instead of selecting a
         // group by document key. The recipient checks the exact root namespace
         // and durable source fence before serving the read.
@@ -8700,6 +8738,7 @@ pub const HostedProvisionedTableReadSource = struct {
         consistency: raft_mod.ReadConsistency,
     ) !?LookupResponse {
         const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
+        if (opts.route_captured_group) return error.CatalogRouteFenceRequired;
         if ((std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}") or
             std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"generation_handoff_identity\"}")) and
             (opts.restore_staging_scope != null or opts.restore_staging_plan_id != null))
@@ -21756,6 +21795,103 @@ fn consumerTests() type {
             try std.testing.expectEqual(error.DistributedQueryUnavailable, normalizeDistributedQueryOperationalError(error.ReadIndexTimeout));
             try std.testing.expectEqual(error.Timeout, normalizeDistributedQueryOperationalError(error.Timeout));
             try std.testing.expectEqual(error.InternalFailure, normalizeDistributedQueryOperationalError(error.InternalFailure));
+        }
+
+        test "captured control reads on a metadata voter require the selected authenticated owner" {
+            const a = std.testing.allocator;
+            const Peer = struct {
+                available: bool = false,
+                calls: usize = 0,
+                deadline: u64,
+                fence: metadata_api.CatalogRouteFence,
+
+                fn resolve(ptr: *anyopaque, alloc: std.mem.Allocator, groups: []const u64, policy: table_router.RoutePolicy, budget: table_router.RouteBudget) !?[]table_router.GroupRoute {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqualSlices(u64, &.{7001}, groups);
+                    try std.testing.expect(policy == .prefer_leader);
+                    try std.testing.expectEqual(self.deadline, budget.clock.deadline_ns.?);
+                    try std.testing.expect(budget.cancellation != null);
+                    if (!self.available) return null;
+                    const routes = try alloc.alloc(table_router.GroupRoute, 1);
+                    errdefer alloc.free(routes);
+                    routes[0] = .{ .remote = .{ .node_id = 2, .base_uri = try alloc.dupe(u8, "http://owner.test") } };
+                    return routes;
+                }
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://owner.test/"));
+                    try std.testing.expect(req.timeout_ms.? > 0 and req.timeout_ms.? <= 60_000);
+                    try std.testing.expect(req.cancellation != null);
+                    try std.testing.expect(req.header(@import("internal_service_auth.zig").header_name) != null);
+                    var header = try std.json.parseFromSlice(metadata_api.CatalogRouteFence, alloc, req.header(metadata_api.catalog_route_fence_header).?, .{});
+                    defer header.deinit();
+                    try std.testing.expectEqual(self.fence.catalog_revision, header.value.catalog_revision);
+                    try std.testing.expectEqual(self.fence.topology_epoch, header.value.topology_epoch);
+                    try std.testing.expect(std.meta.eql(self.fence.route, header.value.route));
+                    return error.ConcurrencyUnavailable;
+                }
+            };
+            var catalog = MutableReadTopologyCatalog{};
+            const deadline = platform_time.monotonicNs() + std.time.ns_per_s * 60;
+            var span = try table_catalog.routedSpanSnapshotUntil(a, catalog.iface(), "docs", "", "", deadline);
+            defer span.deinit(a);
+            var peer = Peer{ .deadline = deadline, .fence = span.fenceAt(0) };
+            var hosted = HostedProvisionedTableReadSource{
+                .replica_root_dir = "",
+                .catalog = catalog.iface(),
+                .read_safety_barrier = undefined,
+                .router = .{ .ptr = &peer, .vtable = &.{
+                    .local_node_id = undefined,
+                    .local_status = undefined,
+                    .node_base_uri = undefined,
+                    .resolve_group_routes = Peer.resolve,
+                } },
+                .executor = .{ .ptr = &peer, .vtable = &.{ .execute = Peer.execute } },
+                .internal_service_secret = "test-internal-service-secret",
+            };
+            var cancelled = std.atomic.Value(bool).init(false);
+            var options: db_mod.types.LookupOptions = .{
+                .route_captured_group = true,
+                .relational_topology_json = "{\"mode\":\"context_read\",\"context\":{\"op\":\"all_artifact_publication_audiences\",\"key\":\"\"}}",
+                .execution_deadline_ns = deadline,
+                .cancellation = db_mod.types.CancellationToken.fromAtomic(&cancelled),
+            };
+            var reads = hosted.source();
+            try std.testing.expectError(error.CatalogRouteFenceRequired, reads.lookupGroupLocal(a, 7001, "docs", "", options, .read_index));
+            reads.route_fence = peer.fence;
+            try std.testing.expectError(error.InvalidArgument, reads.lookupGroupLocal(a, 7002, "docs", "", options, .read_index));
+            try std.testing.expectError(error.InvalidArgument, reads.lookupGroupLocal(a, 7001, "docs", "row", options, .read_index));
+            try std.testing.expectError(error.InvalidArgument, reads.lookupGroupLocal(a, 7001, "docs", "", options, .stale));
+            options.restore_staging_scope = @splat(1);
+            try std.testing.expectError(error.InvalidArgument, reads.lookupGroupLocal(a, 7001, "docs", "", options, .read_index));
+            options.restore_staging_scope = null;
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reads.lookupGroupLocal(a, 7001, "docs", "", options, .read_index));
+            try std.testing.expectEqual(0, peer.calls);
+            peer.available = true;
+            const credential = hosted.internal_service_secret;
+            hosted.internal_service_secret = null;
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reads.lookupGroupLocal(a, 7001, "docs", "", options, .read_index));
+            try std.testing.expectEqual(0, peer.calls);
+            hosted.internal_service_secret = credential;
+            try std.testing.expectError(error.ConcurrencyUnavailable, reads.lookupGroupLocal(a, 7001, "docs", "", options, .read_index));
+            options.relational_topology_json = "{\"mode\":\"identity\"}";
+            try std.testing.expectError(error.ConcurrencyUnavailable, reads.lookupGroupLocal(a, 7001, "docs", "a", options, .read_index));
+            options.relational_topology_json = "";
+            try std.testing.expectError(error.InvalidArgument, reads.lookupGroupLocal(a, 7001, "docs", "a", options, .read_index));
+            options.relational_integrity_catalog = true;
+            try std.testing.expectError(error.ConcurrencyUnavailable, reads.lookupGroupLocal(a, 7001, "docs", "a", options, .read_index));
+            // A gateway with resident rows also routes the captured request
+            // through the peer if it is not the selected owner.
+            var gateway = ProvisionedTableReadSource.init("", catalog.iface(), undefined);
+            _ = gateway.withDistributedRouting(hosted.router, hosted.executor, hosted.internal_service_secret, null);
+            var gateway_reads = gateway.source();
+            gateway_reads.route_fence = peer.fence;
+            try std.testing.expectError(error.ConcurrencyUnavailable, gateway_reads.lookupGroupLocal(a, 7001, "docs", "a", options, .read_index));
+            cancelled.store(true, .release);
+            try std.testing.expectError(error.Cancelled, reads.lookupGroupLocal(a, 7001, "docs", "a", options, .read_index));
+            try std.testing.expectEqual(4, peer.calls);
         }
 
         test "remote lookup transport failures preserve read availability without retrying" {

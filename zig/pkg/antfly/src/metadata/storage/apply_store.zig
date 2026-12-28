@@ -12806,6 +12806,7 @@ test "relational index publication preparation captures only the authorized nati
     var cut = try std.json.parseFromSlice(index_publication.PrepareCut, a, bytes, .{ .allocate = .alloc_always });
     defer cut.deinit();
     try cut.value.requireRequest(a, request);
+    try std.testing.expectEqual(group, cut.value.metadata_group_id);
     try std.testing.expectEqual(index_progress.Authority.native, cut.value.authority);
     try std.testing.expectEqual(@as(usize, 1), cut.value.ranges.len);
     try std.testing.expect(metadata_table_manager.rangeRecordsEqual(plan.owners[0].range, cut.value.ranges[0]));
@@ -39459,7 +39460,7 @@ pub const ApplyStore = struct {
             _ = try index_publication.verifyJob(self.alloc, &txn, group_id, before.table_id);
             expected_head = try head.encode();
         }
-        const cut: index_publication.PrepareCut = .{ .metadata_incarnation = incarnation, .namespace_id = namespace_id, .table_guard = request.guard, .before = before, .ranges = ranges, .authority = authority, .expected_head = expected_head };
+        const cut: index_publication.PrepareCut = .{ .metadata_group_id = group_id, .metadata_incarnation = incarnation, .namespace_id = namespace_id, .table_guard = request.guard, .before = before, .ranges = ranges, .authority = authority, .expected_head = expected_head };
         try cut.requireRequest(a, request);
         return cut.encode(alloc);
     }

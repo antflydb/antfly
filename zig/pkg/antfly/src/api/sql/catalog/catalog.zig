@@ -182,14 +182,18 @@ test "SQL catalog anonymous addition preserves its pinned owner and validates pr
 }
 
 fn beginIndex(server: *server_mod.ApiHttpServer, context: operation.RequestContext, allocators: catalog.DdlAllocators, target: domain.Target, guard: domain.RelationMutationGuard, index_name: []const u8, schema_json: []const u8) !catalog.DdlOutcome {
-    const reader = server.table_reads orelse return error.UnsupportedSqlExecution;
+    const builder = @import("../../relational_index/plan_builder.zig");
+    const reader: builder.OwnerReads = .{
+        .source = server.table_reads orelse return error.UnsupportedSqlExecution,
+        .distributed = server.cfg.deployment_mode == .distributed,
+    };
     const io = server.sharedApiIo() orelse return error.UnsupportedSqlExecution;
     // The caller already authorized this exact logical table. Preparation owns
     // its real predecessor catalog and never grants a key-routed substitute.
     var private = try context.platformDeadline();
     private.setting_admin = true;
     private.index_publication_authority = true;
-    var owned = @import("../../relational_index/plan_builder.zig").prepare(server.source, reader, allocators.scratch, io, private, .{ .guard = guard, .index_name = index_name }, schema_json) catch |err| switch (err) {
+    var owned = builder.prepare(server.source, reader, allocators.scratch, io, private, .{ .guard = guard, .index_name = index_name }, schema_json) catch |err| switch (err) {
         error.MetadataReplicationPending => return error.CatalogPublicationProofPending,
         else => return err,
     };
@@ -3230,9 +3234,10 @@ test "SQL catalog regular UNIQUE admits an owned private build without publishin
         begins: usize = 0,
         observations: usize = 0,
         owner_reads: usize = 0,
+        topology_epoch: ?u64 = null,
         admitted: ?publication.AdmissionStatus = null,
         fn status(_: *anyopaque) !@import("../../../metadata/api.zig").MetadataStatus {
-            return .{ .metadata_group_id = 1, .metrics = .{} };
+            return .{ .metadata_group_id = 17, .metrics = .{} };
         }
         fn run(raw: *anyopaque, a: std.mem.Allocator, context: operation.RequestContext, call: @import("../../../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -3249,7 +3254,7 @@ test "SQL catalog regular UNIQUE admits an owned private build without publishin
                     try std.testing.expect(context.setting_admin and context.index_publication_authority);
                     try std.testing.expectEqualStrings("email_idx", request.index_name);
                     self.preparations += 1;
-                    return (publication.PrepareCut{ .metadata_incarnation = "01010101010101010101010101010101".*, .namespace_id = plan.namespace_id, .table_guard = plan.table_guard, .before = plan.before, .ranges = &.{plan.owners[0].range}, .authority = .native }).encode(a);
+                    return (publication.PrepareCut{ .metadata_group_id = 17, .metadata_incarnation = "01010101010101010101010101010101".*, .namespace_id = plan.namespace_id, .table_guard = plan.table_guard, .before = plan.before, .ranges = &.{plan.owners[0].range}, .authority = .native }).encode(a);
                 },
                 .relational_index_begin => |request| {
                     try std.testing.expect(context.setting_admin and context.index_publication_authority);
@@ -3275,11 +3280,22 @@ test "SQL catalog regular UNIQUE admits an owned private build without publishin
                 else => return error.UnexpectedIndexAdmissionOperation,
             }
         }
-        fn lookupGroup(raw: *anyopaque, a: std.mem.Allocator, group: u64, table: []const u8, _: []const u8, opts: local.storage_db_types.LookupOptions, gate: consistency) !?reads.LookupResponse {
+        fn lookupGroup(raw: *anyopaque, a: std.mem.Allocator, fence: @import("../../../metadata/api.zig").CatalogRouteFence, group: u64, table: []const u8, key: []const u8, opts: local.storage_db_types.LookupOptions, gate: consistency) !?reads.LookupResponse {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            try fence.validate();
+            try std.testing.expect(opts.route_captured_group);
+            try std.testing.expectEqual(@as(u64, 17), fence.metadata_group_id);
+            try std.testing.expectEqualStrings("01010101010101010101010101010101", &fence.metadata_incarnation.?);
+            try std.testing.expectEqual(self.plan.before.table_id, fence.table_id);
+            try std.testing.expectEqual(self.plan.owners[0].range.group_id, fence.route.group_id);
+            if (self.topology_epoch) |epoch| try std.testing.expectEqual(epoch, fence.topology_epoch);
+            self.topology_epoch = fence.topology_epoch;
             try std.testing.expectEqual(@as(u64, 301), group);
             try std.testing.expectEqualStrings("physical:101", table);
+            try std.testing.expectEqualStrings("", key);
             try std.testing.expectEqual(consistency.read_index, gate);
+            try std.testing.expectEqual(self.owner_reads == 0, opts.relational_integrity_catalog);
+            try std.testing.expectEqualStrings(if (self.owner_reads == 0) "" else "{\"mode\":\"identity\"}", opts.relational_topology_json);
             self.owner_reads += 1;
             const bytes = if (opts.relational_integrity_catalog)
                 try std.json.Stringify.valueAlloc(a, .{ .catalog = self.plan.catalog_before_b64, .schema_version = @as(u32, 1), .table_id = "101" }, .{})
@@ -3307,7 +3323,9 @@ test "SQL catalog regular UNIQUE admits an owned private build without publishin
     defer compiled.deinit();
     for ([_]bool{ false, true }) |lost_reply| {
         var source: Source = .{ .plan = plan, .lost_reply = lost_reply };
-        var server = server_mod.ApiHttpServer.init(a, .{ .backend_runtime = runtime.ptr() }, .{ .ptr = &source, .vtable = &.{ .status = Source.status, .system_catalog = Source.run, .supports_query_definitions = true } }, .{ .ptr = &source, .vtable = &.{ .lookup = Source.lookup, .lookup_group_local = Source.lookupGroup, .scan = Source.scan, .query = Source.query } }, null);
+        // A data gateway can be attached to a different catalog group than
+        // its prepared transaction coordinator. Both reads must use group 17.
+        var server = server_mod.ApiHttpServer.init(a, .{ .backend_runtime = runtime.ptr(), .deployment_mode = .distributed, .prepared_transaction_group_id = 99 }, .{ .ptr = &source, .vtable = &.{ .status = Source.status, .system_catalog = Source.run, .supports_query_definitions = true } }, .{ .ptr = &source, .vtable = &.{ .lookup = Source.lookup, .lookup_group_local_routed = Source.lookupGroup, .scan = Source.scan, .query = Source.query } }, null);
         defer server.deinit();
         var result_arena = std.heap.ArenaAllocator.init(a);
         defer result_arena.deinit();

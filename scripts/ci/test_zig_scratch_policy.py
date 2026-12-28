@@ -2267,6 +2267,54 @@ class HybridProofPolicy(unittest.TestCase):
                 flow = function_flow((src / path).read_text(), name)
                 self.assertIn(".requireRetainedInstallation(", flow)
 
+    def test_collect_recovery_requires_the_stored_ballot_and_pinned_command(self):
+        root = ROOT / "antfly/src/metadata"
+        owner = (root / "storage/apply_store.zig").read_text()
+        prepare = function_flow(owner, "prepareCheckpointChangeTxn")
+        self.assertIn("checkpoint_assignment.initialWrapping(authority)", prepare)
+        self.assertIn(".commit_index=if(command==.inspect)appliedelse", prepare)
+        stored = (root / "managed_checkpoint_pending.zig").read_text()
+        inspect = function_flow(stored, "inspectCollected")
+        replay = function_flow(stored, "load")
+        for check in (
+            "archive.inheritedWrapping(",
+            "files.pendingOperation(",
+            "decision.validate(",
+            "decision.verifyApproval(",
+        ):
+            self.assertIn(check, replay)
+        journal = (root / "managed_checkpoint_plan.zig").read_text()
+        confirm = function_flow(journal, "confirmCollected")
+        for flow, steps in (
+            (
+                inspect,
+                (
+                    "load(a,a,reader,bounds,ref.data_group,initial_wrapping)",
+                    "!std.meta.eql(state.ref,ref)",
+                    ".ballot=saved.ballot",
+                    "change.Progress.commandDigest(encoded)",
+                ),
+            ),
+            (
+                confirm,
+                (
+                    "state.preview().pending_command",
+                    "context.ensureActive()",
+                    "session.check()",
+                    ".inspect=.{.ref=state.ref,.collected=true}",
+                    "observed.collected_sha256",
+                    "!std.meta.eql(digest,pending)",
+                    ".decision.requireRetry(",
+                    "state.recordReceipt(observed,digest)",
+                    "session.save()",
+                ),
+            ),
+        ):
+            offset = 0
+            for step in steps:
+                offset = flow.index(step, offset) + len(step)
+        self.assertNotIn("state.confirm(", confirm)
+
     def test_checkpoint_owner_only_accepts_scoped_authenticated_local_actions(self):
         src = ROOT / "antfly/src"
         api = (src / "api/httpx_handler.zig").read_text()
@@ -6358,13 +6406,18 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn(
             "request.ensureActive()", scoped[read : scoped.index("returnresult;")]
         )
+        options = function_flow(server, "artifactReadOptions")
         for binding in (
+            ".route_captured_group=true",
             ".execution_deadline_ns=request.deadline_ns",
             ".execution_io=request.deadline_io",
             ".cancellation=request.cancellation",
-            "artifactEvidenceSource(reads,fence,control)",
         ):
-            self.assertIn(binding, scoped[:read])
+            self.assertIn(binding, options)
+        self.assertIn("artifactReadOptions(request,query)", scoped[:read])
+        self.assertIn("artifactEvidenceSource(reads,fence,control)", scoped[:read])
+        audience = function_flow(server, "collectRecordedContextAudience")
+        self.assertIn("artifactReadOptions(request,control)", audience)
         self.assertIn(
             'fence.route.group_id,table,"",control,.read_index', scoped[read:]
         )
@@ -6393,6 +6446,63 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                 self.assertIn(".contextGroupRead(", flow)
                 self.assertIn(f",bounded,{route},", flow)
                 self.assertNotIn(".lookupGroupLocal(", flow)
+
+    def test_coordinator_control_reads_preserve_the_route_and_authenticate_the_owner(
+        self,
+    ):
+        source = (ROOT / "antfly/src/api/table_reads.zig").read_text()
+        validator = function_flow(source, "requireCapturedGroupRead")
+        for check in (
+            "checkLookupOptionsActive(opts)",
+            "group_id!=fence.route.group_id",
+            "consistency!=.read_index",
+            "PrivateLookup.isCapturedGroupRead(key,opts)",
+        ):
+            self.assertIn(check, validator)
+        resident, hosted = source.split(
+            "pub const HostedProvisionedTableReadSource =", 1
+        )
+        local = function_flow(resident, "lookupGroupLocalRouted")
+        self.assertIn("self.ensureHotStandbyReadAllowed(consistency)", local)
+        self.assertIn("self.routedHostedSource()", local)
+        self.assertIn("HostedProvisionedTableReadSource.lookupGroupLocalRouted(", local)
+        routed = function_flow(hosted, "lookupGroupLocalRouted")
+        validate = routed.index("requireCapturedGroupRead(")
+        pin = routed.index("self.bindRouteFence(", validate)
+        choose = routed.index("table_router.resolveCapturedGroupRoute(", pin)
+        send = routed.index("lookupRemote(routed.internalExecutor()", choose)
+        self.assertIn(
+            "routed.router.withBudget(.fromRequest(opts))", routed[choose:send]
+        )
+        self.assertIn(
+            "orelsereturnerror.StorageReadTemporarilyUnavailable", routed[choose:send]
+        )
+        self.assertIn("forwarded.route_captured_group=false", routed[choose:send])
+        self.assertIn("routed.internal_service_secret", routed[choose:send])
+        self.assertIn("group_id,table_name,key,forwarded,.read_index", routed[send:])
+        for provider in (
+            resident.split("pub const ProvisionedTableReadSource =", 1)[1],
+            hosted,
+        ):
+            direct = function_flow(provider, "lookupGroupLocal")
+            self.assertIn(
+                "if(opts.route_captured_group)returnerror.CatalogRouteFenceRequired",
+                direct,
+            )
+
+    def test_unique_index_routing_uses_the_authorized_metadata_group(self):
+        api = ROOT / "antfly/src/api"
+        source = (api / "relational_index/plan_builder.zig").read_text()
+        routes = function_flow(source, "routes")
+        self.assertIn(".metadata_group_id=cut.metadata_group_id", routes)
+        self.assertIn(".metadata_incarnation=cut.metadata_incarnation", routes)
+        self.assertIn("routePlanFromSnapshotWithBudget(", routes)
+        self.assertNotIn("prepared_transaction_group_id", source)
+        lookup = function_flow(source, "lookup")
+        self.assertIn("opts.route_captured_group=true", lookup)
+        self.assertIn("reader.route_fence=fence", lookup)
+        self.assertIn(".admission_cancellation=context.cancellation", lookup)
+        self.assertIn(".admission_deadline_ns=context.deadline_ns", lookup)
 
     def test_dependency_reports_confirm_row_visibility_after_polling(self):
         server = (ROOT / "antfly/src/api/http_server.zig").read_text()
@@ -9018,6 +9128,43 @@ class StorageKeyPolicy(unittest.TestCase):
                 ("prepare", "change_journal_backend"),
             ],
         )
+
+    def test_cold_replica_reads_share_key_checks_and_disable_creation(self):
+        server = ROOT / "antfly/src"
+        protection = (server / "storage/replica_protection.zig").read_text()
+        options = function_flow(protection, "coldOptions")
+        self.assertIn(".create_if_missing=false", options)
+        self.assertIn(".start_independent_maintenance=false", options)
+        present = function_flow(protection, "coldDirectoryPresent")
+        for check in (
+            "enrollmentPresent(io,group,name)",
+            "stat.kind!=.directory",
+            'regularFile(io,dir,"directory.key")',
+            "managedand!has_key",
+            "has_keyand!managed",
+        ):
+            self.assertIn(check, present)
+        self.assertIn(
+            "coldDirectoryPresent(io,path,managed)",
+            function_flow(protection, "coldRestoreDirectoryPresent"),
+        )
+        linked = (server / "capi/server_owner.zig").read_text()
+        cold = function_flow(linked, "storageOwnerHiddenRestoreJson")
+        admission = cold[: cold.index("db_mod.DB.open(")]
+        self.assertIn("TablePath.coldOptions(", admission)
+        self.assertIn("TablePath.coldDirectoryPresent(", admission)
+        self.assertIn("TablePath.coldRestoreDirectoryPresent(", admission)
+        physical = (server / "api/table_writes.zig").read_text()
+        for name in (
+            "readHotStandbyHiddenOwnerBootstrap",
+            "captureHotStandbySeedHiddenReplicaSnapshot",
+        ):
+            owner = function_flow(physical, name)
+            self.assertIn(
+                "TablePath.coldRestoreDirectoryPresent(",
+                owner[: owner.index("db_mod.DB.open(")],
+            )
+            self.assertIn("db_mod.DB.open(alloc,path,TablePath.coldOptions(", owner)
 
     def test_restore_and_capture_borrow_one_directory_provider_per_open(self):
         server = ROOT / "antfly/src"

@@ -2555,6 +2555,8 @@ pub const PrepareRequest = struct {
 /// evidence, not a durable reservation, owner receipt or root-adoption grant.
 pub const PrepareCut = struct {
     pub const max_wire_bytes = max_bytes;
+    /// The catalog group that supplied the table and range identities.
+    metadata_group_id: u64,
     metadata_incarnation: [32]u8,
     namespace_id: u64,
     table_guard: domain.RelationMutationGuard,
@@ -2568,6 +2570,7 @@ pub const PrepareCut = struct {
         try self.table_guard.validate();
         const expected = request.guard;
         const actual = self.table_guard;
+        if (self.metadata_group_id == 0) return error.InvalidCatalogRecord;
         if (self.namespace_id == 0 or !local.metadata_incarnation.isValid(self.metadata_incarnation) or
             !actual.owner.eql(expected.owner) or !std.mem.eql(u8, &actual.incarnation, &expected.incarnation) or
             !std.mem.eql(u8, actual.target.database, expected.target.database) or

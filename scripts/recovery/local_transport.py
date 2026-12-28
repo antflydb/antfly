@@ -680,6 +680,12 @@ FOCUSED = {
         },
     },
     REPLICA_FOCUS: {
+        "test_relational_integrity_recovery": {
+            "test_encrypted_unique_index_reads_cold_owners_from_metadata": (
+                "raft",
+                "quepaxa",
+            ),
+        },
         "test_distributed_artifact_replay": {
             MAINTENANCE_JOB_TEST: ("raft", "quepaxa"),
         },

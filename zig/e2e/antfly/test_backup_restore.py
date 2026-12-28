@@ -1602,9 +1602,17 @@ def _wait_for_relational_index_publication(
     scope = "/databases/default/namespaces/public" if qualified else ""
     status_url = f"{base}{scope}/tables/{table}/indexes/{index}/publication"
     last_status = None
+    refreshed_owner = False
+
+    def published_schema():
+        schema = _check_response(session.get(f"{base}/tables/{table}", timeout=5))[
+            "schema"
+        ]
+        assert schema["version"] == receipt["schema_version"]
+        return schema
 
     def published():
-        nonlocal last_status
+        nonlocal last_status, refreshed_owner
         if cluster is not None:
             cluster.assert_processes_alive()
         try:
@@ -1617,13 +1625,27 @@ def _wait_for_relational_index_publication(
             return False
         if response.status_code in (503, 504):
             return False
+        if (
+            not refreshed_owner
+            and response.status_code == 409
+            and response.json() == {"error": "CatalogGenerationChanged"}
+        ):
+            # A concurrent publication can advance the schema between the two
+            # guarded status reads. Re-observe only the expected successor.
+            # The original token and immutable table ID must still match.
+            published_schema()
+            refreshed_owner = True
+            return False
         last_status = _check_response(response)
+        if last_status["publication_token"] != token:
+            pytest.fail("index publication token changed during observation")
+        assert last_status["index_type"] == "relational"
         assert last_status["index_name"] == index
         assert last_status["table_id"] == receipt["table_id"]
-        assert last_status["state"] not in ("failed", "canceled"), last_status
+        assert last_status["state"] not in ("failed", "canceled")
         return (
             last_status["state"] == "published"
-            and not last_status["replication_pending"]
+            and last_status["replication_pending"] is False
         )
 
     if not wait_until(published, timeout_s=90):
@@ -1634,7 +1656,7 @@ def _wait_for_relational_index_publication(
         }
         logs = cluster.debug_logs() if cluster is not None else ""
         pytest.fail(f"index publication stalled: {json.dumps(status)}\n{logs}")
-    schema = _check_response(session.get(f"{base}/tables/{table}", timeout=5))["schema"]
+    schema = published_schema()
     (definition,) = (
         entry
         for entry in (schema.get("relational_indexes") or [])

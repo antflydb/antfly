@@ -801,9 +801,13 @@ def test_replica_inventory_matches_pytest_collection():
         f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
     ]
     cases = collected_ids(*selectors)
-    assert len(cases) == 73
+    assert len(cases) == 75
     assert cases == sorted(local.expected_cases(matrix))
     for backend in ("raft", "quepaxa"):
+        assert (
+            "test_relational_integrity_recovery.py::"
+            f"test_encrypted_unique_index_reads_cold_owners_from_metadata[{backend}]"
+        ) in cases
         assert (
             "test_distributed_artifact_replay.py::"
             f"test_distributed_maintenance_jobs_reject_recreated_table_after_issuer_restart[{backend}]"
@@ -1814,7 +1818,7 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-derived-grants", 28, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
-        ("encrypted-replica-recovery", 73, {"antfly"}),
+        ("encrypted-replica-recovery", 75, {"antfly"}),
         ("encrypted-secondary-index-recovery", 32, {"antfly"}),
         ("encrypted-quepaxa-restore", 4, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),

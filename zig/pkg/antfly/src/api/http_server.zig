@@ -19367,11 +19367,7 @@ pub const ApiHttpServer = struct {
                 try request.ensureActive();
                 var wave: AudienceWave = .{};
                 defer wave.deinit();
-                const slots = try wave.read(if (span.group_ids.len - offset > 1) self.sharedApiIo() else null, reads, &span, offset, owner.name, .{
-                    .relational_topology_json = control,
-                    .execution_deadline_ns = deadline,
-                    .cancellation = request.cancellation,
-                });
+                const slots = try wave.read(if (span.group_ids.len - offset > 1) self.sharedApiIo() else null, reads, &span, offset, owner.name, artifactReadOptions(request, control));
                 try request.ensureActive();
                 offset += slots.len;
                 for (slots) |slot| {
@@ -22984,6 +22980,16 @@ pub const ApiHttpServer = struct {
         return bounded;
     }
 
+    fn artifactReadOptions(request: api_operation.RequestContext, control: []const u8) db_mod.types.LookupOptions {
+        return .{
+            .route_captured_group = true,
+            .relational_topology_json = control,
+            .execution_deadline_ns = request.deadline_ns,
+            .execution_io = request.deadline_io,
+            .cancellation = request.cancellation,
+        };
+    }
+
     /// A dependency report and its private row evidence must refer to the
     /// same owner. Callers supply the route that selected this group.
     fn contextGroupRead(
@@ -22998,12 +23004,7 @@ pub const ApiHttpServer = struct {
         const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
         const query = try std.json.Stringify.valueAlloc(alloc, .{ .mode = "context_read", .context = context }, .{});
         defer alloc.free(query);
-        const control: db_mod.types.LookupOptions = .{
-            .relational_topology_json = query,
-            .execution_deadline_ns = request.deadline_ns,
-            .execution_io = request.deadline_io,
-            .cancellation = request.cancellation,
-        };
+        const control = artifactReadOptions(request, query);
         const scoped = artifactEvidenceSource(reads, fence, control);
         var result = try scoped.lookupGroupLocal(alloc, fence.route.group_id, table, "", control, .read_index);
         errdefer if (result) |*row| row.deinit(alloc);

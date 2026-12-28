@@ -1877,6 +1877,9 @@ pub const LookupOptions = struct {
     /// the preferred replica is unavailable. Local coordinator option only.
     /// Never set on mutation, lock or maintenance requests.
     retry_remote_read_index: bool = false,
+    /// The coordinator chose a group from a pinned catalog cut. Resolve its
+    /// owner once for a private control read. This flag is never on the wire.
+    route_captured_group: bool = false,
     /// Private optimistic observation: captures version and SHA256 of the
     /// exact primary bytes from one snapshot, regardless of JSON projection.
     include_primary_digest: bool = false,
