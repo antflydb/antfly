@@ -855,6 +855,7 @@ const LocalStandaloneMetadata = struct {
                 if (!std.mem.eql(u8, prior.indexes_json, table.indexes_json)) {
                     var arena = std.heap.ArenaAllocator.init(metadata.alloc);
                     defer arena.deinit();
+                    try @import("antfly_local_sources").api_index_metadata.aliases.validateDefaultTextMutation(metadata.alloc, prior.indexes_json, table.indexes_json);
                     if (metadata.system_catalog_state) |*catalog| try @import("../system_catalog/graph_bindings.zig").validateTableMutations(arena.allocator(), catalog.index.graphsForTable(table.table_id), table.table_id, table.indexes_json);
                 }
             }

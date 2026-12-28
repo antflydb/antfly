@@ -27,6 +27,7 @@ from urllib.parse import quote
 
 import pytest
 import requests
+from conftest import ready_index_status
 from helpers import assert_created_index, wait_until
 
 DOCUMENT_UNITS_ARTIFACT = "document_units_v1"
@@ -209,6 +210,103 @@ def _provision_artifact_full_text(api, table_name: str, *, chunk_size: int) -> d
     )
     assert detail is not None
     return detail
+
+
+@pytest.mark.fresh_antfly_process
+def test_default_text_index_tracks_chunks_without_a_named_consumer(stateful_api):
+    api = stateful_api
+    if not api.supports_restart:
+        pytest.skip("requires an owned restartable server")
+    table = f"default_chunks_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    name = "body_chunks"
+    path = _table_artifact_path(table, name) + "/enrichment"
+    config = {
+        "kind": "chunk",
+        "field": "body",
+        "chunk_size": 64,
+        "full_text_index": True,
+    }
+    assert api.put(path, config) == {}
+    assert wait_until(
+        lambda: _table_has_artifact_enrichment(api, table, name, "chunk"),
+        timeout_s=30,
+        interval_s=0.1,
+    )
+    # Physical names need not be valid alias names. Wait for the writer's
+    # backfill before testing full-index writes on the Raft fixture.
+    index = "_implicit"
+    api.create_index(table, index, {"type": "full_text"})
+    assert wait_until(
+        lambda: ready_index_status(api.get_index(table, index), until="complete"),
+        timeout_s=30,
+        interval_s=0.1,
+        retry_not_found=True,
+    )
+
+    def write(term):
+        api.batch_write(table, inserts={"doc": {"body": term}}, sync_level="full_index")
+
+    def hits(term):
+        result = api.query_table(
+            table,
+            {
+                "full_text_index": index,
+                "full_text_search": {"field": "body", "match": term},
+                "hierarchy": {"ancestors": {"source": {"fields": ["body"]}}},
+                "limit": 10,
+            },
+        )
+        return result["responses"][0]["hits"].get("hits", [])
+
+    def check(term):
+        assert wait_until(
+            lambda: (
+                api.get_index(table, index)["status"]["doc_count"] == 2
+                and len(hits(term)) == 2
+            ),
+            timeout_s=30,
+            interval_s=0.25,
+        )
+        primary, member = sorted(hits(term), key=lambda hit: hit["_id"] != "doc")
+        assert primary["_id"] == "doc"
+        assert member["hierarchy"]["artifact"]["name"] == name
+        assert member["hierarchy"]["parent_doc_key"] == "doc"
+        assert member["hierarchy"]["ancestors"]["source"]["document"]["body"] == term
+
+    write("firstterm")
+    check("firstterm")
+    api.restart_server()
+    check("firstterm")
+
+    # Neither source withdrawal may leave old postings that would outlive
+    # the next primary update. Retaining the route still permits rechunking.
+    assert api.put(path, {**config, "chunk_size": 96}) == {}
+    disabled = api._request("PUT", path, {**config, "full_text_index": False})
+    assert disabled.status_code == 409, disabled.text
+    removed = api._request("DELETE", path)
+    assert removed.status_code == 409, removed.text
+    check("firstterm")
+    write("secondterm")
+    check("secondterm")
+    assert not hits("firstterm")
+    api.batch_write(table, deletes=["doc"], sync_level="full_index")
+    assert wait_until(
+        lambda: (
+            api.get_index(table, index)["status"]["doc_count"] == 0
+            and not hits("secondterm")
+        ),
+        timeout_s=30,
+        interval_s=0.25,
+    )
+
+    api.delete_index(table, DEFAULT_FULL_TEXT_INDEX)
+    # The second consumer still owns the route.
+    removed = api._request("DELETE", path)
+    assert removed.status_code == 409, removed.text
+    api.delete_index(table, index)
+    removed = api._request("DELETE", path)
+    assert removed.status_code == 201, removed.text
 
 
 def _pdf_from_objects(objects):

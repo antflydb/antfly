@@ -2544,6 +2544,14 @@ def test_mutable_table_chunker_full_text_index_persists_chunks(
     assert chunks[0]["body"].startswith("alpha")
     assert any(chunk["body"].startswith("beta") for chunk in chunks)
 
+    # The index also owns the chunk producer feeding the implicit text
+    # consumer. Dropping it first would leave postings across restarts.
+    path = f"/tables/{table_name}/indexes/{index_name}"
+    removed = stateful_api._request("DELETE", path)
+    assert removed.status_code == 409, removed.text
+    stateful_api.delete_index(table_name, "full_text_index_v0")
+    stateful_api.delete_index(table_name, index_name)
+
 
 def test_serverless_chunker_full_text_index_reports_publication_status(
     serverless_api, openai_embedder

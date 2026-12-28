@@ -3995,6 +3995,7 @@ pub const MetadataHttpServer = struct {
     fn tableEnrichmentError(ctx: *httpx.Context, err: anyerror, deleting: bool) !httpx.Response {
         if (deleting and isArtifactDependencyConflict(err)) return artifactDependencyConflict(ctx);
         return switch (err) {
+            error.IndexReferencedByAlias, error.IndexAliasGraphConflict => metadataMutationError(ctx, err),
             error.TableNotFound => ctx.status(404).text(if (deleting) "artifact enrichment not found" else "table not found"),
             error.EnrichmentNotFound => ctx.status(404).text(if (deleting) "artifact enrichment not found" else "table not found"),
             error.TableGenerationChanged => ctx.status(409).text("table generation changed"),
@@ -6351,6 +6352,7 @@ test "index alias metadata http server replaces a table definition through compa
                     .free_admin_snapshot = freeAdminSnapshot,
                     .replace_table_definition = replaceTableDefinition,
                     .replace_table_definition_stamped = replaceTableDefinitionStamped,
+                    .delete_artifact_enrichment = deleteArtifactEnrichment,
                 },
             };
         }
@@ -6372,6 +6374,11 @@ test "index alias metadata http server replaces a table definition through compa
         }
 
         fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+
+        fn deleteArtifactEnrichment(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.rejection) |err| return err;
+        }
 
         fn replaceTableDefinition(ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -6454,6 +6461,14 @@ test "index alias metadata http server replaces a table definition through compa
     source.reject_not_leader = false;
     for ([_]anyerror{ error.IndexReferencedByAlias, error.IndexAliasGraphConflict }) |err| {
         source.rejection = err;
+        // Enrichment deletion has a separate RPC from table replacement.
+        // Preserve the same typed rejection through either route.
+        const params = [_]httpx.RouteParam{ table_params[0], .{ .name = "enrichment_name", .value = "chunks" } };
+        var rejected = try server.executeTypedHandlerForTest(.DELETE, "/internal/v1/tables/docs/enrichments/chunks", &params, MetadataHttpServer.metadataDeleteTableEnrichment);
+        defer rejected.deinit();
+        try std.testing.expectEqual(@as(u16, 409), rejected.status.code);
+        try std.testing.expectEqualStrings(@errorName(err), rejected.body.?);
+        try std.testing.expectEqualStrings(routes.Routes.raft_mutation_outcome_not_proposed, rejected.headers.get(routes.Routes.raft_mutation_outcome_header).?);
         inline for (.{ MetadataHttpServer.metadataReplaceTableDefinition, MetadataHttpServer.metadataReplaceTableDefinitionStamped }) |handler| {
             var conflict = try server.executeTypedHandlerWithBodyForTest(.PUT, "/internal/v1/tables/docs/definition", &table_params,
                 \\{"expected":{"table_id":42,"name":"docs","description":"original"},"definition":{"table_id":42,"name":"docs","description":"restored"}}
