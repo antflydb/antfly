@@ -176,7 +176,7 @@ test("review controls bind a decision to its source and never send a reviewer id
     assert.ok(url.includes("page=6"));
     assert.equal(options.headers["X-Grepstein-Reviewer"], "secret");
     if (url.includes("&pipeline=v3_preserved") && failed === "target") return reply({version:"fixture:1",row_version:"49",
-      repair_required:{generation:"7",failed_pages:[6],text:"Footer",binding:{generation:"7",original_page:6,reason:"failed_ocr"}},
+      repair_required:{generation:"7",failed_pages:[6],text:"Footer",review_evidence:{whole_page:true,width:120,height:30,candidates:[{box:[0,0,120,30],text:"Recovered row\nFooter"}]},binding:{generation:"7",original_page:6,reason:"failed_ocr"}},
       comparison:{v1:"Footer",v2:"Earlier"},decision:{event:""}});
     if (url.includes("&pipeline=v3_preserved") && failed) return reply({version:"fixture:1",
       repair_required:{generation:"7",failed_pages:[7, 10],text:"Sibling reading",review_evidence:{candidates:[{text:"<script>unverified",box:[0,0,120,30]}]}},
@@ -276,6 +276,11 @@ test("review controls bind a decision to its source and never send a reviewer id
   assert.equal(reviewButton("I verified the entire transcript"), undefined);
   const retain = reviewButton("Keep visible text · obscured");
   const repair = descendants(panel).find(el => el.tagName === "textarea" && el.value === "Footer");
+  const priorCalls = f.calls.length;
+  await reviewButton("Use full-page suggestion as draft").onclick();
+  assert.equal(repair.value, "Recovered row\nFooter");
+  assert.equal(f.calls.length, priorCalls);
+  assert.equal(reviewButton("Publish corrected transcript").disabled, false);
   repair.value = "Edited";
   repair.oninput();
   assert.equal(retain.disabled, true);

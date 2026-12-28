@@ -97,10 +97,11 @@ type reviewCandidate struct {
 	Text   string        `json:"text"`
 }
 type reviewCandidates struct {
-	Width  int               `json:"width"`
-	Height int               `json:"height"`
-	Reader string            `json:"recovery_reader"`
-	Items  []reviewCandidate `json:"candidates"`
+	WholePage bool              `json:"whole_page,omitempty"`
+	Width     int               `json:"width"`
+	Height    int               `json:"height"`
+	Reader    string            `json:"recovery_reader"`
+	Items     []reviewCandidate `json:"candidates"`
 }
 
 // Match ocr_region_recovery.containsCode. A partial serial number
@@ -163,6 +164,9 @@ func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 			return nil
 		}
 	}
+	// A detector crop can span the raster. Derive this from the validated
+	// receipt and geometry, never a flag embedded in the reader output.
+	page.WholePage = plain && page.Items[0].Detail == nil
 	return &page.reviewCandidates
 }
 
