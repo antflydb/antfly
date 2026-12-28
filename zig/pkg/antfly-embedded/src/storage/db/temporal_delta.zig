@@ -35,6 +35,11 @@ pub fn collect(arena: std.mem.Allocator, txn: *DocStore.Txn, after: u64, through
     if (after >= through or through - after > max_records) return null;
     if (try DocStore.replayHintRecordBetweenAtCut(txn, .algebraic, after, through) == null) return null;
     var gap = Gap{};
+    // The decoder trims descriptor lists as records shrink. Reuse the
+    // scratch pages even when small and large publications alternate.
+    var scratch = std.heap.ArenaAllocator.init(arena);
+    defer scratch.deinit();
+    const temp = scratch.allocator();
     var seq = after;
     while (seq < through) {
         try control.check();
@@ -45,12 +50,26 @@ pub fn collect(arena: std.mem.Allocator, txn: *DocStore.Txn, after: u64, through
         };
         if (raw.len > gap.remaining) return null;
         gap.remaining -= raw.len;
-        var decoded = journal.decodeRecord(arena, raw) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return null,
+        // Borrow document keys only until the next lookup. The selected
+        // decoder validates skipped artifact lists as well. Only first-seen
+        // keys escape the iteration, via the owned copy below.
+        defer _ = scratch.reset(.retain_capacity);
+        var lists: journal.BorrowedBinaryRecordScratch = .{};
+        defer lists.deinit(temp);
+        var legacy: ?journal.DecodedRecord = null;
+        defer if (legacy) |*decoded| decoded.deinit();
+        const rec = if (journal.looksLikeBinaryRecord(raw))
+            journal.decodeBinaryRecordBorrowedScratchSelected(temp, raw, &lists, .{ .changed_artifact_keys = false }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return null,
+            }
+        else json: {
+            legacy = journal.decodeRecord(temp, raw) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return null,
+            };
+            break :json legacy.?.record;
         };
-        defer decoded.deinit();
-        const rec = decoded.record;
         if (rec.version != 1 or rec.sequence != seq) return null;
         for ([_][]const []const u8{ rec.deleted_doc_keys, rec.overwritten_doc_keys, rec.changed_doc_keys }, 0..) |list, kind| {
             for (list) |id| {
@@ -90,4 +109,77 @@ test "time series pinned delta coalesces changes and rejects incomplete coverage
     try std.testing.expectEqual(State{ .inserted = true, .deleted = false }, gap.touched.get("new").?);
     try std.testing.expect(try collect(tmp, &txn, 1, 4, .{}) == null);
     try std.testing.expect(try collect(tmp, &txn, 1, 67, .{}) == null);
+}
+
+test "time series pinned pending delta reuses document descriptors over a full window of replacements" {
+    const a = std.testing.allocator;
+    var backend = @import("../lsm_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    // The busiest skewed owner alternates 12 and 60 overwrites. Copying
+    // the repeated key lists or ignored artifacts exceeds the scratch cap.
+    var ids: [60][]const u8 = undefined;
+    for (&ids, 0..) |*id, i| id.* = try std.fmt.allocPrint(tmp, "row-{d}", .{i});
+    const artifacts = try tmp.alloc([]const u8, 4096);
+    @memset(artifacts, "ignored");
+    for (1..max_records + 1) |seq| {
+        const count: usize = if (seq % 2 == 1) 12 else ids.len;
+        const changed = ids[0..count];
+        const raw = try journal.encodeRecord(tmp, .{
+            .sequence = seq,
+            .changed_doc_keys = changed,
+            .overwritten_doc_keys = changed,
+            .changed_artifact_keys = if (seq == max_records) artifacts else &.{},
+            .target_hints = &.{ .algebraic, .full_text },
+        });
+        try store.appendReplayOpaque(a, seq, raw);
+    }
+    var buffer: [32 * 1024]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&buffer);
+    const gap = pinned: {
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        break :pinned (try collect(bounded.allocator(), &txn, 0, max_records, .{})) orelse return error.MissingCoverage;
+    };
+    try std.testing.expectEqual(ids.len, gap.touched.count());
+    for (ids) |id| try std.testing.expectEqual(State{ .inserted = false, .deleted = false }, gap.touched.get(id).?);
+}
+
+test "time series pinned pending delta accepts legacy rows and rejects corrupt skipped artifacts" {
+    const a = std.testing.allocator;
+    var backend = @import("../lsm_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    try store.appendReplayOpaque(a, 1, try std.json.Stringify.valueAlloc(tmp, journal.Record{
+        .sequence = 1,
+        .changed_doc_keys = &.{"insert"},
+        .target_hints = &.{.algebraic},
+    }, .{}));
+    const raw = try journal.encodeRecord(tmp, .{
+        .sequence = 2,
+        .deleted_doc_keys = &.{"insert"},
+        .changed_artifact_keys = &.{"artifact"},
+        .target_hints = &.{.algebraic},
+    });
+    try store.appendReplayOpaque(a, 2, raw);
+    var original = try store.beginReadTxn();
+    defer original.abort();
+    const trailing = try std.mem.concat(tmp, u8, &.{ raw, "x" });
+    for ([_][]const u8{ raw[0 .. raw.len - 1], trailing }) |corrupt| {
+        try store.put(&keys.replayEntryKey(keys.replay_all_kind, 2), corrupt);
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expect(try collect(tmp, &txn, 0, 2, .{}) == null);
+    }
+    const gap = (try collect(tmp, &original, 0, 2, .{})) orelse return error.MissingCoverage;
+    try std.testing.expectEqual(1, gap.touched.count());
+    try std.testing.expectEqual(State{ .inserted = true, .deleted = true }, gap.touched.get("insert").?);
 }
