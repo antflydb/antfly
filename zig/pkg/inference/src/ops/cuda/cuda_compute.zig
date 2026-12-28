@@ -32727,28 +32727,6 @@ fn patchTransformerStageOp(ctx: *anyopaque, request: *const ops.PatchTransformer
             try module.positions(c, output.buffer, input, try operand(request.second), try operand(request.third), try operand(request.fourth), request.grid_x, request.grid_y);
         },
         .norm => try module.norm(c, output.buffer, input, try operand(request.second), try operand(request.third), request.rows, request.epsilon),
-        .attention => {
-            const k = try operand(request.second);
-            const v = try operand(request.third);
-            if (!request.grid_rotary) {
-                try module.attention(c, output.buffer, input, k, v, request.rows);
-            } else {
-                // Rotary updates queries and keys in place: rotate copies.
-                const bytes = values * 2;
-                var rotated = try allocDeviceBuffer(self, 2 * bytes);
-                defer releaseDeviceBuffer(self, &rotated);
-                const q_copy = try rotated.borrowRange(0, bytes);
-                const k_copy = try rotated.borrowRange(bytes, bytes);
-                try q_copy.copyFromDevice(c, input, bytes);
-                try k_copy.copyFromDevice(c, k, bytes);
-                try module.rotary(c, q_copy, k_copy, request.rows, request.grid_x);
-                // The BF16 flash tiles of the encoder attention family where
-                // the build carries a 64-wide one, else the patch
-                // transformer's own stage.
-                if (!try self.kernels.launchAttentionTilesBf16(c, output.buffer, q_copy, k_copy, v, .{}, 1, request.rows, 16, 64, false, 0.125))
-                    try module.attention(c, output.buffer, q_copy, k_copy, v, request.rows);
-            }
-        },
         .residual => {
             try output.buffer.copyFromDevice(c, input, values * 2);
             try module.residual(c, output.buffer, try operand(request.second), try operand(request.third), @intCast(values));
@@ -32758,6 +32736,48 @@ fn patchTransformerStageOp(ctx: *anyopaque, request: *const ops.PatchTransformer
             try module.gelu(c, output.buffer, @intCast(values));
         },
         .merge => try module.merge(c, output.buffer, input, request.grid_x, request.grid_y),
+    }
+    const result = output.intoTensor();
+    tensorFromCt(result).dtype = .bf16;
+    return result;
+}
+
+/// BF16 token-major rows through the BF16 flash tiles of the encoder
+/// attention family at the request's head width; 64-wide heads over a
+/// 1024-wide row fall back to the patch transformer's own stage where the
+/// build has no such tile. `.patch_grid` rotates copies of the queries and
+/// keys first (the rotary updates in place).
+fn visionAttentionOp(ctx: *anyopaque, request: *const ops.VisionAttentionRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const stages = @import("patch_transformer_bf16.zig");
+    const c = &self.ctx;
+    const row_width = try checkedMul(request.heads, request.head_dim);
+    const patch_shape = row_width == stages.width and request.head_dim == 64;
+    if (request.rotary == .patch_grid and (!patch_shape or request.lead_rows != 1 or
+        request.rows != @as(usize, request.grid_x) * request.grid_y + 1)) return null;
+    for ([_]CT{ request.query, request.keys, request.values }) |t| if (tensorFromCt(t).dtype != .bf16) return null;
+    const rows: usize = request.rows;
+    const bytes = try checkedMul(rows, row_width * 2);
+    var q = tensorFromCt(request.query).buffer;
+    var k = tensorFromCt(request.keys).buffer;
+    const v = tensorFromCt(request.values).buffer;
+    var output = try bf16Output(self, rows, row_width, false);
+    defer output.deinit();
+    var rotated: buffer_mod.DeviceBuffer = .{};
+    defer releaseDeviceBuffer(self, &rotated);
+    if (request.rotary == .patch_grid) {
+        rotated = try allocDeviceBuffer(self, 2 * bytes);
+        const q_copy = try rotated.borrowRange(0, bytes);
+        const k_copy = try rotated.borrowRange(bytes, bytes);
+        try q_copy.copyFromDevice(c, q, bytes);
+        try k_copy.copyFromDevice(c, k, bytes);
+        try self.patch_transformer.rotary(c, q_copy, k_copy, request.rows, request.grid_x);
+        q = q_copy;
+        k = k_copy;
+    }
+    if (!try self.kernels.launchAttentionTilesBf16(c, output.buffer, q, k, v, .{}, 1, request.rows, request.heads, request.head_dim, false, request.scale)) {
+        if (!patch_shape or request.scale != 0.125) return null;
+        try self.patch_transformer.attention(c, output.buffer, q, k, v, request.rows);
     }
     const result = output.intoTensor();
     tensorFromCt(result).dtype = .bf16;
@@ -40369,6 +40389,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .pagedRelativeAttention = &pagedRelativeAttentionOp,
     .bf16Linear = &bf16LinearOp,
     .patchTransformerStage = &patchTransformerStageOp,
+    .visionAttention = &visionAttentionOp,
     .prepareBlockScaledExperts = &prepareBlockScaledExpertsOp,
     .elementView = &elementViewOp,
     .indexedRowRms = &indexedRowRmsOp,

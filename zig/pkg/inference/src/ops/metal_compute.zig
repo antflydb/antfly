@@ -9432,28 +9432,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const params: Program.Params = .{ .rows = request.rows, .width = request.width, .gx = request.grid_x, .gy = request.grid_y, .image_x = request.image_x, .image_y = request.image_y, .epsilon = request.epsilon };
         const frame_owned = try self.beginDeviceRouteFrame();
         defer self.endDeviceRouteFrame(frame_owned) catch {};
-        const values = rows * request.width;
         switch (request.stage) {
             .patches => try Program.encode(.patches, runtime, .{ .rows = @intCast(out_rows), .width = request.width, .gx = request.grid_x, .gy = request.grid_y, .image_x = request.image_x, .image_y = request.image_y }, .{ &output, input }),
             .positions => try Program.encode(.positions, runtime, params, .{ &output, input, try operand(request.second), try operand(request.third), try operand(request.fourth) }),
             .norm => try Program.encode(.norm, runtime, params, .{ &output, input, try operand(request.second), try operand(request.third) }),
-            .attention => {
-                const k = try operand(request.second);
-                const v = try operand(request.third);
-                if (!request.grid_rotary) {
-                    try Program.encode(.attention, runtime, params, .{ &output, input, k, v });
-                } else {
-                    // Rotary updates queries and keys in place: rotate copies.
-                    var q_copy = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{@intCast(values)});
-                    defer self.retireTemporaryWorkspaceValue(&q_copy);
-                    var k_copy = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{@intCast(values)});
-                    defer self.retireTemporaryWorkspaceValue(&k_copy);
-                    try input.copyInto(&q_copy);
-                    try k.copyInto(&k_copy);
-                    try Program.encode(.rotary, runtime, params, .{ &q_copy, &k_copy });
-                    try Program.encode(.attention, runtime, params, .{ &output, &q_copy, &k_copy, v });
-                }
-            },
             .residual => {
                 try input.copyInto(&output);
                 try Program.encode(.residual, runtime, params, .{ &output, try operand(request.second), try operand(request.third) });
@@ -9463,6 +9445,43 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 try Program.encode(.gelu, runtime, .{ .rows = request.rows, .width = request.width }, .{&output});
             },
             .merge => try Program.encode(.merge, runtime, .{ .rows = @intCast(out_rows), .width = request.width, .gx = request.grid_x, .gy = request.grid_y }, .{ &output, input }),
+        }
+        live = false;
+        return self.takeTensor(output);
+    }
+
+    /// 64-wide heads over a 1024-wide BF16 row at scale 1/8, through the
+    /// patch transformer's attention stage; `.patch_grid` rotates copies of
+    /// the queries and keys first (the rotary updates in place).
+    fn visionAttentionOp(ctx: *anyopaque, request: *const ops.VisionAttentionRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const Program = metal_runtime.PatchTransformerBf16;
+        const width: u32 = 1024;
+        if (request.heads * request.head_dim != width or request.head_dim != 64 or request.scale != 0.125) return null;
+        if (request.rotary == .patch_grid and (request.lead_rows != 1 or request.rows != request.grid_x * request.grid_y + 1)) return null;
+        const q = metalTensorOf(request.query) orelse return null;
+        const k = metalTensorOf(request.keys) orelse return null;
+        const v = metalTensorOf(request.values) orelse return null;
+        const values: usize = @as(usize, request.rows) * width;
+        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{ @intCast(request.rows), @intCast(width) });
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const params: Program.Params = .{ .rows = request.rows, .width = width, .gx = request.grid_x, .gy = request.grid_y };
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        switch (request.rotary) {
+            .none => try Program.encode(.attention, runtime, params, .{ &output, q, k, v }),
+            .patch_grid => {
+                var q_copy = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{@intCast(values)});
+                defer self.retireTemporaryWorkspaceValue(&q_copy);
+                var k_copy = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{@intCast(values)});
+                defer self.retireTemporaryWorkspaceValue(&k_copy);
+                try q.copyInto(&q_copy);
+                try k.copyInto(&k_copy);
+                try Program.encode(.rotary, runtime, params, .{ &q_copy, &k_copy });
+                try Program.encode(.attention, runtime, params, .{ &output, &q_copy, &k_copy, v });
+            },
         }
         live = false;
         return self.takeTensor(output);
@@ -43617,6 +43636,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.pagedRelativeAttention = pagedRelativeAttentionOp;
         vt.bf16Linear = bf16LinearOp;
         vt.patchTransformerStage = patchTransformerStageOp;
+        vt.visionAttention = visionAttentionOp;
         vt.elementView = elementViewOp;
         vt.indexedRowRms = indexedRowRmsOp;
         vt.copyElements = copyElementsOp;

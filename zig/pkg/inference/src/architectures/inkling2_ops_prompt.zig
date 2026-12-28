@@ -15,7 +15,7 @@
 
 //! An Inkling 2 chat prompt (`inkling2_chat.Prompt`: text with images) as
 //! decoder input rows, appended to an ops sequence in wide chunks: each
-//! image through the ops vision tower (`inkling2_vision_ops.zig`), each
+//! image through the ops vision tower (`inkling2_vision.zig` on `vision_encoder_ops.zig`), each
 //! text run through its embedding rows, the whole prompt joined into one
 //! row tensor and appended `chunk_rows` rows at a time
 //! (`inkling2_ops.append`). Chunks cross text and image boundaries.
@@ -24,7 +24,7 @@ const std = @import("std");
 const ops = @import("../ops/ops.zig");
 const chat = @import("inkling2_chat.zig");
 const inkling2 = @import("inkling2_ops.zig");
-const vision_ops = @import("inkling2_vision_ops.zig");
+const vision_ops = @import("inkling2_vision.zig");
 const plan_mod = @import("../plan/root.zig");
 const image_decode = @import("../pipelines/inkling2_image.zig");
 const ComputeBackend = ops.ComputeBackend;

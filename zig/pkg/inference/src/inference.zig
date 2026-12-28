@@ -409,7 +409,7 @@ test {
     _ = @import("architectures/inkling2_ops.zig");
     _ = @import("architectures/inkling2_dspark_ops.zig");
     if (build_options.enable_cuda) _ = @import("ops/cuda/bf16_rows_projection.zig");
-    _ = @import("architectures/inkling2_vision_ops.zig");
+    _ = @import("architectures/vision_encoder_ops.zig");
     _ = @import("architectures/inkling2_ops_prompt.zig");
     _ = @import("architectures/inkling2_ops_session.zig");
     _ = native_diffusiongemma_ops;

@@ -309,7 +309,7 @@ test "Inkling 2 ops wide appends past the local window agree with narrower ones"
     for (1..suffix.len + 1) |i| try expectAgreement("step after 1,300 appended rows", results[1][i], results[0][i], vocab, 4);
 }
 
-const vision_ops = @import("architectures/inkling2_vision_ops.zig");
+const vision_ops = @import("architectures/inkling2_vision.zig");
 const vision_schema = @import("architectures/inkling2_vision.zig");
 
 /// The synthetic image of the CUDA decoder's batched image check.
@@ -402,7 +402,8 @@ test "Inkling 2 ops vision tower gives the resident encoder's image rows" {
             worst = @max(worst, difference);
             total += difference;
         }
-        std.debug.print("Inkling ops vision {d}x{d}: {d} rows, {d} of {d} values differ from the resident encoder; largest difference {d:.5} (mean {d:.6}) against a largest value of {d:.4}\n", .{ x, y, geometry.mergedRows(), differing, count, worst, total / @as(f64, @floatFromInt(count)), largest });
+        // The hash compares two trees' ops towers bit for bit.
+        std.debug.print("Inkling ops vision {d}x{d}: {d} rows (hash {x:0>16}), {d} of {d} values differ from the resident encoder; largest difference {d:.5} (mean {d:.6}) against a largest value of {d:.4}\n", .{ x, y, geometry.mergedRows(), std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ours)), differing, count, worst, total / @as(f64, @floatFromInt(count)), largest });
         // The ops projections may take other cuBLASLt reductions (their
         // workspace differs), so rows agree to BF16 rounding: about one
         // step of the largest values (measured 0.032 at 1.98), mean one

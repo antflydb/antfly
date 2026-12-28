@@ -1697,9 +1697,10 @@ pub const Bf16LinearActivation = enum {
 
 /// The stages of a BF16 patch transformer over an image's patch grid (the
 /// `patch_transformer_bf16` tile family): a ViT with 20-pixel patches on a
-/// `grid_x` by `grid_y` grid, a class row before the patch rows, 2D rotary
-/// positions, bidirectional 64-wide-head attention and a 2x2 patch merge.
-/// Every stage returns a new BF16 tensor; its inputs are left unchanged.
+/// `grid_x` by `grid_y` grid, a class row before the patch rows and a 2x2
+/// patch merge. Its attention is `visionAttention` with `.patch_grid`
+/// rotary positions. Every stage returns a new BF16 tensor; its inputs are
+/// left unchanged.
 pub const PatchTransformerStage = enum {
     /// `inputs[0]`: RGB bytes `[image_y, image_x, 3]` (`.u8`). Out: one
     /// row of `20 * 20 * 3` normalized values per patch, row-major over the
@@ -1713,11 +1714,6 @@ pub const PatchTransformerStage = enum {
     /// LayerNorm of `inputs[0]` (`[rows, width]`) with scale `inputs[1]`
     /// and bias `inputs[2]` at `epsilon`.
     norm,
-    /// Bidirectional attention over every row of the image, 64-wide heads,
-    /// scale 1/8: queries `inputs[0]`, keys `inputs[1]`, values `inputs[2]`
-    /// (`[rows, width]` each). With `grid_rotary`, queries and keys of the
-    /// patch rows first take the grid's 2D rotary positions.
-    attention,
     /// `inputs[0] + inputs[1] * inputs[2]` (the residual, the update and a
     /// per-column layer scale), `[rows, width]`.
     residual,
@@ -1743,7 +1739,35 @@ pub const PatchTransformerStageRequest = struct {
     image_x: u32 = 0,
     image_y: u32 = 0,
     epsilon: f32 = 0,
-    grid_rotary: bool = false,
+};
+
+/// Rotary positions `visionAttention` gives queries and keys before they
+/// attend.
+pub const VisionAttentionRotary = enum {
+    none,
+    /// The 2D positions of a `grid_x` by `grid_y` patch grid after
+    /// `lead_rows` unrotated rows (one class row), 64-wide heads over a
+    /// 1024-wide row: the patch transformer's grid rotary.
+    patch_grid,
+};
+
+/// Bidirectional attention of a vision encoder: every row of `query`
+/// attends every row of `keys` and `values` (`[rows, heads * head_dim]`
+/// each, BF16, token-major) with scores scaled by `scale`; BF16
+/// `[rows, heads * head_dim]` out. Inputs are left unchanged. A backend
+/// declines head widths or rotary kinds it has no kernels for.
+pub const VisionAttentionRequest = struct {
+    query: CT,
+    keys: CT,
+    values: CT,
+    rows: u32,
+    heads: u32,
+    head_dim: u32,
+    scale: f32,
+    rotary: VisionAttentionRotary = .none,
+    grid_x: u32 = 0,
+    grid_y: u32 = 0,
+    lead_rows: u32 = 0,
 };
 
 /// Pages one paged-attention step reads and writes: rows
@@ -4521,6 +4545,8 @@ pub const ComputeBackend = struct {
         /// BF16-weight projection (`Bf16LinearRequest`).
         bf16Linear: ?*const fn (ctx: *anyopaque, request: *const Bf16LinearRequest) anyerror!?CT = null,
         patchTransformerStage: ?*const fn (ctx: *anyopaque, request: *const PatchTransformerStageRequest) anyerror!?CT = null,
+        /// A vision encoder's bidirectional attention (`VisionAttentionRequest`).
+        visionAttention: ?*const fn (ctx: *anyopaque, request: *const VisionAttentionRequest) anyerror!?CT = null,
         prepareBlockScaledExperts: ?*const fn (ctx: *anyopaque, request: *const PrepareBlockScaledExpertsRequest) anyerror!bool = null,
         /// Causal paged relative attention step (`PagedRelativeAttentionRequest`).
         pagedRelativeAttention: ?*const fn (ctx: *anyopaque, request: *const PagedRelativeAttentionRequest) anyerror!?PagedRelativeAttentionResult = null,
@@ -9111,6 +9137,11 @@ pub const ComputeBackend = struct {
 
     pub fn patchTransformerStage(self: *const ComputeBackend, request: *const PatchTransformerStageRequest) !?CT {
         const op = self.vtable.patchTransformerStage orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn visionAttention(self: *const ComputeBackend, request: *const VisionAttentionRequest) !?CT {
+        const op = self.vtable.visionAttention orelse return null;
         return op(self.ptr, request);
     }
 
