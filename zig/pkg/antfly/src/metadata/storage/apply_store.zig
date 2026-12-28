@@ -5898,6 +5898,141 @@ test "store root PQ migration pins authority across released FK archive repair a
         try std.testing.expectError(error.InvalidInitialFkRetirementSignature, cold.storeRootControlJson(a, group, .{ .ack_status = forged }));
         // A digest-valid historical snapshot cannot roll back a live pin.
         try std.testing.expectError(error.InvalidMetadataSnapshot, cold.snapshotBuilder().installSnapshot(a, group, 3, snapshot));
+
+        // Only the completed release image contains the original terminal
+        // decision. Replace its physical signer using the live enrollment
+        // and boot commands, without synthesizing a new FK cancellation.
+        if (!completed) continue;
+        const Claim = struct {
+            fn prepare(
+                owner: store_root_enrollment.Identity,
+                reporter: u64,
+                signer: StoreRootSigning.State,
+                pq_signer: *const StoreRootSigning.PqIdentity,
+                previous: ?sql_relation_boots.Record,
+            ) !sql_relation_boot_wire.Request {
+                const generation: u64 = if (previous) |old| old.generation else 0;
+                const instance: [16]u8 = @splat(@intCast(generation + 1));
+                var claim = try (sql_relation_boot_wire.Request{
+                    .metadata_group_id = group_ids.main_metadata_group_id,
+                    .identity = owner,
+                    .reporter_incarnation = reporter,
+                    .native_instance = instance,
+                    .command = .{ .claim = .{
+                        .node_id = owner.node_id,
+                        .instance = instance,
+                        .expected_generation = generation,
+                        .expected_instance = if (previous) |old| old.instance else null,
+                    } },
+                }).sign(signer);
+                try claim.countersignBoot(pq_signer);
+                return claim;
+            }
+
+            fn submit(
+                scratch: std.mem.Allocator,
+                store: *ApplyStore,
+                owner: store_root_enrollment.Identity,
+                reporter: u64,
+                signer: StoreRootSigning.State,
+                pq_signer: *const StoreRootSigning.PqIdentity,
+                previous: ?sql_relation_boots.Record,
+            ) !sql_relation_boots.Record {
+                const claim = try prepare(owner, reporter, signer, pq_signer, previous);
+                const metadata_group = claim.metadata_group_id;
+                const payload = try std.json.Stringify.valueAlloc(scratch, claim, .{});
+                _ = try store.sqlRelationBootPreflightJson(scratch, metadata_group, payload);
+                try store.applyStandaloneCommand(metadata_group, .{ .apply_sql_relation_boot = payload });
+                const result_bytes = try store.sqlRelationBootJson(scratch, metadata_group, claim.observationQuery());
+                const observation = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, scratch, result_bytes, .{});
+                try std.testing.expectEqual(pq_signer.key_id, observation.sql_binding_pq_key_id.?);
+                return claim.requireApplied(observation);
+            }
+        };
+        var header = blk: {
+            var read = try cold.store.beginReadTxn();
+            defer read.abort();
+            break :blk (try cold.loadStoreHeaderTxn(&read, group, identity.store_id)).?;
+        };
+        defer metadata_table_manager.freeStore(alloc, header);
+        header.native_generation_restore_version = metadata_table_manager.native_sql_binding_pq_version;
+        try cold.applyStandaloneCommand(group, .{ .register_store = header });
+        const floor: topology_protocol.Activation = .{ .version = ProofPolicy.sql_binding.version(), .incarnation = ticket.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
+        try cold.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, floor, .{}) });
+        const prior_boot = try Claim.submit(a, &cold, upgrade.identity, header.reporter_incarnation, root, &pq, null);
+
+        try tmp.dir.createDir(io, "next-root", .default_dir);
+        const physical = try tmp.dir.realPathFileAlloc(io, "next-root", a);
+        var next_root = try StoreRootSigning.loadOrCreate(a, io, physical);
+        defer std.crypto.secureZero(u8, &next_root.seed);
+        var next_pq = try StoreRootSigning.preparePqIdentity(a, io, physical);
+        defer std.crypto.secureZero(u8, &next_pq.seed);
+        var successor = identity;
+        successor.root_incarnation = next_root.root_incarnation;
+        successor.public_key = next_root.public_key;
+        const wire = try http.encodePqReplacementAlloc(a, successor, next_root, next_pq, identity.root_incarnation);
+        const replacement = try (try std.json.parseFromSliceLeaky(http.Request, a, wire, .{})).toDomain();
+        _ = try cold.storeRootControlJson(a, group, .{ .preflight_enrollment = replacement });
+        try cold.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, replacement, .{}) });
+        header.reporter_incarnation += 1;
+        header.replica_root_incarnation = successor.root_incarnation;
+        header.replica_root_public_key = successor.public_key;
+        try cold.applyStandaloneCommand(group, .{ .register_store = header });
+        const next_boot = try Claim.submit(a, &cold, replacement.identity, header.reporter_incarnation, next_root, &next_pq, prior_boot);
+        try std.testing.expectEqual(prior_boot.generation + 1, next_boot.generation);
+
+        const rotated_path = try std.fs.path.join(a, &.{ base, "rotated" });
+        {
+            var target = try ApplyStore.init(alloc, .{ .root_dir = rotated_path });
+            defer target.deinit();
+            const rotated = try cold.snapshotBuilder().buildSnapshot(a, group);
+            try std.testing.expect(try target.snapshotBuilder().installSnapshot(a, group, 3, rotated));
+        }
+        var reopened = try ApplyStore.init(alloc, .{ .root_dir = rotated_path });
+        defer reopened.deinit();
+        try replacement.identity.requireEnrolled(a, try reopened.storeRootControlJson(a, group, .{ .replacement_status = replacement }));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, reopened.storeRootControlJson(a, group, .{ .preflight_enrollment = upgrade }));
+        try std.testing.expectError(error.InitialFkRetirementReporterChanged, reopened.storeRootControlJson(a, group, .{ .preflight_ack = hybrid }));
+        // Use the same current reporter, boot generation and process nonce
+        // for both rejected attempts and the eventual successor write.
+        // A retained signer cannot claim the successor's slot, and the
+        // successor's own classical signature cannot authorize it alone.
+        for ([_]bool{ true, false }) |predecessor| {
+            var denied = if (predecessor)
+                try Claim.prepare(upgrade.identity, header.reporter_incarnation, root, &pq, next_boot)
+            else
+                try Claim.prepare(replacement.identity, header.reporter_incarnation, next_root, &next_pq, next_boot);
+            if (!predecessor) denied.boot_mldsa87 = null;
+            const rejected = try std.json.Stringify.valueAlloc(a, denied, .{});
+            try std.testing.expectError(if (predecessor) error.StoreRootEnrollmentChanged else error.Forbidden, reopened.sqlRelationBootPreflightJson(a, group, rejected));
+            // A stale control reaching ordered apply is a no-op.
+            try reopened.applyStandaloneCommand(group, .{ .apply_sql_relation_boot = rejected });
+            var check = try reopened.store.beginReadTxn();
+            defer check.abort();
+            try std.testing.expectEqualDeep(next_boot, (try sql_relation_boots.read(a, &check, group, identity.node_id)).?);
+        }
+        const restored_boot = try Claim.submit(a, &reopened, replacement.identity, header.reporter_incarnation, next_root, &next_pq, next_boot);
+        try std.testing.expectEqual(next_boot.generation + 1, restored_boot.generation);
+
+        // Live ACK status is reporter-bound. Historical verification uses
+        // the original enrollment and the immutable completed work instead.
+        const proofs = @import("../hybrid_proof.zig");
+        var read = try reopened.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqualDeep(restored_boot, (try sql_relation_boots.read(a, &read, group, identity.node_id)).?);
+        var terminal = replica;
+        terminal.acked = true;
+        var key: [256]u8 = undefined;
+        try std.testing.expectEqualDeep(terminal, try fk_initial_retirement.Replica.decode(try read.get(try fk_initial_retirement.groupKey(&key, group, replica))));
+        try std.testing.expectEqualDeep(terminal, try fk_initial_retirement.Replica.decode(try read.get(try fk_initial_retirement.storeKey(&key, group, replica))));
+        const original_root = try proofs.retainedEnrollment(a, &read, group, identity);
+        try std.testing.expectEqualDeep(upgrade.identity, original_root);
+        try released.signed.verifyRetainedClassical(original_root.public_key);
+        const retained = (try proofs.retainedVerifier(&read, group, original_root, true)).?;
+        try hybrid.signed.verifyEnrolled(original_root.public_key, retained);
+        var changed = identity;
+        changed.public_key = successor.public_key;
+        try std.testing.expectError(error.InvalidCatalogRecord, proofs.retainedEnrollment(a, &read, group, changed));
     }
 }
 
@@ -107468,6 +107603,9 @@ fn runLargeRecoveryFixture(comptime scenario: anytype) !void {
 }
 
 fn runManagedHiddenTableRecovery() !void {
+    // The full three-voter recovery fixture expands a cleanup for every
+    // fallible read, including the cold standby grant checks.
+    @setEvalBranchQuota(4000);
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -110136,6 +110274,33 @@ fn runManagedHiddenTableRecovery() !void {
     const encoded_advance = try encodeTransitionCommand(scratch, .{ .advance_managed_table_grants = revision_update });
     const decoded_advance = (try decodeTransitionCommand(scratch, encoded_advance)).?;
     try std.testing.expectEqualDeep(revision_update, decoded_advance.advance_managed_table_grants);
+    const grant_standby_root = try std.fmt.allocPrint(scratch, "{s}-grant-standby", .{root});
+    {
+        // Replay the actual grant mutation into the revision-one catalog.
+        // A subsequent record at the next LSN must not restore the old seal.
+        var receiver = try ApplyStore.init(a, .{ .root_dir = grant_standby_root });
+        defer receiver.deinit();
+        try std.testing.expect(try receiver.snapshotBuilder().installSnapshot(a, group, 20, sealed_snapshot));
+        var capture = local.storage_txn_mutation_capture.Capture.init(scratch);
+        defer capture.deinit();
+        var writer = try store.store.beginWriteTxn();
+        defer writer.abort();
+        const old_seal = try scratch.dupe(u8, try writer.get(seal_address));
+        writer.mutation_capture = &capture;
+        try store.advanceManagedTableGrantsTxn(&writer, group, revision_update, false);
+        for (1..3) |sequence| {
+            if (sequence == 2) try writer.put(seal_address, old_seal);
+            const effect = try ApplyStore.metadata_hot_standby.encode(scratch, &capture, &writer, .{ .source = @splat(1), .sequence = sequence, .group_id = group, .count = 0 });
+            const descriptor = try ApplyStore.metadata_chunks.Descriptor.fromEffect(effect);
+            try std.testing.expectEqual(@as(u32, 1), descriptor.chunk_count);
+            const frame = try ApplyStore.metadata_chunks.encodeFrame(scratch, descriptor, 0, effect);
+            const record: local.storage_db_replication_record.RecordView = .{ .kind = .metadata_mutation, .payload_codec = .binary, .cluster_id = 7, .timeline_id = 1, .epoch = 1, .lsn = sequence, .previous_lsn = sequence - 1, .payload = frame };
+            if (sequence == 1) {
+                try receiver.applyHotStandbyRecord(record);
+            } else try std.testing.expectError(error.InvalidCatalogRecord, receiver.applyHotStandbyRecord(record));
+            try receiver.managedTableGrantControl(group, revision_update, true);
+        }
+    }
     try store.applyStandaloneCommand(group, decoded_advance);
     try store.applyStandaloneCommand(group, decoded_advance);
     try store.managedTableGrantControl(group, revision_update, true);
@@ -110145,6 +110310,32 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expectEqual(@as(u64, 2), fresh_route.publication.grant_revision);
     try std.testing.expect(point_route.publication.sameInstallation(fresh_route.publication));
 
+    {
+        // Use the reopened receiver for both routing and the post-read fence.
+        // The mounted range has not seen the new grant revision yet.
+        var receiver = try ApplyStore.init(a, .{ .root_dir = grant_standby_root });
+        defer receiver.deinit();
+        try std.testing.expectEqualStrings(fresh_json, (try receiver.managedTablePointRouteJson(scratch, group, point)).?);
+        point_catalog.store = &receiver;
+        defer point_catalog.store = &store;
+        var progress = try io.concurrent(RaftProgress.run, .{ &tap, &mounted_ranges });
+        defer progress.cancel(io);
+        try std.testing.expectError(error.Forbidden, DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, read_request, .{}));
+        var restricted = read_request;
+        restricted.grant = try protected.principal_authority.sign(scratch, grant_secret, def.issuer, .{
+            .principal = "replicated-column-reader",
+            .roles = &.{alias ++ "11111111111111111111111111111111"},
+            .sql_roles = &.{def.policy.read_role},
+            .auth_revision = 2,
+        }, def.policy.principalScope(.read), now);
+        try std.testing.expectError(error.Forbidden, DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, restricted, .{}));
+        restricted.decrypt = false;
+        const projection = (try DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, restricted, .{})) orelse return error.TestUnexpectedResult;
+        defer a.free(projection);
+        const projected = try point_ops.Row.decode(projection);
+        try std.testing.expect(projected.private_value == null);
+        try std.testing.expectEqualStrings(mutations[0].json.?, projected.json);
+    }
     const fresh_reader = try protected.principal_authority.sign(scratch, grant_secret, def.issuer, .{
         .principal = "replicated-column-reader",
         .roles = &.{ alias ++ "11111111111111111111111111111111", alias ++ "33333333333333333333333333333333" },

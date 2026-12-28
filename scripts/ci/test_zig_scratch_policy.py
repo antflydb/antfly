@@ -1405,7 +1405,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("exerciseManagedCheckpointArchive", "evidence", 3, 1),
                 ("exerciseManagedCheckpointArchive", "bootstrap", 2, 1),
                 ("exerciseManagedCheckpointArchive", "root", 2, 1),
-                ("runManagedHiddenTableRecovery", "principal_authority", 6, 11),
+                ("runManagedHiddenTableRecovery", "principal_authority", 6, 12),
                 ("seedCheckpointCohortForTest", "proof", 3, 1),
                 ("testInitialFkHiddenPlacement", "SignedPageRequest", 6, 2),
                 ("testSchemaRootAdoption", "CertifiedPreparation", 4, 1),
