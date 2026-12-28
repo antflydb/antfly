@@ -65,8 +65,11 @@ suite membership.
   released plaintext upgrades. Remove compatibility with PR-only formats.
   See [proof inventory and activation](#december-28-utc-proof-inventory-and-activation)
   for the distinction between policy checks and historical vectors.
-- [ ] Exercise resumable migration, rewrap, rotation and restore through crash
+- [x] Exercise resumable migration, rewrap, rotation and restore through crash
   and retry boundaries. Verify progress, cold reads and quorum before retirement.
+  See [restart and successor checks](#december-28-utc-restart-approval-and-retained-storage),
+  [quorum loss](#december-28-utc-enrollment-joins-and-recovery-gates)
+  and [restore receipts](#december-28-utc-checkpoint-membership-and-retained-restore-receipts).
 - [x] Update the coverage record with tested boundaries and unresolved cases.
   See [December 27 replacement and authorization reruns](#december-27-replacement-and-authorization-reruns).
 
@@ -86,8 +89,9 @@ suite membership.
 
 - [ ] Extend protected SQL plans, mixed-storage joins and PostgreSQL
   pgcrypto interoperability tests. Document the supported functions.
-- [ ] Consolidate shared Raft and QuePaxa persistence and inventory handling
+- [x] Consolidate shared Raft and QuePaxa persistence and inventory handling
   where their durability and ordering guarantees agree.
+  See [common journal and staged inventory](#december-28-utc-restart-approval-and-retained-storage).
 - [ ] Measure large restores, backup throughput, peak memory, encrypted index
   builds and queries with `-Doptimize=ReleaseFast -Dstrip=true`. Record dataset
   size and comparison baseline. Use focused correctness tests between milestones.
@@ -3937,3 +3941,60 @@ the pending page with HTTP 403. The same credential saw 80 rows before
 the change, 72 on a fresh request and 80 after regrant. The independent
 control reader retained all rows. Withdrawing the key during another
 request withheld the response and the next attempt returned HTTP 401.
+
+### December 28 UTC restart approval and retained storage
+
+The following checks used disposable macOS arm64 stores. CLI and library
+identifiers are prefixes of the SHA-256 digests of stripped Debug builds.
+
+- At `dffa4958f9` a restart decision can survive a moving QuePaxa apply
+  cursor. The operator gets a fresh roster, keyrings, placement and mounted
+  checkpoint on each confirmation. The original file and selector pins,
+  approved inputs, progress and prefix checks still apply. Two more
+  confirmations are allowed. Continued movement, withdrawn approval or
+  changed membership stops the restart. The rolling, checkpoint and
+  retirement selection passed 1,231 tests in 188 seconds. The encrypted
+  [mixed cold volume loss case](../../zig/e2e/antfly/test_backup_restore.py)
+  on `9d1873df6caa` passed in 409 seconds after an earlier run stopped
+  because a mounted cursor changed.
+- The [common voter journal](../../zig/pkg/antfly/src/storage/replica_protection.zig)
+  checks enrollment and writer access for both consensus backends. The
+  backend still owns log ordering and snapshot installation. At
+  `874ec78fe9` the [inventory reader](../../scripts/recovery/replica_envelopes.py)
+  uses the physical mount to classify staged journals and primaries,
+  including retained copies. The frozen, Raft snapshot and QuePaxa
+  inventory suites passed 654 tests.
+- At `b14fd95e0c` sealed vector generations include the shared
+  `vector-blocks/CURRENT` pointer. At `73ea326a28` the [mounted vector
+  fixture](../../scripts/test_collect_vector_inventory.py) retained generation
+  2 during a live drop, document replacement and rebuild to generation 4.
+  A stale inventory failed validation. The new cold query returned the
+  replacement, and the frozen copy still required its key. All 268 vector
+  inventory tests passed in 34 seconds with library `8b38c014cf08`. This
+  scenario replaces the source document before recreating the index.
+- At `0a75f7691d` both [lost publication cases](../../scripts/test_managed_lifecycle.py)
+  passed in 43 seconds with CLI `9d1873df6caa` and library `8b38c014cf08`.
+  Both resumed bounded migration and rotation, verified and reclaimed the
+  file predecessor after rewrap, then reopened with only the successor
+  field and file keys. The directory uses a separate keyring. These
+  checks cover local key removal. A provider retirement decision also
+  requires reconciliation of every retained external copy.
+
+### December 28 UTC remote requests and SQL shutdown
+
+On `9d1873df6caa` both [remote reader tests](../../zig/e2e/antfly/test_remote_document_revocation.py)
+passed in 128 seconds at `8996ae9b5f`. The same bearer forced a filtered
+owner request when a row grant narrowed and returned to the ordinary path
+after regrant. At `785d0e935c` the [report verifier](../../scripts/recovery/local_transport.py)
+rejects duplicate, nested or misplaced peer and grant receipts even when
+the expected cases also have complete evidence. Its 1,008 tests passed
+in 19 seconds.
+
+With the changes through `1b2a2005b1`, 20 runtime cases passed in 96
+build steps and 11 native SQL lifetime tests passed in 73 steps. The
+[checkpoint verifier archive](../../zig/e2e/antfly/test_checkpoint_verifier_archive.py)
+focus passed all 19 cases on `2768f24dc149` in 66 seconds. That includes
+the SQL enrollment case with two graceful stops and a crash. A clean
+rerun alone cannot establish the cause of the earlier missing row. A
+subsequent isolated run observed a refused connection on the first
+post-crash read. Both pre-crash image checks passed in that run.
