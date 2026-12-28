@@ -1425,77 +1425,61 @@ fn AdapterFor(comptime Group: type) type {
                 @max(command_decoder, topology_protocol.quepaxa_schema_replay_version)
             else
                 command_decoder;
+            // Enrollment and preflight compete with store reports for the
+            // same prefix. Retry the immutable step here, never the enclosing
+            // SQL statement or a workflow whose submission is uncertain.
+            session.cut = null;
+            return session.retryContendedCatalogMutation(request, mutateFkInitialCreateAtCut, .{ a, request, command, required });
+        }
+
+        fn mutateFkInitialCreateAtCut(
+            session: *CatalogMutation,
+            a: std.mem.Allocator,
+            request: operation.RequestContext,
+            command: @import("fk_generation_publication.zig").InitialCommand,
+            required: u16,
+        ) ![]u8 {
             const operations = @import("../system_catalog/operations.zig");
-            const previously_submitted = if (request.sql_completion_submission) |observed| observed.* else false;
-            // Store reports and other catalog commands can advance the prefix
-            // between preflight and submission. Revalidate the original plan
-            // against a fresh cut only after a proven non-application.
-            const max_attempts = 4;
-            for (0..max_attempts) |attempt| {
-                session.cut = null;
-                session.ensureCatalogDecoderActivation(request, required) catch |err| {
-                    if (err != error.MetadataMutationNotApplied or attempt + 1 == max_attempts) return err;
-                    continue;
+            try session.ensureCatalogDecoderActivation(request, required);
+            if (command.action == .begin and session.group.initial_placement_backend != null) {
+                runRequest(void, session.group, request, Group.ensureHiddenFkPlacementReady, .{session.group}) catch |err| switch (err) {
+                    error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                    // Enrollment alone can commit here. The child reservation
+                    // has not reached proposal.
+                    error.PrefixChanged, error.QuorumUnavailable => return error.MetadataMutationNotApplied,
+                    else => return err,
                 };
-                if (command.action == .begin and session.group.initial_placement_backend != null) {
-                    runRequest(void, session.group, request, Group.ensureHiddenFkPlacementReady, .{session.group}) catch |err| switch (err) {
-                        error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
-                        // Enrollment alone can commit here. The original
-                        // child reservation has not reached proposal.
-                        error.PrefixChanged, error.QuorumUnavailable => {
-                            if (attempt + 1 < max_attempts) continue;
-                            return error.MetadataMutationNotApplied;
-                        },
+                session.cut = null;
+            }
+            var effective = command;
+            if (command.action == .cancel) {
+                try session.ensureCatalogMutationReadWithContext(request);
+                effective = try operations.selectNativeInitialFkCancel(session.group.store, a, session.metadata_group_id, command);
+                if (effective.action == .cancel_native_unpublished)
+                    try session.ensureCatalogDecoderActivation(request, topology_protocol.native_initial_fk_cancel_version);
+            }
+            if (effective.action == .begin or effective.action == .cancel) {
+                const ready = ready: {
+                    runRequest(void, session.group, request, Group.ensureUnpublishedFkCancelReady, .{session.group}) catch |err| switch (err) {
+                        error.ApplicationDecoderUnavailable => break :ready false,
+                        error.PrefixChanged, error.QuorumUnavailable => return error.MetadataMutationNotApplied,
                         else => return err,
                     };
-                    session.cut = null;
-                }
-                var effective = command;
-                if (command.action == .cancel) {
-                    try session.ensureCatalogMutationReadWithContext(request);
-                    effective = try operations.selectNativeInitialFkCancel(session.group.store, a, session.metadata_group_id, command);
-                    if (effective.action == .cancel_native_unpublished) {
-                        session.ensureCatalogDecoderActivation(request, topology_protocol.native_initial_fk_cancel_version) catch |err| {
-                            if (err != error.MetadataMutationNotApplied or attempt + 1 == max_attempts) return err;
-                            continue;
-                        };
-                    }
-                }
-                if (effective.action == .begin or effective.action == .cancel) {
-                    const ready = ready: {
-                        runRequest(void, session.group, request, Group.ensureUnpublishedFkCancelReady, .{session.group}) catch |err| switch (err) {
-                            error.ApplicationDecoderUnavailable => break :ready false,
-                            error.QuorumUnavailable => {
-                                if (attempt + 1 < max_attempts) continue;
-                                return error.MetadataMutationNotApplied;
-                            },
-                            error.PrefixChanged => {
-                                if (attempt + 1 < max_attempts) continue;
-                                break :ready false;
-                            },
-                            else => return err,
-                        };
-                        break :ready true;
-                    };
-                    // Capability enrollment may advance the catalog prefix.
-                    session.cut = null;
-                    if (ready and command.action == .cancel) {
-                        try session.ensureCatalogMutationReadWithContext(request);
-                        const publication = @import("fk_generation_publication.zig");
-                        const state = try session.group.store.fkInitialCreateStatusJson(a, session.metadata_group_id, command.child_table_id);
-                        defer a.free(state);
-                        const observed = try std.json.parseFromSlice(publication.InitialPublication, a, state, .{});
-                        defer observed.deinit();
-                        if (observed.value.canCancelUnpublished()) effective.action = .cancel_unpublished;
-                    }
-                }
-                return operations.mutateFkInitialCreate(session, a, request, effective, true) catch |err| {
-                    if (err != error.MetadataMutationNotApplied or attempt + 1 == max_attempts) return err;
-                    if (request.sql_completion_submission) |observed| observed.* = previously_submitted;
-                    continue;
+                    break :ready true;
                 };
+                // Capability enrollment may advance the catalog prefix.
+                session.cut = null;
+                if (ready and command.action == .cancel) {
+                    try session.ensureCatalogMutationReadWithContext(request);
+                    const publication = @import("fk_generation_publication.zig");
+                    const state = try session.group.store.fkInitialCreateStatusJson(a, session.metadata_group_id, command.child_table_id);
+                    defer a.free(state);
+                    const observed = try std.json.parseFromSlice(publication.InitialPublication, a, state, .{});
+                    defer observed.deinit();
+                    if (observed.value.canCancelUnpublished()) effective.action = .cancel_unpublished;
+                }
             }
-            unreachable;
+            return operations.mutateFkInitialCreate(session, a, request, effective, true);
         }
 
         fn readPgPublication(raw: *anyopaque, a: std.mem.Allocator, database: changefeed_control.Digest, name: []const u8, request: operation.RequestContext) !?std.json.Parsed(pg_publication.Record) {

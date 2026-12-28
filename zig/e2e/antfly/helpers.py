@@ -344,26 +344,9 @@ def wait_for_ddl_restore(cluster, session, statement, receipt):
     )
 
 
-def ddl_publication_pending(diagnostic):
+def _idle_without_sql_result(diagnostic):
     return (
-        diagnostic.get("code") == "53300"
-        and diagnostic.get("retryable") is True
-        and diagnostic.get("transaction_status") == "idle"
-        and diagnostic.get("transaction_id") is None
-        and diagnostic.get("ddl_receipt") is None
-        and diagnostic.get("message")
-        == "The relation catalog publication is not ready to authorize this DDL. "
-        "No schema change was admitted. Wait for catalog publication, "
-        "then retry the complete DDL."
-    )
-
-
-def retryable_precommit_read(diagnostic):
-    """Match the idle SQL precommit diagnostic without a transaction or DDL receipt."""
-    message = "A consistent SQL statement read is temporarily unavailable."
-    return (
-        diagnostic.get("code") == "53300"
-        and diagnostic.get("retryable") is True
+        diagnostic.get("retryable") is True
         and diagnostic.get("transaction_status") == "idle"
         and "rows" not in diagnostic
         and "rows_affected" not in diagnostic
@@ -373,6 +356,39 @@ def retryable_precommit_read(diagnostic):
         and diagnostic.get("catalog_receipt") is None
         and diagnostic.get("ddl_receipt") is None
         and diagnostic.get("transaction_id") is None
+    )
+
+
+def ddl_publication_pending(diagnostic):
+    return (
+        _idle_without_sql_result(diagnostic)
+        and diagnostic.get("code") == "53300"
+        and diagnostic.get("message")
+        == "The relation catalog publication is not ready to authorize this DDL. "
+        "No schema change was admitted. Wait for catalog publication, "
+        "then retry the complete DDL."
+    )
+
+
+def ddl_statement_not_applied(diagnostic):
+    """A lock error alone cannot prove that a DDL statement did not take effect."""
+    message = (
+        "The database was busy with competing work; the statement was not applied."
+    )
+    return (
+        _idle_without_sql_result(diagnostic)
+        and diagnostic.get("code") == "55P03"
+        and diagnostic.get("message")
+        in (message, message + " Retry the complete statement after a bounded delay.")
+    )
+
+
+def retryable_precommit_read(diagnostic):
+    """Match the idle SQL precommit diagnostic without a transaction or DDL receipt."""
+    message = "A consistent SQL statement read is temporarily unavailable."
+    return (
+        _idle_without_sql_result(diagnostic)
+        and diagnostic.get("code") == "53300"
         and diagnostic.get("message")
         in (message, message + " Retry the complete statement after a bounded delay.")
     )

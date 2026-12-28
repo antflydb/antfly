@@ -34,6 +34,7 @@ from conftest import internal_service_headers, setting_authority_header
 from helpers import (
     PhaseTimings,
     ddl_publication_pending,
+    ddl_statement_not_applied,
     execute_distributed_sql,
     retryable_precommit_read,
     wait_for_ddl_restore,
@@ -1600,8 +1601,10 @@ def _submit_ddl_when_admitted(session, base, statement):
         )
         if response.status_code == 503:
             diagnostic = response.json()
-            if ddl_publication_pending(diagnostic) or retryable_precommit_read(
-                diagnostic
+            if (
+                ddl_publication_pending(diagnostic)
+                or retryable_precommit_read(diagnostic)
+                or ddl_statement_not_applied(diagnostic)
             ):
                 return None
         return response
@@ -1609,6 +1612,57 @@ def _submit_ddl_when_admitted(session, base, statement):
     return wait_until(
         submit, timeout_s=45, ready_when=lambda response: response is not None
     )
+
+
+def test_ddl_retries_only_explicit_idle_rejection_after_contention(monkeypatch):
+    from unittest.mock import Mock
+
+    statement = "CREATE TABLE child (parent_id bigint REFERENCES parent (id))"
+    refusal = {
+        "code": "55P03",
+        "retryable": True,
+        "transaction_status": "idle",
+        "message": (
+            "The database was busy with competing work; the statement was not applied. "
+            "Retry the complete statement after a bounded delay."
+        ),
+    }
+
+    def twice(fn, **kwargs):
+        first = fn()
+        return fn() if first is None else first
+
+    monkeypatch.setattr(f"{__name__}.wait_until", twice)
+    for change in (
+        {},
+        {"code": "40003"},
+        {"message": "The requested SQL lock is held by another transaction."},
+        {"retryable": False},
+        {"transaction_status": "active"},
+        {"transaction_id": "recorded"},
+        {"admission_outcome": "admitted"},
+        {"mutation_outcome": "unknown"},
+        {"ddl_receipt": {}},
+        {"catalog_receipt": {}},
+        {"rows_affected": 0},
+        {"rows": []},
+        {"status": "committed"},
+    ):
+        rejected = Mock(status_code=503)
+        rejected.json.return_value = refusal | change
+        accepted = Mock(status_code=202)
+        session = Mock()
+        session.post.side_effect = [rejected, accepted]
+        response = _submit_ddl_when_admitted(
+            session, "http://example.invalid", statement
+        )
+        if change:
+            assert response is rejected, change
+            assert session.post.call_count == 1
+        else:
+            assert response is accepted
+            first, second = session.post.call_args_list
+            assert first == second
 
 
 @backups._replication_backends(
