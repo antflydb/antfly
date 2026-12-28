@@ -5216,6 +5216,12 @@ pub const CudaCompute = struct {
     /// attention stage, loaded on first use.
     patch_attention_cudnn: ?cudnn_sdpa_mod.Module = null,
     patch_attention_cudnn_unavailable: bool = false,
+    /// Grow-only scratch of ops whose workspace lives only inside one call
+    /// (`opScratch`), one region per op kind, reused call after call on the
+    /// stream instead of a temporary per call: temporaries released faster
+    /// than the cache admits them wait for the next synchronization, so a
+    /// forward of wide appends kept one per visit live.
+    op_scratch: [@typeInfo(OpScratch).@"enum".field_names.len]buffer_mod.DeviceBuffer = @splat(.{}),
     resident_weights: std.StringHashMapUnmanaged(CudaTensor) = .{},
     packed_dense_weight_storage: buffer_mod.DeviceBuffer = .{},
     immutable_scalar_cache: std.StringHashMapUnmanaged(ImmutableScalarCacheEntry) = .{},
@@ -7613,6 +7619,7 @@ pub const CudaCompute = struct {
         self.tap_conv.deinit(&self.ctx);
         self.head_norm.deinit(&self.ctx);
         self.patch_transformer.deinit(&self.ctx);
+        for (&self.op_scratch) |*region| if (region.ptr != 0) region.free(&self.ctx);
         self.relative_attention.deinit(&self.ctx);
         self.scalar_clamp_kernel.deinit(&self.ctx);
         self.row_selection_stats.deinit(&self.ctx);
@@ -32064,8 +32071,12 @@ fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExp
         self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1)
         ffn.activation_precision = .bf16;
     const scratch_bytes = block.ffnScratchBytes(ffn) catch return null;
-    var scratch = try allocDeviceBuffer(self, scratch_bytes);
-    defer releaseDeviceBuffer(self, &scratch);
+    var temporary: buffer_mod.DeviceBuffer = .{};
+    defer releaseDeviceBuffer(self, &temporary);
+    const scratch = (try opScratch(self, .routed_experts, scratch_bytes)) orelse blk: {
+        temporary = try allocDeviceBuffer(self, scratch_bytes);
+        break :blk temporary;
+    };
     const shape = try dupeShape(self.allocator, &.{ @intCast(request.total), @intCast(request.hidden_size) });
     const count = try checkedMul(request.total, request.hidden_size);
     var output = try OwnedF32Output.fromOwnedShapeBytes(self, shape, count, try checkedMul(count, @sizeOf(u16)));
@@ -32319,6 +32330,24 @@ fn patchAttentionCudnn(self: *CudaCompute, output: buffer_mod.DeviceBuffer, q: b
     return cudnn.executeVision(key, q.ptr, k.ptr, v.ptr, output.ptr, workspace.ptr);
 }
 
+pub const OpScratch = enum { gated_residual, routed_experts, relative_attention };
+
+/// `bytes` of the op kind's scratch region, valid until the kind's next
+/// call. Calls run in stream order, so each call's kernels finish reading
+/// the region before the next call's kernels write it. A region that has
+/// to grow is released (stream-ordered) and replaced. Null inside an
+/// execution scope or a graph capture, which own their allocations.
+fn opScratch(self: *CudaCompute, kind: OpScratch, bytes: usize) !?buffer_mod.DeviceBuffer {
+    if (self.execution_scope != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
+    const region = &self.op_scratch[@backingInt(kind)];
+    const wanted = @max(bytes, 256);
+    if (region.len < wanted) {
+        if (region.ptr != 0) releaseDeviceBuffer(self, region);
+        region.* = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, std.mem.alignForward(usize, wanted, 1 << 20), .command_workspace);
+    }
+    return try region.borrowRange(0, wanted);
+}
+
 /// `bf16Linear`'s activation, in place on the projection's own output.
 fn geluInPlace(self: *CudaCompute, request: *const ops.Bf16LinearRequest, output: buffer_mod.DeviceBuffer) !void {
     switch (request.activation) {
@@ -32445,8 +32474,13 @@ fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAt
     };
     const page_ids = tensorFromCt(request.page_ids).buffer;
     try self.relative_attention.appendStaged(&self.ctx, view, page_ids, .{ .key = staged[0].buffer, .value = staged[1].buffer }, q.start, channels * 2);
-    var scratch = try allocDeviceBuffer(self, @max(1, try relative.scratchBytes(q, request.range.visible_start, request.range.visible_end)));
-    defer releaseDeviceBuffer(self, &scratch);
+    const scratch_bytes = @max(1, try relative.scratchBytes(q, request.range.visible_start, request.range.visible_end));
+    var temporary: buffer_mod.DeviceBuffer = .{};
+    defer releaseDeviceBuffer(self, &temporary);
+    const scratch = (try opScratch(self, .relative_attention, scratch_bytes)) orelse blk: {
+        temporary = try allocDeviceBuffer(self, scratch_bytes);
+        break :blk temporary;
+    };
     try self.relative_attention.run(&self.ctx, .{
         // Wide appends take the tensor-core prefill tiles, as the resident
         // decoder's prefill does; the module checks the rest of the shape.
@@ -32481,14 +32515,18 @@ fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) an
     const width: usize = request.width;
     const rank: usize = request.rank;
     const shape: @import("residual_block_mix_bf16.zig").Shape = .{ .rows = request.rows, .width = request.width };
-    var message = try allocDeviceBuffer(self, rows * width * 4);
-    defer releaseDeviceBuffer(self, &message);
-    var pair = try allocDeviceBuffer(self, rows * width * 4);
-    defer releaseDeviceBuffer(self, &pair);
-    var rank_rows = try allocDeviceBuffer(self, rows * rank * 2);
-    defer releaseDeviceBuffer(self, &rank_rows);
-    var gate_values = try allocDeviceBuffer(self, 2 * rows * width * 4);
-    defer releaseDeviceBuffer(self, &gate_values);
+    const plane = std.mem.alignForward(usize, rows * width * 4, 256);
+    const rank_bytes = std.mem.alignForward(usize, rows * rank * 2, 256);
+    var temporary: buffer_mod.DeviceBuffer = .{};
+    defer releaseDeviceBuffer(self, &temporary);
+    const scratch = (try opScratch(self, .gated_residual, 4 * plane + rank_bytes)) orelse blk: {
+        temporary = try allocDeviceBuffer(self, 4 * plane + rank_bytes);
+        break :blk temporary;
+    };
+    const message = try scratch.borrowRange(0, plane);
+    const pair = try scratch.borrowRange(plane, plane);
+    const gate_values = try scratch.borrowRange(2 * plane, 2 * plane);
+    const rank_rows = try scratch.borrowRange(4 * plane, rank_bytes);
     var output = try bf16Output(self, rows, width, false);
     defer output.deinit();
     const destination = tensorFromCt(request.destination).buffer;
