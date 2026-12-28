@@ -1254,6 +1254,16 @@ def test_offline_gcs_rejects_unmatched_service_evidence(
         verify(plan, evidence, NOW)
 
 
+@pytest.mark.parametrize("field", ["principal_sha256", "resource_sha256"])
+@pytest.mark.parametrize("missing", ["0" * 64, hashlib.sha256(b"").hexdigest()])
+def test_both_endpoints_must_name_real_service_inputs(recovery_routes, field, missing):
+    for doc in recovery_routes:
+        first, target = doc["hops"][:2]
+        first["client_request"][field] = target["server_request"][field] = missing
+    with pytest.raises(ValueError, match="unverified service request"):
+        verify(*recovery_routes, NOW)
+
+
 @pytest.mark.parametrize(
     "fault",
     [

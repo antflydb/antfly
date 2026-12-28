@@ -66,6 +66,7 @@ from urllib.parse import urlsplit
 from .authority import pin_file, read_bytes
 from .evidence import string_set, timestamp, unique_fields
 from .generations import current_generations
+from .key_dependency import valid_nonempty_pin
 
 # Provider telemetry may attest only the negotiated key exchange.
 # Certificate policy also requires the independent observations below.
@@ -440,8 +441,10 @@ def _service_requests(plan, pinned, actual, proxies, route_starts, now):
                 or scope.keys() != _SERVICE_SCOPE
                 or not all(_text(value) for value in scope.values())
                 or not re.fullmatch(r"[a-zA-Z0-9_.:-]+", scope["operation"])
+                # A missing collector field can produce the same placeholder
+                # or hash of empty input on both ends of the service request.
                 or not all(
-                    re.fullmatch("[0-9a-f]{64}", scope[key])
+                    valid_nonempty_pin(scope[key])
                     for key in ("principal_sha256", "resource_sha256")
                 )
                 or (side == "server" and scope["authority"] != hop["endpoint"])

@@ -238,14 +238,17 @@ def valid_source_pin(pin):
     )
 
 
-def valid_snapshot_pin(pin):
-    """A selected snapshot or selector must name a nonempty file."""
-    return valid_source_pin(pin) and pin != hashlib.sha256(b"").hexdigest()
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+def valid_nonempty_pin(pin):
+    """Reject missing pins and the digest of an empty identity or file."""
+    return valid_source_pin(pin) and pin != _EMPTY_SHA256
 
 
 def require_checkpoint_manifest(row):
     """A wrapper alone cannot reconcile primary or index cuts after rewrap."""
-    if not valid_snapshot_pin(row.get("manifest_sha256")):
+    if not valid_nonempty_pin(row.get("manifest_sha256")):
         raise ValueError("invalid checkpoint manifest digest")
     checkpoint_run_ids(row.get("run_ids"), row.get("run_cipher_counts"))
 
@@ -1122,7 +1125,7 @@ def quepaxa_generation(copy):
             or not re.fullmatch(f"[0-9a-f]{{{width}}}", pin[field])
             for field, width in digests.items()
         )
-        or not valid_snapshot_pin(pin["selector_sha256"])
+        or not valid_nonempty_pin(pin["selector_sha256"])
         or not valid_transfer_scope(pin["transfer_scope"])
         or any(
             type(pin[field]) is not int or not 0 < pin[field] < 2**64
@@ -1147,7 +1150,7 @@ def quepaxa_package_digest(copy):
             raise ValueError("unexpected QuePaxa package digest")
         return None
     digest = copy.get("quepaxa_package_sha256")
-    if not valid_snapshot_pin(digest):
+    if not valid_nonempty_pin(digest):
         raise ValueError("invalid or missing QuePaxa package digest")
     return digest
 

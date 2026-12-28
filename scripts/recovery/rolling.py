@@ -32,7 +32,7 @@ from recovery.evidence import (
     verify_checkpoint_publication,
 )
 from recovery.generations import current_generations
-from recovery.key_dependency import valid_snapshot_pin, valid_transfer_scope
+from recovery.key_dependency import valid_nonempty_pin, valid_transfer_scope
 from recovery.quepaxa import (
     DataProgress,
     RestartCheckpointCapture,
@@ -723,7 +723,7 @@ class _RestartPackages:
             or "spool_sha256" in use
             or any(type(n) is not int or not 0 < n < 2**64 for n in (group, position))
             or not valid_transfer_scope(scope)
-            or not valid_snapshot_pin(package)
+            or not valid_nonempty_pin(package)
             or self.wals.setdefault(ref, (backend, group)) != (backend, group)
         ):
             raise ValueError("invalid restart snapshot binding")
@@ -757,7 +757,7 @@ class _RestartPackages:
                     and (
                         not isinstance(identifier, str)
                         or not re.fullmatch("[0-9a-f]{32}", identifier)
-                        or not valid_snapshot_pin(selector)
+                        or not valid_nonempty_pin(selector)
                     )
                 )
             ):

@@ -858,37 +858,67 @@ def _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt):
     key, scratch, checks_path = args.object_key, args.scratch_dir, args.checks
     # Keep the real archive, SDK, CLI and proof reads. Substitute only GCS I/O.
     import verify_gcs_backup_recovery as gcs
+    import verify_gcs_retirement as generations
+    import verify_key_retirement_evidence as fleet
     from recovery import gcp
+    from test_verify_gcs_backup_recovery import gcs_transport_documents, pin_gcs_transport
 
     cloud_key = "projects/backup/locations/global/keyRings/recovery/cryptoKeys/storage/cryptoKeyVersions/4"
     deleted = "2026-01-02T00:00:00Z"
     bucket_path = "/storage/v1/b/backups"
     object_path = bucket_path + "/o/vault%2Fmixed.afe"
+    request_id = "mixed-generation-request"
+    scope = dict(project_number="123", bucket="backups", prefix="vault/")
+    transport = dict(deployment="gke-fixture", run_id="mixed-restore")
+    provider_copy = dict(
+        bucket="backups",
+        name=key,
+        generation="42",
+        metageneration="3",
+        timeDeleted=deleted,
+        size=str(len(ciphertext)),
+        kmsKeyName=cloud_key,
+    )
 
     def metadata(path, params, *, timeout):
         assert 0 < timeout <= 30
         if path == bucket_path:
             return dict(name="backups", projectNumber="123", timeCreated="2026-01-01T00:00:00Z", metageneration="2")
+        if path == "/storage/v1/b":
+            assert params["softDeleted"] == "true"
+            return {"items": []}
+        if path == bucket_path + "/o":
+            assert params["prefix"] == "vault/"
+            if params.get("softDeleted"):
+                return {"items": []}
+            assert params["versions"] == "true"
+            return {"items": [dict(provider_copy)]}
         assert path == object_path
         assert params["generation"] == params["ifGenerationMatch"] == "42"
-        return dict(
-            bucket="backups",
-            name=key,
-            generation="42",
-            metageneration="3",
-            timeDeleted=deleted,
-            size=str(len(ciphertext)),
-            kmsKeyName=cloud_key,
-        )
+        return dict(provider_copy)
 
     def media_response(token, path, selector, *, media, timeout):
         assert token == "test" and media and timeout > 0 and path == object_path
         assert selector == dict(generation="42", ifGenerationMatch="42", ifMetagenerationMatch="3", alt="media")
-        return io.BytesIO(ciphertext)
+        stream = io.BytesIO(ciphertext)
+        stream.getheader = {"X-GUploader-UploadID": request_id}.get
+        return stream
 
     monkeypatch.setattr(gcp, "access_token", lambda *, timeout: "test")
     monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: metadata)
     monkeypatch.setattr(gcp, "response", media_response)
+
+    # The provider key has advanced. This generation still requires the
+    # independently retained field wrapper inside its managed tables.
+    inventory = archive.parent / "gcs-inventory.json"
+    audit = archive.parent / "gcs-audit.json"
+    retained = dict(name=key, generation="42", state="noncurrent")
+    inventory.write_text(json.dumps(dict(version=1, **scope, copies=[retained])))
+    retiring = cloud_key.rsplit("/", 1)[0] + "/3"
+    with redirect_stdout(io.StringIO()) as output:
+        assert generations.main([str(inventory), "--retiring-key", retiring]) == 0, output.getvalue()
+    audit.write_text(output.getvalue())
+
     gcs_args = {
         name: getattr(args, name)
         for name in (
@@ -905,7 +935,12 @@ def _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt):
         )
     }
     gcs_args.update(
-        directory_owner="gcs-recovery", project_number="123", object=key, generation="42", kms_key=cloud_key
+        directory_owner="gcs-recovery",
+        project_number="123",
+        object=key,
+        generation="42",
+        kms_key=cloud_key,
+        **transport,
     )
     flags = [item for label, value in gcs_args.items() for item in ("--" + label.replace("_", "-"), str(value))]
     with redirect_stdout(io.StringIO()) as output:
@@ -917,11 +952,20 @@ def _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt):
     assert recovered["managed_restore"]["ordinary_tables"] == ["ordinary"]
     assert not list(scratch.iterdir())
 
-    # Reconcile the exact receipt, including the field wrapper beneath both child files.
-    import verify_key_retirement_evidence as fleet
-
+    # These collector observations are fixtures. Bind them to the actual
+    # media GET and restore without claiming a deployed TLS handshake.
     path = archive.parent / "gcs-recovery.json"
     path.write_text(output.getvalue())
+    route, events = gcs_transport_documents(
+        transport,
+        recovered["media_request"]["started_at"],
+        "storage.googleapis.com:443",
+        "gs://backups/vault/mixed.afe#42",
+        request_id,
+        strict=True,
+    )
+    route["max_age_seconds"] = 300
+    pin_gcs_transport(archive.parent, transport, route, events)
     pin = dict(
         name=key,
         generation="42",
@@ -931,42 +975,51 @@ def _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt):
         tables=checks["tables"],
         ordinary_tables=["ordinary"],
         probe_count=2,
-        report=path,
+        report=path.name,
         report_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
     )
-    audit = dict(
-        project_number="123",
-        bucket="backups",
-        bucket_created_at="2026-01-01T00:00:00Z",
-        bucket_metageneration="2",
-        completed_at=recovered["started_at"],
-        copies=[
+    entry = dict(
+        id="gcs",
+        audit=generations.AUDIT,
+        scope=scope,
+        inventory=inventory.name,
+        inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
+        report=audit.name,
+        report_sha256=hashlib.sha256(audit.read_bytes()).hexdigest(),
+        retiring_keys=[retiring],
+        retiring_archive_keys=["retained-field"],
+        retiring_archive_ciphers=["aes256-gcm"],
+        key_dependency_version=1,
+        recovery_transport=transport,
+        archive_recoveries=[pin],
+    )
+    plan = archive.parent / "gcs-plan.json"
+    plan.write_text(
+        json.dumps(
             dict(
-                name=key,
-                generation="42",
-                metageneration="3",
-                state="noncurrent",
-                deleted_at=deleted,
-                kms_key_name=cloud_key,
-                size_bytes=len(ciphertext),
+                version=3,
+                require_audit_pins=True,
+                not_before=json.loads(audit.read_bytes())["started_at"],
+                valid_until=(datetime.now(UTC) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                fleet_retiring_keys=[retiring, "retained-field"],
+                scopes=[entry],
             )
-        ],
+        )
     )
-    scan = fleet.FleetEvidence({"retained-field"})
-    result = {}
-    fleet.match_gcs_archives(
-        dict(archive_recoveries=[pin], retiring_archive_ciphers=["aes256-gcm"], key_dependency_version=1),
-        audit,
-        scan,
-        [],
-        result,
-        fleet.timestamp(recovered["completed_at"]),
-    )
-    assert result["archive_recovery_count"] == 1, result
-    assert result["status"] == fleet.DEPENDENCY
-    assert scan.matches == [
-        ("retained-field", dict(name=key, generation="42", state="noncurrent", format="managed_afe"))
-    ]
+    result = fleet.reconcile(plan, lambda: datetime.now(UTC))
+    assert result["status"] == fleet.DEPENDENCY, result
+    keys = {row["key"]: row for row in result["fleet"]["keys"]}
+    assert keys[retiring]["status"] == fleet.CLEAR
+    assert keys["retained-field"]["dependencies"] == [dict(scope_id="gcs", **retained, format="managed_afe")]
+    (status,) = result["scopes"]
+    assert status["archive_recovery_count"] == 1
+    assert status["archive_cipher_dependencies"] == [dict(**retained, cipher="aes256-gcm")]
+    (job,) = status["recovery_transport"]["recoveries"]
+    assert job["archive_sha256"] == args.archive_sha256
+    assert job["request_id_sha256"] == hashlib.sha256(request_id.encode()).hexdigest()
+    assert job["principal_sha256"] == route["hops"][0]["server_request"]["principal_sha256"]
+    assert job["report_sha256"] == pin["report_sha256"]
+    assert request_id not in json.dumps(result)
 
     return lambda: gcs.main(flags)
 

@@ -9394,6 +9394,113 @@ def test_s3_tls_checks_the_scoped_managed_restore(inventories, tmp_path):
     assert replay_s3_transport(tmp_path, fixture)[0] == 1
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing_principal",
+        "zero_principal",
+        "observer",
+        "smaller_group",
+        "classical_signature",
+        "kms_version",
+        "field_key",
+        "checks",
+    ],
+)
+def test_gcs_managed_restore_requires_independent_strict_request(
+    inventories, tmp_path, fault
+):
+    from test_verify_gcs_backup_recovery import (
+        gcs_transport_documents,
+        pin_gcs_transport,
+    )
+
+    plan, reports, write, now = inventories
+    # A valid managed archive and probe set still require independent
+    # evidence of this provider's generation, principal and media GET.
+    _, backup, _ = pinned_managed_s3_receipt(reports["s3"], tmp_path)
+    archive = backup["archive"]
+    entry, audit, source = live_gcs_generation(
+        plan, reports, tmp_path, size=archive["size_bytes"]
+    )
+    plan.update(scopes=[entry], fleet_retiring_keys=entry["retiring_keys"])
+    receipt, restore = pin_gcs_recovery(
+        tmp_path, entry, audit, source, archive, managed=backup["managed_restore"]
+    )
+    scope = dict(deployment="gke-fixture", run_id="managed-restore")
+    when = restore["started_at"]
+    restore.update(
+        environment="gcs",
+        media_request=dict(
+            **scope,
+            started_at=when,
+            completed_at=when,
+            request_id_sha256=hashlib.sha256(b"media-managed").hexdigest(),
+        ),
+    )
+    route, events = gcs_transport_documents(
+        scope,
+        when,
+        "storage.googleapis.com:443",
+        "gs://test/cold/one#12",
+        "media-managed",
+        strict=True,
+    )
+    (row,) = events["hops"]
+    if fault in ("missing_principal", "zero_principal"):
+        # Even matching telemetry and plan pins cannot prove an empty identity.
+        digest = (
+            hashlib.sha256(b"").hexdigest()
+            if fault == "missing_principal"
+            else "0" * 64
+        )
+        for document in (route, events):
+            for side in ("client_request", "server_request"):
+                document["hops"][0][side]["principal_sha256"] = digest
+    elif fault == "observer":
+        row["server_request"]["principal_sha256"] = hashlib.sha256(
+            b"writer"
+        ).hexdigest()
+    elif fault == "smaller_group":
+        row.update(key_exchange="X25519MLKEM768", mlkem768_rejected=False)
+    elif fault == "classical_signature":
+        row.update(server_signature="Ed25519", classical_signature_rejected=False)
+    elif fault == "kms_version":
+        restore["kms_key_name"] = source["kms_key_name"].rsplit("/", 1)[0] + "/2"
+    elif fault == "field_key":
+        restore["managed_restore"]["tables"][0]["key_dependencies"]["field"][
+            "key_reference"
+        ] = "other"
+    elif fault == "checks":
+        restore["managed_restore"]["checks_sha256"] = "ed" * 32
+    receipt.write_text(json.dumps(restore))
+    pin = entry["archive_recoveries"][0]
+    pin["report_sha256"] = hashlib.sha256(receipt.read_bytes()).hexdigest()
+    pin_gcs_transport(tmp_path, scope, route, events)
+    entry.update(recovery_transport=scope, key_dependency_version=1)
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    (status,) = result["scopes"]
+    if fault:
+        assert result["status"] == evidence.UNVERIFIED, result
+        assert "dependency_manifest" not in result
+        assert "recovery_transport" not in status
+        return
+    assert result["status"] == evidence.CLEAR, result
+    (job,) = status["recovery_transport"]["recoveries"]
+    assert job["principal_sha256"] == row["client_request"]["principal_sha256"]
+    assert job["request_id_sha256"] == restore["media_request"]["request_id_sha256"]
+    assert job["report_sha256"] == pin["report_sha256"]
+    assert "media-managed" not in json.dumps(result)
+    (proof,) = [
+        row["backup_recovery"]
+        for row in manifest_scopes(result)["gcs"]["resources"]
+        if "backup_recovery" in row
+    ]
+    assert proof["report_sha256"] == job["report_sha256"]
+    assert proof["managed_restore"]["checks_sha256"] == pin["managed_checks_sha256"]
+
+
 @pytest.mark.parametrize("change", ["count", "managed", "ordinary"])
 def test_managed_checks_bind_same_probes_across_clouds(inventories, tmp_path, change):
     plan, reports, write, now = inventories

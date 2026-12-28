@@ -807,12 +807,16 @@ def test_invalid_lite_inventory_cannot_prove_recovery(tmp_path, section, field, 
         drills.inspect_destination(inspect, tmp_path / "db", tmp_path / "keys")
 
 
-def gcs_transport_documents(scope, when, authority, resource, request_id):
+def gcs_transport_documents(
+    scope, when, authority, resource, request_id, *, strict=False
+):
     """Synthetic, independently scoped collector pair for offline reconciliation."""
     request = dict(
         authority=authority,
         operation="storage.objects.get",
-        principal_sha256="ff" * 32,
+        principal_sha256=hashlib.sha256(
+            b"serviceAccount:restorer@fixture.iam.gserviceaccount.com"
+        ).hexdigest(),
         resource_sha256=hashlib.sha256(resource.encode()).hexdigest(),
     )
     hop = dict(
@@ -849,6 +853,18 @@ def gcs_transport_documents(scope, when, authority, resource, request_id):
         client_request=dict(observation),
         server_request=dict(observation),
     )
+    if strict:
+        inventory["hops"][0].update(
+            policy="require_mlkem1024_mldsa87", cipher_suite="TLS_AES_256_GCM_SHA384"
+        )
+        row.update(
+            key_exchange="SecP384r1MLKEM1024",
+            mlkem768_rejected=True,
+            cipher_suite="TLS_AES_256_GCM_SHA384",
+            server_signature="ML-DSA-87",
+            chain_mldsa87=True,
+            classical_signature_rejected=True,
+        )
     return inventory, dict(**scope, version=1, hops=[row])
 
 

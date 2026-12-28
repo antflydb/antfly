@@ -84,7 +84,7 @@ from recovery.key_dependency import (
     restore_spool_paths,
     valid_source_pin,
     valid_name,
-    valid_snapshot_pin,
+    valid_nonempty_pin,
     quepaxa_generation,
     quepaxa_package_digest,
     quepaxa_transfer,
@@ -763,14 +763,14 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None):
                 raise ValueError(f"invalid index name at index {i}")
             if (copy["kind"] == "lsm_run") != ("lsm_scope" in copy):
                 raise ValueError(f"invalid index LSM scope at index {i}")
-        if fmt == "directory_index_checkpoint" and not valid_snapshot_pin(
+        if fmt == "directory_index_checkpoint" and not valid_nonempty_pin(
             copy["envelope_sha256"]
         ):
             raise ValueError(f"invalid index checkpoint envelope digest at index {i}")
         if (
             fmt in ("directory_primary_checkpoint", "directory_index_checkpoint")
             and "manifest_sha256" in copy
-            and not valid_snapshot_pin(copy["manifest_sha256"])
+            and not valid_nonempty_pin(copy["manifest_sha256"])
         ):
             raise ValueError(f"invalid checkpoint manifest digest at index {i}")
         if "lsm_scope" in copy:
