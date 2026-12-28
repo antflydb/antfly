@@ -388,7 +388,17 @@ pub const ClientGenerator = struct {
         try self.w.line("}}", .{});
     }
 
-    /// Generate query parameter append code.
+    // An inline, closed empty object is an explicit acknowledgement.
+    // Silently discarding another status's payload would turn a queued
+    // mutation into a no-op. Keep ordinary responses forward compatible.
+    fn ignoreUnknownFields(response: shared.SuccessSchema) bool {
+        if (response.schema != .schema) return true;
+        const schema = &response.schema.schema;
+        const additional = schema.additional_properties orelse return true;
+        return additional != .boolean or additional.boolean or schema.properties.count() != 0 or
+            !std.mem.eql(u8, schema.primaryType() orelse "", "object");
+    }
+
     fn generateSuccessUnion(self: *ClientGenerator, op_id: []const u8, responses: []const shared.SuccessSchema) !void {
         try self.w.line("/// Success payload selected by HTTP status, never by trial-decoding another status's schema.", .{});
         try self.w.line("pub const {s}Response = union(enum) {{", .{try naming.toTypeName(self.arena, op_id)});
@@ -410,10 +420,10 @@ pub const ClientGenerator = struct {
                 wildcard = response;
                 continue;
             }
-            try self.w.line("{s} => .{{ .status_{s} = try std.json.parseFromSliceLeaky({s}, arena.allocator(), body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = true }}) }},", .{ response.code, response.code, try shared.successSchemaType(self.arena, self.type_gen, op_id, response) });
+            try self.w.line("{s} => .{{ .status_{s} = try std.json.parseFromSliceLeaky({s}, arena.allocator(), body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = {} }}) }},", .{ response.code, response.code, try shared.successSchemaType(self.arena, self.type_gen, op_id, response), ignoreUnknownFields(response) });
         }
         if (wildcard) |response| {
-            try self.w.line("else => if (status >= 200 and status < 300) .{{ .status_2XX = try std.json.parseFromSliceLeaky({s}, arena.allocator(), body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = true }}) }} else return error.InvalidApiResponse,", .{try shared.successSchemaType(self.arena, self.type_gen, op_id, response)});
+            try self.w.line("else => if (status >= 200 and status < 300) .{{ .status_2XX = try std.json.parseFromSliceLeaky({s}, arena.allocator(), body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = {} }}) }} else return error.InvalidApiResponse,", .{ try shared.successSchemaType(self.arena, self.type_gen, op_id, response), ignoreUnknownFields(response) });
         } else try self.w.line("else => return error.InvalidApiResponse,", .{});
         self.w.dedent();
         try self.w.line("}};", .{});

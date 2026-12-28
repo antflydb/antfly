@@ -374,6 +374,7 @@ pub fn addEnrichmentToTableIndexesJson(
 pub const AdmittedEnrichment = struct {
     indexes_json: []u8,
     enrichment_json: []u8,
+    replaces_existing: bool,
 };
 
 pub fn addEnrichmentWithProviderBinding(
@@ -399,16 +400,18 @@ pub fn addEnrichmentWithProviderBinding(
     if (config.value != .object) return error.InvalidExtensionEnrichment;
     // Check the exact snapshot used as the expected value for catalog CAS.
     // Inline declarations and table-level declarations share a namespace.
-    if (create_only) {
+    const replaces_existing = existing: {
         var entries = root.iterator();
         while (entries.next()) |entry| {
             const value = entry.value_ptr.*;
             const definitions = if (value == .object) value.object.get("enrichments") else if (std.mem.eql(u8, entry.key_ptr.*, "enrichments")) value else null;
             if (definitions) |items| if (items == .array) {
-                for (items.array.items) |item| if (enrichmentValueNameEquals(item, enrichment_name)) return error.ArtifactAlreadyExists;
+                for (items.array.items) |item| if (enrichmentValueNameEquals(item, enrichment_name)) break :existing true;
             };
         }
-    }
+        break :existing false;
+    };
+    if (create_only and replaces_existing) return error.ArtifactAlreadyExists;
     try validateEmbeddingCardinality(root, enrichment_name, config.value);
     try @import("enrichment_catalog_update.zig").inheritProducer(config.arena.allocator(), root, enrichment_name, &config.value);
     const inherited_producer = try inheritedInlineEmbeddingProducerAlloc(alloc, root, enrichment_name, config.value);
@@ -452,7 +455,7 @@ pub fn addEnrichmentWithProviderBinding(
     }
 
     try out.append(alloc, '}');
-    return .{ .indexes_json = try out.toOwnedSlice(alloc), .enrichment_json = admitted_json };
+    return .{ .indexes_json = try out.toOwnedSlice(alloc), .enrichment_json = admitted_json, .replaces_existing = replaces_existing };
 }
 
 pub fn removeEnrichmentFromTableIndexesJson(

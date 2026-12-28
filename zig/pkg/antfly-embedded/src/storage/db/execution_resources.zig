@@ -1133,6 +1133,7 @@ pub const BatchExecutionOptions = struct {
     prepared_commit_disposition: ?*PreparedCommitDisposition = null,
     force_generated_artifact_names: []const []const u8 = &.{},
     extraction_selection: ExtractionSelection = .all,
+    model_replay_guard: ?*const @import("model_replay_guard.zig").Guard = null,
     /// Attempt-local result populated from the stamped intent in this write.
     reprocess_sequence_out: ?*u64 = null,
     document_child_range_dispatcher: ?DocumentArtifactChildRangeDispatcher = null,
@@ -1294,6 +1295,10 @@ pub const NeighborContextReplayHints = struct {
 };
 
 pub const PrecomputeAssetProducerBatchItem = struct {
+    limits: asset_producer_mod.BatchLimits = .{},
+    /// Prefix total through this item. The active batch is append-only
+    /// until flush, so admission never needs to rescan earlier items.
+    batch_bytes: usize = 0,
     request: enrichment_types.GeneratedEnrichmentRequest,
     producer_type: asset_producer_mod.ProducerType,
     config_json: []u8,
@@ -1302,10 +1307,12 @@ pub const PrecomputeAssetProducerBatchItem = struct {
     artifact_key: []u8,
     state_key: []u8,
     state_value: []u8,
+    invocation_digest: ?[32]u8 = null,
 
     pub fn asRequest(self: *const @This()) asset_producer_mod.Request {
         return .{
             .producer_type = self.producer_type,
+            .max_encoded_bytes_per_attachment = self.limits.max_encoded_bytes_per_attachment,
             .config_json = self.config_json,
             .source_text = self.source_text,
             .source_parts_json = self.source_parts_json,
@@ -2161,7 +2168,34 @@ pub const GeneratedEmbeddingMemo = struct {
 
 /// Range retries skip complete manifests. Index repair must republish even a
 /// complete manifest to establish a new consumer completion fence.
-pub const ExtractionSelection = union(enum) { all, incomplete, repair, needs_review: u8, page_digests };
+pub const ExtractionSelection = union(enum) {
+    all,
+    incomplete,
+    repair,
+    needs_review: u8,
+    page_digests,
+    model: @import("artifact_reprocess_intent.zig").ModelSelection,
+
+    pub const Coverage = union(enum) { all, incomplete, repair, needs_review: u8, page_digests, previous_model };
+
+    /// Coverage determines the page reuse rules. Preserve the original
+    /// selection separately when writing the deferred receipt.
+    pub fn coverage(self: *const @This()) Coverage {
+        return switch (self.*) {
+            .all => .all,
+            .incomplete => .incomplete,
+            .repair => .repair,
+            .needs_review => |mask| .{ .needs_review = mask },
+            .page_digests => .page_digests,
+            .model => |*target| switch (target.kind) {
+                .all => .all,
+                .incomplete => .incomplete,
+                .needs_review => .{ .needs_review = target.review_mask },
+                .previous_model => .previous_model,
+            },
+        };
+    }
+};
 
 pub const GeneratedPrecomputeMode = enum {
     none,

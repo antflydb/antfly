@@ -11,8 +11,11 @@ A generated replay pass can retain the current document and one future root PDF.
 It refills the lookahead before joining the current task, including across a run
 of one-page PDFs, while ordered publication remains on the foreground worker. The future task downloads at most 16 MiB, verifies the configured
 checksum, borrows the shared prepared-source cache, inspects at most eight
-physical pages, and renders the first pending OCR page. Born-digital pages do
-not trigger speculative OCR. Existing manifests, privacy-managed artifacts, causal graph/prior-context inputs and derived/template inputs
+physical pages, and renders at most one pending OCR page. If a second page
+needs OCR or inspection stops before the end, a batch-capable reader gets the
+prepared PDF in the foreground so it can process the pages together. Readers
+limited to one item can still run ahead. Born-digital pages do not trigger
+speculative OCR. Existing manifests, privacy-managed artifacts, causal graph/prior-context inputs and derived/template inputs
 retain their normal repair and idempotent paths. Equal source URLs are excluded
 from overlap so that mutable PDF sessions are not used concurrently.
 

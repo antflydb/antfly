@@ -1041,8 +1041,18 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
         var status_catalog = Catalog{ .include_cold_group = true };
         var status_source = kernel_owner_source.ProvisionedKernelOwnerSource.init(alloc, status_root, status_catalog.iface(), read_gate.alreadyReadSafeBarrier());
         defer status_source.deinit();
-        _ = try status_source.reconcileTableGroup(7001, "articles");
-        var partial_status = (try status_source.writeSource().localRuntimeStatuses(alloc, "articles")) orelse return error.ExpectedResidentGroupObservation;
+        // Both the reconciliation turn and observation are nonblocking.
+        // Require a real resident observation before injecting contention.
+        const clock = @import("antfly_platform").time;
+        const until = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+        while ((try status_source.reconcileTableGroup(7001, "articles")).state == .busy) {
+            if (clock.monotonicNs() >= until) return error.TestServingReconcileDidNotComplete;
+            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        var partial_status = while (clock.monotonicNs() < until) {
+            if (try status_source.writeSource().localRuntimeStatuses(alloc, "articles")) |observed| break observed;
+            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.ExpectedResidentGroupObservation;
         defer partial_status.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 1), partial_status.items.len);
         try std.testing.expectEqual(@as(u64, 7001), partial_status.items[0].group_id);

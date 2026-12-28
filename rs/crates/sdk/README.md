@@ -59,6 +59,14 @@ generated method (e.g. `query_table`, `batch_write`) builds its own
 completed result or a pending commit decode into `MutationOutcome<T>`
 (`Completed(T)` or `Committed(types::CommittedMutationOutcome)`).
 
+## Replacing an artifact model
+
+Use `replace_artifact_model` with the final server URL. HTTP 200 acknowledges
+the binding change. HTTP 202 returns the queued reprocess job. Reconcile an
+interrupted change against the artifact and job state before resubmitting.
+When supplying a custom HTTP client, disable automatic redirects and
+retries. Browser builds use the browser's redirect behavior.
+
 ## Used by
 
 [`antfly-postgres`](../postgres) depends on `antfly-sdk` for its generated types

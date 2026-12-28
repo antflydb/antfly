@@ -45,6 +45,8 @@ func pinnedReader(model string) bool {
 	return m != nil && m[1] != "." && m[1] != ".." && m[2] != "." && m[2] != ".."
 }
 
+var errMigrationSourcePending = errors.New("source index publication pending")
+
 var originalPipeline = corpusPipeline{corpusUnits, corpusChunks, corpusTextIndex, corpusUnitsIndex}
 
 func selectPipeline(suffix string) (corpusPipeline, error) {
@@ -481,7 +483,10 @@ func runMigration(args []string, output io.Writer) error {
 			if e != nil {
 				return e
 			}
-			if !ready || inventory.Status.Count != receipt.Records {
+			if !ready && inventory.Status.Count == receipt.Records {
+				return fmt.Errorf("%w for %d records", errMigrationSourcePending, receipt.Records)
+			}
+			if inventory.Status.Count != receipt.Records {
 				return fmt.Errorf("expected a complete source index with %d records, observed %d (ready=%t). Use a sealed source-only table for migration", receipt.Records, inventory.Status.Count, ready)
 			}
 

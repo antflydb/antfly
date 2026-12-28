@@ -21,6 +21,19 @@ pub fn identifier(value: []const u8) !void {
     for (value) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_') return error.InvalidCloudflareConfig;
 }
 
+/// Native structured endpoints accept a narrower set of models than
+/// chat and transcription. Use the same dispatch table during rotation.
+pub fn nativeTask(model: []const u8) ?enum { decide, extract } {
+    if (std.mem.eql(u8, model, "@cf/cloudflare/clairic")) return .extract;
+    if (std.mem.eql(u8, model, "@cf/cloudflare/clef") or std.mem.eql(u8, model, "@cf/cloudflare/clef-flash")) return .decide;
+    return null;
+}
+
+/// The native speech adapter expects this model's audio and timing schema.
+pub fn transcriptionModel(model: []const u8) bool {
+    return std.mem.eql(u8, model, "@cf/openai/whisper-large-v3-turbo");
+}
+
 pub fn modelId(model: []const u8) !void {
     if (model.len > 256 or (!std.mem.startsWith(u8, model, "@cf/") and !std.mem.startsWith(u8, model, "@hf/"))) return error.UnsupportedCloudflareModel;
     var parts = std.mem.splitScalar(u8, model[4..], '/');

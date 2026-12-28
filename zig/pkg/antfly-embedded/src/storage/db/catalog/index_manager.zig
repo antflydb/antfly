@@ -1651,6 +1651,7 @@ pub const IndexManager = struct {
     retired_resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     cached_has_generated_enrichment_targets: std.atomic.Value(bool),
     cached_has_group_sources: std.atomic.Value(bool) = .init(false),
+    cached_model_reader: std.atomic.Value(bool) = .init(false),
     status_only_index_configs: []types.IndexConfig,
     // Indexes whose persisted artifacts failed to open (e.g. UnsupportedVersion).
     // Their configs are quarantined into status_only_index_configs so the
@@ -7249,11 +7250,11 @@ pub const IndexManager = struct {
                 // A malformed legacy chunker should fail only when asked
                 // to project chunks, without preventing unrelated writes.
                 var projection_error: ?anyerror = null;
-                const include_default = cfg.full_text_index or (chunking_types.parseHasFullTextIndexFromSlice(alloc, cfg.chunker_json) catch |err| blk: {
+                const include_default = cfg.routesDefaultText(alloc) catch |err| blk: {
                     if (err == error.OutOfMemory) return err;
                     projection_error = err;
                     break :blk false;
-                });
+                };
                 unit_chunks[next] = .{
                     .name = node.name,
                     .source_artifact_name = node.upstream,
@@ -9515,7 +9516,7 @@ pub const IndexManager = struct {
     fn dropLeannKeysOutOfRangeLocked(self: *IndexManager) !void {
         for (self.dense_indexes.items) |*entry| {
             const store = entry.index.leann orelse continue;
-            const dropped = try store.dropKeysWhere(@as(*const IndexManager, self), IndexManager.leannKeyInRange);
+            const dropped = try store.dropKeysWhere(@as(*const IndexManager, self), IndexManager.encodedKeyInRange);
             if (dropped > 0) std.log.info("leann range drop index={s} keys={d}", .{ entry.config.name, dropped });
         }
         self.leann_range_pending.store(false, .release);
@@ -16646,8 +16647,18 @@ pub const IndexManager = struct {
             if (entry.group_source_json.len > 0) break true;
         } else false;
         self.cached_has_group_sources.store(grouped, .release);
+        // The effective policy can be newer than the frozen catalog. Keep
+        // this check off the readiness and per-document execution paths.
+        const rotated = for (self.enrichments.items) |entry| {
+            if (entry.kind == .asset and @import("../enrichment/execution_policy.zig").requiresModelReader(self.alloc, entry.execution_json)) break true;
+        } else false;
+        self.cached_model_reader.store(rotated, .release);
         self.cached_has_generated_enrichment_targets.store(value, .release);
     }
+    pub fn executionProtocolFloor(self: *const IndexManager, floor: u16) u16 {
+        return if (self.cached_model_reader.load(.acquire)) @max(floor, @import("../artifact_inventory.zig").model_rotation_protocol) else floor;
+    }
+
     pub fn hasGroupSources(self: *const IndexManager) bool {
         return self.cached_has_group_sources.load(.acquire);
     }
@@ -17118,7 +17129,7 @@ pub const IndexManager = struct {
                 asset_emitted[entry_index] = true;
                 emit_progress = true;
                 if (self.getEnrichment(.chunk, entry.source_artifact_name)) |chunk| {
-                    try appendGeneratedChunkRequest(alloc, &requests, entry.name, doc_key, chunk, false, true, true);
+                    try appendGeneratedChunkRequest(alloc, &requests, entry.name, doc_key, chunk, true, true);
                 }
 
                 try appendOwnedGeneratedRequest(alloc, &requests, .{
@@ -17146,14 +17157,14 @@ pub const IndexManager = struct {
             if (entry.chunk_name) |chunk_name| {
                 if (self.getEnrichment(.chunk, chunk_name)) |chunk_cfg| {
                     if (chunk_cfg.source_artifact_name.len == 0 or self.assetGroupRoot(chunk_cfg.source_artifact_name).len > 0 or self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name)) {
-                        try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, true, false, true);
+                        try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, false, true);
                     }
                 }
             }
             for (entry.source_artifact_names) |artifact_name| {
                 const chunk_cfg = self.getEnrichment(.chunk, artifact_name) orelse continue;
                 if (chunk_cfg.source_artifact_name.len > 0 and self.assetGroupRoot(chunk_cfg.source_artifact_name).len == 0 and !self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name)) continue;
-                try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, true, false, true);
+                try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, false, true);
             }
         }
 
@@ -17161,7 +17172,7 @@ pub const IndexManager = struct {
             for (entry.artifact_sources) |source| {
                 const chunk_cfg = self.getEnrichment(.chunk, source.artifact_name) orelse continue;
                 if (chunk_cfg.source_artifact_name.len > 0 and self.assetGroupRoot(chunk_cfg.source_artifact_name).len == 0 and !self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name)) continue;
-                try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, false, true, true);
+                try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, true, true);
             }
         }
 
@@ -17227,7 +17238,7 @@ pub const IndexManager = struct {
                     if (embedding_cfg.source_artifact_name.len > 0) {
                         const chunk_cfg = self.getEnrichment(.chunk, embedding_cfg.source_artifact_name) orelse return error.InvalidIndexConfig;
                         if (chunk_cfg.source_artifact_name.len == 0 or self.assetGroupRoot(chunk_cfg.source_artifact_name).len > 0 or self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name))
-                            try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, false, true, false);
+                            try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, true, false);
                         if (!hasGeneratedDenseEmbeddingRequest(requests.items, doc_key, embedding_cfg.source_field, embedding_cfg.source_template, chunk_cfg.name, embedding_name)) {
                             try appendOwnedGeneratedRequest(alloc, &requests, .{
                                 .kind = .dense_embedding,
@@ -17333,7 +17344,7 @@ pub const IndexManager = struct {
                     if (embedding_cfg.source_artifact_name.len > 0) {
                         const chunk_cfg = self.getEnrichment(.chunk, embedding_cfg.source_artifact_name) orelse return error.InvalidIndexConfig;
                         if (chunk_cfg.source_artifact_name.len == 0 or self.assetGroupRoot(chunk_cfg.source_artifact_name).len > 0 or self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name))
-                            try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, false, true, false);
+                            try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, true, false);
                         if (!hasGeneratedSparseEmbeddingRequest(requests.items, doc_key, embedding_cfg.source_field, embedding_cfg.source_template, chunk_cfg.name, embedding_name)) {
                             try appendOwnedGeneratedRequest(alloc, &requests, .{
                                 .kind = .sparse_embedding,
@@ -17389,13 +17400,16 @@ pub const IndexManager = struct {
                     request.full_text_index,
                 ),
                 .chunk_text => blk: {
-                    const include_default = request.full_text_index or
-                        try chunking_types.parseHasFullTextIndexFromSlice(alloc, request.chunker_json);
-                    break :blk try self.textIndexesForChunk(
+                    const include_default = try enrichment_catalog.chunkRoutesDefaultText(alloc, request.full_text_index, request.chunker_json);
+                    const targets = try self.textIndexesForChunk(
                         alloc,
                         if (request.artifact_name.len > 0) request.artifact_name else request.index_name,
                         include_default,
                     );
+                    // Preserve text for every named consumer. Doing this
+                    // before routing would also enroll the default index.
+                    if (targets.len != 0) request.full_text_index = true;
+                    break :blk targets;
                 },
                 .dense_embedding => try self.denseIndexesForEmbedding(
                     alloc,
@@ -18451,9 +18465,15 @@ pub const IndexManager = struct {
         var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
         manager.alloc = failing.allocator();
         manager.byte_range = .{ .start = doc, .end = "" };
-        try std.testing.expect(manager.leannKeyInRange(chunk));
+        try std.testing.expect(manager.encodedKeyInRange(chunk));
+        try std.testing.expect(manager.keyInRange(chunk));
         manager.byte_range = .{ .start = "", .end = doc };
-        try std.testing.expect(!manager.leannKeyInRange(chunk));
+        try std.testing.expect(!manager.encodedKeyInRange(chunk));
+        try std.testing.expect(!manager.keyInRange(chunk));
+        try std.testing.expect(!failing.has_induced_failure);
+        const truncated = chunk[0..102];
+        try std.testing.expect(manager.encodedKeyInRange(truncated));
+        try std.testing.expect(!manager.keyInRange(truncated));
     }
 
     pub fn handoffDenseFrom(self: *IndexManager, src: *IndexManager, dest_store: *docstore_mod.DocStore, split_key: []const u8, collect_skip_doc_keys: bool) ![]DenseSplitHandoff {
@@ -19320,11 +19340,7 @@ pub const IndexManager = struct {
         if (textEntryHasExplicitArtifactSources(resolved)) return true;
 
         for (self.enrichments.items) |cfg| {
-            if (cfg.kind == .asset and cfg.full_text_index) return true;
-            if (cfg.kind != .chunk) continue;
-            if (cfg.full_text_index) return true;
-            if (cfg.chunker_json.len == 0) continue;
-            if (try chunking_types.parseHasFullTextIndexFromSlice(alloc, cfg.chunker_json)) return true;
+            if (cfg.kind != .embedding and try cfg.routesDefaultText(alloc)) return true;
         }
         return false;
     }
@@ -19334,9 +19350,13 @@ pub const IndexManager = struct {
     }
 
     fn assetSourceSupportsUnitGrouping(self: *const IndexManager, artifact_name: []const u8) bool {
+        return self.assetStoresUnits(artifact_name) catch false;
+    }
+
+    fn assetStoresUnits(self: *const IndexManager, artifact_name: []const u8) !bool {
         const asset_cfg = self.getEnrichment(.asset, artifact_name) orelse return false;
-        if (asset_cfg.group_source_json.len > 0) return false;
-        var producer = asset_producer_mod.parseProducerConfig(self.alloc, asset_cfg.producer_json) catch return false;
+        if (asset_cfg.group_source_json.len > 0 or asset_cfg.producer_json.len == 0) return false;
+        var producer = try asset_producer_mod.parseProducerConfig(self.alloc, asset_cfg.producer_json);
         defer producer.deinit(self.alloc);
         return producer.type == .document_extraction;
     }
@@ -21720,9 +21740,10 @@ pub const IndexManager = struct {
         defer filtered.deinit(arena);
         var original_ends = std.ArrayListUnmanaged(usize).empty;
         defer original_ends.deinit(arena);
+        var filter: TextSourceFilter = .{};
         for (writes, 0..) |write, write_idx| {
             if (!self.keyInRange(write.key)) continue;
-            if (!try textIndexShouldConsumeDoc(self, entry, write.key)) continue;
+            if (!try filter.consumes(self, entry, write.key)) continue;
             try filtered.append(arena, write);
             try original_ends.append(arena, write_idx + 1);
         }
@@ -21817,9 +21838,10 @@ pub const IndexManager = struct {
         defer filtered.deinit(arena);
         var original_ends = std.ArrayListUnmanaged(usize).empty;
         defer original_ends.deinit(arena);
+        var filter: TextSourceFilter = .{};
         for (docs, 0..) |doc, doc_idx| {
             if (!self.keyInRange(doc.key)) continue;
-            if (!try textIndexShouldConsumeDoc(self, entry, doc.key)) continue;
+            if (!try filter.consumes(self, entry, doc.key)) continue;
             try filtered.append(arena, doc);
             try original_ends.append(arena, doc_idx + 1);
         }
@@ -21933,9 +21955,10 @@ pub const IndexManager = struct {
 
         var filtered = std.ArrayListUnmanaged(mapper.MapperDoc).empty;
         defer filtered.deinit(alloc);
+        var filter: TextSourceFilter = .{};
         for (docs) |doc| {
             if (!self.keyInRange(doc.key)) continue;
-            if (!try textIndexShouldConsumeDoc(self, entry, doc.key)) continue;
+            if (!try filter.consumes(self, entry, doc.key)) continue;
             try filtered.append(alloc, doc);
         }
         if (filtered.items.len == 0) return .{ .alloc = alloc, .segment_alloc = segment_alloc };
@@ -23079,13 +23102,133 @@ pub const IndexManager = struct {
         std.debug.assert(prior > 0);
     }
 
+    const TextBackfillKeys = @import("text_backfill_keys.zig");
+
+    const TextBackfillPage = struct {
+        const Members = @import("text_backfill_members.zig");
+        manager: *IndexManager,
+        text_entry: *TextIndex,
+        members: Members = undefined,
+        filter: TextSourceFilter = .{},
+        mapped_docs: *std.ArrayListUnmanaged(mapper.MapperDoc),
+        keys: *TextBackfillKeys,
+        saw_visible_doc: *bool,
+        scan_budget: usize,
+        doc_limit: usize,
+        source_target_bytes: usize,
+        schema_views: *SchemaViewSet,
+        source_bytes: usize = 0,
+        scanned: usize = 0,
+        stopped_early: bool = false,
+
+        fn run(state: *TextBackfillPage, store: *docstore_mod.DocStore, supplied: ?*docstore_mod.DocStore.Txn, resume_key: ?[]const u8, lower: []const u8, upper: ?[]const u8) !void {
+            // Select heads on the scan's own snapshot. Ordinary restore
+            // releases it before flushing each batch. A repair borrows
+            // its caller's pinned cut across all pages and yields.
+            var owned = if (supplied == null) try store.beginReadTxnWithBlockCacheAdmission(.transient) else null;
+            defer if (owned) |*read| read.abort();
+            const txn = supplied orelse &owned.?;
+            state.members = .{ .allocator = state.manager.alloc, .txn = txn };
+            defer state.members.deinit();
+            // Text sources never consume external vector bodies.
+            try store.scanReadTxnWithContext(txn, resume_key orelse lower, upper orelse "", .{ .lower_exclusive = resume_key != null, .physical_payloads = true }, state, scanEntry);
+            try state.keys.assignOrdinals(txn, state.mapped_docs.items);
+        }
+
+        fn project(state: *TextBackfillPage, physical: []const u8, raw: []const u8) !?Members.Input {
+            if (isMetadataKey(physical) or !state.manager.encodedKeyInRange(physical)) return null;
+            const entry = state.text_entry;
+            if (Members.Row.parse(physical)) |row| {
+                const consume = if (entry.chunk_name) |source| row.matches(source) else if (entry.source_artifact_names.len != 0) blk: {
+                    for (entry.source_artifact_names) |name| if (row.matches(name)) break :blk true;
+                    break :blk false;
+                } else try state.filter.acceptsImplicit(state.manager, .chunk, physical, row);
+                if (!consume) return null;
+                return state.members.project(row, raw);
+            }
+            if (!try state.filter.consumes(state.manager, entry, physical)) return null;
+            if (!try state.members.legacyVisible(physical, raw)) return null;
+            return .{ .key = physical, .value = raw };
+        }
+
+        fn scanEntry(scan_ctx: ?*anyopaque, physical: []const u8, raw: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
+            const state: *@This() = @ptrCast(@alignCast(scan_ctx orelse return error.InvalidArgument));
+            state.scanned += 1;
+            // Both the durable checkpoint and cooperative continuation
+            // use physical order. Chunk IDs may repeat across generations.
+            const input = try state.project(physical, raw) orelse {
+                try state.keys.remember(physical, false);
+                if (state.scanned >= state.scan_budget) {
+                    state.stopped_early = true;
+                    return .stop;
+                }
+                return .@"continue";
+            };
+            const key = input.key;
+            const value = input.value;
+            state.saw_visible_doc.* = true;
+            const doc_id = if (internal_keys.isStoredDocumentRowKey(key))
+                (try internal_keys.decodeStoredDocumentRowKeyAlloc(state.manager.alloc, key)) orelse return .@"continue"
+            else
+                try state.manager.alloc.dupe(u8, key);
+            var doc_id_owned = true;
+            errdefer if (doc_id_owned) state.manager.alloc.free(doc_id);
+            // Replay wraps scalar asset bytes in their configured source
+            // field. Transfer the same owned buffer to the rebuild page.
+            const projected = try @import("../document_collectors.zig").projectTextAssetAlloc(state.manager.alloc, state.manager, key, value, .catalog_locked);
+            var doc: MaterializedStoredDocument = if (projected) |owned|
+                .{ .value = owned, .retained_bytes = owned.len }
+            else
+                try state.manager.materializeStoredDocumentWithSchemaViewsAlloc(state.manager.alloc, key, value, state.schema_views);
+            var doc_owned = true;
+            errdefer if (doc_owned) doc.deinit(state.manager.alloc);
+
+            // Relational materialization retains a decoded projection
+            // tree instead of canonical JSON. Charge the arena's actual
+            // capacity so the page target remains a real memory bound.
+            const doc_bytes = @sizeOf(mapper.MapperDoc) +| doc_id.len +| doc.retainedBytes();
+            if (state.mapped_docs.items.len > 0 and state.source_bytes +| doc_bytes > state.source_target_bytes) {
+                // Do not consume this key. The next page resumes after
+                // the last consumed key and visits it again. Including the
+                // crossing document here created a one-document tail
+                // segment for almost every rebuild page.
+                state.manager.alloc.free(doc_id);
+                doc.deinit(state.manager.alloc);
+                doc_id_owned = false;
+                doc_owned = false;
+                state.stopped_early = true;
+                return .stop;
+            }
+
+            try state.mapped_docs.append(state.manager.alloc, .{
+                .key = doc_id,
+                .value = doc.value,
+                .source_bytes = doc.retainedBytes(),
+                .root = doc.root,
+                .root_arena = doc.root_arena,
+            });
+            doc_id_owned = false;
+            doc_owned = false;
+            state.source_bytes +|= doc_bytes;
+            try state.keys.noteParent(physical, state.mapped_docs.items.len - 1);
+            try state.keys.remember(physical, true);
+
+            if (state.mapped_docs.items.len >= state.doc_limit or
+                state.source_bytes >= state.source_target_bytes or
+                state.scanned >= state.scan_budget)
+            {
+                state.stopped_early = true;
+                return .stop;
+            }
+            return .@"continue";
+        }
+    };
+
     fn backfillTextIndex(self: *IndexManager, store: *docstore_mod.DocStore, entry: *TextIndex, resume_from: ?[]const u8) !void {
         if (builtin.is_test) test_text_backfill_invocations += 1;
         self.beginTextBackfill(entry, resume_from == null);
         defer endTextBackfill(entry);
         const rebuild_state = self.rebuildState(.full_text, entry.rebuild_root_path, entry.config);
-        var runtime_store = try initRuntimeStore(self.alloc, store);
-        defer runtime_store.deinit();
         var schema_views = SchemaViewSet{ .manager = self };
         defer schema_views.deinit();
 
@@ -23109,8 +23252,8 @@ pub const IndexManager = struct {
 
         var flushed_batches: usize = 0;
         var saw_visible_doc = false;
-        var batch_last_doc_key: ?[]const u8 = null;
-        defer if (batch_last_doc_key) |buf| self.alloc.free(buf);
+        var keys = TextBackfillKeys{ .allocator = self.alloc };
+        defer keys.deinit();
 
         const flush_batch = struct {
             fn run(
@@ -23149,137 +23292,30 @@ pub const IndexManager = struct {
             }
         }.run;
 
-        var scan_lower_buf: ?[]u8 = if (resume_from) |buf| try self.alloc.dupe(u8, buf) else null;
-        defer if (scan_lower_buf) |buf| self.alloc.free(buf);
+        var scan_lower_buf: ?[]const u8 = resume_from;
         const backfill_doc_limit = if (@import("builtin").is_test) test_text_backfill_batch_size orelse text_backfill_batch_size else text_backfill_batch_size;
         const backfill_source_target_bytes = textProjectionSourceBuildTargetBytes();
         const scan_budget_per_page = @max(backfill_doc_limit * 2, 256);
         var reached_end = false;
 
         while (!reached_end) {
-            var page_last_seen_key: ?[]u8 = null;
-            defer if (page_last_seen_key) |buf| self.alloc.free(buf);
-
-            const ScanState = struct {
-                manager: *IndexManager,
-                text_entry: *TextIndex,
-                lower_exclusive: ?[]const u8,
-                mapped_docs: *std.ArrayListUnmanaged(mapper.MapperDoc),
-                batch_last_doc_key: *?[]const u8,
-                page_last_seen_key: *?[]u8,
-                saw_visible_doc: *bool,
-                scan_budget: usize,
-                doc_limit: usize,
-                source_target_bytes: usize,
-                schema_views: *SchemaViewSet,
-                source_bytes: usize = 0,
-                scanned: usize = 0,
-                stopped_early: bool = false,
-
-                fn rememberKey(state: *@This(), key: []const u8) !void {
-                    if (state.page_last_seen_key.*) |old| state.manager.alloc.free(old);
-                    state.page_last_seen_key.* = try state.manager.alloc.dupe(u8, key);
-                }
-
-                fn scanEntry(scan_ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!backend_scan.ScanAction {
-                    const state: *@This() = @ptrCast(@alignCast(scan_ctx orelse return error.InvalidArgument));
-                    if (state.lower_exclusive) |exclusive| {
-                        if (std.mem.order(u8, key, exclusive) != .gt) return .@"continue";
-                    }
-                    state.scanned += 1;
-                    if (isMetadataKey(key) or !state.manager.keyInRange(key) or !try textIndexShouldConsumeDoc(state.manager, state.text_entry, key)) {
-                        try state.rememberKey(key);
-                        if (state.scanned >= state.scan_budget) {
-                            state.stopped_early = true;
-                            return .stop;
-                        }
-                        return .@"continue";
-                    }
-
-                    state.saw_visible_doc.* = true;
-                    const doc_id = if (internal_keys.isStoredDocumentRowKey(key))
-                        (try internal_keys.decodeStoredDocumentRowKeyAlloc(state.manager.alloc, key)) orelse return .@"continue"
-                    else
-                        try state.manager.alloc.dupe(u8, key);
-                    var doc_id_owned = true;
-                    errdefer if (doc_id_owned) state.manager.alloc.free(doc_id);
-                    var doc = try state.manager.materializeStoredDocumentWithSchemaViewsAlloc(state.manager.alloc, key, value, state.schema_views);
-                    var doc_owned = true;
-                    errdefer if (doc_owned) doc.deinit(state.manager.alloc);
-
-                    // Relational materialization retains a decoded projection
-                    // tree instead of canonical JSON. Charge the arena's actual
-                    // capacity so the page target remains a real memory bound.
-                    const doc_bytes = @sizeOf(mapper.MapperDoc) +| doc_id.len +| doc.retainedBytes();
-                    if (state.mapped_docs.items.len > 0 and state.source_bytes +| doc_bytes > state.source_target_bytes) {
-                        // Do not consume this key. The next page resumes after
-                        // page_last_seen_key and visits it again. Including the
-                        // crossing document here created a one-document tail
-                        // segment for almost every rebuild page.
-                        state.manager.alloc.free(doc_id);
-                        doc.deinit(state.manager.alloc);
-                        doc_id_owned = false;
-                        doc_owned = false;
-                        state.stopped_early = true;
-                        return .stop;
-                    }
-
-                    try state.mapped_docs.append(state.manager.alloc, .{
-                        .key = doc_id,
-                        .value = doc.value,
-                        .source_bytes = doc.retainedBytes(),
-                        .root = doc.root,
-                        .root_arena = doc.root_arena,
-                        // Resolve ordinals as one sorted batch in
-                        // textProjectionSourceDocsWithOrdinals. A point lookup
-                        // here turns a full rebuild into millions of sparse LSM
-                        // reads and repeatedly reacquires the backend lock.
-                        .doc_ordinal = null,
-                    });
-                    doc_id_owned = false;
-                    doc_owned = false;
-                    state.source_bytes +|= doc_bytes;
-                    try state.rememberKey(key);
-
-                    if (state.batch_last_doc_key.*) |old| state.manager.alloc.free(old);
-                    state.batch_last_doc_key.* = try state.manager.alloc.dupe(u8, key);
-
-                    if (state.mapped_docs.items.len >= state.doc_limit or
-                        state.source_bytes >= state.source_target_bytes or
-                        state.scanned >= state.scan_budget)
-                    {
-                        state.stopped_early = true;
-                        return .stop;
-                    }
-                    return .@"continue";
-                }
-            };
-
-            var scan_state = ScanState{
+            var scan_state = TextBackfillPage{
                 .manager = self,
                 .text_entry = entry,
-                .lower_exclusive = scan_lower_buf,
                 .mapped_docs = &mapped_docs,
-                .batch_last_doc_key = &batch_last_doc_key,
-                .page_last_seen_key = &page_last_seen_key,
+                .keys = &keys,
                 .saw_visible_doc = &saw_visible_doc,
                 .scan_budget = scan_budget_per_page,
                 .doc_limit = backfill_doc_limit,
                 .source_target_bytes = backfill_source_target_bytes,
                 .schema_views = &schema_views,
             };
-            try backend_scan.scanWithContext(&runtime_store.store, if (scan_lower_buf) |buf| buf else lower, if (upper) |buf| buf else "", .{}, &scan_state, ScanState.scanEntry);
-            reached_end = !scan_state.stopped_early or page_last_seen_key == null;
-
-            if (page_last_seen_key) |seen| {
-                if (scan_lower_buf) |old| self.alloc.free(old);
-                scan_lower_buf = try self.alloc.dupe(u8, seen);
-            }
+            try scan_state.run(store, null, scan_lower_buf, lower, upper);
+            scan_lower_buf = keys.advance();
+            reached_end = !scan_state.stopped_early or scan_lower_buf == null;
 
             if (mapped_docs.items.len > 0) {
-                try flush_batch(self, store, entry, rebuild_state, &mapped_docs, batch_last_doc_key.?, &flushed_batches);
-                if (batch_last_doc_key) |old| self.alloc.free(old);
-                batch_last_doc_key = null;
+                try flush_batch(self, store, entry, rebuild_state, &mapped_docs, keys.document.items, &flushed_batches);
             }
         }
 
@@ -23326,8 +23362,8 @@ pub const IndexManager = struct {
 
         var flushed_batches: usize = 0;
         var saw_visible_doc = false;
-        var batch_last_doc_key: ?[]const u8 = null;
-        defer if (batch_last_doc_key) |buf| self.alloc.free(buf);
+        var keys = TextBackfillKeys{ .allocator = self.alloc };
+        defer keys.deinit();
 
         const flush_batch = struct {
             fn run(
@@ -23338,22 +23374,12 @@ pub const IndexManager = struct {
                 docs_buf: *std.ArrayListUnmanaged(mapper.MapperDoc),
                 last_doc_key: []const u8,
                 flush_count: *usize,
-                identity_txn: *docstore_mod.DocStore.Txn,
                 check: ?types.RepairCancelCheck,
                 capacity: ?types.RepairCapacityCheck,
                 resumable: bool,
             ) !void {
                 try checkRepairCancelled(check);
                 if (capacity) |admission| try admission.boundary();
-
-                // Keep repair/backfill generation consistency while replacing
-                // per-document point reads with one sorted LSM batch lookup.
-                const doc_ids = try manager.alloc.alloc([]const u8, docs_buf.items.len);
-                defer manager.alloc.free(doc_ids);
-                for (docs_buf.items, 0..) |doc, i| doc_ids[i] = doc.key;
-                const ordinals = try doc_identity.lookupOrdinalsTxnAlloc(manager.alloc, identity_txn, doc_ids);
-                defer manager.alloc.free(ordinals);
-                for (docs_buf.items, ordinals) |*doc, ordinal| doc.doc_ordinal = ordinal;
 
                 var page = @import("../../persistent.zig").PersistentIndex.RebuildPage{
                     .index = &text_entry.persistent,
@@ -23396,8 +23422,7 @@ pub const IndexManager = struct {
             if (resume_from == null or std.mem.order(u8, cursor, resume_from.?) == .gt) cursor else resume_from
         else
             resume_from;
-        var scan_lower_buf: ?[]u8 = if (effective_resume) |buf| try self.alloc.dupe(u8, buf) else null;
-        defer if (scan_lower_buf) |buf| self.alloc.free(buf);
+        var scan_lower_buf: ?[]const u8 = effective_resume;
         const configured_doc_limit = if (@import("builtin").is_test) test_text_backfill_batch_size orelse text_backfill_batch_size else text_backfill_batch_size;
         // Bulk throughput settings are not scheduler quanta. Bound both rows
         // and retained source bytes before checking the repair deadline.
@@ -23414,116 +23439,20 @@ pub const IndexManager = struct {
 
         while (!reached_end) {
             try checkRepairCancelled(cancel_check);
-            var page_last_seen_key: ?[]u8 = null;
-            defer if (page_last_seen_key) |buf| self.alloc.free(buf);
-
-            const ScanState = struct {
-                manager: *IndexManager,
-                text_entry: *TextIndex,
-                lower_exclusive: ?[]const u8,
-                mapped_docs: *std.ArrayListUnmanaged(mapper.MapperDoc),
-                batch_last_doc_key: *?[]const u8,
-                page_last_seen_key: *?[]u8,
-                saw_visible_doc: *bool,
-                scan_budget: usize,
-                doc_limit: usize,
-                source_target_bytes: usize,
-                schema_views: *SchemaViewSet,
-                source_bytes: usize = 0,
-                scanned: usize = 0,
-                stopped_early: bool = false,
-
-                fn rememberKey(state: *@This(), key: []const u8) !void {
-                    if (state.page_last_seen_key.*) |old| state.manager.alloc.free(old);
-                    state.page_last_seen_key.* = try state.manager.alloc.dupe(u8, key);
-                }
-
-                fn scanEntry(scan_ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
-                    const state: *@This() = @ptrCast(@alignCast(scan_ctx orelse return error.InvalidArgument));
-                    if (state.lower_exclusive) |exclusive| {
-                        if (std.mem.order(u8, key, exclusive) != .gt) return .@"continue";
-                    }
-                    state.scanned += 1;
-                    if (isMetadataKey(key) or !state.manager.keyInRange(key) or !try textIndexShouldConsumeDoc(state.manager, state.text_entry, key)) {
-                        try state.rememberKey(key);
-                        if (state.scanned >= state.scan_budget) {
-                            state.stopped_early = true;
-                            return .stop;
-                        }
-                        return .@"continue";
-                    }
-
-                    state.saw_visible_doc.* = true;
-                    const doc_id = if (internal_keys.isStoredDocumentRowKey(key))
-                        (try internal_keys.decodeStoredDocumentRowKeyAlloc(state.manager.alloc, key)) orelse return .@"continue"
-                    else
-                        try state.manager.alloc.dupe(u8, key);
-                    var doc_id_owned = true;
-                    errdefer if (doc_id_owned) state.manager.alloc.free(doc_id);
-                    var doc = try state.manager.materializeStoredDocumentWithSchemaViewsAlloc(state.manager.alloc, key, value, state.schema_views);
-                    var doc_owned = true;
-                    errdefer if (doc_owned) doc.deinit(state.manager.alloc);
-
-                    const doc_bytes = @sizeOf(mapper.MapperDoc) +| doc_id.len +| doc.retainedBytes();
-                    if (state.mapped_docs.items.len > 0 and state.source_bytes +| doc_bytes > state.source_target_bytes) {
-                        state.manager.alloc.free(doc_id);
-                        doc.deinit(state.manager.alloc);
-                        doc_id_owned = false;
-                        doc_owned = false;
-                        state.stopped_early = true;
-                        return .stop;
-                    }
-
-                    try state.mapped_docs.append(state.manager.alloc, .{
-                        .key = doc_id,
-                        .value = doc.value,
-                        .source_bytes = doc.retainedBytes(),
-                        .root = doc.root,
-                        .root_arena = doc.root_arena,
-                        // Resolve the whole page with getManySorted when the
-                        // projection batch is built. The identity mapping is
-                        // stable for the lifetime of a document ordinal.
-                        .doc_ordinal = null,
-                    });
-                    doc_id_owned = false;
-                    doc_owned = false;
-                    state.source_bytes +|= doc_bytes;
-                    try state.rememberKey(key);
-
-                    if (state.batch_last_doc_key.*) |old| state.manager.alloc.free(old);
-                    state.batch_last_doc_key.* = try state.manager.alloc.dupe(u8, key);
-
-                    if (state.mapped_docs.items.len >= state.doc_limit or
-                        state.source_bytes >= state.source_target_bytes or
-                        state.scanned >= state.scan_budget)
-                    {
-                        state.stopped_early = true;
-                        return .stop;
-                    }
-                    return .@"continue";
-                }
-            };
-
-            var scan_state = ScanState{
+            var scan_state = TextBackfillPage{
                 .manager = self,
                 .text_entry = entry,
-                .lower_exclusive = scan_lower_buf,
                 .mapped_docs = &mapped_docs,
-                .batch_last_doc_key = &batch_last_doc_key,
-                .page_last_seen_key = &page_last_seen_key,
+                .keys = &keys,
                 .saw_visible_doc = &saw_visible_doc,
                 .scan_budget = scan_budget_per_page,
                 .doc_limit = backfill_doc_limit,
                 .source_target_bytes = backfill_source_target_bytes,
                 .schema_views = &schema_views,
             };
-            try store.scanReadTxnWithContext(read_txn, if (scan_lower_buf) |buf| buf else lower, if (upper) |buf| buf else "", .{}, &scan_state, ScanState.scanEntry);
-            reached_end = !scan_state.stopped_early or page_last_seen_key == null;
-
-            if (page_last_seen_key) |seen| {
-                if (scan_lower_buf) |old| self.alloc.free(old);
-                scan_lower_buf = try self.alloc.dupe(u8, seen);
-            }
+            try scan_state.run(store, read_txn, scan_lower_buf, lower, upper);
+            scan_lower_buf = keys.advance();
+            reached_end = !scan_state.stopped_early or scan_lower_buf == null;
 
             if (mapped_docs.items.len > 0) {
                 try flush_batch(
@@ -23532,15 +23461,12 @@ pub const IndexManager = struct {
                     entry,
                     rebuild_state,
                     &mapped_docs,
-                    batch_last_doc_key.?,
+                    keys.document.items,
                     &flushed_batches,
-                    read_txn,
                     cancel_check,
                     capacity_check,
                     resumable,
                 );
-                if (batch_last_doc_key) |old| self.alloc.free(old);
-                batch_last_doc_key = null;
             }
             const yielding = !reached_end and (if (yield_check) |check| check.requested() else false);
             const paused = resumable and !try lane.service(reached_end or yielding, options);
@@ -29608,9 +29534,10 @@ pub const IndexManager = struct {
         var filtered = std.ArrayListUnmanaged(types.BatchWrite).empty;
         defer filtered.deinit(self.alloc);
 
+        var filter: TextSourceFilter = .{};
         for (writes) |write| {
             if (!self.keyInRange(write.key)) continue;
-            if (!try textIndexShouldConsumeDoc(self, entry, write.key)) continue;
+            if (!try filter.consumes(self, entry, write.key)) continue;
             try filtered.append(self.alloc, write);
         }
 
@@ -29702,9 +29629,10 @@ pub const IndexManager = struct {
     ) !TextBatchMutationStats {
         var filtered = std.ArrayListUnmanaged(mapper.TextProjectionSourceDoc).empty;
         defer filtered.deinit(arena);
+        var filter: TextSourceFilter = .{};
         for (source_docs) |doc| {
             if (!self.keyInRange(doc.key)) continue;
-            if (!try textIndexShouldConsumeDoc(self, entry, doc.key)) continue;
+            if (!try filter.consumes(self, entry, doc.key)) continue;
             if (skip) |handoff| {
                 if (handoff.shouldSkip(doc.key)) continue;
             }
@@ -37111,11 +37039,20 @@ pub const IndexManager = struct {
             null;
     }
 
-    /// Compare an encoded document component without allocating. Unknown or
-    /// malformed internal keys are retained so a parse failure cannot delete data.
-    fn leannKeyInRange(self: *const IndexManager, key: []const u8) bool {
+    /// Range pruning retains malformed keys so a parse failure cannot
+    /// delete data. Publication rejects them without allocating or silently
+    /// dropping a valid member when memory is tight.
+    fn encodedKeyInRange(self: *const IndexManager, key: []const u8) bool {
+        return self.keyInRangeOr(key, true);
+    }
+
+    fn keyInRange(self: *const IndexManager, key: []const u8) bool {
+        return self.keyInRangeOr(key, false);
+    }
+
+    fn keyInRangeOr(self: *const IndexManager, key: []const u8, comptime malformed: bool) bool {
         if (!internal_keys.isInternalUserKey(key)) return self.byte_range.contains(key);
-        const end = internal_keys.findComponentTerminator(key, 1) orelse return true;
+        const end = internal_keys.findComponentTerminator(key, 1) orelse return malformed;
         const body = key[1..end];
         const Compare = struct {
             fn order(encoded: []const u8, bound: []const u8) ?std.math.Order {
@@ -37133,18 +37070,9 @@ pub const IndexManager = struct {
                 return if (i == encoded.len) .lt else .gt;
             }
         };
-        if (self.byte_range.start.len != 0 and (Compare.order(body, self.byte_range.start) orelse return true) == .lt) return false;
-        if (self.byte_range.end.len != 0 and (Compare.order(body, self.byte_range.end) orelse return true) != .lt) return false;
+        if (self.byte_range.start.len != 0 and (Compare.order(body, self.byte_range.start) orelse return malformed) == .lt) return false;
+        if (self.byte_range.end.len != 0 and (Compare.order(body, self.byte_range.end) orelse return malformed) != .lt) return false;
         return true;
-    }
-
-    fn keyInRange(self: *const IndexManager, key: []const u8) bool {
-        if (internal_keys.isInternalUserKey(key)) {
-            const raw = (internal_keys.decodeDocumentComponentAlloc(self.alloc, key) catch return false) orelse return false;
-            defer self.alloc.free(raw);
-            return self.byte_range.contains(raw);
-        }
-        return self.byte_range.contains(key);
     }
 
     fn findTextIndexEntry(self: *IndexManager, name: []const u8) ?*TextIndex {
@@ -37352,14 +37280,14 @@ fn isMetadataKey(key: []const u8) bool {
         internal_keys.isTtlKey(key);
 }
 
-fn textArtifactSourceMatches(self: *const IndexManager, key: []const u8, artifact_name: []const u8) bool {
+fn textArtifactSourceMatches(self: *const IndexManager, key: []const u8, artifact_name: []const u8) !bool {
     if (internal_keys.matchesChunkArtifactName(key, artifact_name)) return true;
     if (!internal_keys.matchesAssetArtifactName(key, artifact_name)) return false;
     if (internal_keys.isDocumentUnitArtifactRecordKey(key)) return true;
     // A document-extraction asset prefix contains both a control manifest and
     // its durable unit records. The manifest is not a searchable source member
     // and has no unit identity, so keep it out of the full-text stream.
-    return !self.assetSourceSupportsUnitGrouping(artifact_name);
+    return !try self.assetStoresUnits(artifact_name);
 }
 
 /// A privacy document is a one-to-one primary projection, not a public
@@ -37419,32 +37347,71 @@ fn selectedTextFieldForArtifactKey(
     return default_field;
 }
 
+/// The cache borrows the producer name from the catalog and lives only
+/// for the current batch or scan page under the same catalog guard.
+const TextSourceFilter = struct {
+    const Row = @import("text_backfill_members.zig").Row;
+    const Kind = enrichment_catalog.EnrichmentType;
+    implicit: ?struct { name: []const u8, kind: Kind, enabled: bool, stores_units: ?bool = null } = null,
+
+    fn matches(kind: Kind, key: []const u8, row: ?Row, name: []const u8) bool {
+        if (row) |generated| return generated.matches(name);
+        return if (kind == .chunk) internal_keys.matchesChunkArtifactName(key, name) else internal_keys.matchesAssetArtifactName(key, name);
+    }
+
+    // Cache both opt-in and opt-out across adjacent members of one
+    // producer, including legacy members. A name alone is not a family.
+    fn acceptsImplicit(state: *TextSourceFilter, manager: *const IndexManager, kind: Kind, key: []const u8, row: ?Row) !bool {
+        if (state.implicit) |prior| {
+            if (prior.kind == kind and matches(kind, key, row, prior.name)) return prior.enabled;
+        }
+        for (manager.enrichments.items) |*cfg| {
+            if (cfg.kind != kind or !matches(kind, key, row, cfg.name)) continue;
+            const enabled = try cfg.routesDefaultText(manager.alloc);
+            state.implicit = .{ .name = cfg.name, .kind = kind, .enabled = enabled };
+            return enabled;
+        }
+        return false;
+    }
+
+    fn consumes(state: *TextSourceFilter, self: *const IndexManager, entry: *const IndexManager.TextIndex, key: []const u8) !bool {
+        if (entry.chunk_name) |artifact_name| {
+            return textArtifactSourceMatches(self, key, artifact_name);
+        }
+        for (entry.source_artifact_names) |artifact_name| {
+            if (try textArtifactSourceMatches(self, key, artifact_name)) return true;
+        }
+        if (entry.source_artifact_names.len > 0) return false;
+        if (visibleBaseDocumentRowKey(self, key)) return true;
+        if (!internal_keys.isInternalUserKey(key) and docstore_mod.KeyEncoder.parseEdgeKey(key) == null) return true;
+        if (internal_keys.isChunkArtifactRecordKey(key)) return state.acceptsImplicit(self, .chunk, key, null);
+        if (internal_keys.isDocumentUnitArtifactRecordKey(key)) return state.acceptsImplicit(self, .asset, key, null);
+        if (!internal_keys.isAssetArtifactKey(key) or !try state.acceptsImplicit(self, .asset, key, null)) return false;
+        // Extraction manifests are control records even when their units
+        // are searchable. A projection error must never admit the manifest.
+        const source = &state.implicit.?;
+        if (source.stores_units == null) source.stores_units = try self.assetStoresUnits(source.name);
+        return !source.stores_units.?;
+    }
+};
+
 fn textIndexShouldConsumeDoc(self: *const IndexManager, entry: *const IndexManager.TextIndex, key: []const u8) !bool {
-    if (entry.chunk_name) |artifact_name| {
-        return textArtifactSourceMatches(self, key, artifact_name);
-    }
-    for (entry.source_artifact_names) |artifact_name| {
-        if (textArtifactSourceMatches(self, key, artifact_name)) return true;
-    }
-    if (entry.source_artifact_names.len > 0) return false;
-    if (visibleBaseDocumentRowKey(self, key)) return true;
-    if (!internal_keys.isInternalUserKey(key) and docstore_mod.KeyEncoder.parseEdgeKey(key) == null) return true;
-    if (!internal_keys.isChunkArtifactRecordKey(key)) return false;
-    return try self.textIndexIsChunkBacked(self.alloc, entry.config.name);
+    var filter: TextSourceFilter = .{};
+    return filter.consumes(self, entry, key);
 }
 
 fn textIndexShouldRetireDeletedDoc(self: *const IndexManager, entry: *const IndexManager.TextIndex, key: []const u8) !bool {
     if (entry.isPrivacyProjection() and (internal_keys.isStoredDocumentRowKey(key) or
         (!internal_keys.isInternalUserKey(key) and docstore_mod.KeyEncoder.parseEdgeKey(key) == null))) return true;
     if (try textIndexShouldConsumeDoc(self, entry, key)) return true;
-    // A chunk artifact whose enrichment was deleted no longer routes into the
+    // An artifact whose enrichment was deleted no longer routes into the
     // default index, but members it published earlier may still be posted
     // there. Deleting its rows must also retire those postings; retiring an
     // absent member is a no-op.
     if (entry.chunk_name != null or entry.source_artifact_names.len > 0) return false;
-    if (!internal_keys.isChunkArtifactRecordKey(key)) return false;
-    const chunk_name = (try internal_keys.artifactNameView(key)) orelse return true;
-    return self.getEnrichment(.chunk, chunk_name) == null;
+    const kind: enrichment_catalog.EnrichmentType = if (internal_keys.isChunkArtifactRecordKey(key)) .chunk else if (internal_keys.isAssetArtifactKey(key) or internal_keys.isDocumentUnitArtifactRecordKey(key)) .asset else return false;
+    const name = (try internal_keys.artifactNameView(key)) orelse return true;
+    return self.getEnrichment(kind, name) == null;
 }
 
 fn visibleBaseDocumentRowKey(self: *const IndexManager, key: []const u8) bool {
@@ -38447,6 +38414,11 @@ fn parsePublicExecutionConfig(alloc: Allocator, execution_json: []const u8) !typ
     return .{
         .max_output_tokens_per_item = policy.max_output_tokens_per_item,
         .max_encoded_bytes_per_attachment = if (policy.max_encoded_bytes_per_attachment) |value| @as(u64, value) else null,
+        .ocr_reader_model = policy.ocr_reader_model,
+        .ocr_recovery_model = policy.ocr_recovery_model,
+        .ocr_detector_model = policy.ocr_detector_model,
+        .invocation_model = policy.invocation_model,
+        .model_generation = policy.model_generation,
         .max_ocr_recovery_regions = policy.max_ocr_recovery_regions,
         .batch_items = if (policy.batch_items) |value| std.math.cast(u32, value) orelse return error.InvalidEnrichmentConfig else null,
         .batch_bytes = if (policy.batch_bytes) |value| std.math.cast(u64, value) orelse return error.InvalidEnrichmentConfig else null,
@@ -39621,7 +39593,6 @@ fn appendGeneratedChunkRequest(
     index_name: []const u8,
     doc_key: []const u8,
     chunk_cfg: *const enrichment_catalog.EnrichmentConfig,
-    full_text_index: bool,
     persist_artifact: bool,
     independently_required: bool,
 ) !void {
@@ -39633,9 +39604,8 @@ fn appendGeneratedChunkRequest(
         if (!std.mem.eql(u8, request.artifact_name, chunk_cfg.name)) continue;
 
         // One producer request can feed every consumer of the same artifact.
-        // Merge the strongest delivery requirements so catalog iteration order
-        // cannot change persistence or default full-text behavior.
-        request.full_text_index = request.full_text_index or full_text_index or chunk_cfg.full_text_index;
+        // Only the producer selects implicit text indexes. Named consumers
+        // contribute their storage requirements after routing is resolved.
         request.persist_artifact = request.persist_artifact or persist_artifact;
         request.independently_required = request.independently_required or independently_required;
         return;
@@ -39652,7 +39622,7 @@ fn appendGeneratedChunkRequest(
         .chunk_size = chunk_cfg.chunk_size,
         .chunk_overlap = chunk_cfg.chunk_overlap,
         .chunker_json = chunk_cfg.chunker_json,
-        .full_text_index = full_text_index or chunk_cfg.full_text_index,
+        .full_text_index = chunk_cfg.full_text_index,
         .persist_artifact = persist_artifact,
         .independently_required = independently_required,
         .execution_json = chunk_cfg.execution_json,
@@ -44986,6 +44956,10 @@ test "multi-source consumers participate in generation routing and preserve sour
     }
     try std.testing.expect(text_request != null);
     try std.testing.expect(text_request.?.full_text_index);
+    // A named consumer requires text generation without opting into
+    // the default index owned by another chunker.
+    try std.testing.expectEqual(1, text_request.?.consumer_indexes.len);
+    try std.testing.expectEqualStrings("selected_text", text_request.?.consumer_indexes[0]);
     try std.testing.expect(!text_request.?.persist_artifact);
     try std.testing.expect(graph_request != null);
     try std.testing.expect(!graph_request.?.full_text_index);
@@ -45870,8 +45844,8 @@ test "unit grouping capability requires durable document extraction ancestry" {
         "page:000001",
     );
     defer alloc.free(unit_key);
-    try std.testing.expect(!textArtifactSourceMatches(&manager, unit_manifest_key, "document_units_v1"));
-    try std.testing.expect(textArtifactSourceMatches(&manager, unit_key, "document_units_v1"));
+    try std.testing.expect(!try textArtifactSourceMatches(&manager, unit_manifest_key, "document_units_v1"));
+    try std.testing.expect(try textArtifactSourceMatches(&manager, unit_key, "document_units_v1"));
 }
 
 test "index manager advertises typed tensor access paths for vector and graph indexes" {
@@ -52564,6 +52538,44 @@ test "dense HBC batchInsertWithMetadata works after text batch setup" {
     const entry = manager.denseIndex("dv_v1") orelse return error.IndexNotFound;
     try entry.index.batchInsertWithMetadata(dense_items.items);
     try std.testing.expectEqual(@as(u64, 16), entry.index.stats().active_count);
+}
+
+test "text backfill retains separate scan and document positions across page reuse" {
+    var keys = IndexManager.TextBackfillKeys{ .allocator = std.testing.allocator };
+    defer keys.deinit();
+    try std.testing.expect(keys.advance() == null);
+    var transient = "row".*;
+    try keys.remember(&transient, true);
+    @memset(&transient, 0);
+    try keys.remember("skipped", false);
+    const lower = keys.advance().?;
+    try std.testing.expectEqualStrings("row", keys.document.items);
+    try keys.remember("second-page", true);
+    try std.testing.expectEqualStrings("skipped", lower);
+    try std.testing.expectEqualStrings("second-page", keys.advance().?);
+    try keys.remember("third", false);
+    try std.testing.expectEqualStrings("third", keys.advance().?);
+    try std.testing.expect(keys.advance() == null);
+}
+
+test "text backfill can retry either cursor allocation failure without losing progress" {
+    for (0..2) |offset| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var keys = IndexManager.TextBackfillKeys{ .allocator = failing.allocator() };
+        defer keys.deinit();
+        try keys.remember("first", true);
+        failing.fail_index = failing.alloc_index + offset;
+        failing.resize_fail_index = failing.resize_index;
+        const large: *const [4096]u8 = &@splat('z');
+        try std.testing.expectError(error.OutOfMemory, keys.remember(large, true));
+        try std.testing.expectEqualStrings("first", keys.seen.items);
+        try std.testing.expectEqualStrings("first", keys.document.items);
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        try keys.remember(large, true);
+        try std.testing.expectEqualStrings(large, keys.advance().?);
+        try std.testing.expectEqualStrings(large, keys.document.items);
+    }
 }
 
 test "text merge task carries concurrent deletes into publication" {

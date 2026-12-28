@@ -373,6 +373,7 @@ pub const TableApi = struct {
     pub const ExecuteIndexMaintenanceError = error{ Canceled, DeadlineExceeded, NotLeader, Conflict, Backpressured, InvalidIndexMaintenance, NotFound, MethodNotAllowed, Unavailable, InternalFailure };
 
     pub const ExecutePutArtifactEnrichmentError = error{
+        ArtifactProjectionPending,
         ArtifactAlreadyExists,
         DependencyConflict,
         Canceled,
@@ -397,6 +398,7 @@ pub const TableApi = struct {
     };
 
     pub const ExecuteDeleteArtifactEnrichmentError = error{
+        ArtifactProjectionPending,
         Canceled,
         DeadlineExceeded,
         NotLeader,
@@ -445,6 +447,7 @@ pub const TableApi = struct {
         DeadlineExceeded,
         NotFound,
         MethodNotAllowed,
+        ArtifactPublicationPending,
         DocIdentityUnavailable,
         InternalFailure,
         InferenceUnavailable,
@@ -456,6 +459,7 @@ pub const TableApi = struct {
         NotFound,
         MethodNotAllowed,
         InvalidRequest,
+        ArtifactPublicationPending,
         DocIdentityUnavailable,
         InternalFailure,
     };
@@ -2684,6 +2688,14 @@ pub fn handleTableGraphMetricAction(
     return .{ .status = 200, .body = response_body, .json = true };
 }
 
+pub fn artifactProjectionPendingResponse(alloc: std.mem.Allocator) !OwnedResponse {
+    return .{
+        .status = 503,
+        .retry_after_seconds = 1,
+        .body = try alloc.dupe(u8, "artifact catalog updated but local projection pending"),
+    };
+}
+
 pub fn handlePutArtifactEnrichment(
     alloc: std.mem.Allocator,
     table_name: []const u8,
@@ -2692,6 +2704,7 @@ pub fn handlePutArtifactEnrichment(
     api: TableApi,
 ) !OwnedResponse {
     api.executePutArtifactEnrichment(alloc, table_name, artifact_name, body) catch |err| switch (err) {
+        error.ArtifactProjectionPending => return artifactProjectionPendingResponse(alloc),
         error.Canceled, error.DeadlineExceeded => return err,
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "not found") },
@@ -2736,6 +2749,7 @@ pub fn handleDeleteArtifactEnrichment(
     api: TableApi,
 ) !OwnedResponse {
     api.executeDeleteArtifactEnrichment(alloc, table_name, artifact_name) catch |err| switch (err) {
+        error.ArtifactProjectionPending => return artifactProjectionPendingResponse(alloc),
         error.Canceled, error.DeadlineExceeded => return err,
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "not found") },
@@ -3053,6 +3067,7 @@ pub fn handleReprocessDocumentArtifact(
         error.Canceled, error.DeadlineExceeded => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "not found") },
         error.MethodNotAllowed => return .{ .status = 405, .body = try alloc.dupe(u8, "method not allowed") },
+        error.ArtifactPublicationPending => return .{ .status = 503, .body = try alloc.dupe(u8, "artifact publication pending") },
         error.DocIdentityUnavailable => return .{ .status = 503, .body = try alloc.dupe(u8, "doc identity unavailable") },
         error.InferenceUnavailable => return .{ .status = 503, .body = try alloc.dupe(u8, "{\"error\":\"artifact_inference_unavailable\",\"message\":\"Artifact inference is temporarily unavailable\",\"retryable\":true}") },
         error.InternalFailure => return .{ .status = 500, .body = try alloc.dupe(u8, "artifact reprocess failed") },
@@ -3127,6 +3142,7 @@ pub fn handleReprocessDocumentArtifactRange(
 
     if (parsed.value.reasons.len != 0 and parsed.value.selection != .needs_review) return .{ .status = 400, .body = try alloc.dupe(u8, "reasons require needs_review") };
     if (parsed.value.dry_run and parsed.value.selection != .needs_review) return .{ .status = 400, .body = try alloc.dupe(u8, "dry_run requires needs_review") };
+    if (parsed.value.selection == .previous_model) return .{ .status = 400, .body = try alloc.dupe(u8, "previous_model requires a model replacement") };
     if (parsed.value.selection == .preview_review) return .{ .status = 400, .body = try alloc.dupe(u8, "use dry_run with needs_review") };
     if (parsed.value.exact_key.value) |key| {
         if (key.len == 0 or parsed.value.from_key.len != 0 or parsed.value.to_key.len != 0 or parsed.value.shard_cursors.len != 0)
@@ -3146,6 +3162,7 @@ pub fn handleReprocessDocumentArtifactRange(
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "not found") },
         error.MethodNotAllowed => return .{ .status = 405, .body = try alloc.dupe(u8, "method not allowed") },
         error.InvalidRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "invalid request") },
+        error.ArtifactPublicationPending => return .{ .status = 503, .body = try alloc.dupe(u8, "artifact publication pending") },
         error.DocIdentityUnavailable => return .{ .status = 503, .body = try alloc.dupe(u8, "doc identity unavailable") },
         error.InternalFailure => return .{ .status = 500, .body = try alloc.dupe(u8, "artifact reprocess failed") },
     };
@@ -6794,6 +6811,7 @@ test "public document artifact reprocess handler returns accepted" {
             artifact_name: []const u8,
             _: operation.RequestContext,
         ) TableApi.ExecuteReprocessDocumentArtifactError!db_mod.types.DocumentArtifactReprocessAcceptance {
+            if (std.mem.eql(u8, doc_key, "doc:moved")) return error.ArtifactPublicationPending;
             if (!std.mem.eql(u8, table_name, "docs")) return error.InternalFailure;
             if (std.mem.eql(u8, doc_key, "doc:retry")) return error.InferenceUnavailable;
             if (!std.mem.eql(u8, doc_key, "doc:a")) return error.InternalFailure;
@@ -6801,6 +6819,11 @@ test "public document artifact reprocess handler returns accepted" {
             return .{ .handled = true, .accepted_sequence = 41 };
         }
     };
+
+    var moved = try handleReprocessDocumentArtifact(std.testing.allocator, "docs", "doc:moved", "document_units_v1", Backend.iface());
+    defer moved.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 503), moved.status);
+    try std.testing.expectEqualStrings("artifact publication pending", moved.body);
 
     var resp = try handleReprocessDocumentArtifact(
         std.testing.allocator,
@@ -6852,6 +6875,7 @@ test "public document artifact range reprocess handler returns bounded summary" 
             req: db_mod.types.DocumentArtifactTableReprocessRequest,
             _: operation.RequestContext,
         ) TableApi.ExecuteReprocessDocumentArtifactRangeError!db_mod.types.DocumentArtifactTableReprocessResult {
+            if (std.mem.eql(u8, table_name, "moving")) return error.ArtifactPublicationPending;
             if (!std.mem.eql(u8, table_name, "docs")) return error.InternalFailure;
             if (!std.mem.eql(u8, artifact_name, "document_units_v1")) return error.InternalFailure;
             if (req.selection != expected_selection) return error.InternalFailure;
@@ -6896,6 +6920,11 @@ test "public document artifact range reprocess handler returns bounded summary" 
             };
         }
     };
+
+    var moved = try handleReprocessDocumentArtifactRange(std.testing.allocator, "moving", "document_units_v1", "{}", Backend.iface());
+    defer moved.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 503), moved.status);
+    try std.testing.expectEqualStrings("artifact publication pending", moved.body);
 
     var resp = try handleReprocessDocumentArtifactRange(
         std.testing.allocator,
@@ -6952,6 +6981,22 @@ test "public document artifact range reprocess handler returns bounded summary" 
     try std.testing.expectEqual(@as(usize, 1), parsed.value.shard_cursors[0].reprocessed);
     try std.testing.expectEqual(@as(usize, 1), parsed.value.shard_cursors[0].failed);
     try std.testing.expectEqual(@as(u32, 10), parsed.value.shard_cursors[0].limit);
+
+    // Controllers hand the full array back, including the previous
+    // page's counters. Short cursors remain accepted below.
+    const page = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, resp.body, .{});
+    defer page.deinit();
+    const resume_body = try std.json.Stringify.valueAlloc(std.testing.allocator, .{
+        .selection = "incomplete",
+        .from_key = "doc:a",
+        .limit = 10,
+        .shard_cursors = page.value.object.get("shard_cursors").?,
+    }, .{});
+    defer std.testing.allocator.free(resume_body);
+    var continued = try handleReprocessDocumentArtifactRange(std.testing.allocator, "docs", "document_units_v1", resume_body, Backend.iface());
+    defer continued.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 202), continued.status);
+    try std.testing.expectEqualStrings(resp.body, continued.body);
     Backend.expected_selection = .preview_review;
     var preview = try handleReprocessDocumentArtifactRange(std.testing.allocator, "docs", "document_units_v1", "{\"selection\":\"needs_review\",\"dry_run\":true,\"reasons\":[\"footer_only\"]}", Backend.iface());
     defer preview.deinit(std.testing.allocator);

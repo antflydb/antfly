@@ -359,6 +359,8 @@ pub const MetadataServer = struct {
             owned_public_write_source = public_write_source;
 
             var api_server_cfg = cfg.api_server_cfg;
+            if (api_server_cfg.artifact_reprocess_job_directory == null and api_server_cfg.deployment_mode == .distributed and replica_root_dir.len != 0)
+                api_server_cfg.artifact_reprocess_job_directory = .{ .root = replica_root_dir, .issuer = .metadata };
             api_server_cfg.session_maintenance_local_only = true;
             api_server_cfg.session_store_path_only = true;
             // Graph request IDs need one durable authority across issuers. The

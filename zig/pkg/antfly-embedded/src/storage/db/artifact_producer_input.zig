@@ -39,12 +39,19 @@ pub fn authorizeTemplate(alloc: std.mem.Allocator, txn: anytype, request: reques
 }
 
 fn bindTemplate(alloc: std.mem.Allocator, txn: anytype, request: requests.GeneratedEnrichmentRequest, plan: *const @import("catalog/index_manager.zig").IndexManager.WritePlanSnapshot, authority: publication.Authority) !TemplateAuthority {
-    const owner = (try @import("../source_authority.zig").load(txn)) orelse return error.ArtifactCatalogDrift;
-    if (!std.mem.eql(u8, &owner.namespace, &authority.namespace)) return error.ArtifactCatalogDrift;
     const completion = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
     const requirement = try completion.providerFor(request);
     const ordinal = requirement.template orelse return error.ArtifactCatalogDrift;
     if (ordinal >= plan.generated_templates.len or !sameDefinition(request, plan.generated_templates[ordinal])) return error.EnrichmentSourceChanged;
+    const protocol = try authorizeTemplateCatalog(alloc, txn, plan, authority);
+    return .{ .authority = authority, .effect_protocol = protocol, .requirement = requirement };
+}
+
+/// Verify the catalog once for a pinned plan and read transaction. Callers
+/// must resolve every producer against this same plan's completion index.
+pub fn authorizeTemplateCatalog(alloc: std.mem.Allocator, txn: anytype, plan: *const @import("catalog/index_manager.zig").IndexManager.WritePlanSnapshot, authority: publication.Authority) !u16 {
+    const owner = (try @import("../source_authority.zig").load(txn)) orelse return error.ArtifactCatalogDrift;
+    if (!std.mem.eql(u8, &owner.namespace, &authority.namespace)) return error.ArtifactCatalogDrift;
     var ordered = (try inventory.load(alloc, txn)) orelse return error.ArtifactCatalogDrift;
     defer ordered.deinit();
     const binding = ordered.value.command.binding;
@@ -57,7 +64,7 @@ fn bindTemplate(alloc: std.mem.Allocator, txn: anytype, request: requests.Genera
     // Preserve pending debt until an ordered protocol upgrade; this is not
     // evidence of catalog corruption and never authorizes legacy outputs.
     if (!binding.supportsProducerWitnesses()) return error.OnlineMergeArtifactTailsUnsupported;
-    return .{ .authority = authority, .effect_protocol = binding.effect_protocol, .requirement = requirement };
+    return binding.effect_protocol;
 }
 
 /// Shared authorization for document-wide provider execution and completion.
@@ -200,7 +207,7 @@ pub fn sameDefinition(a: requests.GeneratedEnrichmentRequest, b: requests.Genera
 }
 
 fn definitionField(comptime name: []const u8) bool {
-    return !std.mem.eql(u8, name, "execution_json") and !std.mem.eql(u8, name, "expected_vector_digest") and !std.mem.eql(u8, name, "expected_source_hash") and !std.mem.eql(u8, name, "doc_key") and !std.mem.eql(u8, name, "sequence") and !std.mem.eql(u8, name, "reprocess_generation") and !std.mem.eql(u8, name, "consumer_indexes");
+    return !std.mem.eql(u8, name, "execution_json") and !std.mem.eql(u8, name, "expected_vector_digest") and !std.mem.eql(u8, name, "expected_source_hash") and !std.mem.eql(u8, name, "doc_key") and !std.mem.eql(u8, name, "sequence") and !std.mem.eql(u8, name, "reprocess_generation") and !std.mem.eql(u8, name, "model_replay_target") and !std.mem.eql(u8, name, "consumer_indexes");
 }
 
 /// Stable identity for exactly the fields used by sameDefinition. Framed
@@ -322,6 +329,7 @@ test "ordered artifact inventory producer template binds every inference field" 
     request.doc_key = "doc";
     request.sequence = 90;
     request.reprocess_generation = 3;
+    request.model_replay_target = &@as(@import("types.zig").ModelRotation.InvocationTarget, .{ .digest = @splat(7), .generation = 6, .epoch = 5 });
     try std.testing.expect(sameDefinition(template, request));
     try std.testing.expectEqualSlices(u8, &definitionDigest(template), &definitionDigest(request));
     request.source_template = "{{other}}";

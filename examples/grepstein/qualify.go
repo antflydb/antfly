@@ -158,6 +158,9 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 
 // A private work list is advisory. It is never a qualification receipt.
 type literalIssue struct {
+	SolidPanel   bool   `json:"solid_panel,omitempty"`
+	V1Labels     string `json:"v1_contact_labels,omitempty"`
+	V2Labels     string `json:"v2_contact_labels,omitempty"`
 	Interruption string `json:"recovery_interruption,omitempty"`
 	ID           string `json:"id"`
 	Page         int    `json:"original_page,omitempty"`
@@ -166,37 +169,43 @@ type literalIssue struct {
 }
 
 type extractionQualification struct {
-	ReviewIssues       int                `json:"review_issues,omitempty"`
-	Baseline           string             `json:"baseline_units,omitempty"`
-	SecondaryCompared  int                `json:"v2_compared_pages,omitempty"`
-	Compared           int                `json:"compared_pages,omitempty"`
-	VerifiedPages      int                `json:"verified_literal_pages,omitempty"`
-	BaselineFailures   int                `json:"baseline_failed_pages,omitempty"`
-	RetainedFailures   int                `json:"still_failed_pages,omitempty"`
-	CaptionedPages     int                `json:"captioned_pages,omitempty"`
-	AbstainedPages     int                `json:"abstained_pages,omitempty"`
-	SkippedPages       int                `json:"skipped_pages,omitempty"`
-	Quality            pageQualitySummary `json:"page_quality"`
-	ReviewRecords      int                `json:"needs_review_records"`
-	UnknownRecords     int                `json:"unknown_quality_records"`
-	PendingRecords     int                `json:"pending_records"`
-	UnitsArtifact      string             `json:"units_artifact"`
-	PublicationSHA256  string             `json:"publication_sha256"`
-	Profile            string             `json:"profile"`
-	At                 string             `json:"at"`
-	Complete           bool               `json:"complete"`
-	Records            int                `json:"records"`
-	Pages              int                `json:"pages"`
-	Units              int                `json:"units"`
-	AudioRecords       int                `json:"audio_records"`
-	ImageRecords       int                `json:"image_records"`
-	GroundedBlocks     int                `json:"grounded_blocks"`
-	TranscriptSegments int                `json:"transcript_segments"`
-	OCRAttempted       int                `json:"ocr_attempted"`
-	OCRFailed          int                `json:"ocr_failed"`
-	IncompleteUnits    int                `json:"incomplete_units"`
-	Concurrency        int                `json:"concurrency"`
-	Seconds            float64            `json:"seconds"`
+	Unverified          int                `json:"unverified_records,omitempty"`
+	RedactedPages       int                `json:"reviewer_redacted_pages,omitempty"`
+	ObscuredPages       int                `json:"reviewer_obscured_pages,omitempty"`
+	RepairedFailures    int                `json:"reviewer_transcribed_failures,omitempty"`
+	SolidPanelFailures  int                `json:"failed_solid_panel_candidates,omitempty"`
+	PendingVerification int                `json:"pending_literal_verification_pages,omitempty"`
+	ReviewIssues        int                `json:"review_issues,omitempty"`
+	Baseline            string             `json:"baseline_units,omitempty"`
+	SecondaryCompared   int                `json:"v2_compared_pages,omitempty"`
+	Compared            int                `json:"compared_pages,omitempty"`
+	VerifiedPages       int                `json:"verified_literal_pages,omitempty"`
+	BaselineFailures    int                `json:"baseline_failed_pages,omitempty"`
+	RetainedFailures    int                `json:"still_failed_pages,omitempty"`
+	CaptionedPages      int                `json:"captioned_pages,omitempty"`
+	AbstainedPages      int                `json:"abstained_pages,omitempty"`
+	SkippedPages        int                `json:"skipped_pages,omitempty"`
+	Quality             pageQualitySummary `json:"page_quality"`
+	ReviewRecords       int                `json:"needs_review_records"`
+	UnknownRecords      int                `json:"unknown_quality_records"`
+	PendingRecords      int                `json:"pending_records"`
+	UnitsArtifact       string             `json:"units_artifact"`
+	PublicationSHA256   string             `json:"publication_sha256"`
+	Profile             string             `json:"profile"`
+	At                  string             `json:"at"`
+	Complete            bool               `json:"complete"`
+	Records             int                `json:"records"`
+	Pages               int                `json:"pages"`
+	Units               int                `json:"units"`
+	AudioRecords        int                `json:"audio_records"`
+	ImageRecords        int                `json:"image_records"`
+	GroundedBlocks      int                `json:"grounded_blocks"`
+	TranscriptSegments  int                `json:"transcript_segments"`
+	OCRAttempted        int                `json:"ocr_attempted"`
+	OCRFailed           int                `json:"ocr_failed"`
+	IncompleteUnits     int                `json:"incomplete_units"`
+	Concurrency         int                `json:"concurrency"`
+	Seconds             float64            `json:"seconds"`
 }
 
 // Index readiness and successful document extraction are separate milestones.
@@ -336,7 +345,7 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 	// establish that the extraction-unit index has published its new revision.
 	if checkIndexes {
 		for index, artifact := range map[string]string{pipeline.text: pipeline.chunks, pipeline.pages: pipeline.units} {
-			raw, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/indexes/"+index, nil)
+			raw, err := qualificationGet(ctx, client, tableURL+"/indexes/"+index)
 			if err != nil {
 				return q, err
 			}
@@ -394,6 +403,8 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 					// A changed window invalidates every observation made in it.
 					// Never include provider errors or unbound transcript text.
 					window = []literalIssue{{ID: record.ID, Reason: "unverified_record"}}
+					result = extractionQualification{}
+					q.Unverified++
 					err = nil
 				}
 				for _, issue := range window {
@@ -407,6 +418,11 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 			q.Compared += result.Compared
 			q.SecondaryCompared += result.SecondaryCompared
 			q.VerifiedPages += result.VerifiedPages
+			q.RedactedPages += result.RedactedPages
+			q.ObscuredPages += result.ObscuredPages
+			q.RepairedFailures += result.RepairedFailures
+			q.SolidPanelFailures += result.SolidPanelFailures
+			q.PendingVerification += result.PendingVerification
 			q.BaselineFailures += result.BaselineFailures
 			q.RetainedFailures += result.RetainedFailures
 			q.Records += result.Records
@@ -504,7 +520,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	if unitsArtifact == correctedUnits {
 		sourceURL += ",metadata.page_start,metadata.page_end"
 	}
-	current, err := corpusRequestWithContext(ctx, client, "GET", sourceURL, nil)
+	current, err := qualificationGet(ctx, client, sourceURL)
 	if err != nil {
 		return q, fmt.Errorf("%s: %w", record.ID, err)
 	}
@@ -518,7 +534,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	if !validWindow(doc) || doc["url"] != source || doc["version"] != version {
 		return q, fmt.Errorf("%s: current source differs from the sealed publication", record.ID)
 	}
-	raw, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+unitsArtifact+"?detail=raw", nil)
+	raw, err := qualificationGet(ctx, client, tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+unitsArtifact+"?detail=raw")
 	if err != nil {
 		return q, fmt.Errorf("%s: %w", record.ID, err)
 	}
@@ -585,7 +601,12 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 		return q, fmt.Errorf("%s: extraction completion coverage is unknown or invalid", record.ID)
 	}
 	q.IncompleteUnits += *coverage.Incomplete
-	if *coverage.Failed != 0 && !available {
+	// A private v3 work list can show failed pages and their siblings
+	// together. Validate the same terminal, exhaustive failure inventory
+	// as partial coverage, but never issue a receipt or allow verification
+	// of a failed reading.
+	diagnostic := issues != nil && unitsArtifact == correctedUnits && profile.Evidence == pdfPageEvidence
+	if *coverage.Failed != 0 && !available && !diagnostic {
 		var hint string
 		for _, failure := range coverage.Failures {
 			if hint = failure.guidance(); hint != "" {
@@ -594,7 +615,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 		}
 		return q, fmt.Errorf("%s: generation %d has %d OCR failures%s", record.ID, artifact.Generation, *coverage.Failed, hint)
 	}
-	if *coverage.Incomplete != 0 && !available {
+	if *coverage.Incomplete != 0 && !available && !diagnostic {
 		return q, fmt.Errorf("%s: %d extraction units remain incomplete", record.ID, *coverage.Incomplete)
 	}
 	if artifact.Route != profile.Route || artifact.Merge != "converged" || artifact.LastError != "" {
@@ -606,7 +627,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	}
 	if unitsArtifact != corpusUnits {
 		record.unitsArtifact = unitsArtifact
-		if err = validatePDFCoverage(raw, record, available, &failedPages); err != nil {
+		if err = validatePDFCoverage(raw, record, available || diagnostic, &failedPages); err != nil {
 			return q, err
 		}
 	}
@@ -614,20 +635,30 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	if profile.Evidence == groundedImageEvidence && (*artifact.Units != 1 || *coverage.Attempted != 1) {
 		return q, fmt.Errorf("%s: image requires exactly one completed native reader unit", record.ID)
 	}
-	var visit func(int, string) error
+	var visit literalVisitor
 	var comparisons comparisonSet
+	var panelFailures, pendingVerification int
 	if baseline != "" || unitsArtifact == correctedUnits {
-		comparisons, err = loadComparisons(ctx, ctx, client, tableURL, record, profile, baseline, raw)
+		var report *failureReport
+		if diagnostic {
+			report = &failureReport{pages: failedPages, add: func(n int, reason string, solidPanel bool) {
+				if solidPanel {
+					panelFailures++
+				}
+				*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason, SolidPanel: solidPanel})
+			}}
+		}
+		comparisons, err = loadComparisons(ctx, ctx, client, tableURL, record, profile, baseline, raw, report)
 		if err != nil {
 			return q, err
 		}
 		reference := comparisons.primary
 		if comparisons.secondary == nil {
-			visit = reference.compare
+			visit = func(n int, text string, _ bool) error { return reference.compare(n, text) }
 			if issues != nil {
-				visit = func(n int, text string) error {
+				visit = func(n int, text string, _ bool) error {
 					if err := reference.compare(n, text); err != nil {
-						*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: "literal_regression"})
+						*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: comparisonReason(err)})
 					}
 					return nil
 				}
@@ -647,10 +678,19 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 		check := review
 		review = func(n int, text, reason string, proof reviewProof) error {
 			if check == nil || check(n, text, reason, proof) != nil {
-				if proof.Change != "" && reason != proof.Change {
-					*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: proof.Change})
+				pendingVerification++
+				issue := literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason}
+				if proof.Change != "" {
+					issue.V1Labels = comparisons.primary.contactHint(n, text)
+					issue.V2Labels = comparisons.secondary.contactHint(n, text)
+					if reason != proof.Change {
+						issue.Reason = proof.Change
+						*issues = append(*issues, issue)
+						issue = literalIssue{ID: record.ID, Page: issue.Page, Generation: artifact.Generation, Reason: reason}
+					}
 				}
-				*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason, Interruption: proof.Interruption})
+				issue.Interruption = proof.Interruption
+				*issues = append(*issues, issue)
 			}
 			return nil
 		}
@@ -670,7 +710,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	}
 	// The unit cursor is retained, but it must also describe the current
 	// artifact generation rather than an accepted predecessor.
-	latest, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+unitsArtifact+"?detail=raw", nil)
+	latest, err := qualificationGet(ctx, client, tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+unitsArtifact+"?detail=raw")
 	if err != nil {
 		return q, err
 	}
@@ -692,7 +732,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	if after.Units == nil || *after.Units != *artifact.Units || after.Manifest != artifact.Manifest || after.Generation != artifact.Generation || after.Source != source || after.Merge != "converged" || after.LastError != "" {
 		return q, fmt.Errorf("%s: native extraction changed during qualification", record.ID)
 	}
-	current, err = corpusRequestWithContext(ctx, client, "GET", sourceURL, nil)
+	current, err = qualificationGet(ctx, client, sourceURL)
 	if err != nil {
 		return q, err
 	}
@@ -727,6 +767,8 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 		return q, err
 	}
 	q.VerifiedPages = receipts.pages
+	q.PendingVerification, q.SolidPanelFailures = pendingVerification, panelFailures
+	q.RedactedPages, q.ObscuredPages, q.RepairedFailures = receipts.redacted, receipts.obscured, receipts.corrected
 	q.Records++
 	q.Units = *artifact.Units
 	return q, nil

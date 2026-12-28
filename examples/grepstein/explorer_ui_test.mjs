@@ -165,7 +165,7 @@ test("PDF quality is conservative, filters records and opens only the cited page
 });
 
 test("review controls bind a decision to its source and never send a reviewer identity", async () => {
-  let displaced = false;
+  let displaced = false, failed = false;
   const record = hit("Source", [{page_number:2}], {page_start:5});
   record._source.version = "fixture:1";
   const f = fixture(async (url, options) => {
@@ -175,12 +175,21 @@ test("review controls bind a decision to its source and never send a reviewer id
     assert.ok(!url.includes("secret"));
     assert.ok(url.includes("page=6"));
     assert.equal(options.headers["X-Grepstein-Reviewer"], "secret");
+    if (url.includes("&pipeline=v3_preserved") && failed === "target") return reply({version:"fixture:1",row_version:"49",
+      repair_required:{generation:"7",failed_pages:[6],text:"Footer",binding:{generation:"7",original_page:6,reason:"failed_ocr"}},
+      comparison:{v1:"Footer",v2:"Earlier"},decision:{event:""}});
+    if (url.includes("&pipeline=v3_preserved") && failed) return reply({version:"fixture:1",
+      repair_required:{generation:"7",failed_pages:[7, 10],text:"Sibling reading",review_evidence:{candidates:[{text:"<script>unverified",box:[0,0,120,30]}]}},
+      comparison:{v1:"Original",v2:"Earlier reading"}});
     if (url.includes("&pipeline=v3_preserved") && displaced) return reply({version:"fixture:1", row_version:"48", text:"New text", correction_displaced:true,
       comparison:{v1:"First",v2:"Second"}, verification:{generation:"6"},decision:{action:"correct",event:"previous",transcript:"Prior <script> edit"}});
-    if (url.includes("&pipeline=v3_preserved")) return reply({version:"fixture:1", row_version:"47", text:"Footer",
+    if (options.body && JSON.parse(options.body).action === "advise") {
+      return reply({model:"advisor",advice:"<script>Check the label",verification:{manifest_sha256:"abc",text_sha256:"xyz"}});
+    }
+    if (url.includes("&pipeline=v3_preserved")) return reply({version:"fixture:1", row_version:"47", text:"Footer", advisor_model:"advisor",
       differences:{v2:{changes:[{location:"Table 1 row 2 column 3",before:"<script>",after:null}],truncated:true}},
       comparison:{v1:"Original text",v2:"Second reading",retained_literal:{candidate_text:"Displaced text"},
-        review_evidence:{width:100,height:220,candidates:[{text:"<script>suggestion",box:[10,20,50,60],detail:{rotation_ccw:90,code128:"123",corroborated:false}}]}}, verification:{generation:"5",change:"secondary_literal_regression"},decision:{event:"previous"}});
+        review_evidence:{width:100,height:220,candidates:[{text:"<script>suggestion",box:[10,20,50,60],detail:{rotation_ccw:90,code128:"123",corroborated:false}}]}}, verification:{generation:"5",manifest_sha256:"abc",text_sha256:"xyz",change:"secondary_literal_regression"},decision:{event:"previous"}});
     if (url.includes("&pipeline=v3")) return reply({version:"fixture:1", row_version:"42", text:"Whole <script> page",
       verification:{generation:"9007199254740993",reason:"partial_review"}, decision:{event:""}});
     return reply({version:"fixture:1", row_version:"42", decision:{event:"prior", action:"publish"}});
@@ -204,6 +213,13 @@ test("review controls bind a decision to its source and never send a reviewer id
   await reviewButton("Review full v3_preserved transcript").onclick();
   assert.ok(reviewButton("Original text"));
   assert.ok(reviewButton("Second reading"));
+  const compare = reviewButton("Compare three transcripts with advisor");
+  await compare.onclick();
+  const advisory = JSON.parse(f.calls.at(-1).options.body);
+  assert.equal(advisory.action, "advise");
+  assert.equal(advisory.advisor, "advisor");
+  assert.equal(advisory.transcript, undefined);
+  assert.ok(reviewButton("Unverified AI checklist · advisor\n<script>Check the label"));
   assert.ok(descendants(panel).some(el => el.textContent?.includes('Table 1 row 2 column 3   "<script>" → (absent)') && el.textContent.includes("Partial comparison")));
   assert.ok(reviewButton("Displaced text"));
   assert.ok(reviewButton("<script>suggestion"));
@@ -231,7 +247,7 @@ test("review controls bind a decision to its source and never send a reviewer id
   f.context.confirm = () => true;
   await reviewButton("Publish corrected transcript").onclick();
   assert.deepEqual(JSON.parse(f.calls.at(-1).options.body), {action:"correct",transcript:field.value,version:"fixture:1",row_version:"47",
-    previous:"previous",verification:{generation:"5",change:"secondary_literal_regression"}});
+    previous:"previous",verification:{generation:"5",manifest_sha256:"abc",text_sha256:"xyz",change:"secondary_literal_regression"}});
   displaced = true;
   token.value = "secret";
   await reviewButton("Review full v3_preserved transcript").onclick();
@@ -245,6 +261,30 @@ test("review controls bind a decision to its source and never send a reviewer id
   assert.deepEqual(JSON.parse(f.calls.at(-1).options.body), {action:"verify",acknowledge_displaced:true,version:"fixture:1",
     row_version:"48",previous:"previous",verification:{generation:"6"}});
   assert.equal(token.value, "");
+  token.value = "secret";
+  failed = true;
+  await reviewButton("Review full v3_preserved transcript").onclick();
+  assert.ok(reviewButton("Sibling reading"));
+  assert.ok(reviewButton("<script>unverified"));
+  assert.ok(reviewButton("Original"));
+  assert.ok(reviewButton("Earlier reading"));
+  assert.ok(reviewButton("Read only. Repair OCR on original pages 7, 10 and reload before correcting or verifying this record."));
+  assert.equal(reviewButton("Publish corrected transcript"), undefined);
+  assert.equal(reviewButton("I verified the entire transcript"), undefined);
+  failed = "target";
+  await reviewButton("Review full v3_preserved transcript").onclick();
+  assert.equal(reviewButton("I verified the entire transcript"), undefined);
+  const retain = reviewButton("Keep visible text · obscured");
+  const repair = descendants(panel).find(el => el.tagName === "textarea" && el.value === "Footer");
+  repair.value = "Edited";
+  repair.oninput();
+  assert.equal(retain.disabled, true);
+  repair.value = "Footer";
+  repair.oninput();
+  assert.equal(retain.disabled, false);
+  await retain.onclick();
+  assert.deepEqual(JSON.parse(f.calls.at(-1).options.body),{action:"correct",disposition:"obscured",transcript:"Footer",
+    version:"fixture:1",row_version:"49",previous:"",verification:{generation:"7",original_page:6,reason:"failed_ocr"}});
   token.value = "secret";
   const fragments = [{text:"serial",bbox:[0,0,1,1]}];
   descendants(panel).find(x => x.tagName === "textarea").value = JSON.stringify(fragments);

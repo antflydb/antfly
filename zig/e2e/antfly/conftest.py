@@ -1808,11 +1808,16 @@ class PdfOcrE2EServer:
         self.recovery_model: str | None = None
         self.truncate_reads = False
         self.read_failures: list[tuple[int, dict] | None] = []
+        self.reader_release = threading.Event()
+        self.generator_release = threading.Event()
+        self.reader_release.set()
+        self.generator_release.set()
         self.generator_model: str | None = None
         self.generator_calls = []
         self.generator_text = "FOOTER"
         self.generator_finish_reason = "stop"
         self.whole_page_text: str | None = None
+        self.reported_reader_model: str | None = None
         self.recovery_crop_text: str | None = None
         self.truncating_widths: set[int] = set()
         self._requests: list[dict[str, Any]] = []
@@ -1899,6 +1904,20 @@ class PdfOcrE2EServer:
                 self.end_headers()
                 self.wfile.write(pdf)
 
+            def _send_generation(self, reply: bytes) -> None:
+                if not outer.generator_release.wait(60):
+                    self.send_error(504)
+                    return
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(reply)))
+                    self.end_headers()
+                    self.wfile.write(reply)
+                except (BrokenPipeError, ConnectionResetError):
+                    # A crash or model change can close a blocked request.
+                    return
+
             def do_POST(self) -> None:
                 if self.path == "/v1/chat/completions":
                     payload = json.loads(
@@ -1919,11 +1938,7 @@ class PdfOcrE2EServer:
                             ]
                         }
                     ).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._send_generation(body)
                     return
                 if self.path == f"{INFERENCE_PUBLIC_API_ROOT}/generate/batch":
                     payload = json.loads(
@@ -1955,11 +1970,7 @@ class PdfOcrE2EServer:
                             }
                         )
                     reply = json.dumps({"data": results}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(reply)))
-                    self.end_headers()
-                    self.wfile.write(reply)
+                    self._send_generation(reply)
                     return
                 if self.path != f"{INFERENCE_PUBLIC_API_ROOT}/read":
                     self.send_error(404)
@@ -2084,6 +2095,9 @@ class PdfOcrE2EServer:
                     failure = (
                         outer.read_failures.pop(0) if outer.read_failures else None
                     )
+                if not outer.reader_release.wait(60):
+                    self.send_error(504)
+                    return
                 if failure is not None:
                     code, envelope = failure
                     raw = json.dumps(envelope).encode()
@@ -2108,7 +2122,8 @@ class PdfOcrE2EServer:
                         "object": "list",
                         "data": data,
                         **document,
-                        "model": payload.get("model", "e2e-reader"),
+                        "model": outer.reported_reader_model
+                        or payload.get("model", "e2e-reader"),
                         "usage": {
                             "prompt_tokens": 1,
                             "completion_tokens": max(1, len(data)),
@@ -2152,6 +2167,8 @@ class PdfOcrE2EServer:
             }
 
     def stop(self) -> None:
+        self.reader_release.set()
+        self.generator_release.set()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=5)
@@ -3334,6 +3351,10 @@ def stateful_api(request: pytest.FixtureRequest):
             if not response.content:
                 return {}
             return response.json()
+
+        @property
+        def uses_stateful_raft(self) -> bool:
+            return isinstance(self._server, StatefulAntflyServer)
 
         @property
         def supports_restart(self) -> bool:
