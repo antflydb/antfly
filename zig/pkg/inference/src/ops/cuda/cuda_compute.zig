@@ -32890,7 +32890,12 @@ fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) an
     const gates = tensorFromCt(request.gates).buffer;
     const gate_bytes = width * rank * 2;
     const half = rows * width * 4;
-    for (0..2) |index| {
+    if (rows == 1) {
+        // One row's gain and forget gates are one projection's halves, and
+        // the call keeps each gate's schedule (`width`), so the bits match
+        // the two projections a several-row step makes.
+        try rowConsistentBf16Matmul(self, blas, gate_values, rank_rows, gates, workspace, rows, rank, 2 * width, true, width);
+    } else for (0..2) |index| {
         try rowConsistentBf16Matmul(self, blas, try gate_values.borrowRange(index * half, half), rank_rows, try gates.borrowRange(index * gate_bytes, gate_bytes), workspace, rows, rank, width, true, width);
     }
     try self.residual_mix.blend(&self.ctx, shape, destination, message, try gate_values.borrowRange(0, half), try gate_values.borrowRange(half, half), tensorFromCt(request.gamma).buffer, request.epsilon, output.buffer);
