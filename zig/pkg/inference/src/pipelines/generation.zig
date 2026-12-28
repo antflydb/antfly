@@ -498,6 +498,9 @@ pub const GenerationConfig = struct {
     planned_speculation: bool = false,
     /// Production policy for speculative decoding when a draft model is present.
     speculation_policy: SpeculationPolicy = .auto,
+    /// Measurement and tests: adaptive planned rounds start from zero
+    /// acceptance, so the request alternates plain steps and probe rounds.
+    speculation_plain_first: bool = false,
     /// Explicit calibration state for auto speculative decoding. Unknown Gemma4
     /// MTP buckets stay target-only unless callers opt into probing or provide
     /// a previously positive calibration result.
@@ -4484,9 +4487,7 @@ pub const NativeGenerationPipeline = struct {
                     speculative_round.Adaptive.init(@min(mtp_policy_max_k, planned_speculation.maxDrafts(self.gpt_config)))
                 else
                     null;
-                // Diagnostic: start from zero acceptance, so the request
-                // alternates plain steps and probe rounds.
-                if (planned_policy) |*policy| if (platform.env.getenvBool("ANTFLY_INFERENCE_SPECULATION_PLAIN_FIRST")) {
+                if (planned_policy) |*policy| if (config.speculation_plain_first) {
                     policy.acceptance = 0;
                     policy.plain_streak = policy.probe_after;
                 };
