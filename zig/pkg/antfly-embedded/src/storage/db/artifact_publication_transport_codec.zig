@@ -36,6 +36,13 @@ pub fn controlAdmissionHint(bytes: []const u8) bool {
     const mode = std.enums.fromInt(@FieldType(publication.Command, "mode"), bytes[4]) orelse return false;
     return mode != .publish and mode != .append_chunks;
 }
+/// Document sweeps may emit one control per obligation. They can be retried
+/// independently, but only the exact command digest identifies a duplicate.
+pub fn documentControlAdmissionHint(bytes: []const u8) bool {
+    if (!controlAdmissionHint(bytes)) return false;
+    const Mode = @FieldType(publication.Command, "mode");
+    return bytes[4] == @backingInt(@as(Mode, .complete_streams)) or bytes[4] == @backingInt(@as(Mode, .reconcile_units));
+}
 /// A pending baseline for this owner will be recomputed after apply; changing
 /// the observed Raft watermark must not enqueue another copy of its large bound.
 pub fn baselineAdmissionHint(bytes: []const u8) bool {

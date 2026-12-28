@@ -70,7 +70,7 @@ pub const Queue = struct {
             if (self.refs.fetchSub(1, .acq_rel) == 1) self.alloc.destroy(self);
         }
     };
-    const Slot = struct { work: ?WorkToken = null, attempt: ?*Attempt = null, occupied: bool = false, group_id: u64 = 0, digest: [32]u8 = @splat(0), class: Class = .producer, namespace: Namespace = @splat(0), baseline: bool = false, reserved: bool = false };
+    const Slot = struct { work: ?WorkToken = null, attempt: ?*Attempt = null, occupied: bool = false, group_id: u64 = 0, digest: [32]u8 = @splat(0), class: Class = .producer, namespace: Namespace = @splat(0), baseline: bool = false, reserved: bool = false, document_control: bool = false };
     mutex: std.Io.Mutex = .init,
     slots: [capacity]Slot = @splat(.{}),
     bytes: usize = 0,
@@ -103,7 +103,9 @@ pub const Queue = struct {
     pub fn reserveForWork(self: *Queue, io: std.Io, alloc: std.mem.Allocator, group_id: u64, namespace: Namespace, command: []const u8, class: Class, work: ?WorkToken, out: ?*Receipt) !?*Job {
         if (group_id == 0 or std.mem.allEqual(u8, &namespace, 0) or command.len == 0) return error.InvalidBatchRequest;
         const reserved = class == .control and self.control_slots != 0 and command.len <= self.control_bytes / self.control_slots;
-        const baseline = class == .control and @import("antfly_local_sources").storage_db_artifact_publication_transport_codec.baselineAdmissionHint(command);
+        const codec = @import("antfly_local_sources").storage_db_artifact_publication_transport_codec;
+        const baseline = class == .control and codec.baselineAdmissionHint(command);
+        const document_control = reserved and codec.documentControlAdmissionHint(command);
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update(&namespace);
         hash.update(command);
@@ -116,6 +118,8 @@ pub const Queue = struct {
             defer self.mutex.unlock(io);
             var free: ?usize = null;
             var producer_jobs: usize = 0;
+            var has_document = document_control;
+            var has_owner_control = reserved and !document_control;
             for (self.slots, 0..) |entry, i| {
                 if (entry.occupied and entry.group_id == group_id and std.meta.eql(entry.work, work)) {
                     if (std.mem.eql(u8, &entry.digest, &digest)) {
@@ -124,10 +128,27 @@ pub const Queue = struct {
                     }
                     if (baseline and entry.baseline and std.mem.eql(u8, &entry.namespace, &namespace)) return null;
                 }
-                if (entry.occupied and !entry.reserved) producer_jobs += 1;
-                if (!entry.occupied and free == null) free = i;
+                if (!entry.occupied) {
+                    if (free == null) free = i;
+                } else if (!entry.reserved) {
+                    producer_jobs += 1;
+                } else if (entry.document_control) {
+                    has_document = true;
+                } else {
+                    has_owner_control = true;
+                }
             }
             const index = free orelse return error.ResourceLimitExceeded;
+            // A sweep can fill every small-control slot with completions
+            // while later documents still need generated results or a shard
+            // baseline. Count the incoming job too, so either can use the
+            // last slot when the other is present. The existing cap on
+            // producer jobs still admits document work under producer load.
+            if (has_document and self.control_slots >= 2) {
+                const need_producer = reserved and producer_jobs == 0;
+                const keep_free = @as(usize, @intFromBool(need_producer)) + @as(usize, @intFromBool(!has_owner_control));
+                if (capacity - self.jobs <= keep_free) return error.ResourceLimitExceeded;
+            }
             if (command.len > self.max_bytes -| self.bytes) return error.ResourceLimitExceeded;
             if (!reserved) {
                 if (producer_jobs >= capacity -| self.control_slots) return error.ResourceLimitExceeded;
@@ -137,7 +158,7 @@ pub const Queue = struct {
             }
             // Large control identities borrow shared capacity; the reservation
             // remains available to ordinary small control messages.
-            self.slots[index] = .{ .occupied = true, .group_id = group_id, .work = work, .digest = digest, .class = class, .namespace = namespace, .baseline = baseline, .reserved = reserved };
+            self.slots[index] = .{ .occupied = true, .group_id = group_id, .work = work, .digest = digest, .class = class, .namespace = namespace, .baseline = baseline, .reserved = reserved, .document_control = document_control };
             if (out != null) observed = self.observe(alloc, index) catch |err| {
                 self.slots[index] = .{};
                 return err;
@@ -346,6 +367,102 @@ test "privacy publication queue coalesces changing baseline watermarks until app
     queue.release(std.testing.io, job);
     const retry = (try queue.reserveClass(std.testing.io, a, 1, command.namespace, second, .control)).?;
     defer queue.release(std.testing.io, retry);
+}
+
+test "privacy publication queue preserves producer and owner progress during a document sweep" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const codec = @import("antfly_local_sources").storage_db_artifact_publication_transport_codec;
+    const publication = @import("antfly_local_sources").storage_db_artifact_publication;
+    const namespace: Namespace = @splat(1);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var controls: [7][]const u8 = undefined;
+    for (&controls, [_][]const u8{ "a", "b", "c", "d", "e", "a", "f" }, 0..) |*bytes, key, i| {
+        var command: publication.Command = .{
+            .mode = .complete_streams,
+            .namespace = namespace,
+            .authority_epoch = 2,
+            .catalog_digest = @splat(3),
+            .producer_name = "",
+            .producer_generation = 0,
+            .sources = &.{},
+            .mutations = &.{},
+            .publication_digest = @splat(0),
+            .completion = .{ .document_key = key, .visits = 3, .bytes = 4096, .before = @splat(4), .after = @splat(5) },
+        };
+        // Reconciliation and completion on the same document are distinct.
+        if (i == 5) {
+            command.mode = .reconcile_units;
+            command.producer_kind = .enrichment;
+            command.producer_name = "child";
+            command.producer_artifact_name = "child";
+            command.producer_generation = 2;
+            command.completion = null;
+            command.census = .{ .document_key = key, .chunk_name = "child", .before = @splat(4), .after = @splat(5) };
+        }
+        command.publication_digest = command.digest();
+        bytes.* = try codec.encodeAlloc(alloc, command);
+    }
+    var validation: publication.Command = .{
+        .mode = .validate_inputs,
+        .namespace = namespace,
+        .authority_epoch = 2,
+        .catalog_digest = @splat(3),
+        .producer_name = "",
+        .producer_generation = 0,
+        .sources = &.{},
+        .mutations = &.{},
+        .publication_digest = @splat(0),
+        .validation = .{ .mutation_epoch = 9, .expected_cursor = "", .next_cursor = "a", .at_end = false, .repair_documents = &.{} },
+    };
+    validation.publication_digest = validation.digest();
+    const owner = try codec.encodeAlloc(alloc, validation);
+    validation.validation.?.next_cursor = "b";
+    validation.publication_digest = validation.digest();
+    const newer = try codec.encodeAlloc(alloc, validation);
+
+    for ([_]bool{ true, false }) |producer_first| {
+        var queue: Queue = .{};
+        defer queue.deinit();
+        var jobs: [8]?*Queue.Job = @splat(null);
+        defer for (jobs) |entry| if (entry) |job| queue.release(io, job);
+        for (controls[0..6], 0..) |bytes, i| jobs[i] = (try queue.reserveClass(io, a, 1, namespace, bytes, .control)).?;
+        try std.testing.expectError(error.ResourceLimitExceeded, queue.reserveClass(io, a, 1, namespace, controls[6], .control));
+        try std.testing.expectError(error.ResourceLimitExceeded, queue.reserveClass(io, a, 2, namespace, controls[0], .control));
+        if (producer_first) {
+            jobs[6] = (try queue.reserve(io, a, 1, namespace, "producer")).?;
+            try std.testing.expectError(error.ResourceLimitExceeded, queue.reserve(io, a, 2, namespace, "producer"));
+            jobs[7] = (try queue.reserveClass(io, a, 1, namespace, owner, .control)).?;
+        } else {
+            jobs[6] = (try queue.reserveClass(io, a, 1, namespace, owner, .control)).?;
+            try std.testing.expectError(error.ResourceLimitExceeded, queue.reserveClass(io, a, 1, namespace, newer, .control));
+            jobs[7] = (try queue.reserve(io, a, 1, namespace, "producer")).?;
+        }
+        try std.testing.expectEqual(@as(usize, 8), queue.jobs);
+        var duplicate: Receipt = .{};
+        defer duplicate.release();
+        try std.testing.expect((try queue.reserveTracked(io, a, 1, namespace, controls[0], .control, &duplicate)) == null);
+        try std.testing.expectEqual(.active, duplicate.observe().?.state);
+        queue.finish(io, jobs[0].?, .{ .state = .ordered, .term = 3, .index = 7 });
+        jobs[0] = null;
+        try std.testing.expectEqual(@as(u64, 7), duplicate.observe().?.index);
+        jobs[0] = (try queue.reserveClass(io, a, 1, namespace, controls[6], .control)).?;
+    }
+
+    // Six producers cannot consume either control reservation. One document
+    // and one owner control must still make progress, in either arrival order.
+    for ([_]bool{ true, false }) |document_first| {
+        var queue: Queue = .{};
+        defer queue.deinit();
+        var jobs: [8]?*Queue.Job = @splat(null);
+        defer for (jobs) |entry| if (entry) |job| queue.release(io, job);
+        for (0..6) |i| jobs[i] = (try queue.reserve(io, a, i + 1, namespace, "producer")).?;
+        jobs[6] = (try queue.reserveClass(io, a, 1, namespace, if (document_first) controls[0] else owner, .control)).?;
+        jobs[7] = (try queue.reserveClass(io, a, 1, namespace, if (document_first) owner else controls[0], .control)).?;
+        try std.testing.expectEqual(@as(usize, 8), queue.jobs);
+    }
 }
 
 test "privacy large controls preserve small control slots under saturation" {
