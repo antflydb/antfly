@@ -768,8 +768,13 @@ def test_replica_inventory_matches_pytest_collection():
         f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
     ]
     cases = collected_ids(*selectors)
-    assert len(cases) == 69
+    assert len(cases) == 71
     assert cases == sorted(local.expected_cases(matrix))
+    for backend in ("raft", "quepaxa"):
+        assert (
+            "test_distributed_artifact_replay.py::"
+            f"test_distributed_maintenance_jobs_reject_recreated_table_after_issuer_restart[{backend}]"
+        ) in cases
     assert local.RESTORE_DRAIN_CASE in cases
 
 
@@ -1752,7 +1757,7 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-derived-grants", 28, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
-        ("encrypted-replica-recovery", 69, {"antfly"}),
+        ("encrypted-replica-recovery", 71, {"antfly"}),
         ("encrypted-secondary-index-recovery", 32, {"antfly"}),
         ("encrypted-quepaxa-restore", 4, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),

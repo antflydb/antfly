@@ -670,6 +670,12 @@ FOCUSED = {
         },
     },
     REPLICA_FOCUS: {
+        "test_distributed_artifact_replay": {
+            "test_distributed_maintenance_jobs_reject_recreated_table_after_issuer_restart": (
+                "raft",
+                "quepaxa",
+            ),
+        },
         "test_encrypted_direct_merge": {
             "test_encrypted_direct_merge_cold_restart": ("raft", "quepaxa"),
         },

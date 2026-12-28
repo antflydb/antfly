@@ -111,6 +111,7 @@ with pytest.MonkeyPatch.context() as patch:
     from recovery.envelope_rotation import standalone_control_inventory
     from recovery.evidence import canonical_json_sha256, data_root_id, voter_key_index
     from recovery.key_dependency import restore_decoder_owner
+    from recovery.replica_directories import DATA_JOBS, job_directory
     from recovery.retained_inventory import (
         restore_primary_envelopes,
         directory_envelope_members,
@@ -11180,6 +11181,7 @@ def _rewrap_stopped_groups(
     held=None,
     history_ring=None,
     expect_open=False,
+    expect_issuer=False,
 ):
     root = root.resolve(strict=True)
     key_id = json.loads(successor.read_text())["active"]
@@ -11245,8 +11247,16 @@ def _rewrap_stopped_groups(
         }
         for name in before
     }
-    count = 1 + 2 * len(groups)
-    assert len(before) == count
+    directories = [_session_directory(root, identity)]
+    if expect_issuer:
+        issuer = job_directory(DATA_JOBS, directories[0][1])
+        directories.append((root / issuer.path, issuer.owner))
+    for group in groups:
+        directories.extend(
+            _table_directory_stores(root, group, identity, cluster.backend)
+        )
+    assert set(before) == {str(path.relative_to(root)) for path, _ in directories}
+    count = len(directories)
     command.extend(["--plan", plan, "--expect-plan-sha256", file_sha256(plan).hex()])
     assert set(json.loads(invoke())["pending"]) == set(before)
     # Discard the first reply. A new process must recover progress from
@@ -11263,11 +11273,6 @@ def _rewrap_stopped_groups(
         assert row["store_id"] == before[name]["store_id"]
         assert row["wrapping_key_id"] == key_id
         assert row["sha256"] != before[name]["sha256"]
-    directories = [_session_directory(root, identity)]
-    for group in groups:
-        directories.extend(
-            _table_directory_stores(root, group, identity, cluster.backend)
-        )
     for path, owner in directories:
         _verify_directory_key(cluster.cli_binary, path, owner, successor, key_id)
         _verify_directory_key(

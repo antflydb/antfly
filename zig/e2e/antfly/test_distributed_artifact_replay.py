@@ -19,9 +19,13 @@ import base64
 import hashlib
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
 
 import pytest
 from helpers import read_committed_document, wait_until
+from recovery_files import assert_no_cleartext, embedded_markers
 from test_artifacts import (
     DOCUMENT_UNITS_ARTIFACT,
     _assert_artifact_chunk_embeddings,
@@ -44,9 +48,15 @@ from test_artifacts import (
     _settled_pdf_manifest,
     _write_region_pdf,
 )
-from test_backup_restore import _quepaxa_backend, both_replication_backends
-from test_backup_restore import _seed_cluster_docs_when_writable
+from test_backup_restore import (
+    _delete_cluster_table_and_observe,
+    _quepaxa_backend,
+    _rewrap_stopped_groups,
+    _seed_cluster_docs_when_writable,
+    both_replication_backends,
+)
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
+from test_encrypted_volume_recovery import keyring
 from test_online_merge_recovery import owner_link_fault as _owner_link_fault
 
 owner_link_fault = _owner_link_fault
@@ -314,6 +324,156 @@ def _advance_rotation(
         cluster.debug_logs()
     )
     assert not restart or restarted
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param(
+            {
+                "backend": "raft",
+                "protect_primary": True,
+                "protect_raft_transfer": True,
+                "protect_raft_wal": True,
+                "owner_volume": True,
+            },
+            id="raft",
+        ),
+        _quepaxa_backend(protect_quepaxa_replica=True, owner_volume=True),
+    ],
+    indirect=True,
+)
+def test_distributed_maintenance_jobs_reject_recreated_table_after_issuer_restart(
+    three_by_three_backup_cluster, replicated_api, pdf_ocr_e2e_server
+):
+    cluster = three_by_three_backup_cluster
+    assert cluster.backend == cluster.data_backend
+    api, server, table, path, _, _, _, _, insert = _rotation_generator(
+        replicated_api, pdf_ocr_e2e_server
+    )
+    insert("before", "a")
+    gateways = [api] + [
+        type(api)(api.s, url, None) for url in cluster.data_api_urls[1:]
+    ]
+    assert len(gateways) == 3
+
+    def topology():
+        placed = cluster.fully_replicated_topology(table, shard_count=1)
+        if not placed:
+            return None
+        for gateway in gateways:
+            observed = gateway._request("GET", f"/tables/{table}")
+            if observed.status_code in (404, 502, 503, 504):
+                return None
+            observed.raise_for_status()
+            if int(observed.json()["table_id"]) != placed[0]:
+                return None
+        return placed
+
+    def queue(gateway, prefix):
+        # Separate clients avoid serializing first use of the issuer journal
+        # behind the API test client's request lock.
+        ready = Barrier(2, timeout=10)
+
+        def create(endpoint, field):
+            import requests
+
+            marker = f"{prefix}-{field}"
+            ready.wait()
+            response = requests.post(
+                gateway.url + endpoint,
+                json={"advance": False, field: marker},
+                timeout=30,
+            )
+            assert response.status_code == 202, response.text
+            job = response.json()
+            assert job["phase"] == "queued" and job[field] == marker
+            assert "owner_table_id" not in job and 0 < job["job_id"] < 2**53
+            status = f"{endpoint}/{job['job_id']}"
+            assert gateway.get(status) == job
+            return status, job
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [
+                pool.submit(create, path + "/reprocess-jobs", "from_key"),
+                pool.submit(create, f"/tables/{table}/repair/jobs", "cursor"),
+            ]
+            return dict(job.result() for job in jobs)
+
+    def hidden(gateway, jobs):
+        for status, job in jobs.items():
+            for method, action in (
+                ("GET", ""),
+                ("POST", "/advance"),
+                ("POST", "/cancel"),
+            ):
+                response = gateway._request(
+                    method, status + action, {} if action else None
+                )
+                assert response.status_code == 404, (gateway.url, action, response.text)
+                for private in (
+                    "private-job-",
+                    str(job["job_id"]),
+                    '"job_id"',
+                    '"owner_table_id"',
+                    '"table_id"',
+                ):
+                    assert private not in response.text
+
+    original = wait_until(topology, timeout_s=90)
+    assert original, cluster.debug_logs()
+    # Both gateways own a first job for each route. Misrouted operations
+    # must leave the peer's jobs untouched even before the table is dropped.
+    issued = queue(api, "private-job-issuer")
+    peer = queue(gateways[1], "private-job-peer")
+    assert issued.keys().isdisjoint(peer)
+    hidden(gateways[1], issued)
+    hidden(api, peer)
+
+    issuer = cluster.data_procs[0]
+    issuer.kill()
+    issuer.wait(timeout=10)
+    # The stopped rotation plan must cover the issuer beside the session,
+    # primary and change journal. Restart with no access to the old KEK.
+    node = cluster.data_node_ids[0]
+    replica = cluster.data_volumes[0] / f"data-{node}-replicas"
+    ring = Path(
+        cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
+    )
+    successor = keyring(cluster.root / "issuer-successor.json", "issuer-successor")
+    markers = [
+        part
+        for field in ("from_key", "cursor")
+        for part in embedded_markers(f"private-job-issuer-{field}".encode())
+    ]
+    assert_no_cleartext(replica, markers)
+    _rewrap_stopped_groups(
+        cluster, replica, original[1], ring, successor, expect_issuer=True
+    )
+    assert_no_cleartext(replica, markers)
+    cluster.voter_primary_keyrings[node] = successor
+    cluster.restart_crashed_node(metadata=False, index=0)
+    assert wait_until(topology, timeout_s=90) == original, cluster.debug_logs()
+    # Compare the entire persisted state before deleting anything. Losing
+    # the issuer's store would otherwise also make stale requests return 404.
+    for gateway, jobs in ((api, issued), (gateways[1], peer)):
+        for status, job in jobs.items():
+            assert gateway.get(status) == job
+
+    _delete_cluster_table_and_observe(cluster, api.s, table, *original)
+    _rotation_generator(api, server, table)
+    replacement = wait_until(topology, timeout_s=90)
+    assert replacement and replacement[0] != original[0], cluster.debug_logs()
+    fresh = queue(api, "private-job-replacement")
+    old = issued | peer
+    assert fresh.keys().isdisjoint(old)
+    for gateway in gateways:
+        hidden(gateway, old)
+    for status, job in fresh.items():
+        assert api.get(status) == job
+        cancelled = api.post(status + "/cancel", {})
+        assert cancelled["job_id"] == job["job_id"]
+        assert cancelled["phase"] == "cancelled" and "owner_table_id" not in cancelled
 
 
 @both_replication_backends
