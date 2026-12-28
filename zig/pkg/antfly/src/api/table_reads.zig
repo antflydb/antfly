@@ -6909,11 +6909,7 @@ pub const ProvisionedTableReadSource = struct {
                 const state: *@This() = @ptrCast(@alignCast(raw));
                 try validateStatementDelivery(state.cohort.readers, state.request.*);
                 if (comptime direct) try state.authority.validateAuthority(state.request.execution_deadline_ns);
-                if (state.request.privacy_policy_version) |expected| {
-                    const provider = state.source.source();
-                    if (provider.vtable.privacy_policy_version != null)
-                        try provider.requireStatementPolicy(state.scratch, state.table_name, expected, state.request.execution_deadline_ns);
-                }
+                try requireLiveStatementPolicy(state.scratch, state.source.catalog, state.table_name, state.request.*);
                 // The encoded plan owns its metadata and projected columns.
                 // Finalized source bytes belong to merged hits, which live
                 // through delivery. No operator may revisit an owner here.
@@ -13413,6 +13409,18 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
 // Reducers may nest and retry on the same pins. Validate the entire
 // statement once at its delivery boundary, including buffered responses.
 // Each owner's operation-level checks still protect the underlying work.
+// A routing session freezes the map, never authorization. Its vtable
+// deliberately omits mutable metadata callbacks. Consult the current
+// authority once for the complete page, even for a previously empty policy.
+fn requireLiveStatementPolicy(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, table: []const u8, req: db_mod.types.SearchRequest) !void {
+    const expected = req.privacy_policy_version orelse return;
+    try checkQueryDeadline(req);
+    const live = table_catalog.decisionCatalog(catalog);
+    const current = try capturePrivacyPolicyVersion(a, live, table, table_router.RouteBudget.fromRequest(req).clock);
+    if (!std.mem.eql(u8, &current, &expected)) return error.IndexRebuilding;
+    try checkQueryDeadline(req);
+}
+
 fn validateStatementDelivery(readers: anytype, req: db_mod.types.SearchRequest) !void {
     for (readers) |*entry| {
         try checkQueryDeadline(req);
@@ -37377,6 +37385,31 @@ fn implementationTests() type {
                             }
                         };
                         var started = false;
+                        // Simulate a policy added after acquisition. A pinned route
+                        // must not allow even the response header through.
+                        if (req.aggregations_json.len == 0 and req.field_projection_json.len == 0 and req.include_stored) {
+                            const Policy = struct {
+                                fn binding(raw: *anyopaque, _: []const u8, _: ?u64) !metadata_api.PrivacyPolicyBinding {
+                                    const checked: *bool = @ptrCast(raw);
+                                    checked.* = true;
+                                    return .{ .metadata_group_id = 1, .metadata_incarnation = null, .catalog_revision = 2, .policy_version = @splat('b') };
+                                }
+                            };
+                            var checked = false;
+                            const base: table_catalog.CatalogSource = .{ .ptr = &checked, .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined, .privacy_policy_binding = Policy.binding } };
+                            const generation = try table_catalog.RoutingGeneration.create(a, .{ .tables = &.{}, .ranges = &.{} }, .{});
+                            var session = generation.session(a, base, true);
+                            defer session.deinit();
+                            var routed = reader.*;
+                            routed.catalog = session.catalog();
+                            var withheld = req;
+                            withheld.privacy_policy_version = @splat(0);
+                            const collect = (try ownerRankedShardRequest(a, statementProjectionInput(req))).?;
+                            var held = try acquire(source, a, collect, false);
+                            defer held.deinit();
+                            try std.testing.expectError(error.IndexRebuilding, ProvisionedTableReadSource.finishRankedQuery(&routed, a, "docs", withheld, &ids, &held, reader.monotonicNs(), .{ .ptr = &started, .start_fn = Sink.start, .write_fn = Sink.write }));
+                            try std.testing.expect(checked and !started);
+                        }
                         second.start_key = "n";
                         try std.testing.expectError(error.CatalogGenerationChanged, ProvisionedTableReadSource.executeOwnerRankedQuery(reader, a, "docs", if (via_host) &snapshot else &span, &bounds, req, .stale, reader.monotonicNs(), .{ .ptr = &started, .start_fn = Sink.start, .write_fn = Sink.write }));
                         try std.testing.expect(!started);
@@ -37875,6 +37908,44 @@ fn implementationTests() type {
                 try std.testing.expectError(error.StatementTransferLimit, exactHistogramCoverage(.{}, scratch.allocator(), req, &readers, &transfer, null, fold.covered));
                 for (readers, 0..) |reader, i| try std.testing.expectEqual(@as(usize, if (i % 2 == 0) 2 else 0), reader.value.scans);
             }
+        }
+
+        test "aggregation completeness over pinned ranked rows revalidates live policy through routing sessions" {
+            const Policy = struct {
+                version: [64]u8 = @splat(0),
+                checks: usize = 0,
+                unavailable: bool = false,
+                fn binding(raw: *anyopaque, name: []const u8, _: ?u64) !metadata_api.PrivacyPolicyBinding {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    try std.testing.expectEqualStrings("docs", name);
+                    self.checks += 1;
+                    if (self.unavailable) return error.PrivacyReadFenceUnavailable;
+                    return .{ .metadata_group_id = 1, .metadata_incarnation = null, .catalog_revision = 1, .policy_version = self.version };
+                }
+            };
+            const a = std.testing.allocator;
+            var policy: Policy = .{};
+            const base: table_catalog.CatalogSource = .{ .ptr = &policy, .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined, .privacy_policy_binding = Policy.binding } };
+            const generation = try table_catalog.RoutingGeneration.create(a, .{ .tables = &.{}, .ranges = &.{} }, .{});
+            var outer = generation.session(a, base, true);
+            defer outer.deinit();
+            generation.retain();
+            var inner = generation.session(a, outer.catalog(), true);
+            defer inner.deinit();
+            const routed = inner.catalog();
+            var req = db_mod.types.SearchRequest{ .privacy_policy_version = policy.version };
+            try requireLiveStatementPolicy(a, routed, "docs", req);
+            policy.version = @splat('a');
+            try std.testing.expectError(error.IndexRebuilding, requireLiveStatementPolicy(a, routed, "docs", req));
+            req.privacy_policy_version = policy.version;
+            try requireLiveStatementPolicy(a, routed, "docs", req);
+            policy.version = @splat('b');
+            try std.testing.expectError(error.IndexRebuilding, requireLiveStatementPolicy(a, routed, "docs", req));
+            policy.unavailable = true;
+            try std.testing.expectError(error.PrivacyReadFenceUnavailable, requireLiveStatementPolicy(a, routed, "docs", req));
+            req.execution_deadline_ns = 0;
+            try std.testing.expectError(error.Timeout, requireLiveStatementPolicy(a, routed, "docs", req));
+            try std.testing.expectEqual(5, policy.checks);
         }
 
         test "aggregation completeness over pinned ranked rows binds one authoritative policy per descriptor batch" {

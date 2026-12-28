@@ -467,6 +467,7 @@ for required in \
     "published text query pins multiple text indexes with membership operator names as filter references" \
     "published text query pins multiple text indexes with vectors on Lite" \
     "published text query pins multiple text indexes with vectors on LSM" \
+    "aggregation completeness over pinned ranked rows revalidates live policy through routing sessions" \
     "aggregation completeness over pinned ranked rows binds one authoritative policy per descriptor batch" \
     "aggregation completeness over pinned ranked rows reclaims temporal wire scratch before delivery" \
     "aggregation completeness preserves global ranked scores and metrics after writes to two fenced owners" \
