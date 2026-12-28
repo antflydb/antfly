@@ -46108,6 +46108,12 @@ pub const DataServer = struct {
             snapshot.restore_progresses,
         );
 
+        // The serving kernel resolves each descriptor through a bounded
+        // catalog read. A synthetic split destination has no public route
+        // until cutover. Its transition owner already provisions it with the
+        // immutable split contract. Exclude it from both the serving scan and
+        // its fingerprint so publication wakes a fresh reconciliation.
+        const refresh_ranges = if (comptime control_only_storage_sources) desired_ranges else provisioning_ranges;
         const refresh_groups = catalogRefreshGroups(local_group_ids, snapshot.placement_intents, registration.node_id);
         var indexes_pending: usize = 0;
         const fingerprint = blk: {
@@ -46118,7 +46124,7 @@ pub const DataServer = struct {
                     head.metadata_group_id,
                     refresh_groups,
                     provisioning_tables,
-                    provisioning_ranges,
+                    refresh_ranges,
                 );
             };
             if (!self.private_provisioning_active and self.last_provision_fingerprint == next_fingerprint) {
@@ -46130,7 +46136,7 @@ pub const DataServer = struct {
             const backend_runtime = try self.ensureBackendRuntime();
             group_loop: for (refresh_groups) |group_id| {
                 if (group_id == head.metadata_group_id) continue;
-                const range = findRangeByGroupId(provisioning_ranges, group_id) orelse continue;
+                const range = findRangeByGroupId(refresh_ranges, group_id) orelse continue;
                 const table = findTableById(provisioning_tables, range.table_id) orelse continue;
 
                 if (@import("private_provisioning.zig").find(hidden, group_id)) |owner| {
