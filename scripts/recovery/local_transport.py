@@ -1357,7 +1357,11 @@ def query_revocation_steps(test):
         }
         for role in ("primary", "promoted"):
             steps[f"{role}-retry"] = ("401:401",) if vectors else ("401:401:401:401",)
-            if not vectors:
+            if vectors:
+                # The same key loses one source row and its dependency
+                # report. Retrying the hybrid page must fail authorization.
+                steps[f"{role}-vector-row"] = ("404:404:403",)
+            else:
                 steps[f"{role}-ranked-key"] = ("401",)
                 # The withdrawn key cannot start either request. Its sibling
                 # can authenticate but cannot resume the old signed plan.

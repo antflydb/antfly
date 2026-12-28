@@ -3792,7 +3792,9 @@ def test_standby_promotion_preserves_context_vectors(
         "reranker": {**reranker, "field": "_artifacts.brief.statement"},
     }
     sparse_rank = {**public_rank, **sparse}
-    hybrid = {**public, **search, "highlight": {"fields": ["body"]}}
+    highlighted = {**public, "highlight": {"fields": ["body"]}}
+    hybrid = {**highlighted, **search}
+    alias_rank = {**highlighted, **alias, "reranker": reranker, "profile": True}
     counts = [{**query, "count": True} for query in (search, sparse, alias)]
     hybrid_count = {**hybrid, "count": True}
     facets = {"owners": {"type": "terms", "field": "_parent_doc_key", "size": 10}}
@@ -3819,7 +3821,10 @@ def test_standby_promotion_preserves_context_vectors(
 
     def publish(key, replicated):
         for table, row in (
-            ("inputs", {"org": "permitted", "title": f"protected {key}"}),
+            (
+                "inputs",
+                {"org": "permitted", "segment": key, "title": f"protected {key}"},
+            ),
             ("outputs", {"source": key, "body": key}),
         ):
             response = api.request_raw(
@@ -3886,6 +3891,67 @@ def test_standby_promotion_preserves_context_vectors(
         blocked = client.request_raw("POST", path, json=alias)
         assert blocked.status_code == 403, blocked.text
         assert '"hits"' not in blocked.text and '"total"' not in blocked.text
+
+    def check_highlight(hits):
+        assert any(
+            "seeded" in part["text"]
+            for hit in hits
+            for part in hit.get("_highlights", {}).get("body", [])
+        ), hits
+
+    # Keep this key and both table grants. Withdraw only the source row
+    # of the admitted hybrid hit while the reranker is handling it.
+    _create_user(api, "vector_rows", [("inputs", "read"), ("outputs", "read")])
+    owner = "/auth/v1/users/vector_rows"
+    reader = api.post(f"{owner}/api-keys", {"name": "hybrid"})
+    source = "/tables/inputs/documents/seeded"
+    output = "/tables/outputs/documents/seeded"
+    dependency = output + "/artifacts/brief/dependencies"
+    api.s.headers["Authorization"] = f"Bearer {reader['encoded']}"
+    assert api.get(source)["segment"] == "seeded"
+    assert _wait_until(lambda: "_artifacts" in projection(api, "seeded"))
+    assert api.get(dependency)["versions"]
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    admitted = _revoke_during_rerank(
+        api,
+        inference_reranker_server,
+        reader,
+        alias_rank,
+        lambda: api.put(
+            f"{owner}/row-filters/inputs", {"term": {"segment": "streamed"}}
+        ),
+    )
+
+    def check_alias_rank(result):
+        hits = result["hits"]["hits"]
+        assert any("semantic" in hit.get("_index_scores", {}) for hit in hits), hits
+        check_highlight(hits)
+
+    check_alias_rank(admitted)
+
+    def check_source_row(client):
+        client.s.headers["Authorization"] = f"Bearer {reader['encoded']}"
+        # The streamed row and a public highlighted match must still work.
+        assert client.get("/tables/inputs/documents/streamed")["segment"] == "streamed"
+        hidden = client.request_raw("GET", source)
+        assert hidden.status_code == 404 and "protected" not in hidden.text
+        report = client.request_raw("GET", dependency)
+        assert report.status_code == 404 and "versions" not in report.text
+        assert projection(client, "seeded") == {"body": "seeded"}
+        assert client.get(output + "?fields=body,_artifacts.brief") == {
+            "body": "seeded"
+        }
+        visible = client.post(path, highlighted)["responses"][0]["hits"]["hits"]
+        check_highlight(visible)
+        assert "protected" not in json.dumps(visible)
+        before = inference_reranker_server.requests_received
+        blocked = client.request_raw("POST", path, json=alias_rank)
+        _assert_query_withheld(
+            blocked, ("protected", "seeded", "streamed", *expected_ids)
+        )
+        assert inference_reranker_server.requests_received == before
+        role = "primary" if client is api else "promoted"
+        _record_revocation(request, f"{role}-vector-row", hidden, report, blocked)
 
     check_key_scope(api, ("seeded",))
     pending = _PendingAnswers(request, api, buffered=alias, streaming=sparse)
@@ -3976,6 +4042,7 @@ def test_standby_promotion_preserves_context_vectors(
         response = client.post(path, query)["responses"][0]
         assert response["profile"]["reranker"]["documents_reranked"] > 0, response
         assert inference_reranker_server.requests_received > before
+        return response
 
     def verify(client):
         _as(client, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -3994,6 +4061,7 @@ def test_standby_promotion_preserves_context_vectors(
             assert ready(client, keys, expected_ids, query=query)
         for query in (alias, sparse):
             check_retrieval(client, query, expected_ids, allowed=True)
+        check_alias_rank(assert_reranked(client, alias_rank))
         for query in (derived_rank, sparse_rank, ranked_facets):
             assert_reranked(client, query)
         for query in aggregated:
@@ -4005,11 +4073,7 @@ def test_standby_promotion_preserves_context_vectors(
         combined = client.post(path, hybrid)["responses"][0]["hits"]
         hits = combined["hits"]
         assert any("semantic" in hit["_index_scores"] for hit in hits), hits
-        assert any(
-            "seeded" in part["text"]
-            for hit in hits
-            for part in hit.get("_highlights", {}).get("body", [])
-        ), hits
+        check_highlight(hits)
         for query in counts:
             counted = client.post(path, query)["responses"][0]["hits"]
             assert counted["hits"] == []
@@ -4028,6 +4092,7 @@ def test_standby_promotion_preserves_context_vectors(
         # key cannot authorize derived data or calls to a model provider.
         check_key_scope(client, keys, expected_ids)
         denied(client)
+        check_source_row(client)
         client.s.headers["Authorization"] = f"Bearer {embedding_key['encoded']}"
         blocked = client.request_raw("POST", path, json=alias)
         assert blocked.status_code == 401, blocked.text
