@@ -1307,25 +1307,24 @@ fn searchHitScoresEqual(left: ?f32, right: ?f32) bool {
     return left.? == right.?;
 }
 
-fn containsDocId(doc_ids: []const []const u8, expected: []const u8) bool {
-    for (doc_ids) |doc_id| {
-        if (std.mem.eql(u8, doc_id, expected)) return true;
-    }
-    return false;
-}
-
+// The key domain is chosen by each gate. A shared document operand
+// resolves and matches source keys, while explicit hit gates use hit IDs.
+// Keys borrow either the operand, a live hit or the parent memo.
 const ResolvedPatternDocIds = struct {
-    ids: []const []const u8 = &.{},
-    ordinal_set: ?doc_set.ResolvedDocSet = null,
-    borrowed_ordinal_set: ?*const doc_set.ResolvedDocSet = null,
-    active: bool = false,
+    keys: std.StringHashMapUnmanaged(void) = .empty,
+    ordinals: ?*const doc_set.ResolvedDocSet = null,
     all: bool = false,
-    owned: bool = false,
 
-    pub fn deinit(self: *ResolvedPatternDocIds, alloc: Allocator) void {
-        if (self.ordinal_set) |*set| set.deinit(alloc);
-        if (self.owned) freeResolvedDocIds(alloc, self.ids);
-        self.* = .{};
+    fn deinit(self: *@This(), alloc: Allocator) void {
+        self.keys.deinit(alloc);
+    }
+
+    fn contains(self: *const @This(), ordinal: ?doc_set.DocOrdinal, key: []const u8) bool {
+        if (self.all) return true;
+        if (self.ordinals) |set| {
+            if (ordinal) |value| return set.containsOrdinal(value);
+        }
+        return self.keys.contains(key);
     }
 };
 
@@ -1334,7 +1333,7 @@ fn freeResolvedDocIds(alloc: Allocator, ids: []const []const u8) void {
     if (ids.len > 0) alloc.free(@constCast(ids));
 }
 
-fn patternLegacyMembershipAlloc(
+fn patternKeyMembershipAlloc(
     alloc: Allocator,
     set: *const doc_set.ResolvedDocSet,
     control: @import("../../../search/query.zig").ExecutionControl,
@@ -1395,7 +1394,7 @@ const PatternOrdinalMemo = struct {
     fn get(
         self: *@This(),
         alloc: Allocator,
-        executor: StoredPatternFilterExecutor,
+        executor: anytype,
         key: []const u8,
         generation: ?u64,
     ) !?*const doc_set.ResolvedDocSet {
@@ -1422,94 +1421,123 @@ fn resolvePatternDocIdsAlloc(
 ) !ResolvedPatternDocIds {
     return switch (set.*) {
         .all => .{ .all = true },
-        .none => .{ .active = true },
-        .doc_keys => |keys| .{ .ids = keys, .active = true },
-        .ordinals, .ordinal_bitmap => try resolvePatternOrdinalHitsAlloc(alloc, set, legacy, hits, generation, executor, parents, ordinal_memo, control),
+        .none => .{},
+        .doc_keys => .{ .keys = try patternKeyMembershipAlloc(alloc, set, control) },
+        .ordinals, .ordinal_bitmap => try resolvePatternOrdinalHitsAlloc(alloc, set, legacy, hits, generation, executor, null, parents, ordinal_memo, control),
     };
 }
+
+// On old stores a missing forward mapping may need the reverse directory.
+// Continue one bounded projection across count windows. Stop indexing at
+// the byte budget and stream any remaining suffix through batch scratch.
+const ReverseProjection = struct {
+    const Cursor = struct {
+        bitmap: ?@import("../../../encoding/roaring.zig").Iterator,
+        probes: usize = 0,
+
+        fn init(set: *const doc_set.ResolvedDocSet) Cursor {
+            return .{ .bitmap = if (set.* == .ordinal_bitmap) set.ordinal_bitmap.iterator() else null };
+        }
+
+        fn next(self: *Cursor, set: *const doc_set.ResolvedDocSet, batch: []doc_set.DocOrdinal) ![]const doc_set.DocOrdinal {
+            const ordinals = if (self.bitmap) |*it| blk: {
+                var n: usize = 0;
+                while (n < batch.len) : (n += 1) batch[n] = it.next() orelse break;
+                break :blk batch[0..n];
+            } else set.ordinals[self.probes..][0..@min(batch.len, set.ordinals.len - self.probes)];
+            self.probes += ordinals.len;
+            if (self.probes > 65_536) return error.QueryCandidateBudgetExceeded;
+            return ordinals;
+        }
+    };
+
+    arena: Allocator,
+    cursor: Cursor,
+    keys: std.StringHashMapUnmanaged(void) = .empty,
+    remaining: usize = 8 << 20,
+
+    fn remember(self: *@This(), cursor: Cursor, keys: []const []const u8) !void {
+        if (self.remaining == 0) return;
+        for (keys) |key| {
+            if (key.len > self.remaining) {
+                self.remaining = 0;
+                return;
+            }
+            self.remaining -= key.len;
+        }
+        for (keys) |key| try self.keys.put(self.arena, try self.arena.dupe(u8, key), {});
+        self.cursor = cursor;
+    }
+};
 
 fn resolvePatternOrdinalHitsAlloc(
     alloc: Allocator,
     set: *const doc_set.ResolvedDocSet,
     legacy: *const std.StringHashMapUnmanaged(void),
-    hits: []const types.SearchHit,
+    hits: anytype,
     generation: ?u64,
-    executor: StoredPatternFilterExecutor,
+    executor: anytype,
+    reverse: ?*ReverseProjection,
     parents: ?*PatternParentMemo,
     ordinal_memo: *PatternOrdinalMemo,
     control: @import("../../../search/query.zig").ExecutionControl,
 ) !ResolvedPatternDocIds {
-    if (allHitsHaveDocOrdinals(hits)) return .{ .borrowed_ordinal_set = set, .active = true };
+    var matched = ResolvedPatternDocIds{ .ordinals = set };
+    errdefer matched.deinit(alloc);
+    if (comptime @TypeOf(hits[0]) == types.SearchHit) if (allHitsHaveDocOrdinals(hits)) return matched;
 
-    var matched = std.ArrayListUnmanaged([]const u8).empty;
-    defer {
-        for (matched.items) |id| alloc.free(id);
-        matched.deinit(alloc);
-    }
-    var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
-    const temp = scratch.allocator();
-    var unresolved: std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)) = .empty;
+    var unresolved: std.StringHashMapUnmanaged(void) = .empty;
+    defer unresolved.deinit(alloc);
     for (hits) |hit| {
         try control.check();
         if (hit.doc_ordinal != null) continue;
-        const parent = if (parents) |memo| try memo.get(alloc, executor, hit) else null;
+        const parent = if (comptime @TypeOf(hit) == types.SearchHit)
+            if (parents) |memo| try memo.get(alloc, executor, hit) else null
+        else
+            @as(?[]const u8, null);
         const key = parent orelse hit.id;
-        if (legacy.contains(key)) continue;
+        if (legacy.contains(key) or matched.keys.contains(key) or unresolved.contains(key)) continue;
         if (try ordinal_memo.get(alloc, executor, key, generation)) |hit_set| {
             if (hit_set.* == .none) continue;
             if (hit_set.* == .ordinals) {
                 for (hit_set.ordinals) |ordinal| {
                     if (!set.containsOrdinal(ordinal)) continue;
-                    try appendPatternMatch(alloc, &matched, hit.id);
+                    try matched.keys.put(alloc, key, {});
                     break;
                 }
                 continue;
             }
         }
-        const entry = try unresolved.getOrPut(temp, key);
-        if (!entry.found_existing) entry.value_ptr.* = .empty;
-        try entry.value_ptr.append(temp, hit.id);
+        if (reverse) |cache| {
+            if (cache.keys.contains(key)) {
+                try matched.keys.put(alloc, key, {});
+                continue;
+            }
+        }
+        try unresolved.put(alloc, key, {});
     }
 
     if (unresolved.count() != 0) {
         const project = executor.resolve_doc_set_doc_ids orelse return error.UnsupportedQueryRequest;
-        var bitmap_it = if (set.* == .ordinal_bitmap) set.ordinal_bitmap.iterator() else null;
-        var offset: usize = 0;
-        // A reverse-only identity has no keyed access path. Bound the
-        // compatibility work independently of the bitmap cardinality.
-        const reverse_probe_limit = 65_536;
-        var probes: usize = 0;
+        var cursor = if (reverse) |cache| cache.cursor else ReverseProjection.Cursor.init(set);
+        const temp = @import("antfly_platform").allocator.reclaimingScratch(alloc);
         while (unresolved.count() != 0) {
             try control.check();
             var batch: [256]doc_set.DocOrdinal = undefined;
-            const ordinals = if (bitmap_it) |*it| blk: {
-                var len: usize = 0;
-                while (len < batch.len) : (len += 1) batch[len] = it.next() orelse break;
-                break :blk batch[0..len];
-            } else blk: {
-                const keys = set.ordinals[offset..][0..@min(batch.len, set.ordinals.len - offset)];
-                offset += keys.len;
-                break :blk keys;
-            };
+            const ordinals = try cursor.next(set, &batch);
             if (ordinals.len == 0) break;
-            probes += ordinals.len;
-            if (probes > reverse_probe_limit) return error.QueryCandidateBudgetExceeded;
             const batch_set = doc_set.ResolvedDocSet{ .ordinals = ordinals };
-            const keys = (try project(executor.ctx, alloc, &batch_set, generation)) orelse return error.UnsupportedQueryRequest;
-            defer freeResolvedDocIds(alloc, keys);
+            const keys = (try project(executor.ctx, temp, &batch_set, generation)) orelse return error.UnsupportedQueryRequest;
+            defer freeResolvedDocIds(temp, keys);
+            if (reverse) |cache| try cache.remember(cursor, keys);
             for (keys) |key| if (unresolved.fetchRemove(key)) |entry| {
-                for (entry.value.items) |id| try appendPatternMatch(alloc, &matched, id);
+                // The projection batch is released below. Retain the
+                // original key from the candidate set, never its alias.
+                try matched.keys.put(alloc, entry.key, {});
             };
         }
     }
-    return .{ .borrowed_ordinal_set = set, .ids = try matched.toOwnedSlice(alloc), .active = true, .owned = true };
-}
-
-fn appendPatternMatch(alloc: Allocator, matched: *std.ArrayListUnmanaged([]const u8), key: []const u8) !void {
-    const id = try alloc.dupe(u8, key);
-    errdefer alloc.free(id);
-    try matched.append(alloc, id);
+    return matched;
 }
 
 fn allHitsHaveDocOrdinals(hits: []const types.SearchHit) bool {
@@ -1519,30 +1547,94 @@ fn allHitsHaveDocOrdinals(hits: []const types.SearchHit) bool {
     return true;
 }
 
-fn resolvedPatternContainsHit(resolved: ResolvedPatternDocIds, hit: types.SearchHit) bool {
-    if (resolved.borrowed_ordinal_set) |set| {
-        return if (hit.doc_ordinal) |ordinal| set.containsOrdinal(ordinal) else containsDocId(resolved.ids, hit.id);
-    }
-    if (resolved.ordinal_set) |*set| {
-        return switch (set.*) {
-            .doc_keys => containsDocId(resolved.ids, hit.id),
-            .ordinals, .ordinal_bitmap => blk: {
-                const ordinal = hit.doc_ordinal orelse return containsDocId(resolved.ids, hit.id);
-                break :blk set.containsOrdinal(ordinal);
-            },
-            .all => true,
-            .none => false,
+/// A count has no result hits. Compile the borrowed document constraints
+/// once and recover missing ordinals only for the visible source keys in
+/// this window, through the same generation-aware resolver as a normal page.
+pub const CountSourceFilter = struct {
+    const Gate = struct {
+        set: *const doc_set.ResolvedDocSet,
+        keys: std.StringHashMapUnmanaged(void),
+        reverse: ReverseProjection,
+
+        fn init(arena: Allocator, set: *const doc_set.ResolvedDocSet, legacy: *const doc_set.ResolvedDocSet, control: Control) !Gate {
+            var keys = try patternKeyMembershipAlloc(arena, legacy, control);
+            if (set.* == .doc_keys) {
+                for (set.doc_keys) |key| {
+                    try control.check();
+                    try keys.put(arena, key, {});
+                }
+            }
+            return .{ .set = set, .keys = keys, .reverse = .{ .arena = arena, .cursor = .init(set) } };
+        }
+
+        fn usesOrdinals(self: *const Gate) bool {
+            return self.set.* == .ordinals or self.set.* == .ordinal_bitmap;
+        }
+
+        fn match(self: *const Gate, row: Row) ?bool {
+            if (self.set.* == .all or self.keys.contains(row.id)) return true;
+            if (!self.usesOrdinals()) return false;
+            return self.set.containsOrdinal(row.doc_ordinal orelse return null);
+        }
+    };
+
+    const Control = @import("../../../search/query.zig").ExecutionControl;
+    pub const Row = struct { id: []const u8, doc_ordinal: ?doc_set.DocOrdinal = null };
+    pub const Resolver = struct {
+        ctx: ?*anyopaque,
+        resolve_doc_ids_to_doc_set: @FieldType(StoredPatternFilterExecutor, "resolve_doc_ids_to_doc_set"),
+        resolve_doc_set_doc_ids: @FieldType(StoredPatternFilterExecutor, "resolve_doc_set_doc_ids"),
+    };
+    include: Gate,
+    exclude: Gate,
+
+    pub fn init(arena: Allocator, req: types.SearchRequest, control: Control) !?@This() {
+        const filter = resolvedDocFilterFromRequest(req) orelse return null;
+        return .{
+            .include = try Gate.init(arena, &filter.include, &filter.legacy_include, control),
+            .exclude = try Gate.init(arena, &filter.exclude, &filter.legacy_exclude, control),
         };
     }
-    return containsDocId(resolved.ids, hit.id);
-}
 
-fn resolvedPatternContainsSharedHit(resolved: ResolvedPatternDocIds, hit: types.SearchHit, match_id: []const u8) bool {
-    if (resolved.borrowed_ordinal_set == null and resolved.ordinal_set == null) {
-        return containsDocId(resolved.ids, match_id) or containsDocId(resolved.ids, hit.id);
+    pub fn usesOrdinals(self: *const @This()) bool {
+        return self.include.usesOrdinals() or self.exclude.usesOrdinals();
     }
-    return resolvedPatternContainsHit(resolved, hit);
-}
+
+    pub fn apply(self: *@This(), scratch: Allocator, rows: []const Row, keep: []bool, generation: ?u64, executor: Resolver, control: Control) !void {
+        // Membership settled by a known ordinal or exceptional key wins
+        // before any reverse lookup, including a definitive exclusion.
+        var unresolved = false;
+        for (rows, keep) |row, *live| {
+            if (!live.*) continue;
+            const included = self.include.match(row);
+            const excluded = self.exclude.match(row);
+            if (included == false or excluded == true) live.* = false else if (included == null or excluded == null) {
+                unresolved = true;
+            }
+        }
+        if (!unresolved) return;
+        var memo = PatternOrdinalMemo{};
+        defer memo.deinit(scratch);
+        const unknown = try scratch.alloc(Row, rows.len);
+        defer scratch.free(unknown);
+        for ([_]*Gate{ &self.include, &self.exclude }, 0..) |gate, i| {
+            if (!gate.usesOrdinals()) continue;
+            var n: usize = 0;
+            for (rows, keep) |row, live| {
+                if (!live or gate.match(row) != null) continue;
+                unknown[n] = row;
+                n += 1;
+            }
+            if (n == 0) continue;
+            var projected = try resolvePatternOrdinalHitsAlloc(scratch, gate.set, &gate.keys, unknown[0..n], generation, executor, &gate.reverse, null, &memo, control);
+            defer projected.deinit(scratch);
+            for (rows, keep) |row, *live| {
+                if (!live.* or gate.match(row) != null) continue;
+                if (projected.contains(null, row.id) == (i == 1)) live.* = false;
+            }
+        }
+    }
+};
 
 fn resolvedDocFilterFromRequest(req: types.SearchRequest) ?*const doc_set.ResolvedDocFilter {
     const ptr = req.resolved_doc_filter orelse return null;
@@ -1577,32 +1669,101 @@ fn loadParentStoredForGroupedHits(
     }
 }
 
-// Verification over an exact, bounded key set is not table enumeration. Check
-// the actual result identities too; a bare result-size limit is not a proof.
-fn storedValueVerificationInput(req: types.SearchRequest, hits: []const types.SearchHit, keep: []const bool) graph_exec.CompiledPatternFilter.VerificationInput {
+/// A scan waiver requires an exact identity match. Its key budget applies
+/// across the entire request, including verification in multiple windows.
+pub fn knownVerificationKey(req: *const types.SearchRequest, id: []const u8, count: usize) bool {
     var single: [1][]const u8 = undefined;
     const keys = if (req.value_search_candidate_keys.len != 0)
         req.value_search_candidate_keys
     else if (req.filter_doc_ids_positive or req.filter_doc_ids.len != 0)
         req.filter_doc_ids
     else if (req.hierarchy_children) |children| blk: {
-        if (children.artifact_name == null or req.hierarchy_parent_admitted) return .scan;
+        if (children.artifact_name == null or req.hierarchy_parent_admitted) return false;
         single[0] = children.parent_id;
         break :blk if (children.parent_ids.len != 0) children.parent_ids else &single;
-    } else return .scan;
-    if (keys.len > types.max_canonical_hierarchy_groups) return .scan;
+    } else return false;
+    if (keys.len > types.max_canonical_hierarchy_groups) return false;
+    if (count > keys.len) return false;
+    for (keys) |key| if (std.mem.eql(u8, id, key)) return true;
+    return false;
+}
+
+fn storedValueVerificationInput(req: types.SearchRequest, hits: []const types.SearchHit, keep: []const bool) graph_exec.CompiledPatternFilter.VerificationInput {
     var count: usize = 0;
     for (hits, keep) |hit, survives| {
         if (!survives) continue;
         count += 1;
-        if (count > keys.len) return .scan;
-        const included = for (keys) |key| {
-            if (std.mem.eql(u8, hit.id, key)) break true;
-        } else false;
-        if (!included) return .scan;
+        if (!knownVerificationKey(&req, hit.id, count)) return .scan;
     }
     return .known_keys;
 }
+
+/// The caller's arena owns the parsed expressions and compiled matchers.
+/// Page filtering and streaming counts share number handling, logical-value
+/// budgets and the same positive and negative predicate semantics.
+pub const StoredPatterns = struct {
+    const Filter = graph_exec.CompiledPatternFilter;
+    const values = @import("../../../search/value_query.zig");
+
+    const Clause = struct {
+        filter: Filter,
+        needs_stored: bool,
+
+        fn matches(self: *const @This(), arena: Allocator, key: []const u8, root: std.json.Value, preserve: bool) !bool {
+            if (!self.needs_stored) return self.filter.matches(arena, key, .null);
+            if (preserve) return self.filter.matchesPreservedNumbers(arena, key, root);
+            return self.filter.matches(arena, key, root);
+        }
+    };
+    positive: ?Clause = null,
+    negative: ?Clause = null,
+    needs_stored: bool = false,
+    logical: bool = false,
+    exact_numbers: bool = false,
+
+    fn compile(arena: Allocator, raw: []const u8) !?Clause {
+        if (raw.len == 0) return null;
+        const tree = try graph_exec.parsePatternJsonLeaky(arena, raw);
+        const filter = try graph_exec.compilePatternFilter(arena, tree);
+        return .{ .filter = filter, .needs_stored = filter.needsStoredDoc() };
+    }
+
+    pub fn init(arena: Allocator, req: *const types.SearchRequest) !@This() {
+        var self = @This(){
+            .positive = try compile(arena, req.filter_query_json),
+            .negative = try compile(arena, req.exclusion_query_json),
+        };
+        for ([_]?Clause{ self.positive, self.negative }) |maybe| {
+            const filter = (maybe orelse continue).filter;
+            self.needs_stored = self.needs_stored or filter.needsStoredDoc();
+            self.logical = self.logical or filter.hasLogicalValues();
+            self.exact_numbers = self.exact_numbers or filter.hasStandardRange();
+        }
+        return self;
+    }
+
+    pub fn bind(self: *const @This(), work: *values.Work, policy: values.Policy, input: Filter.VerificationInput) !void {
+        if (self.positive) |clause| try clause.filter.bindValueWork(work, policy, input);
+        if (self.negative) |clause| try clause.filter.bindValueWork(work, policy, input);
+    }
+
+    pub fn matches(self: *const @This(), arena: Allocator, key: []const u8, bytes: ?[]const u8, work: *values.Work, policy: values.Policy) !bool {
+        const root = if (self.needs_stored) blk: {
+            const stored = bytes orelse return false;
+            if (self.logical) {
+                try values.Work.charge(&work.documents, 1, policy.max_documents);
+                try values.Work.charge(&work.bytes, @intCast(stored.len), policy.max_bytes);
+            }
+            break :blk try std.json.parseFromSliceLeaky(std.json.Value, arena, stored, .{
+                .parse_numbers = !self.exact_numbers,
+                .allocate = .alloc_always,
+            });
+        } else std.json.Value.null;
+        if (self.positive) |*clause| if (!try clause.matches(arena, key, root, self.exact_numbers)) return false;
+        if (self.negative) |*clause| if (try clause.matches(arena, key, root, self.exact_numbers)) return false;
+        return true;
+    }
+};
 
 pub fn applyStoredSearchPatternFilters(
     alloc: Allocator,
@@ -1630,8 +1791,8 @@ pub fn applyStoredSearchPatternFilters(
     var exclude_keys: std.StringHashMapUnmanaged(void) = .empty;
     defer exclude_keys.deinit(alloc);
     if (resolved_filter) |filter| {
-        include_keys = try patternLegacyMembershipAlloc(alloc, &filter.legacy_include, control);
-        exclude_keys = try patternLegacyMembershipAlloc(alloc, &filter.legacy_exclude, control);
+        include_keys = try patternKeyMembershipAlloc(alloc, &filter.legacy_include, control);
+        exclude_keys = try patternKeyMembershipAlloc(alloc, &filter.legacy_exclude, control);
     }
 
     const keep_hits = try alloc.alloc(bool, result.hits.len);
@@ -1686,7 +1847,7 @@ pub fn applyStoredSearchPatternFilters(
                     (!gate.exclude and operand.* == .all) or
                     (gate.exclude and operand.* == .none and gate.legacy.count() == 0)) continue;
                 var resolved = if (cheap and !key_only)
-                    ResolvedPatternDocIds{ .borrowed_ordinal_set = operand, .active = true }
+                    ResolvedPatternDocIds{ .ordinals = operand }
                 else
                     try resolvePatternDocIdsAlloc(alloc, operand, gate.legacy, candidates[0..candidate_len], req.identity_read_generation, executor, if (gate.shared and parent_aware) &parents else null, &ordinals, control);
                 defer resolved.deinit(alloc);
@@ -1708,14 +1869,10 @@ pub fn applyStoredSearchPatternFilters(
                         surviving += 1;
                         continue;
                     }
-                    const needs_parent = gate.shared and parent_aware and (key_only or gate.legacy.count() != 0);
+                    const needs_parent = gate.shared and parent_aware and (key_only or hit.doc_ordinal == null or gate.legacy.count() != 0);
                     const parent = if (needs_parent) try parents.get(alloc, executor, hit) else null;
                     const match_id = parent orelse hit.id;
-                    const matches = resolved.all or if (gate.shared)
-                        gate.legacy.contains(match_id) or
-                            resolvedPatternContainsSharedHit(resolved, hit, match_id)
-                    else
-                        resolvedPatternContainsHit(resolved, hit);
+                    const matches = gate.legacy.contains(match_id) or resolved.contains(hit.doc_ordinal, match_id);
                     if (matches == gate.exclude) {
                         keep_hits[index] = false;
                         continue;
@@ -1729,49 +1886,16 @@ pub fn applyStoredSearchPatternFilters(
         }
     }
 
-    var filter_query = if (req.filter_query_json.len > 0)
-        try std.json.parseFromSlice(std.json.Value, alloc, req.filter_query_json, .{ .parse_numbers = false })
-    else
-        null;
-    defer if (filter_query) |*parsed| parsed.deinit();
-    if (filter_query) |*parsed| try graph_exec.normalizePatternNumbers(&parsed.value);
-
-    var exclusion_query = if (req.exclusion_query_json.len > 0)
-        try std.json.parseFromSlice(std.json.Value, alloc, req.exclusion_query_json, .{ .parse_numbers = false })
-    else
-        null;
-    defer if (exclusion_query) |*parsed| parsed.deinit();
-    if (exclusion_query) |*parsed| try graph_exec.normalizePatternNumbers(&parsed.value);
-
     var matcher_arena = std.heap.ArenaAllocator.init(alloc);
     defer matcher_arena.deinit();
-    const matcher_alloc = matcher_arena.allocator();
-
-    const compiled_filter = if (filter_query) |parsed|
-        try graph_exec.compilePatternFilter(matcher_alloc, parsed.value)
-    else
-        null;
-    const compiled_exclusion = if (exclusion_query) |parsed|
-        try graph_exec.compilePatternFilter(matcher_alloc, parsed.value)
-    else
-        null;
-
+    const patterns = try StoredPatterns.init(matcher_arena.allocator(), &req);
     var local_value_work: @import("../../../search/value_query.zig").Work = .{};
     defer local_value_work.deinit(alloc);
     const value_work = req.value_search_work orelse &local_value_work;
-    if (std.mem.indexOfScalar(bool, keep_hits, true) != null) {
-        const verification_input = storedValueVerificationInput(req, result.hits, keep_hits);
-        if (compiled_filter) |compiled| try compiled.bindValueWork(value_work, req.value_search_execution, verification_input);
-        if (compiled_exclusion) |compiled| try compiled.bindValueWork(value_work, req.value_search_execution, verification_input);
+    if (patterns.logical and std.mem.indexOfScalar(bool, keep_hits, true) != null) {
+        try patterns.bind(value_work, req.value_search_execution, storedValueVerificationInput(req, result.hits, keep_hits));
     }
-
-    const logical_verification = (if (compiled_filter) |compiled| compiled.hasLogicalValues() else false) or
-        (if (compiled_exclusion) |compiled| compiled.hasLogicalValues() else false);
-    const filter_needs_stored = if (compiled_filter) |compiled| compiled.needsStoredDoc() else false;
-    const exclusion_needs_stored = if (compiled_exclusion) |compiled| compiled.needsStoredDoc() else false;
-    const needs_stored = filter_needs_stored or exclusion_needs_stored;
-    const exact_numbers = (if (compiled_filter) |compiled| compiled.hasStandardRange() else false) or
-        (if (compiled_exclusion) |compiled| compiled.hasStandardRange() else false);
+    const needs_stored = patterns.needs_stored;
 
     // load_parent_stored projects the parent row through the RESPONSE
     // request's own field selection (`req.fields`/`req.include_all_fields`).
@@ -1833,7 +1957,7 @@ pub fn applyStoredSearchPatternFilters(
             defer loaded_missing_index += 1;
             break :blk loaded_many.?[loaded_missing_index];
         } else null;
-        const parsed_stored = if (needs_stored) blk: {
+        const stored = if (needs_stored) blk: {
             const maybe_stored: ?[]u8 = if (parent_aware) pblk: {
                 const parent_id = (try parents.get(alloc, executor, hit)) orelse break :pblk null;
                 if (parent_stored_cache.get(parent_id)) |cached| break :pblk cached;
@@ -1850,21 +1974,14 @@ pub fn applyStoredSearchPatternFilters(
                 batch_loaded_stored
             else
                 try executor.load_stored(executor.ctx, alloc, hit.id);
-            const stored = maybe_stored orelse {
+            break :blk maybe_stored orelse {
                 keep_hits[i] = false;
                 continue;
             };
-            defer if (!parent_aware and hit.stored_data == null and loaded_many == null) alloc.free(stored);
-            if (logical_verification) {
-                const values = @import("../../../search/value_query.zig");
-                try values.Work.charge(&value_work.documents, 1, req.value_search_execution.max_documents);
-                try values.Work.charge(&value_work.bytes, @intCast(stored.len), req.value_search_execution.max_bytes);
-            }
-            break :blk try std.json.parseFromSliceLeaky(std.json.Value, hit_alloc, stored, .{
-                .parse_numbers = !exact_numbers,
-                .allocate = .alloc_always,
-            });
         } else null;
+        defer if (!parent_aware and hit.stored_data == null and loaded_many == null) {
+            if (stored) |bytes| alloc.free(bytes);
+        };
 
         // Member/chunk-mode hits are a separate document from their parent
         // row and only share its ordinal, not its own `_id`/doc_id. A
@@ -1874,28 +1991,13 @@ pub fn applyStoredSearchPatternFilters(
         // lowerTextQueryToStoredPatternValueAlloc) must match the resolved
         // parent id, not the chunk's own hit.id, or it silently matches
         // nothing (PR #957 review blocker 6).
-        const resolved_match_parent_id = if (parent_aware and (compiled_filter != null or compiled_exclusion != null))
+        const resolved_match_parent_id = if (parent_aware and (patterns.positive != null or patterns.negative != null))
             try parents.get(alloc, executor, hit)
         else
             null;
         const match_id: []const u8 = resolved_match_parent_id orelse hit.id;
 
-        var keep = true;
-        if (keep and compiled_filter != null) {
-            const compiled = compiled_filter.?;
-            keep = if (filter_needs_stored and exact_numbers)
-                try compiled.matchesPreservedNumbers(hit_alloc, match_id, parsed_stored.?)
-            else
-                try compiled.matches(hit_alloc, match_id, if (filter_needs_stored) parsed_stored.? else .null);
-        }
-        if (keep and compiled_exclusion != null) {
-            const compiled = compiled_exclusion.?;
-            keep = !(if (exclusion_needs_stored and exact_numbers)
-                try compiled.matchesPreservedNumbers(hit_alloc, match_id, parsed_stored.?)
-            else
-                try compiled.matches(hit_alloc, match_id, if (exclusion_needs_stored) parsed_stored.? else .null));
-        }
-
+        const keep = try patterns.matches(hit_alloc, match_id, stored, value_work, req.value_search_execution);
         keep_hits[i] = keep;
         if (keep) kept_len += 1;
     }
@@ -2553,7 +2655,7 @@ test "optional numeric range result membership keeps exceptional keys without re
         .{ .id = @constCast("recoverable") },
         .{ .id = @constCast("mapped"), .doc_ordinal = 4 },
     };
-    var membership = try patternLegacyMembershipAlloc(alloc, &legacy, .{});
+    var membership = try patternKeyMembershipAlloc(alloc, &legacy, .{});
     defer membership.deinit(alloc);
     var memo: PatternOrdinalMemo = .{};
     defer memo.deinit(alloc);
@@ -2567,8 +2669,8 @@ test "optional numeric range result membership keeps exceptional keys without re
     for (0..2) |_| {
         var resolved = try resolvePatternDocIdsAlloc(alloc, &primary, &membership, hits, null, executor, null, &memo, .{});
         defer resolved.deinit(alloc);
-        try std.testing.expect(resolvedPatternContainsHit(resolved, hits[1]));
-        try std.testing.expect(resolvedPatternContainsHit(resolved, hits[2]));
+        try std.testing.expect(resolved.contains(hits[1].doc_ordinal, hits[1].id));
+        try std.testing.expect(resolved.contains(hits[2].doc_ordinal, hits[2].id));
     }
     try std.testing.expectEqual(@as(usize, 1), harness.calls);
 }
@@ -2734,6 +2836,126 @@ test "applyStoredSearchPatternFilters applies resolved doc filters without store
     try std.testing.expectEqual(@as(?u64, 7), loader.seen_generation);
     try std.testing.expectEqual(@as(u32, 1), result.total_hits);
     try std.testing.expectEqualStrings("doc:b", result.hits[0].id);
+}
+
+test "applyStoredSearchPatternFilters keeps shared source identities distinct when public IDs collide" {
+    const Harness = struct {
+        const literal = "af1:chunk:c291cmNl:cGFydHM:0";
+        const Mode = enum { forward, reverse, keys, legacy };
+
+        fn parent(_: ?*anyopaque, a: Allocator, hit: types.SearchHit) ![]u8 {
+            return resolveChunkParentId(a, hit, .{ .ctx = null, .load_stored = TestStoredLoader.loadStored });
+        }
+
+        fn forward(_: ?*anyopaque, a: Allocator, keys: []const []const u8, _: ?u64) !doc_set.ResolvedDocSet {
+            return doc_set.fromOrdinalsAlloc(a, if (std.mem.eql(u8, keys[0], literal)) &.{7} else &.{9});
+        }
+
+        fn reverse(_: ?*anyopaque, a: Allocator, set: *const doc_set.ResolvedDocSet, _: ?u64) !?[]const []const u8 {
+            const keys = try doc_set.cloneDocKeysAlloc(a, if (set.containsOrdinal(7)) &.{literal} else &.{"source"});
+            return keys.doc_keys;
+        }
+
+        fn run(a: Allocator, mode: Mode, exclude: bool, select_member: bool) !void {
+            var raw: types.SearchResult = .{ .alloc = a, .hits = &.{}, .total_hits = 2 };
+            errdefer raw.deinit();
+            raw.hits = try a.alloc(types.SearchHit, 2);
+            @memset(raw.hits, .{ .id = &.{} });
+            for (raw.hits, 0..) |*hit, i| {
+                hit.id = try a.dupe(u8, literal);
+                hit.native_text_doc_id = @intCast(i);
+            }
+            raw.hits[1].artifact_ref = (try artifact_ids.decodeArtifactPublicIdAlloc(a, literal)).?;
+            const keys: doc_set.ResolvedDocSet = .{ .doc_keys = if (select_member) &.{"source"} else &.{literal} };
+            const gate: doc_set.ResolvedDocSet = switch (mode) {
+                .forward, .reverse => .{ .ordinals = if (select_member) &.{9} else &.{7} },
+                .keys => keys,
+                .legacy => .none,
+            };
+            var filter = doc_set.ResolvedDocFilter{};
+            if (exclude) filter.exclude = gate else filter.include = gate;
+            if (mode == .legacy) {
+                if (exclude) filter.legacy_exclude = keys else filter.legacy_include = keys;
+            }
+            var result = try applyStoredSearchPatternFilters(a, .{
+                .return_mode = .member,
+                .resolved_doc_filter = &filter,
+            }, raw, .{
+                .ctx = null,
+                .load_stored = TestStoredLoader.loadStored,
+                .resolve_parent_id = parent,
+                .load_parent_stored = TestChunkParentShaper.loadParentStored,
+                .resolve_doc_ids_to_doc_set = if (mode == .forward) forward else null,
+                .resolve_doc_set_doc_ids = if (mode == .reverse) reverse else null,
+            });
+            raw.hits = &.{};
+            defer result.deinit();
+            try std.testing.expectEqual(1, result.total_hits);
+            try std.testing.expectEqual(1, result.hits.len);
+            try std.testing.expectEqual(select_member != exclude, result.hits[0].artifact_ref != null);
+
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            var compiled = (try CountSourceFilter.init(arena.allocator(), .{ .resolved_doc_filter = &filter }, .{})).?;
+            const rows = [_]CountSourceFilter.Row{
+                .{ .id = literal },                   .{ .id = "source" },
+                .{ .id = literal, .doc_ordinal = 7 }, .{ .id = "source", .doc_ordinal = 9 },
+            };
+            var keep = [_]bool{ true, true, true, true };
+            try compiled.apply(a, &rows, &keep, null, .{
+                .ctx = null,
+                .resolve_doc_ids_to_doc_set = if (mode == .forward) forward else null,
+                .resolve_doc_set_doc_ids = if (mode == .reverse) reverse else null,
+            }, .{});
+            const selected = select_member != exclude;
+            try std.testing.expectEqualSlices(bool, &.{ !selected, selected, !selected, selected }, &keep);
+        }
+    };
+    inline for (std.meta.tags(Harness.Mode)) |mode| {
+        for ([_]bool{ true, false }) |exclude| {
+            for ([_]bool{ true, false }) |member| try Harness.run(std.testing.allocator, mode, exclude, member);
+        }
+    }
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{ Harness.Mode.reverse, false, true });
+}
+
+test "applyStoredSearchPatternFilters advances reverse membership once across count windows" {
+    const Harness = struct {
+        projected: usize = 0,
+        fn reverse(ctx: ?*anyopaque, alloc: Allocator, set: *const doc_set.ResolvedDocSet, _: ?u64) !?[]const []const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.projected += set.ordinals.len;
+            try std.testing.expect(set.ordinals.len <= 256);
+            var keys: std.ArrayListUnmanaged([]const u8) = .empty;
+            errdefer {
+                for (keys.items) |key| alloc.free(key);
+                keys.deinit(alloc);
+            }
+            try keys.ensureTotalCapacity(alloc, set.ordinals.len);
+            for (set.ordinals) |ordinal| keys.appendAssumeCapacity(try std.fmt.allocPrint(alloc, "source-{d}", .{ordinal}));
+            return try keys.toOwnedSlice(alloc);
+        }
+    };
+    const a = std.testing.allocator;
+    var ordinals: [513]doc_set.DocOrdinal = undefined;
+    for (&ordinals, 1..) |*slot, i| slot.* = @intCast(i);
+    var bitmap = @import("../../../encoding/roaring.zig").RoaringBitmap.init(a);
+    defer bitmap.deinit();
+    try bitmap.addSortedAscending(&ordinals);
+    for ([_]doc_set.ResolvedDocSet{ .{ .ordinals = &ordinals }, .{ .ordinal_bitmap = bitmap } }) |set| {
+        const by_source = doc_set.ResolvedDocFilter{ .include = set };
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var filter = (try CountSourceFilter.init(arena.allocator(), .{ .resolved_doc_filter = &by_source }, .{})).?;
+        var harness = Harness{};
+        const executor: CountSourceFilter.Resolver = .{ .ctx = &harness, .resolve_doc_ids_to_doc_set = null, .resolve_doc_set_doc_ids = Harness.reverse };
+        for ([_][]const u8{ "source-1", "source-3", "source-500", "source-1", "absent", "source-513" }, [_]usize{ 256, 256, 512, 512, 513, 513 }) |key, probes| {
+            var keep = [_]bool{true};
+            try filter.apply(a, &.{.{ .id = key }}, &keep, null, executor, .{});
+            try std.testing.expectEqual(!std.mem.eql(u8, key, "absent"), keep[0]);
+            try std.testing.expectEqual(probes, harness.projected);
+        }
+    }
 }
 
 test "applyStoredSearchPatternFilters uses hit ordinals for resolved doc filters" {

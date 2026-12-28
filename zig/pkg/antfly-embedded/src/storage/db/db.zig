@@ -55137,6 +55137,9 @@ fn ordinalProjectionFields(fields: []const []const u8, include_all_fields: bool)
 const PinnedSearchRead = struct {
     txn: *docstore_mod.DocStore.Txn,
     schema: ?schema_registry_mod.SchemaView,
+    // A count already holds a primary read. It can apply the ordinary
+    // privacy projection below without redirecting to a different view.
+    primary_filter: bool = false,
 };
 
 fn loadStoredSearchDocumentsMany(
@@ -55417,7 +55420,7 @@ fn loadStoredSearchDocumentsManyAt(
     defer privacy_arena.deinit();
     const privacy = @import("privacy_read.zig");
     const policy = try privacy.capture(self, privacy_arena.allocator());
-    if (pinned_read != null and policy != null and policy.?.prepared.policy.mode != .monitor)
+    if (pinned_read != null and !pinned_read.?.primary_filter and policy != null and policy.?.prepared.policy.mode != .monitor)
         return error.DenseSnapshotNeedsPrimary;
     var virtual_pages = std.heap.ArenaAllocator.init(alloc);
     defer virtual_pages.deinit();
@@ -58403,7 +58406,7 @@ fn loadDocumentTimestampsManyWithIdentityShape(self: *DB, alloc: Allocator, keys
     return timestamps;
 }
 
-const PresenceProbeTestPhase = enum { read, finished };
+const PresenceProbeTestPhase = enum { read, finished, parent_batch };
 threadlocal var test_presence_probe_hook: ?*const fn (PresenceProbeTestPhase) void = null;
 
 const presence_batch_limit = 256;
@@ -58524,6 +58527,151 @@ fn filterPresentSearchHitsMany(
     return keep;
 }
 
+const CountIdentity = @import("query/member_identity.zig");
+
+/// Select source rows only after proving physical membership. The sorted
+/// read and predicate program are shared by siblings without constructing
+/// public hits. Logical-value limits still charge each eligible posting.
+const CountParents = struct {
+    const Gate = db_query_result_shape.CountSourceFilter;
+    const Work = @import("../../search/value_query.zig").Work;
+    const Member = struct { doc: u32, key: CountIdentity.NativeKey };
+
+    const Resolver = struct {
+        txn: *docstore_mod.DocStore.Txn,
+        child: ?docstore_mod.DocStore.Txn = null,
+
+        fn fork(ctx: ?*anyopaque) !*docstore_mod.DocStore.Txn {
+            const self: *Resolver = @ptrCast(@alignCast(ctx.?));
+            if (self.child == null) self.child = try self.txn.forkRead();
+            return &self.child.?;
+        }
+
+        fn forward(ctx: ?*anyopaque, a: Allocator, ids: []const []const u8, generation: ?u64) !doc_set.ResolvedDocSet {
+            return doc_identity.resolvedDocSetForIdsAtGenerationTxn(a, try fork(ctx), ids, generation);
+        }
+
+        fn reverse(ctx: ?*anyopaque, a: Allocator, set: *const doc_set.ResolvedDocSet, generation: ?u64) !?[]const []const u8 {
+            const self: *Resolver = @ptrCast(@alignCast(ctx.?));
+            // Projections can cover many batches. Bound borrowed payloads
+            // to this batch while preserving the original visibility cut.
+            var batch = try self.txn.forkRead();
+            defer batch.abort();
+            return docIdsForOrdinalsAtGenerationTxnAlloc(a, &batch, set.ordinals, generation);
+        }
+    };
+
+    gate: ?Gate,
+    patterns: db_query_result_shape.StoredPatterns,
+    work: *Work,
+    verified: usize = 0,
+    // Consecutive postings commonly span many windows for one source.
+    // Carry only one owned key and verdict across scratch resets.
+    last_key: std.ArrayListUnmanaged(u8) = .empty,
+    last_result: ?bool = null,
+
+    fn count(
+        self: *@This(),
+        db: *DB,
+        req: *const types.SearchRequest,
+        scratch: Allocator,
+        temp: Allocator,
+        snapshot: *const index_mod.IndexSnapshot,
+        read: PinnedSearchRead,
+        members: []const Member,
+        keep: []bool,
+        seen: *CountIdentity.NativeSet,
+        control: PresenceControl,
+    ) !u32 {
+        const rows = try scratch.alloc(Gate.Row, members.len);
+        for (members, keep, rows) |member, present, *row| {
+            row.* = .{ .id = "" };
+            if (!present) continue;
+            row.id = if (member.key.member)
+                try internal_keys.decodeDocumentComponentAlloc(scratch, member.key.bytes) orelse return error.InvalidInternalUserKey
+            else
+                member.key.bytes;
+            if (self.gate) |*gate| if (gate.usesOrdinals()) {
+                row.doc_ordinal = try snapshot.docOrdinal(member.doc);
+            };
+        }
+        if (self.gate) |*gate| {
+            var resolver = Resolver{ .txn = read.txn };
+            defer if (resolver.child) |*child| child.abort();
+            try gate.apply(scratch, rows, keep, req.identity_read_generation, .{
+                .ctx = &resolver,
+                .resolve_doc_ids_to_doc_set = Resolver.forward,
+                .resolve_doc_set_doc_ids = Resolver.reverse,
+            }, control);
+        }
+
+        const filter = self.patterns.positive != null or self.patterns.negative != null;
+        var parents: std.StringArrayHashMapUnmanaged(?bool) = .empty;
+        var n: u32 = 0;
+        for (members, rows, keep) |member, row, *live| {
+            if (!live.*) continue;
+            if (!filter) {
+                n += @intFromBool(try seen.insert(member.doc, member.key));
+                continue;
+            }
+            if (self.patterns.logical and !req.value_search_execution.allow_scan) {
+                // A known-key waiver names public members, never their
+                // parents. Do not reset its allowance at a batch boundary.
+                self.verified += 1;
+                if (self.verified > types.max_canonical_hierarchy_groups) return error.ValueSearchRequiresScan;
+                const id = if (member.key.member)
+                    (try artifact_ids.resolvePublicArtifactIdentityAlloc(scratch, member.key.bytes)).id
+                else
+                    member.key.bytes;
+                if (!db_query_result_shape.knownVerificationKey(req, id, self.verified)) return error.ValueSearchRequiresScan;
+            }
+            if (self.last_result) |accepted| {
+                if (std.mem.eql(u8, row.id, self.last_key.items)) {
+                    if (accepted and try seen.insert(member.doc, member.key)) n += 1;
+                    live.* = false;
+                    continue;
+                }
+            }
+            try parents.put(scratch, row.id, null);
+        }
+        if (parents.count() == 0) return n;
+        try control.check();
+        const policy = req.value_search_execution;
+        if (self.patterns.logical) try self.patterns.bind(self.work, policy, if (policy.allow_scan) .scan else .known_keys);
+        if (builtin.is_test and self.patterns.needs_stored) {
+            if (test_presence_probe_hook) |hook| hook(.parent_batch);
+        }
+        const values = if (self.patterns.needs_stored)
+            try loadStoredSearchDocumentsManyAt(db, temp, parents.keys(), null, read)
+        else
+            null;
+        defer if (values) |bodies| freeOptionalOwnedBytes(temp, bodies);
+        try control.check();
+        var eval = std.heap.ArenaAllocator.init(temp);
+        defer eval.deinit();
+        for (members, rows, keep) |member, row, live| {
+            if (!live) continue;
+            const index = parents.getIndex(row.id).?;
+            const verdict = &parents.values()[index];
+            if (verdict.* == null or self.patterns.logical) {
+                try control.check();
+                _ = eval.reset(.retain_capacity);
+                const payload = if (values) |bodies| bodies[index] else null;
+                verdict.* = try self.patterns.matches(eval.allocator(), row.id, payload, self.work, policy);
+            }
+            if (verdict.*.? and try seen.insert(member.doc, member.key)) n += 1;
+        }
+        // A logical matcher charges work per candidate, including siblings.
+        if (!self.patterns.logical and self.patterns.needs_stored and members.len == presence_batch_limit) {
+            const last = parents.count() - 1;
+            self.last_key.clearRetainingCapacity();
+            try self.last_key.appendSlice(temp, parents.keys()[last]);
+            self.last_result = parents.values()[last];
+        }
+        return n;
+    }
+};
+
 // Native count queries need distinct physical members from the same view,
 // but no public IDs, payloads, ordinals, scores or result objects. Keep
 // variable-sized identities only through one sorted presence window.
@@ -58533,16 +58681,29 @@ fn countPresentTextMembers(
     snapshot: *const index_mod.IndexSnapshot,
     docs: *const @import("../../encoding/roaring.zig").RoaringBitmap,
     control: PresenceControl,
+    req: *const types.SearchRequest,
 ) !u32 {
     const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-    const identity = @import("query/member_identity.zig");
     try control.check();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var local_work: CountParents.Work = .{};
+    defer local_work.deinit(alloc);
+    const filtered = req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.resolved_doc_filter != null;
+    var parents: CountParents = if (filtered) .{
+        .work = req.value_search_work orelse &local_work,
+        .patterns = try db_query_result_shape.StoredPatterns.init(arena.allocator(), req),
+        .gate = try CountParents.Gate.init(arena.allocator(), req.*, control),
+    } else undefined;
+    defer if (filtered) parents.last_key.deinit(alloc);
     const matches = docs.cardinality();
     if (matches == 0) return 0;
-    var seen = try identity.NativeSet.init(alloc, snapshot, matches);
+    var seen = try CountIdentity.NativeSet.init(alloc, snapshot, matches);
     defer seen.deinit(alloc);
-    var txn = if (matches > presence_batch_limit) try self.core.store.beginReadTxn() else null;
+    var txn = if (filtered or matches > presence_batch_limit) try self.core.store.beginReadTxn() else null;
     defer if (txn) |*active| active.abort();
+    var schema = self.core.acquireSchemaView();
+    defer if (schema) |*view| view.release();
     var window = segment_mod.SegmentReadScratch.init(alloc, 128 * 1024);
     defer window.deinit();
     var items: [presence_batch_limit]PresenceBatch.ProbeKey = undefined;
@@ -58557,18 +58718,30 @@ fn countPresentTextMembers(
         const n = @min(remaining, presence_batch_limit);
         remaining -= n;
         var batch: PresenceBatch = .{ .pending = items[0..n], .pin = txn != null };
+        const members: []CountParents.Member = if (filtered) try scratch.alloc(CountParents.Member, n) else &.{};
         var used: usize = 0;
         for (0..n) |_| {
             const doc = it.next().?;
-            const key = try identity.NativeKey.read(scratch, snapshot, doc);
-            if (!try seen.insert(doc, key)) continue;
-            const physical = if (key.member) key.bytes else try encodeStoreLookupKeyAlloc(self, scratch, key.bytes);
+            const key = try CountIdentity.NativeKey.read(scratch, snapshot, doc);
+            // Ordinals can differ between duplicate historical postings.
+            // When residuals are active, deduplicate after their admission.
+            if (filtered) {
+                members[used] = .{ .doc = doc, .key = key };
+            } else if (!try seen.insert(doc, key)) continue;
+            const physical = if (key.member) key.bytes else try encodeStoreLookupKeyWithPinnedSchemaAlloc(self, scratch, key.bytes, schema);
             batch.append(physical, used);
             used += 1;
         }
         if (used == 0) continue;
         try batch.probe(self, scratch, alloc, control, if (txn) |*active| active else null, keep[0..used]);
-        total += @intCast(std.mem.count(bool, keep[0..used], &.{true}));
+        total += if (filtered)
+            try parents.count(self, req, scratch, alloc, snapshot, .{
+                .txn = &txn.?,
+                .schema = schema,
+                .primary_filter = true,
+            }, members[0..used], keep[0..used], &seen, control)
+        else
+            @as(u32, @intCast(std.mem.count(bool, keep[0..used], &.{true})));
     }
     try control.check();
     return total;
@@ -99451,12 +99624,14 @@ test "db query drops full text hits whose stored document row was deleted direct
 }
 
 const DeleteAfterPresenceWindow = struct {
+    threadlocal var parent_batches: usize = 0;
     threadlocal var owner: *DB = undefined;
     threadlocal var key: []const u8 = undefined;
     threadlocal var windows: usize = 0;
     threadlocal var failure: ?anyerror = null;
 
     fn observe(phase: PresenceProbeTestPhase) void {
+        if (phase == .parent_batch) parent_batches += 1;
         if (phase != .finished) return;
         windows += 1;
         if (windows == 1) owner.core.store.delete(key) catch |err| {
@@ -99565,9 +99740,56 @@ test "db text totals require presence for distinct native members in bounded mem
         try std.testing.expect(budget.alloc_calls < count / 4);
     }
 
+    // Filtering is by the document that owns each member. A predicate on
+    // one shared source must not reintroduce a candidate-sized hit list.
+    test_presence_probe_hook = null;
+    const source = try internal_keys.documentKeyAlloc(scratch, "source");
+    try db.core.store.put(source, "{\"category\":\"garden\"}");
+    const by_key = doc_set.ResolvedDocFilter{ .include = .{ .doc_keys = &.{"source"} } };
+    // Removing the source after the first physical read must be invisible
+    // to this count, including the first parent read and every later window.
+    DeleteAfterPresenceWindow.windows = 0;
+    DeleteAfterPresenceWindow.parent_batches = 0;
+    DeleteAfterPresenceWindow.key = source;
+    test_presence_probe_hook = DeleteAfterPresenceWindow.observe;
+    for ([_]types.SearchRequest{
+        .{ .filter_query_json = "{\"term\":{\"category\":\"garden\"}}" },
+        .{ .exclusion_query_json = "{\"doc_id\":[\"source\"]}" },
+        .{ .resolved_doc_filter = &by_key },
+    }, [_]u32{ count - 1, 1, count - 1 }) |request, expected| {
+        var req = request;
+        req.index_name = "text";
+        req.return_mode = .member;
+        req.count_only = true;
+        req.limit = 0;
+        var budget = @import("../lite/test_allocator.zig").BudgetAllocator{ .backing = a };
+        var result = try db.searchTextQuery(budget.allocator(), req, .{ .match_all = {} });
+        defer result.deinit();
+        try std.testing.expectEqual(expected, result.total_hits);
+        try std.testing.expectEqual(types.TotalHitsRelation.exact, result.total_hits_relation);
+        try std.testing.expectEqual(0, result.hits.len);
+        try std.testing.expect(budget.peak < 512 * 1024);
+        try std.testing.expect(budget.alloc_calls < count / 4);
+    }
+    if (DeleteAfterPresenceWindow.failure) |err| return err;
+    test_presence_probe_hook = null;
+    // The first batch reads the common source once. The last reads
+    // the distinct primary whose key equals one member's public ID.
+    try std.testing.expectEqual(2, DeleteAfterPresenceWindow.parent_batches);
+    const term = "{\"term\":{\"category\":\"garden\"}}";
+    var fresh = try db.searchTextQuery(a, .{
+        .index_name = "text",
+        .return_mode = .member,
+        .count_only = true,
+        .filter_query_json = term,
+        .limit = 0,
+    }, .{ .match_all = {} });
+    defer fresh.deinit();
+    try std.testing.expectEqual(0, fresh.total_hits);
+    try db.core.store.put(source, "{\"category\":\"garden\"}");
+
     // The first member occurs in both segments, the literal occurs as
     // both a raw and encoded primary, and the last posting is missing.
-    test_presence_probe_hook = null;
     const snapshot = index.acquireSnapshot();
     defer snapshot.release();
     var subset = @import("../../encoding/roaring.zig").RoaringBitmap.init(a);
@@ -99575,10 +99797,55 @@ test "db text totals require presence for distinct native members in bounded mem
     try subset.addSortedAscending(&.{ 0, count, count + 32, count + 33, count + 34 });
     const Check = struct {
         fn run(alloc: Allocator, owner: *DB, snap: *const index_mod.IndexSnapshot, docs: *const @import("../../encoding/roaring.zig").RoaringBitmap) !void {
-            try std.testing.expectEqual(2, try countPresentTextMembers(owner, alloc, snap, docs, .{}));
+            try std.testing.expectEqual(2, try countPresentTextMembers(owner, alloc, snap, docs, .{}, &.{}));
+            try std.testing.expectEqual(1, try countPresentTextMembers(owner, alloc, snap, docs, .{}, &.{ .filter_query_json = term }));
         }
     };
     try std.testing.checkAllAllocationFailures(a, Check.run, .{ &db, snapshot, &subset });
+
+    // Sharing a body or deduplicating the final identity must not bypass
+    // per-candidate verification work or the bounded known-key waiver.
+    const logical = "{\"value\":{\"kind\":\"equals\",\"field\":\"category\",\"text\":\"garden\"}}";
+    var verify = types.SearchRequest{ .filter_query_json = logical, .resolved_doc_filter = &by_key };
+    try std.testing.expectError(error.ValueSearchRequiresScan, countPresentTextMembers(&db, a, snapshot, &subset, .{}, &verify));
+    verify.value_search_execution = .{ .allow_scan = true, .max_documents = 1 };
+    try std.testing.expectError(error.ValueSearchLimitExceeded, countPresentTextMembers(&db, a, snapshot, &subset, .{}, &verify));
+    verify.value_search_execution = .{};
+    verify.value_search_candidate_keys = &.{literal.id};
+    try std.testing.expectError(error.ValueSearchRequiresScan, countPresentTextMembers(&db, a, snapshot, &subset, .{}, &verify));
+    verify.value_search_candidate_keys = &.{ literal.id, literal.id };
+    try std.testing.expectEqual(1, try countPresentTextMembers(&db, a, snapshot, &subset, .{}, &verify));
+    // The index predates ordinals. Recover the source through the
+    // forward directory, then through a reverse-only historical record.
+    // Remove the exact identity record needed after each physical read.
+    const ordinal = blk: {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        const identity = try doc_identity.ensureOrdinalTxn(a, &txn, 1, 1, 1, "source");
+        try txn.commit();
+        break :blk identity.ordinal;
+    };
+    const by_ordinal = doc_set.ResolvedDocFilter{ .include = .{ .ordinals = &.{ordinal} } };
+    const state = internal_keys.identityOrdinalStateKey(ordinal);
+    const reverse = internal_keys.identityOrdinalToDocKey(ordinal);
+    var historical = @import("../../encoding/roaring.zig").RoaringBitmap.init(a);
+    defer historical.deinit();
+    try historical.addSortedAscending(&.{ 0, count });
+    try std.testing.expectEqual(null, try snapshot.docOrdinal(0));
+    for ([_][]const u8{ &state, &reverse }, 0..) |removed, step| {
+        if (step != 0) try db.core.store.delete(try internal_keys.identityDocToOrdinalKeyAlloc(scratch, "source"));
+        const saved = try db.core.store.get(scratch, removed);
+        DeleteAfterPresenceWindow.key = removed;
+        DeleteAfterPresenceWindow.windows = 0;
+        test_presence_probe_hook = DeleteAfterPresenceWindow.observe;
+        defer test_presence_probe_hook = null;
+        try std.testing.expectEqual(1, try countPresentTextMembers(&db, a, snapshot, &historical, .{}, &.{ .resolved_doc_filter = &by_ordinal }));
+        if (DeleteAfterPresenceWindow.failure) |err| return err;
+        try std.testing.expectEqual(1, DeleteAfterPresenceWindow.windows);
+        try std.testing.expectError(error.NotFound, db.core.store.get(scratch, removed));
+        try db.core.store.put(removed, saved);
+    }
+
     const Cancel = struct {
         threadlocal var stopped: std.atomic.Value(bool) = .init(false);
         fn observe(phase: PresenceProbeTestPhase) void {
@@ -99587,7 +99854,7 @@ test "db text totals require presence for distinct native members in bounded mem
     };
     Cancel.stopped.store(false, .release);
     test_presence_probe_hook = Cancel.observe;
-    try std.testing.expectError(error.Cancelled, countPresentTextMembers(&db, a, snapshot, &subset, .{ .worker_stop = &Cancel.stopped }));
+    try std.testing.expectError(error.Cancelled, countPresentTextMembers(&db, a, snapshot, &subset, .{ .worker_stop = &Cancel.stopped }, &.{}));
 }
 
 test "db text totals require presence proof beyond the requested page" {
@@ -133666,6 +133933,7 @@ test "db hybrid search does not hard-filter dense leg with scoring full_text" {
                 switch (phase) {
                     .read => physical_reads += 1,
                     .finished => signal.store(true, .release),
+                    .parent_batch => {},
                 }
             }
         };
