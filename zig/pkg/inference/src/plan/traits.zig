@@ -97,6 +97,7 @@ pub fn entry(comptime op: Op) Entry {
         .boundaryWeight => .{ .behavior = .persistent },
         .boundaryActivation, .boundaryLinear, .boundaryEmbedding, .boundaryKernel, .relativeBoundaryAttention, .boundaryFusedFfn => .{ .behavior = .pure },
         .boundaryFusedFfnAvailable => .{ .behavior = .query },
+        .boundaryQkv => .{},
         .stageReadback => .{ .behavior = .pure },
         .windowedSelfAttention => .{ .trace = "windowedSelfAttentionOp" },
         .channelSelfAttention => .{ .trace = "channelSelfAttentionOp" },

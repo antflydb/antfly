@@ -438,6 +438,9 @@ pub const Stats = struct {
     record_ns: u64 = 0,
     exec_ns: u64 = 0,
     free_ns: u64 = 0,
+    /// Relaunching recorded frames, and opening frames to record.
+    relaunch_ns: u64 = 0,
+    frame_begin_ns: u64 = 0,
 };
 
 /// What a backend adds to the generic call-by-call replay. A CUDA graph
@@ -1644,6 +1647,10 @@ pub const PlanCompute = struct {
             if (try self.segmentBoundary(nodes, &frame, &survivors)) {
                 frame.key = key;
                 frame.step = self.step;
+                const relaunch_start = if (self.options.profile) monotonicNs() else 0;
+                defer if (self.options.profile) {
+                    self.stats.relaunch_ns += monotonicNs() -| relaunch_start;
+                };
                 const relaunched = self.relaunch(nodes, &frame, survivors) catch |err| {
                     for (nodes) |other| if (!other.done) self.discard(other);
                     return err;
@@ -1663,7 +1670,9 @@ pub const PlanCompute = struct {
             self.frame_scope = self.inner.decoderRuntimeBeginPlannedComputeScope() catch false;
             if (self.frame_scope and self.options.parallel_row_kernels) self.inner.decoderRuntimeSetParallelRowKernels(true);
         }
+        const begin_start = if (self.options.profile) monotonicNs() else 0;
         const framed = continued or (may_frame and self.beginFrame(nodes, &frame));
+        if (self.options.profile) self.stats.frame_begin_ns += monotonicNs() -| begin_start;
         errdefer if (framed) self.cancelFrame();
 
         var failure: ?anyerror = null;

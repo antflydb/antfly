@@ -289,6 +289,8 @@ fn executePlanned(comptime windows: bool, cb: *const ops.ComputeBackend, allocat
         }
     };
     const forward = Forward{ .allocator = allocator, .output_allocator = output_allocator, .config = config, .prepared = prepared, .schemas = schemas, .options = options };
+    const started = if (plan_mod.stats_requested()) platform.time.monotonicNs() else 0;
+    defer if (started != 0) std.log.info("gliner boundary request us: planned={d}", .{(platform.time.monotonicNs() -| started) / 1000});
     return plan_mod.runOnce(allocator, cb.*, planCache(), planKey(windows, config, prepared, schemas, options), .hidden, Forward, forward);
 }
 
@@ -296,6 +298,8 @@ fn execute(comptime windows: bool, cb: *const ops.ComputeBackend, allocator: std
     if (!Math.plannedBackend(cb) and cb.hasBoundaryOps() and planRequested()) {
         if (try executePlanned(windows, cb, allocator, output_allocator, config, prepared, schemas, requested_options)) |result| return result;
     }
+    const direct_started = if (!Math.plannedBackend(cb) and plan_mod.stats_requested()) platform.time.monotonicNs() else 0;
+    defer if (direct_started != 0) std.log.info("gliner boundary request us: direct={d}", .{(platform.time.monotonicNs() -| direct_started) / 1000});
     var options = requested_options;
     options.backend = cb.kind();
     try checkBackend(cb);
