@@ -125,6 +125,7 @@ class LiteralSourceOwnership(unittest.TestCase):
         for name in (
             "common_config",
             "api_local_backups",
+            "api_local_table_writes",
             "storage_db_resolver_curation",
             "metadata_local_index_reconcile",
         ):
@@ -176,6 +177,28 @@ class LiteralSourceOwnership(unittest.TestCase):
                             root, source / coordination
                         )
                         self.assertIsNone(path, path)
+
+    def test_retained_read_provider_stays_with_the_storage_kernel(self):
+        source = measurement.ZIG_ROOT / "pkg/antfly/src"
+        provider = source / "capi/server_owner.zig"
+        kernel = source / "runtime_storage_kernel_root.zig"
+        self.assertTrue(provider.is_file())
+        self.assertIsNotNone(measurement.literal_import_path(kernel, provider))
+        self.assertIsNotNone(
+            measurement.literal_import_path(kernel, source / "api/table_reads.zig")
+        )
+        path = measurement.literal_import_path(kernel, source / "api/table_writes.zig")
+        self.assertIsNone(path, path)
+
+        # These test objects compile independently of the storage provider.
+        # Catch fixture imports even if the provider changes how it routes reads.
+        for name in (
+            "storage_kernel_owner_test_root.zig",
+            "enrichment_compute_test_root.zig",
+        ):
+            with self.subTest(root=name):
+                path = measurement.literal_import_path(source / name, provider)
+                self.assertIsNone(path, path)
 
     def test_shared_query_transforms_do_not_import_coordination(self):
         source = measurement.ZIG_ROOT / "pkg/antfly/src"
