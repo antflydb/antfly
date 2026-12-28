@@ -3196,6 +3196,10 @@ pub fn descriptorProjectionFromRoutingSnapshot(
     return null;
 }
 
+pub fn descriptorIndexes(table: *const metadata_table_manager.TableRecord) []const u8 {
+    return if (table.query_indexes_json.len != 0) table.query_indexes_json else table.indexes_json;
+}
+
 pub fn descriptorProjectionFromTableRange(alloc: std.mem.Allocator, table: metadata_table_manager.TableRecord, range: metadata_table_manager.RangeRecord) !TableGroupDescriptorProjection {
     if (range.table_id != table.table_id) return error.IdentityNamespaceMismatch;
     return descriptorProjectionFromValues(
@@ -3204,7 +3208,7 @@ pub fn descriptorProjectionFromTableRange(alloc: std.mem.Allocator, table: metad
         metadata_table_manager.rangeDocIdentityShardId(range),
         metadata_table_manager.rangeDocIdentityRangeId(range),
         table.schema_json,
-        if (table.query_indexes_json.len != 0) table.query_indexes_json else table.indexes_json,
+        descriptorIndexes(&table),
         table.storage,
         table.sql_persistence,
         .{ .start = range.start_key, .end = range.end_key orelse "" },
@@ -3276,7 +3280,8 @@ fn descriptorProjectionFromValues(
     };
 }
 
-fn restoreIdentityFromRange(range: metadata_table_manager.RangeRecord) ?@import("../storage/restore_identity.zig").Identity {
+/// The strings in this view are owned by the pinned metadata snapshot.
+pub fn restoreIdentityFromRange(range: metadata_table_manager.RangeRecord) ?@import("../storage/restore_identity.zig").Identity {
     if (range.restore_backup_id.len == 0) return null;
     return .{
         .backup_id = range.restore_backup_id,

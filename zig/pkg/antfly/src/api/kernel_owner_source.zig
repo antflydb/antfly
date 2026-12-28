@@ -2507,6 +2507,14 @@ pub const ProvisionedKernelOwnerSource = struct {
         miss_count: u64 = 0,
     };
 
+    /// Valid only during synchronous owner admission. A resident owner
+    /// copies descriptor bytes before the admission call returns.
+    const ReadPoint = struct {
+        path: []const u8,
+        descriptor: descriptor_contract.Descriptor,
+        observation: ?metadata_api.CatalogRoutingChangeToken,
+    };
+
     pub const LoadedDescriptor = struct {
         catalog_observation: ?metadata_api.CatalogRoutingChangeToken = null,
         path: []u8,
@@ -2532,6 +2540,10 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .restore = self.restore,
                 .initial_child_bootstrap_json = self.initial_child_bootstrap_json orelse "",
             };
+        }
+
+        fn readPoint(self: *const LoadedDescriptor) ReadPoint {
+            return .{ .path = self.path, .descriptor = self.view(), .observation = self.catalog_observation };
         }
 
         fn readControls(self: *const LoadedDescriptor, base: ReadControls) ReadControls {
@@ -8152,7 +8164,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         input: ReadControls,
         query_id: ?u64,
         fence_trace: ?*FenceTrace,
-        point: ?*const metadata_api.CatalogRoutingSnapshot,
+        point: ?ReadPoint,
     ) !Lease {
         var controls = input;
         try controls.check();
@@ -8168,14 +8180,15 @@ pub const ProvisionedKernelOwnerSource = struct {
                 t.enter(.descriptor);
                 t.descriptor_source = if (refreshed) .refreshed else if (point != null) .shared else .independent;
             }
-            var descriptor = if (!refreshed and point != null)
-                try self.loadDescriptorFromRoutingSnapshot(self.alloc, group_id, table_name, point.?.*)
+            var loaded: ?LoadedDescriptor = if (!refreshed and point != null)
+                null
             else
                 try self.loadDescriptorForAdmission(self.alloc, group_id, table_name, budget, if (refreshed) .refresh else if (has_point_projection) .applied else .routed);
+            defer if (loaded) |*owned| owned.deinit(self.alloc);
+            const descriptor = if (loaded) |*owned| owned.readPoint() else point.?;
             if (fence_trace) |t| t.enter(.owner);
-            defer descriptor.deinit(self.alloc);
             try controls.check();
-            var view = descriptor.view();
+            var view = descriptor.descriptor;
             if (view.sql_persistence) |native| {
                 // Public/raw callers cannot borrow a native owner merely by
                 // knowing its physical name, even on a stale-read path. Receiver
@@ -8204,7 +8217,8 @@ pub const ProvisionedKernelOwnerSource = struct {
                 view.initial_range = null;
             }
             if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=acquire_descriptor at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
-            var admission_controls = descriptor.readControls(controls);
+            var admission_controls = controls;
+            admission_controls.catalog_observation = descriptor.observation;
             admission_controls.trace_query_id = query_id;
             return self.acquireDescriptorWithMode(group_id, table_name, descriptor.path, view, false, .resident, admission_controls) catch |err| {
                 if (err != error.StorageKernelOwnerStaleDescriptor or refreshed or !has_point_projection) return err;
@@ -11921,7 +11935,9 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     fn acquireStatementOwner(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, controls: ReadControls, point: ?*const metadata_api.CatalogRoutingSnapshot) !Lease {
         try controls.check();
-        var lease = try self.acquireWithQueryTrace(group, table, controls, null, null, point);
+        var supplied = if (point) |cut| try self.loadDescriptorFromRoutingSnapshot(self.alloc, group, table, cut.*) else null;
+        defer if (supplied) |*owned| owned.deinit(self.alloc);
+        var lease = try self.acquireWithQueryTrace(group, table, controls, null, null, if (supplied) |*owned| owned.readPoint() else null);
         errdefer lease.deinit();
         lock(&self.mutex.state);
         defer self.mutex.unlock();
@@ -14423,9 +14439,15 @@ pub const ProvisionedKernelOwnerSource = struct {
     };
 
     const DescriptorBatch = struct {
+        const Metadata = @import("../metadata/table_manager.zig");
+        const GroupIndex = std.AutoHashMapUnmanaged(u64, *const Metadata.RangeRecord);
+
         source: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,
         cut: table_catalog.AuthoritativeTableRoutingSnapshot,
+        definition: *const Metadata.TableRecord,
+        groups: GroupIndex,
+        physical_indexes: ?[]u8,
 
         fn open(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, opts: db_types.ScanOptions) !?table_read_source.StatementDescriptors {
             const source: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
@@ -14434,13 +14456,31 @@ pub const ProvisionedKernelOwnerSource = struct {
             const budget = ReadControls.from(opts).catalogBudget(catalog);
             var cut = (try table_catalog.captureTableRouting(alloc, catalog, table, budget, false)) orelse return null;
             errdefer cut.deinit(alloc);
+            // The point owns schema and restore bytes until every capture
+            // has joined. Strip alias controls once, then borrow per shard.
+            const definition = table_catalog.findTableByName(cut.snapshot.value.tables, table) orelse return error.TopologyChanged;
+            const indexes = table_catalog.descriptorIndexes(definition);
+            const physical = try @import("antfly_local_sources").api_index_metadata.aliases.physicalProjectionIfNeeded(alloc, indexes);
+            errdefer if (physical) |bytes| alloc.free(bytes);
+            var groups: GroupIndex = .empty;
+            errdefer groups.deinit(alloc);
+            try groups.ensureTotalCapacity(alloc, std.math.cast(u32, cut.ranges.len) orelse return error.InvalidCatalogProjection);
+            for (cut.ranges, 0..) |range, i| {
+                try budget.checkpointIndex(i);
+                const slot = groups.getOrPutAssumeCapacity(range.group_id);
+                if (slot.found_existing or range.table_id != definition.table_id) return error.InvalidCatalogProjection;
+                slot.value_ptr.* = range;
+            }
+            try budget.checkpoint();
             const batch = try alloc.create(@This());
-            batch.* = .{ .source = source, .alloc = alloc, .cut = cut };
+            batch.* = .{ .source = source, .alloc = alloc, .cut = cut, .definition = definition, .groups = groups, .physical_indexes = physical };
             return .{ .ptr = batch, .capture = DescriptorBatch.capture, .release = DescriptorBatch.release };
         }
 
         fn release(raw: *anyopaque) void {
             const batch: *@This() = @ptrCast(@alignCast(raw));
+            batch.groups.deinit(batch.alloc);
+            if (batch.physical_indexes) |bytes| batch.alloc.free(bytes);
             batch.cut.deinit(batch.alloc);
             batch.alloc.destroy(batch);
         }
@@ -14453,18 +14493,39 @@ pub const ProvisionedKernelOwnerSource = struct {
                 route.table_id != cut.table_id or route.topology_epoch != cut.topology_epoch or
                 route.requires_statement_timeline != cut.requires_statement_timeline or
                 route.catalog_revision > snap.catalog_revision or !std.meta.eql(route.statement_timeline, cut.statement_timeline)) return false;
-            for (snap.tables) |t| {
-                if (t.table_id == cut.table_id and std.mem.eql(u8, table, t.name)) break;
-            } else return false;
-            for (cut.ranges) |range| if (range.group_id == group) return std.meta.eql(route.route, cut.routeForRange(range));
-            return false;
+            if (!std.mem.eql(u8, table, batch.definition.name)) return false;
+            const range = batch.groups.get(group) orelse return false;
+            return std.meta.eql(route.route, cut.routeForRange(range));
+        }
+
+        fn borrow(batch: *const @This(), route: metadata_api.CatalogRouteFence, group: u64, table: []const u8, buffer: []u8) !?ReadPoint {
+            if (!batch.matches(route, group, table)) return null;
+            const definition = batch.definition;
+            if (definition.storage) |settings| try settings.requireServerPrimaryAvailable();
+            const range = batch.groups.get(group).?;
+            const ns = route.route.identity_namespace;
+            const snap = &batch.cut.snapshot.value;
+            const path = std.fmt.bufPrint(buffer, "{s}/group-{d}/table-db", .{ batch.source.replica_root_dir, group }) catch return error.NameTooLong;
+            return .{
+                .path = path,
+                .observation = .{ .metadata_group_id = snap.metadata_group_id, .metadata_incarnation = snap.metadata_incarnation, .revision = snap.catalog_revision },
+                .descriptor = .{
+                    .lsm_root_generation = batch.source.visibleRootGeneration(group),
+                    .identity = .{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id },
+                    .schema_json = definition.schema_json,
+                    .indexes_json = batch.physical_indexes orelse table_catalog.descriptorIndexes(definition),
+                    .table_storage = definition.storage,
+                    .sql_persistence = definition.sql_persistence,
+                    .initial_range = .{ .start = range.start_key, .end = range.end_key orelse "" },
+                    .restore = table_catalog.restoreIdentityFromRange(range.*),
+                },
+            };
         }
 
         fn capture(raw: *anyopaque, ptr: *anyopaque, alloc: std.mem.Allocator, route: metadata_api.CatalogRouteFence, group: u64, table: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency) !?table_read_source.StatementReadFence {
             const batch: *const @This() = @ptrCast(@alignCast(raw));
             if (ptr != @as(*anyopaque, @ptrCast(batch.source))) return error.TopologyChanged;
-            const point = if (batch.matches(route, group, table)) &batch.cut.snapshot.value else null;
-            return captureRouted(ptr, alloc, route, group, table, opts, consistency, point);
+            return captureRouted(ptr, alloc, route, group, table, opts, consistency, batch);
         }
     };
 
@@ -14472,7 +14533,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         return captureRouted(ptr, alloc, route, group, table, opts, consistency, null);
     }
 
-    fn captureRouted(ptr: *anyopaque, alloc: std.mem.Allocator, route: metadata_api.CatalogRouteFence, group: u64, table: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency, point: ?*const metadata_api.CatalogRoutingSnapshot) !?table_read_source.StatementReadFence {
+    fn captureRouted(ptr: *anyopaque, alloc: std.mem.Allocator, route: metadata_api.CatalogRouteFence, group: u64, table: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency, batch: ?*const DescriptorBatch) !?table_read_source.StatementReadFence {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
         var trace = FenceTrace.init();
         defer if (trace) |*t| {
@@ -14501,6 +14562,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (trace) |*t| t.enter(.owner);
         var controls = ReadControls.from(opts).withRoute(route);
         controls.statement_capture = true;
+        try controls.check();
+        // Route validation and read preparation can observe a replacement
+        // without changing the catalog revision. Sample the resident root
+        // immediately before admission, never at the start of the wave.
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const point = if (batch) |descriptors| try descriptors.borrow(route, group, table, &buffer) else null;
         var owner = self.acquireWithQueryTrace(group, table, controls, null, if (trace) |*t| t else null, point) catch |err| switch (err) {
             // No owner or fence has been issued. A missing applied
             // descriptor or a draining owner is a busy capture, just like
@@ -19366,6 +19433,80 @@ test "owner descriptor admission reuses a split source and reopens its persisted
     }
 }
 
+test "owner descriptor admission shares physical definitions while sampling roots at admission" {
+    const Source = ProvisionedKernelOwnerSource;
+    const alloc = std.testing.allocator;
+    const Fixture = struct {
+        const Metadata = @import("../metadata/table_manager.zig");
+        const tables = [_]Metadata.TableRecord{.{
+            .table_id = 1,
+            .name = "docs",
+            .schema_json = "{}",
+            .indexes_json = "{\"old\":{}}",
+            .query_indexes_json = "{\"a\":{},\"b\":{},\"_index_aliases\":{\"live\":{\"index\":\"a\"}},\"_index_alias_epoch\":\"one\"}",
+        }};
+        const ranges = [_]Metadata.RangeRecord{
+            .{ .table_id = 1, .group_id = 2, .range_id = 12, .doc_identity_shard_id = 2, .start_key = "", .end_key = "m" },
+            .{ .table_id = 1, .group_id = 3, .range_id = 13, .doc_identity_shard_id = 3, .start_key = "m", .restore_backup_id = "backup", .restore_location = "fixture", .restore_snapshot_path = "snapshot" },
+        };
+
+        captures: usize = 0,
+        releases: usize = 0,
+        samples: usize = 0,
+        generation: u64 = 4,
+        fn capture(ptr: *anyopaque, _: []const u8, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.captures += 1;
+            return .{ .metadata_group_id = 11, .catalog_revision = 42, .tables = @constCast(&tables), .ranges = @constCast(&ranges) };
+        }
+        fn release(ptr: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.releases += 1;
+        }
+        fn visible(ptr: *anyopaque, _: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.samples += 1;
+            return self.generation;
+        }
+    };
+    var fixture: Fixture = .{};
+    var source = Source.init(alloc, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    var vtable = source.catalog.vtable.*;
+    vtable.table_routing_snapshot = Fixture.capture;
+    vtable.free_routing_snapshot = Fixture.release;
+    source.catalog = .{ .ptr = &fixture, .vtable = &vtable };
+    source.group_visible_root_generation = .{ .ptr = &fixture, .visible_root_generation_for_group = Fixture.visible };
+    {
+        const shared = (try Source.DescriptorBatch.open(&source, alloc, "docs", .{})).?;
+        defer shared.release(shared.ptr);
+        const batch: *const Source.DescriptorBatch = @ptrCast(@alignCast(shared.ptr));
+        try std.testing.expectEqual(@as(usize, 0), fixture.samples);
+        const left_route = batch.cut.fenceForRoute(batch.cut.routeForRange(batch.cut.ranges[0]));
+        const right_route = batch.cut.fenceForRoute(batch.cut.routeForRange(batch.cut.ranges[1]));
+        var left_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var right_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const left = (try batch.borrow(left_route, 2, "docs", &left_path)).?;
+        fixture.generation += 1;
+        const right = (try batch.borrow(right_route, 3, "docs", &right_path)).?;
+        try std.testing.expectEqualStrings("/unused/group-2/table-db", left.path);
+        try std.testing.expectEqualStrings("/unused/group-3/table-db", right.path);
+        try std.testing.expectEqual(@as(u64, 4), left.descriptor.lsm_root_generation);
+        try std.testing.expectEqual(@as(u64, 5), right.descriptor.lsm_root_generation);
+        try std.testing.expectEqualStrings("{\"a\":{},\"b\":{}}", left.descriptor.indexes_json);
+        try std.testing.expect(left.descriptor.indexes_json.ptr == right.descriptor.indexes_json.ptr);
+        try std.testing.expectEqualStrings("m", left.descriptor.initial_range.?.end);
+        try std.testing.expectEqualStrings("m", right.descriptor.initial_range.?.start);
+        try std.testing.expect(left.descriptor.restore == null);
+        try std.testing.expectEqualStrings("backup", right.descriptor.restore.?.backup_id);
+        try std.testing.expectEqualStrings("snapshot", right.descriptor.restore.?.snapshot_path);
+        try std.testing.expect(try batch.borrow(left_route, 3, "docs", &left_path) == null);
+        try std.testing.expectEqual(@as(usize, 2), fixture.samples);
+        try std.testing.expectEqual(@as(usize, 0), fixture.releases);
+    }
+    try std.testing.expectEqual(@as(usize, 1), fixture.captures);
+    try std.testing.expectEqual(@as(usize, 1), fixture.releases);
+}
+
 test "owner descriptor admission refreshes stale point captures once before execution" {
     const Source = ProvisionedKernelOwnerSource;
     const Fixture = struct {
@@ -19469,7 +19610,22 @@ test "owner descriptor admission refreshes stale point captures once before exec
             try std.testing.expect(!batch.matches(moved, 2, "docs"));
             // The batch is stale relative to the resident descriptor. Refresh
             // only this owner once before returning a lease.
-            var lease = try source.acquireWithQueryTrace(2, "docs", controls, null, null, &batch.cut.snapshot.value);
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const point = (try batch.borrow(route, 2, "docs", &buffer)).?;
+            var expected = try source.loadDescriptorFromRoutingSnapshot(std.testing.allocator, 2, "docs", batch.cut.snapshot.value);
+            defer expected.deinit(std.testing.allocator);
+            try std.testing.expectEqualStrings(expected.path, point.path);
+            const owned_view = expected.view();
+            try std.testing.expectEqual(owned_view.lsm_root_generation, point.descriptor.lsm_root_generation);
+            try std.testing.expect(owned_view.identity.eql(point.descriptor.identity));
+            try std.testing.expectEqualStrings(owned_view.schema_json, point.descriptor.schema_json);
+            try std.testing.expectEqualStrings(owned_view.indexes_json, point.descriptor.indexes_json);
+            try std.testing.expect(descriptor_contract.initialRangesEqual(owned_view.initial_range, point.descriptor.initial_range));
+            try std.testing.expect(std.meta.eql(owned_view.table_storage, point.descriptor.table_storage));
+            try std.testing.expectEqualDeep(expected.catalog_observation, point.observation);
+            try std.testing.expect(point.descriptor.schema_json.ptr == batch.definition.schema_json.ptr);
+            try std.testing.expect(try batch.borrow(newer, 2, "docs", &buffer) == null);
+            var lease = try source.acquireWithQueryTrace(2, "docs", controls, null, null, point);
             defer lease.deinit();
             try std.testing.expect(lease.entry == &entry);
         } else if (mode >= 4) {
