@@ -8466,15 +8466,24 @@ def test_clustered_managed_relational_range_reads(
     ]
 
     def connect(auth, *, connect_timeout=10):
-        connection = psycopg.connect(
-            host=cluster.host,
-            port=cluster.pgwire_ports[origin - 1],
-            user=auth[0],
-            password=auth[1],
-            dbname="default",
-            autocommit=True,
-            connect_timeout=connect_timeout,
-        )
+        offsets = _managed_log_offsets(cluster)
+        started = time.monotonic()
+        try:
+            connection = psycopg.connect(
+                host=cluster.host,
+                port=cluster.pgwire_ports[origin - 1],
+                user=auth[0],
+                password=auth[1],
+                dbname="default",
+                autocommit=True,
+                connect_timeout=connect_timeout,
+            )
+        except psycopg.OperationalError as exc:
+            exc.add_note(
+                f"Startup failed after {time.monotonic() - started:.1f}s, "
+                f"diagnostics={_managed_error_classes(offsets)}"
+            )
+            raise
         # Exercise more SQL shapes than the server's 64 named statements.
         # Let psycopg retire old plans before preparing the next one.
         connection.prepared_max = 56
@@ -8553,7 +8562,9 @@ def test_clustered_managed_relational_range_reads(
 
     native = {**target, "table": "range_native"}
     counts = {**target, "table": "range_counts"}
-    with connect(admin) as conn:
+    # Enrollment just published both protected tables. Use the same bounded
+    # startup as a fresh reader. Never replay the DDL after ReadyForQuery.
+    with _connect_after_publication(connect, admin) as conn:
         conn.execute("CREATE TABLE range_counts (id TEXT PRIMARY KEY, visits BIGINT)")
         conn.execute("INSERT INTO range_counts VALUES ('three', 3)")
         conn.execute(
@@ -11314,6 +11325,14 @@ def test_clustered_managed_relational_range_reads(
                 attempts += 1
                 try:
                     return query()
+                except psycopg.errors.QueryCanceled as exc:
+                    # Cancellation is terminal. Preserve bounded diagnostics
+                    # before the disposable volume is detached at teardown.
+                    exc.add_note(
+                        f"{query.__name__} canceled on attempt {attempts} after "
+                        f"{time.monotonic() - started:.1f}s, diagnostics={_managed_error_classes(offsets)}"
+                    )
+                    raise
                 except psycopg.errors.TooManyConnections as exc:
                     if (
                         json.loads(exc.diag.message_detail or "{}").get("retryable")
