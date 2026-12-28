@@ -9875,6 +9875,57 @@ launches. Below the prefill width, tile-order banks also take BF16
 activations on the GB10, the resident decoder's decode route. Packing is
 now on by default (`ANTFLY_INKLING2_OPS_TILED_EXPERTS=0` turns it off).
 
+### After the packing fix, 2026-12-28
+
+Same bench (`images.sh`, server, ReleaseFast, medians of three; the ops
+session with packed experts and plan on; GPU-quiet wait before each arm).
+vLLM, llama.cpp and the resident rows are the 2026-12-27 ones above:
+
+| Image (prompt tokens) | Ops session, plan: first / total | Resident, non-plan | vLLM | llama.cpp | Ops device MiB |
+| --- | --- | --- | --- | --- | ---: |
+| 640×480 (225) | 279 / 2,400 | 1,262 | **183** | 412 | 20,532 |
+| 1000×750 (508) | 476 / 1,842 | 2,841 | **290** | 617 | 20,922 |
+| invoice (296) | 330 / 969 | 1,756 | **223** | 475 | 21,380 |
+| two images (275) | 320 / 469 | 1,567 | **200** | 565 | 20,775 |
+| 1280×960 (801) | 800 / 2,186 | 4,551 | **406** | 929 | 23,172 |
+| 2048×1536 (2,061) | 2,915 / 4,360 | 12,640 (12-25) | **1,043** | 2,389 | 25,829 |
+| 4096×4096 (10,642) | 40,118 / 41,864 | 95,365 (12-25) | 6,373 | **5,491** (4,129 tokens) | 22,827 |
+
+The ops session is now ahead of the resident session at every size and of
+llama.cpp up to 1280×960, and 1.5–1.7 times vLLM there. Answers against
+vLLM (`image_agreement.py`, 21 recorded requests): ops 12 identical,
+resident 12, llama.cpp 11; every difference is at a near tie (top two within
+0.03–1.3 nats), except a shared one at 2048×1536 where the resident session
+and llama.cpp also leave vLLM's confident "cartoon".
+
+Synchronized stage profile (`ANTFLY_INKLING2_OPS_PROFILE=1`, eager CLI,
+ms):
+
+| Stage | 640×480 (225 tokens) | 2048×1536 (2,061) |
+| --- | ---: | ---: |
+| vision tower | 29 | 1,540 |
+| routed experts | 142 | 410 |
+| inputs (depth mixes, controllers) | 24 | 204 |
+| projections | 27 | 97 |
+| paged attention | 9 | 143 |
+| output projection, convolutions, stack, head | 20 | 68 |
+| time to first token | 258 | 2,505 |
+
+At 2048×1536 the vision tower's attention is about 1 s of the 1.54 s (the
+2026-12-25 kernel table: 46 ms a layer at 7,889 rows). A route through
+cuDNN's fused attention (`patchAttentionCudnn`, mechanism key
+`patch_grid`) is in the tree but cuDNN is not installed on the GB10 outside
+PyTorch's wheel, so it runs only with `ANTFLY_INFERENCE_CUDA_CUDNN_LIBRARY`
+set; the dependency-free fix is a flash-style tile description, the lib/tile
+agent's. The routed experts reach about 31 TFLOP/s at 2,060 rows.
+
+Memory: at 640×480 the eager CLI peaks at 19.2 GB and the planned one at
+19.4 GB (llama.cpp 19.5 GB). At 2048×1536 the eager CLI peaks at 24.7 GB
+and the planned one at 27.8 GB; the server at 25.8 GB, 32% over llama.cpp.
+The planned session now forgets each prompt shape's recordings after the
+prompt (they held a device arena each); the rest of the growth was not yet
+attributed.
+
 ### Not done
 
 - **Parity.** Not reached on CUDA: the expert tile order (above) is the
