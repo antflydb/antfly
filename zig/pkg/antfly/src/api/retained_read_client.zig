@@ -747,43 +747,61 @@ pub const Client = struct {
     }
     fn captureSnapshotWithGraphs(ptr: *anyopaque, alloc: std.mem.Allocator, indexes: []const []const u8) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
         const self: *Client = @ptrCast(@alignCast(ptr));
-        return localSnapshot(try self.captureChild(alloc, .{ .operation = .snapshot, .schema_version = self.schema_version, .graph_indexes = indexes }));
+        const fork = try self.acquireChild(alloc, .{ .operation = .snapshot, .schema_version = self.schema_version, .graph_indexes = indexes }, self.deadline_ns, self.fence_cancellation);
+        return localSnapshot(fork.client);
     }
 
-    fn captureChild(self: *Client, alloc: std.mem.Allocator, input: rpc.Request) !*Client {
-        try self.fence_cancellation.check();
-        // The owner registers a child independently of the parent fence.
-        // A dropped token must be cancellable without retiring that fence
-        // or any other snapshot that has already been returned.
-        const connection = try newConnection(self.executor);
-        if (connection == self.connection) return error.ReadUnavailable;
-        var dispatched = false;
-        var opened: ?registry.Token = null;
-        errdefer if (opened) |token| {
-            self.releaseRemote(.{ .operation = .close, .schema_version = self.schema_version, .token = token });
-        } else if (dispatched) self.cancelConnection(connection);
-        var request = input;
-        request.token = self.token;
-        request.connection = connection;
-        request.lease_ms = if (input.operation == .snapshot) rpc.max_lease_ms else try executionLeaseMs(self.deadline_ns, rpc.max_lease_ms);
-        var response = try self.callUntil(self.alloc, request, self.fence_cancellation, self.deadline_ns, &dispatched);
-        defer response.deinit(self.alloc);
-        var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
-        defer parsed.deinit();
-        opened = parsed.value.token orelse return error.InvalidRetainedReadResponse;
-        // A successful late reply owns a new handle even after cancellation.
-        // Install cleanup before checking the signal. Never retain that
-        // request-scoped signal on the reusable snapshot.
-        try self.checkDelivery(self.deadline_ns, self.fence_cancellation);
-        const snapshot = try alloc.create(Client);
-        errdefer alloc.destroy(snapshot);
+    const Child = struct {
+        client: *Client,
+        text_filter_digest: ?[32]u8,
+        required_indexes_digest: ?[32]u8,
+    };
+
+    // Until handoff, cancel only the fork's connection if its token is
+    // unknown. A verified token needs just a close, even on cancellation.
+    fn acquireChild(self: *Client, alloc: std.mem.Allocator, input: rpc.Request, deadline: u64, cancellation: ?@import("antfly_cancellation").CancellationToken) !Child {
+        try self.checkDelivery(deadline, cancellation);
+        const child = try alloc.create(Client);
+        errdefer alloc.destroy(child);
         const uri = try alloc.dupe(u8, self.uri);
         errdefer alloc.free(uri);
         const route = try alloc.dupe(u8, self.route);
         errdefer alloc.free(route);
-        snapshot.* = .{ .alloc = alloc, .executor = self.executor, .uri = uri, .route = route, .schema_version = self.schema_version, .deadline_ns = self.deadline_ns, .token = opened.?, .connection = connection, .native_descriptor = self.native_descriptor, .owner_minter = self.owner_minter, .table_id = self.table_id, .group_id = self.group_id };
-        try self.checkDelivery(self.deadline_ns, self.fence_cancellation);
-        return snapshot;
+        var request = input;
+        request.token = self.token;
+        request.connection = try newConnection(self.executor);
+        if (request.connection == self.connection) return error.ReadUnavailable;
+        request.lease_ms = if (request.operation == .snapshot) rpc.max_lease_ms else try executionLeaseMs(deadline, rpc.max_lease_ms);
+        try self.checkDelivery(deadline, cancellation);
+        var dispatched = false;
+        var opened: ?registry.Token = null;
+        errdefer if (opened) |handle| {
+            self.releaseRemote(.{ .operation = .close, .schema_version = self.schema_version, .token = handle });
+        } else if (dispatched) self.cancelConnection(request.connection);
+        var response = try self.callUntil(self.alloc, request, cancellation, deadline, &dispatched);
+        defer response.deinit(self.alloc);
+        var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
+        defer parsed.deinit();
+        const token = parsed.value.token orelse return error.InvalidRetainedReadResponse;
+        // The same owner registry issues a new sequence for every insert.
+        // Never close an echoed parent or another stale capability.
+        if (token.incarnation != self.token.incarnation or token.sequence <= self.token.sequence) return error.InvalidRetainedReadResponse;
+        opened = token;
+        try self.checkDelivery(deadline, cancellation);
+        if (request.query) |query| {
+            if (query.text_filter) |text| {
+                var expected: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(text.query, &expected, .{});
+                if (parsed.value.text_filter_digest == null or !std.mem.eql(u8, &expected, &parsed.value.text_filter_digest.?)) return error.UnsupportedSqlExecution;
+            } else if (query.tenant_vector) |vector| {
+                if (!std.meta.eql(parsed.value.text_filter_digest, @as(?[32]u8, vector.digest()))) return error.UnsupportedSqlExecution;
+            } else if (parsed.value.text_filter_digest != null) return error.InvalidRetainedReadResponse;
+            try types.sql_view_index_requirements.requireDigest(request.required_sql_indexes, parsed.value.required_indexes_digest);
+            try self.checkDelivery(deadline, cancellation);
+        }
+        // A reusable fork never owns its originating request's signal.
+        child.* = .{ .alloc = alloc, .executor = self.executor, .uri = uri, .route = route, .schema_version = self.schema_version, .deadline_ns = deadline, .token = token, .connection = request.connection, .native_descriptor = self.native_descriptor, .owner_minter = self.owner_minter, .table_id = self.table_id, .group_id = self.group_id };
+        return .{ .client = child, .text_filter_digest = parsed.value.text_filter_digest, .required_indexes_digest = parsed.value.required_indexes_digest };
     }
 
     const RetainedSnapshot = @import("antfly_local_sources").storage_statement_read_fence.Snapshot;
@@ -909,8 +927,8 @@ pub const Client = struct {
 
     fn captureGraph(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.GraphInput) !@import("antfly_local_sources").storage_statement_read_fence.GraphRead {
         const self: *Client = @ptrCast(@alignCast(ptr));
-        const snapshot = try self.captureChild(alloc, .{ .operation = .graph_snapshot, .schema_version = self.schema_version, .graph = input });
-        return .{ .ptr = snapshot, .vtable = &.{ .invoke = invokeGraph, .release = close, .open_sql = openGraphSql } };
+        const fork = try self.acquireChild(alloc, .{ .operation = .graph_snapshot, .schema_version = self.schema_version, .graph = input }, self.deadline_ns, self.fence_cancellation);
+        return .{ .ptr = fork.client, .vtable = &.{ .invoke = invokeGraph, .release = close, .open_sql = openGraphSql } };
     }
     fn invokeGraph(ptr: *anyopaque, alloc: std.mem.Allocator, body: []const u8) ![]u8 {
         const self: *Client = @ptrCast(@alignCast(ptr));
@@ -983,45 +1001,14 @@ pub const Client = struct {
             parsed_query = try std.json.parseFromSlice(types.RelationalRowQuery, alloc, opts.relational_query_json, .{ .parse_numbers = false });
             break :blk parsed_query.?.value;
         };
-        // Preallocate the local owner before creating the remote capability.
-        const cursor = try alloc.create(Client);
-        errdefer alloc.destroy(cursor);
-        const uri = try alloc.dupe(u8, self.uri);
-        errdefer alloc.free(uri);
-        const route = try alloc.dupe(u8, self.route);
-        errdefer alloc.free(route);
-        // An unknown cursor must be cancellable without disconnecting the
-        // shared snapshot, its importer, or other active scans.
-        const connection = try newConnection(self.executor);
-        if (connection == self.connection) return error.ReadUnavailable;
         // A fork borrows the statement's budget only for this RPC. Heartbeats
         // on the same snapshot cannot change it or the resulting cursor.
         const deadline = if (kind == .open_snapshot)
             opts.execution_deadline_ns orelse time.monotonicNs() +| 30 * std.time.ns_per_s
         else
             @min(self.deadline_ns, opts.execution_deadline_ns orelse self.deadline_ns);
-        try self.checkDelivery(deadline, opts.cancellation);
-        var dispatched = false;
-        var opened: ?registry.Token = null;
-        errdefer if (opened) |token| {
-            self.releaseRemote(.{ .operation = .close, .schema_version = self.schema_version, .token = token });
-        } else if (dispatched) self.cancelConnection(connection);
-        var response = try self.callUntil(self.alloc, .{ .operation = kind, .graph_table = table, .schema_version = self.schema_version, .token = self.token, .connection = connection, .lease_ms = try executionLeaseMs(deadline, rpc.max_lease_ms), .from = from, .to = to, .query = query, .required_sql_indexes = opts.required_sql_indexes, .filter_query_json = opts.filter_query_json, .inclusive_from = opts.inclusive_from, .exclusive_to = opts.exclusive_to, .sql_document_preimage = opts.sql_document_preimage, .include_content_hashes = opts.include_content_hashes, .include_range_proofs = opts.include_range_proofs, .row_policy_principal_proof = opts.row_policy_principal_proof, .row_policy_database = opts.row_policy_database, .privacy_policy_version = opts.privacy_policy_version }, opts.cancellation, deadline, &dispatched);
-        defer response.deinit(self.alloc);
-        var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
-        defer parsed.deinit();
-        opened = parsed.value.token orelse return error.InvalidRetainedReadResponse;
-        try self.checkDelivery(deadline, opts.cancellation);
-        if (query.text_filter) |text| {
-            var expected: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(text.query, &expected, .{});
-            if (parsed.value.text_filter_digest == null or !std.mem.eql(u8, &expected, &parsed.value.text_filter_digest.?)) return error.UnsupportedSqlExecution;
-        } else if (query.tenant_vector) |vector| {
-            if (!std.meta.eql(parsed.value.text_filter_digest, @as(?[32]u8, vector.digest()))) return error.UnsupportedSqlExecution;
-        } else if (parsed.value.text_filter_digest != null) return error.InvalidRetainedReadResponse;
-        try types.sql_view_index_requirements.requireDigest(opts.required_sql_indexes, parsed.value.required_indexes_digest);
-        cursor.* = .{ .alloc = alloc, .executor = self.executor, .uri = uri, .route = route, .schema_version = self.schema_version, .deadline_ns = deadline, .token = opened.?, .connection = connection, .native_descriptor = self.native_descriptor, .owner_minter = self.owner_minter, .table_id = self.table_id, .group_id = self.group_id };
-        return .{ .text_filter_digest = parsed.value.text_filter_digest, .required_indexes_digest = parsed.value.required_indexes_digest, .ptr = cursor, .vtable = &cursor_vtable };
+        const fork = try self.acquireChild(alloc, .{ .operation = kind, .graph_table = table, .schema_version = self.schema_version, .from = from, .to = to, .query = query, .required_sql_indexes = opts.required_sql_indexes, .filter_query_json = opts.filter_query_json, .inclusive_from = opts.inclusive_from, .exclusive_to = opts.exclusive_to, .sql_document_preimage = opts.sql_document_preimage, .include_content_hashes = opts.include_content_hashes, .include_range_proofs = opts.include_range_proofs, .row_policy_principal_proof = opts.row_policy_principal_proof, .row_policy_database = opts.row_policy_database, .privacy_policy_version = opts.privacy_policy_version }, deadline, opts.cancellation);
+        return .{ .text_filter_digest = fork.text_filter_digest, .required_indexes_digest = fork.required_indexes_digest, .ptr = fork.client, .vtable = &cursor_vtable };
     }
 
     fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !reads.RelationalReadView.Page {
@@ -1861,6 +1848,9 @@ fn consumerTests() type {
                         .close => {
                             try std.testing.expectEqual(reply.token.?, parsed.value.token.?);
                             self.closes += 1;
+                            // Losing the close acknowledgement must not cause a
+                            // second close or a fallback connection cancellation.
+                            if (self.mode == 3) return error.ConnectionResetByPeer;
                         },
                         else => return error.TestUnexpectedResult,
                     }
@@ -1875,7 +1865,7 @@ fn consumerTests() type {
                 }
             };
             const a = std.testing.allocator;
-            for (0..3) |mode| {
+            for (0..4) |mode| {
                 var source: Fixture = .{ .mode = @intCast(mode) };
                 const client = try Client.create(a, .{ .ptr = &source, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } }, "http://peer", "rows", .{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } } }, 5, null);
                 defer client.destroy();
@@ -1898,6 +1888,9 @@ fn consumerTests() type {
             defer shared.destroy();
             shared.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
             const original_deadline = shared.deadline_ns;
+            try std.testing.expectError(error.DeadlineExceeded, Client.openSnapshot(shared, a, "", "", .{ .relational_query = .{ .fields = &.{} }, .execution_deadline_ns = 0 }));
+            try std.testing.expectEqual(0, lost.cancels);
+            try std.testing.expectEqual(0, lost.cursor_connection);
             try std.testing.expectError(error.ConnectionResetByPeer, Client.openSnapshot(shared, a, "", "", .{ .relational_query = .{ .fields = &.{} }, .execution_deadline_ns = time.monotonicNs() + std.time.ns_per_s }));
             try std.testing.expectEqual(original_deadline, shared.deadline_ns);
             try std.testing.expectEqual(1, lost.cancels);
@@ -1967,9 +1960,11 @@ fn consumerTests() type {
         }
 
         test "retained read client search cohort cancels only the unacknowledged snapshot fork" {
+            const Failure = enum { dropped, decode_oom, missing, echoed_parent, wrong_owner };
             const Fixture = struct {
                 lifetime: *registry.Registry,
-                drop: bool,
+                failure: Failure,
+                decoder: *std.testing.FailingAllocator,
                 parent: u128 = 0,
                 sibling: u128 = 0,
                 missing: u128 = 0,
@@ -2004,7 +1999,7 @@ fn consumerTests() type {
                     var parsed = try std.json.parseFromSlice(rpc.Request, alloc, request.body, .{});
                     defer parsed.deinit();
                     const input = parsed.value;
-                    const body = try rpc.execute(alloc, .{ .registry = self.lifetime, .source = .{ .ptr = self, .route_fence = route, .remote_statement_fences_safe = true, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .try_statement_read_fence_group_local_routed = capture } } }, scope, "rows", input);
+                    var body = try rpc.execute(alloc, .{ .registry = self.lifetime, .source = .{ .ptr = self, .route_fence = route, .remote_statement_fences_safe = true, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .try_statement_read_fence_group_local_routed = capture } } }, scope, "rows", input);
                     errdefer alloc.free(body);
                     switch (input.operation) {
                         .capture => self.parent = input.connection,
@@ -2012,7 +2007,22 @@ fn consumerTests() type {
                             self.sibling = input.connection;
                         } else {
                             self.missing = input.connection;
-                            if (self.drop) return error.ConnectionResetByPeer;
+                            // The registry already owns the child. Fail only
+                            // the reply, after the local client was allocated.
+                            switch (self.failure) {
+                                .dropped => return error.ConnectionResetByPeer,
+                                .decode_oom => self.decoder.fail_index = self.decoder.alloc_index,
+                                .missing, .echoed_parent, .wrong_owner => {
+                                    const replacement = try rpc.encode(alloc, .{ .token = switch (self.failure) {
+                                        .missing => null,
+                                        .echoed_parent => input.token,
+                                        .wrong_owner => .{ .incarnation = 2, .sequence = 3, .slot = 2 },
+                                        else => unreachable,
+                                    } });
+                                    alloc.free(body);
+                                    body = replacement;
+                                },
+                            }
                         },
                         .cancel => {
                             if (request.cancellation != null) return error.UnexpectedCancellation;
@@ -2030,30 +2040,35 @@ fn consumerTests() type {
                 }
             };
             const a = std.testing.allocator;
-            for ([_]bool{ true, false }) |drop| {
+            for (std.meta.tags(Failure)) |failure| {
                 var lifetime = try registry.Registry.init(a, std.testing.io, 1, 8, 8, 30 * std.time.ns_per_s);
                 defer lifetime.deinit();
-                var fixture = Fixture{ .lifetime = &lifetime, .drop = drop };
+                var decoder = std.testing.FailingAllocator.init(a, .{});
+                var fixture = Fixture{ .lifetime = &lifetime, .failure = failure, .decoder = &decoder };
                 const executor = http.RequestExecutor{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } };
                 {
                     const fence = (try Client.capture(a, executor, "http://peer", "rows", Fixture.route, 5, null)).?;
                     defer fence.deinit();
                     const sibling = try fence.captureSnapshot(a);
                     defer sibling.deinit();
-                    if (drop) {
-                        try std.testing.expectError(error.ConnectionResetByPeer, fence.captureSnapshot(a));
-                    } else {
-                        // The response arrived but the caller cannot decode the token.
-                        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-                        try std.testing.expectError(error.OutOfMemory, fence.captureSnapshot(failing.allocator()));
-                    }
+                    var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+                    try std.testing.expectError(error.OutOfMemory, fence.captureSnapshot(exhausted.allocator()));
+                    try std.testing.expectEqual(1, fixture.opened);
+                    try std.testing.expectEqual(0, fixture.cancellations);
+                    const expected: anyerror = switch (failure) {
+                        .dropped => error.ConnectionResetByPeer,
+                        .decode_oom => error.OutOfMemory,
+                        .missing, .echoed_parent, .wrong_owner => error.InvalidRetainedReadResponse,
+                    };
+                    try std.testing.expectError(expected, fence.captureSnapshot(decoder.allocator()));
                     try std.testing.expectEqual(2, fixture.opened);
                     try std.testing.expectEqual(1, fixture.closed);
                     try std.testing.expectEqual(0, fixture.fences);
                     try std.testing.expectEqual(1, fixture.cancellations);
                     try std.testing.expect(fixture.parent != fixture.missing and fixture.sibling != fixture.missing);
                     try std.testing.expectEqual(fixture.missing, fixture.canceled);
-                    // Renewal checks the exact original scope, token and connection.
+                    // Only a transport failure poisoned the parent client.
+                    if (failure != .dropped) try fence.validate();
                     try sibling.renew(null);
                 }
                 try std.testing.expectEqual(2, fixture.closed);
