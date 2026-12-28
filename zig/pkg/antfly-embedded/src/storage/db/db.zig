@@ -53933,15 +53933,15 @@ pub const DB = struct {
     /// Seed certificate validation before replay can advance live cardinality.
     fn validateOpenedDenseServingCertificates(self: *DB) void {
         for (self.core.index_manager.dense_indexes.items) |*entry| {
-            var checkpoint = self.core.loadProjectionCheckpoint(self.alloc, entry.config.name) catch continue;
+            const loaded = self.core.loadOpenedDenseProjectionCheckpoint(self.alloc, entry) catch continue;
+            var checkpoint = loaded.checkpoint;
             // A durable native source-only commit can advance its watermark
             // past the empty activation's count sidecar. Recover that explicit
             // zero publication only at open, with the same clean generation
             // and an empty durable native snapshot. Missing certificates and
             // unfinished generations still require ordinary materialization.
             if (checkpoint.published_count == null and checkpoint.status == .clean) {
-                const previous = apply_state.loadProjectionCheckpoint(self.alloc, self.core.store, entry.config.name) catch null;
-                if (previous) |certificate| {
+                if (loaded.progress) |certificate| {
                     const native_snapshot = entry.index.nativeServingSnapshot();
                     if (certificate.status == .clean and certificate.published_count == @as(?u64, 0) and
                         certificate.generation == checkpoint.generation and certificate.config_hash == checkpoint.config_hash and
@@ -151003,9 +151003,14 @@ test "db dense projection checkpoint prefers hbc metadata over a corrupt progres
             .generation = 11,
             .config_hash = types.indexConfigHash(dense_cfg),
         });
-        native_applied_sequence = db.core.index_manager
-            .denseIndex("dense_idx").?.index.experimentalPostingDurableAppliedSequence() orelse
+        const entry = db.core.index_manager.denseIndex("dense_idx").?;
+        native_applied_sequence = entry.index.experimentalPostingDurableAppliedSequence() orelse
             return error.TestUnexpectedResult;
+        const named = try db.core.loadProjectionCheckpoint(alloc, "dense_idx");
+        const pinned = try db.core.loadOpenedDenseProjectionCheckpoint(alloc, entry);
+        try std.testing.expectEqualDeep(named, pinned.checkpoint);
+        try std.testing.expect(pinned.progress != null);
+        try std.testing.expectEqual(@as(u64, 11), pinned.progress.?.generation);
 
         // Corrupt the progress v2 record directly (no more separate sidecar
         // file to corrupt independently of the primary store).
@@ -151014,6 +151019,10 @@ test "db dense projection checkpoint prefers hbc metadata over a corrupt progres
             error.InvalidDerivedApplyState,
             apply_state.loadProjectionCheckpoint(alloc, db.core.store, "dense_idx"),
         );
+        const corrupt = try db.core.loadOpenedDenseProjectionCheckpoint(alloc, entry);
+        try std.testing.expect(corrupt.progress == null);
+        try std.testing.expect(corrupt.checkpoint.published_count == null);
+        try std.testing.expectEqual(native_applied_sequence, corrupt.checkpoint.applied_sequence);
     }
 
     var reopened = try DB.open(alloc, std.mem.span(path), .{
@@ -151645,6 +151654,10 @@ test "db online vector publication visits each catalog entry once" {
     }
     try std.testing.expect(!try manager.advanceDenseServingCheckpoint(entry));
     const checkpoint_lookups = index_manager_mod.test_dense_checkpoint_name_visits.load(.acquire);
+    // As during startup, all entries are stable and no workers are running.
+    // Reading their physical checkpoints must not rescan the catalog by name.
+    db.validateOpenedDenseServingCertificates();
+    try std.testing.expectEqual(checkpoint_lookups, index_manager_mod.test_dense_checkpoint_name_visits.load(.acquire));
     const catalogs = index_manager_mod.test_vector_publication_catalog_visits.load(.acquire);
     const entries = index_manager_mod.test_vector_publication_entry_visits.load(.acquire);
     _ = try db.publishVectorBlockBasesOnlineReported(.{});

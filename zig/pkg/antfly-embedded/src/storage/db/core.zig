@@ -1145,7 +1145,35 @@ pub const DBCore = struct {
     }
 
     pub fn loadProjectionCheckpoint(self: *DBCore, alloc: Allocator, index_name: []const u8) !apply_state.ProjectionCheckpoint {
-        if (self.index_manager.denseProjectionCheckpointMetadata(index_name)) |dense_checkpoint| {
+        const dense = self.index_manager.denseProjectionCheckpointMetadata(index_name);
+        return (try self.resolveProjectionCheckpoint(alloc, index_name, dense)).checkpoint;
+    }
+
+    const CheckpointRead = struct {
+        checkpoint: apply_state.ProjectionCheckpoint,
+        // The progress mirror is supplementary when HBC owns the generation.
+        progress: ?apply_state.ProjectionCheckpoint = null,
+    };
+
+    /// Open owns the catalog and can use its pinned entry directly. Retain
+    /// the progress record from this same read for the empty-generation
+    /// check. An absent count otherwise causes a second primary-store probe.
+    pub fn loadOpenedDenseProjectionCheckpoint(
+        self: *DBCore,
+        alloc: Allocator,
+        entry: *const index_manager_mod.IndexManager.DenseIndex,
+    ) !CheckpointRead {
+        const dense = index_manager_mod.IndexManager.denseProjectionCheckpointMetadataForEntry(entry);
+        return self.resolveProjectionCheckpoint(alloc, entry.config.name, dense);
+    }
+
+    fn resolveProjectionCheckpoint(
+        self: *DBCore,
+        alloc: Allocator,
+        index_name: []const u8,
+        dense: ?apply_state.ProjectionCheckpoint,
+    ) !CheckpointRead {
+        if (dense) |dense_checkpoint| {
             if (dense_checkpoint.config_hash != 0) {
                 // HBC metadata is the authority for the physical generation.
                 // Progress v2 can additionally carry a publication
@@ -1167,10 +1195,10 @@ pub const DBCore = struct {
                         checkpoint.published_count = candidate.published_count;
                     }
                 }
-                return checkpoint;
+                return .{ .checkpoint = checkpoint, .progress = progress };
             }
         }
-        return apply_state.loadProjectionCheckpoint(
+        const fallback: apply_state.ProjectionCheckpoint = apply_state.loadProjectionCheckpoint(
             alloc,
             self.store,
             index_name,
@@ -1181,6 +1209,7 @@ pub const DBCore = struct {
             },
             else => return err,
         };
+        return .{ .checkpoint = fallback };
     }
 
     pub fn indexRequiresEnrichmentReplay(self: *DBCore, index_name: []const u8) !bool {
