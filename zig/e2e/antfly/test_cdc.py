@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -41,6 +42,7 @@ from conftest import (
 )
 from helpers import wait_until
 from port_reservations import find_free_port
+from test_hourly_statement import fresh_roster
 
 pytestmark = pytest.mark.postgres_integration
 
@@ -3234,6 +3236,90 @@ def test_postgres_bootstraps_and_streams_to_writable_iceberg(
         server.stop()
 
 
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_TEST_PARK_ORDERED_CONTROL") != "1",
+    reason="requires the isolated owner-control worker fault",
+)
+def test_changefeed_control_apply_allows_other_groups():
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    server = StatefulAntflyServer(binary, "127.0.0.1", 0, auth_enabled=True)
+    try:
+        base = server.api_url
+        auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        with requests.Session() as client, requests.Session() as feeder:
+            client.auth = feeder.auth = auth
+            groups = {}
+            for table in ("captured", "sibling"):
+                reply = client.post(
+                    f"{base}/tables/{table}", json={"num_shards": 3}, timeout=30
+                )
+                assert reply.status_code in (200, 201), reply.text
+                groups[table] = _published_feed_roster(client, base, table)
+            assert groups["captured"].isdisjoint(groups["sibling"])
+            feeds = f"{base}/changefeeds"
+            with server.data_log_path.open("rb") as log, ThreadPoolExecutor(1) as pool:
+                log.seek(0, 2)
+                pending = pool.submit(
+                    _changefeed_call,
+                    feeder,
+                    "POST",
+                    feeds,
+                    headers={"Idempotency-Key": "captured"},
+                    json={
+                        "tables": ["captured"],
+                        "start": "snapshot_then_changes",
+                        "include": "rows",
+                    },
+                )
+                evidence = b""
+                deadline = time.monotonic() + 20
+                while not (
+                    parked := re.search(
+                        rb"ordered control parked group=(\d+) index=(\d+)\b", evidence
+                    )
+                ):
+                    if pending.done():
+                        pytest.fail(
+                            f"control was never parked, HTTP {pending.result().status_code}"
+                        )
+                    assert time.monotonic() < deadline, "control was never parked"
+                    evidence += log.read()
+                    time.sleep(0.01)
+                assert int(parked[1]) in groups["captured"]
+                sibling = f"{base}/tables/sibling"
+                committed = client.post(
+                    f"{sibling}/batch",
+                    json={
+                        "inserts": {"s": {"phase": "live"}},
+                        "sync_level": "full_index",
+                    },
+                    timeout=10,
+                )
+                assert committed.status_code == 201, committed.text
+                assert committed.json()["status"] == "committed"
+                row = client.get(
+                    f"{sibling}/documents/s",
+                    params={"consistency": "read_index"},
+                    timeout=10,
+                )
+                assert row.status_code == 200 and row.json()["phase"] == "live", (
+                    row.text
+                )
+                resumed = (
+                    b"ordered control resumed group="
+                    + parked[1]
+                    + b" index="
+                    + parked[2]
+                )
+                evidence += log.read()
+                assert resumed not in evidence
+                admitted = pending.result(timeout=35)
+                assert resumed in log.read()
+                _changefeed_call(client, "DELETE", f"{feeds}/{admitted.json()['id']}")
+    finally:
+        server.stop()
+
+
 def test_public_changefeed_bootstraps_multiple_partitions_and_replays():
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     table = f"multi_partition_feed_{time.time_ns()}"
@@ -3244,11 +3330,54 @@ def test_public_changefeed_bootstraps_multiple_partitions_and_replays():
             table_url = f"{server.api_url}/tables/{table}"
             created_table = client.post(table_url, json={"num_shards": 3}, timeout=30)
             assert created_table.status_code in (200, 201), created_table.text
+
+            def restart():
+                # The first page remains unacknowledged. Reopen the same store
+                # and require the exact page and cursor on the recovered cut.
+                server.restart()
+                return server.api_url
+
             _exercise_partitioned_changefeed(
-                client, server.api_url, table, server.debug_logs
+                client, server.api_url, table, server.debug_logs, restart=restart
             )
+
+            table_url = f"{server.api_url}/tables/{table}"
+            # The feed is gone. Overwrite the same key on its original shard.
+            # A missing ordered receipt must not strand the next row entry.
+            write = client.post(
+                f"{table_url}/batch",
+                json={
+                    "inserts": {"post-cut": {"phase": "resumed"}},
+                    "sync_level": "full_index",
+                },
+                timeout=15,
+            )
+            assert write.status_code == 201, write.text
+            if os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE"):
+                assert write.json()["status"] == "committed", write.text
+            row = client.get(
+                f"{table_url}/documents/post-cut",
+                params={"consistency": "read_index", "fields": "phase"},
+                timeout=10,
+            )
+            assert row.status_code == 200, row.text
+            assert row.json()["phase"] == "resumed"
     finally:
         server.stop()
+
+
+def _published_feed_roster(client, base, table):
+    reply = client.post(
+        f"{base}/tables/{table}/query",
+        json={
+            "limit": 0,
+            "count": True,
+            "profile": True,
+            "aggregations": {"phases": {"type": "terms", "field": "phase"}},
+        },
+        timeout=15,
+    )
+    return fresh_roster(reply, 3)
 
 
 def _exercise_partitioned_changefeed(
@@ -3272,7 +3401,14 @@ def _exercise_partitioned_changefeed(
             timeout=15,
         )
 
-    write(seeds).raise_for_status()
+    groups = None
+    if os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE") and rejected_cycle is None:
+        groups = _published_feed_roster(client, base, table)
+    seeded = write(seeds)
+    seeded.raise_for_status()
+    if groups is not None:
+        assert seeded.status_code == 201, seeded.text
+        assert seeded.json()["status"] == "committed", seeded.text
     table_state = client.get(table_url, timeout=10)
     table_state.raise_for_status()
     assert len(table_state.json()["shards"]) == 3
@@ -3307,7 +3443,8 @@ def _exercise_partitioned_changefeed(
         next_cursor = reply.headers["Antfly-Changefeed-Cursor"]
         if page_number == 0:
             if restart is not None:
-                feed = f"{restart()}/changefeeds/{enrollment['id']}"
+                base = restart()
+                feed = f"{base}/changefeeds/{enrollment['id']}"
             replay = call("GET", f"{feed}/events", params={"after": cursor, "limit": 1})
             assert replay.content == reply.content
             assert replay.headers["Antfly-Changefeed-Cursor"] == next_cursor
@@ -3337,6 +3474,10 @@ def _exercise_partitioned_changefeed(
     else:
         pytest.fail(debug_logs())
     call("DELETE", feed)
+    if groups is not None:
+        # A restarted voter must still publish each original group through
+        # the native timeline after enrollment, acknowledgment and removal.
+        assert _published_feed_roster(client, base, table) == groups
 
 
 def test_public_changefeed_multiple_tables_use_independent_row_filters():

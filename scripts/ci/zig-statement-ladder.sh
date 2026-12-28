@@ -32,7 +32,7 @@ for key in "${!ANTFLY_EXPERIMENT_@}" "${!ANTFLY_BENCH_@}" "${!ANTFLY_STATEMENT_@
 done
 unset ANTFLY_TEST_DISABLE_DECISION_HANDOFF ANTFLY_TEST_LOSE_RETIREMENT_HINT \
     ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY ANTFLY_TEST_HOLD_COORDINATOR_SEAL \
-    ANTFLY_TEST_PARK_ORDERED_COMMIT ANTFLY_TEST_PARK_ORDERED_ROWS ANTFLY_TEST_PARK_ORDERED_PROJECTION \
+    ANTFLY_TEST_PARK_ORDERED_COMMIT ANTFLY_TEST_PARK_ORDERED_CONTROL ANTFLY_TEST_PARK_ORDERED_ROWS ANTFLY_TEST_PARK_ORDERED_PROJECTION \
     ANTFLY_LOG_FLIGHT_RECORDER ANTFLY_SLOW_OPERATION_MS ANTFLY_READER_PERIOD_MS
 targets=(completion-owner-admission-test antfly-metadata-storage-query-binding-test statement-admission-test antfly-placement-planner-test antfly-statement-frontier-test antfly-statement-frontier-worker-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
 if [[ "$stage" != component ]]; then
@@ -112,6 +112,7 @@ if [[ "$stage" == release ]]; then
         "statement repair corrects paused temporal deletes and replacements on the pinned generation"
         "statement repair declines untrusted temporal progress even at the current row count"
         "statement repair pins readers through text preparation but never through publication"
+        "storage.db snapshot admission recovers ordered history controls without assigning document time"
         "statement repair reads uncheckpointed algebraic windows on the same primary and cell cut"
         "statement repair applies identity and authority checks to a filtered replayed temporal index"
         "time series projected batches preserve date-only UTC midnight before the epoch"
@@ -665,6 +666,7 @@ run_convergence handoff small isolated 0
 # finish its writes, read barriers and aggregations before release.
 ANTFLY_LOG_FLIGHT_RECORDER=1 ANTFLY_TEST_PARK_ORDERED_COMMIT=1 run_case test_ordered_storage_managed_isolation isolation-commit
 ANTFLY_LOG_FLIGHT_RECORDER=1 ANTFLY_TEST_PARK_ORDERED_ROWS=1 run_case test_ordered_storage_managed_isolation isolation-rows
+ANTFLY_TEST_PARK_ORDERED_CONTROL=1 run_case test_changefeed_control_apply_allows_other_groups isolation-control test_cdc
 ANTFLY_LOG_FLIGHT_RECORDER=1 ANTFLY_TEST_PARK_ORDERED_PROJECTION=1 run_case test_ordered_storage_managed_isolation isolation-projection
 # Probe empty tables immediately after CREATE and after a short idle period.
 # Both paths must serve a consistent first read without retries.
@@ -720,10 +722,15 @@ for cut in prepare commit seal; do
 done
 unset ANTFLY_HOURLY_CRASH_DECISION
 [[ "$stage" != recovery ]] || exit 0
+run_case test_public_changefeed_bootstraps_multiple_partitions_and_replays owner-controls test_cdc
 # Every role must run the qualified artifact. Require the individual
 # fault variants by name so a narrowed parameter list fails the gate.
 (
     unset ANTFLY_E2E_STATEFUL_RAFT
+    for backend in raft quepaxa; do
+        ANTFLY_E2E_QUEPAXA=1 run_case \
+            "test_distributed_changefeed_replays_snapshot_after_cold_voters[$backend]" "owner-controls-$backend" test_changefeed_cluster
+    done
     ANTFLY_E2E_QUEPAXA=1 run_case test_disjoint_hourly_activation disjoint test_mounted_statement
     for cut in commit prepare proposal lost_ack unchanged index_ddl; do
         ANTFLY_E2E_QUEPAXA=1 run_case "test_disjoint_completion[$cut-three_by_three_backup_cluster0-transaction_resolve]" "disjoint-$cut" test_hourly_participant_loss
