@@ -16837,7 +16837,7 @@ pub const DataServer = struct {
                 quepaxa_work = work;
             },
         }
-        const scheduled = if (route == .mounted and authored_work == null) route.mounted.deferWork(group_id) catch return error.NotLeader else null;
+        const scheduled = if (route == .mounted and authored_work == null) route.mounted.deferArtifactControl(group_id) catch return error.NotLeader else null;
         const require_control = authored_work == null and (route == .mounted or raft_work != null);
         const class = try artifactPublicationClass(self.alloc, namespace, command, require_control);
         const attempt_work = if (raft_work) |work| encodeRaftWork(group_id, work) else authored_work;

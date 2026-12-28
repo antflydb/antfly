@@ -5347,6 +5347,17 @@ const QuePaxaWorkHandoff = struct {
         const successor_port = successor_dispatch.server.artifactPublicationPort();
         const acquire_successor = successor_port.acquire_work_fn.?;
         try std.testing.expectError(error.NotLeader, acquire_successor(successor_port.ptr, group));
+        // A follower retains its work but skips queueing control jobs during
+        // a fresh negative ownership probe. No producer result is re-fenced.
+        const retry_after = &voters[1].replica.mount.control_retry_after_ns;
+        try std.testing.expect(retry_after.load(.acquire) != 0);
+        // Pin the hint so the test cannot lose its window to a deschedule.
+        retry_after.store(std.math.maxInt(u64), .release);
+        try std.testing.expectError(error.NotLeader, successor_port.enqueue_fn(successor_port.ptr, group, namespace, proposal));
+        _ = try original.deferArtifactControl(group);
+        _ = try successor.deferWork(group);
+        retry_after.store(0, .release);
+        _ = try successor.deferArtifactControl(group);
         network.isolated.store(members[0].node_id, .release);
         try std.testing.expectError(error.NotLeader, original_port.acquire_work_fn.?(original_port.ptr, group));
         try std.testing.expectError(error.NotLeader, acquire_successor(successor_port.ptr, group));
@@ -5365,6 +5376,7 @@ const QuePaxaWorkHandoff = struct {
         };
         try std.testing.expectEqual(members[1].node_id, replacement.node);
         try std.testing.expect(replacement.generation > suspended.generation);
+        _ = try successor.deferArtifactControl(group);
         var forged = replacement;
         forged.decision ^= 1;
         try std.testing.expectError(error.ShardWorkChanged, successor.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, forged));

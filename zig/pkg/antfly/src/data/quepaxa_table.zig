@@ -400,6 +400,7 @@ pub const TableHost = struct {
     const Work = struct {
         ptr: *anyopaque,
         context_owner: *const std.atomic.Value(bool),
+        control_retry_after_ns: *const std.atomic.Value(u64),
         owner_hint: *const fn (*anyopaque) ?u64,
         still_assigned: *const fn (*anyopaque, WorkToken) bool,
         acquire: *const fn (*anyopaque, types.CancellationToken, WorkMode) anyerror!WorkToken,
@@ -591,11 +592,25 @@ pub const TableHost = struct {
     pub const DeferredWork = struct { group: u64, generation: u64 };
 
     pub fn deferWork(self: *TableHost, group: u64) !DeferredWork {
+        return self.deferWorkAt(group, null);
+    }
+
+    /// Skip a control proposal during an existing remote-owner backoff.
+    /// Storage can hold the apply writer here. Never query the projection
+    /// or wait for a quorum under that lease. This hint can only defer work.
+    pub fn deferArtifactControl(self: *TableHost, group: u64) !DeferredWork {
+        return self.deferWorkAt(group, @import("antfly_platform").time.monotonicNs());
+    }
+
+    fn deferWorkAt(self: *TableHost, group: u64, control_now_ns: ?u64) !DeferredWork {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const slot = self.groups.get(group) orelse return error.TableNotMounted;
         const entry = slot.entry orelse return error.TableNotMounted;
         if (entry.retiring) return error.TableNotMounted;
+        if (control_now_ns) |now| {
+            if (now < entry.work.control_retry_after_ns.load(.acquire)) return error.ShardWorkChanged;
+        }
         return .{ .group = group, .generation = entry.generation };
     }
 
@@ -1037,6 +1052,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         write_queue: WriteQueue = .{},
         work_probe_mutex: std.Io.Mutex = .init,
         work_probe: ?WorkProbe = null,
+        control_retry_after_ns: std.atomic.Value(u64) = .init(0),
         context_owner: std.atomic.Value(bool) = .init(false),
         context_activated: std.atomic.Value(bool) = .init(false),
 
@@ -1053,7 +1069,24 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         };
 
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .context_owner = &self.context_owner, .owner_hint = mountedWorkOwnerHint, .still_assigned = mountedStillAssigned, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork, .capture_work_prefix = captureMountedWorkPrefix, .schema_replica_id = schemaMountedReplicaId, .schema_control = applyMountedSchemaControl, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{
+                .ptr = self,
+                .context_owner = &self.context_owner,
+                .control_retry_after_ns = &self.control_retry_after_ns,
+                .owner_hint = mountedWorkOwnerHint,
+                .still_assigned = mountedStillAssigned,
+                .acquire = acquireMountedWork,
+                .claim = claimMountedWork,
+                .batch = batchMountedWork,
+                .capture_work_prefix = captureMountedWorkPrefix,
+                .schema_replica_id = schemaMountedReplicaId,
+                .schema_control = applyMountedSchemaControl,
+                .observe_split = observeMountedSplit,
+                .observe_merge = observeMountedMerge,
+                .release_merge = releaseMountedMerge,
+                .split_page = readSplitSourcePage,
+                .split_deltas = readSplitSourceDeltas,
+            };
         }
 
         fn mountedStillAssigned(ptr: *anyopaque, token: WorkToken) bool {
@@ -1732,6 +1765,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (decision.epoch != assignment.configuration) return error.InvalidShardWorkClaim;
                 capture.assignment = assignment;
                 capture.decision = decision.value;
+                if (assignment.claim.node == self.peer.log.config.node and assignment.configuration == self.peer.log.config.epoch)
+                    self.control_retry_after_ns.store(0, .release);
             }
         };
 
@@ -2229,7 +2264,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .checked_ns = checked_ns,
                 .unavailable_since_ns = if (healthy) null else since_ns,
             };
-            if (healthy or checked_ns -| since_ns < WorkProbe.grace_ns) return error.ShardWorkChanged;
+            if (healthy or checked_ns -| since_ns < WorkProbe.grace_ns) {
+                // A document sweep can discover hundreds of completions.
+                // Do not enqueue a doomed background job per document on
+                // every follower before the next probe is even eligible.
+                self.control_retry_after_ns.store(@import("antfly_platform").time.monotonicNs() +| WorkProbe.interval_ns, .release);
+                return error.ShardWorkChanged;
+            }
 
             // A probe supplies scheduling evidence. The second quorum read
             // and conditional proposal below must still authorize the same
