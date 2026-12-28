@@ -446,10 +446,10 @@ pub const HealthSource = struct {
             try append(writer, "antfly_process_peak_footprint_bytes", "gauge", "Peak process physical footprint bytes reported by the operating system", memory.process.peak_footprint_bytes);
             try append(writer, "antfly_process_wired_bytes", "gauge", "Process wired bytes reported by the operating system", memory.process.wired_bytes);
             try append(writer, "antfly_process_pageins_total", "counter", "Process page-ins reported by the operating system", memory.process.pageins);
-            try append(writer, "antfly_process_malloc_available", "gauge", "Whether process malloc zone metrics are available on this platform", if (memory.process.malloc_available) 1 else 0);
+            try append(writer, "antfly_process_malloc_available", "gauge", "Whether process malloc metrics are available on this platform", if (memory.process.malloc_available) 1 else 0);
             if (memory.process.malloc_available) {
-                try append(writer, "antfly_process_malloc_allocated_bytes", "gauge", "Live bytes allocated across process malloc zones", memory.process.malloc_allocated_bytes);
-                try append(writer, "antfly_process_malloc_zone_bytes", "gauge", "Bytes reserved by process malloc zones", memory.process.malloc_zone_bytes);
+                try append(writer, "antfly_process_malloc_allocated_bytes", "gauge", "Bytes reported in use by the process allocator", memory.process.malloc_allocated_bytes);
+                try append(writer, "antfly_process_malloc_zone_bytes", "gauge", "Bytes reserved by the process allocator, including free space", memory.process.malloc_zone_bytes);
             }
         }
 
