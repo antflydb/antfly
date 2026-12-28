@@ -9,6 +9,45 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+### Main run 2127k2
+
+The stripped debug build at `67148adeaf` includes upstream `febf5f8972`.
+The server built and the data target passed 59 checks. The component
+suite failed both pinned text aggregation tests on a count-only phrase
+query with `UnsupportedQueryRequest`, once on Lite and once on LSM.
+Run the filtered component tests with their original stack limit.
+
+Of 15 local integration cases, 13 passed. These include graph traversal,
+four joins, three-range feed replay after restarting cold voters, restore
+and manual splits for both protocols and the restored middle-range split
+on QuePaxa. Two cases failed.
+
+- In the restored Raft table, the cold voters rejected the predecessor
+  at term 1, index 14 against the installed successor at term 1, index 21.
+  The current projection, ordered entry, retained transition chain and
+  mounted receipt now determine coverage. The follow-up checks a cold
+  receiver, incompatible term or bounds, a malformed parent digest and
+  a native head past the raw projection. An uncertain original result
+  stays uncertain.
+- A sibling wrote a batch and read it under ReadIndex during the
+  ten-second ordered control pause. The paused enrollment returned
+  five retryable 409s before a timeout. The trace does not distinguish
+  the causes of those responses. The next run records the initial and
+  reconciled status separately, the failed step and POST durations.
+  No deadline or retry budget changed.
+
+The next build also exercises the count-only path, explicit expectations
+for injected errors, progress after driver contention, paired route and
+history admission, and page-local timestamp buckets. None of the local
+successes qualifies tail latency. The earlier diagnostic build at
+`165a2acb1e` completed 4,841 ordinary materialized histograms using
+77,456 shard readers and zero primary scans. In 352 results the temporal
+path corrected 11,282 pending keys across 455 shard readers. Execution
+p99 was 3.98 ms and admission p99 was 124.88 ms. All 4,878 alignment
+repins were due to disjoint visibility intervals. The 4,005 requests
+without a repin had admission p99 of 18.03 ms. Repeat on an uncontended
+host before attributing a change to coordination or storage.
+
 ### Main runs 2127k and 2127k1
 
 Both include upstream `febf5f8972`. The first build caught a shadowed

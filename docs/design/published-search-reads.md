@@ -58,6 +58,11 @@ passed the original stack regression at the normal limit and the 24-case
 empty-table matrix. Restore with QuePaxa and cold recovery after splitting
 a restored Raft table failed. A medium run also returned one 504. Neither
 a quieter run nor a passing point lookup clears these failures.
+[Run 2127k2](published-search-reads-evidence.md#main-run-2127k2)
+passed the cold QuePaxa checks and four joins. The cold Raft split,
+parked changefeed enrollment and two pinned count tests failed.
+Retest the corrected build with both consensus engines, including
+the post-freeze crash boundary and the cold receiver.
 **Release is blocked** pending the checks below on one revision.
 The [2125 profile](published-search-reads-evidence.md#main-runs-2124-and-2125)
 verified 6,438 reads and 1,200 indexed replacements on the full skewed
@@ -82,7 +87,9 @@ The following checks must pass together on one candidate.
   Replay a three-range changefeed
   across a cold restart on both protocols. Verify another group can commit
   and serve a read while ordered row, transaction, control or projection
-  apply is blocked.
+  apply is blocked. Require the blocked work to complete after resume.
+  Reject invalid parent digests, gaps, inconsistent terms and a native
+  position ahead of the durable projection during cold replay.
 - [ ] Confirm #2164, the ranked and hybrid suites, retained pages, joins,
   permission changes, reclamation, replacement and cold reopen. Require
   the exact histogram and no unpublished reads at each injected barrier.
