@@ -27,6 +27,22 @@ pub const Context = struct {
     session: ?Managed,
 
     pub fn open(self: Context, a: std.mem.Allocator, role: Role, path: []const u8) !OpenedStore {
+        return self.openDirectory(a, role, path, true);
+    }
+
+    /// A fresh issuer stays lazy. Once allocated, even an empty directory must
+    /// pass the existing-store admission path before this node can serve.
+    pub fn reopenIfPresent(self: Context, a: std.mem.Allocator, role: Role, path: []const u8) !?OpenedStore {
+        const io = if (self.session) |key| key.io else std.Io.Threaded.global_single_threaded.io();
+        const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        if (stat.kind != .directory) return error.InvalidWorkflowDirectory;
+        return try self.openDirectory(a, role, path, false);
+    }
+
+    fn openDirectory(self: Context, a: std.mem.Allocator, role: Role, path: []const u8, create_if_missing: bool) !OpenedStore {
         var key = self.session;
         const owner = if (key) |*managed| try a.dupe(u8, &role.owner(managed.owner)) else null;
         errdefer if (owner) |bytes| a.free(bytes);
@@ -35,7 +51,7 @@ pub const Context = struct {
         errdefer a.free(path_z);
         const docs = try a.create(DocStore);
         errdefer a.destroy(docs);
-        docs.* = try DocStore.open(a, path_z, .{ .directory_key = key });
+        docs.* = try DocStore.open(a, path_z, .{ .directory_key = key, .create_if_missing = create_if_missing });
         return .{ .alloc = a, .docstore = docs, .path_z = path_z, .owner = owner };
     }
 

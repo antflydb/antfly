@@ -16547,6 +16547,7 @@ fn inspectShutdownNativeImage(a: std.mem.Allocator, context: *client.Context, pa
 }
 
 fn qualifyVolatileFailedClose(abandon_at_deadline: bool) !void {
+    if (!@import("builtin").is_test) @compileError("Classical SQL binding receipts are test fixtures only");
     const services = @import("../storage/kernel_runtime_services.zig");
     const P = @import("antfly_local_sources").common_topology_records.RelationPersistence;
     const Fault = struct {

@@ -5436,6 +5436,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "SQL pgwire native metadata system catalog distinguishes preflight",
             "catalog retirement resolves",
             "catalog recovery binds",
+            "hosted catalog workflows inherit",
             "hosted catalog rejects scheduling hints",
             "hosted catalog sizes routed and colocated",
             "hosted catalog propagates peer TLS requirements",

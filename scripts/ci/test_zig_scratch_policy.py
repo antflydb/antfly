@@ -1204,6 +1204,8 @@ class HybridProofPolicy(unittest.TestCase):
                 ("initializeRelationBindingForDescriptor", "SignedBinding", 2, 1),
                 ("adoptedRelationBindingForDescriptorAtRoot", "SignedBinding", 2, 1),
                 ("replaceNativeEmptyImageAtRoot", "SignedBinding", 2, 1),
+                # Synthetic initialization and adoption for a failed-close test.
+                ("qualifyVolatileFailedClose", "SignedBinding", 2, 2),
                 ("attestNativeSchemaOwnerAtRoot", "SignedNativeObservation", 3, 1),
                 ("attestMode", "SignedRaftObservation", 3, 1),
                 ("attestNativeFkReceiptOnLease", "template", 2, 1),
@@ -2529,6 +2531,14 @@ class HybridProofPolicy(unittest.TestCase):
 
     def test_native_boot_submissions_require_hybrid_proofs_before_proposal(self):
         root = ROOT / "antfly/src/metadata"
+        fixture = function_flow(
+            (root.parent / "api/kernel_owner_source.zig").read_text(),
+            "qualifyVolatileFailedClose",
+        )
+        self.assertLess(
+            fixture.index('if(!@import("builtin").is_test)@compileError('),
+            fixture.index("SignedBinding.sign("),
+        )
         service = (root / "sql/relation_lifecycle/boot_service.zig").read_text()
         for name in ("submit", "submitStandalone"):
             flow = function_flow(service, name)
@@ -2846,8 +2856,12 @@ class HybridProofPolicy(unittest.TestCase):
             replica.index("checkArtifactRepairActivationOwner("),
         )
         source_page = replica.split("if(source_page){", 1)[1]
-        self.assertTrue(source_page.startswith("if(ordered_sources){"))
-        advance = source_page.split("return.{", 1)[0]
+        cancellation = (
+            "if(effective_options.cancelled())"
+            "return.{.repair_id=repair_id,.deferred=true};"
+        )
+        self.assertTrue(source_page.startswith(cancellation + "if(ordered_sources){"))
+        advance = source_page.removeprefix(cancellation).split("return.{", 1)[0]
         self.assertIn("tryself.updateIndexRepairIntentWithBindingEffect(", advance)
         self.assertIn("},.retain,entry.intent.revision)", advance)
         self.assertLess(
@@ -5915,18 +5929,20 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn(
             "keys.keyring_path,keys.create_if_missing,keys.wrapping_key_id", inherit
         )
-        qp = function_flow(
-            (metadata / "quepaxa_replica_host.zig").read_text(), "openProjectionMode"
+        host = (metadata / "quepaxa_replica_host.zig").read_text()
+        qp = function_flow(host, "openProjectionMode")
+        select = function_flow(host, "bindLocalProjection")
+        self.assertIn("ANTFLY_QUEPAXA_METADATA_KEYRING", select)
+        self.assertIn("QuePaxa.fromConfig(cfg)", select)
+        self.assertIn(
+            "identity.bindProjection(store_cfg,projection_owner,keyring_path,pending,null)",
+            select,
         )
-        self.assertIn("ANTFLY_QUEPAXA_METADATA_KEYRING", qp)
-        self.assertIn("QuePaxa.fromConfig(cfg)", qp)
         self.assertLess(
-            qp.index(
-                "identity.bindProjection(&store_cfg,&projection_owner,keyring_path,pending,null)"
-            ),
+            qp.index("bindLocalProjection(&store_cfg,&projection_owner,cfg,pending)"),
             qp.index("storage.ApplyStore.init("),
         )
-        for flow in (journal, projection, qp):
+        for flow in (journal, projection, qp, select):
             self.assertNotIn(".directory_keyring=", flow)
         binding = function_flow(shared, "bindProjection")
         self.assertIn(".wrapping_key_id=wrapping_key_id", binding)
@@ -7405,12 +7421,23 @@ class GuardedVectorMergePolicy(unittest.TestCase):
             "if(!capture.token.equals(current))returnerror.ShardWorkChanged;",
             "quorum.run(.admission,Peer.readSnapshot,",
         )
+        # The data owner requires one all-voter response for the union of
+        # producer seals and catalog effects before admitting a guarded write.
+        self.ordered(
+            function_flow(table, "requiredWriteCapabilities"),
+            "if(req.online_source)|command|if(command==.admitandcommand.admit.guarded_vectors){required|=guarded_vector_capability;};",
+            "if(types.installsCatalogEffectProtocol(req,protocol.model_rotation_protocol)){",
+            "required|=model_rotation_capability;",
+            "if(types.installsCatalogEffectProtocol(req,protocol.ordered_repair_protocol))required|=ordered_repair_capability;",
+            "returnrequired;",
+        )
         self.ordered(
             function_flow(table, "batchRouted"),
             "if(private_control)|private|{",
             "work_token==null",
             "trymerge_write.validate(req,merge.state,group);",
-            "if(command==.admitandcommand.admit.guarded_vectors){" + all_members,
+            "constrequired=requiredWriteCapabilities(req);",
+            "if(required!=0)tryquorum.run(.admission,Peer.requireAllCapabilities,.{self.peer,required});",
             ".work_token=work_token,",
             ".control=private_control,",
             "tryself.submitQueuedRows(",
@@ -7966,6 +7993,29 @@ class StorageKeyPolicy(unittest.TestCase):
             statement = run.split(f"var{name}:", 1)[1].split(";", 1)[0]
             self.assertIn(f".directory_key=workflows.key({role})", statement)
 
+    def test_catalog_workflow_mount_inherits_local_projection(self):
+        metadata = ROOT / "antfly/src/metadata"
+        for name, selector in (
+            ("server.zig", "MetadataProjection.inheritCatalog(&projection,"),
+            ("quepaxa_hosted_catalog.zig", "bindLocalProjection(&projection,"),
+        ):
+            src = (metadata / name).read_text()
+            self.assertIn(selector, src)
+            self.assertIn(".projection_key = projection.directory_keyring,", src)
+        hosted = (metadata / "hosted_catalog.zig").read_text()
+        create = function_flow(hosted, "create")
+        self.assertLess(
+            create.index("inheritWorkflowMount(a,&cfg,options.projection_key)"),
+            create.index("ApiHttpServer.initWithConfig("),
+        )
+        mount = function_flow(hosted, "inheritWorkflowMount")
+        self.assertIn("WorkflowMount.initReplica(a,binding)", mount)
+        self.assertIn("cfg.session_directory_key=mount.root()", mount)
+        drain = function_flow(hosted, "drain")
+        self.assertLess(
+            drain.index("self.server.deinit()"), drain.index("mount.deinit()")
+        )
+
     def test_api_workflow_paths_inherit_session_mount(self):
         api = ROOT / "antfly/src/api"
         server = (api / "http_server.zig").read_text()
@@ -7986,6 +8036,16 @@ class StorageKeyPolicy(unittest.TestCase):
             self.assertEqual(
                 init.count(f"cfg.workflowStorage().open(alloc,.{role},"), 1
             )
+        self.assertIn(
+            "artifact_reprocess_job_store.configureNodeDirectory(dir,cfg.workflowStorage())",
+            init,
+        )
+        jobs = (api / "artifact_reprocess_jobs.zig").read_text()
+        lazy = function_flow(jobs, "ensureStoreLocked")
+        self.assertIn(
+            "node.storage.open(self.alloc,.artifact_reprocess,node.path)", lazy
+        )
+        self.assertNotIn("OpenedStore.open(", lazy)
         self.assertIn("cfg.workflowStorage().documents(alloc,path)", init)
         self.assertIn(
             "self.cfg.workflowStorage().open(self.alloc,.restore,",
@@ -7994,9 +8054,21 @@ class StorageKeyPolicy(unittest.TestCase):
         self.assertNotIn("OpenedStore.open(", init)
         self.assertNotIn("FsStore.init(", init)
         storage = (api / "workflow_storage.zig").read_text()
-        mount = function_flow(storage, "open")
+        cold = function_flow(jobs, "configureNodeDirectory")
+        self.assertIn("storage.reopenIfPresent(self.alloc,.artifact_reprocess,", cold)
+        self.assertIn(
+            "self.openDirectory(a,role,path,true)", function_flow(storage, "open")
+        )
+        self.assertIn(
+            "self.openDirectory(a,role,path,false)",
+            function_flow(storage, "reopenIfPresent"),
+        )
+        mount = function_flow(storage, "openDirectory")
         self.assertIn("role.owner(managed.owner)", mount)
-        self.assertIn("DocStore.open(a,path_z,.{.directory_key=key})", mount)
+        self.assertIn(
+            "DocStore.open(a,path_z,.{.directory_key=key,.create_if_missing=create_if_missing})",
+            mount,
+        )
         docs = function_flow(storage, "documents")
         self.assertIn("FsStore.createProtected(", docs)
         self.assertIn("FsStore.openProtected(", docs)
@@ -10548,6 +10620,7 @@ class DatabaseFilePolicy(unittest.TestCase):
                 ("scavengePortableImportStages", "openFile"): 1,
                 ("writeRawProjectionCheckpointSidecarForTest", "createFilePortable"): 1,
                 ("verifyManagedDirectoryCheckpointRecovery", "writeFile"): 4,
+                ("testEncryptedSplitParent", "writeFile"): 1,  # Temporary test keyring.
                 ("corruptNonEmptyFilesUnderDir", "writeFile"): 1,
                 ("testLeannNativeSnapshot", "NativeStorage"): 1,
                 ("copyFrozenPassageShard", "copyFile"): 1,

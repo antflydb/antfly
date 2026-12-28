@@ -4140,7 +4140,7 @@ pub const ApiHttpServer = struct {
                 // The artifact store is deinitialized before the repair owner.
                 try server.artifact_reprocess_job_store.attachBorrowedStore(owner.docstore);
             } else if (cfg.artifact_reprocess_job_directory) |dir| {
-                try server.artifact_reprocess_job_store.configureNodeDirectory(dir);
+                try server.artifact_reprocess_job_store.configureNodeDirectory(dir, cfg.workflowStorage());
             }
         }
         if (cfg.restore_job_store) |store| {

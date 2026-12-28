@@ -38,11 +38,17 @@ pub fn openProjectionMode(a: std.mem.Allocator, projection: []const u8, cfg: any
     var store_cfg: storage.ApplyStoreConfig = .{ .root_dir = projection, .read_only = read_only };
     if (@hasField(storage.ApplyStoreConfig, "context")) store_cfg.context = context;
     var projection_owner: protection.OwnerBuffer = undefined;
+    try bindLocalProjection(&store_cfg, &projection_owner, cfg, pending);
+    return storage.ApplyStore.init(a, store_cfg);
+}
+
+/// The voter projection and the accepting gateway derive their local
+/// workflow owner from the same certified catalog identity and keyring.
+pub fn bindLocalProjection(store_cfg: *storage.ApplyStoreConfig, projection_owner: *protection.OwnerBuffer, cfg: anytype, pending: bool) !void {
     if (try wal.keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING")) |keyring_path| {
         const identity: protection.MetadataProjection = .{ .quepaxa = try protection.QuePaxa.fromConfig(cfg) };
-        try identity.bindProjection(&store_cfg, &projection_owner, keyring_path, pending, null);
+        try identity.bindProjection(store_cfg, projection_owner, keyring_path, pending, null);
     }
-    return storage.ApplyStore.init(a, store_cfg);
 }
 
 pub fn Host(comptime voters: usize, comptime Application: type) type {

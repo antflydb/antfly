@@ -77,8 +77,12 @@ pub fn Runtime(comptime Group: type) type {
             try self.listener.attach(group.store);
             errdefer self.listener.detach(group.store);
             cfg.stage_independent_table_restores = true;
+            var projection_owner: @import("../storage/replica_protection.zig").OwnerBuffer = undefined;
+            var projection: @import("storage/mod.zig").ApplyStoreConfig = .{ .root_dir = root };
+            try @import("quepaxa_replica_host.zig").bindLocalProjection(&projection, &projection_owner, group.peer.log.config, false);
             self.app = try hosted_catalog.Application.create(alloc, cfg, .{
                 .group = group.peer.log.config.group,
+                .projection_key = projection.directory_keyring,
                 .root = root,
                 .storage = .routed,
                 .services = .{ .transport = self.executor.cfg, .payloads = payloads },
