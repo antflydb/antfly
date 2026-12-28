@@ -980,7 +980,7 @@ pub const Split = struct {
 
     // A receipt repeats neither the mounted configuration (in its range)
     // nor the prefix index (in the ordered position). Only the hash is
-    // additional. A Raft voter in a mixed cover must have a zero hash.
+    // additional. Raft positions always carry a zero hash.
     const ReceiptWire = struct {
         const record_bytes = Decision.recordSize(true, false) + 8 + 8 + 64 + 32;
 
@@ -1013,11 +1013,8 @@ pub const Split = struct {
             return ack;
         }
 
-        fn legacy(a: std.mem.Allocator, value: anytype) ![]u8 {
-            const bytes = try std.json.Stringify.valueAlloc(a, value, .{});
-            errdefer a.free(bytes);
-            if (bytes.len > Decision.limit) return error.InvalidTableTransitionFence;
-            return bytes;
+        fn validCount(count: usize) bool {
+            return count != 0 and count <= 4096;
         }
     };
 
@@ -1033,15 +1030,8 @@ pub const Split = struct {
         const record_bytes = ReceiptWire.record_bytes + 8;
         const max_evidence = @import("../quepaxa_split_cutover.zig").max_bytes;
 
-        fn needsFrame(self: @This()) bool {
-            if (self.cutover != null) return true;
-            for (self.owners) |owner| if (owner.mounted.quepaxa != null or owner.ack.quepaxa != null) return true;
-            return false;
-        }
-
         pub fn encode(self: @This(), a: std.mem.Allocator) ![]u8 {
-            if (self.owners.len > 4096) return error.InvalidTableTransitionFence;
-            if (!self.needsFrame()) return ReceiptWire.legacy(a, self);
+            if (!ReceiptWire.validCount(self.owners.len)) return error.InvalidTableTransitionFence;
             const evidence = self.cutover orelse "";
             if ((self.cutover != null and evidence.len == 0) or evidence.len > max_evidence) return error.InvalidTableTransitionFence;
             const length = 4 + 8 + 32 + 4 + 4 + self.owners.len * record_bytes + evidence.len;
@@ -1061,7 +1051,7 @@ pub const Split = struct {
                 try ReceiptWire.writeAck(&w, owner.mounted, owner.ack);
                 if (owner.mounted.quepaxa != null) mounted = true;
             }
-            if (!mounted) return error.InvalidTableTransitionFence;
+            if (!mounted and evidence.len != 0) return error.InvalidTableTransitionFence;
             try w.writeAll(evidence);
             std.debug.assert(w.end == bytes.len);
             return bytes;
@@ -1072,7 +1062,7 @@ pub const Split = struct {
             const decision = (try r.take(32))[0..32].*;
             const count: usize = try r.takeInt(u32, .big);
             const length: usize = try r.takeInt(u32, .big);
-            if (count == 0 or count > 4096 or length > max_evidence or r.bufferedLen() != count * record_bytes + length)
+            if (!ReceiptWire.validCount(count) or length > max_evidence or r.bufferedLen() != count * record_bytes + length)
                 return error.InvalidTableTransitionFence;
             const owners = try a.alloc(Installed, count);
             errdefer a.free(owners);
@@ -1083,26 +1073,13 @@ pub const Split = struct {
                 owner.ack = try ReceiptWire.readAck(r, owner.mounted);
                 if (owner.mounted.quepaxa != null) mounted = true;
             }
-            if (!mounted) return error.InvalidTableTransitionFence;
+            if (!mounted and length != 0) return error.InvalidTableTransitionFence;
             return .{
                 .table = table,
                 .decision = decision,
                 .owners = owners,
                 .cutover = if (length != 0) try a.dupe(u8, try r.take(length)) else null,
             };
-        }
-
-        pub fn jsonStringify(self: @This(), writer: anytype) !void {
-            try writer.beginObject();
-            inline for (.{ "table", "decision", "owners" }) |field| {
-                try writer.objectField(field);
-                try writer.write(@field(self, field));
-            }
-            if (self.cutover) |bytes| {
-                try writer.objectField("cutover");
-                try writer.write(bytes);
-            }
-            try writer.endObject();
         }
 
         pub fn identity(bytes: []const u8) [32]u8 {
@@ -1209,16 +1186,9 @@ pub const Split = struct {
 
         const magic = "SSR2";
 
-        fn needsFrame(self: @This()) bool {
-            if (self.prior.usesQuePaxa()) return true;
-            for (self.acknowledgments) |ack| if (ack.quepaxa != null) return true;
-            return false;
-        }
-
         pub fn encode(self: @This(), a: std.mem.Allocator) ![]u8 {
             const prior = self.prior;
-            if (prior.ranges.len > 4096 or prior.ranges.len != self.acknowledgments.len) return error.InvalidTableTransitionFence;
-            if (!self.needsFrame()) return ReceiptWire.legacy(a, self);
+            if (!ReceiptWire.validCount(prior.ranges.len) or prior.ranges.len != self.acknowledgments.len) return error.InvalidTableTransitionFence;
             if ((prior.placement_epoch == 0) != (prior.previous == null)) return error.InvalidTableTransitionFence;
             const length = 4 + 32 + 32 + 5 * 8 + 4 + @as(usize, if (prior.previous == null) 0 else 32) + prior.ranges.len * ReceiptWire.record_bytes;
             if (length > Decision.limit) return error.InvalidTableTransitionFence;
@@ -1250,7 +1220,7 @@ pub const Split = struct {
             prior.placement_epoch = try r.takeInt(u64, .big);
             prior.previous = if (prior.placement_epoch != 0) (try r.take(32))[0..32].* else null;
             const count: usize = try r.takeInt(u32, .big);
-            if (count == 0 or count > 4096 or r.bufferedLen() != count * ReceiptWire.record_bytes)
+            if (!ReceiptWire.validCount(count) or r.bufferedLen() != count * ReceiptWire.record_bytes)
                 return error.InvalidTableTransitionFence;
             const ranges = try a.alloc(Range, count);
             errdefer a.free(ranges);
@@ -1261,7 +1231,6 @@ pub const Split = struct {
                 ack.* = try ReceiptWire.readAck(r, route.*);
             }
             prior.ranges = ranges;
-            if (!prior.usesQuePaxa()) return error.InvalidTableTransitionFence;
             return .{ .prior = prior, .acknowledgments = acks };
         }
 
@@ -1854,25 +1823,19 @@ pub const Activation = struct {
 };
 
 pub fn decode(a: std.mem.Allocator, comptime T: type, bytes: []const u8) !T {
-    if (bytes.len == 0 or bytes.len > 4 * 1024 * 1024) return error.InvalidTableTransitionFence;
-    const receipt = T == Split.Publication or T == Split.Retirement;
-    if (comptime receipt) {
-        if (std.mem.startsWith(u8, bytes, T.magic)) {
-            var r: std.Io.Reader = .fixed(bytes[4..]);
-            return T.parseFrame(a, &r) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return error.InvalidTableTransitionFence,
-            };
-        }
+    if (bytes.len == 0 or bytes.len > Split.Decision.limit) return error.InvalidTableTransitionFence;
+    if (comptime T == Split.Publication or T == Split.Retirement) {
+        if (!std.mem.startsWith(u8, bytes, T.magic)) return error.InvalidTableTransitionFence;
+        var r: std.Io.Reader = .fixed(bytes[T.magic.len..]);
+        return T.parseFrame(a, &r) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidTableTransitionFence,
+        };
     }
-    const value = std.json.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    return std.json.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidTableTransitionFence,
     };
-    if (comptime receipt) {
-        if (value.needsFrame()) return error.InvalidTableTransitionFence;
-    }
-    return value;
 }
 
 test "metadata raft apply store statement frontier bounds mounted split receipts at 4096 ranges" {
@@ -1965,9 +1928,29 @@ test "metadata raft apply store statement frontier keeps split receipt encodings
             try std.json.Stringify.valueAlloc(a, .{ .table = value.table, .decision = value.decision, .owners = value.owners }, .{})
         else
             try std.json.Stringify.valueAlloc(a, .{ .prior = value.prior, .acknowledgments = value.acknowledgments }, .{});
-        try std.testing.expectEqualStrings(json, try value.encode(a));
-        try std.testing.expectEqualDeep(value, try decode(a, @TypeOf(value), json));
+        const T = @TypeOf(value);
+        const Other = if (T == Split.Publication) Split.Retirement else Split.Publication;
+        try std.testing.expectError(error.InvalidTableTransitionFence, decode(std.testing.failing_allocator, T, json));
+        const bytes = try value.encode(a);
+        try std.testing.expectEqualStrings(T.magic, bytes[0..4]);
+        try std.testing.expectEqual(@as(usize, if (T == Split.Publication) 52 + 288 else 112 + 280), bytes.len);
+        try std.testing.expectEqualDeep(value, try decode(a, T, bytes));
+        try std.testing.expectError(error.InvalidTableTransitionFence, decode(std.testing.failing_allocator, Other, bytes));
+        if (T == Split.Publication) {
+            const forged = try std.mem.concat(a, u8, &.{ bytes, "x" });
+            std.mem.writeInt(u32, forged[48..52], 1, .big);
+            try std.testing.expectError(error.InvalidTableTransitionFence, decode(std.testing.allocator, T, forged));
+        }
     }
+    publication.cutover = "x";
+    try std.testing.expectError(error.InvalidTableTransitionFence, publication.encode(std.testing.allocator));
+    publication.cutover = null;
+    publication.owners = &.{};
+    try std.testing.expectError(error.InvalidTableTransitionFence, publication.encode(std.testing.failing_allocator));
+    retirement.acknowledgments = &.{};
+    try std.testing.expectError(error.InvalidTableTransitionFence, retirement.encode(std.testing.failing_allocator));
+    retirement.prior.ranges = &.{};
+    try std.testing.expectError(error.InvalidTableTransitionFence, retirement.encode(std.testing.failing_allocator));
     publication.owners = &owners;
     retirement.prior.ranges = &routes;
     retirement.acknowledgments = &replies;
@@ -1977,8 +1960,8 @@ test "metadata raft apply store statement frontier keeps split receipt encodings
         try std.testing.expectError(error.InvalidTableTransitionFence, decode(a, T, json));
         const bytes = try value.encode(a);
         try std.testing.expectEqualDeep(value, try decode(a, T, bytes));
-        // A Raft hash, missing mounted hash and all-Raft framed cover
-        // must fail even when the record and envelope lengths are exact.
+        // Reject a Raft hash, a missing mounted hash and an empty voter
+        // roster even when the record and envelope lengths are exact.
         const record = if (T == Split.Publication) 288 else 280;
         const second = bytes.len - record;
         bytes[second - 1] = 1;
@@ -1986,7 +1969,8 @@ test "metadata raft apply store statement frontier keeps split receipt encodings
         bytes[second - 1] = 0;
         @memset(bytes[bytes.len - 32 ..], 0);
         try std.testing.expectError(error.InvalidTableTransitionFence, decode(a, T, bytes));
-        @memcpy(bytes[second..], bytes[second - record .. second]);
+        @memcpy(bytes[bytes.len - 32 ..], &prefix.hash);
+        @memset(bytes[second + 136 ..][0..32], 0);
         try std.testing.expectError(error.InvalidTableTransitionFence, decode(a, T, bytes));
     }
     // Compression must not silently rebind a receipt to the range or

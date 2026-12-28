@@ -1565,6 +1565,7 @@ def _create_cluster_table_when_admitted(
     timeout_s=30.0,
     namespace_path="",
     offline_metadata: int | None = None,
+    allow_pending_statement: bool = False,
 ) -> dict:
     # Leader observations do not reserve mutation authority. Replay only an
     # explicit pre-admission rejection; an unknown outcome may have committed.
@@ -1706,6 +1707,9 @@ def _create_cluster_table_when_admitted(
         assert_survivors()
         return last_observation
 
+    def statement_ready(table):
+        return allow_pending_statement or table.get("statement_ready", True) is True
+
     def await_observed_create(*, verify_definition, expected_table_id=None):
         while True:
             try:
@@ -1724,7 +1728,7 @@ def _create_cluster_table_when_admitted(
                         assert int(table["table_id"]) == expected_table_id, (
                             "observed table does not match the reserved publication"
                         )
-                    if table.get("statement_ready", True) is True:
+                    if statement_ready(table):
                         return remember_table(table)
                 elif observed.status_code not in (404, 503):
                     _check_response(observed)
@@ -1845,6 +1849,11 @@ def _create_cluster_table_when_admitted(
                 }
             if not retryable:
                 result = _check_response(last_response)
+                if not statement_ready(result):
+                    return await_observed_create(
+                        verify_definition=False,
+                        expected_table_id=int(result["table_id"]),
+                    )
                 return remember_table(result)
             # This response advertises Retry-After: 1. Keep backoff and every
             # subsequent request within the original create request budget.
@@ -2513,7 +2522,6 @@ class ThreeByThreeBackupCluster:
     voter_generation = None
     quorum_ranked_sql = False
     auth_enabled = False
-    enroll_quepaxa_roots = False
     index_storage_workspace: Path | None = None
 
     @property
@@ -2548,7 +2556,6 @@ class ThreeByThreeBackupCluster:
         auth_enabled: bool | None = None,
         metadata_auth_enabled: bool = True,
         shared_bootstrap_admin: bool = False,
-        enroll_store_roots: bool = False,
         catalog_compact_after_entries: int | None = None,
         repair_placements: bool = False,
         default_shards_per_table: int = 3,
@@ -2576,7 +2583,6 @@ class ThreeByThreeBackupCluster:
         self.data_node_ids = range(4, 4 + data_voters)
         self.additional_data_ports: dict[int, tuple[int, ...]] = {}
         self.metadata_auth_enabled = metadata_auth_enabled
-        self.enroll_store_roots = enroll_store_roots
         self.catalog_compact_after_entries = catalog_compact_after_entries
         self.repair_placements = repair_placements or self.repair_placements
         self.default_shards_per_table = default_shards_per_table
@@ -3085,14 +3091,9 @@ class ThreeByThreeBackupCluster:
                 "data nodes did not register on every metadata node\n"
                 f"{self.debug_logs()}"
             )
-        if self.backend == "quepaxa" and (
-            self.enroll_store_roots
-            or self.enroll_quepaxa_roots
-            or self.automatic_split_bytes is not None
-        ):
-            self._enroll_store_roots()
-        if self.backend == "raft":
-            self._enroll_store_roots(nodes=self.snapshot_enrollment_nodes)
+        # Native tables require enrolled owners. Only tests exercising a
+        # missing verifier restrict the initial set of roots.
+        self._enroll_store_roots(nodes=self.snapshot_enrollment_nodes)
 
     @property
     def metadata_ready_path(self) -> str:
@@ -4169,7 +4170,6 @@ class MetadataPgwireRecoveryCluster(ThreeByThreeBackupCluster):
     """Transactional relation generations are owned by metadata sessions."""
 
     auth_enabled = True
-    enroll_quepaxa_roots = True
     session_limits = None
 
     def _write_config(self):
@@ -6219,7 +6219,9 @@ both_replication_backends = _replication_backends()
 
 
 @pytest.mark.parametrize(
-    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(snapshot_enrollment_nodes=())],
+    indirect=True,
 )
 def test_manual_split_requires_enrolled_quorum_before_reservation(
     three_by_three_backup_cluster,
@@ -6227,12 +6229,18 @@ def test_manual_split_requires_enrolled_quorum_before_reservation(
     cluster = three_by_three_backup_cluster
     name = f"enrolled_split_{time.time_ns()}"
     with requests.Session() as client:
-        _create_cluster_table_when_admitted(cluster, client, name, {"num_shards": 1})
+        # Placement can converge before statement activation. This test
+        # deliberately withholds every root until the split is rejected.
+        pending = _create_cluster_table_when_admitted(
+            cluster, client, name, {"num_shards": 1}, allow_pending_statement=True
+        )
+        assert pending["statement_ready"] is False
         topology = wait_until(
             lambda: cluster.fully_replicated_topology(name, shard_count=1), timeout_s=90
         )
         assert topology, cluster.debug_logs()
         table_id, (source,) = topology
+        assert table_id == int(pending["table_id"])
         snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
         physical = next(
             row["name"] for row in snapshot["tables"] if row["table_id"] == table_id
@@ -6245,6 +6253,9 @@ def test_manual_split_requires_enrolled_quorum_before_reservation(
             timeout=10,
         )
         assert response.status_code == 409, (response.text, cluster.debug_logs())
+        assert response.text.strip() == (
+            "split requires store root enrollment for a voter quorum"
+        )
         assert response.headers["X-Antfly-Raft-Mutation-Outcome"] == "not-proposed-v1"
         assert response.headers["X-Antfly-Metadata-Mutation-Not-Admitted"] == "true"
         for current in cluster.metadata_snapshots(request_timeout_s=5):
@@ -6253,6 +6264,17 @@ def test_manual_split_requires_enrolled_quorum_before_reservation(
                 row["source_group_id"] == source for row in current["split_transitions"]
             )
         cluster._enroll_store_roots()
+
+        def activated():
+            cluster.assert_processes_alive()
+            result = client.get(f"{cluster.data_api_urls[0]}/tables/{name}", timeout=5)
+            if result.status_code == 503:
+                return False
+            table = _check_response(result)
+            assert int(table["table_id"]) == table_id
+            return table["statement_ready"] is True
+
+        assert wait_until(activated, timeout_s=90), cluster.debug_logs()
         _admit_table_split(
             client,
             cluster.metadata_admin_urls,
@@ -6272,7 +6294,9 @@ def test_manual_split_requires_enrolled_quorum_before_reservation(
         assert transition["phase"] == "finalized"
 
 
-@_replication_backends(auth_enabled=True, metadata_auth_enabled=False)
+@_replication_backends(
+    auth_enabled=True, metadata_auth_enabled=False, snapshot_enrollment_nodes=(5, 6)
+)
 def test_store_root_enrollment_survives_cold_catalog(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
     incarnation = cluster.metadata_snapshot(0)["status"]["metadata_incarnation"]
@@ -6296,13 +6320,10 @@ def test_store_root_enrollment_survives_cold_catalog(three_by_three_backup_clust
     with LostReply() as session:
         # A consistent miss is a completed observation. Retrying that miss as
         # a failed connection would block every gateway until its RPC deadline.
-        # The fixture can already have enrolled its current root during
-        # bootstrap. Select an unused incarnation in the same catalog.
-        missing = dict(proof["identity"])
-        missing["root_incarnation"] = "2" if missing["root_incarnation"] == "1" else "1"
+        # Node 4 was deliberately left out of initial enrollment.
         pending = session.post(
             cluster.data_api_urls[2] + "/store-roots/enrollment-status",
-            json=missing,
+            json=proof["identity"],
             auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
             timeout=5,
         )
@@ -6331,7 +6352,6 @@ def test_store_root_enrollment_survives_cold_catalog(three_by_three_backup_clust
 def test_quepaxa_initial_placement_spreads_shards(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
     table = "initial_placement_spreads"
-    cluster._enroll_store_roots()
     with requests.Session() as session:
         session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 2})
@@ -10629,8 +10649,6 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
     chunked = kind == "chunked"
     generated = kind != "leann"
     leann = mixed or kind == "leann"
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     table = f"vectors_{time.time_ns()}"
     definition = {"num_shards": 1}
     if leann:
@@ -18521,7 +18539,6 @@ def test_quepaxa_native_archive_multi_roster_retirement(
         _assert_archive_cluster_device(tmp_path, cluster)
     binary = cluster.cli_binary
     table = "multi_roster_archive"
-    cluster._enroll_store_roots()
     documents = {
         f"{prefix}:{i:04d}": {
             "title": secrets.token_hex(24),
@@ -21139,8 +21156,6 @@ def _three_by_three_cluster_backup_restore(
     session.headers["Connection"] = "close"
 
     data_api_url = cluster.data_api_urls[0]
-    if spread:
-        cluster._enroll_store_roots()
     create = (
         _create_cluster_table_when_admitted if spread else _create_full_roster_table
     )
@@ -21791,7 +21806,6 @@ def _three_by_three_cluster_backup_restore(
 )
 def test_quepaxa_drain_relocates_published_restore(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     table, table_id = _three_by_three_cluster_backup_restore(cluster)
     topology = wait_until(
         lambda: cluster.fully_replicated_topology(table), timeout_s=30
@@ -21819,7 +21833,6 @@ def test_quepaxa_drain_after_encrypted_restore_takeover(
     three_by_three_backup_cluster, record_property
 ):
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     restore = {}
 
     def capture(name, value):
@@ -21853,7 +21866,6 @@ def test_quepaxa_drain_after_encrypted_restore_takeover(
 )
 def test_quepaxa_drain_relocates_published_split(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     table = f"relocate_split_{time.time_ns()}"
     with requests.Session() as session:
         topology, rows = _prepare_oversized_split(cluster, session, table)
@@ -21888,7 +21900,6 @@ def test_quepaxa_drain_relocates_published_split(three_by_three_backup_cluster):
 @pytest.mark.parametrize("disjoint", [False, True], ids=["single", "disjoint"])
 def test_quepaxa_drain_relocates_split_restore(three_by_three_backup_cluster, disjoint):
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     with requests.Session() as session:
         table, table_id = _three_by_three_cluster_backup_restore(
             cluster, session=session
@@ -22200,8 +22211,6 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
 ) -> None:
     """Verify restored documents, indexed row values, and row versions after crashes."""
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     legacy_tree = backup_format == "native-legacy-tree"
     suffix = time.time_ns()
     document_table, relational_table = f"mixed_docs_{suffix}", f"mixed_rows_{suffix}"
@@ -24600,8 +24609,6 @@ def _cross_backend_table_recovery(
                 archive.unlink()
                 recovery.unlink()
             else:
-                if released_raft_binary is not None and target_backend == "quepaxa":
-                    target._enroll_store_roots()
                 completed = _restore_fresh_tables(
                     target,
                     session,

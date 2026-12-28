@@ -6907,11 +6907,10 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "invalid graph expand request");
         var input = distributed_graph.parseGraphExpandRequest(ctx.allocator, body) catch return textResponse(ctx, 400, "invalid graph expand request");
         defer input.deinit(ctx.allocator);
-        if (try self.rejectUnsafeLegacyGraphWire(ctx, params.table_name, input.index_name, input.legacy_wire_request)) |response| return response;
         var result = self.internalGroupOperations().graphExpand(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, input) catch |err|
             return if (err == error.InvalidArgument) textResponse(ctx, 400, @errorName(err)) else internalGroupErrorResponse(ctx, err);
         defer result.deinit(ctx.allocator);
-        const encoded = try distributed_graph.encodeGraphExpandResponseForWire(ctx.allocator, result, input.legacy_wire_request);
+        const encoded = try distributed_graph.encodeGraphExpandResponse(ctx.allocator, result);
         defer ctx.allocator.free(encoded);
         return jsonResponse(ctx, 200, encoded);
     }
@@ -6922,13 +6921,10 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "invalid graph hydrate request");
         var input = distributed_graph.parseGraphHydrateRequest(ctx.allocator, body) catch return textResponse(ctx, 400, "invalid graph hydrate request");
         defer input.deinit(ctx.allocator);
-        if (input.incoming_index_name.len > 0) {
-            if (try self.rejectUnsafeLegacyGraphWire(ctx, params.table_name, input.incoming_index_name, input.legacy_wire_request)) |response| return response;
-        }
         var result = self.internalGroupOperations().graphHydrate(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, input) catch |err|
             return internalGroupErrorResponse(ctx, err);
         defer result.deinit(ctx.allocator);
-        const encoded = try distributed_graph.encodeGraphHydrateResponseForWire(ctx.allocator, result, input.legacy_wire_request);
+        const encoded = try distributed_graph.encodeGraphHydrateResponse(ctx.allocator, result);
         defer ctx.allocator.free(encoded);
         return jsonResponse(ctx, 200, encoded);
     }
@@ -6941,25 +6937,12 @@ pub const AntflyApiHandler = struct {
         defer input.deinit(ctx.allocator);
         if (input.artifact_scope != null and ctx.header(internal_service_auth.header_name) == null)
             return unauthorizedResponse(ctx);
-        if (try self.rejectUnsafeLegacyGraphWire(ctx, params.table_name, input.index_name, input.legacy_wire_request)) |response| return response;
         var result = self.internalGroupOperations().graphEdges(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, input) catch |err|
             return if (err == error.InvalidArgument) textResponse(ctx, 400, "invalid graph edges request") else internalGroupErrorResponse(ctx, err);
         defer result.deinit(ctx.allocator);
-        const encoded = try distributed_graph.encodeGraphEdgesResponseForWire(ctx.allocator, result, input.legacy_wire_request);
+        const encoded = try distributed_graph.encodeGraphEdgesResponse(ctx.allocator, result);
         defer ctx.allocator.free(encoded);
         return jsonResponse(ctx, 200, encoded);
-    }
-
-    fn rejectUnsafeLegacyGraphWire(
-        self: *AntflyApiHandler,
-        ctx: *httpx.Context,
-        table_name: []const u8,
-        index_name: []const u8,
-        legacy: bool,
-    ) !?httpx.Response {
-        if (!legacy) return null;
-        if (try distributed_graph.catalogGraphIndexAllowsLegacyWire(ctx.allocator, self.api_server.catalogSource(), table_name, index_name)) return null;
-        return try textResponse(ctx, 409, "GraphWireUpgradeRequired");
     }
 
     fn internalSqlMaintenance(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {

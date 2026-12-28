@@ -20230,12 +20230,13 @@ fn checkStatementColdOpen(marked: bool) !void {
                     if (fault == 3) candidates[2].copy_predecessor = 0;
                     if (fault == 0) candidates[1].ack.index += 1;
                     if (fault == 1) candidates[2] = candidates[1];
-                    const published_cmd = try std.json.Stringify.valueAlloc(a, SplitProof.Publication{ .table = 9, .decision = accepted_id, .owners = if (fault == 2) candidates[0..2] else &candidates }, .{});
+                    const published_cmd = try (SplitProof.Publication{ .table = 9, .decision = accepted_id, .owners = if (fault == 2) candidates[0..2] else &candidates }).encode(a);
                     defer a.free(published_cmd);
                     const publication_wire = try encodeTransitionCommand(a, .{ .publish_statement_split = published_cmd });
                     defer a.free(publication_wire);
                     var applied_cmd = (try decodeTransitionCommand(a, publication_wire)).?;
                     defer applied_cmd.deinit(a);
+                    try std.testing.expect(!try applied_cmd.requiresMountedSplitDecoder(a));
                     try fresh.applyStandaloneCommand(group, applied_cmd);
                     if (fault != 4) {
                         try fresh.requireStatementActivation(group, activation_plan, .{});
@@ -20366,7 +20367,7 @@ fn checkStatementColdOpen(marked: bool) !void {
                 var rebound_replies = replies;
                 for (0..3) |trial| {
                     if (trial == 2) rebound_replies[0] = try Retirement.sign(signed_mount, recovered_cover, 0, place, prefix_index, point, applied, signer);
-                    const signatures = try std.json.Stringify.valueAlloc(a, Retirement{ .prior = if (trial == 0) activation_plan else recovered_cover, .acknowledgments = &rebound_replies }, .{});
+                    const signatures = try (Retirement{ .prior = if (trial == 0) activation_plan else recovered_cover, .acknowledgments = &rebound_replies }).encode(a);
                     defer a.free(signatures);
                     try elected.applyStandaloneCommand(group, .{ .advance_statement_split = .{ .activation = active_digest, .generation = split.fence_generation, .previous = .rolling_back, .record = terminal, .retirement = signatures } });
                     try std.testing.expectEqual(trial != 2, (try elected.getTableTransitionFence(group, 9)).active());
@@ -20382,12 +20383,17 @@ fn checkStatementColdOpen(marked: bool) !void {
                     submitted[0] = try Retirement.sign(stale, activation_plan, 0, owners[0].placement, frozen[0].progress.position.index, point, .{ .position = point.position, .seal = point.seal }, signer);
                 }
                 if (attempt == 1) submitted[1] = submitted[0];
-                const evidence = try std.json.Stringify.valueAlloc(a, Retirement{ .prior = activation_plan, .acknowledgments = if (attempt == 0) submitted[0..1] else &submitted }, .{});
+                // A well-formed partial cover must still fail against the committed roster.
+                const submitted_count: usize = if (attempt == 0) 1 else submitted.len;
+                var submitted_prior = activation_plan;
+                submitted_prior.ranges = submitted_prior.ranges[0..submitted_count];
+                const evidence = try (Retirement{ .prior = submitted_prior, .acknowledgments = submitted[0..submitted_count] }).encode(a);
                 defer a.free(evidence);
                 const command = try encodeTransitionCommand(a, .{ .advance_statement_split = .{ .activation = active_digest, .generation = split.fence_generation, .previous = .rolling_back, .record = terminal, .retirement = evidence } });
                 defer a.free(command);
                 var decoded = (try decodeTransitionCommand(a, command)).?;
                 defer decoded.deinit(a);
+                try std.testing.expect(!try decoded.requiresMountedSplitDecoder(a));
                 try cold.applyStandaloneCommand(group, decoded);
                 try std.testing.expectEqual(attempt != 3, (try cold.getTableTransitionFence(group, 9)).active());
             }

@@ -91,7 +91,7 @@ def _restart_data_voters(cluster):
         cluster.restart_crashed_node(metadata=False, index=index)
 
 
-@backups._replication_backends(enroll_store_roots=True)
+@backups._replication_backends()
 def test_changefeed_starts_on_published_restore(
     distributed_feed_principal, three_by_three_backup_cluster
 ):
@@ -133,7 +133,7 @@ def test_changefeed_starts_on_published_restore(
         assert _published_feed_roster(client, base, table) == groups
 
 
-@backups._replication_backends(enroll_store_roots=True)
+@backups._replication_backends()
 def test_distributed_changefeed_replays_snapshot_after_cold_voters(
     distributed_feed_principal, three_by_three_backup_cluster
 ):
@@ -224,7 +224,7 @@ def test_artifact_changefeed_keeps_its_start_after_cold_data_restart(
         _changefeed_call(client, "DELETE", feed)
 
 
-@backups._replication_backends(auth_enabled=True, enroll_store_roots=True)
+@backups._replication_backends(auth_enabled=True)
 @pytest.mark.parametrize("restart_voters", [False, True], ids=["live", "cold"])
 def test_dag_changefeed_replays_snapshot(
     distributed_feed_principal, three_by_three_backup_cluster, restart_voters
@@ -781,8 +781,6 @@ def test_initial_fk_child_changefeed_streams_cascade(
     distributed_feed_principal, three_by_three_backup_cluster, include_parent
 ):
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     parent, child = "feed_parent", "feed_initial_child"
     schema = _schema(parent)
     schema["foreign_keys"][0]["not_valid"] = True
@@ -851,7 +849,7 @@ def test_initial_fk_child_changefeed_streams_cascade(
         _changefeed_call(reader, "DELETE", url)
 
 
-@backups._replication_backends(enroll_store_roots=True)
+@backups._replication_backends()
 def test_changefeed_continues_after_manual_shard_split(
     distributed_feed_principal, three_by_three_backup_cluster
 ):

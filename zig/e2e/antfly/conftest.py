@@ -3194,7 +3194,6 @@ def protected_index_cluster(request, monkeypatch):
             backend=backend,
             root_parent=root,
             protect_primary=True,
-            enroll_store_roots=backend == "quepaxa",
             protect_raft_wal=backend == "raft",
             protect_raft_transfer=backend == "raft",
             protect_quepaxa_replica=backend == "quepaxa",

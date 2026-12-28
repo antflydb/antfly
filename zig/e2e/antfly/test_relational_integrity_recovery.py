@@ -149,8 +149,6 @@ def test_encrypted_row_policy_streams_across_shard_rosters(
 
 
 def _exercise_published_policy(cluster, *, spread=False, storage_mode="relational"):
-    if spread:
-        cluster._enroll_store_roots()
     table = "published_policy"
     tenant = {"type": "keyword"}
     if storage_mode == "relational":
@@ -714,10 +712,7 @@ def test_transaction_fault_requires_observed_durable_coordinator_decision():
 
 @pytest.fixture
 def integrity_cluster(owner_link_fault, three_by_three_backup_cluster):
-    cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
-    return cluster
+    return three_by_three_backup_cluster
 
 
 def _schema(parent=None):
@@ -750,7 +745,7 @@ def _schema(parent=None):
     return result
 
 
-@backups._replication_backends(auth_enabled=True, enroll_store_roots=True)
+@backups._replication_backends(auth_enabled=True)
 def test_mcp_initial_fk_retains_publication_identity_after_cold_quorum(
     three_by_three_backup_cluster,
 ):
@@ -862,8 +857,6 @@ def test_unique_claims_follow_automatic_split_after_cold_majority(
         ), cluster.debug_logs()
         child = "split_references"
         if with_references:
-            if cluster.backend == "quepaxa":
-                cluster._enroll_store_roots()
             child_schema = _schema(table)
             child_schema["foreign_keys"][0]["not_valid"] = True
             backups._create_cluster_table_when_admitted(
@@ -978,8 +971,6 @@ def test_automatically_split_initial_fk_child_keeps_references(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     parent, child = "split_parent", "initial_fk_split_child"
     child_schema = _schema(parent)
     child_schema["foreign_keys"][0]["not_valid"] = True
@@ -1166,8 +1157,6 @@ def _handoff_ttl(
 
 
 def _assert_coordinated_ttl(cluster, *, gate=None, return_to_owner=False):
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     parent, child = "ttl_parent", "ttl_child"
     parent_schema = _schema()
     parent_schema["ttl"] = {"field": "expires", "duration": "30s"}
@@ -1338,8 +1327,6 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     parent, child = "initial_fk_parent", "initial_fk_child"
     child_schema = _schema(parent)
     child_schema["foreign_keys"][0]["not_valid"] = True
@@ -1477,8 +1464,6 @@ def test_initial_partial_fk_builds_parent_support_before_publishing(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     parent, child = "initial_partial_fk_parent", "initial_partial_fk_child"
     parent_schema = _schema()
     parent_columns = parent_schema["document_schemas"]["row"]["schema"]
@@ -1540,7 +1525,7 @@ def test_initial_partial_fk_builds_parent_support_before_publishing(
         )
 
 
-@backups._replication_backends(auth_enabled=True, enroll_store_roots=True)
+@backups._replication_backends(auth_enabled=True)
 @pytest.mark.parametrize("creation", ["identity", "definition_copy"])
 def test_initial_fk_publishes_sql_identity_counter(
     three_by_three_backup_cluster, creation
@@ -1772,8 +1757,6 @@ def _exercise_foreign_key_drain(cluster, *, expect_refusal=False):
         _retry_metadata_mutation_until_admitted,
     )
 
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     base = cluster.data_api_urls[0]
     parent, child = "relocation_parent", "relocation_child"
     original_nodes = set(cluster.data_node_ids)
@@ -2004,8 +1987,6 @@ def test_initial_fk_is_enforced_through_a_new_partition(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     target, parent, child = (
         "partition_fk_target",
         "partition_fk_parent",
@@ -2125,8 +2106,6 @@ def test_partition_create_reports_unsupported_key(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     base = cluster.data_api_urls[0]
     with requests.Session() as session:
         session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
@@ -2152,8 +2131,6 @@ def test_publish_not_valid_fk_with_existing_rows(
     three_by_three_backup_cluster, ingress
 ):
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     parent, child = "publication_fk_parent", "publication_fk_child"
     base = cluster.data_api_urls[0]
     child_url = f"{base}/tables/{child}"
@@ -2353,7 +2330,6 @@ def test_cancel_initial_fk_with_offline_replica(
 
 
 def _cancel_initial_fk_with_offline_replica(owner_link_fault, cluster, offline_mode):
-    cluster._enroll_store_roots()
     writer = cluster.data_api_urls[0]
     with requests.Session() as session:
         session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
@@ -3094,7 +3070,7 @@ def test_schema_rewrite_recovers_dependency_cohort(
         timings.mark("verify.cascade_all_frontends")
 
 
-@backups._replication_backends(auth_enabled=True, enroll_store_roots=True)
+@backups._replication_backends(auth_enabled=True)
 @pytest.mark.usefixtures("policy_credentials")
 @pytest.mark.parametrize(
     "owner_link_fault", ["truncate_parent_activation"], indirect=True
@@ -3175,7 +3151,6 @@ def _replace_and_reopen_relation(cluster, stack, groups):
             shared_bootstrap_admin=True,
             repair_placements=True,
             protect_quepaxa_replica=True,
-            enroll_store_roots=True,
         )
     ],
     indirect=True,
@@ -3305,7 +3280,6 @@ def test_quepaxa_drain_relocates_published_relation(
         backups._quepaxa_backend(
             repair_placements=True,
             protect_quepaxa_replica=True,
-            enroll_store_roots=True,
         )
     ],
     indirect=True,

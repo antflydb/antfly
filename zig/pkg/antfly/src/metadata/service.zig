@@ -12612,8 +12612,6 @@ pub const MetadataHttpService = struct {
         };
     }
 
-    fn requireTimelineDecoder() !void {}
-
     /// Bind a fresh installation to the definition observed on dequeue.
     /// No caller supplies an owner, baseline, placement or route.
     const ActivationRequest = struct {
@@ -13048,7 +13046,6 @@ pub const MetadataHttpService = struct {
         const request = try context.platformDeadline();
         try request.ensureActive();
         if (request.deadline_ns == null or table_id == 0) return error.InvalidTableTransitionFence;
-        try requireTimelineDecoder();
         const group = self.metadata_group_id;
         const driver = Driver{
             .service = self,
@@ -24068,14 +24065,14 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
         // A recovery-only leader takes over after CREATE, before PREPARE.
         // Lose the first installation reply and verify durable work below.
         var successor: MetadataHttpService.ActivationCursor = .{};
-        try std.testing.expectError(error.Timeout, MetadataHttpService.resumeOneStatementFor(&svc, &successor, transport, .none, false));
+        try std.testing.expectError(error.Timeout, MetadataHttpService.resumeOneStatementFor(&svc, &successor, transport, .none));
         try std.testing.expectEqual(docs_id, successor.after);
         try std.testing.expectEqual(1, receiver.attempts);
         var activation_cursor: MetadataHttpService.ActivationCursor = .{};
         var recovery = std.heap.ArenaAllocator.init(a);
         defer recovery.deinit();
-        const migration_bytes = try store.getStatementPreparationWithBudget(recovery.allocator(), group, 99, .{}) orelse return error.MissingStatementPreparation;
-        const prior_cover = try Receiver.activation.decode(recovery.allocator(), Receiver.activation.Intent, migration_bytes);
+        const prepared_bytes = try store.getStatementPreparationWithBudget(recovery.allocator(), group, 99, .{}) orelse return error.MissingStatementPreparation;
+        const prior_cover = try Receiver.activation.decode(recovery.allocator(), Receiver.activation.Intent, prepared_bytes);
         try std.testing.expectEqual(basis.generation, prior_cover.generation);
         try std.testing.expectEqual(basis.definition, prior_cover.definition);
         var split_after: u64 = 0;
@@ -24089,7 +24086,7 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
         try std.testing.expectError(error.Canceled, svc.resumePreparedStatement(&activation_cursor, transport, .fromAtomic(&receiver.stop)));
         try std.testing.expectEqual(@as(usize, 2), receiver.attempts);
         const pending_after_stop = try store.getStatementPreparationWithBudget(recovery.allocator(), group, 99, .{}) orelse return error.MissingStatementPreparation;
-        try std.testing.expectEqualSlices(u8, migration_bytes, pending_after_stop);
+        try std.testing.expectEqualSlices(u8, prepared_bytes, pending_after_stop);
         var replacement_cursor: MetadataHttpService.ActivationCursor = .{};
         try svc.resumePreparedStatement(&replacement_cursor, transport, .none);
         try std.testing.expectEqual(@as(usize, 3), receiver.attempts);

@@ -525,9 +525,6 @@ def test_distributed_sql_type_cascade_preserves_rows_and_identity_sequence(
     cluster = three_by_three_backup_cluster
     writer, observer, _ = cluster.data_api_urls
 
-    if foreign_key and cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
-
     with requests.Session() as session:
         session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
 
@@ -1740,8 +1737,6 @@ def test_distributed_sql_schema_rewrite_survives_cold_majority(
 @_replication_backends(metadata_auth_enabled=False)
 def test_distributed_materialized_view_lifecycle(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     writer = cluster.data_api_urls[0]
     survivors = (1, 2)
 
@@ -2319,7 +2314,6 @@ def test_distributed_table_publication_captures_writes_after_cold_catalog(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     writer = cluster.data_api_urls[0]
     table = "qualification_publication_rows"
     publication = "qualification_table_publication"
@@ -2424,7 +2418,6 @@ def test_distributed_disabled_subscription_survives_cold_majorities(
 def _exercise_connected_subscription(cluster, pg_cdc_source, *, pause=False):
     from test_cdc import _pg_dsn, _psql_scalar_best_effort, _run_psql
 
-    cluster._enroll_store_roots()
     writer = cluster.data_api_urls[0]
     table = pg_cdc_source["table_name"]
     publication = pg_cdc_source["publication_name"]
@@ -2528,7 +2521,6 @@ def test_distributed_sql_view_cascade_survives_cold_majority(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     writer = cluster.data_api_urls[0]
     survivors = (1, 2)
     with requests.Session() as session:
@@ -2608,7 +2600,6 @@ def test_distributed_guarded_document_view_survives_cold_majority(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     writer = cluster.data_api_urls[0]
     table = "view_docs"
     path = f"/databases/default/namespaces/public/tables/{table}"
@@ -3080,7 +3071,7 @@ def test_catalog_restore_to_qualified_destination(backup_api, long_names):
 
 
 # Backup freezes require every voter to support protected snapshots.
-@_replication_backends(enroll_store_roots=True)
+@_replication_backends()
 @pytest.mark.parametrize("scoped", [False, True])
 def test_distributed_table_restore_preserves_destination_identity(
     three_by_three_backup_cluster, replicated_api, scoped
@@ -3833,7 +3824,7 @@ def test_catalog_constraint_drop_rejection_preserves_durable_identity(
     _assert_constraint_drop_rejection(stateful_api, scoped)
 
 
-@_replication_backends(enroll_store_roots=True)
+@_replication_backends()
 @pytest.mark.parametrize("scoped", [False, True])
 def test_distributed_constraint_drop_rejection_preserves_durable_identity(
     three_by_three_backup_cluster, replicated_api, scoped
@@ -4513,8 +4504,6 @@ def test_distributed_unlogged_relation_reinitializes_after_owner_crash(
 ):
     cluster = three_by_three_backup_cluster
     table = "native_unlogged_crash"
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
 
     with requests.Session() as session:
         session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -4608,8 +4597,6 @@ def test_distributed_temporary_close_survives_catalog_owner_loss(
 
 
 def _temporary_owner_recovery(cluster, *, lose_catalog_owner):
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     writer = cluster.data_api_urls[0]
     node = cluster.data_node_ids[0]
     with requests.Session() as session:

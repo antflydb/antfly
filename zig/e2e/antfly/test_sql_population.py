@@ -63,9 +63,7 @@ def test_distributed_population_and_lock_ownership_survive_restart():
         server.stop(test_failed=failed)
 
 
-@_replication_backends(
-    enroll_store_roots=True, auth_enabled=True, shared_bootstrap_admin=True
-)
+@_replication_backends(auth_enabled=True, shared_bootstrap_admin=True)
 def test_population_and_lock_ownership_survive_cold_majorities(
     three_by_three_backup_cluster,
 ):
@@ -407,7 +405,6 @@ def snapshot_preparation_authority(monkeypatch):
 @pytest.mark.usefixtures("snapshot_preparation_authority")
 @_replication_backends(
     data_voters=4,
-    enroll_store_roots=True,
     auth_enabled=True,
     shared_bootstrap_admin=True,
 )

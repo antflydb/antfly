@@ -43,6 +43,7 @@ release_checks=()
 if [[ "$stage" == release ]]; then
     targets+=(grepaf antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
+        antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
         runtime-error-identities-test api-kernel-abi-test antfly-api-artifact-http-test
         common-http-retained-io-test antfly-api-execution-budget-test
         history-control-entry-test changefeed-http-test antfly-usermgr-test
@@ -50,6 +51,11 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
+        "graph expand remote rejects downgrade in one RPC"
+        "graph hydrate and edges remote reject downgrade in one RPC"
+        "graph expansion wire requires a pinned clock and physical scan budget"
+        "graph edges wire requires a pinned clock and physical scan budget"
+        "graph hydrate wire requires metric fields in both directions"
         "usermgr.password snapshot rejects a rotation or replacement during verification"
         "httpx changefeed enrollment checks the original password admission against live authority"
         "history root control driver recovers physical metadata without duplicate submission"
@@ -788,7 +794,11 @@ run_case test_public_changefeed_multiple_tables_use_independent_row_filters owne
 # fault variants by name so a narrowed parameter list fails the gate.
 (
     unset ANTFLY_E2E_STATEFUL_RAFT
+    ANTFLY_E2E_QUEPAXA=1 run_case \
+        "test_manual_split_requires_enrolled_quorum_before_reservation[quepaxa]" "pending-split" test_backup_restore
     for backend in raft quepaxa; do
+        ANTFLY_E2E_QUEPAXA=1 run_case \
+            "test_store_root_enrollment_survives_cold_catalog[$backend]" "cold-enrollment-$backend" test_backup_restore
         ANTFLY_E2E_QUEPAXA=1 run_case \
             "test_distributed_changefeed_replays_snapshot_after_cold_voters[$backend]" "owner-controls-$backend" test_changefeed_cluster
         ANTFLY_E2E_QUEPAXA=1 run_case \

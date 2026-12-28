@@ -3413,9 +3413,10 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     finish_create_table(api, name, api._request("POST", table, config))
     # Derive the expected protocol from the fixture. A missing readiness
     # marker must fail qualification before the first write.
-    qualified = shards > 1 and (enroll or api.uses_stateful_raft)
-    if qualified:
+    owns_raft = enroll or api.uses_stateful_raft
+    if owns_raft:
         assert api.get_table(name).get("statement_ready") is True
+    qualified = shards > 1 and owns_raft
     # Index replacement and coordinator restart preserve these ranges.
     # Establish the expected participants before any data is written.
     initial_groups = None

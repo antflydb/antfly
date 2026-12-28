@@ -21925,69 +21925,78 @@ fn graphExpandRemote(
         http_common.RequestCancellation.fromToken(token)
     else
         null;
-    var result = client.fetchGroupGraphExpandWithControl(
+    var result = try client.fetchGroupGraphExpandWithControl(
         base_uri,
         group_id,
         table_name,
         body,
         req.timeout_ms,
         if (cancellation != null) &cancellation.? else null,
-    ) catch |err| blk: {
-        if (err != error.InvalidGraphExpandWireRequest or !req.allow_legacy_wire_fallback) return err;
-        // The older endpoint cannot enforce a smaller per-shard scan limit.
-        // Only retry when the whole default ceiling fits the remaining budget.
-        const legacy_body = try distributed_graph.encodeLegacyGraphExpandRequest(alloc, req);
-        defer alloc.free(legacy_body);
-        break :blk try client.fetchGroupGraphExpandWithControl(
-            base_uri,
-            group_id,
-            table_name,
-            legacy_body,
-            req.timeout_ms,
-            if (cancellation != null) &cancellation.? else null,
-        );
-    };
+    );
     defer result.deinit(alloc);
     return try distributed_graph.parseGraphExpandResponse(alloc, result.body);
 }
 
-test "graph expand remote retries legacy wire only with a full scan ceiling" {
+const GraphWireProbe = struct {
+    calls: usize = 0,
+    status: u16 = 400,
+    response: []const u8 = "invalid graph request",
+    suffix: []const u8 = "",
+    body: []const u8 = "",
+    signal: std.atomic.Value(bool) = .init(false),
+
+    fn executor(self: *@This(), suffix: []const u8, body: []const u8) http_common.RequestExecutor {
+        self.suffix = suffix;
+        self.body = body;
+        return .{ .ptr = self, .vtable = &.{ .execute = execute } };
+    }
+
+    fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http_common.HttpRequest) anyerror!http_common.HttpResponse {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        self.calls += 1;
+        try std.testing.expect(std.mem.endsWith(u8, request.uri, self.suffix));
+        try std.testing.expectEqualStrings(self.body, request.body);
+        try std.testing.expectEqual(@as(?u32, 371), request.timeout_ms);
+        const cancellation = request.cancellation orelse return error.TestExpectedCancellation;
+        try std.testing.expect(!cancellation.isCancelled());
+        self.signal.store(true, .release);
+        defer self.signal.store(false, .release);
+        try std.testing.expect(cancellation.isCancelled());
+        return .{ .status = self.status, .body = try a.dupe(u8, self.response) };
+    }
+};
+
+test "graph expand remote rejects downgrade in one RPC" {
     const alloc = std.testing.allocator;
-    const LegacyWorker = struct {
-        calls: usize = 0,
-
-        fn executor(self: *@This()) http_common.RequestExecutor {
-            return .{ .ptr = self, .vtable = &.{ .execute = execute } };
-        }
-
-        fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http_common.HttpRequest) anyerror!http_common.HttpResponse {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.calls += 1;
-            const modern = std.mem.indexOf(u8, request.body, "\"max_scanned_rows\"") != null;
-            return .{
-                .status = if (modern) 400 else 200,
-                .body = try a.dupe(u8, if (modern) "invalid graph expand request" else "{\"expansions\":[]}"),
-            };
-        }
-    };
-    var worker = LegacyWorker{};
+    var worker: GraphWireProbe = .{};
     var req = distributed_graph.GraphExpandRequest{
         .name = try alloc.dupe(u8, "walk"),
         .index_name = try alloc.dupe(u8, "graph_idx"),
-        .frontier = @constCast((&[_]distributed_graph.GraphFrontierItem{})[0..]),
-        .exclude_nodes = @constCast((&[_]distributed_graph.GraphNodeIdentity{})[0..]),
-        .exclude_edges = @constCast((&[_][]u8{})[0..]),
+        .frontier = &.{},
+        .exclude_nodes = &.{},
+        .exclude_edges = &.{},
         .params = .{},
-        .allow_legacy_wire_fallback = true,
+        .ttl_now_ns = 42,
+        .topology_epoch = 9,
+        .identity_read_generation = 73,
+        .timeout_ms = 371,
+        .cancellation = db_mod.types.CancellationToken.fromAtomic(&worker.signal),
     };
     defer req.deinit(alloc);
-    var response = try graphExpandRemote(worker.executor(), alloc, "http://example.test", 7, "docs", req);
+    for ([_]u32{ graph_pattern_mod.default_max_explored_edges, 23 }, 1..) |limit, count| {
+        req.max_scanned_rows = limit;
+        const body = try distributed_graph.encodeGraphExpandRequest(alloc, req);
+        defer alloc.free(body);
+        try std.testing.expectError(error.InvalidGraphExpandWireRequest, graphExpandRemote(worker.executor("/graph-expand", body), alloc, "http://example.test", 7, "docs", req));
+        try std.testing.expectEqual(count, worker.calls);
+    }
+    const accepted = try distributed_graph.encodeGraphExpandRequest(alloc, req);
+    defer alloc.free(accepted);
+    worker.status = 200;
+    worker.response = "{\"expansions\":[],\"scanned_rows\":17}";
+    var response = try graphExpandRemote(worker.executor("/graph-expand", accepted), alloc, "http://example.test", 7, "docs", req);
     defer response.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 2), worker.calls);
-    try std.testing.expectEqual(@as(u32, @intCast(graph_pattern_mod.default_max_explored_edges)), response.scanned_rows);
-
-    req.max_scanned_rows -= 1;
-    try std.testing.expectError(error.GraphExploredEdgesBudgetExceeded, graphExpandRemote(worker.executor(), alloc, "http://example.test", 7, "docs", req));
+    try std.testing.expectEqual(@as(u32, 17), response.scanned_rows);
     try std.testing.expectEqual(@as(usize, 3), worker.calls);
 }
 
@@ -22006,26 +22015,14 @@ fn graphHydrateRemote(
         http_common.RequestCancellation.fromToken(token)
     else
         null;
-    var result = client.fetchGroupGraphHydrateWithControl(
+    var result = try client.fetchGroupGraphHydrateWithControl(
         base_uri,
         group_id,
         table_name,
         body,
         req.timeout_ms,
         if (cancellation != null) &cancellation.? else null,
-    ) catch |err| blk: {
-        if (err != error.InvalidGraphHydrateWireRequest or req.metric_reads.len != 0 or req.metric_index_name.len != 0) return err;
-        const legacy_body = try distributed_graph.encodeLegacyGraphHydrateRequest(alloc, req);
-        defer alloc.free(legacy_body);
-        break :blk try client.fetchGroupGraphHydrateWithControl(
-            base_uri,
-            group_id,
-            table_name,
-            legacy_body,
-            req.timeout_ms,
-            if (cancellation != null) &cancellation.? else null,
-        );
-    };
+    );
     defer result.deinit(alloc);
     return try distributed_graph.parseGraphHydrateResponse(alloc, result.body);
 }
@@ -22047,33 +22044,16 @@ fn graphEdgesRemote(
         http_common.RequestCancellation.fromToken(token)
     else
         null;
-    if (req.keys.len != 0) {
-        if (req.physical_scan_observation) |observed| observed.* = null;
-        var batch = client.fetchGroupGraphEdgesBatchWithControl(base_uri, group_id, table_name, body, req.timeout_ms, if (cancellation != null) &cancellation.? else null) catch |err| return if (req.allow_partial_keys and err == error.InvalidGraphEdgesWireRequest) error.GraphEdgesBatchUnsupported else err;
-        defer batch.deinit(scratch);
-        return decodeObservedGraphEdgesResponse(alloc, scratch, batch.body, req.physical_scan_observation);
-    }
+    const control = if (cancellation != null) &cancellation.? else null;
     if (req.physical_scan_observation) |observed| observed.* = null;
-    var result = client.fetchGroupGraphEdgesWithControl(
-        base_uri,
-        group_id,
-        table_name,
-        body,
-        req.timeout_ms,
-        if (cancellation != null) &cancellation.? else null,
-    ) catch |err| blk: {
-        if (err != error.InvalidGraphEdgesWireRequest or !req.allow_legacy_wire_fallback) return err;
-        const legacy_body = try distributed_graph.encodeLegacyGraphEdgesRequest(scratch, req);
-        defer scratch.free(legacy_body);
-        break :blk try client.fetchGroupGraphEdgesWithControl(
-            base_uri,
-            group_id,
-            table_name,
-            legacy_body,
-            req.timeout_ms,
-            if (cancellation != null) &cancellation.? else null,
-        );
-    };
+    var result = if (req.keys.len != 0)
+        client.fetchGroupGraphEdgesBatchWithControl(base_uri, group_id, table_name, body, req.timeout_ms, control) catch |err| switch (err) {
+            // A dispatched batch cannot be retried as an uncharged scalar scan.
+            error.GraphEdgesBatchUnsupported => return error.InvalidGraphEdgesWireRequest,
+            else => return err,
+        }
+    else
+        try client.fetchGroupGraphEdgesWithControl(base_uri, group_id, table_name, body, req.timeout_ms, control);
     defer result.deinit(scratch);
     return decodeObservedGraphEdgesResponse(alloc, scratch, result.body, req.physical_scan_observation);
 }
@@ -22089,7 +22069,7 @@ fn decodeObservedGraphEdgesResponse(alloc: std.mem.Allocator, scratch: std.mem.A
     return response;
 }
 
-test "graph hydrate and edges remote retry legacy wire safely preserves failed decode observations" {
+test "graph edges remote preserves failed decode observations" {
     const Runner = struct {
         fn run(a: std.mem.Allocator) !void {
             var observed: ?usize = null;
@@ -22109,36 +22089,29 @@ test "graph hydrate and edges remote retry legacy wire safely preserves failed d
     }
 }
 
-test "graph hydrate and edges remote retry legacy wire safely" {
+test "graph hydrate and edges remote reject downgrade in one RPC" {
     const alloc = std.testing.allocator;
-    const LegacyWorker = struct {
-        calls: usize = 0,
-
-        fn executor(self: *@This()) http_common.RequestExecutor {
-            return .{ .ptr = self, .vtable = &.{ .execute = execute } };
-        }
-
-        fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http_common.HttpRequest) anyerror!http_common.HttpResponse {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.calls += 1;
-            const edges = std.mem.endsWith(u8, request.uri, "/graph-edges");
-            const modern = if (edges)
-                std.mem.indexOf(u8, request.body, "\"max_scanned_rows\"") != null
-            else
-                std.mem.indexOf(u8, request.body, "\"metric_reads\"") != null;
-            return .{
-                .status = if (modern) 400 else 200,
-                .body = try a.dupe(u8, if (modern) "invalid request" else if (edges) "{\"edges\":[]}" else "{\"hits\":[]}"),
-            };
-        }
+    var worker: GraphWireProbe = .{};
+    const cancellation = db_mod.types.CancellationToken.fromAtomic(&worker.signal);
+    var hydrate = distributed_graph.GraphHydrateRequest{
+        .keys = &.{},
+        .topology_epoch = 9,
+        .identity_read_generation = 73,
+        .timeout_ms = 371,
+        .cancellation = cancellation,
     };
-    var worker = LegacyWorker{};
-    var hydrate = distributed_graph.GraphHydrateRequest{ .keys = try alloc.alloc([]u8, 0) };
     defer hydrate.deinit(alloc);
-    var hydrated = try graphHydrateRemote(worker.executor(), alloc, "http://example.test", 7, "docs", hydrate);
+    const hydration = try distributed_graph.encodeGraphHydrateRequest(alloc, hydrate);
+    defer alloc.free(hydration);
+    try std.testing.expectError(error.InvalidGraphHydrateWireRequest, graphHydrateRemote(worker.executor("/graph-hydrate", hydration), alloc, "http://example.test", 7, "docs", hydrate));
+    try std.testing.expectEqual(@as(usize, 1), worker.calls);
+    worker.status = 200;
+    worker.response = "{\"hits\":[],\"metric_scores\":[],\"metric_status\":[]}";
+    var hydrated = try graphHydrateRemote(worker.executor("/graph-hydrate", hydration), alloc, "http://example.test", 7, "docs", hydrate);
     defer hydrated.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), worker.calls);
 
+    var observed: ?usize = 0;
     const path = algebraic_ir.graphEdgeAccessPath("graph_v1");
     var edges_req = distributed_graph.GraphEdgesRequest{
         .index_name = try alloc.dupe(u8, "graph_v1"),
@@ -22152,16 +22125,43 @@ test "graph hydrate and edges remote retry legacy wire safely" {
             .law_ids = try alloc.dupe(algebraic_law.Id, path.law_ids),
         },
         .tensor_program = try distributed_graph.graphEdgesTensorProgramEnvelopeAlloc(alloc, "graph_v1"),
-        .allow_legacy_wire_fallback = true,
+        .topology_epoch = 9,
+        .identity_read_generation = 73,
+        .ttl_now_ns = 42,
+        .timeout_ms = 371,
+        .cancellation = cancellation,
+        .physical_scan_observation = &observed,
     };
     defer edges_req.deinit(alloc);
-    var edges = try graphEdgesRemote(worker.executor(), alloc, "http://example.test", 7, "docs", edges_req);
-    defer edges.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 4), worker.calls);
-    try std.testing.expectEqual(@as(u32, graph_pattern_mod.default_max_explored_edges), edges.scanned_rows);
-    edges_req.max_scanned_rows -= 1;
-    try std.testing.expectError(error.GraphExploredEdgesBudgetExceeded, graphEdgesRemote(worker.executor(), alloc, "http://example.test", 7, "docs", edges_req));
+    worker.status = 400;
+    for ([_]u32{ graph_pattern_mod.default_max_explored_edges, 23 }, 3..) |limit, count| {
+        edges_req.max_scanned_rows = limit;
+        const body = try distributed_graph.encodeGraphEdgesRequest(alloc, edges_req);
+        defer alloc.free(body);
+        try std.testing.expectError(error.InvalidGraphEdgesWireRequest, graphEdgesRemote(worker.executor("/graph-edges", body), alloc, "http://example.test", 7, "docs", edges_req));
+        try std.testing.expectEqual(count, worker.calls);
+        try std.testing.expect(observed == null);
+    }
+    var keys = [_][]const u8{"doc:a"};
+    var batch = edges_req;
+    batch.keys = &keys;
+    batch.allow_partial_keys = true;
+    const batch_body = try distributed_graph.encodeGraphEdgesRequest(alloc, batch);
+    defer alloc.free(batch_body);
+    const executor = worker.executor("/graph-edges-batch", batch_body);
+    try std.testing.expectError(error.InvalidGraphEdgesWireRequest, graphEdgesRemote(executor, alloc, "http://example.test", 7, "docs", batch));
     try std.testing.expectEqual(@as(usize, 5), worker.calls);
+    worker.status = 404;
+    try std.testing.expectError(error.InvalidGraphEdgesWireRequest, graphEdgesRemote(executor, alloc, "http://example.test", 7, "docs", batch));
+    try std.testing.expectEqual(@as(usize, 6), worker.calls);
+    try std.testing.expect(observed == null);
+    worker.status = 200;
+    worker.response = "{\"edges\":[],\"scanned_rows\":17,\"key_offsets\":[0,0],\"key_scanned_rows\":[17]}";
+    var result = try graphEdgesRemote(executor, alloc, "http://example.test", 7, "docs", batch);
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 7), worker.calls);
+    try std.testing.expectEqual(@as(?usize, 17), observed);
+    try std.testing.expectEqual(@as(u32, 17), result.scanned_rows);
 }
 
 fn encodeLookupFields(alloc: std.mem.Allocator, opts: db_mod.types.LookupOptions) !?[]u8 {

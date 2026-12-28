@@ -37972,6 +37972,14 @@ pub const DataServer = struct {
         route: DataRaftBatchRoute,
         leader_wait_ns: u64,
     ) !void {
+        // A group ID cannot authorize user rows before the timeline is installed.
+        // Reject before owner selection, forwarding or protocol activation. Public
+        // options such as direct enrichment do not confer private authority.
+        if (route.write_route_fence == null and route.required_local_work == null and route.initial_child_bootstrap == null and
+            incoming_req.transaction == null and incoming_req.restore_staging_scope == null and
+            incoming_req.split_replication == null and incoming_req.merge_replication == null and incoming_req.merge_page == null and
+            incoming_req.containsOrdinaryRows())
+            return error.InvalidCatalogRouteFence;
         if (incoming_req.transaction) |txn| {
             if (txn == .prepare and txn.prepare.dag_publication_upload != null and route.required_local_work == null)
                 return error.NotLeader;
@@ -72902,6 +72910,24 @@ fn consumerTests() type {
             try scenario.await(io);
         }
 
+        fn batchWriterTestCatalog(snapshot: *antfly.metadata_api.AdminSnapshot) antfly.public_api.table_catalog.CatalogSource {
+            const Catalog = struct {
+                fn snapshotFor(ptr: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+                    const value: *antfly.metadata_api.AdminSnapshot = @ptrCast(@alignCast(ptr));
+                    return value.*;
+                }
+                fn release(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
+                const Routing = antfly.public_api.table_catalog.TestAdminRoutingAdapter(snapshotFor, release);
+            };
+            return .{ .ptr = snapshot, .vtable = &.{
+                .admin_snapshot = Catalog.snapshotFor,
+                .free_admin_snapshot = Catalog.release,
+                .routing_snapshot = Catalog.Routing.routingSnapshot,
+                .linearizable_routing_snapshot = Catalog.Routing.routingSnapshot,
+                .free_routing_snapshot = Catalog.Routing.freeRoutingSnapshot,
+            } };
+        }
+
         fn runMountedBatchWriter() !void {
             var phase: []const u8 = "setup";
             errdefer std.log.err("mounted writer failed during {s}", .{phase});
@@ -72928,21 +72954,7 @@ fn consumerTests() type {
                 .split_transitions = &.{},
                 .merge_transitions = &.{},
             };
-            const Catalog = struct {
-                fn snapshotFor(ptr: *anyopaque) !antfly.metadata_api.AdminSnapshot {
-                    const value: *antfly.metadata_api.AdminSnapshot = @ptrCast(@alignCast(ptr));
-                    return value.*;
-                }
-                fn release(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
-                const Routing = antfly.public_api.table_catalog.TestAdminRoutingAdapter(snapshotFor, release);
-            };
-            const catalog: antfly.public_api.table_catalog.CatalogSource = .{ .ptr = &snapshot, .vtable = &.{
-                .admin_snapshot = Catalog.snapshotFor,
-                .free_admin_snapshot = Catalog.release,
-                .routing_snapshot = Catalog.Routing.routingSnapshot,
-                .linearizable_routing_snapshot = Catalog.Routing.routingSnapshot,
-                .free_routing_snapshot = Catalog.Routing.freeRoutingSnapshot,
-            } };
+            const catalog = batchWriterTestCatalog(&snapshot);
             server.write_source.catalog = catalog;
             const apply = server.data_raft_apply orelse return error.MissingDataRaft;
             apply.write_source.catalog = catalog;
@@ -72950,6 +72962,30 @@ fn consumerTests() type {
             phase = "snapshot";
             try server.syncDataRaftFromSnapshot(&snapshot, .linearizable);
             try std.testing.expect(server.localDataRaftLeaderReady(77));
+            phase = "unfenced callbacks";
+            {
+                const host = server.data_raft.?.host.http_host.host;
+                const before = host.raftStatus(77).?.last_index;
+                const batcher = server.replicatedBatcher();
+                const row: antfly.db.types.BatchRequest = .{ .source_producer = .ordinary, .writes = &.{.{ .key = "missing-fence", .value = "{}" }} };
+                const deletion: antfly.db.types.BatchRequest = .{ .deletes = &.{"missing-fence"} };
+                try std.testing.expectError(error.InvalidCatalogRouteFence, batcher.batchGroup(a, 77, "docs", row));
+                try std.testing.expectError(error.InvalidCatalogRouteFence, batcher.batchGroupWithCancellation(a, 77, "docs", deletion, .none));
+                try std.testing.expectError(error.InvalidCatalogRouteFence, batcher.batchGroupLocal(a, 77, "docs", deletion));
+                var enriched = row;
+                enriched.commit_requires = .direct_enrichments;
+                try std.testing.expectError(error.InvalidCatalogRouteFence, batcher.batchGroupLocalWithCancellation(a, 77, "docs", enriched, .none));
+                try std.testing.expectError(error.InvalidCatalogRouteFence, batcher.batchGroupLocalWithPreDecisionContext(a, 77, "docs", .{
+                    .transforms = &.{.{ .key = "missing-fence", .operations = &.{.{ .op = .inc, .path = "count", .value_json = "1" }} }},
+                }, .{}));
+                try std.testing.expectError(error.InvalidCatalogRouteFence, server.routedBatchWriter().write(a, .transaction, 77, "docs", row, .{
+                    .remaining_ms = 1000,
+                    .forwards_remaining = 0,
+                    .campaign_allowed = false,
+                }, .{}));
+                try std.testing.expectEqual(before, host.raftStatus(77).?.last_index);
+            }
+            const fence = try DataServer.captureShardWriteFence(a, catalog, 77, "docs", .{});
             var driver = antfly.raft.ManagedProgressDriver.init(std.testing.io, server.raftProgressSource(), 20 * std.time.ns_per_ms);
             // A deferred apply must resume the same accepted slot. Install
             // the fault before starting the concurrent progress driver.
@@ -72958,7 +72994,7 @@ fn consumerTests() type {
             try driver.start();
             defer driver.deinit();
             var cold = true;
-            var mount = DataServer.BatchGroupWriter{ .server = &server, .group = 77, .table = "docs", .route = .{ .discovery = .cached, .test_cold_merge_probe = &cold } };
+            var mount = DataServer.BatchGroupWriter{ .server = &server, .group = 77, .table = "docs", .route = .{ .discovery = .cached, .test_cold_merge_probe = &cold, .write_route_fence = fence } };
             const writer = replicated_write.GroupWriter.bind(&mount);
             const bytes = try data_raft_batch.encode(a, "docs", .{ .writes = &.{.{ .key = "example", .value = "{}" }} });
             defer a.free(bytes);
@@ -72978,6 +73014,8 @@ fn consumerTests() type {
             try std.testing.expect(apply.test_faults.document_apply_attempts >= 5);
             try std.testing.expect(accepted.accepted_index < committed.committed_index and committed.committed_index < applied.applied_index and applied.applied_index < result.applied_index);
             try std.testing.expectEqual(result.applied_index, try result.requireSuccess());
+            // The private transaction callback still recovers its own route.
+            mount.route.write_route_fence = null;
             const missing = try data_raft_batch.encode(a, "docs", .{ .transaction = .{ .prepare = .{ .txn_id = @splat(7), .topology_epoch = 1 } } });
             defer a.free(missing);
             phase = "rejected";
@@ -73022,7 +73060,7 @@ fn consumerTests() type {
             }, "http://127.0.0.1:2");
             defer server.deinit();
 
-            const snapshot = antfly.metadata_api.AdminSnapshot{
+            var snapshot = antfly.metadata_api.AdminSnapshot{
                 .status = .{ .metadata_group_id = 9, .metadata_epoch = 17, .metrics = .{} },
                 .tables = @constCast((&[_]antfly.metadata.table_manager.TableRecord{.{
                     .table_id = 7,
@@ -73067,13 +73105,14 @@ fn consumerTests() type {
                         failing.fail_index = failing.alloc_index;
                     }
                 };
+                const fence = try DataServer.captureShardWriteFence(alloc, batchWriterTestCatalog(&snapshot), 77, "docs", .{});
                 var failing = std.testing.FailingAllocator.init(alloc, .{});
                 server.data_request_lifecycle_hook = .{ .ptr = &failing, .reach_fn = Probe.reach };
                 defer server.data_request_lifecycle_hook = null;
                 const result = server.proposeRaftBatchGroup(failing.allocator(), 77, "docs", .{
                     .writes = &.{.{ .key = "doc", .value = "{\"\\u005fchunks\":{}}" }},
                     .sync_level = .write,
-                }, .{ .discovery = .cached, .allow_remote_forward = false });
+                }, .{ .discovery = .cached, .allow_remote_forward = false, .write_route_fence = fence });
                 try std.testing.expectError(error.OutOfMemory, result);
                 try std.testing.expectEqual(before, entry.ref_count.load(.acquire));
             }
@@ -84823,6 +84862,8 @@ fn consumerTests() type {
                 defer _ = shards.groups.remove(78);
                 try std.testing.expectEqual(antfly.raft.host.HostedReplicaStatus.absent, DataServer.dataReadRouterLocalStatus(&server, 78));
                 shards.publish(78, .{ .three = replica }, null);
+                // A mounted voter cannot provide missing catalog authority.
+                try std.testing.expectError(error.InvalidCatalogRouteFence, server.replicatedBatcher().batchGroupLocal(alloc, 78, "docs", .{ .deletes = &.{"unfenced"} }));
                 try std.testing.expectEqual(@as(?u64, 1), try DataServer.dataReadRouterGroupLeaderNodeId(&server, 78, .{}));
                 try std.testing.expectEqual(@as(?u64, 1), pinned.router().groupLeaderNodeId(78));
                 var router = pinned.router();

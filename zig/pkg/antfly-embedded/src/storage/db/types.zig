@@ -584,11 +584,17 @@ pub const BatchRequest = struct {
     logical_publication_control: ?@import("../../system_catalog/logical_replication_capture.zig").Control = null,
     logical_publication_gc: ?@import("../../system_catalog/logical_replication_publisher.zig").GcPermission = null,
 
+    /// Producer classification is independent of write options such as
+    /// direct enrichment. An additional option never removes row authority.
+    pub fn containsOrdinaryRows(self: *const @This()) bool {
+        return (self.source_producer == .ordinary or self.source_producer == .unlabelled) and
+            (self.writes.len != 0 or self.deletes.len != 0 or self.transforms.len != 0);
+    }
+
     /// Restrict application decisions that cover only the ordinary document
     /// mutation. Private control or effect fields must use their own path.
     pub fn hasOnlyOrdinaryDocumentEffects(self: @This()) bool {
-        if ((self.source_producer != .ordinary and self.source_producer != .unlabelled) or
-            (self.writes.len == 0 and self.deletes.len == 0 and self.transforms.len == 0)) return false;
+        if (!self.containsOrdinaryRows()) return false;
         const rows: @This() = .{
             .writes = self.writes,
             .deletes = self.deletes,

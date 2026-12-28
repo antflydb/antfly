@@ -188,9 +188,9 @@ owner, then advance the primary receipt and timeline in the same commit.
 An unavailable probe yields to the apply driver. After restart derive
 progress from durable state and the matching applied receipt.
 
-This interface is internal. Keep all-member advertisement disabled until
-every append, projection, retry, terminal rejection, transaction decision,
-split, standby and restore path preserves these invariants. A successful
+This interface is internal. Verify every member preserves these invariants
+through append, projection, retry, terminal rejection, transaction decision,
+split, standby and restore. A successful
 owner test alone does not qualify a live data group.
 
 ## One read transaction
@@ -809,8 +809,8 @@ sample and imported dependency. Storage checks the lineage and advances
 past the dependency, prior assignment and closed floor. A migrated owner
 rejects a legacy row command, even one with a nonzero document timestamp.
 Keep document times for TTL and versioning. The Raft sender must validate
-the dependency and route before proposing the clock. Live activation stays
-disabled until every writer and recovery path can carry this evidence.
+the dependency and route before proposing the clock. Every writer and
+recovery path must carry this evidence.
 A prepared transaction instead takes its
 instant from the shared decision. Never substitute the local clock at
 replay, or use a document version as a transaction timestamp.
@@ -1234,7 +1234,7 @@ outcome of a write whose response was lost.
 Qualification still excludes identified return requests, transforms,
 predicates, policy-bound batches and transaction control commands. These
 require an authoritative ordered outcome before projecting effects.
-Keep activation disabled until those paths and topology handoff work.
+Require them and topology handoff in release qualification.
 
 ### Internal range commands
 
@@ -1291,7 +1291,7 @@ archive, its projections and its voter negotiation have been removed.
 Reserved command numbers stay unused. A reader cannot promote an older
 experimental archive to timeline authority.
 
-In fresh mode CREATE queues the eligible table ID with its definition.
+CREATE queues an eligible table ID with its definition.
 Raft and QuePaxa check the reservation even when the topology change
 is nested in a system catalog command. QuePaxa enrolls the voter
 configuration before either an ordinary or a journaled proposal.
@@ -1307,10 +1307,11 @@ the operation. A lost reply after dispatch still has an unknown outcome.
 
 Before PREPARE the metadata leader rechecks identity, eligibility, locks
 and ownership. The queue cannot activate another incarnation, an incomplete
-restore or an unmarked existing table. A recovery-only leader alternates
-between the CREATE queue and preparation receipts with independent cursors.
-This also covers a committed CREATE whose first leader failed before
-PREPARE. Neither mode enumerates tables by name.
+restore or an unmarked existing table. A new leader reads the same queue
+whether the old leader failed before or after PREPARE. During restore,
+the accepted destination plan reserves the required decoder floor. A
+subsequent publication that carries only a job ID must observe that floor
+before it can initialize any destinations.
 
 ## Establishing and recovering the first read cut
 
@@ -1534,10 +1535,9 @@ receipts. On completion require the activation receipt and active table
 lineage. Replaying the same maintenance request must avoid every data RPC.
 A conflicting request must fail even after the original reply was lost.
 
-Keep shipping decoder advertisement disabled until the activated protocol
-passes failover, admission, replay, topology and resource qualification.
-The focused test roots can exercise the protocol without enabling clients
-to turn on an unqualified decoder.
+Test and production roots advertise the same decoder. Qualification
+must exercise failover, admission, replay, topology and resource limits
+using the same ordered execution path.
 
 The installation envelope carries the frozen preparation, its digest,
 the owner descriptor, the route, the decoder profile and the previous
@@ -1622,8 +1622,8 @@ requirements.
 An activation record cannot certify a query. It establishes the shared
 lineage once. Each subsequent statement selects a time from the owners'
 readable intervals without recording a query or a successful combination.
-Keep decoder advertisement disabled until owner admission, ordered replay,
-crash recovery and replacement are qualified as a unit.
+Qualify owner admission, ordered replay, crash recovery and replacement
+as a unit.
 
 Persist a server-owned format, monotonic activation epoch and lineage.
 Derive the lineage once from the metadata incarnation, table ID, epoch
@@ -1655,9 +1655,9 @@ proofs for another lineage. Neither case may use a cached witness.
 
 Version the Raft command, durable decision, replay record and storage
 snapshot together. Require every writer and recovery path to support the
-protocol. Drain legacy intents and establish a fenced baseline for all
-ranges before enabling the new lineage. Reject old writers after activation.
-Exercise rolling upgrades, restoration and rollback before cutover.
+protocol. Before publishing the new lineage, establish a fenced baseline
+for every range. Reject writers without that lineage. Test restoration,
+rollback and rejection of incompatible replicas before release.
 
 Prepare A, decide B first, interleave a fast single-range write, delay A's
 last resolution and restart the coordinator. Vary replay order and replace
@@ -1723,6 +1723,13 @@ placement.
    Recover a rollback using the matching ordered release and SSR2
    receipt. Late receipts from another attempt cannot publish a child
    or undo a newer freeze.
+
+Every cover uses the same binary receipt frames, including a cover
+composed entirely of Raft groups. Raft positions carry zero prefix hashes.
+Only a cover with mounted QuePaxa voters can carry mounted evidence.
+Decoders reject JSON, empty rosters and swapped frame types. This is a
+clean format boundary for new clusters. All voters must run the same
+protocol before any distributed table is created.
 
 These records certify a topology transition. Ordinary searches only
 pin the resulting storage readers. A new coordinator needs no history
@@ -1818,8 +1825,8 @@ No reader writes this record. The decision authorizes installation only.
 The final publication must atomically replace the routing receipt and
 range membership, consume the decision and retire the split. Snapshot
 replacement must reject a missing or changed in-flight decision unless
-it can prove that publication. Keep online split admission disabled until
-the full leader and failover path passes qualification.
+it can prove that publication. Qualify online splits with leader loss
+before and after the durable decision.
 
 Publication requires the enrolled receiving owners to attest the same
 decision at their mounted positions. The applied metadata index alone
@@ -1862,9 +1869,8 @@ the fence generation can remain constant through intermediate steps.
 Allow only prepare, peer bootstrap, delta replay and pending cutover in
 order. A rollback first wins an ordered transition to rolling back.
 A committed decision excludes rollback and subsequent phase changes.
-Only catalog publication can finalize the split. The ordinary reconciler
-must stay gated until it can deliver these commands and the ordered
-freeze, copy and release operations end to end.
+Only catalog publication can finalize the split. Use the ordered
+freeze, copy and release operations throughout reconciliation.
 
 For a timeline BEGIN, capture the applied data prefix and then check
 the metadata leader's transaction admission index. An active split can
@@ -1901,9 +1907,8 @@ delivery can itself need a stable topology. Only a clean round enables
 source PREPARE. The term-scoped result is disposable. A new leader
 repeats the round from the replicated split record.
 
-The startup selector chooses which logical name to migrate in the
-qualification binary. Once committed, the physical table ID, storage name
-and durable timeline determine the split protocol. A new leader must be
+The physical table ID, storage name and durable timeline determine
+the split protocol. A new leader must be
 able to finish that work without resolving the original public alias.
 If the active split basis is unavailable, discard stale copy observations
 and reject new admissions or cancellation proposals. Never translate
@@ -1939,7 +1944,7 @@ roster. Before restoring replicas, the executable hosting Raft reads
 the applied metadata incarnation and rejects missing statement
 support. This also applies with a separate storage process. A stale or
 empty local projection cannot establish the cluster's current floor.
-Keep automatic activation disabled pending rejoin qualification.
+Require a rejoin test against the persisted decoder floor before release.
 
 Entering pending cutover stores a canonical SSF1 request and its digest
 on the table fence atomically. It records the exact prior placement,
