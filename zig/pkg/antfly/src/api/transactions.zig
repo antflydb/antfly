@@ -1651,7 +1651,7 @@ pub const DurableSessionStore = struct {
 
         pub const VTable = struct {
             read: *const fn (*anyopaque, std.mem.Allocator, RoutingContext) anyerror!backend_erased.ReadTxn,
-            write: *const fn (*anyopaque, std.mem.Allocator, RoutingContext) anyerror!backend_erased.WriteTxn,
+            write: *const fn (*anyopaque, std.mem.Allocator, RoutingContext, []const []const u8) anyerror!backend_erased.WriteTxn,
             get_owned: ?*const fn (*anyopaque, std.mem.Allocator, RoutingContext, []const u8) anyerror!?[]u8 = null,
         };
         const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(VTable);
@@ -1673,8 +1673,8 @@ pub const DurableSessionStore = struct {
         fn read(self: RoutingAccess, alloc: std.mem.Allocator, context: RoutingContext) !backend_erased.ReadTxn {
             return Boundary.call("read", self.boundary_dispatch, self.vtable.read, .{ self.ptr, alloc, context });
         }
-        fn write(self: RoutingAccess, alloc: std.mem.Allocator, context: RoutingContext) !backend_erased.WriteTxn {
-            return Boundary.call("write", self.boundary_dispatch, self.vtable.write, .{ self.ptr, alloc, context });
+        fn write(self: RoutingAccess, alloc: std.mem.Allocator, context: RoutingContext, keys: []const []const u8) !backend_erased.WriteTxn {
+            return Boundary.call("write", self.boundary_dispatch, self.vtable.write, .{ self.ptr, alloc, context, keys });
         }
     };
 
@@ -1685,8 +1685,14 @@ pub const DurableSessionStore = struct {
     }
 
     pub fn beginRoutingWrite(self: *DurableSessionStore, store: *backend_erased.Store, context: RoutingContext) !backend_erased.WriteTxn {
+        return self.beginRoutingWriteForKeys(store, context, &.{});
+    }
+
+    /// The opening quorum read can also fetch known inputs to the compare.
+    /// These are hints. Only values observed by the edit enter its read set.
+    pub fn beginRoutingWriteForKeys(self: *DurableSessionStore, store: *backend_erased.Store, context: RoutingContext, keys: []const []const u8) !backend_erased.WriteTxn {
         try context.ensureActive();
-        if (self.routing_access) |access| return access.write(store.allocator, context);
+        if (self.routing_access) |access| return access.write(store.allocator, context, keys);
         return store.beginWrite();
     }
 
@@ -4827,7 +4833,7 @@ pub const SessionLeaseStore = struct {
                 } else txn.abort();
             },
             .runtime => |db| {
-                var txn = if (access) |routing| try routing.write(db.allocator, context) else try db.beginWrite();
+                var txn = if (access) |routing| try routing.write(db.allocator, context, &.{}) else try db.beginWrite();
                 errdefer txn.abort();
                 if (try promoteReaderLease(a, &txn, id, owner)) {
                     try context.ensureActive();

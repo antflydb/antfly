@@ -51,6 +51,7 @@ const Native = struct {
     calls: usize = 0,
     outcome_reads: usize = 0,
     scope_reads: usize = 0,
+    scope_error_once: ?anyerror = null,
     reject_retired_connection: bool = false,
     route_legacy_scope_reads: bool = false,
     legacy_scope_reads: usize = 0,
@@ -120,6 +121,10 @@ const Native = struct {
             },
             .sql_lock_read => |query| blk: {
                 self.scope_reads += 1;
+                if (self.scope_error_once) |err| {
+                    self.scope_error_once = null;
+                    return err;
+                }
                 if (self.reject_retired_connection and query.retired_connection != null) return error.UnsupportedOperation;
                 break :blk self.metadata.sqlLockRead(alloc, group, query, .{ .setting_admin = true });
             },
@@ -3335,7 +3340,7 @@ test "SQL command producer native atomically publish failure rollback and resume
         var source = transactions.DurableSessionStore.init(a, &metadata.store);
         var registry = transactions.SessionRegistry.init(&source);
         defer registry.deinit(a);
-        var native: Native = .{ .metadata = &metadata, .replicated = replicated };
+        var native: Native = .{ .metadata = &metadata, .replicated = replicated, .expiry_ms = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms + 60000 };
         try setup(&metadata, &source, standalone, &native);
         try native.until(&source, .idle, 2);
         const ticket = try begin(&native, &source, 20);
@@ -3377,10 +3382,25 @@ test "SQL command producer native atomically publish failure rollback and resume
             try std.testing.expectError(error.SessionLeaseLost, registry.failSqlWithControl(a, stale, control.plan));
             try registry.failSqlWithControl(a, admitted, control.plan);
         }
-        // Drop a native control reply and cold-open after every quantum.
-        // Only the persisted rollback intent is resumed, never the SQL body.
+        // An observation failure and a lost control reply leave the SQL
+        // shell failed. Only its original executing ticket can rejoin.
+        const calls = native.calls;
+        var wrong = ticket;
+        wrong.body[0] ^= 1;
+        try std.testing.expectError(error.SqlConnectionBusy, producer.advancePublishedControl(&source, a, native.principal, connection, instance, wrong, native.nonce(), native.port()));
+        native.scope_error_once = error.ReadUnavailable;
+        try std.testing.expect(!try producer.advancePublishedControl(&source, a, native.principal, connection, instance, ticket, native.nonce(), native.port()));
+        try std.testing.expect(native.scope_error_once == null);
+        try std.testing.expectEqual(calls, native.calls);
+        native.scope_error_once = error.Forbidden;
+        try std.testing.expectError(error.Forbidden, producer.advancePublishedControl(&source, a, native.principal, connection, instance, ticket, native.nonce(), native.port()));
         native.after = true;
+        try std.testing.expect(!try producer.advancePublishedControl(&source, a, native.principal, connection, instance, ticket, native.nonce(), native.port()));
+        try std.testing.expect(!native.after);
+        try std.testing.expectEqual(calls + 1, native.calls);
+        // Reopen the existing outbox after losing the effect response.
         try coldSavepointControl(&metadata, &source, &registry, &native, path, false);
+        try std.testing.expect(try producer.advancePublishedControl(&source, a, native.principal, connection, instance, ticket, native.nonce(), native.port()));
         var state = (try registry.getSqlState(a, txn)).?;
         defer state.deinit(a);
         try std.testing.expect(state.metadata.failed);

@@ -546,7 +546,7 @@ test "SQL command producer native scoped rollback checks the routed connection b
             return self.current.beginRead();
         }
 
-        fn write(_: *anyopaque, _: A, _: RequestContext) !Erased.WriteTxn {
+        fn write(_: *anyopaque, _: A, _: RequestContext, _: []const []const u8) !Erased.WriteTxn {
             return error.TestUnexpectedResult;
         }
     };
@@ -632,16 +632,25 @@ const Change = union(enum) {
     temporary_progress: struct { revision: u64, prior_digest: [32]u8, retirement: ?TemporaryRetirement },
 };
 fn change(store: *transactions.DurableSessionStore, id: [32]u8, principal: []const u8, node: u64, action: Change) !void {
+    return changeControlled(store, id, principal, node, action, .{});
+}
+
+fn changeControlled(store: *transactions.DurableSessionStore, id: [32]u8, principal: []const u8, node: u64, action: Change, context: RequestContext) !void {
     if (!store.supportsSharedMutations()) return error.SqlConnectionUnavailable;
     const mutex = store.mutationMutex();
-    @import("antfly_platform").sync.lockYielding(mutex);
+    while (!mutex.tryLock()) {
+        try context.ensureActive();
+        @import("antfly_platform").time.yieldBriefly();
+    }
     defer mutex.unlock();
+    try context.ensureActive();
     if (store.fail_writes_for_test) return error.InjectedSessionStoreFailure;
     switch (store.backend) {
         .docstore => |backend| {
             var txn = try backend.beginWriteTxn();
             errdefer txn.abort();
             try changeTxn(store, &txn, id, principal, node, action);
+            try context.ensureActive();
             try txn.commit();
         },
         .runtime => |backend| {
@@ -650,12 +659,19 @@ fn change(store: *transactions.DurableSessionStore, id: [32]u8, principal: []con
             // ticket and predecessor without executing the SQL command.
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
-                var txn = try store.beginRoutingWrite(backend, .{});
+                // Authorize the logical owner and compare its command source
+                // and work marker at one cut. This avoids three serial RPCs
+                // per control step while the failed statement owns locks.
+                const logical = try @import("connection_record.zig").key(&id);
+                var txn = try store.beginRoutingWriteForKeys(backend, context, &.{
+                    &logical, &key(prefix, id), &key(work_prefix, id),
+                });
                 errdefer txn.abort();
                 changeTxn(store, &txn, id, principal, node, action) catch |err| {
                     if (transactions.DurableSessionStore.retryRejectedSessionEdit(&txn, action != .create, attempt, err)) continue;
                     return err;
                 };
+                try context.ensureActive();
                 if (try transactions.DurableSessionStore.commitSessionCompare(&txn, action != .create, attempt)) break;
             }
         },
@@ -812,10 +828,14 @@ pub fn idleRenewalOf(a: A, prior: Record, current: Record) !bool {
 }
 
 fn replace(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, next_value: Record) !void {
+    return replaceControlled(store, principal, prior, next_value, .{});
+}
+
+fn replaceControlled(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, next_value: Record, context: RequestContext) !void {
     var next = next_value;
     if (next.recovery) try next.retireTemporaryOwner();
     next.revision = std.math.add(u64, prior.revision, 1) catch return error.SqlProgramLimitExceeded;
-    try change(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .replace = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .next = next } });
+    try changeControlled(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .replace = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .next = next } }, context);
 }
 /// Persist the exact session owner before publishing even an empty namespace.
 /// The native source writer checks the logical connection and taken command
@@ -915,6 +935,10 @@ pub fn finish(store: *transactions.DurableSessionStore, principal: []const u8, p
     try replace(store, principal, prior, next);
 }
 pub fn renew(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, expires_at_ms: u64, head: u64, nonce: Id, now_ms: u64) !void {
+    return renewControlled(store, principal, prior, instance, expires_at_ms, head, nonce, now_ms, .{});
+}
+
+fn renewControlled(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, expires_at_ms: u64, head: u64, nonce: Id, now_ms: u64, context: RequestContext) !void {
     try prior.validate(store.alloc);
     // Replacing a control admission never replaces its immutable effect.
     // Its native receipt/job remains the authority after renewal completes.
@@ -928,7 +952,7 @@ pub fn renew(store: *transactions.DurableSessionStore, principal: []const u8, pr
         !std.mem.eql(u8, &prior.instance, &instance) or now_ms >= prior.registration.lease.expires_at_ms or expires_at_ms <= prior.registration.lease.expires_at_ms) return error.SqlConnectionBusy;
     var next = prior;
     next.pending = next.controlRequest(head, nonce, .{ .renew = .{ .expected_expiry = prior.registration.lease.expires_at_ms, .expires_at_ms = expires_at_ms, .observed_at_ms = now_ms } });
-    try replace(store, principal, prior, next);
+    try replaceControlled(store, principal, prior, next, context);
 }
 
 /// Local liveness is deliberately separate from durable native authority.
@@ -969,13 +993,13 @@ pub fn maintain(store: *transactions.DurableSessionStore, a: A, prior: Record, i
             return;
         }
         const expires_at_ms = now_ms +| execution_lease_ms;
-        try renew(store, prior.principal, prior, instance, expires_at_ms, observed.value.head, nonce, now_ms);
+        try renewControlled(store, prior.principal, prior, instance, expires_at_ms, observed.value.head, nonce, now_ms, port.journalContext());
         const pending = prior.controlRequest(observed.value.head, nonce, .{ .renew = .{
             .expected_expiry = prior.registration.lease.expires_at_ms,
             .expires_at_ms = expires_at_ms,
             .observed_at_ms = now_ms,
         } });
-        if (try port.deliver(a, pending) == null) try acknowledgeRenewal(store, a, prior.principal, prior.registration.connection, pending);
+        if (try port.deliver(a, pending) == null) try acknowledgeRenewal(store, a, prior.principal, prior.registration.connection, pending, port.journalContext());
         return;
     }
     try advance(store, a, prior.principal, prior, instance, now_ms, nonce, port);
@@ -984,8 +1008,8 @@ pub fn maintain(store: *transactions.DurableSessionStore, a: A, prior: Record, i
 /// An exact successful native receipt already proves this renewal. Publish
 /// that proof locally without another native snapshot. Control/FINISH owners
 /// retain their outbox and use the existing observation path to resume it.
-fn acknowledgeRenewal(store: *transactions.DurableSessionStore, a: A, principal: []const u8, connection: [32]u8, request: authority.Request) !void {
-    var owned = (try load(store, a, connection)) orelse return;
+fn acknowledgeRenewal(store: *transactions.DurableSessionStore, a: A, principal: []const u8, connection: [32]u8, request: authority.Request, context: RequestContext) !void {
+    var owned = (try loadControlled(store, a, connection, context)) orelse return;
     defer owned.deinit();
     const prior = owned.value;
     if (prior.recovery or prior.control_effect != null or (prior.phase != .idle and prior.phase != .executing) or prior.pending == null or prior.pending.?.operation != .renew) return;
@@ -994,7 +1018,7 @@ fn acknowledgeRenewal(store: *transactions.DurableSessionStore, a: A, principal:
     var next = prior;
     next.registration.lease.expires_at_ms = request.operation.renew.expires_at_ms;
     next.pending = null;
-    try replace(store, principal, prior, next);
+    try replaceControlled(store, principal, prior, next, context);
 }
 
 fn sameRegistration(left: authority.scopes.Registration, right: authority.scopes.Registration) bool {
@@ -1018,6 +1042,13 @@ pub const Port = struct {
     call: *const fn (*anyopaque, A, Call) anyerror![]u8,
     journal_context: ?*const RequestContext = null,
     retire_temporary: ?*const fn (*anyopaque, A, Record) anyerror!TemporaryProgress = null,
+    fn journalContext(self: Port) RequestContext {
+        var context = if (self.journal_context) |source| source.* else RequestContext{};
+        // Control owns its own compare. It cannot submit the caller's SQL.
+        context.sql_completion = null;
+        context.sql_completion_submission = null;
+        return context;
+    }
     pub fn snapshot(self: Port, a: A, value: Record) !std.json.Parsed(authority.Snapshot) {
         return self.snapshotMode(a, value, .strict);
     }
@@ -1124,7 +1155,37 @@ fn acceptControlReceipt(next: *Record, receipt: authority.scopes.ledger.Receipt,
     }
 }
 
+/// Only after durable publication. Re-read the command record before every
+/// step, including after an uncertain native reply or source comparison.
+/// The SQL mutation and savepoint publication are never re-entered here.
+pub fn advancePublishedControl(store: *transactions.DurableSessionStore, a: A, principal: []const u8, connection: [32]u8, instance: Id, ticket: Ticket, nonce: Id, port: Port) !bool {
+    return stepPublishedControl(store, a, principal, connection, instance, ticket, nonce, port) catch |err| switch (err) {
+        error.ReadUnavailable, error.CatalogRoutingSnapshotTimeout, error.MetadataMutationOutcomeUnknown, error.SessionWriteOutcomeUnknown, error.SqlConnectionChanged => false,
+        else => err,
+    };
+}
+
+fn stepPublishedControl(store: *transactions.DurableSessionStore, a: A, principal: []const u8, connection: [32]u8, instance: Id, ticket: Ticket, nonce: Id, port: Port) !bool {
+    const context = port.journalContext();
+    var current = (try loadControlled(store, a, connection, context)) orelse return error.SqlConnectionNotFound;
+    defer current.deinit();
+    const value = current.value;
+    if (value.recovery or value.phase != .executing or !std.meta.eql(value.ticket, @as(?Ticket, ticket)) or
+        !std.mem.eql(u8, &value.instance, &instance) or !std.mem.eql(u8, value.principal, principal)) return error.SqlConnectionBusy;
+    if (value.control_effect == null) return true;
+    const now_ms = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
+    const pending = value.pending orelse return error.InvalidSqlConnection;
+    if (pending.operation != .renew and value.registration.lease.expires_at_ms > now_ms and value.registration.lease.expires_at_ms - now_ms <= renew_before_ms) {
+        try renewControlled(store, principal, value, instance, now_ms +| execution_lease_ms, pending.admission.head, nonce, now_ms, context);
+    } else {
+        try advance(store, a, principal, value, instance, now_ms, nonce, port);
+    }
+    return false;
+}
+
 pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []const u8, prior: Record, instance: Id, now_ms: u64, nonce: Id, port: Port) !void {
+    const context = port.journalContext();
+    try context.ensureActive();
     try prior.validate(a);
     if (prior.phase == .retired) {
         if (prior.temporary_retirement != null) try advanceTemporary(store, a, principal, prior, port);
@@ -1185,8 +1246,8 @@ pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []cons
                 if (try port.deliver(a, prior.pending.?)) |failure| {
                     next.failure = failure;
                     next.recovery = true;
-                    try replace(store, principal, prior, next);
-                } else try acknowledgeRenewal(store, a, principal, prior.registration.connection, prior.pending.?);
+                    try replaceControlled(store, principal, prior, next, context);
+                } else if (prior.control_effect == null) try acknowledgeRenewal(store, a, principal, prior.registration.connection, prior.pending.?, context);
                 return;
             }
         } else if (prior.control_effect) |effect| {
@@ -1195,7 +1256,7 @@ pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []cons
             if (cut.receipt) |receipt| {
                 if (receipt.outcome == .completed) {
                     try acceptControlReceipt(&next, receipt, cut.head, nonce);
-                    try replace(store, principal, prior, next);
+                    try replaceControlled(store, principal, prior, next, context);
                     return;
                 }
                 try receipt.requireFor(.{ .home = .metadata, .group = prior.registration.group, .incarnation = cut.incarnation }, effect);
@@ -1220,7 +1281,7 @@ pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []cons
                     try acceptControlReceipt(&next, proof.receipt, cut.head, nonce);
                     // Commit the next step or the acknowledgement in this CAS.
                     // On a lost reply the old outbox still names the same effect.
-                    return replace(store, principal, prior, next);
+                    return replaceControlled(store, principal, prior, next, context);
                 }
             }
             next.pending = next.controlRequest(cut.head, nonce, operation);
@@ -1234,11 +1295,11 @@ pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []cons
                 if (!std.meta.eql(scope.command, @as(?authority.scopes.Command, prior.ticket.?.command))) {
                     if (expired(prior.pending.?, cut.head)) {
                         next.pending = next.controlRequest(cut.head, nonce, prior.pending.?.operation);
-                        try replace(store, principal, prior, next);
+                        try replaceControlled(store, principal, prior, next, context);
                     } else if (try port.deliver(a, prior.pending.?)) |failure| {
                         next.failure = failure;
                         next.recovery = true;
-                        try replace(store, principal, prior, next);
+                        try replaceControlled(store, principal, prior, next, context);
                     }
                     return;
                 }
@@ -1249,7 +1310,7 @@ pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []cons
                 // A returned SQL body may still await an independent durable
                 // decision. Do not complete its command and admit a new body
                 // merely because no native decision has been installed yet.
-                if (try uncertainConnection(store, a, prior.registration.connection, if (port.journal_context) |ctx| ctx.* else .{})) return;
+                if (try uncertainConnection(store, a, prior.registration.connection, context)) return;
                 if (!std.meta.eql(scope.completed, @as(?authority.scopes.Command, prior.ticket.?.command))) {
                     // A terminal SQL receipt can precede native lock cleanup.
                     // Deliver one decision-gated release quantum through this
@@ -1268,7 +1329,7 @@ pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []cons
                             }
                         }
                         next.pending = next.controlRequest(cut.head, nonce, operation);
-                        try replace(store, principal, prior, next);
+                        try replaceControlled(store, principal, prior, next, context);
                         return;
                     };
                     if (scope.releasing) return error.InvalidSqlBackendResponse;
@@ -1294,29 +1355,29 @@ pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []cons
                             }
                         }
                         next.pending = next.controlRequest(cut.head, nonce, operation);
-                        try replace(store, principal, prior, next);
+                        try replaceControlled(store, principal, prior, next, context);
                         return;
                     }
                     if (prior.pending.?.operation != .finish) {
                         next.pending = next.controlRequest(cut.head, nonce, .{ .finish = prior.ticket.?.command });
-                        try replace(store, principal, prior, next);
+                        try replaceControlled(store, principal, prior, next, context);
                         return;
                     }
                     if (expired(prior.pending.?, cut.head)) {
                         next.pending = next.controlRequest(cut.head, nonce, prior.pending.?.operation);
-                        try replace(store, principal, prior, next);
+                        try replaceControlled(store, principal, prior, next, context);
                     } else if (try port.deliver(a, prior.pending.?)) |failure| {
                         if (failure == .CatalogPublicationProofPending) {
                             // A busy result is retained under its original
                             // nonce. Retry only this idempotent control with a
                             // fresh admission after the next native observation.
                             next.pending = next.controlRequest(cut.head, nonce, prior.pending.?.operation);
-                            try replace(store, principal, prior, next);
+                            try replaceControlled(store, principal, prior, next, context);
                             return;
                         }
                         next.failure = failure;
                         next.recovery = true;
-                        try replace(store, principal, prior, next);
+                        try replaceControlled(store, principal, prior, next, context);
                     }
                     return;
                 }
@@ -1339,7 +1400,7 @@ pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []cons
             // resubmitting the same registration cannot duplicate a scope.
             if (!next.recovery and std.mem.eql(u8, &instance, &prior.instance)) {
                 next.pending = next.controlRequest(cut.head, nonce, .{ .register = prior.registration });
-                return replace(store, principal, prior, next);
+                return replaceControlled(store, principal, prior, next, context);
             }
             next.registration_absent = prior.registration.replaces != null;
             next.phase = .retired;
@@ -1353,11 +1414,11 @@ pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []cons
                 next.failure = failure;
                 next.pending = null;
             }
-            if (next.recovery != prior.recovery or next.phase != prior.phase) try replace(store, principal, prior, next);
+            if (next.recovery != prior.recovery or next.phase != prior.phase) try replaceControlled(store, principal, prior, next, context);
             return;
         }
     }
-    try replace(store, principal, prior, next);
+    try replaceControlled(store, principal, prior, next, context);
 }
 
 fn expired(request: authority.Request, head: u64) bool {
@@ -1731,7 +1792,7 @@ fn handOffRenewal(store: *transactions.DurableSessionStore, a: A, prior: Record,
         .expires_at_ms = now_ms +| execution_lease_ms,
         .observed_at_ms = now_ms,
     } });
-    if (try port.deliver(a, pending) == null) try acknowledgeRenewal(store, a, prior.principal, prior.registration.connection, pending);
+    if (try port.deliver(a, pending) == null) try acknowledgeRenewal(store, a, prior.principal, prior.registration.connection, pending, port.journalContext());
 }
 
 fn canRetainHttpSession(server: *@import("../../http_server.zig").ApiHttpServer, store: *transactions.DurableSessionStore, a: A, prior: Record, now_ms: u64) !bool {

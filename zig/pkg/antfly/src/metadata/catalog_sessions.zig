@@ -90,12 +90,12 @@ pub const Owned = struct {
         };
     }
 
-    fn write(raw: *anyopaque, a: std.mem.Allocator, context: Context) !Erased.WriteTxn {
+    fn write(raw: *anyopaque, a: std.mem.Allocator, context: Context, keys: []const []const u8) !Erased.WriteTxn {
         const self: *@This() = @ptrCast(@alignCast(raw));
         const selected = try self.journal(context);
-        return self.adapter.writeThrough(selected, a, context) catch |err| {
+        return self.adapter.writeThrough(selected, a, context, keys) catch |err| {
             if (!self.redirect(selected, context, err)) return err;
-            return self.adapter.writeThrough(&self.routed.adapter_store, a, context);
+            return self.adapter.writeThrough(&self.routed.adapter_store, a, context, keys);
         };
     }
 

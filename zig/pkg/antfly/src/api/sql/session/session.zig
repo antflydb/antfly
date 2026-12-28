@@ -318,27 +318,14 @@ pub const Coordinator = struct {
         const producer = @import("command_producer.zig");
         const store = self.server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
         const io = self.server.embedding_provider_runtime.io;
-        var native: producer.NativePort = .{ .server = self.server, .context = self.context };
+        const bounded = if (self.context.deadline_ns == null) try completionContext(self.context) else self.context;
+        var native: producer.NativePort = .{ .server = self.server, .context = bounded };
         var quanta: u8 = 0;
         while (true) {
-            try self.context.ensureActive();
-            var current = (try producer.loadControlled(store, self.server.alloc, connection, self.context)) orelse return error.SqlConnectionNotFound;
-            defer current.deinit();
-            if (current.value.recovery or current.value.phase != .executing or !std.meta.eql(current.value.ticket, @as(?producer.Ticket, ticket))) return error.SqlConnectionBusy;
-            if (current.value.control_effect == null) return;
+            try bounded.ensureActive();
             var nonce: [16]u8 = undefined;
             try io.randomSecure(&nonce);
-            const now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
-            const progress = if (current.value.pending.?.operation != .renew and current.value.registration.lease.expires_at_ms > now_ms and current.value.registration.lease.expires_at_ms - now_ms <= producer.renew_before_ms)
-                producer.renew(store, principal, current.value, instance, now_ms +| producer.execution_lease_ms, current.value.pending.?.admission.head, nonce, now_ms)
-            else
-                producer.advance(store, self.server.alloc, principal, current.value, instance, now_ms, nonce, native.port());
-            progress catch |err| switch (err) {
-                // Retry the already published control, including renewal CAS
-                // races. SQL metadata publication must never run a second time.
-                error.MetadataMutationOutcomeUnknown, error.SqlConnectionChanged => {},
-                else => return err,
-            };
+            if (try producer.advancePublishedControl(store, self.server.alloc, principal, connection, instance, ticket, nonce, native.port())) return;
             quanta += 1;
             if (quanta == 8) {
                 try io.sleep(.fromMilliseconds(1), .awake);

@@ -24,6 +24,7 @@ const base64 = std.base64.standard_no_pad;
 // identity. The metadata HTTP request limit is smaller than the peer frame.
 pub const max_compare_bytes = @min(record.max_bytes, (@import("antfly_local_sources").system_catalog_domain.max_command_bytes - 1024) / 4 * 3);
 pub const max_read_response_bytes = base64.Encoder.calcSize(record.max_bytes + record.max_receipt_growth) + 2048;
+pub const max_open_keys = 8;
 
 pub const Identity = struct {
     group: u64,
@@ -40,6 +41,7 @@ pub const Read = struct {
     selection: union(enum) {
         epoch,
         get: []const u8,
+        open_keys: []const []const u8,
         prefix: struct { key: []const u8, length: u16 },
         prefix_page: PrefixPage,
         scan: Scan,
@@ -66,6 +68,10 @@ pub const ReadResult = struct {
     entry: ?Entry = null,
     count: ?u64 = null,
     page: ?[]const Entry = null,
+    points: ?[]const Point = null,
+
+    // Keep absence distinct from a zero-byte work index entry.
+    pub const Point = struct { key: []const u8, value: ?[]const u8 };
 
     pub const Entry = struct {
         key: []const u8,
@@ -127,6 +133,23 @@ pub fn read(a: A, txn: *erased.ReadTxn, identity: Identity, request: Read) ![]u8
     }
     switch (request.selection) {
         .epoch => {},
+        .open_keys => |encoded_keys| {
+            if (request.cut != null or encoded_keys.len == 0 or encoded_keys.len > max_open_keys)
+                return error.InvalidTransactionSessionRecord;
+            const points = try scratch.alloc(ReadResult.Point, encoded_keys.len);
+            var remaining: usize = record.max_bytes;
+            for (encoded_keys, points) |encoded, *point| {
+                const key = try decodeBytes(scratch, encoded, 512);
+                if (key.len == 0 or record.internalKey(key)) return error.InvalidTransactionSessionRecord;
+                const physical = try record.keyAlloc(scratch, identity.group, key);
+                point.* = .{ .key = encoded, .value = null };
+                const bytes = txn.get(physical) catch |err| if (err == error.NotFound) continue else return err;
+                if (bytes.len > remaining) return error.TransactionTooLarge;
+                remaining -= bytes.len;
+                point.value = try encodeBytes(scratch, bytes);
+            }
+            result.points = points;
+        },
         .get => |encoded| {
             const key = try decodeBytes(scratch, encoded, 512);
             const physical = try record.keyAlloc(scratch, identity.group, key);

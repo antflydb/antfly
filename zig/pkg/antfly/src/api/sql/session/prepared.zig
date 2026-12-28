@@ -493,7 +493,7 @@ test "SQL prepared resources follow journal ownership without transferring issue
             return self.journal.beginRead();
         }
 
-        fn write(raw: *anyopaque, _: std.mem.Allocator, ctx: RequestContext) !Erased.WriteTxn {
+        fn write(raw: *anyopaque, _: std.mem.Allocator, ctx: RequestContext, _: []const []const u8) !Erased.WriteTxn {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), ctx.deadline_ns);
             self.writes += 1;

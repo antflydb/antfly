@@ -80,17 +80,39 @@ pub const Runtime = struct {
         return Read.decodePoint(a, value.value, encoded);
     }
 
-    fn open(ptr: *anyopaque, a: A, context: Context) !adapter.Host.Snapshot {
+    fn open(ptr: *anyopaque, a: A, context: Context, keys: []const []const u8) !adapter.Host.Snapshot {
         const self: *Runtime = @ptrCast(@alignCast(ptr));
-        const response = try self.call(a, context, .{ .transaction_session_read = .{ .selection = .epoch } });
+        if (keys.len > wire.max_open_keys) return error.InvalidTransactionSessionRecord;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const encoded = try scratch.allocator().alloc([]const u8, keys.len);
+        for (keys, encoded) |key, *dest| dest.* = try wire.encodeBytes(scratch.allocator(), key);
+        const response = try self.call(a, context, .{ .transaction_session_read = .{
+            .selection = if (keys.len == 0) .epoch else .{ .open_keys = encoded },
+        } });
         defer a.free(response);
         const value = try std.json.parseFromSlice(wire.ReadResult, a, response, .{});
         defer value.deinit();
         const cut = value.value.cut;
-        if (cut.identity.group == 0 or std.mem.allEqual(u8, &cut.identity.incarnation, 0) or value.value.entry != null or value.value.count != null)
+        if (cut.identity.group == 0 or std.mem.allEqual(u8, &cut.identity.incarnation, 0) or value.value.entry != null or value.value.count != null or value.value.page != null)
             return error.InvalidTransactionSessionRecord;
+        const points = value.value.points orelse &.{};
+        if (points.len != keys.len) return error.InvalidTransactionSessionRecord;
         const read = try a.create(Read);
         read.* = .{ .runtime = self, .context = context, .cut = cut, .arena = .init(a) };
+        errdefer Read.abort(a, read);
+        const owned = read.arena.allocator();
+        const inputs = try owned.alloc(wire.ReadResult.Point, keys.len);
+        var remaining: usize = record.max_bytes;
+        for (points, encoded, keys, inputs) |point, expected, key, *input| {
+            if (!std.mem.eql(u8, point.key, expected)) return error.InvalidTransactionSessionRecord;
+            input.* = .{
+                .key = try owned.dupe(u8, key),
+                .value = if (point.value) |bytes| try wire.decodeBytes(owned, bytes, remaining) else null,
+            };
+            if (input.value) |bytes| remaining -= bytes.len;
+        }
+        read.inputs = inputs;
         return .{ .txn = .{ .allocator = a, .ptr = read, .vtable = &Read.vtable }, .cut = cut };
     }
 
@@ -131,6 +153,7 @@ const Read = struct {
     runtime: *Runtime,
     context: Context,
     cut: wire.Cut,
+    inputs: []const wire.ReadResult.Point = &.{},
     arena: std.heap.ArenaAllocator,
     refs: std.atomic.Value(usize) = .init(1),
 
@@ -178,6 +201,7 @@ const Read = struct {
         const value = try std.json.parseFromSlice(wire.ReadResult, a, response, .{ .allocate = .alloc_always });
         errdefer value.deinit();
         if (!std.meta.eql(value.value.cut.identity, self.cut.identity)) return error.CatalogGenerationChanged;
+        if (value.value.points != null) return error.InvalidTransactionSessionRecord;
         if (value.value.page != null and (input.selection != .prefix_page or value.value.entry != null or value.value.count != null))
             return error.InvalidTransactionSessionRecord;
         return value;
@@ -191,6 +215,13 @@ const Read = struct {
 
     fn get(ptr: *anyopaque, key: []const u8) ![]const u8 {
         const self = cast(ptr);
+        if (self.inputs.len != 0) {
+            var buffer: [96]u8 = undefined;
+            const logical = try self.logicalKey(key, &buffer);
+            for (self.inputs) |input| {
+                if (std.mem.eql(u8, input.key, logical)) return input.value orelse error.NotFound;
+            }
+        }
         return self.point(self.arena.allocator(), key, null);
     }
 
@@ -240,7 +271,7 @@ const Read = struct {
     };
 
     fn decodePoint(a: A, result: wire.ReadResult, encoded: []const u8) !?[]u8 {
-        if (result.count != null) return error.InvalidTransactionSessionRecord;
+        if (result.count != null or result.points != null or result.page != null) return error.InvalidTransactionSessionRecord;
         const entry = result.entry orelse return null;
         if (!std.mem.eql(u8, entry.key, encoded)) return error.InvalidTransactionSessionRecord;
         return try wire.decodeBytes(a, entry.value, record.max_bytes + record.max_receipt_growth);
@@ -840,6 +871,51 @@ test "remote transaction sessions share commits and reject stale read cuts" {
         try edit.commit();
     }
     try std.testing.expectError(error.SessionLeaseLost, reader.readPrefixPage(arena, page_prefix, page[63].key, 4));
+
+    // A control edit observes its owner, source and empty marker in one
+    // request. All three observations still participate in the durable CAS.
+    {
+        var seed = try first.store.beginWrite();
+        errdefer seed.abort();
+        try seed.put("control-owner", "owner");
+        try seed.put("control-work", "");
+        try seed.commit();
+    }
+    const controls: []const []const u8 = &.{ "control-owner", "control-source", "control-work" };
+    for (controls) |changed| {
+        const reads = fixture.reads;
+        var update = try first.durable.beginRoutingWriteForKeys(&first.store, .{}, controls);
+        defer update.abort();
+        try std.testing.expectEqualStrings("owner", try update.get(controls[0]));
+        try std.testing.expectError(error.NotFound, update.get(controls[1]));
+        try std.testing.expectEqualStrings("", try update.get(controls[2]));
+        try update.put(controls[1], "next");
+        try update.delete(controls[2]);
+        try std.testing.expectEqual(reads + 1, fixture.reads);
+        {
+            var other = try second.store.beginWrite();
+            errdefer other.abort();
+            try other.put(changed, "concurrent");
+            try other.commit();
+        }
+        try std.testing.expectError(error.SessionLeaseLost, update.commit());
+        {
+            var restore = try second.store.beginWrite();
+            errdefer restore.abort();
+            if (std.mem.eql(u8, changed, controls[1])) {
+                try restore.delete(changed);
+            } else {
+                try restore.put(changed, if (std.mem.eql(u8, changed, controls[0])) "owner" else "");
+            }
+            try restore.commit();
+        }
+    }
+    fixture.malformed = .{ .cut = cut, .points = &.{
+        .{ .key = try wire.encodeBytes(arena, "wrong-key"), .value = null },
+    } };
+    try std.testing.expectError(error.InvalidTransactionSessionRecord, first.durable.beginRoutingWriteForKeys(&first.store, .{}, controls));
+    try std.testing.expectError(error.InvalidTransactionSessionRecord, first.durable.beginRoutingWriteForKeys(&first.store, .{}, controls[0..1]));
+    fixture.malformed = null;
 }
 
 test "remote transaction compare retries only a proven refusal within the original budget" {

@@ -94,7 +94,7 @@ pub const Host = struct {
     pub const OwnedSnapshot = struct { txn: erased.ReadTxn, owner: WorkToken };
 
     pub const Remote = struct {
-        open: *const fn (*anyopaque, A, RoutingContext) anyerror!Snapshot,
+        open: *const fn (*anyopaque, A, RoutingContext, []const []const u8) anyerror!Snapshot,
         contains: ?*const fn (*anyopaque, []const u8) anyerror!bool = null,
         compare: *const fn (*anyopaque, []const u8, wire.Identity, *bool, RoutingContext) anyerror!bool,
     };
@@ -120,7 +120,7 @@ pub const Store = struct {
         return readControlled(ptr, a, .{});
     }
     pub fn readControlled(ptr: *anyopaque, a: A, context: RoutingContext) !erased.ReadTxn {
-        const read = try Read.createControlled(a, cast(ptr), context);
+        const read = try Read.createControlled(a, cast(ptr), context, &.{});
         return .{ .allocator = a, .ptr = read, .vtable = &.{ .abort = Read.abort, .get = Read.get, .open_cursor = Read.cursor, .open_read_scope = Read.scope, .count_prefix = Read.countPrefix, .read_prefix_page = Read.prefixPage } };
     }
     fn beginProbe(a: A, ptr: *anyopaque) !erased.ProbeTxn {
@@ -129,29 +129,29 @@ pub const Store = struct {
     }
 
     fn beginWrite(a: A, ptr: *anyopaque) !erased.WriteTxn {
-        return beginWriteControlled(a, cast(ptr), .{});
+        return beginWriteControlled(a, cast(ptr), .{}, &.{});
     }
 
-    pub fn writeControlled(ptr: *anyopaque, a: A, context: RoutingContext) !erased.WriteTxn {
+    pub fn writeControlled(ptr: *anyopaque, a: A, context: RoutingContext, keys: []const []const u8) !erased.WriteTxn {
         const self = cast(ptr);
-        return self.writeThrough(self, a, context);
+        return self.writeThrough(self, a, context, keys);
     }
 
     /// A hosted issuer and its maintenance tasks share one namespace.
     /// Routing a fresh compare to a different journal must not change the
     /// serialization gate advertised by the issuer's erased Store.
-    pub fn writeThrough(self: *Store, journal: *Store, a: A, context: RoutingContext) !erased.WriteTxn {
+    pub fn writeThrough(self: *Store, journal: *Store, a: A, context: RoutingContext, keys: []const []const u8) !erased.WriteTxn {
         while (!self.gate.tryLock()) {
             try context.ensureActive();
             @import("antfly_platform").time.yieldBriefly();
         }
         errdefer self.gate.unlock();
-        var txn = try beginWriteControlled(a, journal, context);
+        var txn = try beginWriteControlled(a, journal, context, keys);
         txn.write_gate = &self.gate;
         return txn;
     }
 
-    fn beginWriteControlled(a: A, self: *Store, context: RoutingContext) !erased.WriteTxn {
+    fn beginWriteControlled(a: A, self: *Store, context: RoutingContext, keys: []const []const u8) !erased.WriteTxn {
         try context.ensureActive();
         const term: ?u64 = if (self.host.term) |get| (try get(self.host.ptr, context)) orelse return error.NotLeader else null;
         // Ownership may have moved after the caller validated the full
@@ -161,7 +161,7 @@ pub const Store = struct {
         };
         const write = try a.create(Write);
         errdefer a.destroy(write);
-        const read = try Read.createControlled(a, self, context);
+        const read = try Read.createControlled(a, self, context, keys);
         errdefer read.destroy(a);
         if (self.host.term) |get| if ((try get(self.host.ptr, context)) != term) return error.NotLeader;
         const epoch = if (read.cut) |cut| cut.epoch else try record.readEpoch(&read.physical, read.arena.allocator(), read.group);
@@ -186,9 +186,9 @@ const Read = struct {
         return @ptrCast(@alignCast(ptr));
     }
     fn create(a: A, store: *Store) !*Read {
-        return createControlled(a, store, .{});
+        return createControlled(a, store, .{}, &.{});
     }
-    fn createControlled(a: A, store: *Store, context: RoutingContext) !*Read {
+    fn createControlled(a: A, store: *Store, context: RoutingContext, keys: []const []const u8) !*Read {
         try context.ensureActive();
         const self = try a.create(Read);
         errdefer a.destroy(self);
@@ -198,7 +198,7 @@ const Read = struct {
         var cut: ?wire.Cut = null;
         var owner: ?WorkToken = null;
         var physical = if (store.host.remote) |source| blk: {
-            const view = try source.open(store.host.ptr, a, context);
+            const view = try source.open(store.host.ptr, a, context, keys);
             cut = view.cut;
             break :blk view.txn;
         } else if (store.host.owned) |source| blk: {
@@ -716,7 +716,7 @@ test "replicated session adapter retains cuts with one ownership read and a fenc
         try std.testing.expectError(error.SessionWriteNotLeaderBeforeProposal, txn.commit());
         try std.testing.expectEqual(@as(usize, 1), fixture.checks);
         txn.abort();
-        try std.testing.expectError(error.NotLeader, Store.writeControlled(&store, a, .{ .metadata_work = before_restore }));
+        try std.testing.expectError(error.NotLeader, Store.writeControlled(&store, a, .{ .metadata_work = before_restore }, &.{}));
     }
     {
         var txn = try logical.beginWrite();
