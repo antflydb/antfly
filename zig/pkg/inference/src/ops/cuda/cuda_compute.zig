@@ -32897,7 +32897,8 @@ fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) an
     const rows: usize = request.rows;
     const width: usize = request.width;
     const rank: usize = request.rank;
-    const shape: @import("residual_block_mix_bf16.zig").Shape = .{ .rows = request.rows, .width = request.width };
+    const residual_mix = @import("residual_block_mix_bf16.zig");
+    const shape: residual_mix.Shape = .{ .rows = request.rows, .width = request.width };
     const plane = std.mem.alignForward(usize, rows * width * 4, 256);
     const rank_bytes = std.mem.alignForward(usize, rows * rank * 2, 256);
     var lease = try takeOpScratch(self, .gated_residual, 4 * plane + rank_bytes, 0);
@@ -32907,6 +32908,32 @@ fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) an
     const pair = try scratch.borrowRange(plane, plane);
     const gate_values = try scratch.borrowRange(2 * plane, 2 * plane);
     const rank_rows = try scratch.borrowRange(4 * plane, rank_bytes);
+    if (residual_mix.Module.controllerAdmits(request.width, request.rank)) row8: {
+        var output = try bf16Output(self, rows, width, false);
+        defer output.deinit();
+        self.residual_mix.controller(&self.ctx, .{
+            .shape = shape,
+            .rank = request.rank,
+            .first = tensorFromCt(request.bank_first).buffer,
+            .second = tensorFromCt(request.bank_second).buffer,
+            .query = tensorFromCt(request.query).buffer,
+            .destination = tensorFromCt(request.destination).buffer,
+            .down = tensorFromCt(request.down).buffer,
+            .gates = tensorFromCt(request.gates).buffer,
+            .gamma = tensorFromCt(request.gamma).buffer,
+            .epsilon = request.epsilon,
+            .rank_rows = try rank_rows.borrowRange(0, rows * rank * 2),
+            .message = try message.borrowRange(0, rows * width * 4),
+            .blended = try pair.borrowRange(0, rows * width * 4),
+            .output = output.buffer,
+        }) catch |err| switch (err) {
+            error.InvalidShape => break :row8,
+            else => return err,
+        };
+        const result = output.intoTensor();
+        tensorFromCt(result).dtype = .bf16;
+        return result;
+    }
     var output = try bf16Output(self, rows, width, false);
     defer output.deinit();
     const destination = tensorFromCt(request.destination).buffer;

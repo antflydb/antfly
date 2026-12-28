@@ -615,7 +615,15 @@
       "antfly_residual_training_select_three",
       "antfly_residual_training_normalize_controller_pair",
       "antfly_residual_training_controller_value",
-      "antfly_residual_training_plain_rms"
+      "antfly_residual_training_plain_rms",
+      "antfly_mix_residual_blocks_row8_bf16",
+      "antfly_controller_pair_down_row8_bf16",
+      "antfly_controller_gates_blend_f32",
+      "antfly_rms_norm_row8_f32_bf16",
+      "antfly_controller_blend_rms_row8_f32_bf16",
+      "antfly_mix_residual_blocks_input_vjp_row8_bf16_f32",
+      "antfly_controller_blend_rms_input_vjp_row8_f32",
+      "antfly_normalized_pair_accumulate_input_vjp_row8_f32"
     ],
     "nvcc_flags": [
       "--fmad=false",

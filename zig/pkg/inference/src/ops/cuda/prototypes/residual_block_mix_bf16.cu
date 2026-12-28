@@ -751,3 +751,499 @@ extern "C" __global__ void antfly_normalized_pair_row_rms_accumulate_input_vjp_f
     row_rms_vjp<true>(gradient, width, eps, [&](unsigned i) { return source[i]; },
         [&](unsigned i) { return dy[i]; });
 }
+namespace antfly_residual_row8 {
+constexpr unsigned max_warps = 32u;
+constexpr unsigned pair_outputs = 4u;
+constexpr unsigned gate_threads = 256u;
+
+// Sums `count` (at most N) values over the block. `partial` holds
+// N * max_warps floats and is not reused by a later sum without a barrier.
+template<unsigned N>
+__device__ __forceinline__ void row8_sum(float (&value)[N], unsigned count, float* partial) {
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    #pragma unroll
+    for (unsigned k = 0; k < N; ++k)
+        if (k < count) value[k] = antfly_row_warp_sum(value[k]);
+    if (lane == 0u) {
+        #pragma unroll
+        for (unsigned k = 0; k < N; ++k)
+            if (k < count) partial[k * max_warps + warp] = value[k];
+    }
+    __syncthreads();
+    const unsigned warps = blockDim.x >> 5;
+    #pragma unroll
+    for (unsigned k = 0; k < N; ++k) {
+        if (k >= count) continue;
+        float total = 0.0f;
+        for (unsigned w = 0; w < warps; ++w) total += partial[k * max_warps + w];
+        value[k] = total;
+    }
+}
+
+__device__ __forceinline__ void load8(const __nv_bfloat16* source, float (&value)[8]) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(source);
+    const unsigned words[4] = {raw.x, raw.y, raw.z, raw.w};
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        value[2 * i] = __uint_as_float(words[i] << 16);
+        value[2 * i + 1] = __uint_as_float(words[i] & 0xffff0000u);
+    }
+}
+
+__device__ __forceinline__ void load8(const float* source, float (&value)[8]) {
+    const float4 low = *reinterpret_cast<const float4*>(source);
+    const float4 high = *reinterpret_cast<const float4*>(source + 4);
+    value[0] = low.x; value[1] = low.y; value[2] = low.z; value[3] = low.w;
+    value[4] = high.x; value[5] = high.y; value[6] = high.z; value[7] = high.w;
+}
+
+__device__ __forceinline__ void store8(float* destination, const float (&value)[8]) {
+    *reinterpret_cast<float4*>(destination) = make_float4(value[0], value[1], value[2], value[3]);
+    *reinterpret_cast<float4*>(destination + 4) = make_float4(value[4], value[5], value[6], value[7]);
+}
+
+__device__ __forceinline__ unsigned bf16_bits(float value) {
+    return (unsigned)__bfloat16_as_ushort(__float2bfloat16_rn(value));
+}
+
+__device__ __forceinline__ void store8(__nv_bfloat16* destination, const float (&value)[8]) {
+    uint4 raw;
+    raw.x = bf16_bits(value[0]) | (bf16_bits(value[1]) << 16);
+    raw.y = bf16_bits(value[2]) | (bf16_bits(value[3]) << 16);
+    raw.z = bf16_bits(value[4]) | (bf16_bits(value[5]) << 16);
+    raw.w = bf16_bits(value[6]) | (bf16_bits(value[7]) << 16);
+    *reinterpret_cast<uint4*>(destination) = raw;
+}
+
+__device__ __forceinline__ float round_bf16(float value) {
+    return __bfloat162float(__float2bfloat16_rn(value));
+}
+
+// Softmax weights of the sources' RMS-normalized query scores, each
+// times its inverse RMS. `sums` holds (query dot, square) per source.
+template<unsigned N>
+__device__ __forceinline__ void source_weights(const float* sums, unsigned sources, unsigned width, float eps, float (&weight)[N]) {
+    float logit[N];
+    float max_logit = -INFINITY;
+    #pragma unroll
+    for (unsigned s = 0; s < N; ++s) {
+        if (s >= sources) continue;
+        weight[s] = rsqrtf(sums[2 * s + 1] / width + eps);
+        logit[s] = sums[2 * s] * weight[s];
+        max_logit = fmaxf(max_logit, logit[s]);
+    }
+    float denominator = 0.0f;
+    #pragma unroll
+    for (unsigned s = 0; s < N; ++s) {
+        if (s >= sources) continue;
+        logit[s] = expf(logit[s] - max_logit);
+        denominator += logit[s];
+    }
+    #pragma unroll
+    for (unsigned s = 0; s < N; ++s)
+        if (s < sources) weight[s] *= logit[s] / denominator;
+}
+
+__device__ __forceinline__ void score_terms(const float (&value)[8], const float (&query)[8], float query_scale, float& dot, float& square) {
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) {
+        dot = __fmaf_rn(value[j], query[j] * query_scale, dot);
+        square = __fmaf_rn(value[j], value[j], square);
+    }
+}
+
+__device__ __forceinline__ float square_terms(const float (&value)[8]) {
+    float square = 0.0f;
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) square = __fmaf_rn(value[j], value[j], square);
+    return square;
+}
+
+} // namespace antfly_residual_row8
+
+extern "C" __global__ void antfly_mix_residual_blocks_row8_bf16(
+    void* out, const __nv_bfloat16* blocks, const __nv_bfloat16* last, const __nv_bfloat16* add_last,
+    const float* query, const __nv_bfloat16* gamma, uint32_t rows, uint32_t width, uint32_t sources,
+    float eps, float norm_eps
+) {
+    using namespace antfly_residual_row8;
+    __shared__ float score_partial[16 * max_warps], norm_partial[max_warps];
+    const unsigned row = blockIdx.x;
+    const unsigned at = threadIdx.x * 8u;
+    const bool active = at < width;
+    const size_t base = (size_t)row * width;
+    const float query_scale = rsqrtf((float)width);
+    float q[8] = {}, value[8][8], sums[16];
+    if (active) load8(query + at, q);
+    #pragma unroll
+    for (unsigned s = 0; s < 8; ++s) {
+        float dot = 0.0f, square = 0.0f;
+        if (s < sources && active) {
+            const bool is_last = s + 1 == sources;
+            load8(is_last ? last + base + at : blocks + ((size_t)s * rows + row) * width + at, value[s]);
+            if (is_last && add_last) {
+                float addend[8];
+                load8(add_last + base + at, addend);
+                #pragma unroll
+                for (unsigned j = 0; j < 8; ++j) value[s][j] += addend[j];
+            }
+            score_terms(value[s], q, query_scale, dot, square);
+        }
+        sums[2 * s] = dot;
+        sums[2 * s + 1] = square;
+    }
+    row8_sum(sums, 2 * sources, score_partial);
+    float weight[8];
+    source_weights(sums, sources, width, eps, weight);
+    float mixed[8] = {};
+    #pragma unroll
+    for (unsigned s = 0; s < 8; ++s) {
+        if (s >= sources) continue;
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) mixed[j] = __fmaf_rn(value[s][j], weight[s], mixed[j]);
+    }
+    if (!gamma) {
+        if (active) store8((float*)out + base + at, mixed);
+        return;
+    }
+    float square[1] = {active ? square_terms(mixed) : 0.0f};
+    row8_sum(square, 1, norm_partial);
+    const float norm = rsqrtf(square[0] / width + norm_eps);
+    if (!active) return;
+    float g[8];
+    load8(gamma + at, g);
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) mixed[j] = (mixed[j] * norm) * g[j];
+    store8((__nv_bfloat16*)out + base + at, mixed);
+}
+
+extern "C" __global__ void antfly_controller_pair_down_row8_bf16(
+    __nv_bfloat16* rank_out, float* message, __nv_bfloat16* pair, const float* dest,
+    const __nv_bfloat16* first, const __nv_bfloat16* second, const float* query,
+    const __nv_bfloat16* down, uint32_t rows, uint32_t width, uint32_t rank, float eps
+) {
+    using namespace antfly_residual_row8;
+    __shared__ float score_partial[5 * max_warps], message_partial[max_warps], down_partial[pair_outputs * max_warps];
+    const unsigned row = blockIdx.y;
+    const unsigned at = threadIdx.x * 8u;
+    const bool active = at < width;
+    const size_t base = (size_t)row * width;
+    const float query_scale = rsqrtf((float)width);
+    float q[8] = {}, a[8] = {}, b[8] = {}, d[8] = {};
+    float sums[5] = {};
+    if (active) {
+        load8(query + at, q);
+        load8(first + base + at, a);
+        load8(second + base + at, b);
+        load8(dest + base + at, d);
+        score_terms(a, q, query_scale, sums[0], sums[1]);
+        score_terms(b, q, query_scale, sums[2], sums[3]);
+        sums[4] = square_terms(d);
+    }
+    row8_sum(sums, 5, score_partial);
+    float weight[2];
+    source_weights(sums, 2, width, eps, weight);
+    float m[8];
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) m[j] = __fmaf_rn(b[j], weight[1], __fmaf_rn(a[j], weight[0], 0.0f));
+    float square[1] = {square_terms(m)};
+    row8_sum(square, 1, message_partial);
+    const float dest_norm = rsqrtf(sums[4] / width + eps);
+    const float message_norm = rsqrtf(square[0] / width + eps);
+    float pd[8], pm[8];
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) {
+        pd[j] = round_bf16(d[j] * dest_norm);
+        pm[j] = round_bf16(m[j] * message_norm);
+    }
+    if (blockIdx.x == 0 && active) {
+        store8(message + base + at, m);
+        if (pair) {
+            store8(pair + 2 * base + at, pd);
+            store8(pair + 2 * base + width + at, pm);
+        }
+    }
+    if (rank == 0) return;
+    float acc[pair_outputs];
+    #pragma unroll
+    for (unsigned o = 0; o < pair_outputs; ++o) {
+        const unsigned r = blockIdx.x * pair_outputs + o;
+        acc[o] = 0.0f;
+        if (r < rank && active) {
+            float w[8];
+            const __nv_bfloat16* weights = down + (size_t)r * 2 * width;
+            load8(weights + at, w);
+            #pragma unroll
+            for (unsigned j = 0; j < 8; ++j) acc[o] = __fmaf_rn(pd[j], w[j], acc[o]);
+            load8(weights + width + at, w);
+            #pragma unroll
+            for (unsigned j = 0; j < 8; ++j) acc[o] = __fmaf_rn(pm[j], w[j], acc[o]);
+        }
+    }
+    row8_sum(acc, pair_outputs, down_partial);
+    if (threadIdx.x < pair_outputs) {
+        const unsigned r = blockIdx.x * pair_outputs + threadIdx.x;
+        float value = acc[0];
+        #pragma unroll
+        for (unsigned o = 1; o < pair_outputs; ++o) if (threadIdx.x == o) value = acc[o];
+        if (r < rank) rank_out[(size_t)row * rank + r] = __float2bfloat16_rn(value);
+    }
+}
+
+extern "C" __global__ void antfly_controller_gates_blend_f32(
+    float* blended, const __nv_bfloat16* rank_in, const __nv_bfloat16* gates,
+    const float* dest, const float* message, uint32_t rows, uint32_t width, uint32_t rank
+) {
+    using namespace antfly_residual_row8;
+    const unsigned lanes = rank / 8u;
+    const unsigned column = blockIdx.x * (gate_threads / lanes) + threadIdx.x / lanes;
+    const unsigned part = threadIdx.x % lanes;
+    const bool active = column < width;
+    float gain_weight[8] = {}, forget_weight[8] = {};
+    if (active) {
+        load8(gates + (size_t)column * rank + part * 8u, gain_weight);
+        load8(gates + ((size_t)width + column) * rank + part * 8u, forget_weight);
+    }
+    for (unsigned row = 0; row < rows; ++row) {
+        float h[8];
+        load8(rank_in + (size_t)row * rank + part * 8u, h);
+        float gain = 0.0f, forget = 0.0f;
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) {
+            gain = __fmaf_rn(h[j], gain_weight[j], gain);
+            forget = __fmaf_rn(h[j], forget_weight[j], forget);
+        }
+        for (unsigned offset = lanes / 2u; offset; offset >>= 1) {
+            gain += __shfl_xor_sync(0xffffffffu, gain, offset);
+            forget += __shfl_xor_sync(0xffffffffu, forget, offset);
+        }
+        if (active && part == 0u) {
+            const size_t at = (size_t)row * width + column;
+            blended[at] = (1.0f - tanh_approx(forget)) * dest[at] + tanh_approx(gain) * message[at];
+        }
+    }
+}
+
+extern "C" __global__ void antfly_controller_blend_rms_row8_f32_bf16(
+    __nv_bfloat16* output, const float* input, const float* message, const float* gain,
+    const float* forget, const __nv_bfloat16* gamma, uint32_t width, float eps
+) {
+    using namespace antfly_residual_row8;
+    __shared__ float norm_partial[max_warps];
+    const unsigned at = threadIdx.x * 8u;
+    const bool active = at < width;
+    const size_t base = (size_t)blockIdx.x * width + at;
+    float x[8] = {};
+    if (active) {
+        float in[8], msg[8], g[8], f[8];
+        load8(input + base, in);
+        load8(message + base, msg);
+        load8(gain + base, g);
+        load8(forget + base, f);
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) x[j] = (1.0f - tanh_approx(f[j])) * in[j] + tanh_approx(g[j]) * msg[j];
+    }
+    float square[1] = {square_terms(x)};
+    row8_sum(square, 1, norm_partial);
+    const float norm = rsqrtf(square[0] / width + eps);
+    if (!active) return;
+    float gm[8];
+    load8(gamma + at, gm);
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) x[j] = (x[j] * norm) * gm[j];
+    store8(output + base, x);
+}
+
+// The adjoints of the row-of-eight forwards recompute their values in the
+// forward's order, so the norms and softmax weights they differentiate
+// are the forward's bits.
+extern "C" __global__ void antfly_mix_residual_blocks_input_vjp_row8_bf16_f32(
+    float* output, const __nv_bfloat16* blocks, const __nv_bfloat16* last, const __nv_bfloat16* add_last,
+    const float* query, const __nv_bfloat16* gamma, const float* upstream,
+    uint32_t rows, uint32_t width, uint32_t sources, float epsilon, float norm_epsilon
+) {
+    using namespace antfly_residual_row8;
+    __shared__ float score_partial[16 * max_warps], norm_partial[2 * max_warps], center_partial[max_warps], source_partial[8 * max_warps];
+    const unsigned row = blockIdx.x;
+    const unsigned at = threadIdx.x * 8u;
+    const bool active = at < width;
+    const size_t base = (size_t)row * width;
+    const float query_scale = rsqrtf((float)width);
+    float q[8] = {}, value[8][8] = {}, sums[16];
+    if (active) load8(query + at, q);
+    #pragma unroll
+    for (unsigned s = 0; s < 8; ++s) {
+        float dot = 0.0f, square = 0.0f;
+        if (s < sources && active) {
+            const bool is_last = s + 1 == sources;
+            load8(is_last ? last + base + at : blocks + ((size_t)s * rows + row) * width + at, value[s]);
+            if (is_last && add_last) {
+                float addend[8];
+                load8(add_last + base + at, addend);
+                #pragma unroll
+                for (unsigned j = 0; j < 8; ++j) value[s][j] += addend[j];
+            }
+            score_terms(value[s], q, query_scale, dot, square);
+        }
+        sums[2 * s] = dot;
+        sums[2 * s + 1] = square;
+    }
+    row8_sum(sums, 2 * sources, score_partial);
+    float weight[8];
+    source_weights(sums, sources, width, epsilon, weight);
+    float y[8] = {};
+    #pragma unroll
+    for (unsigned s = 0; s < 8; ++s) {
+        if (s >= sources) continue;
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) y[j] = __fmaf_rn(value[s][j], weight[s], y[j]);
+    }
+    float g[8] = {};
+    if (active) {
+        load8(upstream + base + at, g);
+        if (gamma) {
+            float gm[8];
+            load8(gamma + at, gm);
+            #pragma unroll
+            for (unsigned j = 0; j < 8; ++j) g[j] = g[j] * gm[j];
+        }
+    }
+    float scale = 1.0f, norm_center = 0.0f;
+    if (gamma) {
+        float norm[2] = {square_terms(y), 0.0f};
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) norm[1] = __fmaf_rn(y[j], g[j], norm[1]);
+        row8_sum(norm, 2, norm_partial);
+        scale = rsqrtf(norm[0] / width + norm_epsilon);
+        norm_center = norm[1] * scale * scale / width;
+    }
+    float d[8];
+    float center[1] = {0.0f};
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) {
+        d[j] = (g[j] - y[j] * norm_center) * scale;
+        center[0] = __fmaf_rn(d[j], y[j], center[0]);
+    }
+    row8_sum(center, 1, center_partial);
+    float cross[8];
+    #pragma unroll
+    for (unsigned s = 0; s < 8; ++s) {
+        cross[s] = 0.0f;
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) cross[s] = __fmaf_rn(value[s][j], d[j], cross[s]);
+    }
+    row8_sum(cross, sources, source_partial);
+    if (!active) return;
+    #pragma unroll
+    for (unsigned s = 0; s < 8; ++s) {
+        if (s >= sources) continue;
+        const float inv = rsqrtf(sums[2 * s + 1] / width + epsilon);
+        const float logit_gradient = cross[s] * inv - center[0];
+        const float radial = (cross[s] + logit_gradient * sums[2 * s]) * inv * inv / width;
+        float out[8];
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j)
+            out[j] = weight[s] * (d[j] + logit_gradient * (q[j] * query_scale) - radial * value[s][j]);
+        store8(output + ((size_t)s * rows + row) * width + at, out);
+    }
+}
+
+extern "C" __global__ void antfly_controller_blend_rms_input_vjp_row8_f32(
+    float* dinput, float* dmessage, float* dgain, float* dforget,
+    const float* input, const float* message, const float* gain, const float* forget,
+    const __nv_bfloat16* gamma, const float* upstream, unsigned width, float eps
+) {
+    using namespace antfly_residual_row8;
+    __shared__ float norm_partial[2 * max_warps];
+    const unsigned at = threadIdx.x * 8u;
+    const bool active = at < width;
+    const size_t base = (size_t)blockIdx.x * width + at;
+    float in[8] = {}, msg[8] = {}, g[8] = {}, f[8] = {}, x[8] = {}, up[8] = {};
+    if (active) {
+        float gm[8];
+        load8(input + base, in);
+        load8(message + base, msg);
+        load8(gain + base, g);
+        load8(forget + base, f);
+        load8(upstream + base, up);
+        load8(gamma + at, gm);
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) {
+            x[j] = (1.0f - tanh_approx(f[j])) * in[j] + tanh_approx(g[j]) * msg[j];
+            up[j] = up[j] * gm[j];
+        }
+    }
+    float norm[2] = {square_terms(x), 0.0f};
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) norm[1] = __fmaf_rn(x[j], up[j], norm[1]);
+    row8_sum(norm, 2, norm_partial);
+    const float scale = rsqrtf(norm[0] / width + eps);
+    const float center = norm[1] * scale * scale / width;
+    if (!active) return;
+    float di[8], dm[8], dg[8], df[8];
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) {
+        const float tg = tanh_approx(g[j]), tf = tanh_approx(f[j]);
+        const float dy = (up[j] - x[j] * center) * scale;
+        di[j] = dy * (1.0f - tf);
+        dm[j] = dy * tg;
+        dg[j] = (dy * msg[j]) * (1.0f - tg * tg);
+        df[j] = (-dy * in[j]) * (1.0f - tf * tf);
+    }
+    store8(dinput + base, di);
+    store8(dmessage + base, dm);
+    store8(dgain + base, dg);
+    store8(dforget + base, df);
+}
+
+extern "C" __global__ void antfly_normalized_pair_accumulate_input_vjp_row8_f32(
+    float* dfirst, float* dsecond, const float* first, const float* second,
+    const float* upstream, unsigned width, float eps
+) {
+    using namespace antfly_residual_row8;
+    __shared__ float norm_partial[2 * max_warps];
+    const unsigned at = threadIdx.x * 8u;
+    const bool active = at < width;
+    const size_t base = (size_t)blockIdx.x * width;
+    const float* src = (blockIdx.y == 0 ? first : second) + base + at;
+    float* dx = (blockIdx.y == 0 ? dfirst : dsecond) + base + at;
+    const float* dy = upstream + base * 2 + blockIdx.y * width + at;
+    float x[8] = {}, up[8] = {};
+    if (active) {
+        load8(src, x);
+        load8(dy, up);
+    }
+    float norm[2] = {square_terms(x), 0.0f};
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) norm[1] = __fmaf_rn(x[j], up[j], norm[1]);
+    row8_sum(norm, 2, norm_partial);
+    const float scale = rsqrtf(norm[0] / width + eps);
+    const float center = norm[1] * scale * scale / width;
+    if (!active) return;
+    float acc[8];
+    load8(dx, acc);
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) acc[j] += (up[j] - x[j] * center) * scale;
+    store8(dx, acc);
+}
+
+extern "C" __global__ void antfly_rms_norm_row8_f32_bf16(
+    __nv_bfloat16* out, const float* input, const __nv_bfloat16* gamma, uint32_t width, float eps
+) {
+    using namespace antfly_residual_row8;
+    __shared__ float norm_partial[max_warps];
+    const unsigned at = threadIdx.x * 8u;
+    const bool active = at < width;
+    const size_t base = (size_t)blockIdx.x * width;
+    float x[8] = {};
+    if (active) load8(input + base + at, x);
+    float square[1] = {square_terms(x)};
+    row8_sum(square, 1, norm_partial);
+    const float norm = rsqrtf(square[0] / width + eps);
+    if (!active) return;
+    float g[8];
+    load8(gamma + at, g);
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) x[j] = (x[j] * norm) * g[j];
+    store8(out + base + at, x);
+}
