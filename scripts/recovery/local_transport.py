@@ -31,6 +31,7 @@ from pathlib import Path
 from . import loopback_s3
 from .authority import digest_pinned, pin_file
 from .evidence import file_generation, unique_fields
+from .key_dependency import valid_nonempty_pin
 
 ROOT = Path(__file__).resolve().parents[2]
 E2E = ROOT / "zig/e2e/antfly"
@@ -100,6 +101,23 @@ MANAGED_CHECKPOINTS = {
     },
 }
 SNAPSHOT_FOCUS = "managed-snapshot-tls"
+RESTORE_FOCUS = "encrypted-quepaxa-restore"
+# Number of data voters, replicas per group and assigned workers witnessed
+# during the interruption. A suspended quorum retains its original worker.
+RESTORE_PROFILES = {
+    "test_encrypted_quepaxa_restore_rejects_superseded_worker": (3, 3, 2),
+    "test_encrypted_quepaxa_restore_resumes_after_same_generation_quorum_loss": (
+        3,
+        3,
+        1,
+    ),
+    "test_encrypted_quepaxa_restore_verifies_each_shard_roster": (6, 3, 0),
+    "test_encrypted_five_voter_cluster_restore_reopens_every_replica": (5, 5, 0),
+}
+RESTORE_CASES = {
+    f"test_backup_restore.py::{test}[quepaxa]": profile
+    for test, profile in RESTORE_PROFILES.items()
+}
 SESSION_FOCUS = "encrypted-session-expiry"
 CONTINUITY_FOCUS = "encrypted-session-continuity"
 CONTINUITY_CASES = {
@@ -549,6 +567,9 @@ FOCUSED = {
             MANAGED_COLUMN_CASE: MANAGED_COLUMN_ROLES,
             MANAGED_RANGE_CASE: (None,),
         },
+    },
+    RESTORE_FOCUS: {
+        "test_backup_restore": {test: ("quepaxa",) for test in RESTORE_PROFILES}
     },
     SESSION_FOCUS: {"test_backup_restore": SESSION_CASES},
     CONTINUITY_FOCUS: {
@@ -1520,6 +1541,84 @@ def mixed_index_recovery(case, name, unmatched):
     return row
 
 
+def quepaxa_restore(case, profile, unmatched):
+    """Validate worker handoff and all three protected ranges after reopen."""
+    error = "invalid QuePaxa restore evidence"
+    props = case.findall("./properties/property[@name='quepaxa_restore']")
+    if len(props) != 1:
+        raise ValueError(error)
+    try:
+        report = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(error) from exc
+    if not isinstance(report, dict) or report.keys() != {
+        "assignments",
+        "terminal_attempt",
+        "placements",
+        "verified_directories",
+        "cold",
+        "rows",
+    }:
+        raise ValueError(error)
+    voters, replicas, workers = profile
+
+    def positive(value):
+        return type(value) is int and 0 < value < 2**64
+
+    def records(key, count, width):
+        rows = report[key]
+        if (
+            not isinstance(rows, list)
+            or len(rows) != count
+            or any(
+                not isinstance(row, list)
+                or len(row) != width
+                or not all(map(positive, row))
+                for row in rows
+            )
+        ):
+            raise ValueError(error)
+        return rows
+
+    assignments = records("assignments", workers, 3)
+    terminal = report["terminal_attempt"]
+    if not positive(terminal) or any(owner > 3 for owner, _, _ in assignments):
+        raise ValueError(error)
+    if workers and terminal <= assignments[0][2]:
+        raise ValueError(error)
+    if workers == 2:
+        old, new = assignments
+        if old[0] == new[0] or old[1] >= new[1] or not old[2] < new[2] <= terminal:
+            raise ValueError(error)
+
+    placements = records("placements", 3 * replicas, 2)
+    rosters = {}
+    for group, node in placements:
+        if node not in range(4, 4 + voters):
+            raise ValueError(error)
+        rosters.setdefault(group, set()).add(node)
+    # Two root directories per node, then primary, change journal, WAL
+    # and applied state per assigned replica. Unassigned nodes count only once.
+    directories = report["verified_directories"]
+    rows = report["rows"]
+    if (
+        placements != sorted(placements)
+        or records("cold", 3 * replicas, 2) != placements
+        or len(rosters) != 3
+        or any(len(nodes) != replicas for nodes in rosters.values())
+        or (replicas < voters and len(set(map(frozenset, rosters.values()))) < 2)
+        or type(directories) is not int
+        or directories != 2 * voters + 4 * len(placements)
+        or not isinstance(rows, list)
+        or len(rows) != 2
+        or not valid_nonempty_pin(rows[0])
+        or rows[1] != rows[0]
+    ):
+        raise ValueError(error)
+    unmatched.remove(props[0])
+    return report
+
+
 def checkpoint_replacement(case, catalog, unmatched):
     """Reconcile the sealed prefix, the replaced slot and both cold reads."""
     message = f"invalid managed checkpoint replacement evidence for {catalog}"
@@ -1648,6 +1747,11 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         for prop in report.iter("property")
         if prop.get("name", "").startswith("mixed_index_recovery")
     }
+    unmatched_restores = {
+        prop
+        for prop in report.iter("property")
+        if prop.get("name", "").startswith("quepaxa_restore")
+    }
     unmatched_replacements = {
         prop
         for prop in report.iter("property")
@@ -1767,6 +1871,10 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             timings.setdefault("mixed_index_recovery", {})[name] = mixed_index_recovery(
                 case, name, unmatched_mixed
             )
+        if profile := RESTORE_CASES.get(name):
+            timings.setdefault("quepaxa_restore", {})[name] = quepaxa_restore(
+                case, profile, unmatched_restores
+            )
         if catalog := REPLACEMENT_CASES.get(name):
             timings.setdefault("managed_checkpoint_replacement", {})[catalog] = (
                 checkpoint_replacement(case, catalog, unmatched_replacements)
@@ -1868,6 +1976,8 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         raise ValueError("misplaced managed SQL grant evidence")
     if unmatched_mixed:
         raise ValueError("misplaced mixed index recovery evidence")
+    if unmatched_restores:
+        raise ValueError("misplaced QuePaxa restore evidence")
     if unmatched_replacements:
         raise ValueError("misplaced managed checkpoint replacement evidence")
     if unmatched_indexes:
@@ -2080,6 +2190,7 @@ def qualify_focused(
     if matrix is MANAGED_CHECKPOINTS or focus in (
         REPLICA_FOCUS,
         SECONDARY_FOCUS,
+        RESTORE_FOCUS,
         SESSION_FOCUS,
         CONTINUITY_FOCUS,
         NATIVE_FOCUS,

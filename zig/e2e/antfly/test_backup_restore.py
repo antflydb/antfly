@@ -78,7 +78,11 @@ from helpers import (
 )
 from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
-from process_lifecycle import metadata_quorum_leader_id, quepaxa_metadata_worker
+from process_lifecycle import (
+    metadata_quorum_leader_id,
+    quepaxa_metadata_assignment,
+    quepaxa_metadata_worker,
+)
 from recovery_files import (
     assert_no_cleartext as _assert_markers_absent,
     assert_voter_no_cleartext,
@@ -20056,13 +20060,136 @@ def test_three_by_three_restore_recovers_after_coordinator_crash(
     indirect=True,
 )
 def test_encrypted_quepaxa_restore_resumes_after_same_generation_quorum_loss(
-    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
-) -> None:
+    three_by_three_backup_cluster, record_property
+):
     _three_by_three_cluster_backup_restore(
         three_by_three_backup_cluster,
         interrupt_metadata_quorum=True,
-        verify_protection=True,
+        record_protection=record_property,
     )
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(protect_quepaxa_replica=True)],
+    indirect=True,
+)
+def test_encrypted_quepaxa_restore_rejects_superseded_worker(
+    three_by_three_backup_cluster, record_property
+):
+    _three_by_three_cluster_backup_restore(
+        three_by_three_backup_cluster,
+        pause_coordinator=True,
+        record_protection=record_property,
+    )
+
+
+def _take_over_paused_restore(cluster, owner, generation, before, poll_job):
+    """Keep the stale worker's memory intact until a new attempt is running."""
+    process = cluster.metadata_procs[owner]
+    log = cluster.metadata_log_paths[owner]
+    offset = log.stat().st_size
+
+    def running_successor():
+        current = quepaxa_metadata_assignment(
+            cluster.metadata_log_paths, cluster.metadata_procs
+        )
+        if current is None or current[0] == owner or current[1] <= generation:
+            return None
+        job = poll_job(cluster.metadata_public_urls[current[0]])
+        if job is None:
+            return None
+        assert job["job_id"] == before["job_id"], job
+        assert job["phase"] in ("queued", "running"), job
+        if job["phase"] != "running" or job["attempt_id"] <= before["attempt_id"]:
+            return None
+        if current != quepaxa_metadata_assignment(
+            cluster.metadata_log_paths, cluster.metadata_procs
+        ):
+            return None
+        return [current[0] + 1, current[1], job["attempt_id"]]
+
+    process.send_signal(signal.SIGSTOP)
+    try:
+        resumed = wait_until(running_successor, timeout_s=45, interval_s=0.25)
+        assert resumed is not None, cluster.debug_logs()
+    finally:
+        # Never resume by index or signal a replacement process.
+        if process.poll() is None:
+            process.send_signal(signal.SIGCONT)
+
+    def dropped_assignment():
+        assert process.poll() is None, cluster.debug_logs()
+        with log.open("rb") as stream:
+            stream.seek(offset)
+            return (
+                f"QuePaxa metadata work suspended generation={generation}\n".encode()
+                in stream.read()
+            )
+
+    assert wait_until(dropped_assignment, timeout_s=30), cluster.debug_logs()
+    return resumed
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["none", "stale", "completed", "same_attempt", "foreign_job", "no_suspension"],
+)
+def test_restore_takeover_requires_a_live_new_attempt(monkeypatch, tmp_path, fault):
+    from types import SimpleNamespace
+
+    logs = [tmp_path / str(node) for node in (1, 2, 3)]
+    for log in logs:
+        log.write_text("")
+    logs[2].write_text(
+        "QuePaxa metadata work suspended generation=7\n"
+        "QuePaxa metadata work assigned node=3 generation=7\n"
+    )
+    processes = [SimpleNamespace(poll=lambda: None) for _ in logs]
+    cluster = SimpleNamespace(
+        metadata_log_paths=logs,
+        metadata_procs=processes,
+        metadata_public_urls=["one", "two", "three"],
+        debug_logs=lambda: "did not transfer",
+    )
+    signals = []
+
+    def send(sig):
+        signals.append(sig)
+        if sig == signal.SIGSTOP:
+            # The cleanup must signal the process that actually stopped.
+            processes[2] = SimpleNamespace(poll=lambda: None)
+            generation = 6 if fault == "stale" else 8
+            logs[0].write_text(
+                f"QuePaxa metadata work assigned node=1 generation={generation}\n"
+            )
+        elif fault != "no_suspension":
+            with logs[2].open("a") as out:
+                out.write("QuePaxa metadata work suspended generation=7\n")
+
+    processes[2].send_signal = send
+    before = {"job_id": "job", "attempt_id": 20, "phase": "running"}
+    reads = []
+
+    def poll_job(url):
+        reads.append(url)
+        return {
+            "job_id": "other" if fault == "foreign_job" else "job",
+            "attempt_id": 20 if fault == "same_attempt" else 21,
+            "phase": "succeeded" if fault == "completed" else "running",
+        }
+
+    def bounded(callback, *, timeout_s, interval_s=1.0):
+        assert 0 < interval_s <= timeout_s <= 45
+        return callback()
+
+    monkeypatch.setattr(sys.modules[__name__], "wait_until", bounded)
+    with pytest.raises(AssertionError) if fault != "none" else nullcontext():
+        result = _take_over_paused_restore(cluster, 2, 7, before, poll_job)
+    assert signals == [signal.SIGSTOP, signal.SIGCONT]
+    assert reads == ([] if fault == "stale" else ["one"])
+    if fault == "none":
+        assert result == [1, 8, 21]
 
 
 @both_replication_backends
@@ -20093,10 +20220,10 @@ def test_five_voter_cluster_backup_restore_overwrites_public_table(
     indirect=True,
 )
 def test_encrypted_five_voter_cluster_restore_reopens_every_replica(
-    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
-) -> None:
+    three_by_three_backup_cluster, record_property
+):
     _three_by_three_cluster_backup_restore(
-        three_by_three_backup_cluster, overwrite=True, verify_protection=True
+        three_by_three_backup_cluster, overwrite=True, record_protection=record_property
     )
 
 
@@ -20106,12 +20233,12 @@ def test_encrypted_five_voter_cluster_restore_reopens_every_replica(
     indirect=True,
 )
 def test_encrypted_quepaxa_restore_verifies_each_shard_roster(
-    three_by_three_backup_cluster,
+    three_by_three_backup_cluster, record_property
 ):
     _three_by_three_cluster_backup_restore(
         three_by_three_backup_cluster,
         overwrite=True,
-        verify_protection=True,
+        record_protection=record_property,
         spread=True,
     )
 
@@ -20172,7 +20299,8 @@ def _three_by_three_cluster_backup_restore(
     damage_sibling: bool = False,
     crash_coordinator: bool = False,
     interrupt_metadata_quorum: bool = False,
-    verify_protection: bool = False,
+    pause_coordinator: bool = False,
+    record_protection: Callable[[str, str], None] | None = None,
     spread: bool = False,
     cancel_first: bool = False,
     overwrite: bool = False,
@@ -20416,6 +20544,8 @@ def _three_by_three_cluster_backup_restore(
             cluster.restart_cold_majority(metadata=metadata)
             cluster.restart_crashed_node(metadata=metadata, index=0)
 
+    assignments = []
+
     def run_restore(restore_payload: dict, attempt: str, *, cancel=False) -> dict:
         restore_coordinator_url = None
         last_response = None
@@ -20424,7 +20554,7 @@ def _three_by_three_cluster_backup_restore(
         restore_headers = {"Idempotency-Key": f"restore-{backup_id}-{attempt}"}
         unknown_job_id = None
         next_voter = 0
-        if crash_coordinator and cluster.backend == "quepaxa":
+        if (crash_coordinator or pause_coordinator) and cluster.backend == "quepaxa":
             worker = wait_until(
                 cluster.quepaxa_metadata_work_owner_once,
                 timeout_s=30,
@@ -20492,13 +20622,12 @@ def _three_by_three_cluster_backup_restore(
             assert job["phase"] not in ("succeeded", "failed", "cancelled"), job
             return job if job["attempt_id"] > 0 else None
 
-        def interrupt_quorum(owner_index):
+        def interrupt_quorum(owner_index, generation):
             log = cluster.metadata_log_paths[owner_index]
             assignment = (
                 f"QuePaxa metadata work assigned node={owner_index + 1} generation="
             )
             prior = log.read_text()
-            generation = prior.rsplit(assignment, 1)[1].splitlines()[0]
             suspended = f"QuePaxa metadata work suspended generation={generation}"
             paused_followers = []
             try:
@@ -20530,7 +20659,12 @@ def _three_by_three_cluster_backup_restore(
         # complete the restore before cancellation or coordinator loss.
         paused = []
         try:
-            if crash_coordinator or cancel or interrupt_metadata_quorum:
+            if (
+                crash_coordinator
+                or cancel
+                or interrupt_metadata_quorum
+                or pause_coordinator
+            ):
                 for proc in cluster.data_procs:
                     proc.send_signal(signal.SIGSTOP)
                     paused.append(proc)
@@ -20551,7 +20685,7 @@ def _three_by_three_cluster_backup_restore(
                 assert anonymous.status_code in (401, 403), anonymous.text
             job_id = _check_response(restore_response).get("job_id")
             assert isinstance(job_id, str) and job_id
-            if interrupt_metadata_quorum:
+            if interrupt_metadata_quorum or pause_coordinator:
                 before_outage = wait_until(
                     started_restore,
                     ready_when=lambda job: (
@@ -20562,9 +20696,21 @@ def _three_by_three_cluster_backup_restore(
                 )
                 assert before_outage is not None, cluster.debug_logs()
                 previous_attempt = before_outage["attempt_id"]
-                owner_index = cluster.quepaxa_metadata_work_owner_once()
-                assert owner_index is not None, cluster.debug_logs()
-                interrupt_quorum(owner_index)
+                assert before_outage["job_id"] == job_id, before_outage
+                worker = quepaxa_metadata_assignment(
+                    cluster.metadata_log_paths, cluster.metadata_procs
+                )
+                assert worker is not None, cluster.debug_logs()
+                owner_index, generation = worker
+                assignments.append([owner_index + 1, generation, previous_attempt])
+                if pause_coordinator:
+                    assignments.append(
+                        _take_over_paused_restore(
+                            cluster, owner_index, generation, before_outage, poll_job
+                        )
+                    )
+                else:
+                    interrupt_quorum(owner_index, generation)
             if cancel:
                 running = wait_until(started_restore, timeout_s=30, interval_s=0.1)
                 assert running is not None, cluster.debug_logs()
@@ -20621,9 +20767,9 @@ def _three_by_three_cluster_backup_restore(
                     "failed",
                     "cancelled",
                 ):
-                    if offline_metadata is not None:
-                        # Check discovery while the original coordinator is
-                        # still dead. Recovery must advance the same job.
+                    if offline_metadata is not None or pause_coordinator:
+                        # A recovered attempt must leave one discoverable job,
+                        # even after a suspended worker rejoins.
                         page = session.get(
                             f"{api_url}/restore/jobs",
                             params={"phase": job["phase"]},
@@ -20645,9 +20791,17 @@ def _three_by_three_cluster_backup_restore(
             f"restore job {job_id} did not finish; last_jobs={last_jobs!r}\n"
             f"{cluster.debug_logs()}"
         )
-        if crash_coordinator or interrupt_metadata_quorum:
+        if crash_coordinator or interrupt_metadata_quorum or pause_coordinator:
             assert restore_job["job_id"] == job_id, restore_job
             assert restore_job["attempt_id"] > previous_attempt, restore_job
+        if pause_coordinator:
+            assert restore_job["attempt_id"] >= assignments[-1][2], restore_job
+            # An old in-flight attempt cannot replace or duplicate the decision.
+            successor = cluster.metadata_public_urls[assignments[-1][0] - 1]
+            final = wait_until(lambda: poll_job(successor), timeout_s=30)
+            assert final is not None, cluster.debug_logs()
+            for field in ("job_id", "attempt_id", "phase", "result"):
+                assert final[field] == restore_job[field], final
         if offline_metadata is not None:
             cluster.restart_crashed_node(metadata=True, index=offline_metadata)
         return restore_job
@@ -20729,7 +20883,7 @@ def _three_by_three_cluster_backup_restore(
             timeout_s=30,
         ), cluster.debug_logs()
 
-    if verify_protection:
+    if record_protection is not None:
         rosters = _restore_rosters(cluster, restored_group_ids, replicas)
         before_restart = _verify_voter_ranges(
             cluster, restored_topology, source_docs, rosters
@@ -20738,7 +20892,7 @@ def _three_by_three_cluster_backup_restore(
             process.kill()
         for process in cluster.data_procs:
             process.wait(timeout=10)
-        _assert_quepaxa_table_protection(
+        stopped = _assert_quepaxa_table_protection(
             cluster,
             restored_group_ids,
             tuple(doc["content"].encode() for doc in source_docs.values()),
@@ -20754,13 +20908,27 @@ def _three_by_three_cluster_backup_restore(
             ),
             timeout_s=90,
         ), cluster.debug_logs()
-        assert _restore_rosters(cluster, restored_group_ids, replicas) == rosters
-        _assert_group_local_rows(
-            cluster, restored_topology, source_docs, rosters=rosters
+        cold = _restore_rosters(cluster, restored_group_ids, replicas)
+        assert cold == rosters
+        _assert_group_local_rows(cluster, restored_topology, source_docs, rosters=cold)
+        after_restart = _verify_voter_ranges(
+            cluster, restored_topology, source_docs, cold
         )
-        assert (
-            _verify_voter_ranges(cluster, restored_topology, source_docs, rosters)
-            == before_restart
+        assert after_restart == before_restart
+        record_protection(
+            "quepaxa_restore",
+            json.dumps(
+                {
+                    "assignments": assignments,
+                    "terminal_attempt": restore_job["attempt_id"],
+                    "placements": sorted(
+                        [g, voter] for g in rosters for voter in rosters[g]
+                    ),
+                    "verified_directories": len(stopped),
+                    "cold": sorted([g, voter] for g in cold for voter in cold[g]),
+                    "rows": [before_restart, after_restart],
+                }
+            ),
         )
 
     for api_url in cluster.data_api_urls:

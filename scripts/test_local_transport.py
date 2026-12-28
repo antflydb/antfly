@@ -188,11 +188,41 @@ def mixed_index_evidence(name):
     }
 
 
+def restore_evidence(name):
+    nodes = [4, 5, 6, 7, 8] if "five_voter" in name else [4, 5, 6]
+    spread = "shard_roster" in name
+    assignments = []
+    if "quorum_loss" in name or "superseded" in name:
+        assignments.append([3, 18, 7])
+    if "superseded" in name:
+        assignments.append([1, 19, 8])
+    placements = [
+        [group, node + shift if spread else node]
+        for group, shift in ((12, 3), (24, 0), (99, 2))
+        for node in nodes
+    ]
+    return {
+        "assignments": assignments,
+        "terminal_attempt": 9,
+        "placements": placements,
+        "verified_directories": 48 if spread else (70 if len(nodes) == 5 else 42),
+        "cold": placements,
+        "rows": ["b" * 64] * 2,
+    }
+
+
 def results(path, names, *, volume=False):
     suite = ET.Element("testsuite")
     for name in names:
         module, test = name.split(".py::")
         case = ET.SubElement(suite, "testcase", classname=module, name=test)
+        if name in local.RESTORE_CASES:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="quepaxa_restore",
+                value=json.dumps(restore_evidence(name)),
+            )
         if name in local.SECONDARY_CASES:
             backend, voters, profile = local.SECONDARY_CASES[name]
             ET.SubElement(
@@ -660,6 +690,99 @@ def test_mixed_inventory_matches_pytest_collection(module):
     assert set(cases) == {
         name for name in local.MIXED_INDEX_CASES if name.startswith(f"{module}.py::")
     }
+
+
+def test_quepaxa_restore_inventory_matches_pytest_collection():
+    cases = collected_cases(
+        "test_backup_restore.py",
+        "-k",
+        "test_encrypted_quepaxa_restore_rejects_superseded_worker or "
+        "test_encrypted_quepaxa_restore_resumes_after_same_generation_quorum_loss or "
+        "test_encrypted_quepaxa_restore_verifies_each_shard_roster or "
+        "test_encrypted_five_voter_cluster_restore_reopens_every_replica",
+    )
+    matrix = local.FOCUSED[local.RESTORE_FOCUS]
+    assert cases == sorted(local.expected_cases(matrix)) == sorted(local.RESTORE_CASES)
+    assert len(cases) == 4
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing",
+        "duplicate",
+        "misplaced",
+        "same_worker",
+        "stale_generation",
+        "stale_attempt",
+        "foreign_worker",
+        "regressed_terminal",
+        "quorum_only",
+        "boolean_id",
+        "missing_directory",
+        "changed_roster",
+        "missing_voter",
+        "changed_rows",
+        "empty_rows",
+        "collapsed_spread",
+        "moved_evidence",
+    ],
+)
+def test_quepaxa_restore_requires_current_worker_and_cold_roster(tmp_path, change):
+    matrix = local.FOCUSED[local.RESTORE_FOCUS]
+    path = tmp_path / "report.xml"
+    name = next(
+        n
+        for n in local.RESTORE_CASES
+        if ("shard_roster" if change == "collapsed_spread" else "superseded") in n
+    )
+    suite = results(path, [name])
+    case = suite.find("testcase")
+    props = case.find("properties")
+    prop = props.find("property")
+    data = json.loads(prop.get("value"))
+    if change == "missing":
+        props.remove(prop)
+    elif change == "duplicate":
+        props.append(prop)
+    elif change == "misplaced":
+        suite.append(prop)
+    elif change == "collapsed_spread":
+        data["placements"] = data["cold"] = [
+            [group, node] for group in (12, 24, 99) for node in (4, 5, 6)
+        ]
+    elif change == "moved_evidence":
+        data = restore_evidence("five_voter")
+    elif change == "same_worker":
+        data["assignments"][1][0] = 3
+    elif change == "stale_generation":
+        data["assignments"][1][1] = 18
+    elif change == "stale_attempt":
+        data["assignments"][1][2] = 7
+    elif change == "foreign_worker":
+        data["assignments"][1][0] = 4
+    elif change == "regressed_terminal":
+        data["terminal_attempt"] = 7
+    elif change == "quorum_only":
+        data["assignments"].pop()
+    elif change == "boolean_id":
+        data["assignments"][1][0] = True
+    elif change == "missing_directory":
+        data["verified_directories"] -= 1
+    elif change == "changed_roster":
+        data["cold"][0][1] = 6
+    elif change == "missing_voter":
+        data["cold"][0] = data["placements"][0] = data["cold"][1]
+    elif change == "changed_rows":
+        data["rows"][1] = "c" * 64
+    elif change == "empty_rows":
+        data["rows"] = ["0" * 64] * 2
+    else:
+        raise AssertionError(change)
+    prop.set("value", json.dumps(data))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="QuePaxa restore"):
+        local.verify_results(path, matrix, selection=[name])
 
 
 def test_secondary_inventory_matches_pytest_collection():
@@ -1316,6 +1439,7 @@ def test_sdk_recovery_requires_stable_library(
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("encrypted-replica-recovery", 68, {"antfly"}),
         ("encrypted-secondary-index-recovery", 32, {"antfly"}),
+        ("encrypted-quepaxa-restore", 4, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
         ("encrypted-session-continuity", 2, {"antfly"}),
         ("encrypted-sql-owners", 16, {"antfly"}),
@@ -1426,6 +1550,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 in (
                     local.VERIFIER_FOCUS,
                     local.REPLICA_FOCUS,
+                    local.RESTORE_FOCUS,
                     local.SECONDARY_FOCUS,
                     local.PEER_FOCUS,
                     local.PEER_DISK_FOCUS,
@@ -1466,6 +1591,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             if focus
             in (
                 local.REPLICA_FOCUS,
+                local.RESTORE_FOCUS,
                 local.SECONDARY_FOCUS,
                 local.SESSION_FOCUS,
                 local.CONTINUITY_FOCUS,
@@ -1492,6 +1618,10 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     report = local.qualify_focused(
         tools[0], focus, proxy=tools[2] if "proxy" in expected_tools else None
     )
+    if focus == local.RESTORE_FOCUS:
+        assert report["quepaxa_restore"] == {
+            name: restore_evidence(name) for name in expected
+        }
     if focus == local.S3_FOCUS:
         tls = report["loopback_s3_tls"]
         assert tls["leg"] == "antfly-to-loopback-proxy"
