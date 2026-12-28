@@ -411,11 +411,16 @@ LITE_REJECTIONS = {
     "old_key_on_successor": "Unavailable",
     "new_key_on_original": "Unavailable",
     "wrong_rekey_pin": "BackupArtifactIntegrityMismatch",
+    "unsupported_rekey_cipher": "UnsupportedBackupEncryption",
     "stale_restore_pin": "SourceFileChanged",
     "torn_successor": "EndOfStream",
     "archive_key_on_destination": "Unavailable",
     "no_destination_key": "LiteFileKeyRequired",
 }
+_LITE_TIMINGS = (
+    "rekey_to_verified_archive_seconds",
+    "rekey_to_verified_restore_seconds",
+)
 
 
 # A drill only verifies evidence emitted by its own scenario. In particular,
@@ -441,9 +446,11 @@ _DATA = _FLEET | {
 }
 _DRILL_FIELDS = {
     "kind-lite-recovery": {
+        *_LITE_TIMINGS,
         "archive",
         "original_archive",
         "archive_sha256",
+        "restored_sha256",
         "document_sha256",
         "lite_restore",
         "file_protection",
@@ -465,7 +472,18 @@ _RUN_FIELDS = {"environment", "cluster", "started_at", "completed_at"}
 _REPORT_FIELDS = {"audit", "status", "binary_sha256"} | _RUN_FIELDS
 
 
+def _verify_lite_timings(report, limit=float("inf")):
+    archive, restore = (report.get(field) for field in _LITE_TIMINGS)
+    if (
+        type(archive) not in (int, float)
+        or type(restore) not in (int, float)
+        or not 0 < archive < restore < limit
+    ):
+        raise ValueError("invalid kind Lite rekey timings")
+
+
 def _verify_lite(report):
+    _verify_lite_timings(report)
     archive = report["archive"]
     file = report["file_protection"]
     restore = report["lite_restore"]
@@ -488,6 +506,7 @@ def _verify_lite(report):
         or original["payload_format"] != archive["payload_format"]
         or binary_digest(archive["sha256"]) != report["archive_sha256"]
         or not valid_lite_recovery(file)
+        or file["sha256"] != report.get("restored_sha256")
         or file["sha256"] in (original["sha256"], archive["sha256"])
         or not valid_lite_restore(
             restore, lite_probe_digest("record", report["document_sha256"])
@@ -616,7 +635,11 @@ def _check_run(report, *, cluster=None, max_age=None):
         raise ValueError("unexpected kind cluster or environment")
     now = datetime.now(UTC)
     error = "unexpected kind drill time interval"
-    start, _ = audit_interval(report, not_after=now, error=error)
+    start, end = audit_interval(report, not_after=now, error=error)
+    if report.get("audit") == "kind-lite-recovery":
+        # The UTC endpoints are truncated to seconds. A monotonic subinterval
+        # can exceed their difference by strictly less than one second.
+        _verify_lite_timings(report, (end - start).total_seconds() + 1)
     if max_age is not None and not fresh_observation(start, now, max_age):
         raise ValueError(error)
 
@@ -732,6 +755,7 @@ def replay(argv=None):
                 "environment": "kind",
                 "started_at": report["started_at"],
                 "completed_at": report["completed_at"],
+                **{key: report[key] for key in _LITE_TIMINGS if key in report},
                 **({"cluster": report["cluster"]} if "cluster" in report else {}),
                 "binary_sha256": args.binary_sha256,
                 "report_sha256": source.sha256,
