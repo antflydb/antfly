@@ -31,10 +31,13 @@ const IoCounters = struct {
     append_open_ns: u64 = 0,
     append_position_ns: u64 = 0,
     append_write_ns: u64 = 0,
+    append_end_ns: u64 = 0,
     append_fsync_ns: u64 = 0,
     append_close_ns: u64 = 0,
     reader_route_ns: u64 = 0,
     reader_prefix_ns: u64 = 0,
+    reader_validation_ns: u64 = 0,
+    reader_release_ns: u64 = 0,
     capture_yield_ns: u64 = 0,
     consensus_apply_wait_ns: u64 = 0,
     statement_admission_ns: u64 = 0,
@@ -53,7 +56,38 @@ const IoCounters = struct {
     index_status_ns: u64 = 0,
     index_report_ns: u64 = 0,
 };
-const WorkerIo = @import("operation_state.zig").shared("antfly_operation_worker_io_v9", IoCounters, .{}, true);
+const WorkerIo = @import("operation_state.zig").shared("antfly_operation_worker_io_v10", IoCounters, .{}, true);
+/// Per-visit clocks, sampled on the worker that captures the shard.
+/// Return values only, never a pointer into another worker's TLS.
+/// Wave diagnostics describe one critical shard, independently of the
+/// coordinator's thread totals (which may include an inline lane).
+pub const ReaderIo = struct {
+    reader_route_ns: u64 = 0,
+    reader_prefix_ns: u64 = 0,
+    reader_validation_ns: u64 = 0,
+    reader_release_ns: u64 = 0,
+
+    pub fn sample() ReaderIo {
+        const io = WorkerIo.get();
+        var result: ReaderIo = undefined;
+        inline for (std.meta.fields(ReaderIo)) |field|
+            @field(result, field.name) = @field(io.*, field.name);
+        return result;
+    }
+
+    pub fn elapsed(start: ReaderIo) ReaderIo {
+        var result = sample();
+        inline for (std.meta.fields(ReaderIo)) |field|
+            @field(result, field.name) -%= @field(start, field.name);
+        return result;
+    }
+
+    pub fn add(self: *ReaderIo, other: ReaderIo) void {
+        inline for (std.meta.fields(ReaderIo)) |field|
+            @field(self.*, field.name) +|= @field(other, field.name);
+    }
+};
+
 pub const IoTimer = struct {
     start: u64,
     pub fn begin() IoTimer {
@@ -203,6 +237,10 @@ pub const Admission = struct {
     slowest_wave_cpu_ns: ?u64 = null,
     slowest_wave_lock_ns: u64 = 0,
     slowest_wave_backoff_ns: u64 = 0,
+    slowest_wave_route_ns: u64 = 0,
+    slowest_wave_prefix_ns: u64 = 0,
+    slowest_wave_validation_ns: u64 = 0,
+    slowest_wave_release_ns: u64 = 0,
     capture_admit_failures: usize = 0,
     capture_fence_failures: usize = 0,
     capture_pin_failures: usize = 0,
@@ -955,10 +993,13 @@ pub const Span = struct {
             .append_open_ns = self.ioElapsed(.append_open_ns),
             .append_position_ns = self.ioElapsed(.append_position_ns),
             .append_write_ns = self.ioElapsed(.append_write_ns),
+            .append_end_ns = self.ioElapsed(.append_end_ns),
             .append_fsync_ns = self.ioElapsed(.append_fsync_ns),
             .append_close_ns = self.ioElapsed(.append_close_ns),
             .reader_route_ns = self.ioElapsed(.reader_route_ns),
             .reader_prefix_ns = self.ioElapsed(.reader_prefix_ns),
+            .reader_validation_ns = self.ioElapsed(.reader_validation_ns),
+            .reader_release_ns = self.ioElapsed(.reader_release_ns),
             .backend_lock_wait_ns = if (self.thread == std.Thread.getCurrentId()) lockWaitTotal() -% self.backend_start else null,
             .cause = if (self.failure) |err| @errorName(err) else null,
             .execution = execution,

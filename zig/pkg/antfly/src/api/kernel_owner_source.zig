@@ -14533,6 +14533,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (unchanged) {
                 try RoutedStatementSnapshot.checkPosition(self, self.alloc, opts, .unchanged);
             } else try RoutedStatementSnapshot.checkPosition(self, self.alloc, opts, .prefix);
+            const timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
+            defer timer.end(.reader_validation_ns);
             try self.native.validate();
             if (unchanged) try self.native.checkPrimaryInterval();
         }

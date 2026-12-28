@@ -3390,13 +3390,16 @@ fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8,
         std.log.err("lsm appendFileAbsolute write failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(actual) });
         return actual;
     };
+    // Ending a file writer can flush and truncate after writeAll.
+    // Keep this cost separate from buffered copying and from fsync.
+    phase.advance(.append_write_ns);
     writer.end() catch |err| {
-        phase.end(.append_write_ns);
+        phase.end(.append_end_ns);
         const actual = if (err == error.WriteFailed) writer.err orelse err else err;
         std.log.err("lsm appendFileAbsolute finish failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(actual) });
         return actual;
     };
-    phase.end(.append_write_ns);
+    phase.end(.append_end_ns);
     trace.sourcePhase("lsm_append_written");
     if (sync) {
         append_sync_demand.enter();

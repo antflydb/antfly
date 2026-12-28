@@ -239,7 +239,12 @@ def observe_worker_io(line, counts):
         return
     op = event.get("operation")
     if op in ("statement_admission", "ranked_execution"):
-        fields = ("reader_route_ns", "reader_prefix_ns")
+        fields = (
+            "reader_route_ns",
+            "reader_prefix_ns",
+            "reader_validation_ns",
+            "reader_release_ns",
+        )
     elif op in ("consensus_apply", "consensus_projection", "replay"):
         fields = (
             "wal_lock_ns",
@@ -247,6 +252,7 @@ def observe_worker_io(line, counts):
             "append_open_ns",
             "append_position_ns",
             "append_write_ns",
+            "append_end_ns",
             "append_fsync_ns",
             "append_close_ns",
         )
@@ -3675,6 +3681,10 @@ class NativePhases:
             "admission_slowest_wave_cpu_ns",
             "admission_slowest_wave_lock_ns",
             "admission_slowest_wave_backoff_ns",
+            "admission_slowest_wave_route_ns",
+            "admission_slowest_wave_prefix_ns",
+            "admission_slowest_wave_validation_ns",
+            "admission_slowest_wave_release_ns",
             "admission_capture_backoff_ns",
             *(f"admission_{kind}_backoff_ns" for kind in CAPTURE_WAITS),
             "admission_unattributed_backoff_ns",

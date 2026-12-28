@@ -1950,7 +1950,16 @@ def slow_operation_summary(
                 "capture_yield_ns",
                 "wal_lock_ns",
                 "wal_append_ns",
+                "append_open_ns",
+                "append_position_ns",
+                "append_write_ns",
+                "append_end_ns",
                 "append_fsync_ns",
+                "append_close_ns",
+                "reader_route_ns",
+                "reader_prefix_ns",
+                "reader_validation_ns",
+                "reader_release_ns",
             )
             if type(event.get(key)) is int and 0 <= event[key] < 2**64
         }
@@ -2130,6 +2139,52 @@ def test_slow_operation_summary_keeps_measurements_together():
         json.dumps(dict(base, wall_ns=25, thread_cpu_ns=24)),
     ]
     assert slow_operation_summary(rows) == {"write": {"wall_ns": 50}}
+
+
+def test_slow_operation_summary_keeps_optional_worker_clocks_on_the_same_event():
+    append = dict(
+        wall_ns=80,
+        wal_append_ns=60,
+        append_open_ns=7,
+        append_position_ns=0,
+        append_write_ns=19,
+        append_end_ns=11,
+        append_fsync_ns=13,
+        append_close_ns=2,
+    )
+    reader = dict(
+        wall_ns=90,
+        reader_route_ns=3,
+        reader_prefix_ns=5,
+        reader_validation_ns=18,
+        reader_release_ns=0,
+    )
+    rows = [
+        dict(operation="consensus_apply", **append),
+        dict(operation="statement_admission", **reader),
+        dict(operation="statement_admission", wall_ns=12, reader_release_ns=11),
+        dict(
+            operation="replay",
+            wall_ns=2**64 - 1,
+            append_open_ns=True,
+            append_position_ns=-1,
+            append_write_ns=2**64,
+            append_end_ns="private",
+            append_close_ns=None,
+            reader_route_ns=1.5,
+            reader_prefix_ns=False,
+            reader_validation_ns=[],
+            reader_release_ns={},
+            unknown_ns=3,
+        ),
+    ]
+    assert slow_operation_summary(
+        json.dumps(dict(event="slow_operation", **row)) for row in rows
+    ) == {
+        "consensus_apply": append,
+        "statement_admission": reader,
+        "replay": {"wall_ns": 2**64 - 1},
+    }
 
 
 def test_scan_diagnostics_keep_one_complete_operation():
@@ -2634,6 +2689,10 @@ def execution_timings(result):
             "slowest_wave_cpu_ns",
             "slowest_wave_lock_ns",
             "slowest_wave_backoff_ns",
+            "slowest_wave_route_ns",
+            "slowest_wave_prefix_ns",
+            "slowest_wave_validation_ns",
+            "slowest_wave_release_ns",
             *ADMISSION_MISS_FIELDS,
         ):
             if type(admission.get(key)) is int and 0 <= admission[key] <= 2**64 - 1:

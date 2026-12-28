@@ -186,6 +186,10 @@ pub const CaptureQueue = struct {
         slowest_wave_cpu_ns: ?u64 = null,
         slowest_wave_lock_ns: u64 = 0,
         slowest_wave_backoff_ns: u64 = 0,
+        slowest_wave_route_ns: u64 = 0,
+        slowest_wave_prefix_ns: u64 = 0,
+        slowest_wave_validation_ns: u64 = 0,
+        slowest_wave_release_ns: u64 = 0,
         phase_start: ?u64 = null,
         phase_ns: [@typeInfo(Phase).@"enum".field_names.len]u64 = @splat(0),
         route_lookup_ns: u64 = 0,
@@ -535,8 +539,10 @@ const CaptureCost = struct {
     cpu_ns: ?u64 = 0,
     lock_ns: u64 = 0,
     backoff_ns: u64 = 0,
+    reader_io: @import("antfly_local_sources").api_query_contract.operation_trace.ReaderIo = .{},
 
     fn add(self: *@This(), visit: CaptureCost) void {
+        self.reader_io.add(visit.reader_io);
         self.elapsed_ns +|= visit.elapsed_ns;
         self.queue_ns +|= visit.queue_ns;
         self.lock_ns +|= visit.lock_ns;
@@ -673,6 +679,7 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
                 const trace = @import("antfly_local_sources").api_query_contract.operation_trace;
                 const cpu = if (profile) time.threadCpuNs() else null;
                 const locks = if (profile) trace.lockWaitTotal() else 0;
+                const reader_io = if (profile) trace.ReaderIo.sample() else undefined;
                 const backoff = lane.turn.capture_wait_ns;
                 lane.turn.startPhase(.admit, part.group_id, if (profile) start else null);
                 const task = &work.tasks[index];
@@ -702,6 +709,7 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
                         .elapsed_ns = lane.finished -| queued.?,
                         .queue_ns = start -| queued.?,
                         .lock_ns = trace.lockWaitTotal() -% locks,
+                        .reader_io = reader_io.elapsed(),
                         .cpu_ns = if (cpu) |before| if (time.threadCpuNs()) |after| after -| before else null else null,
                         .backoff_ns = lane.turn.capture_wait_ns -| backoff,
                     });
@@ -815,6 +823,10 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
             turn.slowest_wave_cpu_ns = last.longest.cpu_ns;
             turn.slowest_wave_lock_ns = last.longest.lock_ns;
             turn.slowest_wave_backoff_ns = last.longest.backoff_ns;
+            turn.slowest_wave_route_ns = last.longest.reader_io.reader_route_ns;
+            turn.slowest_wave_prefix_ns = last.longest.reader_io.reader_prefix_ns;
+            turn.slowest_wave_validation_ns = last.longest.reader_io.reader_validation_ns;
+            turn.slowest_wave_release_ns = last.longest.reader_io.reader_release_ns;
         }
         for (&turn.phase_ns, last.turn.phase_ns) |*ns, value| ns.* +|= value;
         turn.capture_wait_ns +|= last.turn.capture_wait_ns;
@@ -997,6 +1009,12 @@ pub const Fence = struct {
     ptr: *anyopaque,
     validate_fn: *const fn (*anyopaque) anyerror!void,
     release_fn: *const fn (*anyopaque) void,
+
+    fn releaseCaptured(self: Fence) void {
+        const timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
+        self.release_fn(self.ptr);
+        timer.end(.reader_release_ns);
+    }
 };
 
 pub fn Reader(comptime Pin: type) type {
@@ -2144,7 +2162,7 @@ fn repin(comptime Pin: type, parent: std.mem.Allocator, part: Participant(Pin), 
     }
     const fence = (try part.capture(part.ctx, alloc)) orelse return error.Backpressured;
     var held = true;
-    defer if (held) fence.release_fn(fence.ptr);
+    defer if (held) fence.releaseCaptured();
     try opts.check();
     if (opts.capture_turn) |turn| turn.enter(.pin, part.group_id);
     pinned = try part.pin(part.ctx, alloc, fence);
@@ -2164,7 +2182,7 @@ fn repin(comptime Pin: type, parent: std.mem.Allocator, part: Participant(Pin), 
             part.recapturable and !fence.remote and pinned.?.proof.visibility_window != null and
             pinned.?.value.supportsRetainedAdmission())
         {
-            fence.release_fn(fence.ptr);
+            fence.releaseCaptured();
             held = false;
             try pinned.?.value.validateRetainedAdmission(opts.deadline_ns.?);
             try opts.check();
@@ -4087,9 +4105,13 @@ test "retained read client search cohort closes rejected remote replacements onc
 test "retained read client search cohort attributes only the work of each retried shard" {
     var first = CaptureCost{};
     var busy = CaptureCost{};
-    first.add(.{ .elapsed_ns = 10, .queue_ns = 3, .cpu_ns = 4, .lock_ns = 1 });
-    busy.add(.{ .elapsed_ns = 14, .cpu_ns = 12, .lock_ns = 2 });
-    first.add(.{ .elapsed_ns = 8, .cpu_ns = 1, .backoff_ns = 6 });
+    first.add(.{ .elapsed_ns = 10, .queue_ns = 3, .cpu_ns = 4, .lock_ns = 1, .reader_io = .{ .reader_route_ns = 1, .reader_release_ns = 3 } });
+    busy.add(.{ .elapsed_ns = 14, .cpu_ns = 12, .lock_ns = 2, .reader_io = .{ .reader_route_ns = 8 } });
+    first.add(.{ .elapsed_ns = 8, .cpu_ns = 1, .backoff_ns = 6, .reader_io = .{ .reader_route_ns = 1, .reader_validation_ns = 1 } });
+    try std.testing.expectEqual(2, first.reader_io.reader_route_ns);
+    try std.testing.expectEqual(3, first.reader_io.reader_release_ns);
+    try std.testing.expectEqual(1, first.reader_io.reader_validation_ns);
+    try std.testing.expectEqual(0, first.reader_io.reader_prefix_ns);
     try std.testing.expect(first.elapsed_ns > busy.elapsed_ns);
     try std.testing.expectEqual(18, first.elapsed_ns);
     try std.testing.expectEqual(3, first.queue_ns);
