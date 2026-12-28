@@ -318,7 +318,10 @@ pub const PrepareWindow = struct {
     /// voter, a slower peer at the same physical tick can cover its vote.
     fn idleLimit(at: Time, sampled_ns: u64) ?Time {
         const value = @backingInt(at);
-        const end = value | std.math.maxInt(u16);
+        // Derive the ceiling from the physical half alone. Keeping any
+        // high counter bits would open a new window after voter rotation.
+        const start = Time.tick(@intCast(value >> 64));
+        const end = @backingInt(start) + std.math.maxInt(u16);
         if (value >= end or end >= @backingInt(Time.tick(sampled_ns))) return null;
         return @as(Time, @fromBackingInt(end));
     }
@@ -1959,6 +1962,21 @@ fn checkPrepareWindows(seed: visibility.Progress, mounted: bool) !void {
     const slow: CloseSchedule.Target = .{ .physical_ns = start, .decision = rotated.proposed };
     try std.testing.expectEqual(@as(?Time, rotated.proposed), try slow.through(ranges[7]));
     try std.testing.expect(PrepareWindow.idleLimit(rotated.proposed, start + step) == null);
+    const base = @backingInt(Time.tick(start));
+    const ceiling: Time = @fromBackingInt(base + 65_535);
+    try std.testing.expectEqual(ceiling, fast.closed);
+    try std.testing.expectEqual(@as(?Time, ceiling), PrepareWindow.idleLimit(@fromBackingInt(base + 65_534), start + step));
+    for ([_]u64{ 65_535, 65_536, 65_537, 131_071, 131_072, std.math.maxInt(u64) }) |counter|
+        try std.testing.expect(PrepareWindow.idleLimit(@fromBackingInt(base + counter), start + step) == null);
+    // Once a formerly idle voter takes over, the other owners may
+    // follow the decision but cannot reserve another block of counters.
+    var previous = ceiling;
+    for (ranges[7..]) |owner| {
+        const vote = (try owner.propose(start, previous)).proposed;
+        try std.testing.expectEqual(try previous.next(), vote);
+        try std.testing.expect(PrepareWindow.idleLimit(vote, start + step) == null);
+        previous = vote;
+    }
     try std.testing.expect(PrepareWindow.idleLimit(Time.tick(start), start) == null);
     const dependency = Time.tick(start + period);
     try std.testing.expectEqual(try dependency.next(), (try fast.propose(start, dependency)).proposed);
