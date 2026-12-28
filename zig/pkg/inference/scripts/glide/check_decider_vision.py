@@ -26,8 +26,8 @@ import torch
 from safetensors.torch import load_file
 
 from check_decider_publisher import match_precision, request
-from check_readout_training import cross_entropy, records, training_records
-from qualify_decider import check_vision_mode
+from check_readout_training import cross_entropy, training_records
+from qualify_decider import check_vision_mode, decision_records
 
 
 class GradientMismatch(ValueError):
@@ -88,7 +88,7 @@ def batch_gradient(model, job, targets, *, step=1, bf16_pixels=False):
     end = 0
     total = 0.0
     images = False
-    for row in records(job["train_file"]):
+    for row in decision_records(job["train_file"]):
         if end == len(labels):
             break
         if skip >= len(row["questions"]):

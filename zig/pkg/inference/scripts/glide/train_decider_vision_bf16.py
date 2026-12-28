@@ -30,7 +30,8 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from check_decider_publisher import request
-from check_readout_training import cross_entropy, records, training_records
+from check_readout_training import cross_entropy, training_records
+from qualify_decider import decision_records
 
 BLOCK = ("attn.qkv", "attn.proj", "mlp.linear_fc1", "mlp.linear_fc2")
 MERGER = ("merger.linear_fc1", "merger.linear_fc2")
@@ -177,7 +178,7 @@ def forward(model, params, row, path):
 
 
 def supervised_rows(job, split):
-    rows = records(job[split + "_file"])
+    rows = decision_records(job[split + "_file"])
     if not rows or any(not row.get("questions") for row in rows):
         raise ValueError("Empty decision split or state")
     for row in rows:

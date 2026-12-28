@@ -62,6 +62,21 @@ pub const Record = struct {
     questions: []Question,
     image_paths: []const []const u8 = &.{},
 
+    /// GLiDE rows describe one choice. Parse the two schemas strictly so a
+    /// mixed row cannot silently discard a question or its target. Normalize
+    /// before rendering, hashing, sharding, and writing teacher predictions.
+    pub fn parse(arena: A, line: []const u8) !Record {
+        return std.json.parseFromSliceLeaky(Record, arena, line, .{}) catch |err| switch (err) {
+            error.UnknownField => {
+                const row = try std.json.parseFromSliceLeaky(train.Record, arena, line, .{});
+                const questions = try arena.alloc(Question, 1);
+                questions[0] = .{ .instruction = row.instruction, .options = row.options, .target = row.target };
+                return .{ .text = row.text, .image_paths = row.image_paths, .questions = questions };
+            },
+            else => return err,
+        };
+    }
+
     fn prepare(r: Record, arena: A, scratch: A, io: std.Io, file: []const u8, session: Session, tok: Tokenizer, config: *const glide.DecisionConfig) !struct { pipeline.Plan, []prompt.Question, glide_images.Media } {
         const questions = try r.prompts(arena);
         var media = try glide_images.prepareFiles(arena, scratch, io, session, factory.getGptConfig(session), file, r.image_paths, null);
@@ -121,7 +136,7 @@ pub fn features(a: A, io: std.Io, file: []const u8, bytes: []const u8, session: 
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const tmp = arena.allocator();
-        const r = try std.json.parseFromSliceLeaky(Record, tmp, line, .{});
+        const r = try Record.parse(tmp, line);
         var plan, const questions, var media = try r.prepare(tmp, a, io, file, session, tok, &head.config);
         defer media.deinit();
         defer plan.deinit();
@@ -198,7 +213,7 @@ pub fn exportTeacher(a: A, io: std.Io, model: []const u8, input: []const u8, out
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
             const tmp = arena.allocator();
-            const r = try std.json.parseFromSliceLeaky(Record, tmp, line, .{});
+            const r = try Record.parse(tmp, line);
             var plan, const questions, var media = try r.prepare(tmp, a, io, input, session, tok, &head.config);
             defer media.deinit();
             defer plan.deinit();
@@ -328,4 +343,48 @@ test "GLiDE CUDA joint image spans precede the escaped state and preserve every 
     try prompt.renderJointImages(a, &text, &.{ "A", "B" }, "<|image_pad|><|fim_suffix|>", &.{ q, q }, &.{ 2, 1 });
     try std.testing.expect(std.mem.indexOf(u8, text.items, "user\n<|vision_start|><|image_pad|><|image_pad|><|vision_end|><|vision_start|><|image_pad|><|vision_end|>State:\n＜|image_pad|＞＜|fim_suffix|＞") != null);
     try std.testing.expectEqual(2, std.mem.count(u8, text.items, glide.marker));
+}
+
+test "GLiDE CUDA flat rows and single-question Decider rows share prompts, media and labels" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const choice =
+        \\ "instruction":"Which?","options":[{"key":"b","description":"Bee"},{"key":"a","description":"Aye"}],"target":0
+    ;
+    inline for (.{
+        \\"text":"Hello"
+        ,
+        \\"image_paths":["b.png","a.png"]
+        ,
+        \\"text":"Hello","image_paths":["a.png"]
+    }) |state| {
+        const flat = try Record.parse(a, "{" ++ state ++ "," ++ choice ++ "}");
+        const joint = try Record.parse(a, "{" ++ state ++ ",\"questions\":[{" ++ choice ++ "}]}");
+        try std.testing.expectEqualDeep(joint, flat);
+        const questions = try flat.prompts(a);
+        try std.testing.expectEqual(prompt.Kind.choice, questions[0].kind);
+        try std.testing.expectEqualStrings("b", questions[0].options[0].key);
+        const labels = try flat.labels(a, 1);
+        try std.testing.expectEqual(1, labels.len);
+        try std.testing.expectEqual(0, labels[0].target);
+        // Teacher export fills in probabilities in place.
+        flat.questions[0].teacher_probs = &.{ 0.25, 0.75 };
+        try std.testing.expectEqualSlices(f64, &.{ 0.25, 0.75 }, (try flat.labels(a, 1))[0].distribution);
+    }
+}
+
+test "GLiDE CUDA Decider migration rejects mixed schemas and invalid flat supervision" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix =
+        \\{"text":"hello","instruction":"Which?","options":[{"key":"a","description":"A"},{"key":"b","description":"B"}]
+    ;
+    try std.testing.expectError(error.UnknownField, Record.parse(a, prefix ++ ",\"target\":0,\"questions\":[]}"));
+    try std.testing.expectError(error.UnknownField, Record.parse(a, prefix ++ ",\"target\":0,\"extra\":null}"));
+    try std.testing.expectError(error.MissingField, Record.parse(a, prefix ++ "}"));
+    try std.testing.expectError(error.DuplicateField, Record.parse(a, prefix ++ ",\"target\":0,\"target\":1}"));
+    const bad = try Record.parse(a, prefix ++ ",\"target\":2}");
+    try std.testing.expectError(error.InvalidGlideTrainingExample, bad.prompts(a));
 }

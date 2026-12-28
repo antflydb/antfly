@@ -233,6 +233,24 @@ class PublisherVisionTraining(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bf.run(dict(method="lora", target="vision", **extra))
 
+    def test_glide_rows_share_decider_supervision_and_retain_image_order(self):
+        path = self.root / "rows.jsonl"
+        (self.root / "joint_config.json").touch()
+        job = {"model_dir": str(self.root), "train_file": str(path)}
+        q = {
+            "instruction": "Pick a label",
+            "options": [{"key": k, "description": k} for k in ("a", "b")],
+            "target": 0,
+        }
+        state = {"text": "a\u2028b", "image_paths": ["2.png", "1.png"]}
+        flat, joint = dict(state, **q), dict(state, questions=[q])
+        path.write_text(json.dumps(flat, ensure_ascii=False))
+        rows, labels = bf.supervised_rows(job, "train")
+        self.assertEqual(rows, [joint])
+        self.assertEqual(labels, [{"options": q["options"], "target": 0}])
+        path.write_text(json.dumps(joint))
+        self.assertEqual((rows, labels), bf.supervised_rows(job, "train"))
+
     def test_invalid_gold_labels_are_not_used_as_tensor_indices(self):
         path = self.root / "rows.jsonl"
         for target in (-1, 2, False, 1.5):

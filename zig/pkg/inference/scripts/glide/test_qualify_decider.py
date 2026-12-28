@@ -110,6 +110,31 @@ class QualificationTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.prepare()
 
+    def test_flat_glide_teacher_alignment_and_mixed_schema(self):
+        split = self.root / "legacy.jsonl"
+        for name in ("b.png", "a.png"):
+            (self.root / name).touch()
+        row = {
+            "image_paths": ["b.png", "a.png"],
+            "instruction": "Which comes first?",
+            "options": [{"key": k, "description": k} for k in ("b", "a")],
+            "target": 0,
+        }
+        split.write_text(json.dumps(row))
+        question = {k: v for k, v in row.items() if k != "image_paths"}
+        result = {
+            "text": "",
+            "image_paths": [str(self.root / name) for name in row["image_paths"]],
+            "questions": [dict(question, kind="choice", teacher_probs=[0.8, 0.2])],
+        }
+        self.assertEqual(
+            list(qual.teacher_decisions(split, [result])), [(question, [0.8, 0.2])]
+        )
+        with self.assertRaisesRegex(ValueError, "Mixed"):
+            qual.normalize_record(dict(row, questions=[question]))
+        with self.assertRaisesRegex(ValueError, "Expected"):
+            qual.normalize_record(dict(row, extra=True))
+
     def test_learning_rate_control(self):
         with self.assertRaisesRegex(ValueError, "learning rate"):
             self.prepare(rate=math.inf)

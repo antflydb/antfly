@@ -1,7 +1,108 @@
 ---
-title: GLiDE typed decisions
-description: Serve Fastino GLiDE decision checkpoints through the typed decision API
+title: Perplexity Decider and GLiDE
+description: Run typed decisions with Perplexity Decider v1.2 and migrate GLiDE requests and fine-tuning jobs
 ---
+
+Use **Perplexity Decider Flash v1.2** for a first CUDA deployment. The 27B
+checkpoint accepts the same requests. Both return probabilities for choices,
+scores and predicates through the [typed decision API](../../reference/decisions.md).
+They accept text and inline still images on CUDA. Metal supports text inference.
+Keep GLiDE-0.4B for the native CPU encoder and browser runtime. These
+deployments cannot switch to the Decider decoder by changing the model name.
+
+## Run Perplexity Decider
+
+Download one complete checkpoint, including the tokenizer, model index, all
+shards, processor configuration, `decision_config.json`, `joint_config.json` and
+`readout.safetensors`. Start with the publisher's BF16 safetensors.
+
+```sh
+hf download perplexity-ai/pplx-decider-flash-v1.2 --revision 281b36bf3a1107754a1c9ad5ae30851ac83579c3 --local-dir ./models/pplx-decider-flash-v1.2
+cat > decision.json <<'JSON'
+{"model":"pplx-decider-flash-v1.2","input":"My card was charged twice.","questions":[{"name":"billing","type":"predicate","instructions":"Does this need a billing specialist?"}]}
+JSON
+antfly inference decisions ./models --request decision.json --backend cuda
+```
+
+For 27B, download the larger checkpoint and set `model` to `pplx-decider-v1.2`.
+
+```sh
+hf download perplexity-ai/pplx-decider-v1.2 --revision 9ae201ab9bf1314b805c19ac4e8d58edcae41a0a --local-dir ./models/pplx-decider-v1.2
+```
+
+## Migrate from GLiDE
+
+**Serving.** Keep the endpoint, input, question names, options and response
+parser. Change the request's `model` to the Decider directory name. The
+[inline image example](#run-glide-27b-on-cuda) works with either Decider
+checkpoint on CUDA. Send up to eight images per input, in order. Decider
+places the images before the text and shares them across the questions.
+
+**Question independence.** GLiDE runs a separate prompt per question. Decider
+normally encodes all questions about one input together. Questions can affect
+each other's probabilities. Send one question per request when isolation matters.
+Serving can split a long question list and repeat the state in each part.
+A single question must fit with its input, image tokens and template. Training
+and teacher export require each row to fit intact. Recheck accuracy and decision
+thresholds on held-out examples before switching traffic.
+
+**Fine-tuning.** Point `model_dir` at Decider and choose a fresh `output_dir`.
+Keep the existing `train_file` and `eval_file`. Each flat GLiDE row becomes
+one choice with the same zero-based target and option order. These two lines
+are equivalent examples. Use just one of them in a dataset.
+
+```jsonl
+{"text":"Charged twice.","instruction":"Route this.","options":[{"key":"bill","description":"Billing"},{"key":"ship","description":"Delivery"}],"target":0}
+{"text":"Charged twice.","questions":[{"instruction":"Route this.","options":[{"key":"bill","description":"Billing"},{"key":"ship","description":"Delivery"}],"target":0}]}
+```
+
+Both formats accept ordered `image_paths` relative to the split file. With
+images, `text` is optional. Use `questions` for multiple questions, `kind`
+(`choice`, `score` or `noul` for predicates) or `teacher_probs`. Keep the flat
+question fields and the `questions` array on separate rows.
+
+| CUDA task | Job settings | Output |
+| --- | --- | --- |
+| Decision readout | `"method": "readout"` (default) | Replace the readout in a private checkpoint copy and remove its stale release manifest |
+| Final decoder MLP | `"method": "lora"` or `"qlora"` | Merge the adapter into the original dense base |
+| Vision encoder or merger | `"method": "lora", "target": "vision"` | Experimental. Validate the merged model on held-out images |
+
+For example, use this `job.json` with separate training and evaluation splits.
+
+```json
+{
+  "model_dir": "./models/pplx-decider-flash-v1.2",
+  "train_file": "./train.jsonl",
+  "eval_file": "./eval.jsonl",
+  "output_dir": "./runs/flash-routing",
+  "method": "lora"
+}
+```
+
+```sh
+antfly inference finetune train decider job.json
+antfly inference finetune adapter merge decider ./models/pplx-decider-flash-v1.2 ./runs/flash-routing ./models/flash-routing
+```
+
+Train a fresh adapter for each base. GLiDE adapters and readouts are specific
+to their original checkpoints. The `glide` commands remain available. Both
+names select the prompt and trainer from the checkpoint sidecars. The
+merger checks the model family and decoder width when present in the adapter
+report. Always keep the original base revision, since those checks cannot
+distinguish different revisions with the same architecture.
+
+To distill 27B into Flash, run the following command and set the Flash job's
+`train_file` to `./runs/teacher/teacher.jsonl`. Exported image paths are
+absolute. Keep the referenced files available to the student.
+
+```sh
+antfly inference finetune train decider --teacher ./models/pplx-decider-v1.2 ./train.jsonl ./runs/teacher
+```
+
+See the [Decider training guide](../../../zig/pkg/inference/scripts/glide/DECIDER.md#training-and-distillation)
+for label conventions, vision precision and reload checks.
+
+## Existing GLiDE checkpoints
 
 [GLiDE](https://huggingface.co/fastino/GLiDE-0.4B) is a family of Fastino
 decision models. Given an input and typed questions, a GLiDE checkpoint returns a
@@ -11,7 +112,7 @@ checkpoints natively through `/ai/v1/decisions` using the
 model-independent [typed decision contract](../../reference/decisions.md). They
 appear under deciders in model discovery.
 
-## Supported checkpoints
+### Supported checkpoints
 
 | Checkpoint | Backbone | Prompt length | Longer prompts |
 | --- | --- | --- | --- |
@@ -209,7 +310,7 @@ windowing are rejected for GLiDE.
 
 ## Batching and limits
 
-All prompts of a request (inputs × questions) are tokenized before execution,
+For GLiDE, all prompts of a request (inputs × questions) are tokenized before execution,
 grouped by shared image input when present, sorted by length within each group, and run in right-padded micro-batches of at most 16,384 padded
 tokens (the reference rule). Every micro-batch is admitted against the model's
 memory limits before it runs and is split further when it does not fit. Token

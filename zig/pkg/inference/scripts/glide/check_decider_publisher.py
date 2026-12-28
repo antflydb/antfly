@@ -24,7 +24,8 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file, save_file
 
-from check_readout_training import cross_entropy, records, training_records
+from check_readout_training import cross_entropy, training_records
+from qualify_decider import decision_records
 
 
 def request(row, split_file):
@@ -69,7 +70,7 @@ def identity(job, precision="publisher"):
     for split in ("train", "eval"):
         path = Path(job[split + "_file"])
         digest.update(hashlib.sha256(path.read_bytes()).digest())
-        for row in records(path):
+        for row in decision_records(path):
             for name in row.get("image_paths", []):
                 with (path.parent / name).open("rb") as image:
                     digest.update(hashlib.file_digest(image, "sha256").digest())
@@ -142,7 +143,7 @@ def capture(jobs, output, precision="publisher"):
         tensors = {}
         for split in ("train", "eval"):
             residual, hidden, logits = [], [], []
-            for row in records(job[split + "_file"]):
+            for row in decision_records(job[split + "_file"]):
                 chunk = model.encoder.encode(request(row, job[split + "_file"]))
 
                 def before_mlp(module, inputs):

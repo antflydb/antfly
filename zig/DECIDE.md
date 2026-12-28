@@ -24,21 +24,25 @@ representation. Laya/OpenDecider and the declared GLiNER decision head retain
 complete distributions, confidence diagnostics and optional action-head
 probabilities. This internal reuse does not publish a second standalone API.
 
-GLiDE checkpoints (`pkg/inference/src/models/glide.zig`) skip the extraction
+Perplexity Decider and GLiDE checkpoints (`pkg/inference/src/models/glide.zig`) skip the extraction
 lowering. `decideJsonWithAdmission` routes them directly, as it routes
 EmbeddingGemma, but through the extraction admission unit, host lease and bounded
 request heap (`ExtractionV2Input.decide_glide`). `pipelines/glide_prompt.zig`
-ports the reference `prompt.py`: one prompt per input and question, with predicates
+uses one prompt per input and question for GLiDE, with predicates
 as `true`-first noul options and score levels rendered as `label: description`.
+Decider encodes each state and its questions jointly, with one readout marker
+per question. Predicates use false-first model codes and return the original
+API order. Oversized question lists split recursively with the state repeated.
 `pipelines/glide.zig` tokenizes every prompt before admission. It packs
 length-sorted, right-padded micro-batches under the reference 16,384
 padded-token budget and halves a micro-batch that admission rejects. Each readout
-forward returns `[B, 255]` logits; a temperature-scaled softmax over the question's
+forward returns `[B, 255]` logits for GLiDE or `[B × Q, 255]` for Decider.
+A temperature-scaled softmax over the question's
 options produces the distribution. Presentation reuses the complete-distribution
 `decisions` rows and `trainedResponse`. Warm requests clone the loaded model's
 manifest instead of re-reading its sidecars. `ANTFLY_GLIDE_TRACE=1` prints a
 per-phase wall-clock trace on stderr, a single-request diagnostic.
-See the [GLiDE guide](../docs/guides/models/glide.mdx).
+See the [Decider and GLiDE guide](../docs/guides/models/glide.mdx).
 
 `lib/decisions/trained.zig` owns the private trained adapter. Its historical map,
 `state` and `noul` vocabulary is confined to implementation details and Jev's

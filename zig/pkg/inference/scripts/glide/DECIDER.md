@@ -40,15 +40,22 @@ original label order.
 
 Questions can influence one another. Submit separate requests to isolate them.
 The adapter bisects an oversized question list and repeats the complete state in
-each half. The effective limit is the smaller of the executor limit and 40,000
-tokens. A single oversized question fails before any forward pass. Token usage
+each half. The effective limit is the smaller of the executor limit and the
+checkpoint limit (262,144 tokens by default, subject to available memory).
+A single oversized question fails before any forward pass. Token usage
 counts the actual sequences, including any repeated state and template tokens.
 The padded batch budget controls grouping of complete sequences.
 
 ## Training and distillation
 
-Use the existing Zig CUDA trainer. Each JSONL line holds one state and its
-questions. For example, a training line can combine gold and teacher labels.
+Use `train-decider` and `merge-decider` for new jobs. The `train-glide` and
+`merge-glide` names still use the same executables. CUDA training, evaluation
+and teacher export accept flat GLiDE rows with `instruction`, `options` and
+`target` as a single choice. Each line may use either the flat or joint schema.
+The teacher always writes joint records. See the [migration guide](../../../../../docs/guides/models/glide.mdx#migrate-from-glide).
+
+Each joint JSONL line holds one state and its questions. A training line
+can combine gold and teacher labels.
 
 ```json
 {"text":"I was charged twice.","questions":[{"instruction":"Who owns this?","options":[{"key":"billing","description":"payments"},{"key":"support","description":"technical issues"}],"target":0},{"kind":"noul","instruction":"Is this urgent?","options":[{"key":"true","description":"Yes"},{"key":"false","description":"No"}],"teacher_probs":[0.15,0.85]}]}
@@ -133,7 +140,7 @@ frozen projection on the device for FP32 products in both directions,
 then releases the temporary matrix. This avoids both repeated rounding
 of small gradients and a second expanded copy of the whole model.
 The report records `projection_math` separately from `projection_dtype`.
-Merge the adapter into the original dense checkpoint with `merge-glide`.
+Merge the adapter into the original dense checkpoint with `merge-decider`.
 This target supports LoRA only.
 
 Each update counts decisions. Questions that share a state and update
@@ -302,7 +309,7 @@ checkpoint directories and place your data under `$R`.
 # Run from zig/pkg/inference
 R="$(git rev-parse --show-toplevel)/.benchmark-results/decider"
 mkdir -p "$R"
-zig build train-glide -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast -- \
+zig build train-decider -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast -- \
   --teacher "$TEACHER" "$R/train.jsonl" "$R/distill"
 
 cat > "$R/job.json" <<EOF
@@ -316,8 +323,8 @@ cat > "$R/job.json" <<EOF
   "learning_rate": 0.0001, "teacher_weight": 0.5
 }
 EOF
-zig build train-glide -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast -- "$R/job.json"
-zig build merge-glide -Doptimize=ReleaseFast -- "$STUDENT" "$R/adapter" "$R/merged"
+zig build train-decider -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast -- "$R/job.json"
+zig build merge-decider -Doptimize=ReleaseFast -- "$STUDENT" "$R/adapter" "$R/merged"
 ```
 
 For supervised training, point `train_file` directly at your labeled JSONL.
@@ -326,7 +333,7 @@ Each job writes `report.json` with train and evaluation metrics.
 | Method | Updated parameters | Deployment |
 | --- | --- | --- |
 | `readout` (default) | Active rows of the 255-way decision head | Replace `readout.safetensors` in a private copy of the base checkpoint and discard the stale release manifest |
-| `lora` | Final decoder block's gate, up and down MLP adapters | Merge into the original base with `merge-glide` |
+| `lora` | Final decoder block's gate, up and down MLP adapters | Merge into the original base with `merge-decider` |
 | `qlora` | Same adapters over frozen NF4 projections | Merge into the original base to materialize dense F16 projections |
 | `lora` with `target: vision` | Selected image encoder and merger projections | Merge into the original base to materialize BF16 projections |
 

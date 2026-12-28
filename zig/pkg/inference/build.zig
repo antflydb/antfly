@@ -2105,6 +2105,18 @@ pub fn build(b: *std.Build) void {
 
     const finetune_ctx = finetune_common.fromWorkflow(workflow_ctx);
     const training_commands = finetune_tools.register(finetune_ctx);
+    // Both spellings run the same checkpoint-aware tools. Share compilation
+    // and the run node, including passthrough arguments.
+    const decision_aliases = .{
+        .{ "train-glide", "train-decider", "Train Decider readouts, decoder adapters and vision LoRA on CUDA" },
+        .{ "merge-glide", "merge-decider", "Merge a Decider adapter into its base checkpoint on CPU" },
+    };
+    for (training_commands) |command| {
+        inline for (decision_aliases) |alias| {
+            if (std.mem.eql(u8, command.executable.name, alias[0]))
+                b.step(alias[1], alias[2]).dependOn(&command.run.step);
+        }
+    }
     if (enable_cuda) {
         const install = b.step("install-cuda-trainers", "Install resident CUDA training commands for distributed launches");
         if (target.result.os.tag == .linux) {
@@ -2123,8 +2135,13 @@ pub fn build(b: *std.Build) void {
         }
         for (training_commands) |command| {
             const name = command.executable.name;
-            if (std.mem.eql(u8, name, "train-glide") or std.mem.eql(u8, name, "merge-glide") or
-                std.mem.eql(u8, name, "train-embeddinggemma2") or std.mem.eql(u8, name, "train-gliner25"))
+            inline for (decision_aliases) |alias| {
+                if (std.mem.eql(u8, name, alias[0])) {
+                    install.dependOn(&b.addInstallArtifact(command.executable, .{}).step);
+                    install.dependOn(&b.addInstallArtifact(command.executable, .{ .dest_sub_path = alias[1] }).step);
+                }
+            }
+            if (std.mem.eql(u8, name, "train-embeddinggemma2") or std.mem.eql(u8, name, "train-gliner25"))
                 install.dependOn(&b.addInstallArtifact(command.executable, .{}).step);
         }
     }

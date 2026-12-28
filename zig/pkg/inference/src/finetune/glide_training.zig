@@ -513,7 +513,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     defer a.free(report_path);
     try cwd.writeFile(io, .{ .sub_path = report_path, .data = report });
     try stage.publish(cfg.output_dir);
-    std.debug.print("GLiDE CUDA readout: {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ losses.items.len, initial_train.nll, final_train.nll, initial_eval.nll, final_eval.nll });
+    std.debug.print("{s} CUDA readout: {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ if (head.config.joint) "Decider" else "GLiDE", losses.items.len, initial_train.nll, final_train.nll, initial_eval.nll, final_eval.nll });
 }
 
 test "GLiDE CUDA validates the teacher fraction before loading weights" {

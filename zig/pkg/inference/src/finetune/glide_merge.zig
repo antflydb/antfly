@@ -35,6 +35,9 @@ const Report = struct {
     target_weights: []const []const u8,
     rank: usize,
     alpha: f32,
+    // Older adapter reports may omit one or both fields.
+    joint: ?bool = null,
+    decision_hidden_size: ?usize = null,
     projection_dtype: enum { f16, bf16, f32 } = .f16,
 
     fn dtype(self: Report) DType {
@@ -363,6 +366,19 @@ pub fn merge(gpa: Allocator, io: std.Io, base_path: []const u8, run_path: []cons
         const stage = try cwd.openDir(io, staging.path, .{});
         defer stage.close(io);
         const initial = try snapshot(a, io, base, stage);
+        // Vision projections can have identical names and shapes on different
+        // decoders. Reject a mismatched family or width before streaming shards.
+        if (report.joint) |joint| {
+            if (joint != initial.contains(glide.joint_config_file)) return error.AdapterBaseMismatch;
+        }
+        if (report.decision_hidden_size) |width| {
+            if (width == 0 or !initial.contains(glide.readout_file)) return error.AdapterBaseMismatch;
+            var readout = try st.MMapReader.openFileAbsolute(a, try base.realPathFileAlloc(io, glide.readout_file, a));
+            defer readout.deinit();
+            const weight = readout.header.tensors.get("weight") orelse return error.AdapterBaseMismatch;
+            if (weight.shape.len != 2 or weight.shape[0] != glide.max_options or weight.shape[1] != width)
+                return error.AdapterBaseMismatch;
+        }
         const consolidated = initial.contains(single);
         var index = try loadIndex(a, io, base, consolidated, initial.get(index_name));
         if (index != .object) return error.InvalidIndex;
@@ -613,4 +629,28 @@ test "GLiDE export detects source changes and preserves a concurrent destination
     const owner = try Dir.cwd().statFile(io, f.output, .{});
     try testing.expectError(error.PathAlreadyExists, staging.publish(f.output));
     try testing.expectEqual(owner.inode, (try Dir.cwd().statFile(io, f.output, .{})).inode);
+}
+
+test "GLiDE merge checks Decider family and width even when adapter shapes match" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const f = try Fixture.init(a, tmp.dir);
+    const joint = "{\"joint\":true,\"decision_hidden_size\":2," ++ test_report[1..];
+    try tmp.dir.writeFile(io, .{ .sub_path = "run/" ++ report_name, .data = joint });
+    try testing.expectError(error.AdapterBaseMismatch, f.execute());
+    try tmp.dir.writeFile(io, .{ .sub_path = "base/" ++ glide.joint_config_file, .data = "{}" });
+    const path = try std.fs.path.join(a, &.{ f.base, glide.readout_file });
+    const values: [glide.max_options * 2]f32 = @splat(0);
+    try save(a, path, &.{.{ .name = "weight", .shape = &.{ glide.max_options, 1 }, .data = values[0..glide.max_options] }});
+    try testing.expectError(error.AdapterBaseMismatch, f.execute());
+    try save(a, path, &.{.{ .name = "weight", .shape = &.{ glide.max_options, 2 }, .data = &values }});
+    try tmp.dir.writeFile(io, .{ .sub_path = "run/" ++ report_name, .data = "{\"joint\":false," ++ test_report[1..] });
+    try testing.expectError(error.AdapterBaseMismatch, f.execute());
+    try tmp.dir.writeFile(io, .{ .sub_path = "run/" ++ report_name, .data = joint });
+    try f.execute();
+    try tmp.dir.access(io, "base/export/model/" ++ glide.joint_config_file, .{});
 }

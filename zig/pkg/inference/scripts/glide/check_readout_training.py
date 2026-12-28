@@ -21,7 +21,6 @@ import errno
 import json
 import math
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -29,20 +28,16 @@ from pathlib import Path
 
 import torch
 from safetensors.torch import load_file
+from qualify_decider import decision_records, records
 from training_replay import ReplayAdamW
-
-
-def records(path):
-    # The trainers separate rows at CR and LF only.
-    lines = re.split(r"[\r\n]", Path(path).read_text(encoding="utf-8"))
-    return [json.loads(line) for line in lines if line.strip()]
 
 
 def training_records(job, split):
     """Align one supervised row to each captured marker in the checkpoint's order."""
-    examples = records(job[f"{split}_file"])
+    path = job[f"{split}_file"]
     if not (Path(job["model_dir"]) / "joint_config.json").is_file():
-        return examples
+        return records(path)
+    examples = decision_records(path)
     fraction = job.get("teacher_weight", 0.5) if split == "train" else 0.0
     rows = []
     for example in examples:

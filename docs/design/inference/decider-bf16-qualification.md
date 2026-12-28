@@ -14,6 +14,46 @@ See [frozen vision features and mixed-length training](#frozen-vision-features-a
 for the latest scheduling changes and multi-target checks.
 The initial qualification and held-out experiment predate these changes.
 
+## GLiDE dataset migration
+
+The [migration guide](../../guides/models/glide.mdx#migrate-from-glide)
+describes the supported schemas. These checks compare **two encodings of the
+same inputs on one Decider checkpoint**. They measure compatibility of the
+training pipeline. They do not establish accuracy equivalence between models.
+
+For each split, start with the flat rows in
+`zig/pkg/inference/testdata/finetune/glide/readout_{train,eval}.jsonl`.
+Append the first choice from each image-bearing state in the corresponding
+`decider_images_{train,eval}.jsonl`, retaining text, image order and resolved
+paths. This gives seven training states and four evaluation states. Compare
+with a second copy using a one-element `questions` array for each row.
+
+Use a fresh process per run, one epoch, batch size four and the default
+learning rate. Use rank two and alpha four for adapters, and
+`vision_precision=bf16` for vision LoRA. Check the two step losses and
+initial and final evaluation metrics for exact equality. Compare
+`teacher.jsonl`, `readout.safetensors` or `adapter_model.safetensors`
+byte for byte as appropriate.
+
+| CUDA check | Flat and joint output | Final evaluation NLL |
+| --- | --- | ---: |
+| Flash teacher export | Identical | — |
+| Flash readout | Identical | 0.001613 |
+| Flash decoder LoRA | Identical | 0.002249 |
+| Flash decoder QLoRA | Identical | 0.002390 |
+| Flash vision LoRA | Identical | 0.002355 |
+| 27B teacher export | Identical | — |
+| 27B readout | Identical | 0.000467 |
+
+The native merger rejected the Flash decoder adapter against GLiDE-27B and
+Decider 27B before publishing any files. Merging into Flash retained the
+joint configuration and omitted the stale publisher release manifest.
+A fresh process scored the four flat evaluation rows with the merged
+checkpoint. All four winners were correct. Mean NLL was 0.002245 compared
+with 0.002249 at training evaluation. A separate job using the same examples
+as flat training rows and joint evaluation rows failed with
+`OverlappingGlideTrainingSplit` and published no output.
+
 ## Scope of the follow-up
 
 The starting point for comparisons is `7e659b732c`. The follow-up incorporates

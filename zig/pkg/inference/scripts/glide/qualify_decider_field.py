@@ -205,7 +205,7 @@ def paired_scores(job, test, base, merged):
         raise ValueError("Training and development states overlap")
     scores = qual.routing_metrics(test, [base, merged], excluded)
     if scores["base"]["decisions"] != len(qual.state_ids(test)) or any(
-        len(row["questions"]) != 1 for row in qual.records(test)
+        len(row["questions"]) != 1 for row in qual.decision_records(test)
     ):
         raise ValueError("Expected one decision per distinct test state")
     scores["paired"]["mcnemar_p"] = mcnemar(**scores["paired"])
@@ -329,8 +329,8 @@ if __name__ == "__main__":
     bench.add_argument("model", type=Path)
     bench.add_argument("method", choices=("readout", "lora", "vision"))
     bench.add_argument("output", type=Path)
-    bench.add_argument("--trainer", default="train-glide")
-    bench.add_argument("--merge", default="merge-glide")
+    bench.add_argument("--trainer", default="train-decider")
+    bench.add_argument("--merge", default="merge-decider")
     bench.add_argument("--epochs", type=int, default=4)
     bench.add_argument(
         "--vision-bf16",

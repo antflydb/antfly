@@ -45,10 +45,12 @@ fn usage() error{InvalidArguments} {
 
 fn help() void {
     std.debug.print(
-        \\usage: antfly inference finetune train glide <job.json>
-        \\       antfly inference finetune train glide --teacher <decider-dir> <input.jsonl> <output-dir>
+        \\usage: antfly inference finetune train decider <job.json>
+        \\       antfly inference finetune train decider --teacher <decider-dir> <input.jsonl> <output-dir>
         \\Perplexity Decider takes text, image_paths or both and a questions array
-        \\with target and/or teacher_probs. GLiDE-27B also accepts images alongside text.
+        \\with target and/or teacher_probs. Flat GLiDE rows (instruction, options, target)
+        \\are accepted as one choice per row. The glide command remains available.
+        \\The checkpoint selects the model and prompt format.
         \\Train the readout (default) or final feed-forward adapters (lora, qlora) on CUDA.
         \\Set target=vision and method=lora to train vision encoder adapters on native CUDA.
         \\Experimental Decider vision LoRA uses FP32 projection math. BF16 gradients can differ substantially.

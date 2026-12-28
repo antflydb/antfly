@@ -35,9 +35,10 @@ fn usage() error{InvalidArguments} {
 
 fn help() void {
     std.debug.print(
-        \\usage: antfly inference finetune adapter merge glide <base> <adapter-dir> <output>
+        \\usage: antfly inference finetune adapter merge decider <base> <adapter-dir> <output>
         \\Merge a GLiDE or Decider adapter run (report.json and adapter_model.safetensors)
         \\into a new standalone checkpoint directory on CPU. Output must not exist.
+        \\Use the original base model. The glide command remains available.
         \\
     , .{});
 }

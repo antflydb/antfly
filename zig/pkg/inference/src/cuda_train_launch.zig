@@ -135,7 +135,7 @@ fn fingerprint(a: Allocator, io: std.Io, opts: Options) ![32]u8 {
     const name = std.fs.path.basename(args[0]);
     const qwen = eq(u8, name, "antfly-inference-qwen4-train-cuda");
     const inkling = eq(u8, name, "antfly-inference-inkling2-train-cuda");
-    const glide = eq(u8, name, "train-glide");
+    const glide = eq(u8, name, "train-glide") or eq(u8, name, "train-decider");
     const gliner = eq(u8, name, "train-gliner25");
     const json = glide or gliner or eq(u8, name, "train-embeddinggemma2") or eq(u8, name, "train-gemma4-head");
     if (!json and !qwen and !inkling and !eq(u8, name, "cuda-collective-smoke")) return error.UnsupportedCudaTrainer;
@@ -370,7 +370,7 @@ test "native launcher accepts vision jobs and checks their inputs before loading
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     const job = try std.fs.path.join(a, &.{ root, "config" });
     try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = "{\"target\":\"vision\"}" });
-    inline for (.{ "train-glide", "train-gliner25" }, .{ error.MissingTrainFile, error.ExpectedResidentCuda }) |name, err| {
+    inline for (.{ "train-glide", "train-decider", "train-gliner25" }, .{ error.MissingTrainFile, error.MissingTrainFile, error.ExpectedResidentCuda }) |name, err| {
         try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "trainer" });
         const binary = try std.fs.path.join(a, &.{ root, name });
         try std.testing.expectError(err, fingerprint(a, io, .{ .command = &.{ binary, job } }));

@@ -204,7 +204,7 @@ const Job = struct {
         while (lines.next()) |line| {
             const example = try tmp.create(Example);
             example.* = .{ .record = if (j.head.config.joint)
-                .{ .joint = try std.json.parseFromSliceLeaky(decider.Record, tmp, line, .{}) }
+                .{ .joint = try decider.Record.parse(tmp, line) }
             else
                 .{ .single = try std.json.parseFromSliceLeaky(train.Record, tmp, line, .{}) } };
             var arena = std.heap.ArenaAllocator.init(j.a);
@@ -650,6 +650,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         .method = "lora",
         .target = "vision",
         .joint = head.config.joint,
+        .decision_hidden_size = head.hidden_size,
         .teacher_weight = if (head.config.joint) cfg.teacher_weight else 0,
         .backbone = "decoder",
         .vision_layers = cfg.vision_layers,
@@ -692,9 +693,9 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(tmp, &.{ stage.path, "report.json" }), .data = report });
     try stage.publish(cfg.output_dir);
     if (initial_train) |before| {
-        std.debug.print("GLiDE CUDA vision LoRA, {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ losses.items.len, before.nll, final_train.?.nll, initial_eval.nll, final_eval.nll });
+        std.debug.print("{s} CUDA vision LoRA, {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ if (head.config.joint) "Decider" else "GLiDE", losses.items.len, before.nll, final_train.?.nll, initial_eval.nll, final_eval.nll });
     } else {
-        std.debug.print("GLiDE CUDA vision LoRA, {d} updates, eval NLL {d:.5} -> {d:.5}\n", .{ losses.items.len, initial_eval.nll, final_eval.nll });
+        std.debug.print("{s} CUDA vision LoRA, {d} updates, eval NLL {d:.5} -> {d:.5}\n", .{ if (head.config.joint) "Decider" else "GLiDE", losses.items.len, initial_eval.nll, final_eval.nll });
     }
 }
 

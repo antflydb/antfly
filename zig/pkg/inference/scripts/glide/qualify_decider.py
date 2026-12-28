@@ -32,8 +32,31 @@ from pathlib import Path
 FIXTURES = Path(__file__).resolve().parents[2] / "testdata/finetune/glide"
 
 
+def normalize_record(row):
+    """Match the native single-choice migration before scoring or exporting."""
+    fields = {"instruction", "options", "target"}
+    if "questions" in row:
+        if fields.intersection(row) or "teacher_probs" in row or "kind" in row:
+            raise ValueError("Mixed GLiDE and Decider record")
+        return row
+    if not fields <= row.keys() <= fields | {"image_paths", "text"}:
+        raise ValueError("Expected a GLiDE choice or Decider questions")
+    state = {key: value for key, value in row.items() if key not in fields}
+    state["questions"] = [
+        {key: row[key] for key in ("instruction", "options", "target")}
+    ]
+    return state
+
+
 def records(path):
-    return [json.loads(line) for line in Path(path).read_text().splitlines() if line]
+    # Universal newlines cover CR and LF. Unicode separators inside a
+    # question or its evidence belong to the record.
+    lines = Path(path).read_text(encoding="utf-8").split("\n")
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+def decision_records(path):
+    return [normalize_record(row) for row in records(path)]
 
 
 def validate(probs, options):
@@ -92,9 +115,8 @@ def prepare(args):
         train, evaluation = root / "train.jsonl", root / "eval.jsonl"
         for split, dest in (("train", train), ("eval", evaluation)):
             with dest.open("w") as out:
-                for row in records(FIXTURES / f"routing_{split}.jsonl"):
-                    text = row.pop("text")
-                    print(json.dumps({"text": text, "questions": [row]}), file=out)
+                for row in decision_records(FIXTURES / f"routing_{split}.jsonl"):
+                    print(json.dumps(row), file=out)
     job = dict(
         model_dir=str(args.model.resolve()),
         train_file=str(train),
@@ -166,7 +188,7 @@ def expected_decisions(job, report):
 
 
 def probabilities(path, logits, temperature):
-    questions = (q for row in records(path) for q in row["questions"])
+    questions = (q for row in decision_records(path) for q in row["questions"])
     for q, row in zip(questions, logits, strict=True):
         probs = (row[: len(q["options"])].double() / temperature).softmax(0).tolist()
         yield probs[::-1] if q.get("kind") == "noul" else probs
@@ -221,7 +243,7 @@ def serve(args):
         splits = {job["eval_file"]: expected_decisions(job, report)}
     maximum, count, tokens = 0.0, 0, 0
     for split, predictions in splits.items():
-        for row in records(split):
+        for row in decision_records(split):
             body = public_request(row, split)
             expected = {}
             for i, q in enumerate(row["questions"]):
@@ -255,7 +277,7 @@ def serve(args):
 
 def teacher_decisions(path, scored):
     """Validate alignment before consuming any exported probabilities."""
-    for row, result in zip(records(path), scored, strict=True):
+    for row, result in zip(decision_records(path), scored, strict=True):
         if result["text"] != row.get("text", ""):
             raise ValueError("State mismatch")
         root = Path(path).parent
