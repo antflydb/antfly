@@ -247,6 +247,17 @@ def catchup_summary(events, bounds):
         kind, stage = event.get("kind"), event.get("stage")
         if kind == "client":
             valid = stage in ("targets", "enrichment", "derived", "repair", "merge")
+        elif kind == "dense_batch":
+            valid = stage in (
+                "collect",
+                "validate",
+                "documents",
+                "embeddings",
+                "coverage",
+                "finish",
+            )
+        elif kind == "bookkeeping":
+            valid = stage in ("markers", "counters", "mappings", "commit", "cache")
         else:
             valid = kind in ("dense_vector", "full_text") and stage in (
                 "prepare",

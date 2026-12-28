@@ -932,8 +932,12 @@ before the first search. `update` covers writes, `ack_sample` measures the
 benchmark's own statistics probe, and `full_index` measures the remaining
 wait for indexing. On Linux, `catchup_stages` reports stages lasting at
 least 50 ms with thread CPU and block I/O. A stage that spans a boundary
-appears once under `crossing`. Client waits overlap worker activity. Use
-interval device counters for totals and stage counters for diagnosis.
+appears once under `crossing`. Client waits overlap worker activity.
+The `dense_vector.apply` stage includes collection and multiple calls to
+apply a batch. The `dense_batch` timers subdivide each call. The
+`bookkeeping` timers measure mapping and coverage operations inside those
+calls. Use interval device counters for totals. Adding the nested stage
+counters would double count work, and short stages are omitted.
 
 
 Use a dedicated Linux guest and a fresh disposable Docker volume. The

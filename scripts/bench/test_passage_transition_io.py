@@ -202,6 +202,36 @@ class PhaseTests(unittest.TestCase):
         self.assertNotIn("ignore", json.dumps(observed))
         self.assertNotIn("post_idle_search", observed["maintenance"])
 
+    def test_nested_catchup_counters_stay_separate(self):
+        from passage_transition_io import catchup_summary
+
+        rows = [
+            {
+                "kind": kind,
+                "stage": stage,
+                "start_unix_ns": begin,
+                "end_unix_ns": end,
+                "thread_read_bytes": 512,
+                "thread_written_bytes": 0,
+                "thread_cpu_us": 1,
+            }
+            for kind, stage, begin, end in [
+                ("dense_vector", "apply", 110, 185),
+                ("dense_batch", "coverage", 112, 180),
+                ("bookkeeping", "markers", 115, 150),
+                ("bookkeeping", "markers", 155, 160),
+                ("bookkeeping", "markers", 205, 220),
+            ]
+        ]
+        result = catchup_summary(rows, {"update": (1, 99), "full_index": (100, 200)})
+        self.assertEqual(result["full_index"]["dense_vector.apply"]["wall_ns"], 75)
+        self.assertEqual(result["full_index"]["dense_batch.coverage"]["wall_ns"], 68)
+        markers = result["full_index"]["bookkeeping.markers"]
+        self.assertEqual(markers["count"], 2)
+        self.assertEqual(markers["wall_ns"], 40)
+        self.assertEqual(markers["max_ns"], 35)
+        self.assertEqual(markers["thread_read_bytes"], 1024)
+
     def test_interval_gate_requires_complete_comparable_device_and_truth(self):
         rows = [
             {

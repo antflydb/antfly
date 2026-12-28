@@ -3420,6 +3420,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         const covered = ctx.index_manager.denseIndex(index_ref.name).?.index.experimentalPostingDurableAppliedSequence() orelse 0;
                         if (batch.sequence < covered) return;
                     }
+                    var batch_io = @import("../benchmark_device_io.zig").CatchUp.begin();
                     const dense_apply_start_ns = monotonicTimeNs();
                     const dense_finish_options = denseCatchUpFinishOptions();
                     const borrow_source_capture = borrow_active_source_capture;
@@ -3462,11 +3463,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     );
                     defer dense_embeddings.deinit();
                     try filterDeletedEmbeddingWrites(&dense_embeddings, batch.deleted_keys);
+                    if (batch_io) |*span| span.mark("dense_batch", "collect");
                     if (!ctx.projection_only) {
                         if (ctx.index_manager.denseIndex(index_ref.name)) |entry| {
                             try filterAndRecordDenseEmbeddingArtifactRepairIssuesForReplay(ctx, index_ref.name, entry.dims, &dense_embeddings, batch.sequence);
                         }
                     }
+                    if (batch_io) |*span| span.mark("dense_batch", "validate");
                     const dense_delete_start_ns = monotonicTimeNs();
                     const replay_delete_keys = try collectVectorReplayDeleteKeys(
                         ctx.alloc,
@@ -3556,6 +3559,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
 
                     const dense_embedding_start_ns = monotonicTimeNs();
+                    if (batch_io) |*span| span.mark("dense_batch", "documents");
                     if (external and admitted_replay != null and batch.sequence != 0 and
                         (if (ctx.index_manager.resource_manager) |rm| rm.dense_replay_subtrees else false))
                     {
@@ -3563,8 +3567,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     } else {
                         try ctx.index_manager.applyDenseEmbeddingWritesByNameWithOptions(ctx.store, index_ref.name, dense_embeddings.writes, batch_options);
                     }
+                    if (batch_io) |*span| span.mark("dense_batch", "embeddings");
                     if (!ctx.projection_only)
                         try accountDenseCoverageWithPlan(ctx, index_ref.name, batch, dense_embeddings.writes, coverage_plan);
+                    if (batch_io) |*span| span.mark("dense_batch", "coverage");
                     if (profile) |active_profile| {
                         recordProfileNs(profile, &active_profile.dense_embedding_apply_ns, dense_embedding_start_ns);
                         if (before_hbc_profile) |before| {
@@ -3595,6 +3601,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                     if (!ctx.projection_only)
                         try clearPublishedEmbeddingArtifactRepairIssuesContext(ctx, index_ref.name, dense_embeddings.writes, batch.sequence);
+                    if (batch_io) |*span| span.mark("dense_batch", "finish");
                     if (profile) |active_profile| recordProfileNs(profile, &active_profile.dense_apply_ns, dense_apply_start_ns);
                 },
                 .sparse_vector => {
@@ -11652,6 +11659,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
 
             {
+                var marker_io = @import("../benchmark_device_io.zig").CatchUp.begin();
+                defer if (marker_io) |*span| span.mark("bookkeeping", "markers");
                 var marker_probe = try store.beginProbeTxnWithBlockCacheAdmission(.transient);
                 defer marker_probe.abort();
                 for (outcomes) |transition| {
@@ -11692,7 +11701,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .value = internal_keys.encodeDerivedCoverageOutcomeCount(&counter_values[i], counter_counts[i]),
                 });
             }
+            var put_io = @import("../benchmark_device_io.zig").CatchUp.begin();
             try store.putBatch(writes.items, &.{});
+            if (put_io) |*span| span.mark("bookkeeping", "counters");
         }
 
         pub fn shouldStoreChunkArtifacts(alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest) !bool {
