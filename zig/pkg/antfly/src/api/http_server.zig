@@ -23346,6 +23346,10 @@ pub const ApiHttpServer = struct {
         // These representations have no row-image commitment of their own.
         // A filtered source grant cannot authorize the whole derived value.
         for (producers.source_tables) |source| try lineage.addUnscoped(a, source);
+        // As for ranked reads, a declared source can already rule out the
+        // projection. Do not wait on every shard to establish that denial.
+        // Recheck after collecting historical sources even if none were added.
+        if (lineage.sources.count() != 0) try self.requireLineageSourceReads(a, request, &lineage);
         var checked: std.StringArrayHashMapUnmanaged(void) = .empty;
         try self.collectRecordedContextAudience(a, request, reads, owner, producers.owner_artifacts, &lineage, &checked);
         for (producers.upstream) |upstream| {
@@ -59440,6 +59444,7 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         revoke_during_probe: bool = false,
         permissions: ?*[2]usermgr.Permission = null,
         replace_during_lookup: bool = false,
+        projection_history: enum { available, timeout, revoke } = .available,
         ranges: [1]metadata_table_manager.RangeRecord = .{
             .{ .table_id = 7, .group_id = 32, .range_id = 32, .start_key = "" },
         },
@@ -59499,6 +59504,14 @@ test "artifact graph expansion rechecks historical target producers and rejects 
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.audience_reads += 1;
             if (self.replace_during_lookup) self.ranges[0].group_id = 33;
+            switch (self.projection_history) {
+                .available => {},
+                .timeout => return error.DeadlineExceeded,
+                .revoke => {
+                    const grants = self.permissions orelse return error.TestUnexpectedResult;
+                    grants[1] = grants[0];
+                },
+            }
             try std.testing.expectEqualStrings("entities", table);
             try std.testing.expectEqual(@as(u64, 32), group);
             try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
@@ -59586,6 +59599,53 @@ test "artifact graph expansion rechecks historical target producers and rejects 
     const ranked = metadata_openapi.QueryRequest{ .table = "entities", .indexes = &.{"vectors"}, .semantic_search = "query" };
     try std.testing.expectError(error.Forbidden, builder.runtimePreflightQueryRequest(a_ctx, ranked, 17));
     try std.testing.expectEqual(@as(usize, 0), fixture.audience_reads);
+
+    // An explicit chunk lookup inherits the declaration through the
+    // intermediate summary. A denied caller still receives the public body
+    // even if a historical audience shard is unavailable.
+    {
+        fixture.tables[0].indexes_json = try std.fmt.allocPrint(a_ctx,
+            \\{{"enrichments":[{{"name":"chunks","kind":"chunk","source_artifact_name":"summary","field":"body","chunk_size":64}},
+            \\{{"name":"summary","kind":"asset","field":"body","context_sources_json":{f}}}]}}
+        , .{std.json.fmt(stored, .{})});
+        server.table_reads = binding.reads;
+        defer server.table_reads = null;
+        var identity = binding.identity;
+        const request: api_operation.RequestContext = .{
+            .principal = .{ .kind = .user, .subject = "reader" },
+            .row_policy_credential = &identity,
+            .table_read_authorization = .{ .ptr = &identity, .allows = ApiHttpServer.ProducerRead.allowsRead },
+        };
+        const options: db_mod.types.LookupOptions = .{ .fields = &.{ "body", "_chunks.chunks" } };
+        const raw = "{\"body\":\"public\",\"_chunks\":{\"chunks\":[\"generated\"]}}";
+        const visible = "{\"body\":\"public\"}";
+        fixture.projection_history = .timeout;
+        const denied = try server.filterPublicLookupArtifactProjection(a_ctx, request, "entities", "item", options, raw);
+        try std.testing.expectEqualStrings(visible, denied orelse return error.TestUnexpectedResult);
+        identity.?.permissions = &permissions;
+        var restricted = [_]usermgr.RowFilterEntry{try usermgr.RowFilterEntry.initOwned(a_ctx, "private", "{\"term\":{\"tenant\":\"acme\"}}")};
+        identity.?.row_filter = &restricted;
+        const filtered = try server.filterPublicLookupArtifactProjection(a_ctx, request, "entities", "item", options, raw);
+        try std.testing.expectEqualStrings(visible, filtered orelse return error.TestUnexpectedResult);
+        try std.testing.expectEqual(0, fixture.audience_reads);
+
+        // An admitted caller must still obtain current historical evidence,
+        // propagate its failure and recheck the same grants after the read.
+        identity.?.row_filter = &.{};
+        try std.testing.expectError(error.DeadlineExceeded, server.filterPublicLookupArtifactProjection(a_ctx, request, "entities", "item", options, raw));
+        fixture.projection_history = .available;
+        try std.testing.expect(try server.filterPublicLookupArtifactProjection(a_ctx, request, "entities", "item", options, raw) == null);
+        fixture.permissions = &permissions;
+        fixture.projection_history = .revoke;
+        const saved = permissions[1];
+        const revoked = try server.filterPublicLookupArtifactProjection(a_ctx, request, "entities", "item", options, raw);
+        try std.testing.expectEqualStrings(visible, revoked orelse return error.TestUnexpectedResult);
+        try std.testing.expectEqual(3, fixture.audience_reads);
+        permissions[1] = saved;
+        fixture.permissions = null;
+        fixture.projection_history = .available;
+        fixture.audience_reads = 0;
+    }
 
     // Projected documents include current declarations. Remove the
     // producer and open a fresh resolver to exercise retained evidence alone.
