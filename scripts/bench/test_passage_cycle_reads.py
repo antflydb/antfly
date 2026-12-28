@@ -58,6 +58,37 @@ class TestFileAttribution(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.label(11)
 
+    def test_table_modification_time_is_aggregated_without_file_identity(self):
+        table = (20, 44, "lsm_tables", 0, (45, 16384, 16, 19))
+        for _, _, spans in self.walks:
+            spans.clear()
+            spans.add(table)
+        self.assertEqual(self.label(22), "lsm_tables@16")
+        data = {
+            "samples": 3,
+            "drift_ns": 0,
+            "start_ns": 2,
+            "end_ns": 30,
+            "reads": [(22, f"lsm_tables@{t}", 4096) for t in (4, 16, 18, 20, 23)],
+        }
+        spans = {
+            key: {
+                "start_unix_ns": a,
+                "end_unix_ns": b,
+                "device": {"reads": n, "bytes": n * 4096},
+            }
+            for key, a, b, n in (("merge", 10, 18, 0), ("search", 20, 26, 5))
+        }
+        result = summarize(data, spans)["search"]
+        self.assertEqual(result["reads"], {"lsm_tables": 5})
+        self.assertEqual(
+            result["table_reads_by_mtime"],
+            {"before_intervals": 1, "merge": 1, "gap": 1, "search": 1, "uncertain": 1},
+        )
+        data["reads"].append((22, "lsm_tables@bad", 4096))
+        with self.assertRaisesRegex(ValueError, "invalid table timestamp"):
+            summarize(data, spans)
+
     def test_read_event_clock_and_filter(self):
         record = "task 3.77: block_rq_issue: 253,16 RA 16384 () 126 + 32 [worker]"
         self.assertEqual(event(record, "253,16"), (3770000000, 126, 32))

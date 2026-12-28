@@ -968,6 +968,14 @@ indexed, consolidation, quiet, post-idle and repeat phases to detect
 work moving between intervals. Verify the first ordered digest against
 the control in addition to checking all five passes within each run.
 
+For stable table extents, `table_reads_by_mtime` counts requests by the
+interval in which the file was last modified. Older captures omit this
+breakdown. The sampler reports `before_intervals` for earlier writes,
+`gap` between intervals and `uncertain` if the timestamp follows the
+read. Filesystem timestamps are approximate, especially at boundaries.
+They identify recently written files without establishing the moment
+of publication or which thread issued a read.
+
 ```sh
 python3 passage_cycle_reads.py summary capture.json fixture.log
 ```
