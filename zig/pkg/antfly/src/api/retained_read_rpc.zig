@@ -234,6 +234,14 @@ pub const ranked_published_capability: u64 = 32;
 // Only independent logical cuts can release the fence before the reply.
 pub const ranked_local_pin_capability: u64 = 64;
 
+/// Only these operations take the independent published-owner proof. Ordinary
+/// captures and pins that reference an existing fence cannot rediscover an owner.
+pub fn requestsPublishedProof(input: Request) bool {
+    if (input.connection == 0 or input.lease_ms > 5000) return false;
+    if (input.operation == .ranked_fence) return input.sequence == ranked_published_capability and input.ranked_capture == null;
+    return localPublishedPin(input) catch false;
+}
+
 fn localPublishedPin(input: Request) !bool {
     if (input.operation == .ranked_pin and input.sequence & ranked_local_pin_capability != 0) {
         if (input.sequence != (ranked_window_capability | ranked_local_pin_capability) or

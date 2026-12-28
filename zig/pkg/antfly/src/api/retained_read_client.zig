@@ -685,6 +685,11 @@ pub const Client = struct {
             // caller must unwind every owner and resolve a new topology.
             // Only the pre-execution fence check may restart validation.
             // Evaluation, delivery and retained cursors stay terminal.
+            // A displaced published owner cannot become current by pinning the
+            // same prepared handle again. Only an acknowledged pre-capture
+            // rejection can redirect admission. Never replay an ambiguous RPC.
+            if (response.status == 503 and acknowledged and std.mem.eql(u8, response.body, "PublishedOwnerDisplaced") and
+                rpc.requestsPublishedProof(request)) return error.PublishedOwnerDisplaced;
             if (response.status == 503 and acknowledged and std.mem.eql(u8, response.body, "TopologyChanged")) {
                 switch (request.operation) {
                     .capture, .validate => if (phase == .ranked_admission) return error.TopologyChanged,
@@ -1695,7 +1700,8 @@ fn consumerTests() type {
                     return .{ .status = self.status, .body = try alloc.dupe(u8, self.body), .headers = headers };
                 }
             };
-            const Case = struct { phase: Client.CallPhase = .ordinary, operation: @FieldType(rpc.Request, "operation") = .normalize, status: u16 = 400, body: []const u8 = "RelationalCheckViolation", ack: bool = true, vector: bool = false, expected: anyerror = error.RetainedReadRestartRequired };
+            const published_pin = rpc.ranked_window_capability | rpc.ranked_local_pin_capability;
+            const Case = struct { sequence: u64 = 0, phase: Client.CallPhase = .ordinary, operation: @FieldType(rpc.Request, "operation") = .normalize, status: u16 = 400, body: []const u8 = "RelationalCheckViolation", ack: bool = true, vector: bool = false, expected: anyerror = error.RetainedReadRestartRequired };
             for ([_]Case{
                 .{ .operation = .capture, .status = 503, .body = "NotLeader" },
                 .{ .operation = .next, .status = 503, .body = "NotLeader" },
@@ -1722,6 +1728,13 @@ fn consumerTests() type {
                 .{ .operation = .admit, .status = 503, .body = "TopologyChanged", .ack = false },
                 .{ .operation = .admit, .status = 409, .body = "TopologyChanged" },
                 .{ .operation = .ranked_prepare, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
+                .{ .operation = .ranked_fence, .sequence = rpc.ranked_published_capability, .status = 503, .body = "PublishedOwnerDisplaced", .expected = error.PublishedOwnerDisplaced },
+                .{ .operation = .ranked_pin, .sequence = published_pin, .status = 503, .body = "PublishedOwnerDisplaced", .expected = error.PublishedOwnerDisplaced },
+                .{ .operation = .ranked_pin, .sequence = published_pin, .status = 503, .body = "PublishedOwnerDisplaced", .ack = false },
+                .{ .operation = .ranked_pin, .sequence = published_pin, .status = 409, .body = "PublishedOwnerDisplaced" },
+                .{ .operation = .ranked_pin, .sequence = rpc.ranked_window_capability, .status = 503, .body = "PublishedOwnerDisplaced" },
+                .{ .operation = .ranked_fence, .status = 503, .body = "PublishedOwnerDisplaced" },
+                .{ .operation = .ranked_temporal, .sequence = published_pin, .status = 503, .body = "PublishedOwnerDisplaced" },
                 .{ .operation = .ranked_fence, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
                 .{ .operation = .ranked_pin, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
                 .{ .operation = .ranked_pin, .status = 503, .body = "TopologyChanged", .ack = false },
@@ -1760,7 +1773,7 @@ fn consumerTests() type {
                 const client = try Client.create(alloc, .{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } }, "http://peer", "rows", .{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } } }, 5, null);
                 defer client.destroy();
                 client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
-                var request: rpc.Request = .{ .operation = case.operation, .schema_version = 5, .token = client.token };
+                var request: rpc.Request = .{ .operation = case.operation, .sequence = case.sequence, .connection = client.connection, .schema_version = 5, .lease_ms = 1000, .token = client.token };
                 if (case.vector) request.query = .{ .fields = &.{}, .tenant_vector = .{ .index = "dense", .vector = &.{ 1, 0 }, .k = 1 } };
                 try std.testing.expectError(case.expected, client.callInPhase(alloc, request, null, client.rpcDeadline(request), null, case.phase));
                 try std.testing.expect(client.poisoned.load(.acquire));

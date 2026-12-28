@@ -566,7 +566,7 @@ pub const Owner = struct {
         // Initial owner loss is local scheduling information. Keep the
         // existing retryable admission result across the wire.
         owned.fence = (source.tryStatementReadFenceGroupLocal(alloc, scope.group_id, table, opts, .stale) catch |err| switch (err) {
-            error.PublishedOwnerDisplaced => return error.ReadUnavailable,
+            error.PublishedOwnerDisplaced => return if (published) err else error.ReadUnavailable,
             else => return err,
         }) orelse return null;
         errdefer owned.fence.deinit();
@@ -1293,7 +1293,7 @@ fn consumerTests() type {
                     const rpc = Peer.rpc;
                     const next = registry.sequence + 1;
                     fixture.displace_published = true;
-                    try std.testing.expectError(error.ReadUnavailable, rpc.execute(a, peer.local, scope, "rows", .{
+                    try std.testing.expectError(error.PublishedOwnerDisplaced, rpc.execute(a, peer.local, scope, "rows", .{
                         .operation = .ranked_pin,
                         .sequence = rpc.ranked_window_capability | rpc.ranked_local_pin_capability,
                         .token = negotiated.client.token,
