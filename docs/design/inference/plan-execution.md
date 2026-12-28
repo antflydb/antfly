@@ -15529,8 +15529,17 @@ live-length split. The Q4 receipts are re-bound strictly.
 
 ### Not done (this section)
 
-- The 32-thread score softmax is 10.6% behind its frozen original, and
-  window rows 4% behind at 374 rows.
+- The 32-thread score softmax was 10.6% behind its frozen original. The
+  CUDA rendering now strides by `blockDim.x` as the original did, and the
+  standalone harness measures it at parity (+0.4% / −0.8% in two
+  quiet-GPU rounds). This lands in the next combined regeneration.
+- Window rows are 3.1–3.7% behind at 374 unmasked keys and 0.4–0.5% at
+  1,101, ahead by 2% with a mask, and 2.3x faster at 7,999 keys. A strided
+  lane dot made them slower (+9.5%). Sequences under 2,048 keys now take
+  the hand-written kernel (`window_rows_warp.cu`,
+  `antfly_window_rows_warp_f32`); the generated description serves the
+  longer ones and stays in the bit-identity and timing tests. This lands in
+  the next combined regeneration.
 - Region rows (+1.3%) and flash rows w8 (+3.5%) keep their hand-written
   kernels.
 - The WGSL renderer and the WebGPU attention moves come next (user scope,

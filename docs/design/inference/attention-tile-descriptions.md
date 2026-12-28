@@ -394,7 +394,9 @@ Each step regenerates PTX and images and re-binds the Q4 receipts.
 
 - Paired timing against the frozen originals is in `plan-execution.md`
   ("Generated kernels against their frozen originals"). The 32-thread score
-  softmax is 10.6% behind and window rows 4% behind at 374 rows. Region
+  softmax now strides by `blockDim.x` (parity). Window rows under 2,048 keys
+  take the hand-written `window_rows_warp.cu`, because the description is
+  3–4% behind on short unmasked rows and 2.3x ahead on long ones. Region
   rows (+1.3%) and flash rows w8 (+3.5%) stay hand-written in the route
   (`head_major_attention.cu`, `flash_attention_hd64_w8.cu`); their
   descriptions stay compiled and tested.
