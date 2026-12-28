@@ -554,7 +554,7 @@ fn hasTextConsumer(a: Allocator, config: catalog.EnrichmentConfig, catalogs: inv
 fn collectTextConsumers(a: Allocator, config: catalog.EnrichmentConfig, catalogs: inventory.Catalogs, targets: ?*std.ArrayList(TextTarget)) !bool {
     const manager = @import("catalog/index_manager.zig");
     const indexes = if (catalogs.indexes.len == 0) &.{} else try manager.deserializeCatalog(a, catalogs.indexes);
-    const include_default = config.kind == .chunk and (config.full_text_index or try @import("../../chunking/types.zig").parseHasFullTextIndexFromSlice(a, config.chunker_json));
+    const include_default = try config.routesDefaultText(a);
     var found = false;
     for (indexes) |index| {
         if (index.kind != .full_text) continue;

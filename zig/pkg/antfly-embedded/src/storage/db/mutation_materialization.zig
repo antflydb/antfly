@@ -4726,13 +4726,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // position, as does inline directory publication. Only split
                 // these inputs. Legacy batches derive positions by walking
                 // the entire record and can have duplicate inline writes.
-                const page_bytes: ?usize = if (publication_context.chunk_backed) positioned: {
+                // Default indexes can also receive opted-in units. The
+                // collector enforces this limit only when reading units.
+                const page_bytes: ?usize = positioned: {
                     for (batch.documents) |*doc| {
                         if (doc.textPosition() == 0 or doc.cleaned_value != null or doc.prepared_text_root != null)
                             break :positioned null;
                     }
                     break :positioned 4 * 1024 * 1024;
-                } else null;
+                };
                 var remaining = batch;
                 while (true) {
                     const consumed = try applyTextReplayPage(ctx, remaining, index_ref, &publication_context, page_bytes, profile);
@@ -5679,8 +5681,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 chunk.chunker_json = if (entry.chunker_json.len > 0) try alloc.dupe(u8, entry.chunker_json) else "";
                 chunk.chunk_size = entry.chunk_size;
                 chunk.chunk_overlap = entry.chunk_overlap;
-                const include_default_full_text = entry.full_text_index or
-                    try chunking_types_mod.parseHasFullTextIndexFromSlice(alloc, entry.chunker_json);
+                const include_default_full_text = try @import("catalog/enrichment_catalog.zig").chunkRoutesDefaultText(alloc, entry.full_text_index, entry.chunker_json);
                 chunk.text_indexes = try S.ownerField(db, "core").*.index_manager.textIndexesForChunk(alloc, entry.name, include_default_full_text);
 
                 var dense = std.ArrayListUnmanaged(DocumentExtractionEmbeddingView).empty;

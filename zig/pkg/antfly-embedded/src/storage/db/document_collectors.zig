@@ -340,7 +340,6 @@ pub fn collectTextDocumentWritesForIndex(
         if (!replayDocumentKeyInRange(byte_range, doc.key)) continue;
         if (!documentTargetsTextIndex(doc, index_name, chunk_backed)) continue;
         const unit = internal_keys.isDocumentUnitArtifactRecordKey(doc.key);
-        if (unit and !chunk_backed) continue;
         if (trust_inline and doc.cleaned_value != null) {
             const projected = try textualAssetFullTextProjectionAlloc(
                 alloc,
@@ -597,6 +596,16 @@ pub fn textualAssetFullTextProjectionAlloc(
     key: []const u8,
     raw: []const u8,
 ) !?[]u8 {
+    return projectTextAssetAlloc(alloc, index_manager, key, raw, .acquire);
+}
+
+pub fn projectTextAssetAlloc(
+    alloc: Allocator,
+    index_manager: *index_manager_mod.IndexManager,
+    key: []const u8,
+    raw: []const u8,
+    comptime catalog: enum { catalog_locked, acquire },
+) !?[]u8 {
     const name_body = internal_keys.assetArtifactNameBody(key) orelse return null;
     var name_buffer_storage: [256]u8 align(@alignOf(std.c.max_align_t)) = undefined;
     var name_buffer: std.heap.BufferFirstAllocator = .init(&name_buffer_storage, alloc);
@@ -609,17 +618,20 @@ pub fn textualAssetFullTextProjectionAlloc(
         try name_scratch.ensureTotalCapacityPrecise(name_alloc, name_body.len);
         break :blk try internal_keys.decodeBodyIntoList(&name_scratch, name_alloc, name_body);
     };
-    const enrichment = index_manager.getEnrichment(.asset, name) orelse return null;
-    // The lookup borrows its name only for the call; release spill storage
-    // before allocating the projected value.
-    name_scratch.clearAndFree(name_alloc);
-    if (assetContentTypeIsJson(enrichment.content_type)) return null;
-
-    const field = if (enrichment.source_field.len > 0) enrichment.source_field else "text";
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
-    try out.append(alloc, '{');
-    try appendJsonString(alloc, &out, field);
+    {
+        // Replay collects before taking the per-index apply guard. Keep
+        // borrowed catalog bytes pinned only through the field name.
+        if (catalog == .acquire) index_manager.catalog_mutex.lockShared();
+        defer if (catalog == .acquire) index_manager.catalog_mutex.unlockShared();
+        const enrichment = index_manager.getEnrichment(.asset, name) orelse return null;
+        name_scratch.clearAndFree(name_alloc);
+        if (assetContentTypeIsJson(enrichment.content_type)) return null;
+        const field = if (enrichment.source_field.len > 0) enrichment.source_field else "text";
+        try out.append(alloc, '{');
+        try appendJsonString(alloc, &out, field);
+    }
     try out.append(alloc, ':');
     try appendJsonString(alloc, &out, raw);
     try out.append(alloc, '}');
