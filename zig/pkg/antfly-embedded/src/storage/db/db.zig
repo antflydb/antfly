@@ -30801,6 +30801,9 @@ pub const DB = struct {
         }
         const selected_indexes = if (query_cut) |request| request.indexes else null;
         const native_image = query_cut != null or frozen_image != null;
+        // An explicit empty selection pins only primary data and the catalog.
+        // There is no derived watermark to drain or repair state to certify.
+        const primary_only_cut = selected_indexes != null and selected_indexes.?.len == 0;
         const seal_only = backup_seal_only or native_image;
         // Out-of-line payloads require their immutable physical authority even
         // for the embedded snapshot API; a primary-only KV copy is incomplete.
@@ -30944,7 +30947,7 @@ pub const DB = struct {
         while (true) {
             profile.next("maintenance_drain");
             const target_sequence = self.currentMaintenanceTargetSequence();
-            if (statement_fence == null) {
+            if (!primary_only_cut and statement_fence == null) {
                 self.runMaintenanceUntilWithEnrichmentCompletion(
                     target_sequence,
                     .{},
@@ -30956,10 +30959,10 @@ pub const DB = struct {
                     else => return err,
                 };
                 try self.flushAppliedSequencesForIdle();
-            } else {
+            } else if (!primary_only_cut) {
                 // Never drain a producer while the distributed cohort freezes
                 // replay. Admission must converge before capturing fences.
-                if (selected_indexes == null or selected_indexes.?.len != 0) if (self.enrichment_runtime) |runtime| try runtime.requireHealthyForQueryCapture(true);
+                if (self.enrichment_runtime) |runtime| try runtime.requireHealthyForQueryCapture(true);
                 const managed = try self.core.managedIndexes(self.alloc);
                 defer {
                     for (managed) |index| self.alloc.free(@constCast(index.name));
@@ -31012,7 +31015,7 @@ pub const DB = struct {
                 try self.lockApplyForPortableRuntime();
                 apply_held = true;
             }
-            if (self.currentMaintenanceTargetSequence() == target_sequence) {
+            if (primary_only_cut or self.currentMaintenanceTargetSequence() == target_sequence) {
                 capture_target_sequence = self.core.nextDerivedSequence();
                 break;
             }
@@ -31039,20 +31042,22 @@ pub const DB = struct {
         }
         try self.core.syncStore(true);
         try self.core.index_manager.syncSelected(true, selected_indexes);
-        if (self.loadIndexRepairState(self.alloc)) |repair_state_value| {
-            var repair_state = repair_state_value;
-            defer repair_state.deinit(self.alloc);
-            for (repair_state.entries.items) |entry| {
-                const intent = entry.intent;
-                if (!@import("cypher").dependencies.contains(selected_indexes, intent.index_name)) continue;
-                if (types.write_stall_trace.enabled()) std.log.info("antfly_stall_repair backup=blocked group={d} kind={s} trigger={s} class={s} phase={s} automation={s} replay={s} candidate={} revision={d}", .{
-                    intent.group_id, @tagName(intent.kind), @tagName(intent.trigger), @tagName(intent.work_class), @tagName(intent.phase), @tagName(intent.automation), @tagName(intent.source_replay_state), intent.candidate_relative_path != null, intent.revision,
-                });
-                return error.NativeBackupRepairStateNotQuiescent;
+        if (!primary_only_cut) {
+            if (self.loadIndexRepairState(self.alloc)) |repair_state_value| {
+                var repair_state = repair_state_value;
+                defer repair_state.deinit(self.alloc);
+                for (repair_state.entries.items) |entry| {
+                    const intent = entry.intent;
+                    if (!@import("cypher").dependencies.contains(selected_indexes, intent.index_name)) continue;
+                    if (types.write_stall_trace.enabled()) std.log.info("antfly_stall_repair backup=blocked group={d} kind={s} trigger={s} class={s} phase={s} automation={s} replay={s} candidate={} revision={d}", .{
+                        intent.group_id, @tagName(intent.kind), @tagName(intent.trigger), @tagName(intent.work_class), @tagName(intent.phase), @tagName(intent.automation), @tagName(intent.source_replay_state), intent.candidate_relative_path != null, intent.revision,
+                    });
+                    return error.NativeBackupRepairStateNotQuiescent;
+                }
+            } else |err| switch (err) {
+                error.FileNotFound, error.DurableIndexRepairStateUnavailable => {},
+                else => return err,
             }
-        } else |err| switch (err) {
-            error.FileNotFound, error.DurableIndexRepairStateUnavailable => {},
-            else => return err,
         }
 
         // Pin the primary MVCC/read-snapshot while the selected revision is
@@ -98734,6 +98739,76 @@ test "db text visibility native rank benchmark" {
         }
         std.debug.print("TEXT_VISIBILITY_BENCH docs=100000 query={s} warm_us={any}\n", .{ query.name, samples });
     }
+}
+
+test "db query capture pins published members independently of unrelated repair" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("query-members");
+    defer tmp.cleanup();
+    const pins = try std.fmt.allocPrint(alloc, "{s}.query-pins", .{tmp.path()});
+    defer alloc.free(pins);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, pins) catch {};
+    var db = try DB.open(alloc, tmp.path(), .{
+        .identity_namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 },
+        .start_optional_runtimes = false,
+        .start_optional_runtime_workers = false,
+        .start_index_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const cfg: types.IndexConfig = .{ .name = "text", .kind = .full_text, .config_json = "{}" };
+    try db.addIndex(cfg);
+    try db.batch(.{ .writes = &.{.{ .key = "parent", .value = "{\"body\":\"original\"}" }}, .sync_level = .full_index });
+    try db.addEnrichment(.{ .name = "chunks", .kind = .chunk, .field = "body", .chunk_size = 64 });
+    const first = try internal_keys.chunkArtifactKeyAlloc(alloc, "parent", "chunks", 0);
+    defer alloc.free(first);
+    const second = try internal_keys.chunkArtifactKeyAlloc(alloc, "parent", "chunks", 1);
+    defer alloc.free(second);
+    try db.core.store.putBatch(&.{ .{ .key = first, .value = "one" }, .{ .key = second, .value = "two" } }, &.{});
+    _ = try db.createGenerationRepairIntent(alloc, cfg, .projection_generation_invalid, 0, 0, null);
+    const id: [64]u8 = @splat('c');
+    var request: @import("native_query_cut_contract.zig").Request = .{
+        .id = &id,
+        .table_id = 7,
+        .expires_ms = @import("native_query_cut.zig").nowMs() + 300_000,
+        .create = true,
+    };
+    try std.testing.expectError(error.IndexRebuilding, db.captureQueryCut(request, .none));
+    request.indexes = &.{};
+    try db.captureQueryCut(request, .none);
+    request.create = false;
+    try db.core.store.putBatch(&.{.{ .key = second, .value = "changed" }}, &.{});
+    var retained = try db.openQueryCut(request, .none);
+    defer retained.close();
+    // The distributed coordinator first admits source IDs on this same
+    // retained owner before passing the bounded set to member navigation.
+    var parents = try retained.search(alloc, .{
+        .query = .match_all,
+        .filter_doc_ids = &.{ "parent", "missing" },
+        .filter_doc_ids_positive = true,
+        .limit = 2,
+    });
+    defer parents.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parents.hits.len);
+    try std.testing.expectEqualStrings("parent", parents.hits[0].id);
+    var query: types.SearchRequest = .{
+        .hierarchy_children = .{ .parent_id = "parent", .artifact_name = "chunks" },
+        .order_by = &.{ .{ .field = "_hierarchy.position" }, .{ .field = "_id" } },
+        .return_mode = .member,
+        .include_stored = true,
+        .fields = &.{"text"},
+        .limit = 1,
+    };
+    var page = try retained.search(alloc, query);
+    defer page.deinit();
+    try std.testing.expectEqual(@as(usize, 1), page.hits.len);
+    query.hierarchy_parent_admitted = true;
+    query.search_after = page.hits[0].sort_values;
+    var next = try retained.search(alloc, query);
+    defer next.deinit();
+    try std.testing.expectEqual(@as(usize, 1), next.hits.len);
+    try std.testing.expect(std.mem.indexOf(u8, next.hits[0].stored_data.?, "two") != null);
+    try std.testing.expect(try db.hasPendingIndexRepairIntents(alloc));
 }
 
 test "db query capture retains settled terminal repair debt without acknowledging visibility" {

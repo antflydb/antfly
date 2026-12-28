@@ -425,6 +425,19 @@ combined view for compatibility and may show multiple versions of a page.
 Restart on `hierarchy_cursor_stale`. To keep separate requests on one generation
 during a cutover, pin a physical target and producer together.
 
+For ordered artifact members, the first page pins the primary data and
+catalog that contain the published member keys and payloads. Source admission
+and subsequent pages use the same retained generation. A plain member read
+can proceed while unrelated indexes rebuild or have outstanding repairs.
+It does not advance producer checkpoints or certify extraction coverage.
+
+A retained member cursor binds this selection to its physical ranges.
+Requests with filters, row restrictions or literal index hints keep the
+full index snapshot. Restart pagination if the required selection changes
+or a coordinator cannot resume the cursor. Older full snapshots retain
+their original selection. Ranked searches and backups keep their usual
+readiness checks.
+
 An alias switches one index. Independent grep bindings, embedding indexes,
 materialized graphs and external caches have their own publication boundaries.
 Validate and switch each separately. Keep graph reconciliation serialized.
