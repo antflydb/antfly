@@ -58414,10 +58414,21 @@ fn filterPresentSearchHitsMany(
     errdefer alloc.free(keep);
     if (hits.len == 0) return keep;
 
-    var arena = std.heap.ArenaAllocator.init(alloc);
+    const transient = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    var arena = std.heap.ArenaAllocator.init(transient);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const ProbeKey = struct { key: []const u8, hit_index: usize };
+    const ProbeKey = struct {
+        key: []const u8,
+        hit_index: usize,
+
+        fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
+            return std.mem.order(u8, lhs.key, rhs.key) == .lt;
+        }
+    };
+    // A live probe can guarantee one atomic batch, but multiple calls can
+    // see different commits. Chunks also need a generation head lookup.
+    var pin = hits.len > batch_limit;
     const pending = try scratch.alloc(ProbeKey, hits.len);
     // Probe each member's own row. Ancestor hydration may belong to another
     // range; an absent local source/unit is not proof this member is missing.
@@ -58432,46 +58443,52 @@ fn filterPresentSearchHitsMany(
             try artifact_ids.internalKeyForArtifactRefAlloc(scratch, artifact_ref)
         else
             try encodeStoreLookupKeyAlloc(self, scratch, hit.id);
+        if (!pin and internal_keys.isChunkArtifactRecordKey(key)) pin = true;
         pending[i] = .{ .key = key, .hit_index = i };
     }
-    std.mem.sort(ProbeKey, pending, {}, struct {
-        fn lessThan(_: void, a: ProbeKey, b: ProbeKey) bool {
-            return std.mem.order(u8, a.key, b.key) == .lt;
-        }
-    }.lessThan);
     try control.check();
-    const keys = try scratch.alloc([]const u8, pending.len);
-    const batch_size = if (stop != null) @min(batch_limit, keys.len) else keys.len;
+    const ordinary = pending.len;
+    std.mem.sort(ProbeKey, pending, {}, ProbeKey.lessThan);
+    try control.check();
+    var txn = if (pin) try self.core.store.beginReadTxn() else try self.core.store.beginAtomicBatchRead();
+    defer txn.abort();
+    // One sorted inventory, with at most one window of borrowed blocks,
+    // generation lookups and key/value slots. Plain point batches retain
+    // the fast path without cloning the mutable memtable.
+    const batch_size = @min(batch_limit, ordinary);
+    const keys = try scratch.alloc([]const u8, batch_size);
     const values = try scratch.alloc(?[]const u8, batch_size);
-    for (pending, 0..) |item, i| keys[i] = item.key;
-    var txn: ?docstore_mod.DocStore.Txn = null;
-    defer if (txn) |*active| active.abort();
-    // Presence only needs the primary reference, not its decoded vector.
-    var members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc);
-    defer members.deinit();
+    var scope: ?@import("../backend_erased.zig").ReadScope = if (pin) try txn.openReadScope(transient) else null;
+    defer if (scope) |*window| window.close();
     var start: usize = 0;
-    while (start < keys.len) {
+    while (start < ordinary) {
         try control.check();
-        if (txn == null) txn = try self.core.store.beginProbeTxn();
-        const active = &txn.?;
-        const end = start + @min(batch_size, keys.len - start);
-        const batch_keys = keys[start..end];
-        const batch_values = values[0 .. end - start];
-        try active.getManySortedPhysical(batch_keys, batch_values);
+        const end = start + @min(batch_size, ordinary - start);
+        const items = pending[start..end];
+        const batch_keys = keys[0..items.len];
+        const batch_values = values[0..items.len];
+        for (items, batch_keys) |item, *key| key.* = item.key;
+        if (scope) |*window| {
+            try window.getManySorted(batch_keys, batch_values);
+        } else try txn.getManySortedPhysical(batch_keys, batch_values);
         if (builtin.is_test) if (test_presence_probe_hook) |hook| hook(.read);
         try control.check();
-        for (batch_keys, batch_values, pending[start..end]) |key, value, item| {
-            keep[item.hit_index] = (try members.override(active, key, value)) != null;
+        if (scope) |*window| {
+            var members = @import("artifact_chunk_generation.zig").MemberReader.init(transient);
+            defer members.deinit();
+            for (items, batch_values) |item, value| {
+                keep[item.hit_index] = (try members.override(window, item.key, value)) != null;
+            }
+            if (end < ordinary) window.reset() catch |err| {
+                if (err != error.ReadScopeResetUnsupported) return err;
+                const next = try txn.openReadScope(transient);
+                window.close();
+                window.* = next;
+            };
+        } else {
+            for (items, batch_values) |item, value| keep[item.hit_index] = value != null;
         }
         start = end;
-        if (start < keys.len and !(try active.releasePhysicalProbeResults())) {
-            // Backends without independent result lifetimes must close the
-            // probe before continuing. Refresh generation metadata as well.
-            active.abort();
-            txn = null;
-            members.deinit();
-            members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc);
-        }
         if (builtin.is_test) if (test_presence_probe_hook) |hook| hook(.finished);
     }
     return keep;
@@ -99281,6 +99298,60 @@ test "db query drops full text hits whose stored document row was deleted direct
     try std.testing.expectEqual(@as(u32, 1), all_result.total_hits);
     try std.testing.expectEqual(@as(usize, 1), all_result.hits.len);
     try std.testing.expectEqualStrings("doc:b", all_result.hits[0].id);
+}
+
+test "db text totals require presence probes to release each window without changing snapshots" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("db");
+    defer dir.cleanup();
+    const path = dir.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(a, std.mem.span(path), .{ .start_index_workers = false });
+    defer db.close();
+
+    const Between = struct {
+        threadlocal var owner: *DB = undefined;
+        threadlocal var key: []const u8 = undefined;
+        threadlocal var windows: usize = 0;
+        threadlocal var failure: ?anyerror = null;
+
+        fn observe(phase: PresenceProbeTestPhase) void {
+            if (phase != .finished) return;
+            windows += 1;
+            if (windows == 1) owner.core.store.delete(key) catch |err| {
+                failure = err;
+            };
+        }
+    };
+    // The first candidate sorts into the last batch. Deleting its row
+    // after the first batch must not change the answer for this query.
+    const last = try internal_keys.documentKeyAlloc(a, "z");
+    defer a.free(last);
+    Between.owner = &db;
+    Between.key = last;
+    const hits = try a.alloc(types.SearchHit, 769);
+    defer a.free(hits);
+    hits[0] = .{ .id = @constCast("z") };
+    var ids: [768][8]u8 = undefined;
+    for (hits[1..], &ids, 0..) |*hit, *buf, i| hit.* = .{ .id = try std.fmt.bufPrint(buf, "a-{d}", .{i}) };
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    for ([_]?*const std.atomic.Value(bool){ null, &stop }) |signal| {
+        try db.core.store.put(last, "{}");
+        Between.windows = 0;
+        Between.failure = null;
+        test_presence_probe_hook = Between.observe;
+        defer test_presence_probe_hook = null;
+        const kept = try filterPresentSearchHitsMany(&db, a, hits, null, signal);
+        defer a.free(kept);
+        if (Between.failure) |err| return err;
+        try std.testing.expectEqual(4, Between.windows);
+        try std.testing.expect(kept[0]);
+        try std.testing.expect(std.mem.allEqual(bool, kept[1..], false));
+        const current = try filterPresentSearchHitsMany(&db, a, hits[0..1], null, signal);
+        defer a.free(current);
+        try std.testing.expect(!current[0]);
+    }
 }
 
 test "db text totals require presence proof beyond the requested page" {

@@ -1124,7 +1124,7 @@ pub const Detail = enum(c_int) {
     read_request_timeout = 1240,
     read_execution_timeout = 1241,
     read_model_load_timeout = 1242,
-    enrichment_in_use = 1331,
+    enrichment_in_use = 1338,
 };
 
 pub const Status = extern struct {
@@ -3887,7 +3887,7 @@ test "positional IO errors preserve identity without becoming retryable pressure
 test "a producer in use remains a definite conflict across runtime callbacks" {
     const result = statusFromError(error.EnrichmentInUse);
     try std.testing.expectEqual(@backingInt(Code.conflict), result.code);
-    try std.testing.expectEqual(@as(c_int, 1331), result.detail);
+    try std.testing.expectEqual(@as(c_int, 1338), result.detail);
     try std.testing.expectEqual(error.EnrichmentInUse, errorFromStatus(result));
     try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{
         .code = @backingInt(Code.retryable),
