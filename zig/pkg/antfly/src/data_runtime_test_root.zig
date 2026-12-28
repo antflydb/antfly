@@ -3181,6 +3181,8 @@ const QuePaxaWorkHandoff = struct {
         router: replicas.Router,
         isolated: std.atomic.Value(u64) = .init(0),
         hold_snapshot: std.atomic.Value(bool) = .init(false),
+        measure_probes: std.atomic.Value(bool) = .init(false),
+        read_probes: std.atomic.Value(u32) = .init(0),
         snapshot_key: [32]u8 = undefined,
         snapshot_entered: std.atomic.Value(bool) = .init(false),
         release_snapshot: std.Io.Event = .unset,
@@ -3194,10 +3196,13 @@ const QuePaxaWorkHandoff = struct {
                 const route = try @import("quepaxa").wire.routeHint(req.body);
                 const isolated = self.network.isolated.load(.acquire);
                 if (self.node == isolated or route.node == isolated) return error.ConnectionRefused;
-                if (self.network.hold_snapshot.load(.acquire)) {
+                const hold = self.network.hold_snapshot.load(.acquire);
+                const measure = self.network.measure_probes.load(.acquire);
+                if (hold or measure) {
                     const Wire = @import("quepaxa").wire.Protocol(3);
                     const frame = try Wire.decode(&self.network.snapshot_key, 1 << 20, req.body);
-                    if (frame.message == .voter_snapshot_chunk) {
+                    if (measure and frame.message == .read_probe) _ = self.network.read_probes.fetchAdd(1, .monotonic);
+                    if (hold and frame.message == .voter_snapshot_chunk) {
                         self.network.snapshot_entered.store(true, .release);
                         try self.network.release_snapshot.wait(self.network.router.io);
                     }
@@ -6348,7 +6353,23 @@ const QuePaxaWorkHandoff = struct {
             const next_second = (last_ns / std.time.ns_per_s + 1) * std.time.ns_per_s;
             try server.closeStatementRangeForTest(binding.table_id, binding.table, group, last_ns);
             try std.testing.expectEqual(closed + 2, try voters[1].replica.appliedIndex());
-            for (0..2) |_| try server.closeStatementRangeForTest(binding.table_id, binding.table, group, next_second);
+            {
+                // With a single reachable remote voter, count exactly one
+                // successful read probe per visit. The first visit chooses
+                // a close and the already-covered repeat chooses nothing.
+                const voter = &voters[1];
+                const options = voter.replicaOptions(voter.layout.root_dir, group, 1, null, catalog_fixture.splitAuthority(), null);
+                network.snapshot_key = voter.replica.log.config.peerKey(options.peer.key);
+                const was_isolated = network.isolated.swap(members[0].node_id, .acq_rel);
+                defer network.isolated.store(was_isolated, .release);
+                network.measure_probes.store(true, .release);
+                defer network.measure_probes.store(false, .release);
+                for (1..3) |count| {
+                    try server.closeStatementRangeForTest(binding.table_id, binding.table, group, next_second);
+                    try std.testing.expectEqual(@as(u32, @intCast(count)), network.read_probes.load(.acquire));
+                    try std.testing.expectEqual(closed + 3, try voter.replica.appliedIndex());
+                }
+            }
             const idle = try successor.observeStatement(request);
             try std.testing.expectEqual(closed + 3, idle.proof.applied_index);
             try std.testing.expectEqual(local.storage_statement_read_fence.timeline.Time.tick(next_second), idle.observed.progress.progress.closed);

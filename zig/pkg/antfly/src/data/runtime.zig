@@ -13657,16 +13657,22 @@ pub const DataServer = struct {
                 .deadline_ns = platform_time.monotonicNs() +| (deadline -| self.dataRaftMonotonicNs()),
                 .cancellation = .fromAtomic(&self.background_jobs_shutdown),
             };
-            const cut = host.observeStatement(read) catch |err| return recovery.beforeMountedProposal(err);
-            self.statement_closes.observeProgress(table, cut.observed.progress.progress);
-            // Skip a participant that already closed through the decision.
-            // Only this owner's durable progress can establish coverage.
-            if (try goal.through(cut.observed.progress.progress) == null) {
+            const Sample = struct {
+                server: *DataServer,
+                name: []const u8,
+                timing: *StatementStats.CloseVisit,
+
+                fn observed(ptr: *anyopaque, progress: @import("quepaxa_table.zig").TableHost.CloseObserver.Progress) void {
+                    const sample: *@This() = @ptrCast(@alignCast(ptr));
+                    sample.server.statement_closes.observeProgress(sample.name, progress);
+                    sample.timing.enter(.append, sample.server.dataRaftMonotonicNs());
+                }
+            };
+            var sample = Sample{ .server = self, .name = table, .timing = &visit };
+            if (try host.tryCloseStatement(read, goal, .{ .ptr = &sample, .sampled = Sample.observed }) == null) {
                 self.statement_stats.add(.close_suppressed, 1);
                 return;
             }
-            visit.enter(.append, self.dataRaftMonotonicNs());
-            _ = try host.submitStatement(read, cut, .{ .close = goal });
             self.statement_stats.acceptedClose(goal.decision != null);
             visit.enter(.release, self.dataRaftMonotonicNs());
             return;

@@ -661,6 +661,29 @@ pub const TableHost = struct {
         close: @import("statement_close.zig").CloseSchedule.Target,
     };
 
+    pub const CloseObserver = struct {
+        pub const Progress = local.storage_db_apply_receipts.visibility.Progress;
+        ptr: *anyopaque,
+        sampled: *const fn (*anyopaque, Progress) void,
+    };
+
+    const Submission = union(enum) {
+        prepared: *const StatementCut,
+        scheduled: struct { generation: u64, observer: CloseObserver },
+    };
+
+    /// No external vote or decision depends on an earlier observation
+    /// for an idle close. Sample once under this mount and submit against
+    /// exactly that prefix. Null means the captured range already covers
+    /// the target or has been sealed.
+    pub fn tryCloseStatement(self: *TableHost, read: StatementRead, goal: @import("statement_close.zig").CloseSchedule.Target, observer: CloseObserver) !?u64 {
+        if (read.participant != null or read.delivery_target != null) return error.InvalidTimelineVote;
+        const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        const submit = entry.work.submit_statement orelse return error.ReadUnavailable;
+        return submit(entry.work.ptr, self.alloc, &read, .{ .scheduled = .{ .generation = entry.generation, .observer = observer } }, .{ .close = goal });
+    }
+
     // The caller has sampled peer votes against expected. No command can
     // inherit votes from another mount or be re-encoded on a later slot.
     pub fn submitStatement(self: *TableHost, read: StatementRead, expected: StatementCut, action: StatementAction) !u64 {
@@ -669,7 +692,7 @@ pub const TableHost = struct {
         const proof = expected.proof.quepaxa orelse return error.InvalidTimelineOwner;
         if (entry.generation != proof.mount_generation) return error.SqlRelationOwnerChanged;
         const submit = entry.work.submit_statement orelse return error.ReadUnavailable;
-        return submit(entry.work.ptr, self.alloc, &read, &expected, action);
+        return (try submit(entry.work.ptr, self.alloc, &read, .{ .prepared = &expected }, action)) orelse return error.ReadUnavailable;
     }
 
     pub fn observeStatement(self: *TableHost, read: StatementRead) !StatementCut {
@@ -792,7 +815,7 @@ pub const TableHost = struct {
         install_baseline: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut, Activation.Intent, [32]u8) anyerror!StatementCut = null,
         ensure_baseline_protocol: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut, ?StatementDrain) anyerror!BaselineCut = null,
         observe_baseline: ?*const fn (*anyopaque, *const StatementRead, BaselineRequest) anyerror!BaselineCut = null,
-        submit_statement: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, *const StatementCut, StatementAction) anyerror!u64 = null,
+        submit_statement: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, Submission, StatementAction) anyerror!?u64 = null,
         observe_statement: ?*const fn (*anyopaque, *const StatementRead) anyerror!StatementCut = null,
         ptr: *anyopaque,
         context_owner: *const std.atomic.Value(bool),
@@ -2288,17 +2311,30 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return self.chooseStatement(alloc, read, null, target, quorum, prefix, random.int(u64), bytes, random);
         }
 
-        fn submitMountedStatement(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, expected: *const TableHost.StatementCut, action: TableHost.StatementAction) !u64 {
+        fn submitMountedStatement(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, submission: TableHost.Submission, action: TableHost.StatementAction) !?u64 {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             const group = read.fence.route.group_id;
             const quorum = try self.statementWait(read);
             var prefix: Peer.AppliedPrefix = undefined;
-            const current = captureMountedStatement(ptr, read, &prefix) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
-            try requireSameStatementPrefix(current, expected);
+            var current = captureMountedStatement(ptr, read, &prefix) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
+            const expected: *const TableHost.StatementCut = switch (submission) {
+                .prepared => |prior| blk: {
+                    try requireSameStatementPrefix(current, prior);
+                    break :blk prior;
+                },
+                .scheduled => |visit| blk: {
+                    if (action != .close or read.participant != null) return error.InvalidTimelineVote;
+                    current.proof.quepaxa.?.mount_generation = visit.generation;
+                    const progress = current.observed.progress.progress;
+                    visit.observer.sampled(visit.observer.ptr, progress);
+                    if (try action.close.through(progress) == null) return null;
+                    break :blk &current;
+                },
+            };
             const proposal = try self.mountedProposal(alloc, read, prefix, protocol.mounted_baseline_batch_floor);
             const target = proposal.target;
-            if (action == .source) return self.submitSourceStep(alloc, read, quorum, prefix, target, expected, action.source);
+            if (action == .source) return try self.submitSourceStep(alloc, read, quorum, prefix, target, expected, action.source);
             const active = proposal.active;
             const commands = @import("statement_entry.zig");
             const admission = @import("statement_close.zig");
@@ -2350,7 +2386,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             const id = if (identity) |request| request.key.id() else random.int(u128) | 1;
-            return self.chooseStatement(alloc, read, if (action == .mutation) &action.mutation.rows else null, target, quorum, prefix, id, bytes, random);
+            return try self.chooseStatement(alloc, read, if (action == .mutation) &action.mutation.rows else null, target, quorum, prefix, id, bytes, random);
         }
 
         fn chooseStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, quorum: ConsensusWait, prefix: Peer.AppliedPrefix, id: anytype, bytes: []const u8, random: std.Random) !u64 {
