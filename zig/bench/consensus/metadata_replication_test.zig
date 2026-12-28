@@ -1515,6 +1515,86 @@ fn waitForReaders(io: std.Io, registered: *const std.atomic.Value(u64), target: 
     }
 }
 
+test "QuePaxa HTTP root enrollment distinguishes missing probes from an older voter before submission" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const adapter = antfly.metadata.quepaxa_catalog_http;
+    const proofs = antfly.metadata.consensus_proof_fixture;
+    const version = antfly.metadata.topology_protocol.sql_binding_pq_version;
+    const group = 41;
+    const incarnation: antfly.metadata.MetadataClusterIncarnation = @splat('4');
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, incarnation);
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/catalog", .{cluster.dir.sub_path});
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    const peer = &cluster.peers[0];
+    var mounted = try catalog.Group(fixture.Group).open(peer, &store, .enroll);
+    try mounted.activate();
+
+    const Http = antfly.raft.transport.http_common;
+    const Probe = struct {
+        inner: Http.RequestExecutor,
+        key: [32]u8,
+        refuse: bool = false,
+
+        fn exchange(ptr: *anyopaque, alloc: std.mem.Allocator, req: Http.HttpRequest) !Http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const frame = try fixture.Log.PeerProtocol.decode(&self.key, 1 << 20, req.body);
+            if (frame.message == .decoder_probe) {
+                if (self.refuse) return error.ConnectionRefused;
+                return .{ .status = 503 };
+            }
+            return self.inner.execute(alloc, req);
+        }
+
+        fn decoder(voter: *fixture.Group, value: u16) void {
+            voter.mutex.lockUncancelable(voter.io);
+            defer voter.mutex.unlock(voter.io);
+            voter.config.decoder_version = value;
+        }
+    };
+    for (&cluster.peers) |*voter| Probe.decoder(voter, version);
+    Probe.decoder(&cluster.peers[2], version - 1);
+    const seed: [32]u8 = @splat(42);
+    const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const proof = try proofs.enrollment(tmp, incarnation, 4, 4, .{ .seed = seed, .root_incarnation = 1, .public_key = key.public_key.toBytes() }, true);
+    const Call = adapter.TestDriver.catalogCall;
+    const enroll: Call = .{ .store_root_enroll = try std.json.parseFromSliceLeaky(@FieldType(Call, "store_root_enroll"), tmp, proof, .{}) };
+    const source = adapter.adminSource(&mounted);
+    const call = source.vtable.system_catalog.?;
+    var submitted = false;
+    const admin: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .sql_completion_submission = &submitted };
+    const before = try mounted.readCut();
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, admin, enroll));
+    try std.testing.expect(!submitted);
+    Probe.decoder(&cluster.peers[2], version);
+
+    // Keep normal reads healthy. Lose only fresh decoder probes, through
+    // every bounded admission attempt, then let all voters answer again.
+    {
+        var fault: Probe = .{ .inner = peer.transport, .key = peer.log.config.peerKey(peer.config.key) };
+        peer.transport = .{ .ptr = &fault, .vtable = &.{ .execute = Probe.exchange } };
+        defer peer.transport = fault.inner;
+        for ([_]bool{ false, true }) |refuse| {
+            fault.refuse = refuse;
+            try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(version));
+            try std.testing.expectError(error.MetadataMutationNotApplied, call(source.ptr, tmp, admin, enroll));
+            try std.testing.expect(!submitted);
+        }
+    }
+    try std.testing.expectEqualDeep(before, try mounted.readCut());
+    try std.testing.expectEqual(null, try store.topologyActivation(group));
+    const activation = mounted.topologyActivation(version);
+    const bytes = try std.json.Stringify.valueAlloc(tmp, activation, .{});
+    _ = try mounted.waitForApplied(try mounted.proposeAfter(before, 1, .{ .activate_topology_protocol = bytes }));
+    try std.testing.expectEqualDeep(activation, (try store.topologyActivation(group)).?);
+}
+
 test "QuePaxa HTTP restore audience activation requires every catalog voter" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;

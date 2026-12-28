@@ -1379,7 +1379,14 @@ pub fn Group(comptime Peer: type) type {
                 if (activation.version > table_topology_version) {
                     const decoder = catalogDecoderVersion(activation.version) orelse return error.ApplicationDecoderUnavailable;
                     if (prefix == null or !std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
-                    try self.peer.requireDecoderVersion(decoder);
+                    if (std.mem.indexOfScalar(u16, &ProofPolicy.enrollment_versions, activation.version) != null) {
+                        // No proposal has been encoded or dispatched. A failed
+                        // probe must reacquire a cut, never lower the proof floor.
+                        self.peer.requireProofDecoderVersion(decoder) catch |err| switch (err) {
+                            error.DecoderProbeUnavailable => return error.MetadataMutationNotApplied,
+                            else => return err,
+                        };
+                    } else try self.peer.requireDecoderVersion(decoder);
                 }
             }
             if (try preparedCatalogDecoder(self.peer.alloc, command)) |decoder| {

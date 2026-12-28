@@ -754,17 +754,29 @@ pub fn Peer(comptime Log: type) type {
                 defer if (resolved) |uri| self.alloc.free(uri);
                 const uri = resolved orelse self.config.endpoints[voter];
                 if (uri.len == 0) return error.UnknownPeer;
-                break :remote try self.send(.{
+                break :remote self.send(.{
                     .method = .POST,
                     .uri = uri,
                     .body = bytes,
                     .content_type = "application/octet-stream",
                     .max_response_bytes = self.config.max_frame_bytes,
                     .timeout_ms = self.config.request_timeout_ms,
-                });
+                }) catch |err| {
+                    // Only transport failures count here. A response that
+                    // fails frame or identity validation stays rejected.
+                    if (message == .decoder_probe and @import("httpx").isRetryableTransportError(err))
+                        return error.DecoderProbeUnavailable;
+                    return err;
+                };
             };
             errdefer response.deinit(self.alloc);
             if (response.status == 413) return error.FrameTooLarge;
+            // A mounted voter can be recovering or retiring. A temporary
+            // HTTP failure carries no evidence about its decoder version.
+            if (message == .decoder_probe) switch (response.status) {
+                408, 429, 502, 503, 504 => return error.DecoderProbeUnavailable,
+                else => {},
+            };
             if (response.status != 200) return error.PeerRequestFailed;
             const reply = try Wire.decode(&key, self.config.max_frame_bytes, response.body);
             try Wire.verifyResponse(frame, try Wire.tag(bytes), reply);
@@ -1711,17 +1723,21 @@ pub fn Peer(comptime Log: type) type {
             return self.probe(voter, nonce, 0);
         }
 
-        const ProbePurpose = enum { capability, maintenance };
+        const ProbePurpose = enum { capability, proof_activation, maintenance };
 
         fn decoderReady(self: *Self, voter: usize, required: u16, purpose: ProbePurpose) !bool {
             var nonce: [32]u8 = undefined;
             try self.io.randomSecure(&nonce);
             const message: Wire.Message = switch (purpose) {
-                .capability => .{ .decoder_probe = nonce },
+                .capability, .proof_activation => .{ .decoder_probe = nonce },
                 .maintenance => .{ .maintenance_probe = nonce },
             };
             var got = self.call(voter, try self.log.slot(1), message) catch |err| switch (err) {
                 error.Canceled, error.OutOfMemory => return err,
+                error.DecoderProbeUnavailable, error.RecoveryRequired => {
+                    if (purpose == .proof_activation) return error.DecoderProbeUnavailable;
+                    return false;
+                },
                 else => return false,
             };
             defer got.response.deinit(self.alloc);
@@ -1751,9 +1767,19 @@ pub fn Peer(comptime Log: type) type {
         /// Callers still have to commit the activation in this configuration.
         /// An older binary, an unavailable member or a sealed log fails closed.
         pub fn requireDecoderVersion(self: *Self, required: u16) !void {
+            return self.requireEveryDecoder(required, .capability);
+        }
+
+        /// Enrollment can negotiate an older proof floor only when the
+        /// membership rejects the decoder. Preserve missing probe evidence.
+        pub fn requireProofDecoderVersion(self: *Self, required: u16) !void {
+            return self.requireEveryDecoder(required, .proof_activation);
+        }
+
+        fn requireEveryDecoder(self: *Self, required: u16, purpose: ProbePurpose) !void {
             if (required == 0 or self.config.decoder_version < required) return error.ApplicationDecoderUnavailable;
             for (0..n) |voter| {
-                if (!try self.decoderReady(voter, required, .capability)) return error.ApplicationDecoderUnavailable;
+                if (!try self.decoderReady(voter, required, purpose)) return error.ApplicationDecoderUnavailable;
             }
         }
 
