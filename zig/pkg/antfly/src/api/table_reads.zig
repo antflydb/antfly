@@ -6897,8 +6897,9 @@ pub const ProvisionedTableReadSource = struct {
         const ranked = try statementWindow(statementProjectionInput(req));
         const runtime = self.managedReadRuntimeConfig().forTable(table);
         const relation: ?StatementRelations = if (statementRelations(req)) .{ .original = req, .runtime = runtime } else null;
+        const before_execution_ns = (self.monotonicNs() -| start_ns) +| req.telemetry_preparation.elapsed();
         var telemetry = query_contract.operation_trace.Span.begin(.ranked_execution);
-        var stats = query_contract.operation_trace.Execution{ .statement_id = if (pins.telemetry_statement_id != 0) pins.telemetry_statement_id else start_ns, .admission = pins.admission, .shards = groups.len, .preparation = req.telemetry_preparation, .before_execution_ns = (self.monotonicNs() -| start_ns) +| req.telemetry_preparation.elapsed() };
+        var stats = query_contract.operation_trace.Execution{ .statement_id = if (pins.telemetry_statement_id != 0) pins.telemetry_statement_id else start_ns, .admission = pins.admission, .shards = groups.len, .preparation = req.telemetry_preparation, .before_execution_ns = before_execution_ns };
         defer telemetry.finish(stats);
 
         var merged = executeRankedStatement(.{ .id = start_ns, .stats = &stats }, self.io_impl, alloc, groups, ranked, pins, &meta, if (relation != null) aggregationFullResultBudget() else std.math.maxInt(u32), relation) catch |failure| {
@@ -13000,6 +13001,8 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
     // order, including payloads refused by an earlier-finishing worker.
     for (slots) |slot| if (!transfer.acceptBytes(slot.attempted_bytes)) return error.StatementTransferLimit;
     for (slots) |slot| if (slot.failure) |err| return err;
+    const fold_start = if (statement_id.stats != null) platform_time.monotonicNs() else 0;
+    defer if (statement_id.stats) |stats| stats.observeMerge(platform_time.monotonicNs() -| fold_start, 0);
     if (input != null) for (payloads) |bytes| try checkPinnedTemporalPayload(a, bytes);
     return payloads;
 }
@@ -13017,6 +13020,8 @@ fn pinnedExactHistograms(statement_id: StatementTrace, a: std.mem.Allocator, req
     if (transfer.remaining_bytes == 0) return error.StatementTransferLimit;
     const body = try std.json.Stringify.valueAlloc(a, .{ .exact_histograms = req.aggregations_json }, .{});
     const data = try pinnedTemporalPayloads(statement_id, a, req, readers, selection, transfer, body, io_impl);
+    const fold_start = if (statement_id.stats != null) platform_time.monotonicNs() else 0;
+    defer if (statement_id.stats) |stats| stats.observeMerge(platform_time.monotonicNs() -| fold_start, 0);
     const parts = try a.alloc(PinnedHistogram, data.len);
     var last: []const u8 = "";
     for (parts, data) |*part, bytes| {
@@ -13130,7 +13135,7 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     // Measure reduction only after the corresponding worker wave.
     const fold_start = if (statement_id.stats != null) platform_time.monotonicNs() else 0;
     defer if (statement_id.stats) |stats| {
-        stats.merge_ns +|= platform_time.monotonicNs() -| fold_start;
+        stats.observeMerge(platform_time.monotonicNs() -| fold_start, 0);
     };
     for (payloads, 0..) |data, i| {
         try checkQueryDeadline(req);
@@ -13307,7 +13312,7 @@ fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     const fold_start = if (statement_id.stats != null) platform_time.monotonicNs() else 0;
     var local_scan_ns: u64 = 0;
     defer if (statement_id.stats) |stats| {
-        stats.merge_ns +|= (platform_time.monotonicNs() -| fold_start) -| local_scan_ns;
+        stats.observeMerge(platform_time.monotonicNs() -| fold_start, local_scan_ns);
     };
     for (readers, ids, 0..) |*entry, id, i| {
         try checkQueryDeadline(req);
@@ -13601,14 +13606,16 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
     // requests have already proved the exact domain on every owner.
     var domain_rows: std.ArrayListUnmanaged(db_mod.types.SearchHit) = .empty;
     defer domain_rows.deinit(alloc);
-    const merge_start = if (statement_id.stats != null) platform_time.monotonicNs() else 0;
-    var merged = if (fuse_lists)
-        try statement_fusion.mergeCaptured(alloc, req, results, if (aggregate) &domain_rows else null, if (relation) |r| r.original.captured_relations else &.{})
-    else if (numeric and (req.count_only or req.limit == 0))
-        db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = @intCast(total) }
-    else
-        try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, if (full_rows) 0 else req.offset, if (full_rows) @intCast(@max(1, total)) else req.limit, null);
-    if (statement_id.stats) |stats| stats.merge_ns = platform_time.monotonicNs() -| merge_start;
+    var merged = merging: {
+        const merge_start = if (statement_id.stats != null) platform_time.monotonicNs() else 0;
+        defer if (statement_id.stats) |stats| stats.observeMerge(platform_time.monotonicNs() -| merge_start, 0);
+        break :merging if (fuse_lists)
+            try statement_fusion.mergeCaptured(alloc, req, results, if (aggregate) &domain_rows else null, if (relation) |r| r.original.captured_relations else &.{})
+        else if (numeric and (req.count_only or req.limit == 0))
+            db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = @intCast(total) }
+        else
+            try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, if (full_rows) 0 else req.offset, if (full_rows) @intCast(@max(1, total)) else req.limit, null);
+    };
     errdefer merged.deinit();
     if (routed_pins or (aggregate and (fuse_lists or relation != null))) {
         if (aggregate) {

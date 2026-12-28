@@ -358,14 +358,15 @@ def workload_slow_operations(
 
 
 def test_scan_projection_counts_cover_logged_interval_not_just_slowest(tmp_path):
-    def entry(wall, reused=7, saturated=1):
+    def entry(wall, reused=7, saturated=1, pages=2, cause=None):
         event = dict(
             event="slow_operation",
             operation="temporal_scan",
             wall_ns=wall,
+            cause=cause,
             rows_scanned=10,
             scan=dict(
-                pages=2,
+                pages=pages,
                 projection_reused_rows=reused,
                 projection_saturated_pages=saturated,
             ),
@@ -374,7 +375,15 @@ def test_scan_projection_counts_cover_logged_interval_not_just_slowest(tmp_path)
 
     before = entry(200)
     measured = b"".join(
-        [entry(100), entry(2, 0, 2), entry(5, True), entry(6, 11), entry(7, 0, 3)]
+        [
+            entry(100),
+            entry(2, 0, 2),
+            entry(5, True),
+            entry(6, 11),
+            entry(7, 0, 3),
+            entry(8, pages=11),
+            entry(9, cause="Cancelled"),
+        ]
     )
     path = tmp_path / "data.log"
     path.write_bytes(before + measured + entry(300))
@@ -384,7 +393,13 @@ def test_scan_projection_counts_cover_logged_interval_not_just_slowest(tmp_path)
     )
     assert slow["temporal_scan"]["wall_ns"] == 100
     assert totals == dict(
-        events=5, complete=2, rows=20, pages=4, reused_rows=7, saturated_pages=3
+        events=7,
+        failed=1,
+        complete=2,
+        rows=20,
+        pages=4,
+        reused_rows=7,
+        saturated_pages=3,
     )
 
 

@@ -1879,7 +1879,9 @@ def slow_operation_summary(stream, *, pair_commit=False, projection_samples=None
             # window. These describe logged work, not all server activity.
             projection_samples["events"] += 1
             scan = event.get("scan")
-            if isinstance(scan, dict):
+            if event.get("cause") is not None:
+                projection_samples["failed"] += 1
+            elif isinstance(scan, dict):
                 values = {
                     "pages": scan.get("pages"),
                     "rows": sample.get("rows_scanned"),
@@ -1889,7 +1891,7 @@ def slow_operation_summary(stream, *, pair_commit=False, projection_samples=None
                 if (
                     all(type(n) is int and 0 <= n < 2**64 for n in values.values())
                     and values["reused_rows"] <= values["rows"]
-                    and values["saturated_pages"] <= values["pages"]
+                    and values["saturated_pages"] <= values["pages"] <= values["rows"]
                 ):
                     projection_samples["complete"] += 1
                     projection_samples.update(values)
@@ -2108,6 +2110,62 @@ def test_queued_worker_dominates_shorter_inclusive_operation():
     }
 
 
+def observed_fields(fields):
+    # Compact records omit null optional clocks. An observed zero is distinct.
+    return {key: value for key, value in fields.items() if value is not None}
+
+
+def check_execution_clocks(record):
+    stats = record["execution"]
+    prep = observed_fields(stats["preparation"])
+    assert prep.get("identity_ns", 0) <= prep["preflight_ns"]
+    previous = sum(
+        prep.get(k, 0)
+        for k in (
+            "ingress_policy_ns",
+            "routing_session_ns",
+            "routed_span_ns",
+            "preflight_ns",
+        )
+    )
+    assert previous + stats["admission"]["elapsed_ns"] <= stats["before_execution_ns"]
+    assert (
+        record["inclusive_wall_ns"] == record["wall_ns"] + stats["before_execution_ns"]
+    )
+    assert stats["merge_ns"] + stats["wave_wall_ns"] <= stats["execution_ns"]
+    handoff = observed_fields(stats["handoff"])
+    assert {"readers_ns", "release_ns"} <= handoff.keys()
+    assert stats["execution_ns"] + sum(handoff.values()) <= record["wall_ns"]
+
+
+def test_coordinator_stage_clocks_are_disjoint_in_compact_and_explicit_logs():
+    sample = dict(
+        admission=dict(elapsed_ns=20, slowest_wave_cpu_ns=None),
+        preparation=dict(identity_ns=4, preflight_ns=6, ingress_policy_ns=None),
+        handoff=dict(readers_ns=2, policy_ns=None, release_ns=1),
+        before_execution_ns=26,
+        merge_ns=3,
+        wave_wall_ns=7,
+        execution_ns=10,
+    )
+    record = dict(execution=sample, wall_ns=13, inclusive_wall_ns=39)
+    check_execution_clocks(record)
+    for field in ("admission", "preparation", "handoff"):
+        sample[field] = observed_fields(sample[field])
+    check_execution_clocks(record)
+    assert observed_fields({"cpu": 0}) != observed_fields({"cpu": None})
+    for section, key in (
+        (sample, "merge_ns"),
+        (sample["preparation"], "identity_ns"),
+        (sample["admission"], "elapsed_ns"),
+        (sample["handoff"], "readers_ns"),
+    ):
+        section[key] += 3
+        with pytest.raises(AssertionError):
+            check_execution_clocks(record)
+        section[key] -= 3
+
+
 def check_operation_logs(path, table_name, shards):
     # This fixture uses threshold zero to make the checks independent of
     # host speed. Do not print raw logs when a redaction check fails.
@@ -2127,14 +2185,17 @@ def check_operation_logs(path, table_name, shards):
                 raise AssertionError("sensitive fixture value in execution telemetry")
             record = json.loads(encoded)
             kind = record["operation"]
+            assert not record.get("detail_truncated"), f"truncated {kind} telemetry"
             assert record["inclusive_wall_ns"] >= record["wall_ns"] >= 0
-            assert record["thread_cpu_ns"] is None or record["thread_cpu_ns"] >= 0
+            assert record.get("thread_cpu_ns") is None or record["thread_cpu_ns"] >= 0
             if kind == "write":
                 writes.add(record["statement_id"])
             if kind == "transaction_commit":
                 stats = record["commit"]
                 duration = sum(
-                    (stats[key] or 0) for key in COMMIT_FIELDS if key.endswith("_ns")
+                    (stats.get(key) or 0)
+                    for key in COMMIT_FIELDS
+                    if key.endswith("_ns")
                 )
                 assert 0 <= duration <= record["wall_ns"]
                 if stats.get("delegated_completion_ns") is not None:
@@ -2149,7 +2210,7 @@ def check_operation_logs(path, table_name, shards):
                 if stats.get("delivery_ack_ns") is not None:
                     assert 0 <= stats["delivery_ack_ns"] <= stats["delivery_ns"]
                 # Seed batches touch a subset of the shards scanned by the query.
-                if stats["decision_ns"] is not None and stats["participants"] > 1:
+                if stats.get("decision_ns") is not None and stats["participants"] > 1:
                     assert stats["participants"] <= shards
                     assert (
                         stats["route_ns"] is not None
@@ -2159,12 +2220,17 @@ def check_operation_logs(path, table_name, shards):
             if kind == "query":
                 completed_queries.add(record["statement_id"])
             if kind == "statement_admission":
-                admitted[record["statement_id"]] = record["admission"]
+                admitted[record["statement_id"]] = observed_fields(record["admission"])
             if kind == "ranked_execution":
                 execution = record["execution"]
                 assert execution["shards"] == shards
                 assert execution["statement_id"] == record["statement_id"] > 0
-                assert execution["admission"] == admitted[record["statement_id"]]
+                assert (
+                    observed_fields(execution["admission"])
+                    == admitted[record["statement_id"]]
+                )
+                if record.get("cause") is None:
+                    check_execution_clocks(record)
                 admission = execution["admission"]
                 assert admission["attempts"] > 0
                 wave = admission["slowest_wave_ns"]
@@ -2173,7 +2239,7 @@ def check_operation_logs(path, table_name, shards):
                     assert 0 <= admission["slowest_wave_queue_ns"] <= wave
                     assert 0 <= admission["slowest_wave_backoff_ns"] <= wave
                     assert admission["slowest_wave_lock_ns"] >= 0
-                    cpu = admission["slowest_wave_cpu_ns"]
+                    cpu = admission.get("slowest_wave_cpu_ns")
                     assert cpu is None or cpu >= 0
                 assert (
                     sum(
@@ -2217,7 +2283,9 @@ def check_operation_logs(path, table_name, shards):
                 measured = sum(phases[key] for key in SCAN_DURATIONS)
                 assert 0 <= measured <= record["wall_ns"]
                 if phases.get("cpu") is not None:
-                    assert scan_cpu_sample(phases, record["thread_cpu_ns"]) is not None
+                    assert (
+                        scan_cpu_sample(phases, record.get("thread_cpu_ns")) is not None
+                    )
                 assert record["statement_id"] in admitted
                 assert record["shard"] > 0
                 scans[record["statement_id"]].add(record["shard"])

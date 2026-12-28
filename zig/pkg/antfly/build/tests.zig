@@ -8760,6 +8760,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "algebraic diagnostics skip contended apply and own mutable strings",
             "execution separates queue and disjoint page costs across repair yields",
             "execution separates queue and coordinator policy from worker and fold time",
+            "execution separates queue and retains correlatable slow events on profile overflow",
             "scan profiling separates elapsed and same thread CPU",
             "history preflight pairs the latest completion with its own attempts",
             "worker IO counters measure span deltas across wrap",

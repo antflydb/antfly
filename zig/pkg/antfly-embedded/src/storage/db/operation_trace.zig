@@ -257,6 +257,12 @@ pub const Execution = struct {
     slowest_cpu_ns: ?u64 = null,
     slowest_submit_to_start_ns: u64 = 0,
 
+    // A declined temporal plan can still contribute decode and reduction
+    // work before the exact or ranked fallback merges the final rows.
+    pub fn observeMerge(self: *Execution, elapsed_ns: u64, nested_ns: u64) void {
+        self.merge_ns +|= elapsed_ns -| nested_ns;
+    }
+
     // Each wave joins before the next wave can start. Attribute only the
     // worker finishing last in each wave, not marginal maxima from different
     // workers. Dispatch and join overhead are included in wave wall time.
@@ -713,6 +719,10 @@ test "execution separates queue and coordinator policy from worker and fold time
     try std.testing.expectEqual(60, stages.elapsed());
     const stats = Execution{ .preparation = stages, .admission = .{ .elapsed_ns = 41 }, .before_execution_ns = 101, .execution_ns = 29, .merge_ns = 5 };
     var finished = stats;
+    finished.observeMerge(13, 7);
+    finished.observeMerge(4, 9);
+    finished.observeMerge(3, 0);
+    try std.testing.expectEqual(14, finished.merge_ns);
     finished.handoff = .{ .readers_ns = 2, .policy_ns = 3, .release_ns = 4 };
     try std.testing.expect(stats.handoff == null);
     var buf: [4096]u8 = undefined;

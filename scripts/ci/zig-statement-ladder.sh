@@ -287,6 +287,7 @@ for required in \
     "statement repair rechecks privacy before delivering exact and materialized histograms" \
     "statement repair rebuilds algebraic facts and ordinals at the pinned cut before replay" \
     "algebraic storage accounting reuses transaction reads for updates" \
+    "execution separates queue and retains correlatable slow events on profile overflow" \
     "execution separates queue and coordinator policy from worker and fold time" \
     "execution separates queue and disjoint page costs across repair yields" \
     "statement repair admits ranked captures during drain and teardown and yields before publication" \
@@ -573,6 +574,10 @@ PY
 run_profile() {
     run_case "test_hourly_statement_versions[$1]" "${2:-$1}"
 }
+run_case test_coordinator_stage_clocks_are_disjoint_in_compact_and_explicit_logs disjoint-clocks
+run_case test_delivery_trace_keeps_observed_coordinator_stages_only coordinator-stages
+run_case test_delivery_residual_pairs_disjoint_clocks_and_excludes_validation coordinator-clocks test_hourly_comparison
+run_case test_scan_projection_counts_cover_logged_interval_not_just_slowest scan-projections test_hourly_comparison
 run_case test_pending_create_waits_for_statement_readiness pending-create
 run_case test_activation_requires_a_complete_statement activation-proof
 for retry in False True; do
@@ -610,6 +615,9 @@ ANTFLY_LOG_FLIGHT_RECORDER=1 ANTFLY_TEST_PARK_ORDERED_PROJECTION=1 run_case test
 # Both paths must serve a consistent first read without retries.
 run_profile activation-0-4-0
 run_profile activation_paced-0-4-0
+# Verify actual structured records, including delivery checks which run
+# after the profile is serialized. Keep all-event logging out of timing runs.
+ANTFLY_HOURLY_DIAGNOSTICS=1 ANTFLY_SLOW_OPERATION_MS=0 run_profile indexed-8192-4-40 coordinator-diagnostics
 run_profile restart_indexed-960-4-8
 run_case 'test_distributed_minimum_revisions[1]' minimum-single test_aggregations
 run_case 'test_distributed_minimum_revisions[3]' minimum-multi test_aggregations
