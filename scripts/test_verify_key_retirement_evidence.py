@@ -17576,17 +17576,42 @@ def test_tenant_versioned_cloud_key(inventories, tmp_path, version, status):
     assert key["status"] == status
 
 
-def test_tenant_recheck_generation(inventories, tmp_path, monkeypatch):
-    plan, _, write, now = inventories
+@pytest.mark.parametrize("field", ["base", "segment", "report", "inventory"])
+def test_tenant_recheck_generation(inventories, tmp_path, monkeypatch, field):
+    plan, reports, write, now = inventories
+    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm"]
+    reports["local"]["copies"][0].update(
+        wrapping_key_id="previous", envelope_cipher="aes256-gcm"
+    )
     pin = add_tenant_backup(plan, tmp_path)
+    entry = next(scope for scope in plan["scopes"] if scope["id"] == "local")
+    supplement = field in ("base", "segment")
+    target = tmp_path / (pin if supplement else entry)[field]
     original = evidence.match_tenant_backups
 
-    def changed(*args):
-        original(*args)
-        (tmp_path / pin["base"]).write_bytes(b"new bytes")
+    def changed(*args, **kwargs):
+        monkeypatch.setattr(evidence, "match_tenant_backups", original)
+        count = original(*args, **kwargs)
+        replace_identical(target)
+        return count
 
     monkeypatch.setattr(evidence, "match_tenant_backups", changed)
-    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in result
+    scope = next(row for row in result["scopes"] if row["id"] == "local")
+    assert scope["reason"] == "local evidence or tenant backup root changed"
+    assert "tenant_backup_count" not in scope
+    fleet = result["fleet"]
+    assert "local" in fleet["unverified_scopes"]
+    key = next(row for row in fleet["keys"] if row["key"] == "previous")
+    # A replaced tenant input invalidates the chain. A replaced primary
+    # report or inventory also invalidates the independent directory use.
+    expected = [dict(scope_id="local", ref="generation", format="directory_key")]
+    for row in (key, fleet["archive_ciphers"][0]):
+        assert row["status"] == evidence.UNVERIFIED
+        local = [d for d in row["dependencies"] if d["scope_id"] == "local"]
+        assert local == (expected if supplement else [])
 
 
 @pytest.mark.parametrize(
@@ -17636,12 +17661,15 @@ def test_tenant_roots_must_cover_retained_files(
     elif fault == "late":
         match = evidence.match_tenant_backups
 
-        def change(*args):
-            match(*args)
+        def change(*args, **kwargs):
+            count = match(*args, **kwargs)
             (root / "late").write_bytes(b"retained")
+            return count
 
         monkeypatch.setattr(evidence, "match_tenant_backups", change)
     result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    if fault == "late":
+        assert (root / "late").is_file()
     assert result["status"] == evidence.UNVERIFIED
     assert "dependency_manifest" not in result
     assert all(k["status"] == evidence.UNVERIFIED for k in result["fleet"]["keys"])
@@ -19929,6 +19957,7 @@ def test_retirement_checks_independent_replica_envelopes(
     elif change == "absent":
         register.unlink()
     elif change == "changed_during_replay":
+        reports["local"]["copies"][0]["wrapping_key_id"] = "previous"
         finish = evidence.EnvelopeRegister.finish
 
         def replace(self):
@@ -19940,6 +19969,15 @@ def test_retirement_checks_independent_replica_envelopes(
     if change:
         assert result["status"] == evidence.UNVERIFIED
         assert "dependency_manifest" not in result
+        if change == "changed_during_replay":
+            key = next(k for k in result["fleet"]["keys"] if k["key"] == "previous")
+            assert key["status"] == evidence.UNVERIFIED
+            assert key["dependencies"] == [
+                dict(scope_id="local", ref="generation", format="directory_key")
+            ]
+            assert result["fleet"]["voter_recovery"]["status"] == evidence.UNVERIFIED
+            local = next(row for row in result["scopes"] if row["id"] == "local")
+            assert "replica_envelopes_sha256" not in local
     else:
         assert result["status"] == evidence.CLEAR
         assert (

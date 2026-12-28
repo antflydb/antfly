@@ -3557,7 +3557,7 @@ def reconcile(
     index_archives = any("native_copy_checks" in entry for entry in entries)
     retiring = RetirementTargets(targets) if has_fleet else None
 
-    def verify_scope(entry):
+    def verify_scope(entry, *, local_audit_only=False):
         # Let cancellation propagate outside the per-scope error handler.
         check_approval()
         identity = entry["id"]
@@ -3648,6 +3648,8 @@ def reconcile(
                     # The scope stays unverified until all supplements pass.
                     reports[identity] = (entry, report, fleet)
                     observed[identity] = sources
+                    if local_audit_only:
+                        return
                     roster.observe_supplements(entry, sources)
                     match_destruction_records(entry, report, sources, result, roster)
                     if (
@@ -3781,6 +3783,11 @@ def reconcile(
         except OSError:
             pass
         entry = reports.pop(identity)[0]
+        if entry["audit"] == LOCAL and "inventory" in entry:
+            # Discard supplemental claims from the interrupted cut. Replay
+            # only the original report and inventory so their independently
+            # verified dependencies survive an unrelated receipt change.
+            verify_scope(entry, local_audit_only=True)
         if {"archive_recoveries", "native_copy_checks"}.intersection(entry):
             # Replay only this cloud scope once against the original pins.
             # A withdrawn receipt cannot erase independent KMS observations
