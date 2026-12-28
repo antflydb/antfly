@@ -13299,6 +13299,7 @@ def test_encrypted_commit_disconnect_cold_receipt(monkeypatch, request, backend)
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image(f"{backend}-lost-commit") as work:
         if backend == "raft":
+            _isolate_session_auth(monkeypatch, work)
             cluster, rings = _encrypted_frozen_cluster(binary, monkeypatch, work)
         else:
             rings = _quepaxa_session_keys(monkeypatch, work)
@@ -13406,6 +13407,7 @@ def test_encrypted_commit_disconnect_cold_receipt(monkeypatch, request, backend)
                         survivors[0] + 1,
                         [marker.encode()],
                         backend=backend,
+                        auth_roots=_session_auth_roots(cluster),
                     )
 
             survivors = tuple(node for node in range(3) if node != issuer)
@@ -13993,6 +13995,24 @@ def _metadata_rotation_plan(
     return command, document
 
 
+def _isolate_session_auth(monkeypatch, work):
+    """Rotate the consensus stores independently of the user and policy store."""
+    from test_encrypted_volume_recovery import keyring
+
+    ring = keyring(work / "AUTH.json", "AUTH")
+    monkeypatch.setenv("ANTFLY_AUTH_DIRECTORY_KEYRING", str(ring))
+
+
+def _session_auth_roots(cluster):
+    # No cold process may recreate the account used to verify recovery.
+    assert cluster.metadata_auth_enabled
+    cluster.process_env.pop("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
+    return {
+        node: cluster.root / f"metadata-{node}" / "metadata" / "auth"
+        for node in range(1, 4)
+    }
+
+
 def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
     work = cluster.root
     return _rotate_stopped_metadata(
@@ -14005,6 +14025,7 @@ def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
         rings,
         issuer,
         markers,
+        auth_roots=_session_auth_roots(cluster),
     )
 
 
@@ -14024,6 +14045,7 @@ def _rotate_stopped_metadata(
     prior_root=None,
     fleet_scopes=None,
     voter_generation=None,
+    auth_roots=None,
 ):
     """Authenticate and rewrap one stopped metadata group and a retained issuer."""
     from test_encrypted_volume_recovery import keyring
@@ -14032,6 +14054,7 @@ def _rotate_stopped_metadata(
         patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
         from recovery.evidence import file_generation, pin_inventory_file
         from recovery.key_dependency import EnvelopeDependency
+        from recovery.metadata_auth import AuthMount
         from recovery.quepaxa import catalog_targets, metadata_mount_digest
         from recovery.retained_inventory import directory_envelope_members
         from recovery.replica_directories import (
@@ -14041,6 +14064,26 @@ def _rotate_stopped_metadata(
 
     assert len(roots) == len(processes) == 3 and issuer in roots
     assert all(process.poll() is not None for process in processes)
+    # The fallback provider for metadata/auth is the catalog keyring. Ensure
+    # each separate auth store is already recoverable without that provider.
+    accounts = {}
+    if auth_roots is not None:
+        assert agent_group is None and auth_roots.keys() == roots.keys()
+        auth_ring = Path(env["ANTFLY_AUTH_DIRECTORY_KEYRING"])
+        for node, path in auth_roots.items():
+            auth = AuthMount.capture(path, path.stat(), "auth")
+            receipt = _verify_directory_key(binary, path, auth.owner, auth_ring, "AUTH")
+            _verify_directory_key(
+                binary,
+                path,
+                auth.owner,
+                rings["METADATA"],
+                None,
+                require_unavailable=True,
+            )
+            _catalog_account_counts(binary, auth, auth_ring, receipt)
+            accounts[node] = auth, receipt
+        assert len({row["store_id"] for _, row in accounts.values()}) == len(roots)
     scope = incarnation.encode().hex()
     raft = backend == "raft"
     assert backend in ("raft", "quepaxa")
@@ -14432,6 +14475,11 @@ def _rotate_stopped_metadata(
 
     def check_reopened(nodes):
         for node in nodes:
+            if accounts:
+                auth, receipt = accounts[node]
+                path = auth.root
+                assert AuthMount.capture(path, path.stat(), "auth") == auth
+                assert file_sha256(path / "directory.key").hex() == receipt["sha256"]
             root = roots[node]
             source = retained if prior_root is None and node == issuer else root
             stores = stores_for(node).values()
@@ -14758,6 +14806,7 @@ def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image("quepaxa-sessions") as work:
+        _isolate_session_auth(monkeypatch, work)
         rings = _quepaxa_session_keys(monkeypatch, work)
         cluster = MetadataPgwireRecoveryCluster(
             binary, backend="quepaxa", root_parent=work
