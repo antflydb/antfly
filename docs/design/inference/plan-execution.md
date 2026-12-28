@@ -14402,6 +14402,49 @@ canvas attention kernel (both forwards use the same F16 `grouped_flash`)
 nor the rotary layout (paired halves, `rope_dim / 2` active pairs at
 `head_dim / 2`) differs between the two forwards.
 
+### Pass counts against vLLM, and BF16 rounding
+
+Later runs measured vLLM's own step counts on the same eight 31,770-token
+prompts (nonces 1000 to 1007, rel10 and rel11 for ours). vLLM ran with
+`--enable-logging-iteration-details`, which logs every engine iteration:
+13 prefill chunks (10.4 s), then one 256-token denoising step an iteration
+(about 257 ms). Ours ran with per-pass tracing.
+
+The encoder-side bisect, with each layer fed the same rows from an empty
+prefix, puts every layer 0.7 to 2.6% from the resident forward. No single
+layer stands out, so this is a uniform numerical gap, not a bug in one
+layer. `ANTFLY_DIFFUSIONGEMMA_PLANNED_ROUND` rounds the planned forward to
+BF16: `logits`, `all` (stream, keys and values, logits), `ops` (every
+intermediate the resident forward publishes) and `full` (all plus ops).
+
+Requests two to eight; the first carries model load or vLLM's warm-up. Our
+counts are first-block passes plus about 2.5 for the second block, which
+fills with end-of-turn tokens. vLLM's count covers both blocks.
+
+| Arm | Steps, requests 2 to 8 | Sum | Total ms, median |
+|---|---|---:|---:|
+| vLLM | 30 17 31 51 53 32 15 | 229 | **18,309** |
+| planned, no rounding | 23 48 48 46 48 26 30 (+2.5 each) | 286 | 25,135 |
+| planned, `ops` | 26 41 32 35 48 15 28 (+2.5 each) | 243 | 23,157 |
+| planned, `full` | 24 48 22 44 21 13 9 (+2.5 each) | 198 | 20,304 |
+| planned, `logits` | 32 24 17 48 23 41 48 (+2.5 each) | 251 | 21,499 |
+| resident (non-plan) | 20 10 9 34 30 16 31 (+2.5 each) | 168 | 50,929 |
+
+Per prompt, the two engines' counts do not track each other. In total, the
+unrounded planned forward takes about 25% more steps than vLLM, and full
+BF16 rounding takes about 14% fewer.
+
+The rest of the 31,770-token gap to vLLM, inferred from these counts and
+the earlier phase timings:
+
+- **Step time.** About 290 ms a pass against vLLM's 257.
+- **Steps.** Up to 25% more without rounding.
+- **Prefill.** About 10.5 s, close to vLLM's 10.4.
+
+The rounding controls are off by default. Adopting BF16 activations, stored
+by the producing ops rather than as extra rounding launches, would trade
+some step time for vLLM-like step counts.
+
 ### Text against vLLM
 
 `diffusion_depth.sh`, 512 tokens with end of turn ignored, warm servers,
