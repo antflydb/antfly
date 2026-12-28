@@ -46063,7 +46063,79 @@ pub const DB = struct {
             try self.core.index_manager.requireUnchangedEnrichments(configs);
             return .{};
         };
-        return try self.core.index_manager.upsertEnrichments(self.core.store, configs);
+        const summary = try self.core.index_manager.upsertEnrichments(self.core.store, configs);
+        if (!summary.changed() and configs.len > 1) try self.alignOrderedProducerLayout(configs.len);
+        return summary;
+    }
+
+    /// A serving refresh may install producers individually or as a dependency-
+    /// sorted batch. A no-op upsert must still converge on the exact order of
+    /// an already committed catalog. Never introduce a definition from replay.
+    fn alignOrderedProducerLayout(self: *DB, count: usize) !void {
+        const inventory = @import("artifact_inventory.zig");
+        const publication = @import("artifact_publication.zig");
+        const catalog = @import("catalog/enrichment_catalog.zig");
+        const manager = self.core.index_manager;
+        // The caller holds apply-exclusive. Avoid the structural writer and
+        // decoding the inventory unless this receiver has an outstanding cut.
+        {
+            var read = try self.core.store.beginProbeTxn();
+            defer read.abort();
+            const active = (try publication.authority(&read)) orelse return;
+            const stamp = (try inventory.publicationIdentity(&read)) orelse return;
+            if (std.meta.eql(stamp.digest, active.catalog_digest)) return;
+        }
+        manager.catalog_mutex.lockExclusive();
+        defer manager.catalog_mutex.unlockExclusive();
+        const entries = manager.enrichments.items;
+        if (entries.len != count) return;
+        var txn = try self.core.store.beginWriteTxn();
+        var txn_open = true;
+        defer if (txn_open) txn.abort();
+        const namespace = (try @import("../source_authority.zig").externalPublicationNamespace(&txn)) orelse return;
+        const active = (try publication.authority(&txn)) orelse return;
+        const ordered = (try inventory.load(self.alloc, &txn)) orelse return;
+        defer ordered.deinit();
+        const command = ordered.value.command;
+        if (!std.meta.eql(namespace, active.namespace) or !std.meta.eql(namespace, command.namespace) or
+            !std.meta.eql(namespace, @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)) or
+            active.epoch != command.binding.epoch or !std.meta.eql(active.catalog_digest, command.binding.digest)) return;
+        const local = try inventory.catalogs(&txn);
+        if (!std.mem.eql(u8, local.indexes, command.catalogs.indexes) or !std.mem.eql(u8, local.resolvers, command.catalogs.resolvers) or
+            command.catalogs.enrichments.len == 0 or local.enrichments.len != command.catalogs.enrichments.len or
+            std.mem.eql(u8, local.enrichments, command.catalogs.enrichments)) return;
+        _ = try inventory.local(&txn);
+
+        // Match the complete byte sequences in both orders. A different
+        // recipe, source grant, execution override or extra entry cannot
+        // qualify merely because the producer names are the same.
+        const before = try catalog.serializeCatalog(self.alloc, entries);
+        defer self.alloc.free(before);
+        if (!std.mem.eql(u8, before, local.enrichments)) return;
+        const desired = try std.json.parseFromSlice([]catalog.EnrichmentConfig, self.alloc, command.catalogs.enrichments, .{});
+        defer desired.deinit();
+        if (desired.value.len != entries.len) return;
+        var positions = std.StringHashMap(usize).init(self.alloc);
+        defer positions.deinit();
+        for (entries, 0..) |entry, i| try positions.put(entry.name, i);
+        const reordered = try self.alloc.alloc(catalog.EnrichmentConfig, entries.len);
+        defer self.alloc.free(reordered);
+        for (desired.value, reordered) |expected, *entry| {
+            const position = positions.fetchRemove(expected.name) orelse return;
+            entry.* = entries[position.value];
+        }
+        const after = try catalog.serializeCatalog(self.alloc, reordered);
+        defer self.alloc.free(after);
+        if (!std.mem.eql(u8, after, command.catalogs.enrichments)) return;
+
+        try self.requireOnlineArtifactCatalogMutableLocked(&txn);
+        try self.requireArtifactReconcileUnfenced(&txn, null);
+        try txn.put(inventory.enrichment_key, after);
+        try inventory.refresh(&txn);
+        try txn.commit();
+        txn_open = false;
+        @memcpy(entries, reordered);
+        manager.invalidateWritePlanSnapshot();
     }
 
     const ResolverCatalogActivity = struct {
@@ -180463,6 +180535,122 @@ test "db ordered artifact inventory graph publication reconciles an existing rep
     defer read.abort();
     try std.testing.expectEqual(command.binding.digest, (try inventory.local(&read)).digest);
     try std.testing.expect(try db.artifactMaterializationsReady(&read, expected));
+}
+
+test "db ordered artifact inventory producer permutation unblocks only an exact completion replay" {
+    try checkOrderedProducerPermutation(false);
+}
+
+test "db ordered artifact inventory producer permutation keeps a newer serving shape across both activations" {
+    try checkOrderedProducerPermutation(true);
+}
+
+fn checkOrderedProducerPermutation(separate_activations: bool) !void {
+    const a = std.testing.allocator;
+    const inventory = @import("artifact_inventory.zig");
+    const publication = @import("artifact_publication.zig");
+    const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
+    const options = OpenOptions{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    };
+    const configs = [_]types.EnrichmentConfig{
+        .{ .name = "org_cypher", .kind = .asset, .field = "body", .content_type = "application/json" },
+        .{ .name = "org_sql", .kind = .asset, .field = "body", .content_type = "application/json" },
+    };
+    var previous: ?inventory.Command = null;
+    defer if (previous) |*value| value.catalogs.deinit(a);
+    var ordered = blk: {
+        var tmp = try TestDirectory.init("incremental-producers");
+        defer tmp.cleanup();
+        var db = try DB.open(a, tmp.path(), options);
+        defer db.close();
+        try db.setSchemaJson(a, "{}");
+        try db.addEnrichment(configs[1]);
+        if (separate_activations) {
+            var initial = try db.artifactInventoryCommand(a);
+            initial.binding.effect_protocol = @max(initial.binding.effect_protocol, 17);
+            previous = initial;
+            try adapter.applyOrdered(&db, .{ .artifact_catalog = initial }, .{ .term = 1, .index = 1 });
+        }
+        try db.addEnrichment(configs[0]);
+        break :blk try db.artifactInventoryCommand(a);
+    };
+    defer ordered.catalogs.deinit(a);
+    ordered.binding.effect_protocol = @max(ordered.binding.effect_protocol, 16);
+    // No local work exists for this document. After admission the receiver
+    // must still record a baseline rejection, never manufacture completion.
+    var page = publication.Command{
+        .mode = .complete_streams,
+        .namespace = ordered.namespace,
+        .authority_epoch = ordered.binding.epoch,
+        .catalog_digest = ordered.binding.digest,
+        .producer_name = "",
+        .producer_generation = 0,
+        .sources = &.{},
+        .mutations = &.{},
+        .publication_digest = @splat(0),
+        .completion = .{ .document_key = "doc", .visits = 1, .bytes = 1024, .before = @splat(1), .after = @splat(2) },
+    };
+    page.publication_digest = page.digest();
+    const catalog_index: u64 = if (separate_activations) 2 else 1;
+    try std.testing.expectEqual(catalog_index, ordered.binding.epoch);
+    const entry: OrderedApplyReceipt = .{ .term = 1, .index = catalog_index + 1 };
+    for ([_]bool{ false, true }) |different| {
+        var tmp = try TestDirectory.init("batched-producers");
+        defer tmp.cleanup();
+        var desired = configs;
+        if (different) desired[0].field = "note";
+        {
+            var db = try DB.open(a, tmp.path(), options);
+            defer db.close();
+            try db.setSchemaJson(a, "{}");
+            try std.testing.expectEqual(2, (try db.upsertEnrichments(&desired)).added);
+            var old = try db.core.index_manager.acquireWritePlanSnapshot();
+            defer old.release();
+            if (previous) |initial| {
+                // The metadata replica saw both PUTs before data replay.
+                // Never drop a producer to make a past plan look current.
+                try adapter.applyOrdered(&db, .{ .artifact_catalog = initial }, .{ .term = 1, .index = 1 });
+                try std.testing.expect(!(try db.upsertEnrichments(&desired)).changed());
+                var read = try db.core.store.beginReadTxn();
+                defer read.abort();
+                const active = (try publication.authority(&read)).?;
+                try std.testing.expectEqual(initial.binding.epoch, active.epoch);
+                try std.testing.expect(old.plan().matchesArtifactInventory(try inventory.catalogs(&read)));
+                try std.testing.expectError(error.ArtifactCatalogDrift, inventory.preflightPlanAuthority(&read, initial.namespace, active));
+            }
+            try adapter.applyOrdered(&db, .{ .artifact_catalog = ordered }, .{ .term = 1, .index = catalog_index });
+            try std.testing.expect(!old.plan().matchesArtifactInventory(ordered.catalogs));
+            try std.testing.expectError(error.StorageOwnerAdmissionPending, adapter.applyOrdered(&db, .{ .artifact_publication = page }, entry));
+            try std.testing.expect(!(try db.upsertEnrichments(&desired)).changed());
+            try std.testing.expectEqual(catalog_index, (try db.orderedApplyReceipt()).?.index);
+            var current = try db.core.index_manager.acquireWritePlanSnapshot();
+            defer current.release();
+            try std.testing.expectEqual(!different, current.plan().matchesArtifactInventory(ordered.catalogs));
+            try std.testing.expect(!old.plan().matchesArtifactInventory(ordered.catalogs));
+            if (different) {
+                try std.testing.expectError(error.StorageOwnerAdmissionPending, adapter.applyOrdered(&db, .{ .artifact_publication = page }, entry));
+                try std.testing.expectEqual(catalog_index, (try db.orderedApplyReceipt()).?.index);
+                continue;
+            }
+            try std.testing.expect(!(try db.upsertEnrichments(&desired)).changed());
+            var same = try db.core.index_manager.acquireWritePlanSnapshot();
+            defer same.release();
+            try std.testing.expect(same.plan() == current.plan());
+        }
+        var db = try DB.open(a, tmp.path(), options);
+        defer db.close();
+        try adapter.applyOrdered(&db, .{ .artifact_publication = page }, entry);
+        try std.testing.expectEqual(entry, (try db.orderedApplyReceipt()).?);
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try inventory.requireReady(a, &read, ordered.namespace, ordered.binding);
+        try std.testing.expectEqual(.baseline_pending, (try publication.rejected(&read, page)).?.reason);
+    }
 }
 
 test "db ordered artifact inventory reader epoch upgrade refreshes digest and immutable plans" {
