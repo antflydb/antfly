@@ -753,6 +753,48 @@ test "SQL relation access filters managed joins before decryption and preserves 
         try std.testing.expect(upper.inclusive);
     }
 
+    // IN uses a closed interval, or one point for duplicate keys.
+    // A NULL alternative cannot add a match. An invalid key or computed
+    // alternative disables the entire optimization, never just that item.
+    var listed = try @import("compiler.zig").compile(a,
+        \\SELECT s.item, digest(m.notes, 'sha256') FROM scores s LEFT JOIN records m
+        \\ON s.item=m._id WHERE s.item IN ($1, $2, $3)
+    , .{});
+    defer listed.deinit();
+    const ListCase = struct { keys: [3]?[]const u8, point: ?[]const u8 = null, span: ?[2][]const u8 = null };
+    for ([_]ListCase{
+        .{ .keys = .{ "z", "Z", "a" }, .span = .{ "Z", "z" } },
+        .{ .keys = .{ "c", null, "a" }, .span = .{ "a", "c" } },
+        .{ .keys = .{ "other", "other", null }, .point = "other" },
+        .{ .keys = .{ "first", "second", &long_key } },
+        .{ .keys = .{ "", "second", "first" } },
+        .{ .keys = .{ null, null, null } },
+    }) |case| {
+        const bound = try @import("describe.zig").bind(owned, backend, &listed, &.{ .string, .string, .string });
+        const invocation = bound.parameter_invocation.?;
+        var values: [3]std.json.Value = undefined;
+        for (case.keys, &values) |key, *out| out.* = if (key) |text| .{ .string = text } else .null;
+        const scans = block: {
+            try invocation.prepareJson(a, &values, .{});
+            defer invocation.deinitFrame();
+            break :block try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
+        };
+        const managed = scans[1];
+        try std.testing.expectEqualStrings("notes", managed.table.managed_private_projections[0]);
+        try std.testing.expectEqual(0, managed.request.conditions.len);
+        if (case.point) |point| {
+            try std.testing.expectEqualStrings(point, managed.request.primary_key orelse return error.MissingManagedPrimaryKey);
+        } else try std.testing.expect(managed.request.primary_key == null);
+        const bounds = managed.request.managed_primary_bounds;
+        if (case.span) |span| {
+            const low = bounds.lower orelse return error.MissingManagedLowerBound;
+            const high = bounds.upper orelse return error.MissingManagedUpperBound;
+            try std.testing.expect(low.inclusive and high.inclusive);
+            try std.testing.expectEqualStrings(span[0], low.key);
+            try std.testing.expectEqualStrings(span[1], high.key);
+        } else try std.testing.expect(bounds.lower == null and bounds.upper == null);
+    }
+
     // ON can reduce matches on the nullable side only. A strict endpoint
     // wins a tie, even when the weaker comparison was collected first.
     const RangeCase = struct { sql: []const u8, lower: [2]?[]const u8, inclusive: [2]bool = .{ true, true } };
@@ -766,6 +808,10 @@ test "SQL relation access filters managed joins before decryption and preserves 
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item>=lower('A')", .lower = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item>='a' OR m.visits=5", .lower = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item<>'a'", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item IN ('a', lower('C'))", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item NOT IN ('a','z')", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s LEFT JOIN records m ON s.item=m._id AND s.item IN ('a','z')", .lower = .{ null, null } },
+        .{ .sql = "SELECT l.notes FROM records l JOIN records r ON l.private_tag=r._id WHERE l.private_tag IN ('a','z')", .lower = .{ null, null } },
     }) |case| {
         errdefer std.debug.print("failed relation interval case {s}\n", .{case.sql});
         var query = try @import("compiler.zig").compile(a, case.sql, .{});

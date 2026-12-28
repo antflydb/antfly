@@ -8180,6 +8180,16 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def native_digests(first, second):
+            return reads.execute(
+                "SELECT n.score, digest(l.notes, 'sha256') FROM range_native n "
+                "LEFT JOIN range_labels l ON n.id = l._id "
+                "WHERE n.id IN (%s, %s, NULL) ORDER BY n.score",
+                (first, second),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def native_interval(low, high):
             return reads.execute(
                 "SELECT n.score, l.notes FROM range_native n "
@@ -9612,7 +9622,7 @@ def test_clustered_managed_relational_range_reads(
         # the prepared statement across shard changes and role withdrawal.
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             bounded_labels(split_key)
-        for window in (label_interval, native_interval):
+        for window in (label_interval, native_interval, native_digests):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 window(rows[-1][0], rows[0][0])
         change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
@@ -9628,6 +9638,14 @@ def test_clustered_managed_relational_range_reads(
         assert label_interval(split_key, split_key) == [(split_key, rows[1][2], None)]
         assert native_interval(rows[0][0], split_key) == [(9, label_marker)]
         assert native_interval(split_key, "zz") == [(11, rows[0][2])]
+        expected_digests = [
+            (9, hashlib.sha256(label_marker).digest()),
+            (11, hashlib.sha256(rows[0][2]).digest()),
+        ]
+        assert native_digests(rows[-1][0], rows[0][0]) == expected_digests
+        assert native_digests(rows[-1][0], rows[-1][0]) == expected_digests[1:]
+        # The bounding interval spans both rows, but neither key is listed.
+        assert native_digests("!", "zz") == []
         assert joined_private(both=True) == [
             (*expected_private[0], label_marker),
             (*expected_private[1], rows[0][2]),
@@ -9688,7 +9706,7 @@ def test_clustered_managed_relational_range_reads(
         change_grant(f"REVOKE {role_names[4]} FROM {reader[0]}")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             bounded_labels(rows[0][0])
-        for window in (label_interval, native_interval):
+        for window in (label_interval, native_interval, native_digests):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 window(rows[0][0], rows[-1][0])
         for analyze in (False, True):

@@ -272,8 +272,7 @@ const Preparation = struct {
             // provenance here, before conditions and primary keys lose it.
             if (self.state.control.join_terms) |terms| {
                 if (terms.items.len < 256 and explicit and op != .neq and column.type == .string and
-                    owned == .string and owned.string.len != 0 and owned.string.len <= 1024 and
-                    std.mem.indexOfScalar(u8, owned.string, 0) == null and std.unicode.utf8ValidateSlice(owned.string))
+                    owned == .string and validJoinKey(owned.string))
                 {
                     const comparison: @import("ast.zig").Comparison = switch (op) {
                         inline .eq, .lt, .lte, .gt, .gte => |tag| @field(@import("ast.zig").Comparison, @tagName(tag)),
@@ -288,6 +287,56 @@ const Preparation = struct {
             } else try self.conditions.append(self.output, .{ .column = column.name, .op = op, .value = owned });
         } else {
             try self.hints.append(self.output, .{ .identity = identity.?, .value = owned });
+        }
+    }
+
+    fn validJoinKey(text: []const u8) bool {
+        return text.len != 0 and text.len <= 1024 and
+            std.mem.indexOfScalar(u8, text, 0) == null and std.unicode.utf8ValidateSlice(text);
+    }
+
+    // A positive IN on a direct public column rejects NULL, including
+    // outer-join padding. A single unsupported expression invalidates the
+    // whole hint. Keep gaps and the SQL three-valued result in the residual.
+    fn joinList(self: *@This(), root: u32) !void {
+        const terms = self.state.control.join_terms orelse return;
+        const list = self.program.instructions[root].operation.in_list;
+        if (list.negated or list.values.len == 0 or list.values.len > 256 or terms.items.len > 254) return;
+        if (list.operand >= root) return error.InvalidSqlProgram;
+        const column = self.directColumn(list.operand) orelse return;
+        if (column.type != .string or column.domain_view != null or column.enum_view != null) return;
+
+        var budget: Budget = .{ .backing = self.backing, .limit = temporaryLimit(self.backing) };
+        var scratch = std.heap.ArenaAllocator.init(budget.allocator());
+        defer scratch.deinit();
+        var span: ?struct { low: []const u8, high: []const u8 } = null;
+        for (list.values) |item| {
+            try State.poll(&self.state);
+            if (item >= root) return error.InvalidSqlProgram;
+            if (!self.explicitOperand(item)) return;
+            const type_ = self.program.instructions[item].type;
+            if (type_.domain_binding != null or type_.enum_view != null or type_.enum_reference != null) return;
+            if (type_.kind != null and (type_.kind != .string or canonicalElement(.string, type_.element_type) != .text)) return;
+            const value = self.program.evaluateInstructionWithLimits(scratch.allocator(), item, self.parameters, self.limits()) catch |err| {
+                try self.state.optional(err, &budget);
+                return;
+            };
+            if (value.sql_null) continue;
+            if (value.value != .string or !validJoinKey(value.value.string)) return;
+            // Plain text comparison in the scalar executor is bytewise.
+            const key_ = value.value.string;
+            if (span) |*keys| {
+                if (std.mem.order(u8, key_, keys.low) == .lt) keys.low = key_;
+                if (std.mem.order(u8, key_, keys.high) == .gt) keys.high = key_;
+            } else span = .{ .low = key_, .high = key_ };
+        }
+        const keys = span orelse return;
+        const low = try self.output.dupe(u8, keys.low);
+        if (std.mem.eql(u8, low, keys.high)) {
+            try terms.append(self.output, .{ .column = column.name, .op = .eq, .key = low });
+        } else {
+            try terms.append(self.output, .{ .column = column.name, .op = .gte, .key = low });
+            try terms.append(self.output, .{ .column = column.name, .op = .lte, .key = try self.output.dupe(u8, keys.high) });
         }
     }
 
@@ -313,6 +362,7 @@ const Preparation = struct {
             }
             return;
         }
+        if (instruction.operation == .in_list) return self.joinList(root);
         if (instruction.operation != .binary) return;
         const binary = instruction.operation.binary;
         if (binary.op == .@"and") {
