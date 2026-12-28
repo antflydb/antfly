@@ -740,12 +740,18 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
     const bid = opts.backup_id orelse cli.argumentError("--backup-id is required", .{});
 
     if (opts.table_name) |tbl| {
-        var resp = try client.restoreTableWithOptions(tbl, .{
+        var resp = client.restoreTableWithOptions(tbl, .{
             .backup_id = bid,
             .location = opts.location,
             .connection = connection,
             .destination_primary_key_policy_id = opts.destination_primary_key_policy_id,
-        }, .{ .idempotency_key = opts.idempotency_key });
+        }, .{ .idempotency_key = opts.idempotency_key }) catch |err| {
+            if (opts.destination_primary_key_policy_id != null) switch (err) {
+                error.InvalidRestoreResponse, error.RestoreDestinationKeyPolicyMismatch, error.RestoreManifestPolicyMismatch => std.log.err("Native restore admission is uncertain. Reconcile the original job using its idempotency key before submitting a new restore.", .{}),
+                else => {},
+            };
+            return err;
+        };
         defer resp.deinit();
         try writeRestoreResponse(allocator, io, client, &resp, opts.wait, opts.wait_timeout_ms);
         return;
@@ -785,7 +791,7 @@ fn writeRestoreResponse(
         return restorePhaseResult(initial.phase);
     }
 
-    var terminal = waitForRestoreJob(client, io, initial.job_id, timeout_ms) catch |err| {
+    var terminal = @import("antfly_local_sources").cmd_cli_backup_wait.waitForAcceptedRestore(client, io, initial, timeout_ms) catch |err| {
         try cli.writeJson(allocator, io, initial);
         return err;
     };
@@ -793,7 +799,6 @@ fn writeRestoreResponse(
     if (terminal.data == null) try cli.writeJson(allocator, io, initial);
     cli.expectHttpSuccess(terminal);
     const job = if (terminal.data) |*data| data.value else return error.InvalidRestoreResponse;
-    try antfly_client.AntflyClient.verifyDestinationPolicy(initial.destination_primary_key_policy_id, job);
     try cli.writeJson(allocator, io, job);
     return restorePhaseResult(job.phase);
 }

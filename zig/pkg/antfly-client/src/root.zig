@@ -409,8 +409,12 @@ test "backup and restore client preserves admission identity and rejects an unco
     const request: types.RestoreRequest = .{ .backup_id = "daily", .connection = "reader", .location = "gs://bucket/daily", .destination_primary_key_policy_id = id };
     const job =
         \\{"job_id":"123","attempt_id":1,"scope":"table","backup_id":"daily","phase":"queued","cancel_requested":false,
+        \\"table_name":"docs","idempotency_key":"recover-daily",
         \\"durability_pending_table_count":0,"published_table_count":0,"completed_table_count":0,"created_at_ms":1,"updated_at_ms":1
     ;
+    const policy = ",\"destination_primary_key_policy_id\":\"" ++ id ++ "\"";
+    const pins = ",\"manifest_policy_generation\":1,\"manifest_repository_id\":\"" ++ &@as([64]u8, @splat('1')) ++
+        "\",\"manifest_mldsa_key_sha256\":\"" ++ &@as([64]u8, @splat('2')) ++ "\",\"manifest_slhdsa_key_sha256\":\"" ++ &@as([64]u8, @splat('3')) ++ "\"";
     const Assert = struct {
         fn check(info: httpx.testing_mod.RequestInfo) !void {
             try std.testing.expectEqualStrings("recover-daily", info.header("Idempotency-Key").?);
@@ -421,9 +425,12 @@ test "backup and restore client preserves admission identity and rejects an unco
         }
     };
     for ([_][]const u8{
-        job ++ ",\"destination_primary_key_policy_id\":\"" ++ id ++ "\"}",
+        job ++ policy ++ pins ++ ",\"native_manifest_sha256\":\"" ++ &@as([64]u8, @splat('4')) ++ "\"}",
         job ++ "}",
         job ++ ",\"destination_primary_key_policy_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}",
+        job ++ policy ++ "}",
+        job ++ policy ++ pins ++ ",\"native_manifest_sha256\":\"" ++ &@as([64]u8, @splat('0')) ++ "\"}",
+        job ++ policy ++ pins ++ ",\"native_manifest_sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}",
     }, 0..) |response, i| {
         var server = try httpx.TestServer.start(a, io, &.{.{
             .method = .POST,
@@ -450,7 +457,20 @@ test "backup and restore client preserves admission identity and rejects an unco
             var accepted = try result;
             defer accepted.deinit();
             try std.testing.expectEqualStrings("123", accepted.data.?.value.job_id);
-        } else try std.testing.expectError(error.RestoreDestinationKeyPolicyMismatch, result);
+            const initial = accepted.data.?.value;
+            var progress = initial;
+            progress.attempt_id += 1;
+            try AntflyClient.verifyRestoreProgress(initial, progress);
+            inline for (.{ "manifest_repository_id", "manifest_mldsa_key_sha256", "manifest_slhdsa_key_sha256", "native_manifest_sha256" }) |field| {
+                var changed = progress;
+                @field(changed, field) = &@as([64]u8, @splat('9'));
+                try std.testing.expectError(error.RestoreManifestPolicyMismatch, AntflyClient.verifyRestoreProgress(initial, changed));
+            }
+            progress.manifest_policy_generation = 2;
+            try std.testing.expectError(error.RestoreManifestPolicyMismatch, AntflyClient.verifyRestoreProgress(initial, progress));
+        } else if (i < 3) {
+            try std.testing.expectError(error.RestoreDestinationKeyPolicyMismatch, result);
+        } else try std.testing.expectError(error.RestoreManifestPolicyMismatch, result);
         try serving.await(io);
         try std.testing.expectEqual(@as(usize, 1), server.route_hits[0]);
     }
