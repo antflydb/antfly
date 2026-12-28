@@ -73567,10 +73567,7 @@ func (c *Client) ReplaceArtifactModelWithBody(ctx context.Context, tableName str
 		return nil, err
 	}
 	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return executeArtifactModelRequest(c.Client, req)
+	return c.executeArtifactModelRequest(req, reqEditors)
 }
 
 // ReplaceArtifactModel Replace a compatible artifact model
@@ -73591,10 +73588,7 @@ func (c *Client) ReplaceArtifactModel(ctx context.Context, tableName string, art
 		return nil, err
 	}
 	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return executeArtifactModelRequest(c.Client, req)
+	return c.executeArtifactModelRequest(req, reqEditors)
 }
 
 // PutArtifactEnrichmentWithBody Register or replace an artifact enrichment

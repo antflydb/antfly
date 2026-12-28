@@ -32,12 +32,18 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
+	// Keep ownership of a built request through the last editor. On
+	// failure the transport never receives (or closes) the edited body.
+	const editAndSend = `if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)`
 	for _, change := range []struct{ function, from, to string }{
 		// Both the SDK and direct callers can supply a typed nil *http.Client.
 		// Normalize before dispatching to operation-specific transport policy.
 		{`func NewClient\(`, "if client.Client == nil {", "if h, ok := client.Client.(*http.Client); client.Client == nil || (ok && h == nil) {"},
-		{`func \(c \*Client\) ReplaceArtifactModelWithBody\(`, "return c.Client.Do(req)", "return executeArtifactModelRequest(c.Client, req)"},
-		{`func \(c \*Client\) ReplaceArtifactModel\(`, "return c.Client.Do(req)", "return executeArtifactModelRequest(c.Client, req)"},
+		{`func \(c \*Client\) ReplaceArtifactModelWithBody\(`, editAndSend, "return c.executeArtifactModelRequest(req, reqEditors)"},
+		{`func \(c \*Client\) ReplaceArtifactModel\(`, editAndSend, "return c.executeArtifactModelRequest(req, reqEditors)"},
 		{`func ParseReplaceArtifactModelResponse\(`, "io.ReadAll(rsp.Body)", "readArtifactModelResponseBody(rsp.Body)"},
 		{`func ParseReplaceArtifactModelResponse\(`, `strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200`, "rsp.StatusCode == 200"},
 		{`func ParseReplaceArtifactModelResponse\(`, `strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 202`, "rsp.StatusCode == 202"},

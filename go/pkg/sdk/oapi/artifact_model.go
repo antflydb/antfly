@@ -33,7 +33,14 @@ type ArtifactModelNoReplayDoer interface {
 // A redirect can replay a delivered PATCH or replace its reply with a
 // successful GET. Keep the caller's pool and timeout, and apply this
 // operation's policy after request editors have run.
-func executeArtifactModelRequest(doer HttpRequestDoer, request *http.Request) (*http.Response, error) {
+func (c *Client) executeArtifactModelRequest(request *http.Request, editors []RequestEditorFn) (*http.Response, error) {
+	if err := c.applyEditors(request.Context(), request, editors); err != nil {
+		if request.Body != nil {
+			_ = request.Body.Close()
+		}
+		return nil, err
+	}
+	doer := c.Client
 	request.GetBody = nil
 	var response *http.Response
 	var err error
