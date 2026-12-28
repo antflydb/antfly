@@ -252,7 +252,7 @@ def call(kind, url, model, case, rep):
                 json.dumps(body).encode(),
                 {"Content-Type": "application/json"},
             ),
-            timeout=7200,
+            timeout=int(os.environ.get("REQUEST_TIMEOUT", "1800")),
         )
         for raw in resp:
             line = raw.decode("utf8", "replace").strip()

@@ -67,8 +67,19 @@ case $cmd in
     url=http://127.0.0.1:28992; ready=/health; model=x;;
   *) echo "unknown engine $cmd" >&2; exit 2;;
 esac
-for i in $(seq 900); do curl -s -o /dev/null -f "$url$ready" && break; kill -0 "$pid" 2>/dev/null || { echo SERVER_DIED; exit 1; }; sleep 2; done
-python3 "$here/image_bench.py" "$cases" "$WORK/img-$cmd-$tag.json" "$reps" "$cmd=$cmd=$url=$model=$pid"
+ready_ok=
+for i in $(seq 900); do curl -s -m 10 -o /dev/null -f "$url$ready" && { ready_ok=1; break; }; kill -0 "$pid" 2>/dev/null || { echo SERVER_DIED; exit 1; }; sleep 2; done
+if [ -z "$ready_ok" ]; then
+  echo SERVER_NOT_READY
+  sid=$(ps -o sid= -p "$pid" | tr -d ' ')
+  [ -n "$sid" ] && pkill -9 -s "$sid"
+  kill -9 "$pid" 2>/dev/null
+  exit 1
+fi
+# A hung server or request must not hold the caller's GPU lock: the whole
+# bench is bounded (BENCH_TIMEOUT seconds), and the server is killed below
+# whatever the bench's exit.
+timeout "${BENCH_TIMEOUT:-5400}" python3 "$here/image_bench.py" "$cases" "$WORK/img-$cmd-$tag.json" "$reps" "$cmd=$cmd=$url=$model=$pid"
 # Our server forks the worker that owns the device memory: stop the whole tree.
 # vLLM can outlive SIGTERM (and keep the caller's GPU lock open): escalate.
 sid=$(ps -o sid= -p "$pid" | tr -d ' ')
@@ -77,4 +88,6 @@ for i in $(seq 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
 if kill -0 "$pid" 2>/dev/null; then
   if [ -n "$SETSID" ] && [ -n "$sid" ]; then kill -9 -- "-$sid" 2>/dev/null; else pkill -9 -P "$pid"; kill -9 "$pid"; fi
 fi
+# Whatever is left of the server's session (vLLM's engine core) goes too.
+if [ -n "$sid" ]; then pkill -9 -s "$sid" 2>/dev/null; fi
 sleep 5
