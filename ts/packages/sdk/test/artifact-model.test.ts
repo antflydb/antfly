@@ -57,6 +57,66 @@ describe("artifact model transport", () => {
     expect(fetch).toHaveBeenCalledOnce();
   });
 
+  it("consumes fragmented model replies before the transport reuses its buffer", async () => {
+    const payload = new TextEncoder().encode('{"job_id":23}');
+    const scratch = new Uint8Array(4096);
+    let offset = 0;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          const next = payload[offset++];
+          if (next === undefined) return controller.close();
+          scratch[0] = next;
+          controller.enqueue(scratch.subarray(0, 1));
+        },
+      },
+      { highWaterMark: 0 }
+    );
+    vi.stubGlobal("fetch", async () => new Response(body, { status: 202 }));
+    const client = new AntflyClient({ baseUrl: "https://antfly.test" });
+    const queued = await client.api.PATCH(path, { params, body: change });
+    expect(queued.data).toEqual({ job_id: 23 });
+    expect(body.locked).toBe(false);
+  });
+
+  it("ignores empty chunks after an exact-limit model reply", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("{}".padEnd(1 << 20)));
+        controller.enqueue(new Uint8Array(0));
+        controller.close();
+      },
+    });
+    vi.stubGlobal("fetch", async () => new Response(body));
+    const client = new AntflyClient({ baseUrl: "https://antfly.test" });
+    await expect(client.tables.artifacts.replaceModel("t", "a", change)).resolves.toBeUndefined();
+  });
+
+  it("reports the response limit while a transport keeps another branch open", async () => {
+    const cancel = vi.fn();
+    const [reply, peer] = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array((1 << 20) + 1));
+      },
+      cancel,
+    }).tee();
+    vi.stubGlobal("fetch", async () => new Response(reply));
+    const client = new AntflyClient({ baseUrl: "https://antfly.test" });
+    const result = client.tables.artifacts.replaceModel("t", "a", change).catch((err) => err);
+    try {
+      // Both branches must cancel before the underlying stream can retire.
+      const nextTurn = new Promise<void>((resolve) => setImmediate(resolve));
+      await expect(Promise.race([result, nextTurn])).resolves.toMatchObject({
+        message: expect.stringContaining("exceeded"),
+      });
+      expect(reply.locked).toBe(false);
+    } finally {
+      await peer.cancel();
+      await result;
+    }
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it("bounds automatic decoding of streamed refusals and typed successes", async () => {
     let status = 503;
     const cancel = vi.fn();
