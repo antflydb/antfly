@@ -218,6 +218,25 @@ pub const Module = struct {
         try self.program.launch(ctx, .append_rows, @intCast(rows), 1, 128, &args);
     }
 
+    /// Split count the tensor-core prefill tiles use for this shape, or
+    /// null when the shape takes another path. The tiles combine at most
+    /// two splits, so their partials need far less scratch than `plan`.
+    fn mmaSplits(self: *const Module, ctx: *const Context, q: Query, g: Plan, page_tokens: usize, use_native_prefill: bool, replay: bool) ?u32 {
+        const tuned = !self.use_serial_chunks and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and !replay;
+        if (!(use_native_prefill and tuned and page_tokens == 16 and q.rows >= wide_query_rows)) return null;
+        const max_splits: u32 = if (q.rows < 512) 2 else 1;
+        return if (q.window != 0) 1 else @min(g.splits, max_splits);
+    }
+
+    /// Scratch `run` needs for this shape: zero when the prefill tiles take
+    /// one split, their two-split partials, or the split-key partials.
+    pub fn scratchBytesFor(self: *const Module, ctx: *const Context, query: Query, range: @FieldType(cache.StagedView, "range"), use_native_prefill: bool) !usize {
+        const g = try plan(query, range.visible_start, range.visible_end);
+        const splits = self.mmaSplits(ctx, query, g, range.page_tokens, use_native_prefill, false) orelse return g.scratch_bytes;
+        if (splits == 1) return 0;
+        return try std.math.mul(usize, @as(usize, g.rows_by_heads) * splits, partial_width * @sizeOf(f32));
+    }
+
     pub fn supportsRelativeProjection(self: *const Module, ctx: *const Context, rows: u32, query_heads: u32, kv_heads: u32) bool {
         return !self.use_serial_chunks and ctx.info.compute_major == 12 and
             ctx.info.compute_minor == 1 and rows >= wide_query_rows and kv_heads != 0 and query_heads / kv_heads >= 2;
@@ -250,12 +269,18 @@ pub const Module = struct {
         const relative_basis_bytes = if (fuse_relative) @as(usize, q.relative_extent) * relative_width * 2 else 0;
         const replay_bytes: usize = if (r.replay_position.ptr == 0) 0 else 4;
         if (replay_bytes != 0 and q.rows != 1) return error.InvalidAttentionGeometry;
+        const aligned = (r.query.ptr | r.kv.planes.key.ptr | r.kv.planes.value.ptr) % 16 == 0;
+        const mma_splits = if (aligned) self.mmaSplits(ctx, q, g, page_tokens, r.use_native_prefill, replay_bytes != 0) else null;
+        const scratch_bytes: usize = if (mma_splits) |splits|
+            (if (splits == 1) 0 else @as(usize, g.rows_by_heads) * splits * partial_width * @sizeOf(f32))
+        else
+            g.scratch_bytes;
         try buffer.validateRegions(12, .{
             r.query,           r.kv.planes.key,   r.kv.planes.value, r.relative, projection.query, projection.basis, r.sinks, r.gate,
             r.device_page_ids, r.replay_position, r.scratch,         r.output,
         }, .{
-            q_bytes,              kv_bytes,     kv_bytes,        relative_bytes, relative_query_bytes, relative_basis_bytes, @as(usize, g.rows_by_heads) * 2, q_bytes,
-            range.page_count * 4, replay_bytes, g.scratch_bytes, q_bytes,
+            q_bytes,              kv_bytes,     kv_bytes,      relative_bytes, relative_query_bytes, relative_basis_bytes, @as(usize, g.rows_by_heads) * 2, q_bytes,
+            range.page_count * 4, replay_bytes, scratch_bytes, q_bytes,
         }, .{ 2, 2, 2, 2, 4, 4, 2, 2, 4, 4, 4, 2 }, 10);
         if (ctx.info.compute_major < 8) return error.UnsupportedCudaDevice;
         try self.program.init(ctx);
@@ -299,12 +324,12 @@ pub const Module = struct {
         const page_rows = eager_sm121 and self.use_page_rows and page_tokens == 16 and q.rows >= page_rows_min_queries and q.start >= page_rows_min_position and
             q.rows % shared_query_rows == 0;
         const share_rows = eager_sm121 and q.window == 0 and q.start >= shared_query_min_position and q.rows % shared_query_rows == 0;
-        const mma = r.use_native_prefill and eager_sm121 and page_tokens == 16 and q.rows >= wide_query_rows and (r.query.ptr | r.kv.planes.key.ptr | r.kv.planes.value.ptr) % 16 == 0;
+        const mma = mma_splits != null;
+        std.debug.assert(!mma or eager_sm121);
         if (fuse_relative and (!mma or q.relative_extent == 0 or
             !self.supportsRelativeProjection(ctx, q.rows, q.q_heads, q.kv_heads))) return error.InvalidAttentionGeometry;
         if (mma) {
-            const max_splits: u32 = if (q.rows < 512) 2 else 1;
-            params.splits = if (q.window != 0) 1 else @min(g.splits, max_splits);
+            params.splits = mma_splits.?;
             const wide_global = fuse_relative and q.window == 0 and params.splits == 1 and
                 q.q_heads == 24 and q.kv_heads == 8 and q.relative_extent == 1024 and
                 q.rows >= global_prefill_min_queries and q.start >= global_prefill_min_position;

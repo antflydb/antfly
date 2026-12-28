@@ -32730,7 +32730,8 @@ fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAt
     };
     const page_ids = tensorFromCt(request.page_ids).buffer;
     try self.relative_attention.appendStaged(&self.ctx, view, page_ids, .{ .key = staged[0].buffer, .value = staged[1].buffer }, q.start, channels * 2);
-    const scratch_bytes = @max(1, try relative.scratchBytes(q, request.range.visible_start, request.range.visible_end));
+    const use_native_prefill = q.rows >= relative.wide_query_rows;
+    const scratch_bytes = @max(1, try self.relative_attention.scratchBytesFor(&self.ctx, q, request.range, use_native_prefill));
     // A narrow call's splits follow its visible keys; a planned forward
     // asks for the most it can take, so its layout holds at every depth.
     var lease = try takeOpScratch(self, .relative_attention, scratch_bytes, relative.narrowScratchBound(q));
@@ -32739,7 +32740,7 @@ fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAt
     try self.relative_attention.run(&self.ctx, .{
         // Wide appends take the tensor-core prefill tiles, as the resident
         // decoder's prefill does; the module checks the rest of the shape.
-        .use_native_prefill = q.rows >= relative.wide_query_rows,
+        .use_native_prefill = use_native_prefill,
         .geometry = q,
         .kv = view,
         .device_page_ids = page_ids,
