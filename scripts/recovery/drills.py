@@ -61,7 +61,7 @@ from recovery.key_dependency import (
     archive_ciphers,
     EnvelopeDependency,
     descriptor_fields,
-    valid_source_pin,
+    valid_nonempty_pin,
 )
 
 
@@ -131,6 +131,7 @@ def verify_recovery_archive(antfly, archive, archive_keyring, size, digest):
         protection["format"] != "afe"
         or not valid_archive_size(protection["size_bytes"])
         or protection["size_bytes"] != size
+        or not valid_nonempty_pin(digest)
         or protection["sha256"] != digest
     ):
         raise VerificationError(
@@ -267,6 +268,10 @@ def restore_lite_archive(args, work, archive, archive_keyring, file_keyring, obs
     )
     closed = recovery_generation(destination)
     proof = inspect_destination(antfly, destination, file_keyring)
+    # Distinguish a replaced destination from an inconsistent inspector
+    # receipt. The pinned read still checks for changes during hashing.
+    if not current_generations((closed,)):
+        raise VerificationError("Lite destination replaced or changed during inventory")
     confirm_recovery_digest(closed, proof["sha256"], deadline)
     return {
         "archive": archive_report,
@@ -276,7 +281,7 @@ def restore_lite_archive(args, work, archive, archive_keyring, file_keyring, obs
 
 def lite_restore_evidence(file_protection, probe):
     """Publish only after the unkeyed open failed and the cold document matched."""
-    if not valid_source_pin(probe):
+    if not valid_nonempty_pin(probe):
         raise VerificationError("missing verified Lite probe")
     return {
         "file_key_required": True,

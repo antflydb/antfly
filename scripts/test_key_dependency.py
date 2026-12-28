@@ -241,6 +241,41 @@ def test_conflicting_native_archive_claim_blocks_local_cloud_and_restore(change)
         drills.verify_recovery_archive(cli, "copy", "ring", 7, row["sha256"])
 
 
+@pytest.mark.parametrize("digest", ["0" * 64, hashlib.sha256(b"").hexdigest()])
+def test_empty_pins_cannot_identify_archives_or_restore_checks(digest):
+    from recovery.archives import lite_probe_digest, validate_managed_probe
+
+    def cli(*args):
+        row = dict(archive(), sha256=digest)
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(row))
+
+    retained = archive()
+    del retained["sha256"]
+    with pytest.raises(ValueError):
+        retained_model.retained_dependencies(
+            dict(retained, expected_sha256=digest), False
+        )
+    with pytest.raises(ValueError):
+        retained_model.s3_dependencies(
+            dict(
+                retained,
+                object_id=STREAM,
+                version_id="1",
+                sha256=digest,
+                kms_key_arn="provider",
+            ),
+            False,
+        )
+    with pytest.raises(drills.VerificationError):
+        drills.verify_recovery_archive(cli, "copy", "ring", 7, digest)
+    with pytest.raises(drills.VerificationError):
+        drills.lite_restore_evidence({}, digest)
+    with pytest.raises(ValueError):
+        lite_probe_digest("canary", digest)
+    with pytest.raises(ValueError):
+        validate_managed_probe({"probe_count": 1, "managed_checks_sha256": digest})
+
+
 def test_new_recovery_requires_an_authenticated_stream_dependency():
     row = archive()
 
@@ -324,6 +359,7 @@ def native_repository():
         (1, dict(path="shard-18446744073709551616.afe")),
         (0, dict(role="encrypted_shard")),
         (0, dict(content_sha256="ef" * 32)),
+        (0, dict(content_sha256=hashlib.sha256(b"").hexdigest())),
         (0, dict(stream_id="cd" * 16, key_dependency=envelope(member="cd" * 16))),
     ],
 )

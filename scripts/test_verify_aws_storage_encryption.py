@@ -322,6 +322,7 @@ class AwsEncryptionTest(unittest.TestCase):
                     self.assertEqual(
                         replay_s3_transport(root, fixture, stale=name)[0], 1
                     )
+            empty = hashlib.sha256(b"").hexdigest()
             for path, value in (
                 (("report", "status"), "unverified"),
                 (("report", "started_at"), "2000-01-01T00:00:00Z"),
@@ -330,6 +331,10 @@ class AwsEncryptionTest(unittest.TestCase):
                 (("report", "media_request", "run_id"), "other-run"),
                 (("report", "recovery_role_id"), "AROANEW"),
                 (("report", "archive", "size_bytes"), 199),
+                (("report", "archive", "sha256"), empty),
+                (("report", "lite_restore", "lite_probe_sha256"), empty),
+                (("report", "lite_restore", "file_protection", "sha256"), empty),
+                (("report", "lite_restore", "file_protection", "sha256"), "4" * 64),
                 (("report", "archive", "key_dependency"), None),
                 (("report", "lite_restore", "file_key_required"), False),
                 (("records", 0, "responseElements"), None),

@@ -733,6 +733,10 @@ def test_no_evidence_if_recovery_changes_after_download(
     assert report["status"] == "unverified"
     if fault == "timeout":
         assert report["reason"] == "recovery command timed out"
+    elif fault == "destination":
+        assert "destination replaced" in report["reason"]
+    elif fault == "stale_digest":
+        assert report["reason"] == "recovery file changed during verification"
     else:
         assert "changed" in report["reason"]
     assert "secret-canary" not in str(report)

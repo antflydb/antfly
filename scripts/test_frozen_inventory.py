@@ -889,6 +889,7 @@ def test_collector_verifies_every_slot_with_the_same_scope(
         "scope",
         "owner",
         "sha256",
+        "empty",
         "role",
         "member",
         "key_version",
@@ -914,6 +915,8 @@ def test_spool_descriptor_requires_authenticated_primary_and_scope(spool_row, ch
         spool_row["key_dependency"]["member"] = "another"
     elif change == "sha256":
         proof["sha256"] = "invalid"
+    elif change == "empty":
+        proof["sha256"] = hashlib.sha256(b"").hexdigest()
     elif change == "omitted":
         del proof["key_dependency"]
     elif change == "parent":

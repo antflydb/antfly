@@ -48,7 +48,7 @@ from recovery.evidence import (
 from recovery.key_dependency import (
     EnvelopeDependency,
     archive_ciphers,
-    valid_source_pin,
+    valid_nonempty_pin,
 )
 from recovery.index_controls import WAL_CONTROLS
 from recovery.kind_receipts import (
@@ -357,7 +357,7 @@ def verify_restarts(report, voters):
         if restart.get("worker_stops") != [name for name, _ in ROTATION_STOPS]:
             raise ValueError("incomplete rotation worker stops")
         binding = restart.get("checkpoint_sha256")
-        if not valid_source_pin(binding) or binding in bindings:
+        if not valid_nonempty_pin(binding) or binding in bindings:
             raise ValueError("invalid rotation checkpoint binding")
         bindings.add(binding)
         if restart.get("wal_controls_sha256") != control_digest(rows, voter):
@@ -384,8 +384,8 @@ def verify_restarts(report, voters):
 
 
 def binary_digest(value):
-    if not valid_source_pin(value):
-        raise ValueError("expected a nonzero lowercase SHA-256 digest")
+    if not valid_nonempty_pin(value):
+        raise ValueError("expected a lowercase SHA-256 digest of nonempty input")
     return value
 
 

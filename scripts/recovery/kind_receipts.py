@@ -24,7 +24,11 @@ from recovery.replica_roster import (
     check_restart_cut,
     placement_digest,
 )
-from recovery.key_dependency import EnvelopeDependency, evidence_rows, valid_source_pin
+from recovery.key_dependency import (
+    EnvelopeDependency,
+    evidence_rows,
+    valid_nonempty_pin,
+)
 from recovery.quepaxa import (
     DataProgress as CheckpointProgress,
     RestartCheckpointCapture,
@@ -47,7 +51,6 @@ def auth_receipt(node, owner, row):
         dependency.key_reference != f"{node}-auth"
         or dependency.cipher != "aes256-gcm"
         or not int(row["store_id"], 16)
-        or not valid_source_pin(row["sha256"])
     ):
         raise ValueError("unexpected kind auth key or enrollment")
     return {
@@ -101,7 +104,7 @@ def checked_controls(controls):
     if (
         not isinstance(controls, dict)
         or not required <= controls.keys() <= allowed
-        or not all(valid_source_pin(pin) for pin in controls.values())
+        or not all(valid_nonempty_pin(pin) for pin in controls.values())
     ):
         raise ValueError("invalid kind rotation WAL controls")
     return controls
@@ -123,7 +126,7 @@ def _index(rows, voters, per_voter, stores, envelopes):
             or not re.fullmatch("[0-9a-f]{32}", store)
             or not int(store, 16)
             or store in stores
-            or not valid_source_pin(envelope)
+            or not valid_nonempty_pin(envelope)
             or envelope in envelopes
             or row.get("old_key_rejected") is not True
             or not isinstance(row.get("key_dependency"), dict)

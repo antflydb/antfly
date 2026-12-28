@@ -167,6 +167,19 @@ def test_kind_lite_scan_cannot_be_an_archive(source):
         qualify_report(row, None)
 
 
+@pytest.mark.parametrize("section", ["archive", "original_archive", "file_protection"])
+def test_kind_lite_rejects_matching_empty_digest(section):
+    row = lite_report()
+    digest = hashlib.sha256(b"").hexdigest()
+    row[section]["sha256"] = digest
+    if section == "archive":
+        row["archive_sha256"] = digest
+    if section == "file_protection":
+        row["lite_restore"][section]["sha256"] = digest
+    with pytest.raises(ValueError):
+        qualify_report(row, None)
+
+
 def test_kind_lite_rewrap_does_not_prove_rekey():
     row = lite_report()
     original = row["original_archive"]
@@ -186,7 +199,8 @@ def test_kind_drill_requires_candidate_digest_when_pinned():
         qualify_report(report, "cd" * 32)
     with pytest.raises(ValueError, match="incomplete"):
         qualify_report(dict(report, status="running"), digest)
-    for invalid in (None, "", digest.upper(), digest[:-1]):
+    empty = hashlib.sha256(b"").hexdigest()
+    for invalid in (None, "", digest.upper(), digest[:-1], empty):
         with pytest.raises(ValueError, match="SHA-256"):
             qualify_report(dict(report, binary_sha256=invalid), None)
 
@@ -316,6 +330,7 @@ def test_rotation_rejects_changed_wal_control():
         ("sha256", "1" * 64),
         ("sha256", None),
         ("sha256", "z" * 64),
+        ("sha256", hashlib.sha256(b"").hexdigest()),
         ("wrapping_key_id", "3-wal-1"),
         ("format", "root"),
     ],
@@ -1909,6 +1924,39 @@ def test_saved_fleet_requires_auth_even_with_recomputed_digest(voter):
         rows, restart, report["binary_sha256"]
     )
     with pytest.raises(ValueError, match="auth"):
+        qualify_report(report, None)
+
+
+@pytest.mark.parametrize(
+    "source", ["checkpoint", "auth", "directory", "control", "archive", "volume_path"]
+)
+def test_kind_fleet_rejects_matching_empty_digest(source):
+    from recovery.kind import control_digest, rotation_receipt_digest
+
+    report = fleet_report()
+    empty = hashlib.sha256(b"").hexdigest()
+    restart = report["rotation_restarts"][0]
+    volume = next(row for row in report["volumes"] if row["voter"] == restart["voter"])
+    if source == "checkpoint":
+        restart["checkpoint_sha256"] = empty
+    elif source == "auth":
+        restart["auth"]["sha256"] = empty
+        volume["restored_auth_sha256"] = empty
+        report["isolated_reopens"][0]["auth_sha256"] = empty
+    elif source == "directory":
+        report["rotations"][0]["envelope_sha256"] = empty
+    elif source == "control":
+        report["rotations"][0]["wal_controls"]["wal_current"] = empty
+    elif source == "archive":
+        volume["sha256"] = empty
+    else:
+        volume["restored_path_sha256"] = empty
+    rows = report["rotations"] + report["catalog_rotations"]
+    restart["wal_controls_sha256"] = control_digest(rows, restart["voter"])
+    restart["rotation_receipts_sha256"] = rotation_receipt_digest(
+        rows, restart, report["binary_sha256"]
+    )
+    with pytest.raises(ValueError):
         qualify_report(report, None)
 
 

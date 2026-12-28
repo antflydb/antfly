@@ -499,12 +499,11 @@ class EnvelopeDependency:
     @classmethod
     def directory_receipt(cls, row, *, owner, path):
         cls.check_directory_policy(row, path=path, owner=owner)
-        for field, width in (("store_id", 32), ("sha256", 64)):
-            value = row.get(field)
-            if not isinstance(value, str) or not re.fullmatch(
-                f"[0-9a-f]{{{width}}}", value
-            ):
-                raise ValueError(f"invalid directory receipt {field}")
+        store = row.get("store_id")
+        if not isinstance(store, str) or not re.fullmatch("[0-9a-f]{32}", store):
+            raise ValueError("invalid directory receipt store_id")
+        if not valid_nonempty_pin(row.get("sha256")):
+            raise ValueError("invalid directory receipt sha256")
         return cls.read(row, "directory_key", owner=owner, required=True)
 
     @classmethod
@@ -1427,7 +1426,7 @@ def repository_descriptors(copy, *, required=False):
         digest = row["content_sha256"]
         if (
             row["role"] != role
-            or not re.fullmatch("[0-9a-f]{64}", digest)
+            or not valid_nonempty_pin(digest)
             or path in descriptors
             or descriptor.member in streams
             or digest in digests
@@ -1511,7 +1510,7 @@ def restore_spool_descriptors(copy, *, owner=None):
                 "key_dependency",
             }
             or proof.get("format") != "restore_spool_key"
-            or not valid_source_pin(proof.get("sha256"))
+            or not valid_nonempty_pin(proof.get("sha256"))
         ):
             raise ValueError("invalid restore spool identity")
         member = restore_decoder_owner(scope, primary.member)
