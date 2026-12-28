@@ -1236,6 +1236,16 @@ pub const DBCore = struct {
     }
 
     pub fn saveAppliedSequence(self: *DBCore, index_name: []const u8, sequence: u64) !void {
+        try self.persistSequence(index_name, sequence, .set);
+    }
+
+    /// Normal replay can finish after the next primary writer has already
+    /// published inline. Only an explicit reset may rewind its progress.
+    pub fn advanceAppliedSequence(self: *DBCore, index_name: []const u8, sequence: u64) !void {
+        try self.persistSequence(index_name, sequence, .advance);
+    }
+
+    fn persistSequence(self: *DBCore, index_name: []const u8, sequence: u64, mode: enum { set, advance }) !void {
         const cfg = self.index_manager.get(index_name);
         const config_hash = if (cfg) |value|
             types.indexConfigHash(value.*)
@@ -1281,7 +1291,7 @@ pub const DBCore = struct {
                 .config_hash = config_hash,
             });
         }
-        try apply_state.saveAppliedSequenceUpdate(self.store, .{
+        const update = apply_state.AppliedSequenceUpdate{
             .index_name = index_name,
             .sequence = sequence,
             .config_hash = config_hash,
@@ -1289,7 +1299,11 @@ pub const DBCore = struct {
                 entry.index.servingActiveCountForCheckpoint()
             else
                 null,
-        });
+        };
+        switch (mode) {
+            .set => try apply_state.saveAppliedSequenceUpdate(self.store, update),
+            .advance => try apply_state.saveAppliedSequences(self.store, &.{update}),
+        }
     }
 
     pub fn saveProjectionCheckpoint(self: *DBCore, index_name: []const u8, checkpoint: apply_state.ProjectionCheckpoint) !void {

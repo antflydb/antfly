@@ -1456,6 +1456,7 @@ const BatchExecutionContext = execution_resources.BatchExecutionContext;
 
 const ReplayApplyContext = struct {
     db: *DB,
+    wait: derived_executor_mod.VisibilityWait = .{},
     dense_bulk_session_scope: DenseBulkSessionScope = .auto,
     dense_capture_lease: ?index_manager_mod.IndexManager.DensePostingCaptureLease = null,
     dense_window_sequence: u64 = 0,
@@ -22570,7 +22571,15 @@ pub const DB = struct {
             // larger than a scheduler turn. The directory is their durable
             // namespace marker: clear only the writer marker here, detach the
             // intent below, then let paged orphan collection drain the keys.
-            try self.core.index_manager.clearRepairShadow(alloc, shadow_root);
+            // Cancellation before the first checkpoint makes this
+            // candidate non-resumable. Orphan cleanup may have already
+            // removed the directory, including between unlink and fsync.
+            // Only the inactive, validated candidate can treat that as
+            // successful cleanup. Always retire its durable intent below.
+            self.core.index_manager.clearRepairShadow(alloc, shadow_root) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
         } else if (self.core.index_manager.generation_storage orelse self.primary_lsm_storage) |storage| {
             try storage.deleteTree(shadow_root);
         } else if (comptime builtin.os.tag == .freestanding) {
@@ -48154,6 +48163,18 @@ pub const DB = struct {
     }
 
     const ReplayDrainOptions = struct {
+        fn drainError(options: @This(), err: anyerror) anyerror {
+            if (options.visibility_cut != null) return switch (err) {
+                error.CatchUpDeadlineExceeded => error.EnrichmentWaitTimeout,
+                else => err,
+            };
+            return switch (err) {
+                error.EnrichmentWaitCanceled => error.Canceled,
+                error.EnrichmentWaitTimeout => error.CatchUpDeadlineExceeded,
+                else => err,
+            };
+        }
+
         truncate_replay: bool = true,
         /// Empty selects all indexes; foreground curation selects its graph.
         index_names: []const []const u8 = &.{},
@@ -81841,7 +81862,7 @@ fn replayPublicationSequence(
 
 fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through: u64, names: []const []const u8) !void {
     try enforcePortableRuntimeGateOptional(ctx.portable_runtime_activation_pending);
-    var lease = try ctx.executor.claimCallerReplay(.{}, null);
+    var lease = try ctx.executor.claimCallerReplay(.{});
     defer lease.release();
     const managed_indexes = try ctx.index_manager.managedIndexes(ctx.alloc);
     defer {
@@ -82260,11 +82281,24 @@ fn replayPendingDerivedBatches(
 ) !void {
     if (!self.core.hasManagedIndexes()) return;
 
-    const wait: derived_executor_mod.VisibilityWait = if (options.visibility_cut) |cut| cut.wait else .{
+    var wait: derived_executor_mod.VisibilityWait = if (options.visibility_cut) |cut| cut.wait else .{
         .cancellation = options.cancellation,
         .deadline_ns = options.deadline_ns,
     };
-    var lease = try self.executor.claimCallerReplay(wait, options.restore_cancel);
+    const Signals = struct {
+        request: types.CancellationToken,
+        restore: ?types.RepairCancelCheck,
+
+        fn cancelled(ptr: *const anyopaque) bool {
+            const signals: *const @This() = @ptrCast(@alignCast(ptr));
+            return signals.request.isCancelled() or signals.restore.?.requested();
+        }
+    };
+    // The caller, per-window scanner and snapshot admission all borrow
+    // these signals synchronously. No callback escapes this drain.
+    const signals = Signals{ .request = wait.cancellation, .restore = options.restore_cancel };
+    if (signals.restore != null) wait.cancellation = .{ .ptr = &signals, .is_cancelled_fn = Signals.cancelled };
+    var lease = self.executor.claimCallerReplay(wait) catch |err| return options.drainError(err);
     defer lease.release();
     const previous_activity = types.write_stall_trace.enterActivity("derived_replay");
     defer _ = types.write_stall_trace.enterActivity(previous_activity);
@@ -82275,6 +82309,7 @@ fn replayPendingDerivedBatches(
         progress_ctx: ?*anyopaque,
         progress_hook: ?ReplayProgressHook,
         track_dense: bool = false,
+        persisted_sequence: ?u64 = null,
         target_sequence: u64 = 0,
         scanned_entries: u64 = 0,
         applied_entries: u64 = 0,
@@ -82304,7 +82339,8 @@ fn replayPendingDerivedBatches(
             const wal_trace_scope = wal_trace.scope(.progress);
             defer wal_trace_scope.end();
             const progress: *PersistReplayProgressContext = @ptrCast(@alignCast(ctx));
-            try progress.db.core.saveAppliedSequence(index_name, sequence);
+            try progress.db.core.advanceAppliedSequence(index_name, sequence);
+            progress.persisted_sequence = sequence;
             try progress.publish(index_name);
         }
     };
@@ -82465,6 +82501,7 @@ fn replayPendingDerivedBatches(
     var saw_entries = false;
     var replay_ctx = ReplayApplyContext{
         .db = self,
+        .wait = wait,
         .dense_bulk_session_scope = .external,
     };
     for (managed_indexes) |index_ref| {
@@ -82479,10 +82516,17 @@ fn replayPendingDerivedBatches(
             break :blk target;
         } else try self.probeDerivedReplayTargetSequence(self.alloc, resources.replay_source, index_ref, applied);
         persist_progress_ctx.target_sequence = target_sequence;
+        persist_progress_ctx.persisted_sequence = null;
         persist_progress_ctx.scanned_entries = 0;
         persist_progress_ctx.applied_entries = 0;
         persist_progress_ctx.track_dense = use_dense_catch_up;
         persist_progress_ctx.active = use_dense_catch_up and target_sequence > applied;
+        errdefer if (lease.executor != null and persist_progress_ctx.active) {
+            // This caller still owns the lane. A cancelled window or
+            // failed progress callback cannot leave phantom replay debt.
+            self.async_context.stats.dense_catch_up.active.store(0, .monotonic);
+            setDenseCatchUpPhase(self.async_context, .idle);
+        };
         if (use_dense_catch_up) {
             setDenseCatchUpProgress(self.async_context, .{
                 .sequence = applied,
@@ -82559,10 +82603,7 @@ fn replayPendingDerivedBatches(
                 .load_partial_fn = if (bounded_full_text) PartialReplayProgress.load else null,
                 .save_partial_fn = if (bounded_full_text) PartialReplayProgress.save else null,
             },
-        ) catch |err| {
-            if (options.visibility_cut != null and err == error.CatchUpDeadlineExceeded) return error.EnrichmentWaitTimeout;
-            return err;
-        };
+        ) catch |err| return options.drainError(err);
         if (openProfileEnabled()) logReplayCatchUpProfile(index_ref, applied, stats);
         if (use_dense_catch_up) {
             _ = try resources.index_manager.runDenseLsmMaintenanceByName(index_ref.name, denseCatchUpMaintenanceSteps());
@@ -82585,9 +82626,15 @@ fn replayPendingDerivedBatches(
             return err;
         };
         if (publication) |sequence| {
-            try resources.index_manager.checkpointLsmWalForManagedIndex(index_ref);
-            try finishReplayCapture(&replay_ctx, index_ref, sequence);
-            try self.core.saveAppliedSequence(index_ref.name, sequence);
+            // The last completed window already sealed and persisted its
+            // effects before calling the progress observer. A newer writer
+            // may have advanced the generation in that callback. A dense
+            // capture still has to finalize before recording its coverage.
+            if (persist_progress_ctx.persisted_sequence != sequence or replay_ctx.dense_capture_lease != null) {
+                try resources.index_manager.checkpointLsmWalForManagedIndex(index_ref);
+                try finishReplayCapture(&replay_ctx, index_ref, sequence);
+                try self.core.advanceAppliedSequence(index_ref.name, sequence);
+            }
         } else try abortReplayCapture(&replay_ctx, index_ref);
         if (options.bounded_replay)
             replay_state.replay_budget.observe(replay_lane, adaptive_budget, monotonicTimeNs() - replay_started, stats.scanned_entries, false);
@@ -83839,8 +83886,20 @@ fn applyDerivedBatchToIndexReplay(ctx_ptr: *anyopaque, batch: derived_types.Deri
     const replay_ctx: *ReplayApplyContext = @ptrCast(@alignCast(ctx_ptr));
     const self = replay_ctx.db;
     const resources = self.core.asyncResources();
-    if (!try batchAdvancesManagedIndexApplyStateForReplay(resources.index_manager, batch, index_ref)) {
-        try local_mutation.applyAssetPublicationMetadataContext(self.async_context, batch, index_ref.name, null);
+    const advances = try batchAdvancesManagedIndexApplyStateForReplay(resources.index_manager, batch, index_ref);
+    if (!advances and batch.changed_artifact_keys.len == 0) return false;
+    const wait = replay_ctx.wait;
+    // A capture may be waiting while the caller owns the replay lane.
+    // Use the original wait for admission and never reacquire it inside
+    // either apply path. Unbounded replay keeps normal blocking admission.
+    var admitted: ?snapshot_admission_mod.SnapshotAdmission.MutationLease = if (wait.deadline_ns != null or wait.cancellation.ptr != null)
+        try self.acquireSnapshotReplayMutationWithin(self.backend_runtime.controlIo() orelse self.backend_runtime.io(), wait)
+    else
+        null;
+    const borrowed = if (admitted) |*lease| lease else null;
+    if (!advances) {
+        defer if (admitted) |*lease| lease.release();
+        try local_mutation.applyAssetPublicationMetadataContext(self.async_context, batch, index_ref.name, borrowed);
         return false;
     }
     // See applyDerivedBatchToIndexReplayContext: irrelevant tail windows must
@@ -83860,7 +83919,10 @@ fn applyDerivedBatchToIndexReplay(ctx_ptr: *anyopaque, batch: derived_types.Deri
         .dense_bulk_session_scope = replay_ctx.dense_bulk_session_scope,
         .require_graph_resolution_contract = true,
     };
-    applyDerivedBatchToIndexContextProfiled(&ctx, batch, index_ref, null, true, null) catch |err| switch (err) {
+    const result = applyDerivedBatchToIndexContextProfiled(&ctx, batch, index_ref, null, true, borrowed);
+    // Failure handling can itself enter repair admission.
+    if (admitted) |*lease| lease.release();
+    result catch |err| switch (err) {
         // External-vector dense indexes can discover a missing artifact while
         // replaying an otherwise valid journal window. Existing generations
         // turn that into durable repair debt; initial materialization keeps it
@@ -149542,8 +149604,13 @@ test "statement repair drops obsolete temporal recipes before reloading a newer 
     }
 }
 
-fn checkTemporalGenerationResume(mode: enum { ordinary, replica, replica_replacement }) !void {
+test "statement repair restarts a replica temporal replacement after collection before its first checkpoint" {
+    try checkTemporalGenerationResume(.replica_collected);
+}
+
+fn checkTemporalGenerationResume(mode: enum { ordinary, replica, replica_replacement, replica_collected }) !void {
     const replica_only = mode != .ordinary;
+    const replacement = mode == .replica_replacement or mode == .replica_collected;
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");
     defer path_tmp.cleanup();
@@ -149698,7 +149765,7 @@ fn checkTemporalGenerationResume(mode: enum { ordinary, replica, replica_replace
             .{ .key = "doc:a", .value = "{\"category\":\"tools\",\"at\":\"2026-12-01T01:00:00Z\"}" },
             .{ .key = "doc:b", .value = "{\"category\":\"books\",\"at\":\"2026-12-01T02:00:00Z\"}" },
         };
-        if (mode == .replica_replacement) {
+        if (replacement) {
             for (0..writes.len) |i| try db.batch(.{ .writes = writes[i..][0..1], .sync_level = .write });
             _ = (try db.admitManagedIndex(cfg)) orelse return error.TestUnexpectedResult;
             try Follower.publish(&db, repair_options);
@@ -149715,7 +149782,22 @@ fn checkTemporalGenerationResume(mode: enum { ordinary, replica, replica_replace
             }
         } else try db.batch(.{ .writes = &writes, .sync_level = .write });
         repair_id = (try db.admitManagedIndex(cfg)) orelse return error.TestUnexpectedResult;
-        if (mode == .replica_replacement) try Follower.status(&db, cfg.name, true);
+        if (replacement) try Follower.status(&db, cfg.name, true);
+        if (mode == .replica_collected) {
+            // A cancelled first scan left the candidate in durable state
+            // without a cursor. Orphan cleanup already removed its root.
+            try db.updateIndexRepairIntent(alloc, repair_id, .{ .phase = .preflight });
+            try db.updateIndexRepairIntent(alloc, repair_id, .{
+                .phase = .building,
+                .candidate_relative_path = ".repair-shadow-collected/indexes/analytics_idx",
+                .replace_candidate_path = true,
+            });
+            try Follower.status(&db, cfg.name, true);
+            try Follower.publish(&db, repair_options);
+            try Follower.status(&db, cfg.name, false);
+            try Histogram.check(&db, true);
+            return;
+        }
         var yield_options = repair_options;
         yield_options.yield_check = .{ .ptr = &yield_token, .is_requested = Yield.requested };
         const first = try db.advanceIndexRepairIntent(alloc, repair_id, yield_options);
@@ -149724,7 +149806,7 @@ fn checkTemporalGenerationResume(mode: enum { ordinary, replica, replica_replace
         try std.testing.expect(!first.repaired);
         try std.testing.expectEqual(@as(u64, 1), first.documents_reprocessed);
 
-        if (mode != .replica_replacement) try Histogram.check(&db, false);
+        if (!replacement) try Histogram.check(&db, false);
         try std.testing.expect(aggregations_mod.resolveTemporalAlgebraicIndex(db.core.index_manager, cfg.name) == null);
         var state = try db.loadIndexRepairState(alloc);
         defer state.deinit(alloc);
@@ -149750,7 +149832,7 @@ fn checkTemporalGenerationResume(mode: enum { ordinary, replica, replica_replace
     });
     defer reopened.close();
     try std.testing.expectEqual(repair_id, (try reopened.indexRepairIdForIndex(alloc, cfg.name)).?);
-    if (mode == .replica_replacement) {
+    if (replacement) {
         try Follower.status(&reopened, cfg.name, true);
         try Follower.publish(&reopened, repair_options);
         try Follower.status(&reopened, cfg.name, false);
@@ -174278,6 +174360,122 @@ fn expectOrderedNoWorkerGraphDrain(direct: bool) !void {
     try std.testing.expectEqual(@as(usize, 1), edges.len);
     try std.testing.expectEqualStrings("doc:b", edges[0].target);
     try std.testing.expectEqual(@as(f64, 7), edges[0].weight);
+}
+
+test "statement repair no worker replay completion cannot rewind a newer inline publication" {
+    const T = StatementTemporalCoverageTest;
+    const Probe = struct {
+        db: *DB,
+        first: u64,
+        next: execution_resources.BatchVisibilityCompletion = .{},
+
+        fn published(ptr: *anyopaque, name: []const u8, progress: ReplayProgress) anyerror!void {
+            const state: *@This() = @ptrCast(@alignCast(ptr));
+            if (state.next.sequence != null or !std.mem.eql(u8, T.cfg.name, name) or progress.sequence != state.first) return;
+            // The progress hook runs after this window's durable publication.
+            // Simulate a second primary writer at that exact boundary. Keep
+            // its visibility wait outside the current caller replay lease.
+            try state.db.batchInternal(.{
+                .writes = &.{.{ .key = "move", .value = T.late }},
+                .sync_level = .full_index,
+            }, null, .{ .visibility_completion = &state.next });
+            const newer = state.next.sequence orelse return error.MissingVisibilityTarget;
+            try std.testing.expect(newer > state.first and state.next.targets.served_inline);
+            try std.testing.expectEqual(newer, try state.db.core.loadAppliedSequence(T.a, T.cfg.name));
+        }
+    };
+    var tmp = try TestDirectory.init("no-worker-inline-preserves-progress");
+    defer tmp.cleanup();
+    var db = try DB.open(T.a, tmp.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .start_independent_maintenance = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.addIndex(T.cfg);
+    try db.batch(.{ .writes = &.{.{ .key = "move", .value = T.early }}, .sync_level = .write });
+    const first = db.core.nextDerivedSequence();
+    try std.testing.expect(!db.executor.hasWorkers());
+    try std.testing.expect(try db.core.loadAppliedSequence(T.a, T.cfg.name) < first);
+    var probe: Probe = .{ .db = &db, .first = first };
+    defer probe.next.deinit(T.a);
+    try replayPendingDerivedBatches(&db, &probe, Probe.published, .{
+        .visibility_cut = .{ .through = first, .wait = .{} },
+    });
+    const newer = probe.next.sequence orelse return error.MissingVisibilityTarget;
+    try std.testing.expectEqual(newer, try db.core.loadAppliedSequence(T.a, T.cfg.name));
+    try db.waitForSyncLevelWithCancellation(probe.next.sync_level, newer, probe.next.targets, .{}, probe.next.enrichment_fully_precomputed);
+    try std.testing.expectEqual(newer, try db.core.loadAppliedSequence(T.a, T.cfg.name));
+}
+
+test "statement repair no worker replay maps expired maintenance and synchronous deadlines separately" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("no-worker-deadline");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addIndex(StatementTemporalCoverageTest.cfg);
+    try std.testing.expectError(error.CatchUpDeadlineExceeded, replayPendingDerivedBatches(&db, null, null, .{ .deadline_ns = 0 }));
+    try std.testing.expectError(error.EnrichmentWaitTimeout, replayPendingDerivedBatches(&db, null, null, .{
+        .visibility_cut = .{ .through = 1, .wait = .{ .deadline_ns = 0 } },
+    }));
+    var flag = std.atomic.Value(bool).init(true);
+    const canceled = types.CancellationToken.fromAtomic(&flag);
+    try std.testing.expectError(error.Canceled, replayPendingDerivedBatches(&db, null, null, .{ .cancellation = canceled }));
+    try std.testing.expectError(error.EnrichmentWaitCanceled, replayPendingDerivedBatches(&db, null, null, .{
+        .visibility_cut = .{ .through = 1, .wait = .{ .cancellation = canceled } },
+    }));
+    try replayPendingDerivedBatches(&db, null, null, .{});
+}
+
+test "statement repair no worker visibility deadline bounds replay snapshot admission" {
+    if (comptime builtin.os.tag == .freestanding or builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("no-worker-replay-capture");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+    });
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"title\"}" });
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"alpha\"}" }}, .sync_level = .write });
+    const prior = try db.core.loadAppliedSequence(a, "text");
+    const through = db.core.nextDerivedSequence();
+    try std.testing.expect(prior < through);
+    try std.testing.expectEqual(through, try db.managedIndexReplayTargetSequence(a, "text", .full_text, prior));
+
+    const Waiter = struct {
+        database: *DB,
+        target: u64,
+        done: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            defer self.done.store(true, .release);
+            self.database.runDerivedUntilTargetsWithVisibilityWait(self.target, &.{"text"}, .{
+                .deadline_ns = monotonicTimeNs() +| 250 * std.time.ns_per_ms,
+            }) catch |err| {
+                self.failure = err;
+            };
+        }
+    };
+    var held = db.core.snapshot_replay_admission.acquireCapture();
+    defer held.release();
+    var waiter: Waiter = .{ .database = &db, .target = through };
+    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    const stop = monotonicTimeNs() +| 3 * std.time.ns_per_s;
+    while (!waiter.done.load(.acquire) and monotonicTimeNs() < stop) platform_time.yieldNow();
+    const stopped_before_release = waiter.done.load(.acquire);
+    held.release();
+    thread.join();
+    try std.testing.expect(stopped_before_release);
+    try std.testing.expectEqual(@as(?anyerror, error.EnrichmentWaitTimeout), waiter.failure);
+    try std.testing.expectEqual(prior, try db.core.loadAppliedSequence(a, "text"));
+    try db.runDerivedUntilTargets(through, &.{"text"});
+    try std.testing.expectEqual(through, try db.core.loadAppliedSequence(a, "text"));
 }
 
 test "statement repair no worker full index projects each inline hour once and drains a write gap" {

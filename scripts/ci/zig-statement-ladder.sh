@@ -228,6 +228,10 @@ for required in \
     "statement repair split leaves an empty encoded parent at the committed tip after an abandoned reservation" \
     "catchUpIndex rechecks cancellation after scan progress and window admission before applying" \
     "catchUpIndex refuses to open an apply window after its deadline" \
+    "statement repair no worker replay completion cannot rewind a newer inline publication" \
+    "statement repair no worker replay maps expired maintenance and synchronous deadlines separately" \
+    "statement repair no worker visibility deadline bounds replay snapshot admission" \
+    "statement repair restarts a replica temporal replacement after collection before its first checkpoint" \
     "statement repair no worker context deletes preserve earlier text insertions" \
     "statement repair no worker child range publication preserves earlier text insertions" \
     "statement repair no worker direct graph TTL cannot skip another edge" \

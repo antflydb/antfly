@@ -71,30 +71,24 @@ pub const Executor = struct {
         }
     };
 
-    pub fn claimCallerReplay(self: *Executor, wait: VisibilityWait, restore: ?types.RepairCancelCheck) !ReplayLease {
+    pub fn claimCallerReplay(self: *Executor, wait: VisibilityWait) !ReplayLease {
         if (self.hasWorkers()) return .{};
         const Control = struct {
             wait: VisibilityWait,
-            restore: ?types.RepairCancelCheck,
-
-            fn check(this: @This()) !void {
-                if (this.restore) |check_restore| if (check_restore.requested()) return error.Canceled;
-                try this.wait.check();
-            }
 
             pub fn isCancelled(this: @This()) bool {
-                this.check() catch return true;
+                this.wait.check() catch return true;
                 return false;
             }
         };
-        const control = Control{ .wait = wait, .restore = restore };
-        try control.check();
+        const control = Control{ .wait = wait };
+        try wait.check();
         if (!self.caller_replay.tryLockExclusive()) {
             if (comptime builtin.os.tag == .freestanding or builtin.single_threaded) return error.ResourceTemporarilyUnavailable;
             try self.acquireContendedCallerReplay(control);
         }
         errdefer self.caller_replay.unlockExclusive();
-        try control.check();
+        try wait.check();
         return .{ .executor = self };
     }
 
@@ -102,7 +96,7 @@ pub const Executor = struct {
         const io = self.caller_replay.io orelse std.Io.Threaded.global_single_threaded.io();
         self.caller_replay.lockExclusiveIo(io, @as(?@TypeOf(control), control)) catch |err| switch (err) {
             error.Cancelled => {
-                try control.check();
+                try control.wait.check();
                 return error.Canceled;
             },
             else => return err,
