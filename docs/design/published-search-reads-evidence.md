@@ -9,6 +9,37 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+### Main run 2127c
+
+At `43478ee731`, using the Debug flags from 2122, the policy suite passed
+68 cases, the data runtime passed 55 and the component suite passed 688.
+The QuePaxa metadata target passed 50, the owner target nine and Lite
+78. The public catalog NDJSON test passed. The rerun includes both a
+cold-load cancellation at a real suspension and cancellation during
+a policy scan. These counts apply to the individual build targets.
+
+On the earlier server at `5743f3b809`, 67 of 68 distributed cases
+passed on their first attempt. The restart-coalesced case stopped while
+requesting an enrollment proof, before the first application write.
+The original process returned exit code 1 without a diagnostic, so its
+cause remains unconfirmed. A separate test started the metadata service
+before the data owner at 5, 100 and 1,000 ms control intervals. In each
+case the real CLI returned `FileNotFound` before local registration
+and could issue a proof once the matching live identity was advertised.
+At `29b88081be` the fixture checks the advertised reporter, physical
+root and verifier before its single proof request. All six restart and
+visibility cases passed with the revised fixture and the earlier server.
+
+The trace on that earlier server also showed different errors at the two
+ends of a synchronous callback. For example, the owner reported
+`NotLeader` and the receiving runtime reported
+`InvalidRelationalPredicate`. Treat those old receiver labels as
+invalid diagnostic evidence. Test the checked dispatch boundary at
+`1b84cdc276` and `77a74ec77b` with foreign callbacks and compare
+matching owner and handler events by group and local deadline on traced
+builds. The fixture retains at most 128 pending comparisons and never
+reports the contents of a query.
+
 ### Main runs 2126 and 2127
 
 Both runs used the Debug flags from 2122 and included upstream `febf5f8972`.

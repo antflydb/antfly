@@ -278,6 +278,14 @@ token or reloading the same historical row. A query that fails before
 delivering a new cursor must release its own provisional references.
 A failed continuation cannot invalidate a different caller's readers.
 
+Each adapter that wraps a delivery must carry the caller's authorization
+through to the consumer. At handoff, validate the remote owner first,
+then the local caller. Only then may a native graph consumer, typed
+row consumer or response writer receive results. A streamed grant can
+expire after headers have been sent. Stop writing on denial, cancellation
+or timeout, preserve the cause internally and close the incomplete stream.
+Do not attempt another response on a partially delivered stream.
+
 ## Range persistence and activation boundary
 
 GlobalReplayKind reserves each store-wide replay family in one enum.
@@ -400,6 +408,16 @@ The buffer belongs to the attempt until a successful check transfers
 it once. Cancellation or resampling frees any unconsumed buffer.
 
 ### Delivery and retirement
+
+A linked runtime and its caller may assign different numbers to the same
+Zig error. Use the checked callback boundary in both directions. The
+producer validates the call contract and translates errors to stable
+statuses. The receiver decodes into its own error set. A callback with
+the local dispatcher can call its typed implementation directly. Carry
+the producer's dispatcher when forwarding an existing callback and use
+a local one when introducing a wrapper. API kernel ABI 62 covers
+installation, participant reads, handoff, retirement, scheduling and
+query delivery. Keep the API and data runtimes on compatible builds.
 
 Map pre-dispatch mount failures to portable admission errors inside
 the storage worker. A coordinator can rediscover a live voter only for
@@ -781,6 +799,17 @@ releasing all admission state. A receipt that might have reached Raft
 requires decision recovery. A displaced reader releases every acquired
 pin before waiting. A retained reader verifies the same mount, term,
 authority and completed prefix under its original deadline.
+
+The scheduler distinguishes a commit notification from a clock sample.
+A periodic sweep may narrow its target after observing every local range
+in the same layout. A new decision discovered too late for earlier
+ranges remains eligible for a prompt follow-up. A busy range retries the
+last target selected for it, even if the next preflight fails. If no
+preflight succeeded and there was no exact decision, retain the need
+for periodic repair without crediting the clock as an attempted close.
+Otherwise a new commit below that clock could wait for the entire regular
+tick. Losing leadership or a mount invalidates duplicate suppression.
+These scheduling hints never certify visibility.
 
 ### Binding an idle close to cached readers
 

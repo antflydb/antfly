@@ -46,9 +46,11 @@ workloads and report outliers separately from correctness failures.
 
 Main includes `febf5f8972`. [Run 2122](published-search-reads-evidence.md#main-runs-2122-and-2123)
 passed 72 distributed cases. [Runs 2126 and 2127](published-search-reads-evidence.md#main-runs-2126-and-2127)
-confirmed the Lite text minimum and dense reopen fixes. The 687 component
-tests and 50 QuePaxa metadata tests passed on 2127. **Release is blocked**
-pending the cancellation rerun and full qualification on one revision.
+confirmed the Lite text minimum and dense reopen fixes. The
+[2127c rerun](published-search-reads-evidence.md#main-run-2127c)
+passed the cancellation checks, 688 component tests and 50 QuePaxa
+metadata tests. **Release is blocked** pending full qualification on
+one revision, including new callback and admission regressions.
 The [2125 profile](published-search-reads-evidence.md#main-runs-2124-and-2125)
 verified 6,438 reads and 1,200 indexed replacements on the full skewed
 workload. It missed 258 scheduled slots and overlapped other builds.
@@ -147,6 +149,16 @@ and fresh results separate. Record failures, skipped arms, reader cadence,
 host contention, CPU time, queue wait and wall time alongside throughput,
 latency percentiles and retention. A failing baseline cannot establish a
 speedup. Include the release line when backport qualification begins.
+
+Use `--reuse PREVIOUS_RESULTS` with a fresh output directory to repeat a
+matrix cell or to change only runtime parameters. A release comparison
+requires a verified build on the same host with identical clean source
+revisions, toolchain, build arguments, executables and set of arms.
+Recheck the binary digests on every invocation. A discarded timing run
+can supply a verified build. Its observations never count in the next
+run. Check the layout, timing, four reader streams and alternating 24- and
+120-row receipts against the requested workload. Report both batch
+sizes alongside pooled write latency.
 
 For diagnosis use `--size large --optimized --isolated --serial`.
 This keeps the release dataset and the medium run length. One worker
