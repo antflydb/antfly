@@ -63556,6 +63556,8 @@ test "api http server durability-pending restore preserves committed metadata" {
     try backups_api.writeManifest(alloc, backup_root_abs, &multi_manifest);
 
     const FakeSource = struct {
+        const topology = @import("../metadata/topology_protocol.zig");
+
         created: bool = false,
         dropped: bool = false,
 
@@ -63566,8 +63568,8 @@ test "api http server durability-pending restore preserves committed metadata" {
                     .status = status,
                     .admin_snapshot = adminSnapshot,
                     .free_admin_snapshot = freeAdminSnapshot,
-                    .create_table = createTable,
-                    .drop_table = dropTable,
+                    .create_table_with_receipt = createTable,
+                    .drop_table_exact = dropTable,
                 },
             };
         }
@@ -63583,6 +63585,7 @@ test "api http server durability-pending restore preserves committed metadata" {
                     .table_id = 1,
                     .name = "docs",
                     .description = "docs table",
+                    .schema_json = tables_api.default_schema_json,
                     .indexes_json = tables_api.default_indexes_json,
                     .replication_sources_json = "[]",
                     .placement_role = "data",
@@ -63611,17 +63614,24 @@ test "api http server durability-pending restore preserves committed metadata" {
 
         fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
 
-        pub fn createTable(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, _: tables_api.CreateTableRequest) !void {
+        pub fn createTable(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, request: tables_api.CreateTableRequest) !?topology.CreateReceipt {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqualStrings("docs", table_name);
+            // As in the catalog, an omitted schema projects as the default.
+            try std.testing.expectEqualStrings(tables_api.default_schema_json, tables_api.effectiveSchemaJson(request.schema_json));
+            try std.testing.expect(!self.created);
             self.created = true;
+            return .{ .table_id = 1, .fence = .{ .transition = 2 } };
         }
 
-        pub fn dropTable(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8) !void {
+        pub fn dropTable(ptr: *anyopaque, a: std.mem.Allocator, target: topology.DropTarget) !topology.DropResult {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            try std.testing.expectEqualStrings("docs", table_name);
-            self.created = false;
             self.dropped = true;
+            try std.testing.expectEqualStrings("docs", target.name);
+            try target.check(1);
+            try target.checkCreation(2, 0);
+            self.created = false;
+            return .{ .table_id = 1, .expected_transition_generation = 2, .group_ids = try a.alloc(u64, 0) };
         }
     };
 
@@ -63737,11 +63747,13 @@ test "api http server durability-pending restore preserves committed metadata" {
     try std.testing.expectEqual(@as(u16, 202), restore_resp.status);
     const terminal_restore = try waitForTerminalRestoreJobAlloc(alloc, &server, restore_resp.body);
     defer alloc.free(terminal_restore);
+    var terminal_state = try std.json.parseFromSlice(restore_jobs.JobState, alloc, terminal_restore, .{ .ignore_unknown_fields = true });
+    defer terminal_state.deinit();
+    try std.testing.expectEqual(restore_jobs.Phase.succeeded, terminal_state.value.phase);
     try std.testing.expect(state.restored.load(.acquire));
     try std.testing.expect(source.created);
     try std.testing.expect(!source.dropped);
     try std.testing.expectEqual(@as(usize, 2), write_source.restore_calls);
-    try std.testing.expect(std.mem.indexOf(u8, terminal_restore, "\"succeeded\"") != null);
 }
 
 test "api restore rollback uses only the catalog creation receipt across name reuse" {
