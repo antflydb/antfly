@@ -143,10 +143,13 @@ pub fn round(
     newest: i64,
     start: usize,
     k: usize,
-    activation: CT,
+    /// The hidden row that chose `newest`; null only for a round without
+    /// drafts (`k = 0`), whose verify row gives the next round's.
+    activation: ?CT,
     suppress: []const i32,
 ) !Round {
     if (k + 1 > max_rows or start == 0) return error.InvalidSpeculativeK;
+    if (activation == null and k != 0) return error.MissingGemma4MtpActivation;
     var positions: [max_rows]u64 = undefined;
     for (0..k + 1) |i| positions[i] = start + i;
     const value = std.math.cast(i32, newest) orelse return error.InvalidTokenId;
@@ -190,7 +193,7 @@ fn roundForward(
     newest_upload: CT,
     start: usize,
     k: usize,
-    activation_in: CT,
+    activation_in: ?CT,
     suppress: []const i32,
     fold: bool,
 ) !Round {
@@ -239,7 +242,7 @@ fn roundForward(
     // token is, so one recorded round guides the next. Named by the tensor
     // (`adopt`), every round diverged from the record at the assistant's
     // input concat and ran unguided, one segment per call.
-    var chain = try plan.adoptAs(activation_in, activation_role);
+    var chain: CT = if (activation_in) |seed| try plan.adoptAs(seed, activation_role) else undefined;
     var owns_chain = false;
     defer if (owns_chain) backend.free(chain);
     for (0..k) |i| {
@@ -318,7 +321,7 @@ fn foldedRoundForward(
     newest_upload: CT,
     start: usize,
     k: usize,
-    activation_in: CT,
+    activation_in: ?CT,
     suppress: []const i32,
 ) !Round {
     const rows = k + 1;
@@ -345,7 +348,7 @@ fn foldedRoundForward(
     var draft_view = cache.*;
     draft_view.positions = start - 1;
     const draft_ctx = gpt_arch.DecodeContext{ .total_sequence_len = start + 1, .query_sequence_len = 1, .kv_sequence_len = start + 1, .plain_kv = &draft_view };
-    var chain = try plan.adoptAs(activation_in, activation_role);
+    var chain: CT = if (activation_in) |seed| try plan.adoptAs(seed, activation_role) else undefined;
     var owns_chain = false;
     defer if (owns_chain) backend.free(chain);
     for (0..k) |i| {

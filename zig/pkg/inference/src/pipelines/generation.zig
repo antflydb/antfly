@@ -4329,7 +4329,12 @@ pub const NativeGenerationPipeline = struct {
                         target_prefill_logits[(seq_len - 1) * vocab_size ..][0..vocab_size],
                     );
                 }
-            } else if (use_gemma4_mtp and mtp_activation.host == null and mtp_activation.device == null) {
+            } else if (use_gemma4_mtp and mtp_activation.host == null and mtp_activation.device == null and
+                (prefill_last_hidden != null or !(config.planned_speculation and plannedSpeculationOptIn())))
+            {
+                // Planned rounds seed themselves (a first round without drafts)
+                // rather than rerun the whole prompt for its last hidden row:
+                // at 18,291 tokens that forward doubled the prefill.
                 try mtp_activation.seedFromPrefill(self.physicalDecoder(), token_ids[0..seq_len], prefill_last_hidden, prefill_last_hidden_rows, mtp_hidden_source, can_use_resident_mtp, &draft_pipeline.cb);
             }
 
@@ -4389,7 +4394,7 @@ pub const NativeGenerationPipeline = struct {
             else
                 null;
             defer if (planned_mtp) |planned| {
-                self.cb.free(planned.activation);
+                if (planned.activation) |t| self.cb.free(t);
                 _ = self.cb.attachCompanionWeights(planned_speculation.companion_prefix, null) catch false;
             };
             if (planned_mtp != null) speculative_stats.mtp_graph_replay_status = "planned";
@@ -7810,7 +7815,9 @@ pub const NativeGenerationPipeline = struct {
     /// target's backend.
     const PlannedMtp = struct {
         assistant: planned_speculation.Assistant,
-        activation: ops.CT,
+        /// The hidden row that chose the newest token; null until the first
+        /// round (one without drafts) gives it.
+        activation: ?ops.CT,
         /// `ANTFLY_INFERENCE_SPECULATION_CHECK_ROWS` ran on a round.
         checked_rows: bool = false,
     };
@@ -7846,13 +7853,16 @@ pub const NativeGenerationPipeline = struct {
         const mapped = try gemma4_mtp.assistantConfigForTarget(self.gpt_config, draft_config);
         if (!try self.cb.attachCompanionWeights(planned_speculation.companion_prefix, draft_cb)) return null;
         const backbone: usize = self.gpt_config.hidden_size;
+        const assistant = planned_speculation.Assistant.init(mapped, gemma4_mtp.screenedHead(draft_config));
         // The seed is the prompt's last hidden row, on the assistant's
-        // backend or the host; the round reads it on the target's.
-        const values = if (seed.device) |device| try draft_cb.toFloat32(device, allocator) else try allocator.dupe(f32, seed.host orelse return error.MissingGemma4MtpActivation);
+        // backend or the host; the round reads it on the target's. Without
+        // one, the first round verifies the newest token alone.
+        if (seed.device == null and seed.host == null) return .{ .assistant = assistant, .activation = null };
+        const values = if (seed.device) |device| try draft_cb.toFloat32(device, allocator) else try allocator.dupe(f32, seed.host.?);
         defer allocator.free(values);
         if (values.len != backbone) return error.InvalidTensorShape;
         return .{
-            .assistant = planned_speculation.Assistant.init(mapped, gemma4_mtp.screenedHead(draft_config)),
+            .assistant = assistant,
             .activation = try self.cb.fromFloat32Shape(values, &.{ 1, @intCast(backbone) }),
         };
     }
@@ -7867,6 +7877,7 @@ pub const NativeGenerationPipeline = struct {
     /// reading the rows before `start`.
     fn compareCompanionDraft(self: *NativeGenerationPipeline, planned: *PlannedMtp, plain: *PlainKvDecode, decode_state: *NativeDecodeState, newest: i64, start: usize) !void {
         const allocator = self.allocator;
+        const activation = planned.activation orelse return;
         const draft_cb = self.draft_cb orelse return error.MissingDraftModel;
         const backbone: usize = self.gpt_config.hidden_size;
         const embed_w = try gpt_arch.getEmbeddingWeight(&self.cb, self.gpt_config);
@@ -7874,7 +7885,7 @@ pub const NativeGenerationPipeline = struct {
         const embedded = try self.cb.embeddingLookup(embed_w, &.{newest}, 1, backbone);
         const scaled = try gpt_arch.maybeScaleTokenEmbeddings(&self.cb, allocator, self.gpt_config, embedded, 1, backbone);
         defer self.cb.free(scaled);
-        const on_target = try planned_speculation.debugDraftToken(&self.cb, allocator, self.gpt_config, &planned.assistant, &plain.cache, start, start, scaled, planned.activation);
+        const on_target = try planned_speculation.debugDraftToken(&self.cb, allocator, self.gpt_config, &planned.assistant, &plain.cache, start, start, scaled, activation);
         var plain_assistant = planned.assistant;
         plain_assistant.config.weight_prefix = "";
         plain_assistant.name_prefix = "";
@@ -7883,7 +7894,7 @@ pub const NativeGenerationPipeline = struct {
         defer draft_view.deinit(&draft_cb);
         const emb_d = (try draft_cb.copyTensorFromBackend(&self.cb, scaled)) orelse return error.UnsupportedBackend;
         defer draft_cb.free(emb_d);
-        const act_d = (try draft_cb.copyTensorFromBackend(&self.cb, planned.activation)) orelse return error.UnsupportedBackend;
+        const act_d = (try draft_cb.copyTensorFromBackend(&self.cb, activation)) orelse return error.UnsupportedBackend;
         defer draft_cb.free(act_d);
         const on_draft = try planned_speculation.debugDraftToken(&draft_cb, allocator, self.gpt_config, &plain_assistant, &draft_view, start, start, emb_d, act_d);
         std.debug.print("speculation compare start={d} source={d}: target backend token={d} norm={d:.4}; assistant backend token={d} norm={d:.4}\n", .{ start, newest, on_target.token, on_target.norm, on_draft.token, on_draft.norm });
@@ -7902,7 +7913,7 @@ pub const NativeGenerationPipeline = struct {
     ) !SpeculativeRoundResult {
         const allocator = self.allocator;
         if (remaining == 0) return error.InvalidSpeculativeState;
-        const count = @min(@min(k, planned_speculation.maxDrafts(self.gpt_config)), remaining - 1);
+        const count = if (planned.activation == null) 0 else @min(@min(k, planned_speculation.maxDrafts(self.gpt_config)), remaining - 1);
         const start = seq_len.* - 1;
         if (start + count + 1 > token_ids.len) return error.InvalidSpeculativeState;
         if (decode_state.total_tokens + 1 == seq_len.*) try decode_state.appendGeneratedToken();
@@ -7921,7 +7932,7 @@ pub const NativeGenerationPipeline = struct {
             if (preappend) decode_state.truncateTokens(count) catch platform.inference_process_supervisor.restartWorker();
             return err;
         };
-        self.cb.free(planned.activation);
+        if (planned.activation) |t| self.cb.free(t);
         planned.activation = verified.activation;
         if (count + 1 >= 5 and !planned.checked_rows and platform.env.getenvBool("ANTFLY_INFERENCE_SPECULATION_CHECK_ROWS")) {
             planned.checked_rows = true;
