@@ -19,7 +19,7 @@ import json
 import os
 import secrets
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import Mock, call as mock_call
 
@@ -3057,9 +3057,11 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     assert fleet_cursor.read_bytes() == verified
     assert rotate()["phase"] == "complete"
     retry_receipt(rotate, state)
-    for i, row in enumerate(rows):
-        current = json.loads((state / "members" / f"{i}.json").read_bytes())
-        assert current["rows"] == (5 if i == 0 else staged["rows"])
+
+    @contextmanager
+    def member_table(i):
+        row = rows[i]
+        secret = (tmp_path / row["operator_secret"]).read_bytes()
         with af.open(
             tmp_path / row["directory"],
             storage=af.Storage.DIRECTORY,
@@ -3072,34 +3074,59 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
                     file_keyring=str(tmp_path / "file"),
                     field_keyring=str(tmp_path / "field"),
                 ),
-                signing_secret=(tmp_path / row["operator_secret"]).read_bytes(),
+                signing_secret=secret,
             )
-            history = db.protected_table("docs").policy()["retired_generations"][
-                "files"
-            ]
+            yield db.protected_table("docs"), secret
+
+    def inspect_member(i, *reclaims):
+        row = rows[i]
+        args = [
+            "--directory",
+            str(tmp_path / row["directory"]),
+            "--directory-owner",
+            row["directory_owner"],
+            "--directory-keyring",
+            str(tmp_path / "directory"),
+            "--operator-secret-file",
+            str(tmp_path / row["operator_secret"]),
+            "--options",
+            str(tmp_path / "options"),
+            "inspect",
+            "--ordinary-table",
+            "ordinary",
+        ]
+        for name, receipts in reclaims:
+            args.extend(
+                [
+                    "--reclaimed",
+                    str(tmp_path / f"{name}{i}"),
+                    str(receipts / "members" / f"{i}.json"),
+                ]
+            )
+        return managed_lifecycle.run(args)["tables"]["docs"]
+
+    def predecessor_plans(i, file_id, version, digest, *, suffix=""):
+        for kind in ("recover", "retire"):
+            plan = dict(
+                operation=kind,
+                table="docs",
+                expected_file_id=file_id,
+                version=version,
+                envelope_sha256=digest,
+            )
+            private(f"{kind}{suffix}{i}", json.dumps(plan).encode())
+
+    for i in range(len(rows)):
+        current = json.loads((state / "members" / f"{i}.json").read_bytes())
+        assert current["rows"] == (5 if i == 0 else staged["rows"])
+        with member_table(i) as (table, _):
+            history = table.policy()["retired_generations"]["files"]
             retired = next(item for item in history if item["version"] is None)
             digest = retired["keys"]["file_envelope_sha256"]
             digest = (
                 digest.encode() if isinstance(digest, str) else bytes(digest)
             ).hex()
-        inspection = managed_lifecycle.run(
-            [
-                "--directory",
-                str(tmp_path / row["directory"]),
-                "--directory-owner",
-                row["directory_owner"],
-                "--directory-keyring",
-                str(tmp_path / "directory"),
-                "--operator-secret-file",
-                str(tmp_path / row["operator_secret"]),
-                "--options",
-                str(tmp_path / "options"),
-                "inspect",
-                "--ordinary-table",
-                "ordinary",
-            ]
-        )
-        inspected = inspection["tables"]["docs"]
+        inspected = inspect_member(i)
         predecessor = next(
             item for item in inspected["retired"] if item["version"] is None
         )
@@ -3116,15 +3143,7 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
             assert prior[role]["key_reference"] == "old"
             assert active[role]["key_reference"] == "new"
             assert prior[role]["member"] != active[role]["member"]
-        for kind in ("recover", "retire"):
-            plan = dict(
-                operation=kind,
-                table="docs",
-                expected_file_id=current["file_id"],
-                version=None,
-                envelope_sha256=digest,
-            )
-            private(f"{kind}{i}", json.dumps(plan).encode())
+        predecessor_plans(i, current["file_id"], None, digest)
     recover, recover_state = campaign("recover")
     assert recover()["cursor"] == 1
     assert recover()["phase"] == "verifying"
@@ -3281,35 +3300,19 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     assert retire()["phase"] == "complete"
     with pytest.raises(ValueError, match="missing predecessor"):
         recover()
-    # Reopen after removing both retired table keys. The directory key is
-    # independent and remains necessary to read the protected catalog.
-    for keyring in ("file", "field"):
-        path = tmp_path / keyring
-        new = [
-            key for key in json.loads(path.read_bytes())["keys"] if key["id"] == "new"
-        ]
-        path.write_text(json.dumps(dict(active="new", keys=new)))
-    for i, row in enumerate(rows):
-        managed_lifecycle.run(
-            [
-                "--directory",
-                str(tmp_path / row["directory"]),
-                "--operator-secret-file",
-                str(tmp_path / row["operator_secret"]),
-                "--directory-owner",
-                row["directory_owner"],
-                "--directory-keyring",
-                str(tmp_path / "directory"),
-                "--options",
-                str(tmp_path / "options"),
-                "inspect",
-                "--ordinary-table",
-                "ordinary",
-                "--reclaimed",
-                str(tmp_path / f"retire{i}"),
-                str(state / "members" / f"{i}.json"),
-            ]
-        )
+
+    def keep_only(key_id):
+        # The independent directory key remains necessary for the catalog.
+        for role in ("file", "field"):
+            path = tmp_path / role
+            keys = json.loads(path.read_bytes())["keys"]
+            (key,) = (item for item in keys if item["id"] == key_id)
+            path.write_text(json.dumps(dict(active=key_id, keys=[key])))
+
+    rotation_receipt = ("retire", state)
+    keep_only("new")
+    for i in range(len(rows)):
+        inspect_member(i, rotation_receipt)
 
     # Rewrap the two independent envelopes on the same file ID. Lose
     # publication after the native commit and recover without replaying it.
@@ -3321,23 +3324,8 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
         data["keys"].append(dict(id="next", key=secrets.token_hex(32)))
         ring.write_text(json.dumps(data))
         campaign_name = f"rewrap-{scope}"
-        for i, row in enumerate(rows):
-            with af.open(
-                tmp_path / row["directory"],
-                storage=af.Storage.DIRECTORY,
-                directory_owner=row["directory_owner"],
-                directory_keyring=tmp_path / "directory",
-            ) as db:
-                token = (tmp_path / row["operator_secret"]).read_bytes()
-                db.configure_protected_tables(
-                    dict(
-                        options,
-                        file_keyring=str(tmp_path / "file"),
-                        field_keyring=str(tmp_path / "field"),
-                    ),
-                    signing_secret=token,
-                )
-                table = db.protected_table("docs")
+        for i in range(len(rows)):
+            with member_table(i) as (table, token):
                 plan = rewrap_plan(table, token, scope, "next")
                 private(f"{campaign_name}{i}", json.dumps(plan).encode())
         rewrap, wrap_state = campaign(campaign_name)
@@ -3367,34 +3355,96 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
         assert rewrap()["phase"] == "complete"
         retry_receipt(rewrap, wrap_state)
 
-    row = rows[1]
-    secret = (tmp_path / row["operator_secret"]).read_bytes()
-    with af.open(
-        tmp_path / row["directory"],
-        storage=af.Storage.DIRECTORY,
-        directory_owner=row["directory_owner"],
-        directory_keyring=tmp_path / "directory",
-    ) as db:
-        db.configure_protected_tables(
-            dict(
-                options,
-                file_keyring=str(tmp_path / "file"),
-                field_keyring=str(tmp_path / "field"),
-            ),
-            signing_secret=secret,
+    # A file rewrap preserves the file ID. Bind the second retirement to
+    # the predecessor version and envelope approved before the lost reply.
+    for i in range(len(rows)):
+        source = json.loads((tmp_path / f"rewrap-file{i}").read_bytes())
+        inventory = inspect_member(i, rotation_receipt)
+        active = inventory["active"]
+        (prior,) = (
+            item
+            for item in inventory["retired"]
+            if item["version"] == source["version"]
         )
-        table = db.protected_table("docs")
+        assert prior["presence"] == "file"
+        assert prior["version"] is not None and prior["version"] != inventory["version"]
+        assert prior["file_id"] == active["file_id"] == source["expected_file_id"]
+        assert prior["envelope_sha256"] == source["file_envelope_sha256"]
+        assert prior["key_dependencies"]["file"]["key_reference"] == "new"
+        assert prior["key_dependencies"]["field"]["key_reference"] == "next"
+        predecessor_plans(
+            i,
+            source["expected_file_id"],
+            source["version"],
+            source["file_envelope_sha256"],
+            suffix="-rewrap",
+        )
+
+    check, checked = campaign("recover-rewrap")
+    assert check()["cursor"] == 1
+    assert check()["phase"] == "verifying"
+    assert check()["phase"] == "complete"
+    retry_receipt(check, checked)
+    reclaim, receipts = campaign("retire-rewrap")
+    assert reclaim()["cursor"] == 1
+    assert reclaim()["phase"] == "verifying"
+    assert reclaim()["phase"] == "verified"
+    retry_receipt(reclaim, receipts, "verified")
+    assert reclaim("--reclaim")["cursor"] == 1
+    remaining = inspect_member(1, rotation_receipt)
+    assert any(
+        row["presence"] == "file" and row["file_wrapping_key_id"] == "new"
+        for row in remaining["retired"]
+    )
+    assert reclaim("--reclaim")["phase"] == "confirming"
+    assert reclaim()["phase"] == "complete"
+    retry_receipt(reclaim, receipts)
+    assert rewrap("--verify-phase", "complete")["verified_members"] == 2
+    with pytest.raises(ValueError, match="missing predecessor"):
+        check()
+
+    rewrap_receipt = ("retire-rewrap", receipts)
+    keep_only("next")
+    for i in range(len(rows)):
+        # A single receipt cannot explain both missing generations.
+        for receipt in (rotation_receipt, rewrap_receipt):
+            with pytest.raises(ValueError, match="unverified missing predecessor"):
+                inspect_member(i, receipt)
+        inventory = inspect_member(i, rotation_receipt, rewrap_receipt)
+        retired = [row for row in inventory["retired"] if row["role"] == "retired"]
+        assert len(retired) == 2 and all(
+            row["presence"] == "missing" for row in retired
+        )
+        assert {row["reclaim_plan_sha256"] for row in retired} == {
+            canonical_json_sha256(json.loads((tmp_path / f"{name}{i}").read_bytes()))
+            for name in ("retire", "retire-rewrap")
+        }
+        dependencies = inventory["active"]["key_dependencies"]
+        for role in ("file", "field"):
+            assert dependencies[role]["key_reference"] == "next"
+
+    def check_reads(i, table, secret):
+        read_role, _, decrypt_role = roles if i else ["r", "w", "d"]
+        column = i == 1 and relational
         policy = table.policy()["policy"]
 
         def grants():
             return (
-                _proof(secret, policy, roles[:1], "read", relational=relational),
+                _proof(secret, policy, [read_role], "read", relational=column),
                 _proof(
-                    secret, policy, [roles[0], roles[2]], "read", relational=relational
+                    secret, policy, [read_role, decrypt_role], "read", relational=column
                 ),
             )
 
-        if relational:
+        if i == 0:
+            read, decrypt = grants()
+            for index in range(5):
+                assert table.get(read, str(index)) == ({"n": index}, None)
+                assert table.get(decrypt, str(index), decrypt=True) == (
+                    {"n": index, "notes": "private"},
+                    None,
+                )
+        elif column:
             for index in range(1025):
                 if index % 128 == 0:
                     read, decrypt = grants()
@@ -3416,6 +3466,10 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
                 {"count": 1, "notes": "released-test-value"},
                 None,
             )
+
+    for i in range(len(rows)):
+        with member_table(i) as (table, secret):
+            check_reads(i, table, secret)
 
 
 def mock_fleet(tmp_path):
