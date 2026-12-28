@@ -2154,7 +2154,13 @@ def test_native_repository_generation_pins_one_signer_pair_across_scopes(
     result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
     if change in ("new_signatures", "new_policy"):
         assert result["status"] == evidence.CLEAR
-        assert "dependency_manifest" in result
+        scopes = manifest_scopes(result)
+        for name in ("daily", "weekly"):
+            (entry,) = scopes[name]["resources"]
+            (receipt,) = reports[name]["copies"]
+            assert entry["manifest_trust"] == receipt["manifest_trust"]
+            assert entry["backup_id"] == receipt["backup_id"]
+            assert entry["sha256"] == receipt["manifest_sha256"]
         return
     assert result["status"] == evidence.UNVERIFIED
     assert "dependency_manifest" not in result
@@ -5165,6 +5171,36 @@ def two_generation_repository(inventories, tmp_path):
 
     assert reconcile()["status"] == evidence.CLEAR
     return scope, document, report, coverage, catalog, reconcile
+
+
+@pytest.mark.parametrize(
+    "field", ["mldsa_key_sha256", "slhdsa_key_sha256", "signature_set_sha256"]
+)
+def test_native_repository_rejects_empty_trust_digest(two_generation_repository, field):
+    _, document, report, _, _, reconcile = two_generation_repository
+    # Keep the inventory and audit in agreement under a separate generation.
+    for source in (document, report):
+        pin = source["copies"][1]["manifest_trust"]
+        pin["generation"] = 4
+        pin[field] = hashlib.sha256(b"").hexdigest()
+    report["copies"][1]["manifest_policy_generation"] = 4
+    assert reconcile()["status"] == evidence.UNVERIFIED
+
+
+def test_native_repository_manifest_keeps_historical_ids_optional(
+    inventories, two_generation_repository
+):
+    _, _, write, now = inventories
+    _, _, report, _, _, _ = two_generation_repository
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.CLEAR
+    resources = manifest_scopes(result)["local"]["resources"]
+    for entry, receipt in zip(resources, report["copies"], strict=True):
+        assert "backup_id" not in entry
+        if receipt["format"] == "native_repository":
+            assert entry["manifest_trust"] == receipt["manifest_trust"]
+        else:
+            assert "manifest_trust" not in entry
 
 
 @pytest.mark.parametrize(

@@ -152,7 +152,7 @@ from recovery.key_dependency import (
 from recovery.key_dependency import (
     physical_wrapper_locations as physical_wrapper_locations,
 )
-from recovery.manifest_trust import match_trust, policy_binding
+from recovery.manifest_trust import match_trust, policy_binding, trust_pin
 from recovery.native import match_signed_publications, native_probes, replay_native
 from recovery.native_primary import native_primary_probes, verify_primary_restore
 from recovery.replica_roster import LiveReplicaOwners, PLACEMENT_FORMAT
@@ -857,7 +857,10 @@ class FleetEvidence:
     ):
         if self.archive_components is not None:
             gcs_native.index_archives(
-                self.archive_components, dependencies, digest, repository
+                self.archive_components,
+                dependencies,
+                digest,
+                repository["wrappers"] if repository is not None else None,
             )
         if self.fleet_ciphers and dependencies.cipher_scope_complete is not True:
             self.cipher_unknown.extend(
@@ -876,6 +879,12 @@ class FleetEvidence:
         if self.receipts is not None:
             if directory_policy is not None:
                 row["directory_policy"] = directory_policy
+            if repository is not None:
+                # A retained manifest may be re-signed under another policy.
+                # Keep each verified pair with its copy, outside the key index.
+                row["manifest_trust"] = trust_pin(repository)
+                if "backup_id" in repository:
+                    row["backup_id"] = repository["backup_id"]
             self.receipts.register(row)
 
     def native_member(self, components, resource, digest, origins, receipt):
@@ -1280,9 +1289,7 @@ def local_status(report, scope, keys, ciphers, fleet):
             fleet.components(
                 dependencies,
                 digest=copy.get("expected_sha256"),
-                repository=copy["wrappers"]
-                if copy["format"] == "native_repository"
-                else None,
+                repository=copy if copy["format"] == "native_repository" else None,
                 directory_policy=policy,
                 ref=copy["ref"],
                 format=copy["format"],
