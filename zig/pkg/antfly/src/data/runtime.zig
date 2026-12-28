@@ -11082,7 +11082,7 @@ pub const DataServer = struct {
     maintenance_worker_lease: ?backend_runtime_mod.BackendRuntime.WorkerLease = null,
     background_worker_closing: bool = false,
     background_work_quiesced: bool = false,
-    sql_shutdown_incomplete: bool = false,
+    sql_shutdown_error: ?anyerror = null,
     external_provider_users_quiesced: bool = false,
     provisioned_startup_catch_up_target_mutex: std.atomic.Mutex = .unlocked,
     provisioned_startup_catch_up_target_group_id: u64 = 0,
@@ -12990,7 +12990,7 @@ pub const DataServer = struct {
         // A first claim has no boot to look up yet. Sign with the prepared
         // physical root and let metadata verify its enrollment on admission.
         const expected = if (request.command == .claim) null else blk: {
-            const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = request.identity.node_id }, context.deadline_ns);
+            const observed = try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .node = request.identity.node_id }, context);
             const boot = observed.record orelse return error.SqlRelationOwnerChanged;
             if (!observed.registration_current or (proof != null and boot.generation != proof.?.boot_generation) or
                 boot.reporter_incarnation != request.reporter_incarnation or !std.meta.eql(boot.identity, request.identity) or
@@ -13263,33 +13263,61 @@ pub const DataServer = struct {
         // restore-job owner. Data-local HTTP servers own no coordinator Store.
     }
 
-    fn beginNativeRelationShutdown(self: *DataServer, a: std.mem.Allocator, deadline: antfly.common.runtime_lifecycle.ShutdownDeadline) ?@import("../metadata/sql/relation_lifecycle/boots.zig").Record {
+    const NativeRelationShutdown = struct {
+        stage: enum { observation, begin, sessions, owners, proof, finish } = .observation,
+        generation: u64 = 0,
+        proof: @import("kernel_owner_abi").RelationLifetimeContextResult = .{},
+
+        fn failed(self: *const @This(), server: *DataServer, err: anyerror, deadline: antfly.common.runtime_lifecycle.ShutdownDeadline) void {
+            server.native_relation_last_error.store(@intFromError(err), .release);
+            std.log.warn("native SQL shutdown incomplete stage={s} generation={d} err={s} remaining_ms={d} admission_closed={d} live={d} opening={d} failed_closes={d}", .{
+                @tagName(self.stage),        self.generation,        @errorName(err),           deadline.remainingMilliseconds(),
+                self.proof.admission_closed, self.proof.live_owners, self.proof.opening_owners, self.proof.failed_closes,
+            });
+        }
+
+        fn requireClosed(self: *const @This(), instance: [16]u8) !void {
+            const native = &self.proof;
+            if (!std.mem.eql(u8, &native.execution_instance, &instance)) return error.SqlRelationOwnerChanged;
+            if (native.admission_closed != 1 or native.live_owners != 0 or native.opening_owners != 0 or
+                native.failed_closes != 0 or std.mem.allEqual(u8, &native.clean_digest, 0))
+                return error.SqlRelationRecoveryIncomplete;
+        }
+    };
+
+    fn beginNativeRelationShutdown(self: *DataServer, a: std.mem.Allocator, deadline: antfly.common.runtime_lifecycle.ShutdownDeadline, shutdown: *NativeRelationShutdown) !?@import("../metadata/sql/relation_lifecycle/boots.zig").Record {
         if (comptime !linked_storage) return null;
         if (@import("../metadata/topology_protocol.zig").current_version < @import("../metadata/topology_protocol.zig").sql_relation_persistence_version) return null;
         const source = self.kernel_owner_source orelse return null;
-        const native = source.nativeExecutionInstance() catch return null;
+        const native = try source.nativeExecutionInstance();
         const registration = self.store_registration orelse return null;
-        const runtime = self.backend_runtime orelse return null;
-        const io = runtime.apiIo() orelse return null;
+        const runtime = self.backend_runtime orelse return error.BackendRuntimeUnavailable;
+        const io = runtime.apiIo() orelse return error.BackendRuntimeIoUnavailable;
         const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| deadline.remainingMilliseconds() *| std.time.ns_per_ms };
-        const observation = self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .node = registration.node_id }, context) catch return null;
-        const boot = observation.requireReady() catch return null;
-        if (!std.mem.eql(u8, &boot.instance, &native)) return null;
-        var root = @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir) catch return null;
+        const observation = try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .node = registration.node_id }, context);
+        // No boot is expected if the process never activated native SQL.
+        if (observation.record == null and self.native_relation_scan_boot == 0) return null;
+        if (observation.record) |record| shutdown.generation = record.generation;
+        const boot = try observation.requireReady();
+        if (!std.mem.eql(u8, &boot.instance, &native)) return error.SqlRelationOwnerChanged;
+        shutdown.stage = .begin;
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
         defer std.crypto.secureZero(u8, &root.seed);
-        const result = self.submitNativeRelationBoot(a, source, .{ .metadata_group_id = (self.schemaRecoveryIdentity() catch return null).metadata_group_id, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = native, .command = .{ .begin_drain = .{ .node_id = registration.node_id, .instance = native } } }, root, context) catch return null;
-        return result.record;
+        const result = try self.submitNativeRelationBoot(a, source, .{ .metadata_group_id = (try self.schemaRecoveryIdentity()).metadata_group_id, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = native, .command = .{ .begin_drain = .{ .node_id = registration.node_id, .instance = native } } }, root, context);
+        return result.record orelse return error.SqlRelationRecoveryIncomplete;
     }
 
-    fn finishNativeRelationShutdown(self: *DataServer, a: std.mem.Allocator, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, deadline: antfly.common.runtime_lifecycle.ShutdownDeadline) !void {
+    fn finishNativeRelationShutdown(self: *DataServer, a: std.mem.Allocator, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, deadline: antfly.common.runtime_lifecycle.ShutdownDeadline, shutdown: *NativeRelationShutdown) !void {
+        shutdown.stage = .proof;
         const source = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const runtime = self.backend_runtime orelse return error.BackendRuntimeUnavailable;
         const io = runtime.apiIo() orelse return error.BackendRuntimeIoUnavailable;
-        const native = try source.drainRelationHosts();
-        if (native.live_owners != 0 or native.opening_owners != 0 or std.mem.allEqual(u8, &native.clean_digest, 0)) return error.SqlRelationRecoveryIncomplete;
+        shutdown.proof = try source.drainRelationHosts();
+        try shutdown.requireClosed(boot.instance);
+        shutdown.stage = .finish;
         var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
         defer std.crypto.secureZero(u8, &root.seed);
-        _ = try self.submitNativeRelationBoot(a, source, .{ .metadata_group_id = (try self.schemaRecoveryIdentity()).metadata_group_id, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .clean_digest = native.clean_digest, .command = .{ .finish_drain = boot } }, root, .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| deadline.remainingMilliseconds() *| std.time.ns_per_ms });
+        _ = try self.submitNativeRelationBoot(a, source, .{ .metadata_group_id = (try self.schemaRecoveryIdentity()).metadata_group_id, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .clean_digest = shutdown.proof.clean_digest, .command = .{ .finish_drain = boot } }, root, .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| deadline.remainingMilliseconds() *| std.time.ns_per_ms });
     }
 
     const SchemaRecoveryStage = enum(u8) { discovery, lookup, owner_state, replay, authority, witness, permission, action };
@@ -22060,11 +22088,13 @@ pub const DataServer = struct {
         self.http_observer_lease = null;
         if (self.http_server) |*http_server| {
             http_server.drainSqlConnections(deadline) catch |err| {
-                self.sql_shutdown_incomplete = true;
+                self.sql_shutdown_error = err;
                 self.native_relation_last_error.store(@intFromError(err), .release);
                 return;
             };
-            self.sql_shutdown_incomplete = false;
+            // A second pass after the control driver joins may discharge a
+            // transient failure, but only by rescanning all durable sources.
+            self.sql_shutdown_error = null;
         }
     }
 
@@ -22152,7 +22182,11 @@ pub const DataServer = struct {
         }
         // Existing live sources retire before Boot closes native admission;
         // their exact TEMP retirement jobs may still need ready-image controls.
-        const native_drain = self.beginNativeRelationShutdown(native_shutdown_arena.allocator(), deadline);
+        var shutdown: NativeRelationShutdown = .{};
+        const native_drain = self.beginNativeRelationShutdown(native_shutdown_arena.allocator(), deadline, &shutdown) catch |err| blk: {
+            shutdown.failed(self, err, deadline);
+            break :blk null;
+        };
         if (supervisor) |owner| owner.enterShutdownStage(.provider_writers);
         self.write_source.quiesce();
         if (self.data_raft_apply) |apply_sm| apply_sm.write_source.quiesce();
@@ -22164,14 +22198,16 @@ pub const DataServer = struct {
                 native_abandoned = try owner_source.quiesceTracked(self.dataRaftIo() orelse std.Io.Threaded.global_single_threaded.io(), deadline, supervisor) == .abandoned;
         }
         if (supervisor) |owner| owner.enterShutdownStage(.provider_relation_finish);
-        if (native_abandoned or self.sql_shutdown_incomplete) {
-            // Destruction joined idle owners but did not discharge their
-            // durable debt. Keep metadata Boot dirty/draining across restart.
-            self.native_relation_last_error.store(@intFromError(error.SqlRelationRecoveryIncomplete), .release);
-        } else if (native_drain) |boot| self.finishNativeRelationShutdown(native_shutdown_arena.allocator(), boot, deadline) catch |err| {
-            // Physical shutdown may complete while metadata is unavailable.
-            // Retain its dirty/draining Boot; never report a false clean cut.
-            self.native_relation_last_error.store(@intFromError(err), .release);
+        // Physical destruction cannot discharge durable SQL debt. Only a
+        // complete session scan and a proved owner drain can finish Boot.
+        if (native_abandoned) {
+            shutdown.stage = .owners;
+            shutdown.failed(self, error.SqlRelationRecoveryIncomplete, deadline);
+        } else if (self.sql_shutdown_error) |err| {
+            shutdown.stage = .sessions;
+            shutdown.failed(self, err, deadline);
+        } else if (native_drain) |boot| self.finishNativeRelationShutdown(native_shutdown_arena.allocator(), boot, deadline, &shutdown) catch |err| {
+            shutdown.failed(self, err, deadline);
         };
         // Native owner close joins transaction-recovery callbacks. They may
         // still need the Raft listener and progress driver to finish a local
@@ -59667,6 +59703,26 @@ fn consumerTests() type {
         test "data runtime provisioned cache warmup defers the linked serving owner" {
             if (comptime !linked_storage) return error.SkipZigTest;
             try checkProvisionedCacheWarmup();
+        }
+
+        test "data runtime native shutdown rejects an incomplete owner proof even with a digest" {
+            const instance: [16]u8 = @splat(1);
+            const valid: DataServer.NativeRelationShutdown = .{
+                .proof = .{ .execution_instance = instance, .admission_closed = 1, .clean_digest = @splat(2) },
+            };
+            try valid.requireClosed(instance);
+            try std.testing.expectError(error.SqlRelationOwnerChanged, valid.requireClosed(@splat(3)));
+            inline for (.{ "live_owners", "opening_owners", "failed_closes" }) |name| {
+                var invalid = valid;
+                @field(invalid.proof, name) = 1;
+                try std.testing.expectError(error.SqlRelationRecoveryIncomplete, invalid.requireClosed(instance));
+            }
+            var invalid = valid;
+            invalid.proof.admission_closed = 0;
+            try std.testing.expectError(error.SqlRelationRecoveryIncomplete, invalid.requireClosed(instance));
+            invalid = valid;
+            invalid.proof.clean_digest = @splat(0);
+            try std.testing.expectError(error.SqlRelationRecoveryIncomplete, invalid.requireClosed(instance));
         }
 
         test "data runtime native reset generation two births a real owner under the current recovering Boot" {

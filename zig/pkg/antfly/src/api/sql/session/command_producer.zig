@@ -1461,7 +1461,10 @@ pub fn drainCurrentProcess(server: *@import("../../http_server.zig").ApiHttpServ
     while (!deadline.expired()) {
         var pending = false;
         var after: ?[32]u8 = null;
-        while (!deadline.expired()) {
+        while (true) {
+            // Exhausting the budget before the first page or between pages
+            // cannot certify the unvisited suffix as free of pending sources.
+            if (deadline.expired()) return error.SqlRelationRecoveryIncomplete;
             var arena = std.heap.ArenaAllocator.init(server.alloc);
             defer arena.deinit();
             const a = arena.allocator();

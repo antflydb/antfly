@@ -51,6 +51,16 @@ def _close_cleanly(server):
     server.pause()
 
 
+def _native_shutdown_diagnostics(server):
+    # Keep the evidence for this exit even if startup fills the log tail.
+    # Only surface the typed shutdown fields, never SQL or proof payloads.
+    return re.findall(
+        r"native SQL shutdown incomplete stage=\w+ generation=\d+ err=\w+ "
+        r"remaining_ms=\d+ admission_closed=\d+ live=\d+ opening=\d+ failed_closes=\d+",
+        server.debug_logs(),
+    )[-2:]
+
+
 def _metadata_runs(server):
     # Standalone's local catalog has no metadata admin listener. Inspect only
     # the stopped, single-root fixture to obtain its public cluster identity.
@@ -257,6 +267,7 @@ def test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash():
         _sql(server, "CREATE UNLOGGED TABLE first_image (id BIGINT PRIMARY KEY)")
         _sql(server, "INSERT INTO first_image VALUES (5)")
         _close_cleanly(server)
+        first_exit = _native_shutdown_diagnostics(server)
         incarnations = {
             match.decode()
             for run in _metadata_runs(server)
@@ -270,7 +281,7 @@ def test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash():
         proof = _proof(server, incarnation, 1, "proof")
         assert proof["identity"]["pq_key_id"]
         server.resume()
-        assert _sql(server, "SELECT id FROM first_image")["rows"] == [["5"]]
+        assert _sql(server, "SELECT id FROM first_image")["rows"] == [["5"]], first_exit
         # Observe first-boot enrollment without letting the test install it.
         enrolled = requests.post(
             server.api_url + "/store-roots/enrollment-status",
@@ -283,6 +294,7 @@ def test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash():
         _sql(server, "CREATE UNLOGGED TABLE hybrid_image (id BIGINT PRIMARY KEY)")
         _sql(server, "INSERT INTO hybrid_image VALUES (6)")
         _close_cleanly(server)
+        second_exit = _native_shutdown_diagnostics(server)
 
         server.resume()
         # Confirm the exact administrator pin survived the new reporter.
@@ -294,8 +306,12 @@ def test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash():
         )
         status.raise_for_status()
         assert status.json() == proof["identity"]
-        assert _sql(server, "SELECT id FROM first_image")["rows"] == [["5"]]
-        assert _sql(server, "SELECT id FROM hybrid_image")["rows"] == [["6"]]
+        assert _sql(server, "SELECT id FROM first_image")["rows"] == [["5"]], (
+            second_exit
+        )
+        assert _sql(server, "SELECT id FROM hybrid_image")["rows"] == [["6"]], (
+            second_exit
+        )
         server.pause(crash=True)
         server.resume()
         assert _sql(server, "SELECT id FROM first_image")["rows"] == []
