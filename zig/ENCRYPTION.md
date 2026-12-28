@@ -8648,6 +8648,16 @@ release. A bare column name in a join requires grants for every matching
 protected input before SQL resolves ambiguity. Qualify the column to
 select a specific input. Protected joins exclude held cursors and
 arbitrary expressions.
+
+For a direct equality join such as `n.id = r._id`, an explicit public
+text predicate `n.id = $1` can also limit a managed scan of `r` to one
+key. The planner uses the current statement's input. It keeps the join
+condition and checks the decrypt grants for each alias even when the
+lookup finds no row. A left join can pass a key from the left input to
+the right one. A right join reverses that direction. Full joins, private
+or computed operands, row-filtered scans and security barriers do not
+use this optimization. The SQL engine still evaluates the full predicate.
+
 Direct reads and joins support ordering by output position, output alias
 or a direct column. Sorting on a protected
 column requires its decrypt grant even if the result omits it. An output
@@ -9184,6 +9194,15 @@ before and after grant changes.
 The [pgwire interoperability test](e2e/antfly/test_pgcrypto.py) also
 passed with that binary, including signed SHA-crypt round counts,
 numeric option whitespace and rejection of integrity downgrades.
+
+Managed expressions support the PostgreSQL binary functions
+`sha224(bytea)`, `sha256(bytea)`, `sha384(bytea)` and `sha512(bytea)`.
+They return raw digest bytes. `get_byte(data, position)` reads a byte as
+an integer from 0 to 255. `set_byte(data, position, value)` returns a new
+`bytea` with the low eight bits of the integer at that position. Both
+use zero-based positions, propagate SQL NULL and report SQLSTATE
+`2202E` for an invalid position. Reading any private operand, including
+the position or replacement value, requires the corresponding grant.
 
 Managed expressions also support `length`, `octet_length` and `bit_length`.
 For text, `length` counts characters. For `bytea` it counts raw bytes,
@@ -11124,6 +11143,13 @@ and native library before enabling the pin.
 ### PostgreSQL compatibility
 
 PostgreSQL exposes value-level encryption through functions such as `pgp_sym_encrypt(text, password)`, which returns `bytea`, and `pgp_sym_decrypt(bytea, password)`, which returns text. The caller supplies the passphrase and chooses when to decrypt. Both the passphrase and plaintext reach the server. PostgreSQL also documents filesystem and block-device encryption for data partitions. [PostgreSQL pgcrypto](https://www.postgresql.org/docs/current/pgcrypto.html) · [PostgreSQL encryption options](https://www.postgresql.org/docs/current/encryption-options.html)
+
+The binder distinguishes core binary functions from extension functions.
+For example, `pg_catalog.get_byte` is valid. Use `armor(data)`,
+`armor(data, headers, values)`, `dearmor(text)` and `pgp_key_id(data)`
+without the `pg_catalog` prefix. The [wire tests](e2e/antfly/test_pgcrypto.py)
+compare overload selection, SQLSTATEs and binary results with PostgreSQL.
+These functions operate on SQL arguments and do not expose storage keys.
 
 Antfly decrypts full AES-CFB blocks in groups using the platform AES
 implementation. A macOS arm64 optimized codec benchmark decrypted and
