@@ -21766,6 +21766,7 @@ const DirectoryKeyMount = @import("antfly_local_sources").common_directory_key_m
 pub const DirectoryKeyringOptions = struct {
     owner: []const u8,
     keyring_path: []const u8,
+    wrapping_key_id: ?[]const u8 = null,
     create_if_missing: bool,
 };
 
@@ -22222,7 +22223,7 @@ test "metadata HA proof policy keeps protected checkpoints on protected projecti
         \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
     });
     try tmp.dir.writeFile(io, .{ .sub_path = "receiver.json", .data =
-        \\{"active":"b","keys":[{"id":"b","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+        \\{"active":"c","keys":[{"id":"b","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},{"id":"c","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
     });
     var source = try ApplyStore.init(a, .{
         .root_dir = try std.fs.path.join(scratch, &.{ root, "source" }),
@@ -22261,6 +22262,7 @@ test "metadata HA proof policy keeps protected checkpoints on protected projecti
         .directory_keyring = .{
             .owner = "test/receiver",
             .keyring_path = try tmp.dir.realPathFileAlloc(io, "receiver.json", scratch),
+            .wrapping_key_id = "b",
             .create_if_missing = true,
         },
     };
@@ -22269,6 +22271,12 @@ test "metadata HA proof policy keeps protected checkpoints on protected projecti
         defer receiver.deinit();
         try receiver.copyHotStandbyCheckpoint(io, &source);
     }
+    // Publication was pinned to b even though c was active. Reopen using
+    // only b, with no hint about how the directory envelope was written.
+    try tmp.dir.writeFile(io, .{ .sub_path = "receiver.json", .data =
+        \\{"active":"b","keys":[{"id":"b","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    cfg.directory_keyring.?.wrapping_key_id = null;
     cfg.directory_keyring.?.create_if_missing = false;
     var reopened = try ApplyStore.init(a, cfg);
     defer reopened.deinit();
@@ -23142,7 +23150,7 @@ pub const ApplyStore = struct {
             return error.ManagedApplySnapshotProtectionRequired;
         const keyring_mount = if (cfg.directory_keyring) |keys| mount: {
             if (cfg.borrowed_store != null or cfg.no_sync) return error.InvalidArgument;
-            break :mount try DirectoryKeyMount.init(alloc, .{ .owner = keys.owner, .keyring_path = keys.keyring_path });
+            break :mount try DirectoryKeyMount.initReplica(alloc, keys);
         } else null;
         errdefer if (keyring_mount) |mount| mount.deinit();
         const create = !cfg.read_only and cfg.borrowed_store == null and

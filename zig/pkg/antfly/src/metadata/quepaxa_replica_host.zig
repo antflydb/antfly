@@ -40,7 +40,7 @@ pub fn openProjectionMode(a: std.mem.Allocator, projection: []const u8, cfg: any
     var projection_owner: protection.OwnerBuffer = undefined;
     if (try wal.keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING")) |keyring_path| {
         const identity: protection.MetadataProjection = .{ .quepaxa = try protection.QuePaxa.fromConfig(cfg) };
-        try identity.bindProjection(&store_cfg, &projection_owner, keyring_path, pending);
+        try identity.bindProjection(&store_cfg, &projection_owner, keyring_path, pending, null);
     }
     return storage.ApplyStore.init(a, store_cfg);
 }

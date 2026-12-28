@@ -490,23 +490,23 @@ pub const MetadataProjection = union(Backend) {
         // The host may open the projection before its first journal.
         try Journal.validateBoundWriter(wal);
         const projection: MetadataProjection = .{ .raft = catalog };
-        try projection.bindProjection(options, buffer, keys.keyring_path, keys.create_if_missing);
+        try projection.bindProjection(options, buffer, keys.keyring_path, keys.create_if_missing, keys.wrapping_key_id);
     }
 
-    pub fn bindProjection(self: MetadataProjection, options: anytype, buffer: *OwnerBuffer, keyring: []const u8, provision: bool) !void {
+    pub fn bindProjection(self: MetadataProjection, options: anytype, buffer: *OwnerBuffer, keyring: []const u8, provision: bool, wrapping_key_id: ?[]const u8) !void {
         if (options.directory_keyring != null or options.borrowed_store != null or options.no_sync or
             keyring.len == 0 or (options.read_only and provision)) return error.InvalidConfiguration;
         const owner = switch (self) {
             .raft => |catalog| try catalog.encode(buffer, .apply),
             .quepaxa => |replica| try replica.encode(buffer, .metadata),
         };
-        options.directory_keyring = .{ .owner = owner, .keyring_path = keyring, .create_if_missing = provision };
+        options.directory_keyring = .{ .owner = owner, .keyring_path = keyring, .create_if_missing = provision, .wrapping_key_id = wrapping_key_id };
     }
 };
 
 test "replica protection admits catalog and agent projections before opening storage" {
     const Options = struct {
-        directory_keyring: ?struct { owner: []const u8, keyring_path: []const u8, create_if_missing: bool } = null,
+        directory_keyring: ?struct { owner: []const u8, keyring_path: []const u8, create_if_missing: bool, wrapping_key_id: ?[]const u8 = null } = null,
         borrowed_store: ?u8 = null,
         no_sync: bool = false,
         read_only: bool = false,
@@ -521,15 +521,18 @@ test "replica protection admits catalog and agent projections before opening sto
     for ([_]Access{ .provision, .recover, .retained }) |mode| {
         var wal = Options{};
         try Journal.bindCatalog(&wal, &owner, catalog, "catalog-keys", mode == .provision);
+        wal.directory_keyring.?.wrapping_key_id = "catalog-pin";
         var options = Options{ .read_only = mode == .retained };
         try MetadataProjection.inheritCatalog(&options, &buffer, &wal);
         try std.testing.expectEqualStrings("antfly/metadata-raft/apply/v1/42/3", options.directory_keyring.?.owner);
         try std.testing.expectEqualStrings("catalog-keys", options.directory_keyring.?.keyring_path);
         try std.testing.expectEqual(mode == .provision, options.directory_keyring.?.create_if_missing);
-        try std.testing.expectError(error.InvalidConfiguration, agent.bindProjection(&options, &buffer, "agent-keys", false));
+        try std.testing.expectError(error.InvalidConfiguration, agent.bindProjection(&options, &buffer, "agent-keys", false, null));
+        try std.testing.expectEqualStrings("catalog-pin", options.directory_keyring.?.wrapping_key_id.?);
         try std.testing.expectEqualStrings("antfly/metadata-raft/apply/v1/42/3", options.directory_keyring.?.owner);
         options.directory_keyring = null;
-        try agent.bindProjection(&options, &buffer, "agent-keys", mode == .provision);
+        try agent.bindProjection(&options, &buffer, "agent-keys", mode == .provision, null);
+        try std.testing.expect(options.directory_keyring.?.wrapping_key_id == null);
         try std.testing.expectEqualStrings("quepaxa-metadata/abababababababababababababababababababababababababababababababab/8/42/1/3", options.directory_keyring.?.owner);
         try std.testing.expectEqualStrings("agent-keys", options.directory_keyring.?.keyring_path);
         try std.testing.expectEqual(mode == .provision, options.directory_keyring.?.create_if_missing);
@@ -541,7 +544,7 @@ test "replica protection admits catalog and agent projections before opening sto
     for ([_]Options{ .{ .no_sync = true }, .{ .borrowed_store = 1 }, .{ .read_only = true } }) |invalid| {
         var options = invalid;
         try std.testing.expectError(error.InvalidConfiguration, MetadataProjection.inheritCatalog(&options, &buffer, &wal));
-        try std.testing.expectError(error.InvalidConfiguration, agent.bindProjection(&options, &buffer, "agent-keys", true));
+        try std.testing.expectError(error.InvalidConfiguration, agent.bindProjection(&options, &buffer, "agent-keys", true, null));
         try std.testing.expect(options.directory_keyring == null);
     }
     var options = Options{};
