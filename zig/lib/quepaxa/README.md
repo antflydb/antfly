@@ -1806,6 +1806,49 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 28 catalog, checkpoint and graph recovery
+
+A replacement voter can observe a foreign key in schema version zero
+before it has applied the initial child provision. Both distributed
+engines now wait for local replay before a cold catalog open installs
+that schema. The wait releases the owner registry lock and rechecks
+the catalog revision on return. The [owner tests](../../pkg/antfly/src/api/kernel_owner_source.zig)
+passed all 123 cases. The paired [foreign-key drain scenario](../../e2e/antfly/test_relational_integrity_recovery.py)
+passed on both engines, with three more successful Raft runs.
+
+The [model rotation scenarios](../../e2e/antfly/test_distributed_artifact_replay.py)
+passed all six cases on stripped Debug servers. Each engine changed the
+model through the public data gateway and advanced a reprocessing job.
+The scenarios cover resuming a three-shard job on the original gateway,
+rebuilding a dependent artifact and replacing a document while its
+previous PDF reader invocation is still running.
+
+The [managed enrollment suite](../../e2e/antfly/test_managed_enrollment.py)
+passed two runs of all four relational checkpoint catch-up cases on
+macOS arm64 with stripped Debug servers. Each engine ran with the default
+file cipher and with AES-256-GCM. The fixture disconnects the pgwire
+client, catches up a lagging voter from a compacted checkpoint and checks
+the original write receipt. A failed receipt read only permits another
+read. After a lost completion, the fixture can resubmit the same ticket
+only if a successful lookup explicitly reports an unknown outcome.
+It requires a committed, applied receipt before advancing.
+
+The [resolver recovery tests](../../e2e/antfly/test_resolver_curation.py)
+replace a retired graph index and check its edges on all three data
+voters before and after restarting them together. Both engines passed
+with and without a namespace scope. QuePaxa passed three additional
+repetitions of both cases. The paired [online merge tests](../../e2e/antfly/test_online_merge_recovery.py)
+also passed with active graph and DAG indexes, including a DAG spanning
+a third shard. These checks exercise the physical index after recovery.
+A producer receipt alone cannot establish that a replacement index
+contains the corresponding edges.
+
+The [disk-full tests](../../bench/consensus/README.md#a-full-disk-on-a-data-voter)
+verify that a replica with a full table store refuses local strong reads
+while its gateway continues to serve the committed value. An application
+can defer a replay-safe projection until space returns. A failed consensus
+WAL write still requires recovery before the voter can authorize work.
+
 ### December 27 catalog identity and failover checks
 
 The stripped Debug [catalog tests](../../e2e/antfly/test_relational_integrity_recovery.py)
