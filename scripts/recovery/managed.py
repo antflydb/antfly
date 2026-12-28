@@ -562,6 +562,9 @@ def _check_reclaims(name, row):
                 "version": item["version"],
                 "envelope_sha256": item["envelope_sha256"],
             }
+            # Apply the same checks as a stopped store before crediting a
+            # missing generation, even when all supplied digests agree.
+            lifecycle._validate(plan)
             if canonical_json_sha256(plan) != item["reclaim_plan_sha256"]:
                 raise ValueError("managed reclaim differs from approved plan")
         elif (

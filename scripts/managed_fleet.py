@@ -194,6 +194,8 @@ def _check_pending(progress, member, receipt=None):
             receipt["phase"] in ("staged", "complete")
             and receipt["file_id"] == progress["pending_file_id"]
             and receipt["staged_file_sha256"] == progress["pending_file_sha256"]
+            and receipt["table_id"] == progress["pending_table_id"]
+            and receipt["stage_id"] == progress["pending_stage_id"]
             and receipt["rows"] == progress["pending_rows"]
         )
     else:
@@ -715,6 +717,8 @@ def run(argv=None):
                 updated["pending_file_id"] = step["file_id"]
                 if kind == "migrate":
                     updated["pending_file_sha256"] = step["staged_file_sha256"]
+                    updated["pending_table_id"] = step["table_id"]
+                    updated["pending_stage_id"] = step["stage_id"]
             if phase == "cancelled" and kind != "retire":
                 updated["cancelled_member"] = step is not None
             confirmed = lifecycle.confirmed_members(updated, len(members))

@@ -31,6 +31,23 @@ other receipts before resuming it. Do not use the single-store command
 to finish or cancel that member. Terminal receipts remain independently
 verifiable.
 
+For a plaintext import, keep the source available until the member has a
+`staged` receipt. That receipt and the fleet cursor identify the native
+table, staging reservation, encrypted file, row count and file digest.
+When a publication reply is lost, the coordinator checks the active
+table identity against both the inventory and the protection policy.
+If staging still exists, it must match the original reservation even if
+the bytes are identical. An earlier development receipt missing either
+`table_id` or `stage_id` cannot authorize publication. This does not change
+the input format of a released plaintext database.
+
+The coordinator checks every member plan before starting the first
+member. A reserved file ID or a digest representing an empty envelope
+blocks rewrap, recovery and retirement. A missing retired file needs a
+valid retirement plan matching its original approval and a known
+successor. Keep the predecessor receipt after reclaim so the inventory
+reader can check this history.
+
 These operations require an external maintenance fence. Reopen the
 roster with `--verify-phase complete` after migration, rotation, rewrap
 or recovery. For retirement, use `--verify-phase verified` before the

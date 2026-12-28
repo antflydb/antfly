@@ -40,7 +40,12 @@ from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 
-from .key_dependency import confirm_active_dependencies, managed_descriptors, valid_name
+from .key_dependency import (
+    confirm_active_dependencies,
+    managed_descriptors,
+    valid_name,
+    valid_nonempty_pin,
+)
 from .evidence import (
     canonical_json_sha256,
     file_generation,
@@ -114,12 +119,19 @@ def _validate(plan):
         # Null denotes the unsuffixed file. Native decodeGenerationVersion
         # rejects the reserved all-zero suffix, even for the original file.
         _require(plan["version"] != "00" * 16, "invalid predecessor version")
+        _require(
+            plan["expected_file_id"] != "00" * 16
+            and valid_nonempty_pin(plan["envelope_sha256"]),
+            "invalid predecessor identity or envelope digest",
+        )
     if kind == "rewrap":
         _require(
             plan["scope"] in ("file", "field")
             and valid_name(plan["key_id"])
             and plan["expected_file_id"] != "00" * 16
-            and plan["version"] != "00" * 16,
+            and plan["version"] != "00" * 16
+            and valid_nonempty_pin(plan["file_envelope_sha256"])
+            and valid_nonempty_pin(plan["field_envelope_sha256"]),
             "invalid rewrap plan",
         )
     if kind == "rotate":
@@ -140,7 +152,8 @@ def _validate(plan):
         _require(
             valid_name(plan["table"])
             and plan["table"] != "default"
-            and "\x00" not in plan["source"],
+            and "\x00" not in plan["source"]
+            and valid_nonempty_pin(plan["source_sha256"]),
             "invalid migration target or source",
         )
         _require(
@@ -173,6 +186,15 @@ def _private_checkpoint(fd):
     return info
 
 
+def _require_stage_identity(table_id, stage_id):
+    # Default and exhausted catalog IDs cannot name a protected import.
+    _require(
+        type(table_id) is int and 2 <= table_id < 2**64 - 1,
+        "invalid migration table ID",
+    )
+    _hex(stage_id, 32)
+
+
 def _validate_member(state, initial):
     """Only accept states the member's operation can durably publish."""
     kind = initial["operation"]
@@ -198,8 +220,12 @@ def _validate_member(state, initial):
         extras.remove("active_dependencies_sha256")
     valid = phase == "planned" and not extras
     if kind == "migrate" and phase in ("staged", "complete"):
-        valid = extras == {"file_id", "rows", "staged_file_sha256"}
-        _hex(state.get("staged_file_sha256"), 64)
+        _require_stage_identity(state.get("table_id"), state.get("stage_id"))
+        valid = (
+            extras == {"file_id", "table_id", "stage_id", "rows", "staged_file_sha256"}
+            and state["file_id"] != "00" * 16
+            and valid_nonempty_pin(state["staged_file_sha256"])
+        )
     elif kind == "migrate" and phase in ("cancelling", "cancelled"):
         # There is no active table or dependency receipt on cancellation.
         valid = (
@@ -283,8 +309,17 @@ def _validate_fleet(progress, initial, kind, count):
             raise ValueError("invalid pending fleet checkpoint")
         _hex(progress.get("pending_file_id"), 32)
         if kind == "migrate":
-            fields.add("pending_file_sha256")
-            _hex(progress.get("pending_file_sha256"), 64)
+            fields.update(
+                ("pending_file_sha256", "pending_table_id", "pending_stage_id")
+            )
+            _require_stage_identity(
+                progress.get("pending_table_id"), progress.get("pending_stage_id")
+            )
+            _require(
+                progress["pending_file_id"] != "00" * 16
+                and valid_nonempty_pin(progress.get("pending_file_sha256")),
+                "invalid pending migration file",
+            )
     if phase == "cancelled" and kind == "retire":
         # Every member entered retirement with a verified predecessor.
         # A terminal stop has no untouched suffix or partial copy.
@@ -420,8 +455,10 @@ def _validate_transition(previous, progress):
     )
     if phase == "staged":
         _require(
-            progress["file_id"] == previous["file_id"]
-            and progress["staged_file_sha256"] == previous["staged_file_sha256"],
+            all(
+                previous[k] == progress[k]
+                for k in ("file_id", "table_id", "stage_id", "staged_file_sha256")
+            ),
             "staged file changed",
         )
     if previous["operation"] == "migrate" and phase == "cancelling":
@@ -802,7 +839,15 @@ def require_finished_rewrap(policy):
 
 
 @contextmanager
-def _active_inventory(table, expected, secret, *, allow_pending=False, pin_active=None):
+def _active_inventory(
+    table,
+    expected,
+    secret,
+    *,
+    allow_pending=False,
+    pin_active=None,
+    expected_table_id=None,
+):
     """Pin operation-specific files before the second blocking SDK inventory."""
     keys = table.key_dependencies(operator_secret=secret, include_descriptors=True)
     _require(keys["file_id"] == expected, "active file changed")
@@ -825,6 +870,17 @@ def _active_inventory(table, expected, secret, *, allow_pending=False, pin_activ
     policy = table.policy()
     if not allow_pending:
         require_finished_rewrap(policy)
+    if expected_table_id is not None:
+        _require(
+            all(
+                type(observed) is int and observed == expected_table_id
+                for observed in (
+                    inventory.get("table_id"),
+                    policy.get("policy", {}).get("table_id"),
+                )
+            ),
+            "migration table identity changed",
+        )
     if pin_active is not None:
         _require(
             inventory["table_id"] == policy["policy"]["table_id"],
@@ -856,7 +912,7 @@ def migration_reservations(db, secret):
     return jobs
 
 
-def _verified_stage_digest(db, plan, receipt, secret, pin_stage=None):
+def _verified_stage(db, plan, receipt, secret, pin_stage=None):
     # The native catalog authenticates this digest along with the reservation.
     # Reading it needs neither the plaintext source nor a second file scan.
     jobs = [
@@ -874,23 +930,29 @@ def _verified_stage_digest(db, plan, receipt, secret, pin_stage=None):
         and job["rows"] == receipt["rows"],
         "migration reservation changed",
     )
-    digest = _hex(job.get("file_sha256"), 64)
+    _require_stage_identity(job.get("table_id"), job["stage_id"])
+    _require(valid_nonempty_pin(job.get("file_sha256")), "invalid staged file digest")
     if pin_stage is not None:
         # Discovery authenticates the reservation without opening its file.
         # Hold the native stage through close and fleet acknowledgement.
-        pin_stage(job.get("table_id"), job["stage_id"])
-    return digest
+        pin_stage(job["table_id"], job["stage_id"])
+    return dict(
+        table_id=job["table_id"],
+        stage_id=job["stage_id"],
+        staged_file_sha256=job["file_sha256"],
+    )
 
 
 def _published_migration(db, table, plan, state, secret, pin_active=None):
     # The table handle may predate publication. Confirm catalog visibility
     # after reading the active generation on initial completion and on retry.
-    with _active_inventory(table, state["file_id"], secret, pin_active=pin_active) as (
-        active,
-        _,
-        _,
-        _,
-    ):
+    with _active_inventory(
+        table,
+        state["file_id"],
+        secret,
+        pin_active=pin_active,
+        expected_table_id=state["table_id"],
+    ) as (active, _, _, _):
         receipt = _bind_active(state, active)
     _require(plan["table"] in db.list_tables(), "migration no longer published")
     return receipt
@@ -902,10 +964,12 @@ def _migrate(db, plan, state, secret, check, pin_active, pin_stage):
     stage = state["phase"] == "planned"
     if stage or name not in db.list_tables():
         if not stage:
+            # The same bytes in a replacement private stage do not carry
+            # approval to publish that reservation.
+            verified = _verified_stage(db, plan, state, secret)
             _require(
-                _verified_stage_digest(db, plan, state, secret)
-                == state["staged_file_sha256"],
-                "staged file digest changed",
+                all(state[field] == value for field, value in verified.items()),
+                "staged file digest changed or migration reservation changed",
             )
         # Opening a table and enumerating reservations may both block.
         # A changed checkpoint or authority must stop publication itself.
@@ -932,9 +996,7 @@ def _migrate(db, plan, state, secret, check, pin_active, pin_stage):
                 phase="staged",
                 file_id=file_id,
                 rows=receipt["rows"],
-                staged_file_sha256=_verified_stage_digest(
-                    db, plan, receipt, secret, pin_stage
-                ),
+                **_verified_stage(db, plan, receipt, secret, pin_stage),
             )
         _require(
             state["file_id"] == file_id and state["rows"] == receipt["rows"],

@@ -3913,6 +3913,42 @@ def test_managed_directory_requires_native_generation_names(
     assert "dependency_manifest" not in result
 
 
+@pytest.mark.parametrize("digest", ["00" * 32, hashlib.sha256(b"").hexdigest()])
+def test_missing_generation_requires_nonempty_approved_envelope(
+    managed_directory_receipt, digest
+):
+    from recovery import managed
+
+    files, receipt, reconcile = managed_directory_receipt
+    table = receipt["tables"]["documents"]
+    prior = table["retired"][0]
+    (files / "2.aflite").unlink()
+    receipt["generation"] = managed._generation(files.parent.parent).digest.hex()
+    prior["presence"] = "missing"
+    prior["reclaim_successor_file_id"] = table["active"]["file_id"]
+    for field in ("key_dependencies", *managed.MANAGED_CIPHERS):
+        prior.pop(field)
+
+    def repin(envelope):
+        prior["envelope_sha256"] = envelope
+        prior["reclaim_plan_sha256"] = canonical_json_sha256(
+            dict(
+                operation="retire",
+                table="documents",
+                expected_file_id=prior["reclaim_successor_file_id"],
+                version=prior["version"],
+                envelope_sha256=envelope,
+            )
+        )
+        return reconcile()
+
+    assert repin(prior["envelope_sha256"])["status"] == evidence.CLEAR
+    result = repin(digest)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]
+    assert "dependency_manifest" not in result
+
+
 def test_managed_directory_requires_cancelled_file_identity(managed_directory_receipt):
     _, receipt, reconcile = managed_directory_receipt
     cancelled = dict(
