@@ -120,7 +120,9 @@ def p99_observations(report):
         if route == "failed":
             failures.add(kind)
         elif kind == "forced":
-            exact &= scan
+            # Native scan_* reasons can include a partial temporal fold.
+            # Only a direct scan proves the forced exclusion bypassed it.
+            exact &= route == "scan" if report.get("arm") == "fresh" else scan
         elif route == "materialized_temporal":
             materialized.extend(elapsed)
         elif not scan:

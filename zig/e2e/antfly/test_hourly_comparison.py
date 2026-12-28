@@ -2072,7 +2072,10 @@ def check_read(
     route = profile.get("aggregation_execution")
     if active and not str(result.get("revision_token", "")).startswith("rev3_"):
         return "missing_timeline_token"
-    if exact and not scan_route(route):
+    # On the native path the exclusion in hourly_query disables the
+    # temporal probe entirely. A scan_* fallback can fold materialized
+    # results from some owners and scan only the remaining owners.
+    if exact and (route != "scan" if active else not scan_route(route)):
         return "unexpected_exact_route"
     if active:
         instant = profile["statement_read_time"]
@@ -3296,6 +3299,18 @@ def test_targets_cannot_pass_on_failed_reads_or_partial_indexed_writes():
     assert pending["samples"] == 9 and pending["below_target"] is None
 
 
+def test_native_forced_target_rejects_mixed_temporal_folds():
+    samples = {
+        "forced/scan": dict(client=[90_000_000] * 99, admission=[None] * 99),
+        "forced/scan_stale_temporal_index": dict(client=[1_000_000], admission=[None]),
+    }
+    fresh = p99_observations(dict(arm="fresh", read_samples_ns=samples))["exact"]
+    assert fresh["samples"] == 100
+    assert fresh["p99_ns"] is None and fresh["below_target"] is None
+    legacy = p99_observations(dict(arm="upstream", read_samples_ns=samples))["exact"]
+    assert legacy["p99_ns"] == 90_000_000 and legacy["below_target"] is True
+
+
 def test_materialized_target_requires_identified_routes():
     clients = client_latencies(
         {
@@ -4091,9 +4106,15 @@ def test_control_rejects_torn_bins_and_wrong_mode():
     b = dict(a, group_id=2)
     result["shard_reads"] = [a, b]
     assert check_read(response, expected, True, False, shards=2) == "ok"
+    result["profile"]["aggregation_execution"] = "scan"
+    assert check_read(response, expected, True, True, shards=2) == "ok"
     for label in ("scan_stale_temporal_index", "scan_temporal_index_not_ready"):
         result["profile"]["aggregation_execution"] = label
         assert check_read(response, expected, True, False, shards=2) == "ok"
+        assert (
+            check_read(response, expected, True, True, shards=2)
+            == "unexpected_exact_route"
+        )
     for label in ("scan", "scan_missing_temporal_index", "scan_temporal_budget", None):
         result["profile"]["aggregation_execution"] = label
         assert (
