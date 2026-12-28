@@ -15404,22 +15404,25 @@ test "shared PDF enrollment skips completed metadata and byte fingerprints befor
         try std.testing.expect(completed.prepared and completed.completed and !completed.enabled);
         try std.testing.expectEqual(calls_before, harness.capability_calls);
 
-        const terminal_manifest = try std.json.Stringify.valueAlloc(alloc, .{
-            .generation = 1,
-            .route_type = "pdf",
-            .source_fingerprint = fingerprint,
-            .merge_status = "converged",
-            .incomplete_unit_count = 1,
-            .ocr_failed_count = 1,
-            .ocr_failure_details = .{.{ .error_code = "ReadOutputTruncated" }},
-        }, .{});
-        defer alloc.free(terminal_manifest);
-        try storePutPrivateBatchWithRetry(&runtime, &runtime.store, &.{.{ .key = manifest_key, .value = terminal_manifest }}, &.{});
-        var terminal = SharedPdfWindowScheduler.Consumer{};
-        defer if (terminal.owned_config) terminal.config.deinit(alloc);
-        try scheduler.prepareConsumer(&terminal, request, "{\"url\":\"https://example.test/source.pdf\"}");
-        try std.testing.expect(terminal.prepared and !terminal.completed and !terminal.enabled);
-        try std.testing.expectEqual(calls_before, harness.capability_calls);
+        for ([_][]const u8{ "ReadOutputTruncated", "DocumentUnresolved", "InvalidVisualDescription" }) |terminal_code| {
+            const terminal_manifest = try std.json.Stringify.valueAlloc(alloc, .{
+                .generation = 1,
+                .route_type = "pdf",
+                .source_fingerprint = fingerprint,
+                .merge_status = "converged",
+                .incomplete_unit_count = 1,
+                .ocr_failed_count = 1,
+                .ocr_failure_details = .{.{ .error_code = terminal_code, .retryable = false }},
+            }, .{});
+            defer alloc.free(terminal_manifest);
+            try storePutPrivateBatchWithRetry(&runtime, &runtime.store, &.{.{ .key = manifest_key, .value = terminal_manifest }}, &.{});
+            var terminal = SharedPdfWindowScheduler.Consumer{};
+            defer if (terminal.owned_config) terminal.config.deinit(alloc);
+            try scheduler.prepareConsumer(&terminal, request, "{\"url\":\"https://example.test/source.pdf\"}");
+            try std.testing.expect(terminal.prepared and !terminal.completed and !terminal.enabled);
+            try std.testing.expectEqual(calls_before, harness.capability_calls);
+            try std.testing.expectEqual(extraction_completion.PublicationState.failed, try extraction_completion.publicationState(alloc, terminal_manifest));
+        }
 
         // Neither top-level failure nor partial failed OCR coverage is a
         // completed extraction, even with identical source fingerprints.
@@ -32109,6 +32112,17 @@ fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_e
     // Verification-only reads never authorize a machine substitution.
     // Independent witnesses still participate in literal comparison.
     if (scan_proof.requested(next)) return null;
+    const failed = std.mem.eql(u8, next.extraction_status orelse "", "failed_ocr");
+    if (failed) {
+        // Only preserve_from is authoritative for text retention. No
+        // compare_with witness, crop, truncated output, retryable outage
+        // or reviewer decision can authorize this transition. Keep the
+        // unsuccessful primary and its literal fallback in the receipt.
+        if (generation == 0 or name.len == 0 or fingerprint.len == 0 or next.ocr_used or
+            !std.mem.eql(u8, next.method, "pdf_text") or next.ocr_failure_retryable != false or
+            !std.mem.eql(u8, extraction_completion.unitFailureCode(next.extraction_warning orelse return null), "DocumentUnresolved") or
+            !try grounded_page.confirmsFailedPage(a, next, prior.text)) return null;
+    }
     const disputed_hybrid = doc.disputedNumericHybrid(prior);
     // This only covers the transition from plain machine OCR to grounding.
     // A failed read, ambiguous baseline or different identifier stays visible
@@ -32118,7 +32132,7 @@ fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_e
         prior.tables_json != null or prior.ocr_output_quality == null or !doc.validRecoveryGeometry(prior) or
         (!disputed_hybrid and doc.pageTasks(prior).?.ocr != .completed) or pdf_evidence.hasFigure(prior.text) or
         !next.ocr_attempted or next.grounded_page_json == null or next.tables_json != null or
-        !(std.mem.eql(u8, next.extraction_status orelse "", "completed") or std.mem.eql(u8, next.extraction_status orelse "", "completed_embedded_preferred")) or
+        !(failed or std.mem.eql(u8, next.extraction_status orelse "", "completed") or std.mem.eql(u8, next.extraction_status orelse "", "completed_embedded_preferred")) or
         !(std.mem.eql(u8, next.method, "pdf_text") or std.mem.eql(u8, next.method, "ocr_text")) or
         pdf_evidence.hasImageMarkup(next.text)) return null;
     prior.text = try pdf_evidence.legacyLiteral(a, baseline.text);
@@ -32137,8 +32151,10 @@ fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_e
     // Do not hide quarantined output, an unresolved failure or a lost crop
     // behind the quality of a retained literal.
     if (doc.hasReviewCrop(next) or doc.hasGeneratedFigure(next) or doc.hasMissingContactLabels(next)) return null;
+    if (failed and (projected or disputed_hybrid or quality.status != .accepted or
+        doc.hasUncoveredDetection(next) or doc.hasRejectedVisual(next) or !doc.hasMeaningfulOcrContent(prior.text))) return null;
     const current = doc.pageQuality(next);
-    if (current.status != .accepted and current.status != .recovered and current.status != .needs_review) return null;
+    if (!failed and current.status != .accepted and current.status != .recovered and current.status != .needs_review) return null;
     if (current.status == .needs_review and (current.reasons.len == 0 or
         !(std.mem.eql(u8, current.reasons[0], "footer_only") or std.mem.eql(u8, current.reasons[0], "garbled_text") or std.mem.eql(u8, current.reasons[0], "uncovered_text_regions")))) return null;
     // Only an accepted alternate or a corroborating suggestion can clear
@@ -32149,7 +32165,7 @@ fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_e
     const alternate_needs_review = if (next.ocr_recovery) |attempt| check: {
         switch (attempt.outcome) {
             .recovered => break :check false,
-            .review => break :check !try grounded_page.confirmsLiteral(a, next, prior.text),
+            .review => break :check failed or !try grounded_page.confirmsLiteral(a, next, prior.text),
             .rejected, .partial => break :check true,
             .failed => {},
         }
@@ -32185,6 +32201,7 @@ fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_e
         .candidate_method = next.method,
         .candidate_text = next.text,
         .candidate_status = next.extraction_status,
+        .candidate_failure = if (failed) next.extraction_warning else null,
         .candidate_quality = next.ocr_output_quality,
         .render_width = prior.ocr_rendered_width,
         .render_height = prior.ocr_rendered_height,
@@ -32196,6 +32213,11 @@ fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_e
     result.method = @constCast("ocr_retained");
     result.ocr_output_quality = try std.mem.concat(a, u8, &.{ base[0 .. base.len - 1], if (base.len == 2) "\"retained_literal\":" else ",\"retained_literal\":", provenance, "}" });
     result.extraction_status = prior.extraction_status;
+    if (failed) {
+        result.ocr_failure_stage = null;
+        result.ocr_failure_retryable = null;
+        result.extraction_warning = null;
+    }
     result.text = prior.text;
     result.text_regions = prior.text_regions;
     result.text_blocks = prior.text_blocks;
@@ -65078,6 +65100,23 @@ test "content aware OCR retains a verified literal without contaminating groundi
                 .detail = if (case.code) |code| .{ .width = 600, .height = 700, .dpi = 240, .rotation_ccw = 0, .code128 = code, .corroborated = case.confirmed } else null,
             }},
         }, .{});
+        var failed = suggestion;
+        failed.method = @constCast("pdf_text");
+        failed.ocr_used = false;
+        failed.extraction_status = @constCast("failed_ocr");
+        failed.ocr_failure_retryable = false;
+        failed.extraction_warning = @constCast("ocr_text failed: DocumentUnresolved; region_recovery=review_only; region_calls=1");
+        const fallback = try retainLiteral(a, .migration, prior, failed, "units", 7, "fp", digest);
+        if (std.mem.eql(u8, case.text, prior.text) and !case.disputed) {
+            const saved = fallback orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(prior.text, saved.text);
+            try std.testing.expect(doc.pageTasks(saved).?.ocr == .partial);
+            try std.testing.expect(!doc.pageQuality(saved).human_verified);
+            try std.testing.expect(saved.ocr_failure_retryable == null and saved.extraction_warning == null);
+            try std.testing.expect(std.mem.indexOf(u8, saved.ocr_output_quality.?, "DocumentUnresolved") != null);
+            failed.ocr_failure_retryable = true;
+            try std.testing.expect(try retainLiteral(a, .migration, prior, failed, "units", 7, "fp", digest) == null);
+        } else try std.testing.expect(fallback == null);
         for ([_]LiteralSelection{ .migration, .review }) |mode| {
             const retained = (try retainLiteral(a, mode, prior, suggestion, "units", 7, "fp", digest)).?;
             try std.testing.expectEqualStrings(prior.text, retained.text);
