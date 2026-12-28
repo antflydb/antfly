@@ -213,17 +213,27 @@ pub const batch_history_retained_enrollment_protocol_version: u16 = 52;
 pub const batch_exact_prepare_protocol_version: u16 = 51;
 /// Version 50 atomically captures and releases bootstrap images in data Raft.
 pub const batch_history_bootstrap_protocol_version: u16 = 50;
-/// Frozen completion BEGIN and owner/input-fenced PREPARE require durable
-/// activation across every applying member before proposal or native apply.
-pub const batch_completion_admission_protocol_version: u16 = 31;
-/// Complete-certificate publication adds retained accounting and an ordered
-/// publication journal. Version-31 admission support does not imply this phase.
-pub const batch_completion_publication_protocol_version: u16 = 32;
-/// Version 33 retains full original participant owners for restart recovery.
-/// Old v1/v2 admissions and certificates retain their original protocol floors.
-pub const batch_completion_recovery_protocol_version: u16 = 33;
-/// Version 34 activates consumer-independent root policy and typed policy receipts.
-pub const batch_history_policy_protocol_version: u16 = 34;
+/// The v0.3.x line used barriers 31 through 34 for scalar-window retirement,
+/// OCR recovery, visual descriptions and caption selection. A persisted
+/// barrier from those releases proves no completion or history support.
+pub const released_scalar_window_decoder: u16 = 31;
+pub const released_caption_selection_decoder: u16 = 34;
+
+/// Only these released builds can receive an unlabelled ordinary row.
+/// A missing probe or an intermediate value cannot authorize a downgrade.
+pub fn releasedRowDecoder(version: u16) bool {
+    return switch (version) {
+        released_scalar_window_decoder, released_caption_selection_decoder => true,
+        else => false,
+    };
+}
+
+/// Completion admission, publication, participant recovery and root policy
+/// ship together. Require a fresh all-member barrier before using any of them.
+pub const batch_completion_admission_protocol_version = batch_history_control_protocol_version;
+pub const batch_completion_publication_protocol_version = batch_history_control_protocol_version;
+pub const batch_completion_recovery_protocol_version = batch_history_control_protocol_version;
+pub const batch_history_policy_protocol_version = batch_history_control_protocol_version;
 /// Version 35 retains whole-source purpose without copying root-local heads.
 pub const batch_source_completion_protocol_version: u16 = 35;
 /// Version 36 activates separately dispatched, frozen-owner source-plan staging.
@@ -337,7 +347,7 @@ pub fn completionProtocolVersion(a: @import("std").mem.Allocator, request: anyty
 
 /// Dedicated retained-history control entries require native ordered dispatch
 /// and a durable all-applying-member activation barrier.
-pub const batch_history_control_protocol_version: u16 = 31;
+pub const batch_history_control_protocol_version: u16 = batch_source_completion_protocol_version;
 /// Version 30 applies immutable direct producer effects atomically with their
 /// source. Older members must reject the envelope before admitting the source.
 pub const batch_prepared_enrichments_protocol_version: u16 = 30;
@@ -454,44 +464,7 @@ pub const batch_graph_cleanup_generation_protocol_version: u16 = 22;
 /// A decoder ceiling must not claim the retention apply protocol when this
 /// serving compiler unit has no compiled native owner dispatch.
 pub fn maximumForHistoryApply(native_history_apply: bool) u16 {
-    return if (native_history_apply) batch_protocol_version else @min(batch_protocol_version, batch_history_control_protocol_version - 1);
-}
-
-test "data raft protocol advertisement requires native history apply support" {
-    const std = @import("std");
-    try std.testing.expectEqual(batch_protocol_version, maximumForHistoryApply(true));
-    try std.testing.expect(maximumForHistoryApply(false) < batch_history_control_protocol_version);
-    try std.testing.expectEqual(batch_prepared_enrichments_protocol_version, maximumForHistoryApply(false));
-}
-
-test "completion recovery protocol classifies decoded envelope versions without downgrading legacy" {
-    const std = @import("std");
-    const a = std.testing.allocator;
-    const Mutation = union(enum) {
-        begin: struct { completion_admission: ?[]const u8 = null, completion_owner: ?u8 = null, source_purpose: ?[32]u8 = null },
-        prepare: struct { completion_owner: ?u8 = null, source_purpose: ?[32]u8 = null },
-        resolve: struct { completion_owner: ?u8 = null, source_purpose: ?[32]u8 = null },
-        publish_completion: struct { certificate: []const u8 },
-        other,
-    };
-    const Request = struct { transaction: ?Mutation };
-    try std.testing.expectEqual(@as(?u16, null), try completionProtocolVersion(a, Request{ .transaction = null }));
-    try std.testing.expectEqual(@as(?u16, 31), try completionProtocolVersion(a, Request{ .transaction = .{ .begin = .{ .completion_admission = "{\"admission\":{\"version\":2}}" } } }));
-    try std.testing.expectEqual(@as(?u16, 31), try completionProtocolVersion(a, Request{ .transaction = .{ .begin = .{ .completion_admission = "{\"admission\":{}}" } } }));
-    try std.testing.expectEqual(@as(?u16, 33), try completionProtocolVersion(a, Request{ .transaction = .{ .begin = .{ .completion_admission = "{\"admission\":{\"ver\\u0073ion\":3}}" } } }));
-    try std.testing.expectEqual(@as(?u16, 32), try completionProtocolVersion(a, Request{ .transaction = .{ .publish_completion = .{ .certificate = "{\"certificate\":{\"manifest\":{\"version\":2}}}" } } }));
-    try std.testing.expectEqual(@as(?u16, 33), try completionProtocolVersion(a, Request{ .transaction = .{ .publish_completion = .{ .certificate = "{\"certificate\":{\"manifest\":{\"version\":3}}}" } } }));
-    try std.testing.expectError(error.InvalidTxnRecord, completionProtocolVersion(a, Request{ .transaction = .{ .begin = .{ .completion_admission = "{\"admission\":{\"version\":2,\"version\":3}}" } } }));
-    try std.testing.expectEqual(@as(?u16, 35), try completionProtocolVersion(a, Request{ .transaction = .{ .begin = .{ .completion_owner = 1, .source_purpose = @splat(1) } } }));
-    try std.testing.expectEqual(@as(?u16, 35), try completionProtocolVersion(a, Request{ .transaction = .{ .prepare = .{ .completion_owner = 1, .source_purpose = @splat(1) } } }));
-    try std.testing.expectEqual(@as(?u16, 35), try completionProtocolVersion(a, Request{ .transaction = .{ .resolve = .{ .completion_owner = 1, .source_purpose = @splat(1) } } }));
-    try std.testing.expectError(error.InvalidTxnRecord, completionEnvelopeVersion(a, "invalid", false));
-    const Failure = struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            try std.testing.expectEqual(@as(u16, 3), try completionEnvelopeVersion(allocator, "{\"admission\":{\"version\":3}}", false));
-        }
-    };
-    try std.testing.checkAllAllocationFailures(a, Failure.run, .{});
+    return if (native_history_apply) batch_protocol_version else @min(batch_protocol_version, batch_prepared_enrichments_protocol_version);
 }
 
 test "source checkpoint receipt windows require activation before every BEGIN" {
@@ -532,6 +505,56 @@ test "raft batch scoped source attempts require protocol 39 before every phase" 
 // root. Keep the protocol and coordinator tests with the consumer.
 const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "data raft protocol distinguishes released row decoders from history activation" {
+        const expect = @import("std").testing.expect;
+        for ([_]u16{ 0, 30, 32, 33, 35, batch_row_producer_protocol_version, batch_protocol_version }) |version| try expect(!releasedRowDecoder(version));
+        for ([_]u16{ 31, 34 }) |version| {
+            try expect(releasedRowDecoder(version));
+            try expect(version < batch_history_control_protocol_version);
+            try expect(version < batch_history_policy_protocol_version);
+            try expect(version < batch_completion_admission_protocol_version);
+            try expect(version < batch_completion_publication_protocol_version);
+            try expect(version < batch_completion_recovery_protocol_version);
+        }
+    }
+
+    test "data raft protocol advertisement requires native history apply support" {
+        const std = @import("std");
+        try std.testing.expectEqual(batch_protocol_version, maximumForHistoryApply(true));
+        try std.testing.expect(maximumForHistoryApply(false) < batch_history_control_protocol_version);
+        try std.testing.expectEqual(batch_prepared_enrichments_protocol_version, maximumForHistoryApply(false));
+    }
+
+    test "completion recovery protocol classifies decoded envelope versions without downgrading legacy" {
+        const std = @import("std");
+        const a = std.testing.allocator;
+        const Mutation = union(enum) {
+            begin: struct { completion_admission: ?[]const u8 = null, completion_owner: ?u8 = null, source_purpose: ?[32]u8 = null },
+            prepare: struct { completion_owner: ?u8 = null, source_purpose: ?[32]u8 = null },
+            resolve: struct { completion_owner: ?u8 = null, source_purpose: ?[32]u8 = null },
+            publish_completion: struct { certificate: []const u8 },
+            other,
+        };
+        const Request = struct { transaction: ?Mutation };
+        try std.testing.expectEqual(@as(?u16, null), try completionProtocolVersion(a, Request{ .transaction = null }));
+        try std.testing.expectEqual(@as(?u16, batch_completion_admission_protocol_version), try completionProtocolVersion(a, Request{ .transaction = .{ .begin = .{ .completion_admission = "{\"admission\":{\"version\":2}}" } } }));
+        try std.testing.expectEqual(@as(?u16, batch_completion_admission_protocol_version), try completionProtocolVersion(a, Request{ .transaction = .{ .begin = .{ .completion_admission = "{\"admission\":{}}" } } }));
+        try std.testing.expectEqual(@as(?u16, batch_completion_recovery_protocol_version), try completionProtocolVersion(a, Request{ .transaction = .{ .begin = .{ .completion_admission = "{\"admission\":{\"ver\\u0073ion\":3}}" } } }));
+        try std.testing.expectEqual(@as(?u16, batch_completion_publication_protocol_version), try completionProtocolVersion(a, Request{ .transaction = .{ .publish_completion = .{ .certificate = "{\"certificate\":{\"manifest\":{\"version\":2}}}" } } }));
+        try std.testing.expectEqual(@as(?u16, batch_completion_recovery_protocol_version), try completionProtocolVersion(a, Request{ .transaction = .{ .publish_completion = .{ .certificate = "{\"certificate\":{\"manifest\":{\"version\":3}}}" } } }));
+        try std.testing.expectError(error.InvalidTxnRecord, completionProtocolVersion(a, Request{ .transaction = .{ .begin = .{ .completion_admission = "{\"admission\":{\"version\":2,\"version\":3}}" } } }));
+        try std.testing.expectEqual(@as(?u16, 35), try completionProtocolVersion(a, Request{ .transaction = .{ .begin = .{ .completion_owner = 1, .source_purpose = @splat(1) } } }));
+        try std.testing.expectEqual(@as(?u16, 35), try completionProtocolVersion(a, Request{ .transaction = .{ .prepare = .{ .completion_owner = 1, .source_purpose = @splat(1) } } }));
+        try std.testing.expectEqual(@as(?u16, 35), try completionProtocolVersion(a, Request{ .transaction = .{ .resolve = .{ .completion_owner = 1, .source_purpose = @splat(1) } } }));
+        try std.testing.expectError(error.InvalidTxnRecord, completionEnvelopeVersion(a, "invalid", false));
+        const Failure = struct {
+            fn run(allocator: std.mem.Allocator) !void {
+                try std.testing.expectEqual(@as(u16, 3), try completionEnvelopeVersion(allocator, "{\"admission\":{\"version\":3}}", false));
+            }
+        };
+        try std.testing.checkAllAllocationFailures(a, Failure.run, .{});
+    }
+
     test "data raft ordered history ordinary producer requires its own activation floor" {
         const std = @import("std");
         const Mutation = union(enum) {
@@ -556,7 +579,7 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         } } };
         try std.testing.expectEqual(@as(?u16, batch_physical_completion_protocol_version), try completionProtocolVersion(std.testing.allocator, publish));
         try std.testing.expectEqual(@as(?u16, 42), try completionProtocolVersion(std.testing.allocator, Request{ .transaction = .{ .prepare = .{ .ordinary_producer = true, .completion_owner = 1 } } }));
-        try std.testing.expectEqual(@as(?u16, 31), try completionProtocolVersion(std.testing.allocator, Request{ .transaction = .{ .prepare = .{ .completion_owner = 1 } } }));
+        try std.testing.expectEqual(@as(?u16, batch_completion_admission_protocol_version), try completionProtocolVersion(std.testing.allocator, Request{ .transaction = .{ .prepare = .{ .completion_owner = 1 } } }));
     }
 
     test "data raft ordered history row producer envelope requires separate activation" {

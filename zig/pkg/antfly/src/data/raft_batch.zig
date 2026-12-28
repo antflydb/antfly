@@ -411,7 +411,7 @@ fn consumerTests() type {
     const test_owner_root = @import("antfly_source_root");
     if (@hasDecl(test_owner_root, "implementation_tests_only") and test_owner_root.implementation_tests_only) return struct {};
     const Suite = struct {
-        test "graph batch34 internal producer transport preserves tuple and explicit ownership" {
+        test "graph transaction protocol internal producer transport preserves tuple and explicit ownership" {
             const a = std.testing.allocator;
             const request: db_mod.types.BatchRequest = .{ .graph_writes = &.{
                 .{ .index_name = "g", .source = "root", .target = "tuple", .edge_type = "R", .owner = "fact:tuple" },
@@ -434,7 +434,7 @@ fn consumerTests() type {
             try std.testing.expectEqualDeep(request.graph_writes, replayed.batch.req.graph_writes);
         }
 
-        test "graph batch34 rejects unsupported active writers and decoders while preserving ordinary wire bytes" {
+        test "graph transaction protocol rejects unsupported active writers and decoders while preserving ordinary wire bytes" {
             const alloc = std.testing.allocator;
             const types = db_mod.types;
             var req: types.BatchRequest = .{ .graph_writes = &.{.{ .index_name = "g", .source = "a", .target = "b", .edge_type = "R" }} };
@@ -444,7 +444,8 @@ fn consumerTests() type {
             defer legacy.deinit(alloc);
             try std.testing.expectEqual(@as(usize, 1), legacy.batch.req.graph_writes.len);
             req.transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1 } };
-            if (protocol_version < 34) {
+            const required = @import("../common/data_raft_protocol.zig").batch_graph_transaction_protocol_version;
+            if (protocol_version < required) {
                 try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, encode(alloc, "docs", req));
                 const raw = try batch_api.encodeBatchRequest(alloc, req);
                 defer alloc.free(raw);
@@ -456,11 +457,13 @@ fn consumerTests() type {
                 defer alloc.free(encoded);
                 var decoded = try decode(alloc, encoded);
                 defer decoded.deinit(alloc);
-                try std.testing.expectEqual(@as(?u16, 34), internal_batch_forwarding.graphTransactionProtocol(decoded.batch.req));
+                try std.testing.expectEqual(@as(?u16, required), internal_batch_forwarding.graphTransactionProtocol(decoded.batch.req));
             }
-            var barrier = try decode(alloc, "{\"table\":\"docs\",\"protocol_barrier\":34,\"batch\":null}");
+            const barrier_bytes = try encodeProtocolBarrier(alloc, "docs", required);
+            defer alloc.free(barrier_bytes);
+            var barrier = try decode(alloc, barrier_bytes);
             defer barrier.deinit(alloc);
-            try std.testing.expectEqual(@as(?u16, 34), barrier.protocol_barrier_version);
+            try std.testing.expectEqual(@as(?u16, required), barrier.protocol_barrier_version);
             const future = try std.fmt.allocPrint(alloc, "{{\"table\":\"docs\",\"protocol_barrier\":{d},\"batch\":null}}", .{maximum_decodable_protocol_version + 1});
             defer alloc.free(future);
             try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, decode(alloc, future));
