@@ -65,6 +65,9 @@ const CT = ops.CT;
 const max_execs = 32;
 /// Where the step bank's rotary words start, in words (32-byte aligned).
 const rope_words = 8;
+/// Words of one lane of a batched step (`PlanStep.lanes`): its own plain
+/// and rotary words, lane after lane.
+const lane_words = 2 * rope_words;
 const max_relaunchable = 64;
 
 pub const Stats = struct {
@@ -220,7 +223,9 @@ pub const State = struct {
     step_bank: buffer_mod.DeviceBuffer = .{},
     /// The step's words: position, position, length, length, 0; then at
     /// `rope_words` the same with the rotary position (`PlanStep.rope_position`).
-    step_words: [2 * rope_words]u32 = @splat(0),
+    /// A batched step's lane `l` has its words at `l * lane_words`; each
+    /// lane's word 5 is its local window's first key.
+    step_words: [ops.ComputeBackend.max_step_lanes * lane_words]u32 = @splat(0),
     /// A step's KV writes running for their bookkeeping only.
     settling: bool = false,
     /// The step of an unframed segment run as its frame would run
@@ -389,6 +394,19 @@ pub fn stepScalars(self: *CudaCompute, position_offset: usize) ?buffer_mod.Devic
     return null;
 }
 
+/// Lane `lane`'s words of a batched step (`PlanCompute.beginStepLanes`) for
+/// a call at that lane's cache row `position`: position, position, length,
+/// length, 0, window start. A call names its lane in its request; outside
+/// a batched step lane 0 is the step itself. Null when the call is at
+/// another row (it takes no step value).
+pub fn stepLaneScalars(self: *CudaCompute, lane: u2, position: usize) ?buffer_mod.DeviceBuffer {
+    const bank = stepBank(self) orelse return null;
+    const step = currentStep(self).?;
+    const lane_position = if (step.lane_count == 0) (if (lane == 0) step.position else return null) else if (lane < step.lane_count) step.lanes[lane].position else return null;
+    if (position != lane_position) return null;
+    return bank.borrowRange(@as(usize, lane) * lane_words * @sizeOf(u32), lane_words * @sizeOf(u32)) catch null;
+}
+
 /// The step's words for a KV write of the step's one row; the launch then
 /// passes a total of one row.
 pub fn stepWriteScalars(self: *CudaCompute, total_tokens: usize, suffix_tokens: usize) ?buffer_mod.DeviceBuffer {
@@ -483,6 +501,15 @@ fn uploadStep(self: *CudaCompute, step: ops.ComputeBackend.PlanStep) !void {
     state.step_words = @splat(0);
     state.step_words[0..5].* = .{ position, position, length, length, 0 };
     state.step_words[rope_words..][0..5].* = .{ rope, rope, length, length, 0 };
+    for (step.lanes[0..step.lane_count], 0..) |lane, index| {
+        const lane_position = std.math.cast(u32, lane.position) orelse return error.InvalidCudaState;
+        const lane_length = std.math.cast(u32, lane.length) orelse return error.InvalidCudaState;
+        const window = std.math.cast(u32, lane.window_start) orelse return error.InvalidCudaState;
+        const words = state.step_words[index * lane_words ..][0..lane_words];
+        // Lane 0 keeps its rotary words (a shifted position applies to it).
+        words[0..6].* = .{ lane_position, lane_position, lane_length, lane_length, 0, window };
+        if (index != 0) words[rope_words..][0..6].* = .{ lane_position, lane_position, lane_length, lane_length, 0, window };
+    }
     try cuda_compute.uploadPlanStepScalars(self, state.step_bank, std.mem.sliceAsBytes(&state.step_words));
     // The RMS-norm q8_1 mirror ring hands out one of a few fixed slots in
     // round robin, so a kernel that writes or reads a slot captures that

@@ -17670,7 +17670,22 @@ test "CUDA plan rehearsal gives an unframed segment the step words and reserved 
     try plan_frame_mod.rehearse(ctx, null);
     try std.testing.expect(!plan_frame_mod.coverReserved(&compute));
     try std.testing.expectEqual(@as(?buffer_mod.DeviceBuffer, null), plan_frame_mod.stepAttentionScalars(&compute, 9, 9));
-    try std.testing.expectEqual(@as(u64, 2), compute.plan_frame.stats.rehearsed);
+    // A batched step's lanes read their own words.
+    try plan_frame_mod.rehearse(ctx, null);
+    var lanes_step: ops.ComputeBackend.PlanStep = .{ .position = 8, .length = 9, .lane_count = 2 };
+    lanes_step.lanes[0] = .{ .position = 8, .length = 9, .window_start = 0 };
+    lanes_step.lanes[1] = .{ .position = 30, .length = 31, .window_start = 14 };
+    try plan_frame_mod.rehearse(ctx, lanes_step);
+    const lane1 = plan_frame_mod.stepLaneScalars(&compute, 1, 30) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?buffer_mod.DeviceBuffer, null), plan_frame_mod.stepLaneScalars(&compute, 1, 8));
+    try std.testing.expectEqual(@as(?buffer_mod.DeviceBuffer, null), plan_frame_mod.stepLaneScalars(&compute, 2, 30));
+    try std.testing.expectEqual(bank.ptr, (plan_frame_mod.stepLaneScalars(&compute, 0, 8) orelse return error.TestUnexpectedResult).ptr);
+    var lane_words: [6]u32 = undefined;
+    try compute.ctx.synchronize();
+    try lane1.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&lane_words));
+    try std.testing.expectEqualSlices(u32, &.{ 30, 30, 31, 31, 0, 14 }, &lane_words);
+    try plan_frame_mod.rehearse(ctx, null);
+    try std.testing.expectEqual(@as(u64, 3), compute.plan_frame.stats.rehearsed);
 }
 
 test "a CUDA plan frame whose capture misses a cuBLASLt plan fails, and captures once the plan is cached" {

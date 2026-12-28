@@ -653,8 +653,13 @@ pub const PlanCompute = struct {
     declined_op: ?Op = null,
     declined_error: ?anyerror = null,
     /// Scalars of this forward that change under its key (`beginDynamic`).
-    dynamic: [4]u64 = undefined,
+    dynamic: [4 * 3]u64 = undefined,
     dynamic_len: u8 = 0,
+    /// A batched step's dynamic scalars per lane (`beginStepLanes`): lane
+    /// `l`'s are `dynamic[l * lane_stride ..][0..lane_stride]`. 0 otherwise.
+    lane_stride: u8 = 0,
+    /// The lane of the call being hashed (its request's `lane` field).
+    sig_lane: u8 = 0,
     /// The forward is a decode step (`beginStep`).
     step: ?ops.ComputeBackend.PlanStep = null,
     /// Entries the backend runs from device scalars in a step's frame
@@ -976,6 +981,7 @@ pub const PlanCompute = struct {
     /// happened to equal a dynamic value is recorded again by the next.
     pub fn beginDynamic(self: *PlanCompute, key: u64, dynamic: []const u64) void {
         self.begin(key);
+        self.lane_stride = 0;
         self.match_undeclared = stepMatchAny();
         const count = @min(dynamic.len, self.dynamic.len);
         @memcpy(self.dynamic[0..count], dynamic[0..count]);
@@ -1002,6 +1008,22 @@ pub const PlanCompute = struct {
             self.beginDynamic(key, &.{ position, length, @intCast(shifted) });
             self.step = .{ .position = position, .length = length, .rope_position = @intCast(shifted) };
         }
+    }
+
+    /// A batched decode step of up to `max_step_lanes` sequences, each with
+    /// its own cache row, live length and local window start. A call names
+    /// its lane in its request (`lane`); its step operands stand for that
+    /// lane's values only, so lanes whose values coincide on one step still
+    /// bind their own slots, and one recording serves every step.
+    pub fn beginStepLanes(self: *PlanCompute, key: u64, lanes: []const ops.ComputeBackend.StepLane) void {
+        std.debug.assert(lanes.len >= 1 and lanes.len <= ops.ComputeBackend.max_step_lanes);
+        var buf: [4 * 3]u64 = undefined;
+        for (lanes, 0..) |lane, i| buf[3 * i ..][0..3].* = .{ lane.position, lane.length, lane.window_start };
+        self.beginDynamic(key, buf[0 .. 3 * lanes.len]);
+        self.lane_stride = 3;
+        var step: ops.ComputeBackend.PlanStep = .{ .position = lanes[0].position, .length = lanes[0].length, .lane_count = @intCast(lanes.len) };
+        for (lanes, 0..) |lane, i| step.lanes[i] = lane;
+        self.step = step;
     }
 
     /// `beginStep` plus extra per-step dynamic scalars a model's calls
@@ -1074,10 +1096,13 @@ pub const PlanCompute = struct {
     /// guided call asks its record; a call being recorded takes the first
     /// dynamic scalar of the same value.
     fn dynamicSlot(self: *const PlanCompute, index: u8, value: u64) ?u8 {
-        const dynamic = self.dynamic[0..self.dynamic_len];
+        const all = self.dynamic[0..self.dynamic_len];
+        // A lane's call matches its own lane's values only.
+        const base: usize = @as(usize, self.sig_lane) * self.lane_stride;
+        const dynamic = if (self.lane_stride == 0) all else all[@min(base, all.len)..@min(base + self.lane_stride, all.len)];
         if (self.guide) |guide| if (self.guide_ok and self.trace.items.len < guide.len and index < max_slot_scalars) {
             const slots = guide[self.trace.items.len].slots;
-            if (slots >> 60 == dynamic.len) {
+            if (slots >> 60 == all.len) {
                 const code: u8 = @intCast((slots >> @intCast(@as(u32, index) * 3)) & 7);
                 if (code == 0) return null;
                 return if (code <= dynamic.len and dynamic[code - 1] == value) code - 1 else null;
@@ -3551,9 +3576,19 @@ fn Wrapper(comptime op: Op) type {
             self.sig_host = 0;
             self.sig_scalars = 0;
             self.sig_slots = @as(u64, self.dynamic_len) << 60;
+            self.sig_lane = laneOf(args);
             var hasher = std.hash.Wyhash.init(@backingInt(op));
             inline for (1..info.param_types.len) |i| try hashOperand(self, &hasher, op, std.fmt.comptimePrint("#{d}", .{i}), P(i), args[i]);
             return hasher.final();
+        }
+
+        /// The lane a request names (`lane`), else 0.
+        fn laneOf(args: *const Args) u8 {
+            inline for (1..info.param_types.len) |i| {
+                const T = P(i);
+                if (comptime paramKind(T) == .request and @hasField(@typeInfo(T).pointer.child, "lane")) return @intCast(args[i].lane);
+            }
+            return 0;
         }
 
         fn shapeKey(args: *const Args) u64 {
@@ -4059,6 +4094,44 @@ test "a declared step operand nested in a plain struct takes the step's slot" {
     }
     try std.testing.expectEqual(query[0], query[1]);
     try std.testing.expectEqual(range[0], range[1]);
+}
+
+test "a batched step's call binds its own lane's step values, even where lanes coincide" {
+    const a = std.testing.allocator;
+    const t = try testNativePlan(a);
+    defer {
+        t.plan.destroy();
+        t.cb.deinit();
+        t.store.deinitOwned();
+        a.destroy(t.store);
+    }
+    const Lane = ops.ComputeBackend.StepLane;
+    const query = struct {
+        fn at(position: usize) ops.PagedRelativeQuery {
+            return .{ .rows = 1, .start = @intCast(position), .q_heads = 8, .kv_heads = 2, .relative_extent = 64, .score_scale = 1 };
+        }
+    }.at;
+    // Step one: both lanes at row 40. Step two: lane 0 at 41, lane 1 at 90.
+    t.plan.beginStepLanes(0, &[_]Lane{ .{ .position = 40, .length = 41 }, .{ .position = 40, .length = 41 } });
+    try std.testing.expectEqual(@as(u8, 2), t.plan.step.?.lane_count);
+    t.plan.sig_lane = 1;
+    const lane1_first = try testOperandHash(t.plan, .pagedRelativeAttention, "attention", ops.PagedRelativeQuery, query(40));
+    t.plan.sig_lane = 0;
+    const lane0_first = try testOperandHash(t.plan, .pagedRelativeAttention, "attention", ops.PagedRelativeQuery, query(40));
+    t.plan.beginStepLanes(0, &[_]Lane{ .{ .position = 41, .length = 42 }, .{ .position = 90, .length = 91 } });
+    t.plan.sig_lane = 1;
+    const lane1_second = try testOperandHash(t.plan, .pagedRelativeAttention, "attention", ops.PagedRelativeQuery, query(90));
+    t.plan.sig_lane = 0;
+    const lane0_second = try testOperandHash(t.plan, .pagedRelativeAttention, "attention", ops.PagedRelativeQuery, query(41));
+    // Each lane's call takes its lane's slot at both steps.
+    try std.testing.expectEqual(lane1_first, lane1_second);
+    try std.testing.expectEqual(lane0_first, lane0_second);
+    // Lane 0 does not take lane 1's value: 90 is no slot of lane 0.
+    t.plan.sig_lane = 0;
+    try std.testing.expect(lane0_second != try testOperandHash(t.plan, .pagedRelativeAttention, "attention", ops.PagedRelativeQuery, query(90)));
+    // A single-sequence step afterwards is unaffected.
+    t.plan.beginStep(0, 7, 8);
+    try std.testing.expectEqual(@as(u8, 0), t.plan.lane_stride);
 }
 
 test "an undeclared scalar that equals the step's position is hashed by value" {

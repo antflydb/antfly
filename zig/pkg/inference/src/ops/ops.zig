@@ -1473,6 +1473,9 @@ pub const LogScaledHeadNormRequest = struct {
     log_alpha: f32 = 0,
     clip: f32 = 0,
     epsilon: f32,
+    /// The lane of a batched decode step whose `position` this is
+    /// (`PlanCompute.beginStepLanes`); 0 outside one.
+    lane: u2 = 0,
 };
 
 /// `out[i] = rms_norm(table[ids[i]]) * gamma` over BF16 rows of `width`
@@ -1739,6 +1742,9 @@ pub const PagedRelativeQuery = @import("paged_relative_attention.zig").Query;
 /// added by distance. The result carries the attended heads and the next
 /// three-row histories.
 pub const PagedRelativeAttentionRequest = struct {
+    /// The lane of a batched decode step whose position, range and page
+    /// table these are (`PlanCompute.beginStepLanes`); 0 outside one.
+    lane: u2 = 0,
     query: CT,
     relative: ?CT = null,
     sinks: CT,
@@ -3401,7 +3407,17 @@ pub const ComputeBackend = struct {
         /// The rotary position when it is not the cache row (M-RoPE text
         /// after an image, `PlanCompute.beginStepShifted`).
         rope_position: ?usize = null,
+        /// A batched step's lanes (`PlanCompute.beginStepLanes`), each its
+        /// own sequence; lane 0 is `position` and `length`. 0 outside one.
+        lane_count: u8 = 0,
+        lanes: [max_step_lanes]StepLane = @splat(.{}),
     };
+
+    pub const max_step_lanes = 4;
+
+    /// One sequence of a batched decode step: the cache row it writes, the
+    /// live length it attends over and its local window's first key.
+    pub const StepLane = struct { position: usize = 0, length: usize = 0, window_start: usize = 0 };
 
     /// A plan segment about to run as one frame.
     pub const PlanSegmentFrame = struct {
