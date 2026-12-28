@@ -3936,6 +3936,8 @@ pub const ProvisionedTableReadSource = struct {
                 .route_ns = phases[0],
                 .route_lookup_ns = turn.route_lookup_ns,
                 .route_descriptors_ns = turn.route_descriptors_ns,
+                .descriptor_batches = turn.descriptor_batches,
+                .reused_descriptor_batches = turn.reused_descriptor_batches,
                 .admit_ns = phases[1],
                 .fence_ns = phases[2],
                 .pin_ns = phases[3],
@@ -4181,14 +4183,27 @@ pub const ProvisionedTableReadSource = struct {
         // One applied point lookup for all local Raft shards. The owner
         // still validates every route, proof and descriptor on each pin.
         var local_count: usize = 0;
-        for (groups) |*g| local_count += @intFromBool(g.route == .local and g.catalog_fence.route.execution == .replicated);
+        var published_count: usize = 0;
+        var first_published: ?*const metadata_api.CatalogRouteFence = null;
+        for (groups) |*g| {
+            if (g.route != .local or g.catalog_fence.route.execution != .replicated) continue;
+            local_count += 1;
+            if (!g.publishedLocal()) continue;
+            published_count += 1;
+            if (first_published == null) first_published = &g.catalog_fence;
+        }
         const descriptors = if (local_count > 1 and prepared.statement_timeline != null) blk: {
             const timer = CaptureQueue.RouteTimer.begin(prepared.capture_turn, .descriptors);
             defer if (timer) |t| t.end();
-            break :blk try self.groupLocalSource().statementDescriptors(a, table, opts);
+            const anchor = if (published_count == local_count) first_published else null;
+            break :blk try self.groupLocalSource().statementDescriptorsAt(a, table, opts, anchor);
         } else null;
         defer if (descriptors) |batch| batch.release(batch.ptr);
         if (descriptors) |batch| {
+            if (prepared.capture_turn) |turn| {
+                turn.descriptor_batches +|= 1;
+                turn.reused_descriptor_batches +|= @intFromBool(batch.reused_projection);
+            }
             for (groups) |*g| if (g.route == .local and g.catalog_fence.route.execution == .replicated) {
                 g.descriptors = batch;
             };
@@ -5577,14 +5592,14 @@ pub const ProvisionedTableReadSource = struct {
         source: *ProvisionedTableReadSource,
         child: table_read_source.StatementDescriptors,
 
-        fn open(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, opts: db_mod.types.ScanOptions) !?table_read_source.StatementDescriptors {
+        fn open(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, opts: db_mod.types.ScanOptions, anchor: ?*const metadata_api.CatalogRouteFence) !?table_read_source.StatementDescriptors {
             const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
             const local = self.local_read_source orelse return null;
-            const child = (try local.statementDescriptors(alloc, table, opts)) orelse return null;
+            const child = (try local.statementDescriptorsAt(alloc, table, opts, anchor)) orelse return null;
             errdefer child.release(child.ptr);
             const batch = try alloc.create(@This());
             batch.* = .{ .allocator = alloc, .source = self, .child = child };
-            return .{ .ptr = batch, .capture = RoutedDescriptors.capture, .release = RoutedDescriptors.release };
+            return .{ .ptr = batch, .capture = RoutedDescriptors.capture, .release = RoutedDescriptors.release, .reused_projection = child.reused_projection };
         }
 
         fn capture(raw: *anyopaque, ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group: u64, table: []const u8, opts: db_mod.types.ScanOptions, consistency: raft_mod.ReadConsistency) !?table_read_source.StatementReadFence {
@@ -37722,7 +37737,7 @@ fn implementationTests() type {
                     if (self.unavailable) return error.CatalogRoutingSnapshotTimeout;
                     return self.version;
                 }
-                fn open(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.ScanOptions) !?table_read_source.StatementDescriptors {
+                fn open(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.ScanOptions, _: ?*const metadata_api.CatalogRouteFence) !?table_read_source.StatementDescriptors {
                     return .{ .ptr = raw, .capture = capture, .release = release };
                 }
                 fn release(raw: *anyopaque) void {

@@ -604,6 +604,20 @@ pub const RoutingGeneration = struct {
     refs: std.atomic.Value(usize) = .init(1),
     alloc: std.mem.Allocator,
     indexed: RoutingSession,
+    // One optional immutable physical projection per table in this routing
+    // generation. No owner, live root, authorization or query handle is cached.
+    descriptor_points: []PointSlot = &.{},
+    const PointSlot = std.atomic.Value(?*DescriptorPoint);
+    const DescriptorPoint = struct {
+        provider: *anyopaque,
+        callbacks: *const CatalogSource.VTable,
+        snapshot: metadata_api.CatalogRoutingSnapshot,
+
+        fn destroy(point: *@This(), alloc: std.mem.Allocator) void {
+            freeClonedRoutingSnapshot(alloc, &point.snapshot);
+            alloc.destroy(point);
+        }
+    };
 
     pub fn create(alloc: std.mem.Allocator, snapshot: metadata_api.CatalogRoutingSnapshot, budget: RoutingBudget) !*RoutingGeneration {
         return createProjected(alloc, snapshot, budget, .compact);
@@ -624,6 +638,11 @@ pub const RoutingGeneration = struct {
             .value = try cloneRoutingSnapshot(alloc, snapshot, budget, records),
         };
         self.indexed = try RoutingSession.initOwned(alloc, emptyCatalogSource(), owned, false, budget);
+        if (snapshot.metadata_incarnation != null and snapshot.catalog_revision != 0) {
+            // The routing generation is complete even if optional reuse is unavailable.
+            self.descriptor_points = alloc.alloc(PointSlot, snapshot.tables.len) catch return self;
+            @memset(self.descriptor_points, .init(null));
+        }
         return self;
     }
 
@@ -641,8 +660,52 @@ pub const RoutingGeneration = struct {
         std.debug.assert(previous > 0);
         if (previous != 1) return;
         const alloc = self.alloc;
+        for (self.descriptor_points) |*slot| {
+            if (slot.load(.acquire)) |point| point.destroy(alloc);
+        }
+        alloc.free(self.descriptor_points);
         self.indexed.deinit();
         alloc.destroy(self);
+    }
+
+    fn releaseDescriptor(ptr: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {
+        const generation: *RoutingGeneration = @ptrCast(@alignCast(ptr));
+        generation.release();
+    }
+
+    fn descriptorSlot(self: *RoutingGeneration, table: []const u8, expected: metadata_api.CatalogRouteFence, budget: RoutingBudget) !?*PointSlot {
+        if (self.descriptor_points.len == 0) return null;
+        const value = self.indexed.snapshot.value;
+        const token = metadata_api.CatalogRoutingChangeToken.fromSnapshot(value);
+        if (token.revision != expected.catalog_revision or !token.eql(value.change_token) or
+            token.metadata_group_id != expected.metadata_group_id or !std.meta.eql(token.metadata_incarnation, expected.metadata_incarnation)) return null;
+        const index = self.indexed.table_indexes.get(table) orelse return null;
+        if (value.tables[index].table_id != expected.table_id) return null;
+        const observed = generationGroupRoute(self, table, expected.route.group_id, budget) catch |err| switch (err) {
+            error.TableNotFound, error.TopologyChanged, error.StorageReadTemporarilyUnavailable => return null,
+            else => return err,
+        };
+        if (!routeMatchesFence(observed, expected)) return null;
+        return &self.descriptor_points[index];
+    }
+
+    fn rememberDescriptor(self: *RoutingGeneration, slot: *PointSlot, catalog: CatalogSource, snapshot: metadata_api.CatalogRoutingSnapshot, budget: RoutingBudget) !void {
+        // Only a full, single-table applied capture can fill the slot. Compact
+        // routing omits schema, aliases and restore fields. A cache allocation
+        // failure must leave the already acquired statement usable.
+        if (snapshot.tables.len != 1 or !self.indexed.snapshot.value.change_token.eql(snapshot.change_token) or
+            !snapshot.change_token.eql(metadata_api.CatalogRoutingChangeToken.fromSnapshot(snapshot))) return;
+        const point = self.alloc.create(DescriptorPoint) catch return;
+        point.* = .{
+            .provider = catalog.ptr,
+            .callbacks = catalog.vtable,
+            .snapshot = cloneRoutingSnapshot(self.alloc, snapshot, budget, .descriptor) catch |err| {
+                self.alloc.destroy(point);
+                if (err == error.OutOfMemory) return;
+                return err;
+            },
+        };
+        if (slot.cmpxchgStrong(null, point, .release, .monotonic) != null) point.destroy(self.alloc);
     }
 
     /// Transfers the caller's reference into a session. Maps and snapshot are
@@ -1567,7 +1630,7 @@ pub const RoutingSession = struct {
     }
 };
 
-const RoutingRecordSource = enum { full, compact };
+const RoutingRecordSource = enum { full, compact, descriptor };
 
 fn cloneRoutingSnapshot(
     alloc: std.mem.Allocator,
@@ -1587,6 +1650,7 @@ fn cloneRoutingSnapshot(
         tables[index] = switch (records) {
             .full => try metadata_table_manager.cloneRoutingTable(alloc, table),
             .compact => try metadata_table_manager.cloneCompactRoutingTable(alloc, table),
+            .descriptor => try metadata_table_manager.cloneTable(alloc, table),
         };
         table_count = index + 1;
     }
@@ -1599,7 +1663,10 @@ fn cloneRoutingSnapshot(
     }
     for (source.ranges, 0..) |range, index| {
         try budget.checkpointIndex(index);
-        ranges[index] = try metadata_table_manager.cloneRoutingRange(alloc, range);
+        ranges[index] = if (records == .descriptor)
+            try metadata_table_manager.cloneRange(alloc, range)
+        else
+            try metadata_table_manager.cloneRoutingRange(alloc, range);
         range_count = index + 1;
     }
     try budget.checkpoint();
@@ -2054,6 +2121,10 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
     /// Only authoritative single-table projections own the complete physical
     /// definition. A compact cut with the same revision cannot open an owner.
     /// Borrow the bytes for the lifetime of this cut and only at its issuer.
+    pub fn borrowedDescriptor(self: *const @This()) bool {
+        return self.snapshot.source.free_snapshot == RoutingGeneration.releaseDescriptor;
+    }
+
     pub fn authoritativePoint(self: *const @This(), catalog: CatalogSource) ?*const metadata_api.CatalogRoutingSnapshot {
         if (self.descriptor_origin != catalog.vtable or self.snapshot.source.ptr != catalog.ptr) return null;
         return &self.snapshot.value;
@@ -2224,6 +2295,49 @@ pub fn tableRoutingSnapshotForWriteWithBudget(alloc: std.mem.Allocator, catalog:
 
 pub fn authoritativeTableRoutingSnapshot(alloc: std.mem.Allocator, catalog: CatalogSource, table_name: []const u8, deadline_ns: ?u64) !?AuthoritativeTableRoutingSnapshot {
     return captureTableRouting(alloc, catalog, table_name, catalog.budget(deadline_ns), true);
+}
+
+/// A published reader may reuse physical metadata for its exact positive
+/// routing generation. Never satisfy a write, current-policy check, absent
+/// table, or linearizable read from this projection. The generation reference
+/// pins the immutable bytes through every concurrent owner admission.
+pub fn captureStatementDescriptors(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table: []const u8,
+    budget: RoutingBudget,
+    anchor: ?*const metadata_api.CatalogRouteFence,
+) !?AuthoritativeTableRoutingSnapshot {
+    try budget.checkpoint();
+    const generation = if (anchor != null and anchor.?.route.execution == .replicated and
+        anchor.?.statement_timeline != null and catalog.vtable.cached_routing_generation != null)
+        catalog.vtable.cached_routing_generation.?(catalog.ptr)
+    else
+        null;
+    defer if (generation) |held| held.release();
+    const slot = if (generation) |held| try held.descriptorSlot(table, anchor.?.*, budget) else null;
+    if (slot) |at| if (at.load(.acquire)) |point| {
+        if (point.provider == catalog.ptr and point.callbacks == catalog.vtable) {
+            const held = generation.?;
+            held.retain();
+            return tableRoutingSnapshotFromOwned(alloc, .{
+                .source = .{ .ptr = held, .snapshot = unsupportedRoutingSnapshot, .free_snapshot = RoutingGeneration.releaseDescriptor },
+                .value = point.snapshot,
+            }, table, budget);
+        }
+    };
+
+    var cut = try captureTableRouting(alloc, catalog, table, budget, false) orelse return null;
+    errdefer cut.deinit(alloc);
+    if (slot) |at| {
+        const fence = anchor.?.*;
+        if (cut.execution == .replicated and cut.table_id == fence.table_id and cut.topology_epoch == fence.topology_epoch and
+            std.meta.eql(cut.statement_timeline, fence.statement_timeline) and cut.requires_statement_timeline == fence.requires_statement_timeline)
+        {
+            try generation.?.rememberDescriptor(at, catalog, cut.snapshot.value, budget);
+        }
+    }
+    return cut;
 }
 
 pub fn captureTableRouting(alloc: std.mem.Allocator, catalog: CatalogSource, table_name: []const u8, budget: RoutingBudget, authoritative: bool) !?AuthoritativeTableRoutingSnapshot {

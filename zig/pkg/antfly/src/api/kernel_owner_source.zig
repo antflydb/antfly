@@ -14546,12 +14546,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         groups: GroupIndex,
         physical_indexes: ?[]u8,
 
-        fn open(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, opts: db_types.ScanOptions) !?table_read_source.StatementDescriptors {
+        fn open(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, opts: db_types.ScanOptions, anchor: ?*const metadata_api.CatalogRouteFence) !?table_read_source.StatementDescriptors {
             const source: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
             const catalog = source.catalog;
             if (catalog.vtable.table_routing_snapshot_with_budget == null and catalog.vtable.table_routing_snapshot == null) return null;
             const budget = ReadControls.from(opts).catalogBudget(catalog);
-            var cut = (try table_catalog.captureTableRouting(alloc, catalog, table, budget, false)) orelse return null;
+            var cut = (try table_catalog.captureStatementDescriptors(alloc, catalog, table, budget, anchor)) orelse return null;
             errdefer cut.deinit(alloc);
             // The point owns schema and restore bytes until every capture
             // has joined. Strip alias controls once, then borrow per shard.
@@ -14571,7 +14571,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             try budget.checkpoint();
             const batch = try alloc.create(@This());
             batch.* = .{ .source = source, .alloc = alloc, .cut = cut, .definition = definition, .groups = groups, .physical_indexes = physical };
-            return .{ .ptr = batch, .capture = DescriptorBatch.capture, .release = DescriptorBatch.release };
+            return .{ .ptr = batch, .capture = DescriptorBatch.capture, .release = DescriptorBatch.release, .reused_projection = cut.borrowedDescriptor() };
         }
 
         fn release(raw: *anyopaque) void {
@@ -19530,26 +19530,46 @@ test "owner descriptor admission shares physical definitions while sampling root
     const alloc = std.testing.allocator;
     const Fixture = struct {
         const Metadata = @import("../metadata/table_manager.zig");
-        const tables = [_]Metadata.TableRecord{.{
-            .table_id = 1,
-            .name = "docs",
-            .schema_json = "{}",
-            .indexes_json = "{\"old\":{}}",
-            .query_indexes_json = "{\"a\":{},\"b\":{},\"_index_aliases\":{\"live\":{\"index\":\"a\"}},\"_index_alias_epoch\":\"one\"}",
-        }};
         const ranges = [_]Metadata.RangeRecord{
             .{ .table_id = 1, .group_id = 2, .range_id = 12, .doc_identity_shard_id = 2, .start_key = "", .end_key = "m" },
             .{ .table_id = 1, .group_id = 3, .range_id = 13, .doc_identity_shard_id = 3, .start_key = "m", .restore_backup_id = "backup", .restore_location = "fixture", .restore_snapshot_path = "snapshot" },
         };
 
+        tables: [1]Metadata.TableRecord = .{.{
+            .table_id = 1,
+            .name = "docs",
+            .requires_statement_timeline = true,
+            .schema_json = "{}",
+            .indexes_json = "{\"old\":{}}",
+            .query_indexes_json = "{\"a\":{},\"b\":{},\"_index_aliases\":{\"live\":{\"index\":\"a\"}},\"_index_alias_epoch\":\"one\"}",
+        }},
         captures: usize = 0,
         releases: usize = 0,
         samples: usize = 0,
         generation: u64 = 4,
+        cached: ?*table_catalog.RoutingGeneration = null,
+        revision: u64 = 42,
+        fn snapshot(self: *@This()) metadata_api.CatalogRoutingSnapshot {
+            const token = metadata_api.CatalogRoutingChangeToken{ .metadata_group_id = 11, .metadata_incarnation = @splat(9), .revision = self.revision };
+            return .{
+                .metadata_group_id = token.metadata_group_id,
+                .metadata_incarnation = token.metadata_incarnation,
+                .catalog_revision = token.revision,
+                .change_token = token,
+                .tables = &self.tables,
+                .ranges = @constCast(&ranges),
+            };
+        }
+        fn peek(ptr: *anyopaque) ?*table_catalog.RoutingGeneration {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const current = self.cached orelse return null;
+            current.retain();
+            return current;
+        }
         fn capture(ptr: *anyopaque, _: []const u8, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.captures += 1;
-            return .{ .metadata_group_id = 11, .catalog_revision = 42, .tables = @constCast(&tables), .ranges = @constCast(&ranges) };
+            return self.snapshot();
         }
         fn release(ptr: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -19562,6 +19582,7 @@ test "owner descriptor admission shares physical definitions while sampling root
         }
     };
     var fixture: Fixture = .{};
+    fixture.tables[0].statement_timeline = try Fixture.Metadata.TableRecord.StatementTimeline.derive(@as([32]u8, @splat(9)), 1, 1);
     var source = Source.init(alloc, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
     var vtable = source.catalog.vtable.*;
     vtable.table_routing_snapshot = Fixture.capture;
@@ -19569,7 +19590,7 @@ test "owner descriptor admission shares physical definitions while sampling root
     source.catalog = .{ .ptr = &fixture, .vtable = &vtable };
     source.group_visible_root_generation = .{ .ptr = &fixture, .visible_root_generation_for_group = Fixture.visible };
     {
-        const shared = (try Source.DescriptorBatch.open(&source, alloc, "docs", .{})).?;
+        const shared = (try Source.DescriptorBatch.open(&source, alloc, "docs", .{}, null)).?;
         defer shared.release(shared.ptr);
         const batch: *const Source.DescriptorBatch = @ptrCast(@alignCast(shared.ptr));
         try std.testing.expectEqual(@as(usize, 0), fixture.samples);
@@ -19613,6 +19634,66 @@ test "owner descriptor admission shares physical definitions while sampling root
     }
     try std.testing.expectEqual(@as(usize, 1), fixture.captures);
     try std.testing.expectEqual(@as(usize, 1), fixture.releases);
+
+    vtable.cached_routing_generation = Fixture.peek;
+    fixture.cached = try table_catalog.RoutingGeneration.createFromFullRecords(alloc, fixture.snapshot(), .{});
+    defer if (fixture.cached) |gen| gen.release();
+    const anchor = try fixture.cached.?.indexed.fenceForGroup(1, 2, .{});
+    const second = try fixture.cached.?.indexed.fenceForGroup(1, 3, .{});
+    try anchor.validate();
+    try second.validate();
+    const initial = (try Source.DescriptorBatch.open(&source, alloc, "docs", .{}, &anchor)).?;
+    try std.testing.expect(!initial.reused_projection);
+    initial.release(initial.ptr);
+    const held = (try Source.DescriptorBatch.open(&source, alloc, "docs", .{}, &second)).?;
+    defer held.release(held.ptr);
+    try std.testing.expect(held.reused_projection);
+    try std.testing.expectEqual(2, fixture.captures);
+    try std.testing.expectEqual(2, fixture.releases);
+    try std.testing.expectEqual(2, fixture.cached.?.refs.load(.acquire));
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, table_catalog.captureStatementDescriptors(alloc, source.catalog, "docs", .{ .deadline_ns = 0 }, &anchor));
+    try std.testing.expectEqual(2, fixture.cached.?.refs.load(.acquire));
+
+    for (0..4) |i| {
+        var changed = anchor;
+        switch (i) {
+            0 => changed.catalog_revision += 1,
+            1 => changed.metadata_incarnation = @splat(3),
+            2 => changed.topology_epoch +%= 1,
+            3 => changed.statement_timeline.?.lineage = @splat(5),
+            else => unreachable,
+        }
+        const slow = (try Source.DescriptorBatch.open(&source, alloc, "docs", .{}, &changed)).?;
+        slow.release(slow.ptr);
+    }
+    try std.testing.expectEqual(6, fixture.captures);
+
+    // An earlier point must never seed the next generation. Retain the
+    // previous borrow through the replacement and sample today's live root.
+    fixture.revision += 1;
+    const replacement = try table_catalog.RoutingGeneration.createFromFullRecords(alloc, fixture.snapshot(), .{});
+    fixture.cached.?.release();
+    fixture.cached = replacement;
+    const latest = try replacement.indexed.fenceForGroup(1, 2, .{});
+    fixture.revision -= 1;
+    const stale = (try Source.DescriptorBatch.open(&source, alloc, "docs", .{}, &latest)).?;
+    stale.release(stale.ptr);
+    fixture.revision += 1;
+    for (0..3) |_| {
+        const fresh = (try Source.DescriptorBatch.open(&source, alloc, "docs", .{}, &latest)).?;
+        fresh.release(fresh.ptr);
+    }
+    try std.testing.expectEqual(8, fixture.captures);
+    try std.testing.expectEqual(8, fixture.releases);
+    try std.testing.expectEqual(1, replacement.refs.load(.acquire));
+    const previous: *const Source.DescriptorBatch = @ptrCast(@alignCast(held.ptr));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    fixture.generation += 1;
+    const point = (try previous.borrow(second, 3, "docs", &path)).?;
+    try std.testing.expectEqual(fixture.generation, point.descriptor.lsm_root_generation);
+    try std.testing.expectEqualStrings("snapshot", point.descriptor.restore.?.snapshot_path);
+    try std.testing.expectEqualStrings("{\"a\":{},\"b\":{}}", point.descriptor.indexes_json);
+    try std.testing.expect(try previous.borrow(latest, 2, "docs", &path) == null);
 }
 
 test "owner descriptor admission reads journal proof only for a projection barrier" {
@@ -19733,7 +19814,7 @@ test "owner descriptor admission refreshes stale point captures once before exec
         const controls: Source.ReadControls = .{ .cancellation = .fromAtomic(&fixture.canceled) };
         if (mode == 6) {
             const a = std.testing.allocator;
-            const shared = (try Source.DescriptorBatch.open(&source, a, "docs", .{})).?;
+            const shared = (try Source.DescriptorBatch.open(&source, a, "docs", .{}, null)).?;
             defer shared.release(shared.ptr);
             const batch: *const Source.DescriptorBatch = @ptrCast(@alignCast(shared.ptr));
             var route = batch.cut.fenceForRoute(batch.cut.routeForRange(batch.cut.ranges[0]));
@@ -19781,7 +19862,7 @@ test "owner descriptor admission refreshes stale point captures once before exec
             continue;
         }
         if (mode == 0) {
-            const shared = (try Source.DescriptorBatch.open(&source, std.testing.allocator, "docs", .{})).?;
+            const shared = (try Source.DescriptorBatch.open(&source, std.testing.allocator, "docs", .{}, null)).?;
             defer shared.release(shared.ptr);
             const batch: *const Source.DescriptorBatch = @ptrCast(@alignCast(shared.ptr));
             const route = batch.cut.fenceForRoute(batch.cut.routeForRange(batch.cut.ranges[0]));

@@ -2761,6 +2761,8 @@ class NativePhases:
         self.complete += 1
         for field in (
             "attempts",
+            "descriptor_batches",
+            "reused_descriptor_batches",
             "alignment_repins",
             "interval_repins",
             "alignment_rounds",
@@ -3103,6 +3105,8 @@ def test_native_phases_merge_partial_cpu_and_slowest_sample():
         "wave_tail_cpu_ns": 9_000_000,
         "admission": {
             "elapsed_ns": 19_999_999,
+            "descriptor_batches": 3,
+            "reused_descriptor_batches": 2,
             "alignment_repins": 3,
             "alignment_floor": 3,
             "alignment_unchanged": 7,
@@ -3125,6 +3129,8 @@ def test_native_phases_merge_partial_cpu_and_slowest_sample():
     assert report["slowest"]["slowest_shard"] == 2
     assert report["slowest_admission"]["slowest_shard"] == 7
     assert report["admission_counts"] == {
+        "descriptor_batches": 3,
+        "reused_descriptor_batches": 2,
         "alignment_repins": 3,
         "reads_with_alignment": 1,
         "alignment_floor": 3,

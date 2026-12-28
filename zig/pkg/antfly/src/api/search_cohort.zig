@@ -161,6 +161,8 @@ pub const CaptureQueue = struct {
         phase_ns: [@typeInfo(Phase).@"enum".field_names.len]u64 = @splat(0),
         route_lookup_ns: u64 = 0,
         route_descriptors_ns: u64 = 0,
+        descriptor_batches: usize = 0,
+        reused_descriptor_batches: usize = 0,
 
         // Critical-path time spent backing off is neither storage
         // service time nor proof validation. Preserve the last phase

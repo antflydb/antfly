@@ -54980,7 +54980,17 @@ const RemoteMetadataSource = struct {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         if (!self.cache_mutex.tryLock()) return null;
         defer self.cache_mutex.unlock();
-        const generation = self.authoritative_routing_generation orelse self.cached_routing_snapshot orelse return null;
+        // A previous linearizable read can be older than today's local
+        // projection. A positive hint may advance within the same authority.
+        // Confirmation continues to use cachedAuthoritativeRoutingGeneration.
+        var generation = self.authoritative_routing_generation orelse self.cached_routing_snapshot orelse return null;
+        if (self.cached_routing_snapshot) |candidate| {
+            const Token = antfly.metadata_api.CatalogRoutingChangeToken;
+            const old = Token.fromSnapshot(generation.indexed.snapshot.value);
+            const fresh = Token.fromSnapshot(candidate.indexed.snapshot.value);
+            if (fresh.metadata_incarnation != null and fresh.authorityEql(old) and fresh.revision > old.revision and
+                fresh.eql(candidate.indexed.snapshot.value.change_token)) generation = candidate;
+        }
         generation.retain();
         return generation;
     }
@@ -93347,9 +93357,15 @@ fn implementationTests() type {
                 var source = try RemoteMetadataSource.initWithRequestExecutors(failing.allocator(), &.{"http://metadata.test"}, &.{.{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } }}, io);
                 defer source.deinit();
                 fixture.source = &source;
+                fixture.next.metadata_incarnation = @splat(9);
+                fixture.next.change_token = antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(fixture.next);
                 try source.publishRoutingSnapshot(fixture.next, source.snapshot_invalidation_generation, null);
+                const old = source.cached_routing_snapshot.?;
+                old.retain();
+                source.authoritative_routing_generation = old;
                 fixture.ns += (metadata_snapshot_cache_ttl_ms + 1) * std.time.ns_per_ms;
                 fixture.next.catalog_revision = 10;
+                fixture.next.change_token = antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(fixture.next);
                 var budget = source.catalogSource().budget(fixture.ns + std.time.ns_per_s);
                 budget.cancellation = .fromAtomic(&fixture.canceled);
                 try std.testing.expect(source.routing_refresh_mutex.tryLock());
@@ -93362,6 +93378,10 @@ fn implementationTests() type {
                         const generation = try read;
                         defer generation.release();
                         try std.testing.expect(generation == source.cached_routing_snapshot.?);
+                        const hint = RemoteMetadataSource.remoteCachedRoutingGeneration(&source).?;
+                        defer hint.release();
+                        try std.testing.expect(hint == generation);
+                        try std.testing.expect(source.authoritative_routing_generation.? == old);
                         // Wire callers still get their own deep copy.
                         try std.testing.expectError(error.OutOfMemory, source.remoteRoutingSnapshotWithBudget(budget, false));
                         failing.fail_index = std.math.maxInt(usize);

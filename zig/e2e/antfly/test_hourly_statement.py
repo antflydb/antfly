@@ -2167,6 +2167,8 @@ def execution_timings(result):
             "route_ns",
             "route_lookup_ns",
             "route_descriptors_ns",
+            "descriptor_batches",
+            "reused_descriptor_batches",
             "admit_ns",
             "fence_ns",
             "pin_ns",

@@ -143,6 +143,7 @@ pub const StatementReadFence = @import("../storage/statement_read_fence.zig").Fe
 pub const StatementDescriptors = struct {
     /// One authoritative observation per admission wave. The table name is
     /// borrowed for exactly the batch lifetime, like the owner itself.
+    reused_projection: bool = false,
     policy: ?struct { owner: *anyopaque, table: []const u8, version: [64]u8 } = null,
     ptr: *anyopaque,
     capture: *const fn (*anyopaque, *anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, u64, []const u8, db_types.ScanOptions, read_gate.ReadConsistency) anyerror!?StatementReadFence,
@@ -348,7 +349,7 @@ pub const TableReadSource = struct {
         open_frozen_relational_span: ?*const fn (*anyopaque, std.mem.Allocator, RelationalStatementScan, []const FrozenBinding) anyerror!RelationalReadView = null,
         open_frozen_relational_read_group_local_routed: ?*const fn (*anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, []const u8, FrozenBinding, []const u8, []const u8, db_types.ScanOptions) anyerror!RelationalReadView = null,
         open_relational_read_group_local_routed: ?*const fn (*anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, u64, []const u8, []const u8, []const u8, db_types.ScanOptions, read_gate.ReadConsistency) anyerror!?RelationalReadView = null,
-        statement_descriptors: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, db_types.ScanOptions) anyerror!?StatementDescriptors = null,
+        statement_descriptors: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, db_types.ScanOptions, ?*const metadata_api.CatalogRouteFence) anyerror!?StatementDescriptors = null,
         try_statement_read_fence_group_local_routed: ?*const fn (*anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, u64, []const u8, db_types.ScanOptions, read_gate.ReadConsistency) anyerror!?StatementReadFence = null,
         acquire_join_view: ?*const fn (*anyopaque, std.mem.Allocator, @import("routing_budget.zig").RouteBudget) anyerror!*JoinReadView = null,
 
@@ -819,8 +820,14 @@ pub const TableReadSource = struct {
     }
 
     pub fn statementDescriptors(self: TableReadSource, alloc: std.mem.Allocator, table: []const u8, opts: db_types.ScanOptions) !?StatementDescriptors {
+        return self.statementDescriptorsAt(alloc, table, opts, null);
+    }
+
+    /// The borrowed anchor identifies the admitted catalog generation only.
+    /// Policy is checked on every acquisition including projection reuse.
+    pub fn statementDescriptorsAt(self: TableReadSource, alloc: std.mem.Allocator, table: []const u8, opts: db_types.ScanOptions, anchor: ?*const metadata_api.CatalogRouteFence) !?StatementDescriptors {
         const prepare = self.vtable.statement_descriptors orelse return null;
-        var descriptors = (try BoundaryAbi.call("statement_descriptors", self.boundary_dispatch, prepare, .{ self.ptr, alloc, table, opts })) orelse return null;
+        var descriptors = (try BoundaryAbi.call("statement_descriptors", self.boundary_dispatch, prepare, .{ self.ptr, alloc, table, opts, anchor })) orelse return null;
         errdefer descriptors.release(descriptors.ptr);
         descriptors.policy = null;
         if (self.vtable.privacy_policy_version != null) {
