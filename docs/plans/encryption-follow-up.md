@@ -27,6 +27,7 @@ selects 68 encrypted replica cases. This record combines focused reruns.
 | File lifecycle | Stopping a migration verifies the published prefix. Cancelling a verified retirement preserves the files and excludes reclaim under the cancelled receipts. | [Migration](../../scripts/managed_fleet.py) at `003695ad2a` and [retirement](../operations/managed-retirement.md) at `d889e35706` |
 | Standby authorization | The encrypted metadata seed, context vectors, artifact sources and ranked graph grants passed together. A later APFS remount preserved a row withdrawal for an existing bearer. | [Standby and receipt evidence](#december-27-standby-and-receipt-evidence) on `d2abce32926e` and [row withdrawal](#december-28-utc-cold-rejoin-signed-sdk-recovery-and-standby) on `242a44a92a32` |
 | Cluster admission and recovery | Voters must finish replay before contributing to readiness. An interrupted recovery discards scratch references while retaining observations of external files and permissions. | [Catalog merge and recovery retries](#december-27-catalog-merge-and-recovery-retries) |
+| Raft key retirement | Both one- and two-shard voters drained or recovered from outage. The two-shard outage kept the retired disk in the rotation audit. | [Standalone WAL controls and replacement](#december-28-utc-wal-controls-and-membership) on `df96ddab9f53` |
 
 ## Local correctness and architecture
 
@@ -4064,3 +4065,54 @@ cases including table-only and journal-only configurations.
   The six [peer TLS cases](../../zig/e2e/antfly/test_post_quantum_ingress.py)
   passed in 418 seconds on loopback. This covers local Raft and QuePaxa
   processes. Hosted client, proxy, provider and KMS evidence is separate.
+
+### December 28 UTC WAL controls and membership
+
+- At `cdaa4122e9` the [vector and posting WAL tests](../../zig/pkg/antfly-embedded/src/storage/db/catalog/index_manager.zig)
+  and vector block store runner passed 114 test executions on macOS
+  arm64. Four opt-in benchmarks and one Linux-only extent test skipped.
+  After two unchanged observations the writer authenticates the active
+  WAL outside the apply locks. It rechecks the generation, owner, receipt
+  and file length before advancing the published length in `CURRENT`.
+  A superseding write, a busy split or a checkpoint can defer publication.
+  This does not commit an index revision or change a retained snapshot.
+- The architecture check caught direct access to the index key owner.
+  At `cc1f1eb962` maintenance asks the mounted policy whether index WALs
+  are protected. All 44 storage policy tests and the full 269-test
+  [architecture suite](../../scripts/ci/test_zig_scratch_policy.py) passed.
+- At `e0836e6a40` the stripped Debug runtime run passed 11 tests,
+  including a switch between standby publishers and reader requirements
+  for guarded vector writes. The QuePaxa admission and HTTP runners
+  passed all 49 build steps. [Raft and QuePaxa](../../zig/pkg/antfly/src/data/runtime.zig)
+  consult the active publisher before proposing a new journal format.
+  Replaying an existing entry is independent of current slot membership.
+- The two-shard Raft outage initially failed on all four disks. The
+  [drill](../../zig/bench/consensus/rotation_evidence.py) had listed
+  the directory keys without the session, consensus and apply WAL
+  controls. At `e013ed7af0` the collector pins those controls on both
+  live and retained disks. All 37 offline tests passed. All four
+  [replacement cases](../../zig/e2e/antfly/test_backup_restore.py)
+  passed together in 164 seconds. The same stripped Debug CLI
+  `df96ddab9f53` passed offline voter catch-up with three and five
+  voters and the tenant document withdrawal in 201 seconds.
+
+### December 28 UTC local Kubernetes recovery
+
+The [volume drill](../../scripts/kind_encrypted_volumes.py) ran on a
+disposable three-node kind cluster with three catalog voters, three
+data voters and three shards. The Linux arm64 CLI
+`4d1e80c9bd94` predates the merge of `febf5f8972`. The first
+attempt ended at an HTTP 503 on the first write. After the admission
+handling change at `ce96e48932` the next run passed in 1,274 seconds.
+It did not observe another rejection, so it does not identify the
+cause of that 503.
+
+The drill recorded 42 data and six catalog directory rotations, opened
+each data voter in isolation, replaced all six volumes and verified 54
+restored envelopes. Three writes succeeded after restore. The
+[report verifier](../../scripts/recovery/kind.py) accepted the
+volume report `8d9a5b1f706a` and the 55-second Lite report
+`fb676e4eca18` with independently pinned digests. A second replay
+with the shared evidence window produced identical results. These
+reports qualify local recovery only. Hosted GCP volumes, recovery
+identities and network connections require their own evidence.
