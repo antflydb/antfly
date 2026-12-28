@@ -44,43 +44,46 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-- [x] `2118clients` on the local binaries passed 13 grepaf checks
-  and six targeted Sources tests including publication and revocation.
-  All eight Raft checks passed at `265a293f58`.
+- [x] Merged upstream main through `2070d57fa3` locally. The
+  `2118` build passed 45 data-runtime and eight Raft checks,
+  13 grepaf cases and six targeted Sources tests. Three storage and
+  owner failures require reruns. See the [test records](published-search-reads-evidence.md#implementation-and-qualification-evidence).
+- [x] The `2118mediumA` diagnostic verified 2,059 reads over 100
+  replacements with 103 of 103 decisions retired. Concurrent builds and
+  missed reader slots exclude it from performance qualification.
+- [x] Run `2120attribution` passed 189 offline harness tests at
+  `0991139788`. Six were skipped and 36 live cases were excluded.
+- [ ] Rebuild and rerun remount, both failed repair cases and the
+  second replacement after backfill cleanup. Repeat delivery, split,
+  revocation, mixed histogram and cleanup tests on the same build.
+- [ ] Prove that four participating owners in a stable 16-range table
+  require at most 12 idle closes per isolated decision across periodic
+  boundaries. Require zero additional proposals when all ranges are
+  current. Verify recovery after a lost notice and leader changes.
+- [ ] Verify eager execution cannot delay sibling submission. Require
+  one residual wave for nonadjacent exact scans, accurate contributing
+  owner counts and an intermediate tagged result during replacements.
+- [ ] Repeat the optimized comparison without competing builds. Record
+  throughput, CPU, resource peaks and per-route p99s. Report limited
+  temporal coverage, missed slots and time outside admission.
+- [ ] Independently qualify v0.3.x. Verify the public interfaces and
+  cross-account isolation in the managed deployment before promotion.
+
+<details>
+<summary>Required main qualification cases and fault injections</summary>
+
 - [ ] Requalify `3da50bbe51` or a successor. Repeat remount and
   replay across a busy close. Pin a histogram during actual algebraic
   replay while backups remain excluded. Require progress for a concurrent
   file image and a fenced reader, including cancellation and timeout.
   Renew warm routing descriptors only on confirmed unchanged authority.
-- [x] Main incorporates upstream `2070d57fa3` through merge
-  `a0e910f105`. Eight Raft checks passed again at `38e28e1eff`.
-- [x] Run 2116 on `4ee76cda07` passed 39 data-runtime checks and four
-  implementation checks with no leaks, including the real ordered
-  history submission through protocol preflight. The stripped debug
-  server also passed all three ten-second isolation cases. A sibling
-  shard made progress while row application, commit or projection paused.
-- [x] Run 2116 passed six decision-floor live/restart cases, four
-  grouped histogram and minimum-revision cases, and five multi-node
-  activation cases across Raft and QuePaxa. Single-range and disjoint
-  placements are included. Owner replacement, restore timeline isolation
-  and catalog activation passed on a replicated cluster. The storage
-  changes below postdate this run.
-- [x] Run 2116 passed both replicated join shapes plus displacement
-  and revocation. The placement-dependent graph 422 reproduced there.
-  Run 2118graphA on `265a293f58` passed all coordinator placements,
-  eight replacements, minimum revisions and reachable exclusions.
 - [ ] Verify revoked delivery in the component suite and confirm split
   recovery retains the unconsumed suffix. A new indexed batch must
   advance the full-text cursor past it.
-- [x] Runs `2118remoteR` and `2118remoteQ` passed the Raft and QuePaxa
-  delivery checks. A local decision proof stays on its own node.
 - [ ] On `3ce2af7cdf` or later verify bounded replay, release of
   cancelled admissions and monotonic progress across inline publication.
   A paused worker must retain the older graph and vector mutations.
   A fresh catalog check must reject replaced owners after a probe.
-- [x] Run `2118tenant` passed native access, publication and reopen
-  checks. Run `2118mediumA` completed 2,059 correct reads. This was
-  a loaded debug run with 85 unplanned exact scans.
 - [ ] Qualify `c49b10a071` or later. An active replay worker must
   allow a pinned histogram and bounded corrections. Untrusted
   checkpoints must fall back on the same primary root. Unreadable
@@ -94,8 +97,6 @@ workloads and report outliers separately from correctness failures.
   converge while queries succeed. Verify zero backend acquisitions
   for unpinned LSM mutations and successful local prefix reuse on both
   engines. Run all of these on the same binary as the recovery checks.
-- [x] At `265a293f58` all 45 data runtime cases passed. The storage
-  suite passed 537 cases with two failures and no reported leaks.
 - [ ] Rerun both failures after `267e3bca0f` and `f13fef9260`. An
   inline full-index barrier must not skip an earlier text insertion.
   Splits must distinguish a pending mutation from a read-only vote.
@@ -107,24 +108,8 @@ workloads and report outliers separately from correctness failures.
 - [ ] Prove `55e81b1482` correct for 64 changes in 32 KiB of scratch,
   legacy JSON and malformed artifacts. Test `67467ae8b6` with a lease
   expiring during fanout and preserve completed delivery receipts.
-- [x] `2118wake` passed 182 offline harness cases, six skipped and
-  36 live cases excluded. Execution under load remains diagnostic.
-- [x] Run 2118clock4 on the integration branch passed 182 offline
-  checks with six skipped and 36 live cases excluded. Convergence
-  checks under compiler load remain ineligible for release timing.
-- [x] Run 2115py2 at `3726578532` passed 159 offline checks on
-  progress, deadlines, cadence, failure accounting and timing windows.
-  Six were skipped and 36 live cases excluded. The joined OpenAPI and
-  Rust mirror matched. Fourteen schema tests passed.
-- [x] Local grant tests at `88d56af76a` denied delivery when a grant
-  changed during a viewer check. They also prevented unauthorized model
-  calls and suppressed a generated response after revocation. All 16
-  Go package suites passed.
 - [ ] Check published freshness in the rebuilt grepaf before rendering
   text or JSON. Verify isolation with two actual identities after rollout.
-
-<details>
-<summary>Required main qualification cases and fault injections</summary>
 
 - [ ] Recheck all four failures from the 2114 storage suite. Require
   allocation-free scalar evaluation, safe name reuse after durable cleanup
@@ -284,6 +269,14 @@ Scan uncovered ranges on the same transaction. Combine only additive
 outputs with disjoint range proofs. Preserve filters, exclusions and
 the distinction between matching rows and timestamps contributing to
 a bucket. Reject inconsistent or unprovable results.
+
+With profiling enabled, `execution_stats.temporal` distinguishes
+materialized and exact owner counts. Pending owners contributed nonempty
+partials after evaluating a journal correction. `pending_keys` counts keys
+evaluated and `pending_cells` counts returned cells from those owners.
+A key outside the filter may have no effect on a bucket. Discarded probes
+never count toward the delivered result. Validate the actual effect with
+the pinned insert, move and delete regression.
 
 ## Owner responsibilities
 

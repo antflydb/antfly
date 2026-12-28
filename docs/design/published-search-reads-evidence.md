@@ -9,6 +9,28 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- After the upstream merge through `2070d57fa3`, run 2119 failed to
+  compile at `3da50bbe51`. A repair fixture reused a local name and the
+  native layout check rejected an anonymous DAG publication type.
+  `08f5413d25` names both inline batch types and the replacement intent.
+  Run 2120 starts from `425447043b`. It includes delivered temporal
+  coverage, per-owner budget declines and the disjoint scan wave.
+  The periodic scheduler and eager dispatch changes came later.
+- In diagnostic `2118mediumA`, 1,371 of 2,709 accepted close proposals
+  had no decision hint. The count includes necessary repairs. It is
+  an upper bound on speculative work. A forced scan spent 1,112.5 ms
+  submitting a wave lasting 1,113.6 ms, with 13 calls on the submitting
+  thread. Load exceeded the host's core count. Use this observation to
+  reproduce the scheduling hazard, never to infer a release speedup.
+- `1044d5f6fb` limits clock advances after complete local observation.
+  `8c663053fd` defers eager work during admission and histogram
+  submission. Measure admission latency and accepted proposals on
+  the integrated build to establish the effect of these changes.
+  `0991139788` reports missing clock pairs, admission consuming at least
+  half the client time and residual misses after subtracting the same
+  request's admission. Offline verification in `2120attribution` passed
+  189 cases with six skipped and 36 live cases excluded.
+
 - Run `2118` exercised all 205 registered case names and reported
   three failures across the storage and owner suites. The Raft checks
   passed 6 and 2 cases. The compiled owner suite passed 8 of 9.
