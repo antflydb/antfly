@@ -686,6 +686,9 @@ pub const PlanCompute = struct {
     /// False while the backend records this forward's device allocations
     /// (`regions.plan_segment.begin_forward`): its segments run unframed.
     frames_ready: bool = true,
+    /// What the backend's device arena keys this plan's forwards by besides
+    /// their own key (`setArenaScope`): 0 for the forward key alone.
+    arena_scope: u64 = 0,
     /// The backend's temporaries scope (`plan_segment.begin_temporaries`)
     /// is open for the current forward.
     temporaries_open: bool = false,
@@ -1166,10 +1169,27 @@ pub const PlanCompute = struct {
         if (self.inner.vtable.regions.plan_segment.end_temporaries) |end_temporaries| end_temporaries(self.inner.ptr);
     }
 
+    /// Key the backend's device arena layouts of this plan's forwards by
+    /// `scope` too. The arena outlives the plan: a server request's plan
+    /// meets the layouts an earlier request recorded under the same forward
+    /// key, and when the two requests' sizes differ (their KV bound) its
+    /// first replay misses a place and is recorded again. A plan scoped by
+    /// what its allocation sizes follow records its own layout at once, and
+    /// a later plan of the same scope replays it.
+    pub fn setArenaScope(self: *PlanCompute, scope: u64) void {
+        std.debug.assert(self.key == null);
+        self.arena_scope = scope;
+    }
+
+    fn arenaKey(self: *const PlanCompute, key: u64) u64 {
+        if (self.arena_scope == 0) return key;
+        return std.hash.Wyhash.hash(self.arena_scope, std.mem.asBytes(&key));
+    }
+
     fn beginArenas(self: *PlanCompute, key: u64) void {
         if (self.options.arena) |arena| arena.begin(key);
         if (!self.options.device_arena) return;
-        if (self.inner.vtable.regions.plan_segment.begin_forward) |begin_forward| self.frames_ready = begin_forward(self.inner.ptr, key);
+        if (self.inner.vtable.regions.plan_segment.begin_forward) |begin_forward| self.frames_ready = begin_forward(self.inner.ptr, self.arenaKey(key));
     }
 
     fn endArenas(self: *PlanCompute, keep: bool) void {
@@ -1182,7 +1202,7 @@ pub const PlanCompute = struct {
     pub fn forget(self: *PlanCompute, key: u64) void {
         if (self.options.guides) |guides| guides.forget(key) else if (self.plans.fetchRemove(key)) |entry| self.allocator.free(entry.value);
         if (self.options.arena) |arena| arena.forget(key);
-        if (self.inner.vtable.regions.plan_segment.forget_forward) |forget_forward| forget_forward(self.inner.ptr, key);
+        if (self.inner.vtable.regions.plan_segment.forget_forward) |forget_forward| forget_forward(self.inner.ptr, self.arenaKey(key));
         if (self.key == key) {
             self.guide = null;
             self.guide_ok = false;

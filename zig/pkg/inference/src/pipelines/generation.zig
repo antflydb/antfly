@@ -6743,6 +6743,11 @@ pub const NativeGenerationPipeline = struct {
             var options = plan_mod.optionsFor(&self.cb);
             options.adopt_foreign = true;
             made.* = .{ .cache = cache, .plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options), .sequence_id = sequence_id, .owner = owner };
+            // The backend's arena layouts outlive this sequence's plan; the
+            // step's scratch and block tables follow the sequence's reserved
+            // KV, so a layout another request recorded at another bound
+            // would miss a place on its first replay.
+            made.plan.setArenaScope(@as(u64, manager.reservedTokenCapacity(sequence_id) catch 0));
             self.plain_kv = made;
             if (plan_mod.stats_requested()) std.log.info("plain kv: sequence {d} at {d} tokens, reserving {d} ahead, {d} blocks with reservations", .{
                 sequence_id, decode_state.total_tokens, decode_state.kv_reserve_ahead_tokens, manager.logicalBlocksWithReservationsCount(sequence_id) catch 0,

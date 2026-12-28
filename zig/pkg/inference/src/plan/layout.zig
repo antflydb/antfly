@@ -41,6 +41,8 @@ const Slot = struct { bytes: usize, alignment: usize, offset: u64 = unplaced, pl
 const Layout = struct {
     slots: []Slot,
     bytes: usize,
+    /// The planner's clock when it was last recorded or replayed.
+    used: u64 = 0,
 
     fn deinit(self: Layout, allocator: std.mem.Allocator) void {
         allocator.free(self.slots);
@@ -91,6 +93,11 @@ pub const Planner = struct {
     /// that missed (a split attention's scratch after its KV grew) leaves
     /// each later replay of the layout unrelaunchable.
     relayout_on_miss: bool = false,
+    /// Layouts kept at once; recording one more drops the least recently
+    /// used. Keys that carry a request's sizes (`PlanCompute.setArenaScope`)
+    /// would otherwise accumulate one layout per request.
+    max_layouts: usize = 64,
+    clock: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, slot_alignment: usize) Planner {
         std.debug.assert(std.math.isPowerOfTwo(slot_alignment));
@@ -175,8 +182,10 @@ pub const Planner = struct {
     pub fn begin(self: *Planner, key: u64, owner: anytype) void {
         self.key = key;
         self.mode = .idle;
-        if (self.layouts.get(key)) |layout| {
+        self.clock += 1;
+        if (self.layouts.getPtr(key)) |layout| {
             if (!self.fit(layout.bytes, owner)) return;
+            layout.used = self.clock;
             self.slots = layout.slots;
             self.cursor = 0;
             self.mismatches = 0;
@@ -328,6 +337,17 @@ pub const Planner = struct {
     }
 
     /// Turn the recording into a layout.
+    fn evictOldest(self: *Planner) void {
+        var oldest: ?u64 = null;
+        var oldest_used: u64 = std.math.maxInt(u64);
+        var it = self.layouts.iterator();
+        while (it.next()) |entry| if (entry.value_ptr.used < oldest_used) {
+            oldest_used = entry.value_ptr.used;
+            oldest = entry.key_ptr.*;
+        };
+        if (oldest) |key| if (self.layouts.fetchRemove(key)) |entry| entry.value.deinit(self.allocator);
+    }
+
     fn plan(self: *Planner) !void {
         // Whatever is still allocated outlives the forward: leave it to the
         // owner on replay.
@@ -344,9 +364,11 @@ pub const Planner = struct {
         const slots = try self.allocator.dupe(Slot, self.recorded.items);
         errdefer self.allocator.free(slots);
         for (placements.items) |placement| slots[@intCast(placement.id)].offset = placement.offset;
+        const bytes = std.math.cast(usize, placed.arena_bytes) orelse return error.OutOfMemory;
+        if (!self.layouts.contains(self.key) and self.layouts.count() >= @max(self.max_layouts, 1)) self.evictOldest();
         const entry = try self.layouts.getOrPut(self.allocator, self.key);
         if (entry.found_existing) entry.value_ptr.deinit(self.allocator);
-        entry.value_ptr.* = .{ .slots = slots, .bytes = std.math.cast(usize, placed.arena_bytes) orelse return error.OutOfMemory };
+        entry.value_ptr.* = .{ .slots = slots, .bytes = bytes, .used = self.clock };
         self.stats.planned_bytes = placed.total_bytes;
     }
 };

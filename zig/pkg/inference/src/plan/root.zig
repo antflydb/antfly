@@ -1273,6 +1273,93 @@ test "plan compute frames no segment while the backend records allocations" {
     try std.testing.expect(!Recording.recorded.contains(5));
 }
 
+/// A backend whose device arena lays out each forward with a
+/// `layout.Planner` that outlives the plans, like the CUDA arena, and whose
+/// forwards allocate a scratch sized by the request's KV bound.
+const SizedArena = struct {
+    var planner: layout.Planner = undefined;
+    var kv_bound: usize = 0;
+    const Owner = struct {
+        pub fn grow(_: Owner, _: usize) ?u64 {
+            return 1 << 40;
+        }
+    };
+
+    fn beginForward(_: *anyopaque, forward_key: u64) bool {
+        planner.begin(forward_key, Owner{});
+        const sizes = [_]usize{ 4096, kv_bound * 64 };
+        for (sizes, 0..) |size, i| {
+            if (planner.recording()) {
+                const address: u64 = 0x2000_0000 + i * 0x100_0000;
+                planner.record(address, size, 256);
+                _ = planner.release(address);
+            } else if (planner.place(size, 256)) |address| {
+                _ = planner.release(address);
+            }
+        }
+        return !planner.recording();
+    }
+
+    fn endForward(_: *anyopaque, keep: bool) void {
+        planner.end(keep);
+    }
+
+    fn forgetForward(_: *anyopaque, forward_key: u64) void {
+        planner.forget(forward_key);
+    }
+};
+
+test "plan compute scoped by a request's KV bound replays its arena layout without a miss after a request of another bound" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    var vtable: ops.ComputeBackend.VTable = undefined;
+    const capable = Capable.backend(native.cb, &vtable);
+    vtable.regions.commands = .{};
+    vtable.regions.plan_segment = .{
+        .begin = Capable.beginSegment,
+        .submit = Capable.submitSegment,
+        .cancel = Capable.cancelFrame,
+        .begin_forward = SizedArena.beginForward,
+        .end_forward = SizedArena.endForward,
+        .forget_forward = SizedArena.forgetForward,
+    };
+    for ([_]bool{ false, true }) |scoped| {
+        SizedArena.planner = layout.Planner.init(a, 256);
+        defer SizedArena.planner.deinit();
+        SizedArena.planner.relayout_on_miss = true;
+        // Two requests of different KV bounds, then one of the first's
+        // bound again, each with its own plan, as a server makes them.
+        for ([_]usize{ 31808, 31792, 31808 }, 0..) |bound, request| {
+            SizedArena.kv_bound = bound;
+            const plan = try PlanCompute.create(a, capable, .{ .frames = true, .fuse = false });
+            defer plan.destroy();
+            if (scoped) plan.setArenaScope(bound);
+            const cb = plan.backend();
+            const misses_before = SizedArena.planner.stats.misses;
+            const replayed_before = SizedArena.planner.stats.replayed;
+            for (0..3) |_| {
+                plan.begin(5);
+                const out = try tinyForward(&cb, a, &input, true);
+                a.free(out);
+                try plan.end();
+            }
+            const misses = SizedArena.planner.stats.misses - misses_before;
+            const replayed = SizedArena.planner.stats.replayed - replayed_before;
+            if (scoped) {
+                try std.testing.expectEqual(@as(u64, 0), misses);
+                // The first request records on its first guided forward and
+                // replays the next; the bound seen before replays both.
+                try std.testing.expectEqual(@as(u64, if (request == 2) 2 else 1), replayed);
+            } else if (request == 1) {
+                // Unscoped, the second request meets the first's layout.
+                try std.testing.expect(misses > 0);
+            }
+        }
+    }
+}
+
 /// A backend that relaunches a static segment from the values its last
 /// frame produced, as a device would rerun its recording.
 const Relaunching = struct {
