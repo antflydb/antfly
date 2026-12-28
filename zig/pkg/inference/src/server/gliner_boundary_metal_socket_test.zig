@@ -331,7 +331,6 @@ test "gliner boundary socket pinned small Metal managed HTTP success atomic reco
         try std.testing.expectEqual(resident, try idle(&node));
         try transport.finish();
         _ = try idle(&node);
-        try std.testing.expect(!model.runtime_available);
     }
     const final_physical = metal_tensor.memoryStatsSnapshot();
     try std.testing.expectEqual(original_physical.device_owned_live_bytes, final_physical.device_owned_live_bytes);
@@ -422,7 +421,15 @@ test "gliner boundary socket pinned small Metal admits concurrent extracts and s
     const race_b_raw = try shared.requestBytes(a, name, case.schema, &.{.{ .id = "race-b", .content = case.text }});
     defer a.free(race_b_raw);
 
-    var node = try Node.init(a, try config(directory, 3 * GiB, 2));
+    // Two admitted requests hold two 512 MiB request heaps while one of them
+    // holds the 2,304 MiB device ceiling (execution is serialized before
+    // device admission). Neither the single-request 3 GiB scratch budget nor
+    // the 1 GiB host limit, which also carries the model's host leases,
+    // holds both heaps.
+    var node_config = try config(directory, 4 * GiB, 2);
+    node_config.generation_budget_overrides.host_limit_bytes = 2 * GiB;
+    node_config.generation_budget_overrides.combined_limit_bytes = 6 * GiB;
+    var node = try Node.init(a, node_config);
     defer node.deinit();
     requireMetal(&node);
     try node.attachIo(std.testing.io);

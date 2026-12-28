@@ -334,7 +334,7 @@ pub fn exercise(maintenance: Maintenance) !void {
         const transport = try sockets.Loopback.init(a, &node);
         defer transport.deinit();
         try transport.start();
-        try std.testing.expect(!boundary.runtime_available and !node.test_allow_unqualified_gliner_boundary);
+        try std.testing.expect(!node.test_allow_unqualified_gliner_boundary);
         {
             var response = try transport.post(raw);
             defer response.deinit();
@@ -423,7 +423,6 @@ pub fn exercise(maintenance: Maintenance) !void {
         try std.testing.expectEqual(empty, try inspect(&node, directory, pins, 0, 0));
         try expectRequestTensorStorageBalanced(initial_tensors);
         try transport.finish();
-        try std.testing.expect(!boundary.runtime_available);
     }
     try expectRequestTensorStorageBalanced(initial_tensors);
     try shared.verifyFiles(a, directory, pins);

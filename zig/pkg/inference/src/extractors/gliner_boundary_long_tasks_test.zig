@@ -349,7 +349,10 @@ fn runBackend(comptime backend: Backend, directory: []const u8, corpus: *const C
             const baseline = captures.budget.live;
             progress = .{ .cancel_after = 1 };
             try expectFailed(error.Cancelled, one(&managed.backend, output, &config, tokenizer.tokenizer(), identity, case, controlled, &progress, 256));
-            try std.testing.expectEqual(@as(usize, 1), progress.windows);
+            // Windows run in groups (`window_batch_size`), so the first
+            // completed-window cut follows the whole group: all three here,
+            // and cancellation still precedes the merge.
+            try std.testing.expectEqual(@as(usize, 3), progress.windows);
             try std.testing.expectEqual(@as(usize, 0), progress.merges);
             try std.testing.expectEqual(baseline, captures.budget.live);
             progress = .{};
