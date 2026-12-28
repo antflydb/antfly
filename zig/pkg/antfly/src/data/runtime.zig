@@ -25051,7 +25051,7 @@ pub const DataServer = struct {
             error.ResidentDbRetryRequired => retry: {
                 // Staging owners are absent from the public topology. Resolve
                 // their private reservation before reacquiring a scoped lease.
-                captured = recoverRestoreDescriptorAtPlacement(self, alloc, group_id, table_name, input.scope.digest(), input.scope.plan_id, restoreOwnerDescriptorUse(input.action), context, &captured_progress, null, input.action) catch |failure| {
+                captured = recoverRestoreDescriptorAtPlacement(self, alloc, group_id, table_name, input.scope.digest(), input.scope.plan_id, restoreOwnerDescriptorUse(input.action), context, &captured_progress, .prime, input.action) catch |failure| {
                     reportRestoreOwnerFailure("private_reservation", group_id, input, if (captured_progress) |progress| progress.state else null, failure);
                     return failure;
                 };
@@ -27552,14 +27552,30 @@ pub const DataServer = struct {
     }
 
     fn recoverRestoreDescriptorWithProgress(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, scope: [32]u8, plan_id: [16]u8, use: antfly.public_api.ProvisionedKernelOwnerSource.RestoreDescriptorUse, context: antfly.public_api.operation.RequestContext, progress: ?*?@import("../metadata/restore_staging.zig").Progress) !antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor {
-        return recoverRestoreDescriptorAtPlacement(ptr, alloc, group_id, table_name, scope, plan_id, use, context, progress, null, null);
+        return recoverRestoreDescriptorAtPlacement(ptr, alloc, group_id, table_name, scope, plan_id, use, context, progress, .inspect, null);
     }
 
     // A published voter can reopen after a split or merge. Bind its original
     // bootstrap to the current placement and recheck that placement against
     // the authoritative route. Restore controls still require the plan bounds.
-    fn recoverRestoreDescriptorAtPlacement(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, scope: [32]u8, plan_id: [16]u8, use: antfly.public_api.ProvisionedKernelOwnerSource.RestoreDescriptorUse, context: antfly.public_api.operation.RequestContext, progress: ?*?@import("../metadata/restore_staging.zig").Progress, placement_range: ?antfly.metadata.RangeRecord, prime_action: ?@FieldType(antfly.public_api.restore_owner.Request, "action")) !antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor {
+    // Native owner initialization re-enters descriptor inspection to check
+    // its admission. Only an explicit control request can prime an owner.
+    // Keep inspection independent of initialization's inferred error set.
+    fn recoverRestoreDescriptorAtPlacement(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        scope: [32]u8,
+        plan_id: [16]u8,
+        use: antfly.public_api.ProvisionedKernelOwnerSource.RestoreDescriptorUse,
+        context: antfly.public_api.operation.RequestContext,
+        progress: ?*?@import("../metadata/restore_staging.zig").Progress,
+        comptime mode: enum { inspect, prime },
+        input: if (mode == .prime) @FieldType(antfly.public_api.restore_owner.Request, "action") else ?antfly.metadata.RangeRecord,
+    ) !antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const placement_range: ?antfly.metadata.RangeRecord = if (mode == .inspect) input else null;
         try context.ensureActive();
         const stages = @import("../metadata/restore_staging.zig");
         var authority: ?stages.AuthorityResponse = null;
@@ -27610,8 +27626,8 @@ pub const DataServer = struct {
         const current = (if (authority) |capture| capture.progress else try self.status_source.getRestoreStagingProgress(alloc, plan_id, context)) orelse return error.RestoreStagingScopeChanged;
         if (current.state != job.value.state or current.revision != job.value.revision) return error.RestoreStagingProgressChanged;
         try context.ensureActive();
-        if (prime_action) |action| {
-            try requireRestoreOwnerControlPhase(action, current.state);
+        if (mode == .prime) {
+            try requireRestoreOwnerControlPhase(input, current.state);
             const target = for (job.value.plan.targets) |candidate| {
                 if (candidate.table.table_id == descriptor.descriptor.identity.table_id) break candidate;
             } else return error.RestoreStagingScopeChanged;
@@ -42927,7 +42943,7 @@ pub const DataServer = struct {
                 restore_binding = try mounted_table.RestoreBinding.fromScope(restored.scope);
                 if (!std.meta.eql(proof, restore_binding.?.reservation)) return error.WrongReplicaPlacement;
                 if (admission.successor == null) {
-                    restore_descriptor = recoverRestoreDescriptorAtPlacement(self, a, id.*, restored.table_name, restore_binding.?.scope_digest, proof.plan_id, if (restored.published) .published_control else .resolve, .{}, null, original_range, null) catch |err| switch (err) {
+                    restore_descriptor = recoverRestoreDescriptorAtPlacement(self, a, id.*, restored.table_name, restore_binding.?.scope_digest, proof.plan_id, if (restored.published) .published_control else .resolve, .{}, null, .inspect, original_range) catch |err| switch (err) {
                         error.RestoreStagingProgressChanged, error.RestoreStagingInProgress, error.RestoreStagingScopeChanged, error.RestoreStagingCanceled => continue,
                         else => return err,
                     };
