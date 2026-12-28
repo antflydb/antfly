@@ -4954,6 +4954,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
 
         def select(conn, query, params=None, *, prepare=None, observe=None):
             reconcile = False
+            refusals = Counter()
 
             def run():
                 nonlocal reconcile
@@ -4973,7 +4974,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 except psycopg.errors.StatementCompletionUnknown:
                     if observe is None:
                         raise
-                    refusals[_managed_read_refusal(error)] += 1
+                    refusals["ambiguous"] += 1
                     return None
                 except psycopg.errors.TooManyConnections as error:
                     if (
@@ -4981,7 +4982,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                         is not True
                     ):
                         raise
-                    refusals["ambiguous"] += 1
+                    refusals[_managed_read_refusal(error)] += 1
                     return None
 
             result = wait_until(run, timeout_s=20, interval_s=0.25)
@@ -5004,7 +5005,6 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 url = http_sql_url + f"/prepared/{prepared_id}/execute"
 
             reconcile = False
-            refusals = Counter()
 
             def call():
                 nonlocal reconcile
