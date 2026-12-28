@@ -3856,7 +3856,12 @@ pub const NativeGenerationPipeline = struct {
         // Prefill
         try setWorkloadProfileRegime(&self.cb, .prefill);
         const allow_prefill_greedy_token = !use_speculative or draft_is_gemma4_mtp;
-        const capture_mtp_prefill_hidden = use_speculative and draft_is_gemma4_mtp and gemma4MtpTargetHiddenSource() == .final;
+        // Opted-in planned rounds seed themselves, so their prefill is the
+        // greedy request's: capturing the hidden rows takes the prompt off
+        // the last-logits and shared-KV prefill (9.6 against 5.0 s at
+        // 18,291 E2B tokens).
+        const planned_rounds_seed_themselves = config.planned_speculation and plannedSpeculationOptIn();
+        const capture_mtp_prefill_hidden = use_speculative and draft_is_gemma4_mtp and gemma4MtpTargetHiddenSource() == .final and !planned_rounds_seed_themselves;
         if (self.usesPjrtSession()) {
             var input: ?@import("../execution/media_prefix.zig").Prefix.Prepared = null;
             if (prepared_qwen3vl_prompt) |*prepared| {
@@ -4299,7 +4304,10 @@ pub const NativeGenerationPipeline = struct {
                         };
                     }
                     if (mtp_first_outcome) |_| {
-                        try mtp_activation.seedFromPrefill(self.physicalDecoder(), token_ids[0..seq_len], prefill_last_hidden, prefill_last_hidden_rows, mtp_hidden_source, can_use_resident_mtp, &draft_pipeline.cb);
+                        // Planned rounds seed themselves; without a captured
+                        // hidden row this seed reruns the whole prompt.
+                        if (prefill_last_hidden != null or !planned_rounds_seed_themselves)
+                            try mtp_activation.seedFromPrefill(self.physicalDecoder(), token_ids[0..seq_len], prefill_last_hidden, prefill_last_hidden_rows, mtp_hidden_source, can_use_resident_mtp, &draft_pipeline.cb);
                     } else {
                         debugGemma4Mtp("first_token_prefill host_logits_fallback", .{});
                         var seed_state = NativeDecodeState.initContiguous(allocator);
@@ -4330,7 +4338,7 @@ pub const NativeGenerationPipeline = struct {
                     );
                 }
             } else if (use_gemma4_mtp and mtp_activation.host == null and mtp_activation.device == null and
-                (prefill_last_hidden != null or !(config.planned_speculation and plannedSpeculationOptIn())))
+                (prefill_last_hidden != null or !planned_rounds_seed_themselves))
             {
                 // Planned rounds seed themselves (a first round without drafts)
                 // rather than rerun the whole prompt for its last hidden row:
