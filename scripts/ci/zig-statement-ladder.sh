@@ -265,6 +265,8 @@ for required in \
     "statement repair rejects a future progress cursor before asynchronous graph appends" \
     "retained read client search cohort keeps request and admission cancellation independent" \
     "statement repair no worker graph source TTL rejects untrusted checkpoints at the journal tip" \
+    "statement repair stamped artifact publication advances the row floor only for accepted data" \
+    "statement repair does not terminalize an ordered graph retirement owned by another term" \
     "statement repair no worker ordered vector publication cannot skip a pending delete" \
     "statement repair no worker full index cannot jump over a pending text insertion" \
     "statement repair split preserves the complete replay suffix at parent manifest publication" \

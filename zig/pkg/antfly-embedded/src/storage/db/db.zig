@@ -10238,19 +10238,7 @@ pub const DB = struct {
                 opts.ordered_history_commit_time_ns = stamp;
             }
         } else if (clock.history_commit_ns != null) return error.UnsupportedTimelineEffect;
-        if (request.artifact_catalog != null) {
-            if (try self.timelineRejection(identity, clock.lineage)) |rejection| return rejection.catalogFailure();
-            self.batchInternal(request, null, opts) catch |err| {
-                const reason: apply_receipts.visibility.Rejection = switch (err) {
-                    error.ArtifactCatalogEpochChanged => .catalog_epoch_changed,
-                    error.ArtifactCatalogScopeChanged => .catalog_scope_changed,
-                    error.InvalidArtifactCatalogCommand => .invalid_catalog_command,
-                    else => return err,
-                };
-                try self.recordTimelineRejectionWithAdmission(identity, clock.lineage, reason, worker);
-                return reason.catalogFailure();
-            };
-        } else try self.batchInternal(request, null, opts);
+        try self.batchInternal(request, null, opts);
         return row_commit;
     }
 
@@ -10944,8 +10932,15 @@ pub const DB = struct {
             defer read.abort();
             _ = try visibility.Progress.load(&read, .{ .lineage = lineage, .incarnation = binding.domain() orelse return error.InvalidTimelineOwner });
         }
+        try self.storeRejectionAssumeApply(identity, reason, markers);
+    }
+
+    /// The metadata receipt and its terminal result must share a publication.
+    /// The caller owns apply from receipt preparation through this write.
+    fn storeRejectionAssumeApply(self: *DB, identity: OrderedApplyReceipt, reason: apply_receipts.visibility.Rejection, markers: []const docstore_mod.KVPair) !void {
+        if (markers.len != 2) return error.MissingTimelineBaseline;
         var bytes: [17]u8 = undefined;
-        try self.core.store.tryPutOrderedMarkers(&.{ markers[0], markers[1], .{ .key = &visibility.rejection_key, .value = reason.encode(identity, &bytes) } });
+        try self.core.store.tryPutOrderedMarkers(&.{ markers[0], markers[1], .{ .key = &apply_receipts.visibility.rejection_key, .value = reason.encode(identity, &bytes) } });
     }
 
     pub fn timelineConflict(self: *DB, identity: OrderedApplyReceipt, lineage: [16]u8) !bool {
@@ -42074,6 +42069,10 @@ pub const DB = struct {
                     .lineage = clock.lineage,
                     .incarnation = binding.domain() orelse return error.InvalidTimelineOwner,
                 });
+                if (try visibility.rejection(&read, entry)) |rejected| {
+                    if (self.progress.?.position.index < entry.index) return error.InvalidTimelinePosition;
+                    return rejected.catalogFailure();
+                }
             }
             return self.metadata.prepareAt(db.core.store, entry, .metadata, binding);
         }
@@ -43124,6 +43123,14 @@ pub const DB = struct {
         return inherited;
     }
 
+    fn decideArtifactCatalog(alloc: Allocator, txn: anytype, command: @import("artifact_inventory.zig").Command, index: u64, retiring: bool) !void {
+        const inventory = @import("artifact_inventory.zig");
+        if (!retiring) return inventory.stageOrdered(alloc, txn, command, index);
+        // During retirement only validate the proposed transition. The
+        // replacement catalog is installed after the old graph is gone.
+        if (try inventory.prepareOrdered(alloc, txn, command, index)) |bytes| alloc.free(bytes);
+    }
+
     fn applyArtifactCatalogBatch(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions) !void {
         const inventory = @import("artifact_inventory.zig");
         try inventory.validateRequest(req);
@@ -43148,30 +43155,45 @@ pub const DB = struct {
             defer admission.release();
             try local_mutation.lockOrderedApply(self, opts.ordered_worker);
             defer self.core.unlockApply();
-            var receipt: ArtifactReceipt = .{};
-            const markers = try receipt.prepare(self, opts, entry) orelse return;
             var namespace: [24]u8 = undefined;
             doc_identity.encodeNamespace(&namespace, self.core.identity_namespace);
             if (!std.mem.eql(u8, &namespace, &command.namespace)) return error.IdentityNamespaceMismatch;
+            var receipt: ArtifactReceipt = .{};
+            const markers = try receipt.prepare(self, opts, entry) orelse return;
             var txn = try self.core.store.beginWriteTxn();
-            errdefer txn.abort();
+            var txn_open = true;
+            errdefer if (txn_open) txn.abort();
             // Only the exact committed entry may resume this reconciliation.
             // Clearing the intent is speculative until the receipt commits.
-            if (try intents.validateCompletion(self.alloc, &txn, command, entry.index)) {
+            const resuming = try intents.validateCompletion(self.alloc, &txn, command, entry.index);
+            if (resuming) {
                 _ = try intents.stage(self.alloc, &txn, req, entry);
                 try intents.clear(self.alloc, &txn, command, entry.index);
             }
             try self.requireOnlineArtifactCatalogMutableLocked(&txn);
             try @import("relational/integrity/topology.zig").requireUnfenced(&txn);
             retirement = try inventory.pendingGraphRetirement(self.alloc, &txn, command);
+            // Only an authoritative inventory decision can reject this slot.
+            // The same error names from preflight, a pending intent or a local
+            // cleanup page must leave the original entry recoverable.
+            decideArtifactCatalog(self.alloc, &txn, command, entry.index, retirement != null) catch |err| {
+                if (opts.timeline_clock == null or resuming) return err;
+                const reason: apply_receipts.visibility.Rejection = switch (err) {
+                    error.ArtifactCatalogEpochChanged => .catalog_epoch_changed,
+                    error.ArtifactCatalogScopeChanged => .catalog_scope_changed,
+                    error.InvalidArtifactCatalogCommand => .invalid_catalog_command,
+                    else => return err,
+                };
+                txn.abort();
+                txn_open = false;
+                try self.storeRejectionAssumeApply(entry, reason, markers);
+                return reason.catalogFailure();
+            };
             if (retirement != null) {
-                const prepared = try inventory.prepareOrdered(self.alloc, &txn, command, entry.index);
-                defer if (prepared) |bytes| self.alloc.free(bytes);
                 context = try intents.stage(self.alloc, &txn, req, entry);
                 try txn.commit();
                 break :apply;
             }
-            try inventory.stageOrdered(self.alloc, &txn, command, entry.index);
             for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
             for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
             for (markers) |marker| try txn.put(marker.key, marker.value);
@@ -177564,6 +177586,17 @@ fn checkOrderedVectorPublication(stamped: bool) !void {
             }, false));
             try std.testing.expectEqual(vis.Rejection.catalog_epoch_changed, (try db.timelineRejection(receipt, fixture.identity.lineage)).?);
         }
+        try std.testing.expectError(error.MissingTimelineClock, db.applyOrderedTimelineMutation(.{ .artifact_catalog = loser }, receipt, .{
+            .lineage = fixture.identity.lineage,
+            .physical = 0,
+        }, false));
+        var foreign = loser;
+        foreign.namespace[0] ^= 1;
+        try std.testing.expectError(error.IdentityNamespaceMismatch, db.applyOrderedTimelineMutation(.{ .artifact_catalog = foreign }, receipt, .{
+            .lineage = fixture.identity.lineage,
+            .physical = 12,
+        }, false));
+        try std.testing.expectEqual(receipt, (try db.orderedApplyReceipt()).?);
         try db.applyOrderedTimelineClose(.{ .term = 1, .index = 13 }, fixture.identity, clock_time.tick(14));
         var closed = try db.core.store.beginReadTxn();
         defer closed.abort();
@@ -191480,7 +191513,28 @@ test "db ordered artifact inventory row reconciliation publishes envelopes and p
 }
 
 test "db ordered graph reuse retains the exact intent until local retirement completes" {
+    try checkCatalogRetirementOwnership(false);
+}
+
+test "statement repair does not terminalize an ordered graph retirement owned by another term" {
+    try checkCatalogRetirementOwnership(true);
+}
+
+fn checkCatalogRetirementOwnership(stamped: bool) !void {
     const a = std.testing.allocator;
+    const Fixture = struct {
+        timeline: bool,
+        owner: *DB,
+        lineage: [16]u8 = @splat(5),
+
+        fn apply(self: @This(), request: types.BatchRequest, position: OrderedApplyReceipt) !void {
+            if (!self.timeline) return self.owner.applyOrderedCommittedMutation(request, position, true);
+            try self.owner.applyOrderedTimelineMutation(request, position, .{
+                .lineage = self.lineage,
+                .physical = position.index,
+            }, true);
+        }
+    };
     const inventory = @import("artifact_inventory.zig");
     const intents = @import("artifact_reconcile_intent.zig");
     var tmp = try TestDirectory.init("ordered-graph-reuse");
@@ -191506,7 +191560,18 @@ test "db ordered graph reuse retains the exact intent until local retirement com
         .binding = .{ .epoch = 1, .digest = original.digest(), .semantic_digest = try original.semanticDigest(a), .effect_protocol = 16 },
         .catalogs = original,
     };
-    try db.applyOrderedCommittedMutation(.{ .artifact_catalog = first }, .{ .term = 1, .index = 1 }, true);
+    const fixture = Fixture{ .timeline = stamped, .owner = &db };
+    if (stamped) {
+        const bounds = db.core.byteRange();
+        _ = try db.applyOrderedTimelineBaseline(.{
+            .owner = .{ .lineage = fixture.lineage, .incarnation = db.statementBinding().domain().? },
+            .term = 1,
+            .index = 1,
+            .predecessor = 0,
+        }, @import("../statement_timeline.zig").Time.tick(1), @import("../statement_read_fence.zig").RankedRead.rangeDigest(bounds.start, bounds.end));
+    }
+    const prior = OrderedApplyReceipt{ .term = 1, .index = if (stamped) 2 else 1 };
+    try fixture.apply(.{ .artifact_catalog = first }, prior);
     var replacement = original;
     replacement.indexes = try index_manager_mod.catalogWithGraphDeclaration(a, original.indexes, .{
         .name = "network",
@@ -191522,10 +191587,13 @@ test "db ordered graph reuse retains the exact intent until local retirement com
         .catalogs = replacement,
     };
     const req: types.BatchRequest = .{ .artifact_catalog = second };
-    const receipt: OrderedApplyReceipt = .{ .term = 1, .index = 2 };
-    try std.testing.expectError(error.ArtifactCatalogDrift, db.applyOrderedCommittedMutation(req, receipt, true));
-    try std.testing.expectEqual(@as(u64, 1), (try db.orderedApplyReceipt()).?.index);
-    try std.testing.expectError(error.ArtifactCatalogEpochChanged, db.applyOrderedCommittedMutation(req, .{ .term = 2, .index = 2 }, true));
+    const receipt: OrderedApplyReceipt = .{ .term = 1, .index = prior.index + 1 };
+    const changed: OrderedApplyReceipt = .{ .term = 2, .index = receipt.index };
+    try std.testing.expectError(error.ArtifactCatalogDrift, fixture.apply(req, receipt));
+    try std.testing.expectEqual(prior, (try db.orderedApplyReceipt()).?);
+    try std.testing.expectError(error.ArtifactCatalogEpochChanged, fixture.apply(req, changed));
+    try std.testing.expectEqual(prior, (try db.orderedApplyReceipt()).?);
+    if (stamped) try std.testing.expect(try db.timelineRejection(changed, fixture.lineage) == null);
     for (0..5000) |_| {
         switch (try db.advanceGeneratedArtifactCleanupPage("network")) {
             .idle => break,
@@ -191533,8 +191601,8 @@ test "db ordered graph reuse retains the exact intent until local retirement com
             .busy => try std.testing.io.sleep(.fromMilliseconds(1), .awake),
         }
     } else return error.GraphRetirementTimeout;
-    try db.applyOrderedCommittedMutation(req, receipt, true);
-    try db.applyOrderedCommittedMutation(req, receipt, true);
+    try fixture.apply(req, receipt);
+    try fixture.apply(req, receipt);
     try std.testing.expectEqual(receipt, (try db.orderedApplyReceipt()).?);
     var read = try db.core.store.beginReadTxn();
     defer read.abort();
