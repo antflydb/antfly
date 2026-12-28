@@ -36,6 +36,10 @@ test "QuePaxa HTTP catalog retries only proven non-application with the original
         failures: []const anyerror,
         prior_submission: bool = false,
 
+        pub fn discardReadCut(self: *@This()) void {
+            self.cut = null;
+        }
+
         fn cancelledAfterConflict(ptr: *const anyopaque) bool {
             const self: *const @This() = @ptrCast(@alignCast(ptr));
             return self.calls >= 4;

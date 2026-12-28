@@ -61,9 +61,9 @@ fn retryUnapplied(
     return retryAtCut(session, request, submit, args, null);
 }
 
-// SQL command ownership competes with maintenance on the same replicated
-// prefix. Preserve the fast path, then spread a bounded number of retries
-// across that work. Never restart a SQL statement or a connection handshake.
+// Catalog commands and store reports compete with maintenance on the same
+// replicated prefix. Retry only the immutable step that lost admission.
+// Never restart a SQL statement or a connection handshake.
 fn retryAtCut(
     session: anytype,
     request: operation.RequestContext,
@@ -91,7 +91,7 @@ fn retryAtCut(
                 if (remaining <= delay_ms) return err;
                 platform_time.sleepNs(delay_ms * std.time.ns_per_ms);
             }
-            session.cut = null;
+            session.discardReadCut();
             if (attempt + 1 >= immediate and contention_io != null) {
                 const delay = delays_ms[attempt + 1 - immediate];
                 if (try request.remainingTimeoutMs()) |remaining| {
@@ -373,6 +373,10 @@ fn AdapterFor(comptime Group: type) type {
             restore_control: bool = false,
             catalog_worker: ?WorkToken = null,
             pressure_guard: ?PressureGuard = null,
+
+            fn discardReadCut(self: *@This()) void {
+                self.cut = null;
+            }
 
             const PressureGuard = struct {
                 state: changefeed_control.State,
@@ -1254,6 +1258,10 @@ fn AdapterFor(comptime Group: type) type {
             alloc: std.mem.Allocator,
             metadata_group_id: u64,
 
+            fn discardReadCut(self: *@This()) void {
+                self.mutation.discardReadCut();
+            }
+
             fn init(group: *Group, a: std.mem.Allocator, request: operation.RequestContext) @This() {
                 return .{
                     .mutation = CatalogMutation.init(group, request),
@@ -1375,12 +1383,14 @@ fn AdapterFor(comptime Group: type) type {
 
         fn reportStoreBaseline(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, bytes: []const u8) !report_baseline.Progress {
             var session = StoreReportMutation.init(@ptrCast(@alignCast(raw)), a, request);
-            return service.applyStoreReportBaseline(&session, a, request, bytes);
+            // Reopen the report lane and validate the original incarnation,
+            // digest and chunk sequence against the new projection each time.
+            return retryAtCut(&session, request, service.applyStoreReportBaseline, .{ a, request, bytes }, session.storeReportIo());
         }
 
         fn reportStoreUpdate(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, bytes: []const u8) !report_update.Cursor {
             var session = StoreReportMutation.init(@ptrCast(@alignCast(raw)), a, request);
-            return service.applyStoreReportUpdate(&session, a, request, bytes);
+            return retryAtCut(&session, request, service.applyStoreReportUpdate, .{ a, request, bytes }, session.storeReportIo());
         }
 
         fn catalogIdentity(raw: *anyopaque) !api.CatalogIdentity {

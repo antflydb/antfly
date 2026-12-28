@@ -5328,6 +5328,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "metadata node lifecycle preserves non-admission proof only before its first mutation",
             "metadata node registration separates its initial snapshot",
             "metadata node registration distinguishes definite decoder preflight from unknown rejection",
+            "store report conflicts preserve non-application and unknown outcomes separately",
             "metadata reconciliation sequential plans fence rejection proofs after a transition",
             "metadata mutation non-admission classification excludes ambiguous authority failures",
             "metadata http client preserves transport ambiguity for forwarded table mutations",

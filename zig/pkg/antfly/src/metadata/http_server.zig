@@ -2994,7 +2994,11 @@ pub const MetadataHttpServer = struct {
             error.StoreReportBaseMismatch => ctx.status(409).text("store report generation changed; send a full report"),
             error.ResourceTemporarilyUnavailable => ctx.status(503).text("report admission capacity exhausted"),
             error.RuntimeStatusProtocolUnavailable => ctx.status(503).text("runtime status protocol is not ready"),
-            error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown => ctx.status(503).text("store report outcome unavailable"),
+            error.MetadataMutationNotApplied => metadataMutationError(ctx, err),
+            error.MetadataMutationOutcomeUnknown => blk: {
+                try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_unknown);
+                break :blk ctx.status(503).text("store report outcome unavailable");
+            },
             error.CatalogCommandTooLarge, error.MetadataTopologyCommandTooLarge => ctx.status(413).text("report command exceeds budget"),
             error.ActiveNodeFinalizeRejected => ctx.status(409).text("node is not ready to finalize"),
             error.RelationalTopologyProtocolUpgradeRequired => ctx.status(409).text("upgrade every table-serving data runtime to the current relational topology protocol before registration or constrained split/merge"),
@@ -8948,6 +8952,23 @@ test "table topology mutation non-application response never claims non-admissio
     try std.testing.expectEqual(@as(u16, 503), response.status.code);
     try std.testing.expectEqualStrings(routes.Routes.raft_mutation_outcome_not_applied, response.headers.get(routes.Routes.raft_mutation_outcome_header).?);
     try std.testing.expect(response.headers.get(http_common.metadata_mutation_not_admitted_header) == null);
+}
+
+test "store report conflicts preserve non-application and unknown outcomes separately" {
+    for ([_]anyerror{ error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown }) |err| {
+        var request = try httpx.Request.init(std.testing.allocator, .POST, "/internal/v1/nodes/1000/status/update");
+        defer request.deinit();
+        var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try MetadataHttpServer.nodeMutationError(&ctx, err);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        try std.testing.expectEqualStrings(
+            if (err == error.MetadataMutationNotApplied) routes.Routes.raft_mutation_outcome_not_applied else routes.Routes.raft_mutation_outcome_unknown,
+            response.headers.get(routes.Routes.raft_mutation_outcome_header).?,
+        );
+        try std.testing.expect(response.headers.get(http_common.metadata_mutation_not_admitted_header) == null);
+    }
 }
 
 test "metadata mutation pre-admission responses prove proposal was not admitted" {
