@@ -270,6 +270,7 @@ for required in \
     "distributed txn propagates one absolute deadline through ambiguous decision recovery" \
     "pre-decision group admission releases its waiter on cancellation and borrowed clock expiry" \
     "decision dispatch uses an epoch-bound candidate only before authoritative admission" \
+    "distributed txn acknowledgement windows drain followers before projection and sealing" \
     "distributed txn acknowledgement windows project delivered owners beyond a stalled lane" \
     "distributed txn acknowledgement windows join owner checks before BEGIN" \
     "distributed txn acknowledgement windows require exact metadata admission for cached placement" \

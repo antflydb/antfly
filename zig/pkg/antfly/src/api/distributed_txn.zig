@@ -2589,7 +2589,7 @@ pub const ExecuteOptions = struct {
     report_post_commit_failure: bool = true,
     /// Optional process-owned executor for independent participant RPCs. The
     /// coordinator decision remains ordered, while follower admission,
-    /// prepare, and phase-two delivery use bounded concurrent windows.
+    /// prepare, and phase-two delivery use bounded concurrent workers.
     fanout_io: ?std.Io = null,
     max_parallel_participants: usize = 8,
     /// Consulted only by participant implementations after a committed
@@ -5514,9 +5514,7 @@ fn deliverFollowerDecision(worker: anytype, alloc: std.mem.Allocator, group: u64
 const ResolveFollowerFanoutTask = struct {
     fn run(
         worker: ParticipantWorker,
-        coordinator: *const ParticipantTxn,
         participant: *const ParticipantTxn,
-        participant_id: []const u8,
         txn_id: db_mod.types.TxnId,
         commit_version: u64,
         sync_level: db_mod.types.SyncLevel,
@@ -5555,8 +5553,6 @@ const ResolveFollowerFanoutTask = struct {
             return;
         }
         slot.acknowledgement_ready = true;
-        _ = coordinator;
-        _ = participant_id;
     }
 };
 
@@ -5616,11 +5612,17 @@ fn awaitParticipantProjection(
     }
 }
 
-// Use the bounded participant executor a second time only for requested
-// derived visibility. Never wait for a projection while another participant
-// still needs the same executor to commit. Keep durable delivery receipts
-// intact even if the index wait fails or the client has disconnected.
-fn awaitStatementProjections(
+const TerminalPass = union(enum) {
+    deliver: struct { deadline_ns: ?u64, resume_committed: bool },
+    project,
+};
+
+// The durable decision makes every follower runnable. The projection pass
+// takes the entire roster, including the coordinator, only after delivery
+// and rediscovery have joined. No worker can wait for an index while a
+// participant still needs that same executor to commit.
+fn runTerminalFanout(
+    pass: TerminalPass,
     worker: ParticipantWorker,
     participants: []const ParticipantTxn,
     txn_id: db_mod.types.TxnId,
@@ -5631,10 +5633,9 @@ fn awaitStatementProjections(
     telemetry: ?*CommitTelemetry.Commit,
 ) void {
     if (participants.len == 0) return;
-    // Delivery has joined. Transfer each receipt to exactly one worker.
-    // A slow index must occupy just that worker, without holding the next
-    // set of already-delivered owners behind an unrelated group join.
+    std.debug.assert(slots.len == participants.len);
     const Work = struct {
+        pass: TerminalPass,
         worker: ParticipantWorker,
         participants: []const ParticipantTxn,
         slots: []ParticipantFanoutSlot,
@@ -5650,18 +5651,34 @@ fn awaitStatementProjections(
                 const i = self.cursor.fetchAdd(1, .monotonic);
                 if (i >= self.participants.len) return;
                 const slot = &self.slots[i];
-                slot.delivery = null;
-                if (slot.err != null or slot.propagation_pending or (i != 0 and !slot.acknowledgement_ready)) continue;
                 const owner = &self.participants[i];
-                const req = owner.commitRequest(self.txn_id, self.version, self.level, false);
-                // The whole set became runnable together. Time spent
-                // waiting for a free worker belongs to this owner's queue.
+                // Charge queueing from the start of this pass. Each worker
+                // owns its slot until the join, even on cancellation.
                 slot.submitted_ns = self.submitted;
-                awaitParticipantProjection(self.worker, owner, req, self.options, slot);
+                switch (self.pass) {
+                    .deliver => |delivery| ResolveFollowerFanoutTask.run(
+                        self.worker,
+                        owner,
+                        self.txn_id,
+                        self.version,
+                        self.level,
+                        delivery.resume_committed,
+                        delivery.deadline_ns,
+                        self.options.post_commit_cancellation,
+                        slot,
+                    ),
+                    .project => {
+                        slot.delivery = null;
+                        if (slot.err != null or slot.propagation_pending or (i != 0 and !slot.acknowledgement_ready)) continue;
+                        const req = owner.commitRequest(self.txn_id, self.version, self.level, false);
+                        awaitParticipantProjection(self.worker, owner, req, self.options, slot);
+                    },
+                }
             }
         }
     };
     var work: Work = .{
+        .pass = pass,
         .worker = worker,
         .participants = participants,
         .slots = slots,
@@ -5713,64 +5730,28 @@ fn runResolveFollowerFanout(
         _ = acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, participants.len, true, options);
         return;
     }
-    const width = fanoutWidth(options, participants.len - 1);
+    // Timeline participants seal only the complete roster, so allow free
+    // lanes to drain every follower. Legacy delivery still acknowledges
+    // each bounded window before starting the next.
+    const timeline = if (participants[0].route_fence) |route| route.statement_timeline != null else false;
+    const window = if (timeline) participants.len - 1 else fanoutWidth(options, participants.len - 1);
     var start: usize = 1;
-    while (start < participants.len) : (start += width) {
-        const end = @min(start + width, participants.len);
-        const window_start = if (telemetry != null) platform_time.monotonicNs() else 0;
-        if (options.fanout_io) |io| {
-            var group: std.Io.Group = .init;
-            for (start..end) |i| {
-                if (telemetry != null) slots[i].submitted_ns = platform_time.monotonicNs();
-                group.concurrent(io, ResolveFollowerFanoutTask.run, .{
-                    worker,
-                    &participants[0],
-                    &participants[i],
-                    participant_ids[i],
-                    txn_id,
-                    commit_version,
-                    sync_level,
-                    resume_committed,
-                    deadline_ns,
-                    options.post_commit_cancellation,
-                    &slots[i],
-                }) catch ResolveFollowerFanoutTask.run(
-                    worker,
-                    &participants[0],
-                    &participants[i],
-                    participant_ids[i],
-                    txn_id,
-                    commit_version,
-                    sync_level,
-                    resume_committed,
-                    deadline_ns,
-                    options.post_commit_cancellation,
-                    &slots[i],
-                );
-            }
-            awaitFanout(&group, io);
-        } else {
-            for (start..end) |i| {
-                if (telemetry != null) slots[i].submitted_ns = platform_time.monotonicNs();
-                ResolveFollowerFanoutTask.run(
-                    worker,
-                    &participants[0],
-                    &participants[i],
-                    participant_ids[i],
-                    txn_id,
-                    commit_version,
-                    sync_level,
-                    resume_committed,
-                    deadline_ns,
-                    options.post_commit_cancellation,
-                    &slots[i],
-                );
-            }
-        }
-        if (telemetry) |stats| observeDeliveryWindow(stats, slots[start..end], window_start);
+    while (start < participants.len) : (start += window) {
+        const end = @min(start + window, participants.len);
+        runTerminalFanout(
+            .{ .deliver = .{ .deadline_ns = deadline_ns, .resume_committed = resume_committed } },
+            worker,
+            participants[start..end],
+            txn_id,
+            commit_version,
+            sync_level,
+            slots[start..end],
+            options,
+            telemetry,
+        );
         // Revisit only unavailable, unacknowledged followers. All fanout
         // tasks have joined, so no two dispatches can own the same slot.
-        if (participants[0].route_fence) |route| if (route.statement_timeline != null) {
+        if (timeline) {
             for (start..end) |i| {
                 if (!(rediscoverFollower(slots[i], options) catch break)) continue;
                 const retry_start = platform_time.monotonicNs();
@@ -5778,14 +5759,14 @@ fn runResolveFollowerFanout(
                     stats.delivery_rediscovery_ns +|= platform_time.monotonicNs() -| retry_start;
                 };
                 slots[i].reset();
-                ResolveFollowerFanoutTask.run(worker, &participants[0], &participants[i], participant_ids[i], txn_id, commit_version, sync_level, resume_committed, deadline_ns, options.post_commit_cancellation, &slots[i]);
+                ResolveFollowerFanoutTask.run(worker, &participants[i], txn_id, commit_version, sync_level, resume_committed, deadline_ns, options.post_commit_cancellation, &slots[i]);
             }
-        };
+        }
         if (end == participants.len) {
             if (projection_level) |level| {
                 const before = if (telemetry) |stats| stats.delivery_window_ns else 0;
                 const started = if (telemetry != null) platform_time.monotonicNs() else 0;
-                awaitStatementProjections(worker, participants, txn_id, commit_version, level, slots, options, telemetry);
+                runTerminalFanout(.project, worker, participants, txn_id, commit_version, level, slots, options, telemetry);
                 if (telemetry) |stats| {
                     stats.delivery_projection_ns = platform_time.monotonicNs() -| started;
                     stats.delivery_tail_is_projection = stats.delivery_window_ns > before;
@@ -9075,7 +9056,7 @@ fn implementationTests() type {
                     .{ .acknowledgement_ready = true },
                     .{ .err = error.LeaderUnavailable, .propagation_pending = true },
                 };
-                awaitStatementProjections(worker, &owners, prior_decision.txn_id, prior_decision.commit_version, .full_index, &receipts, budget, null);
+                runTerminalFanout(.project, worker, &owners, prior_decision.txn_id, prior_decision.commit_version, .full_index, &receipts, budget, null);
                 try std.testing.expectEqual(error.CommitVisibilityNotSatisfied, receipts[0].err.?);
                 try std.testing.expectEqual(error.CommitVisibilityNotSatisfied, receipts[1].err.?);
                 try std.testing.expect(receipts[1].acknowledgement_ready);
@@ -9127,6 +9108,129 @@ fn implementationTests() type {
             try std.testing.expectEqual(0, (try parseTxnResolveRequest(a, legacy)).statement_abort_group);
         }
 
+        test "distributed txn acknowledgement windows drain followers before projection and sealing" {
+            const Mode = enum { parallel, refused, serial, ambiguous };
+            const Fixture = struct {
+                io: std.Io,
+                mode: Mode,
+                held: std.Io.Event = .unset,
+                reached: std.Io.Event = .unset,
+                active: std.atomic.Value(u8) = .init(0),
+                peak: std.atomic.Value(u8) = .init(0),
+                finished: std.atomic.Value(u8) = .init(0),
+                writes: [5]std.atomic.Value(u8) = @splat(.init(0)),
+                projections: [5]std.atomic.Value(u8) = @splat(.init(0)),
+                sealed: std.atomic.Value(bool) = .init(false),
+                retired: std.atomic.Value(u8) = .init(0),
+
+                fn resolve(raw: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, req: TxnResolveRequest) !void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    const active = self.active.fetchAdd(1, .acq_rel) + 1;
+                    defer _ = self.active.fetchSub(1, .acq_rel);
+                    _ = self.peak.fetchMax(active, .monotonic);
+                    try std.testing.expect(req.status == .committed and req.commit_version == 100);
+                    if (req.sync_level == .full_index) {
+                        try std.testing.expectEqual(4, self.finished.load(.acquire));
+                        _ = self.projections[group - 1].fetchAdd(1, .release);
+                        return;
+                    }
+                    try std.testing.expect(req.sync_level == .write and group != 1);
+                    const prior = self.writes[group - 1].fetchAdd(1, .acq_rel);
+                    if (self.mode == .parallel) {
+                        // At width two, group 4 can release group 2 only if
+                        // the lane that finished group 3 starts another job.
+                        const bound: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
+                        if (group == 2) {
+                            self.held.set(self.io);
+                            try self.reached.waitTimeout(self.io, bound);
+                        }
+                        if (group == 4) {
+                            try self.held.waitTimeout(self.io, bound);
+                            self.reached.set(self.io);
+                        }
+                    }
+                    if (group == 5 and self.mode != .ambiguous) {
+                        if (prior == 0) return error.LeaderUnavailable;
+                        // Rediscovery runs after the joined first pass.
+                        try std.testing.expectEqual(3, self.finished.load(.acquire));
+                        try std.testing.expectEqual(1, active);
+                    }
+                    _ = self.finished.fetchAdd(1, .release);
+                    if (group == 5 and self.mode == .ambiguous) return error.RaftBatchWriteOutcomeUnknown;
+                }
+
+                fn acknowledge(raw: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, req: TxnAcknowledgeManyRequest) !void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    try std.testing.expectEqual(0, self.active.load(.acquire));
+                    if (req.participants.len == 1) {
+                        try std.testing.expectEqual(1, group);
+                        for (&self.projections) |*count| try std.testing.expectEqual(1, count.load(.acquire));
+                        try std.testing.expect(!self.sealed.swap(true, .acq_rel));
+                        return;
+                    }
+                    try std.testing.expect(self.sealed.load(.acquire));
+                    try std.testing.expectEqual(5, req.participants.len);
+                    const prior = self.retired.fetchAdd(1, .acq_rel);
+                    if (group == 1) try std.testing.expectEqual(4, prior);
+                }
+            };
+
+            const CoverTimeline = @typeInfo(@FieldType(StatementFence, "statement_timeline")).optional.child;
+            var members: [5]ParticipantTxn = undefined;
+            for (&members, 1..) |*member, gid| member.* = .{
+                .table_name = "docs",
+                .group_id = gid,
+                .topology_epoch = 1,
+                .route_fence = .{
+                    .metadata_group_id = 1,
+                    .metadata_incarnation = @as([32]u8, @splat('a')),
+                    .catalog_revision = 2,
+                    .table_id = 3,
+                    .topology_epoch = 1,
+                    .statement_timeline = try CoverTimeline.derive(@splat('a'), 3, 1),
+                    .route = .{ .group_id = gid, .range_id = gid, .identity_namespace = .{ .table_id = 3, .shard_id = gid, .range_id = gid } },
+                },
+            };
+            for ([_]Mode{ .parallel, .refused, .serial, .ambiguous }) |mode| {
+                var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = if (mode == .refused) .nothing else .limited(1) });
+                defer threaded.deinit();
+                var fixture = Fixture{ .io = threaded.io(), .mode = mode };
+                const worker: ParticipantWorker = .{ .ptr = &fixture, .vtable = &.{
+                    .begin_group = undefined,
+                    .prepare_group = undefined,
+                    .resolve_group = Fixture.resolve,
+                    .status_group = undefined,
+                    .acknowledge_many_group = Fixture.acknowledge,
+                } };
+                var slots: [5]ParticipantFanoutSlot = undefined;
+                var telemetry: CommitTelemetry.Commit = .{};
+                runResolveFollowerFanout(worker, @splat(1), 100, &members, &.{ "1", "2", "3", "4", "5" }, .write, false, .full_index, &slots, .{
+                    .fanout_io = if (mode == .serial) null else fixture.io,
+                    .max_parallel_participants = 2,
+                }, &telemetry);
+                try std.testing.expectEqual(0, fixture.active.load(.acquire));
+                try std.testing.expect(fixture.peak.load(.acquire) <= 2);
+                if (mode == .parallel) try std.testing.expectEqual(2, fixture.peak.load(.acquire));
+                if (mode == .refused or mode == .serial) try std.testing.expectEqual(1, fixture.peak.load(.acquire));
+                try std.testing.expectEqual(mode == .parallel, fixture.reached.isSet());
+                try std.testing.expectEqual(mode != .ambiguous, fixture.sealed.load(.acquire));
+                try std.testing.expectEqual(@as(u8, if (mode == .ambiguous) 0 else 5), fixture.retired.load(.acquire));
+                for (&slots, 0..) |*slot, i| {
+                    const missing = i == 4 and mode == .ambiguous;
+                    const writes: u8 = if (i == 0) 0 else if (i == 4 and !missing) 2 else 1;
+                    try std.testing.expectEqual(writes, fixture.writes[i].load(.acquire));
+                    try std.testing.expectEqual(@as(u8, @intFromBool(!missing)), fixture.projections[i].load(.acquire));
+                    try std.testing.expectEqual(i != 0 and !missing, slot.acknowledgement_ready);
+                    try std.testing.expectEqual(missing, slot.propagation_pending);
+                    if (missing) {
+                        try std.testing.expectEqual(@as(?anyerror, error.RaftBatchWriteOutcomeUnknown), slot.err);
+                        try std.testing.expectEqual(@as(?anyerror, error.IncompleteDelivery), slot.acknowledgement_err);
+                    } else try std.testing.expect(slot.err == null and slot.acknowledgement_err == null);
+                }
+                try std.testing.expect(telemetry.delivery_tail != null);
+            }
+        }
+
         test "distributed txn acknowledgement windows project delivered owners beyond a stalled lane" {
             const Fixture = struct {
                 io: std.Io,
@@ -9175,7 +9279,7 @@ fn implementationTests() type {
                 receipts[3] = .{ .propagation_pending = true, .err = error.LeaderUnavailable };
                 receipts[4] = .{};
                 var telemetry = CommitTelemetry.Commit{};
-                awaitStatementProjections(worker, &owners, @splat(1), 100, .full_index, &receipts, .{
+                runTerminalFanout(.project, worker, &owners, @splat(1), 100, .full_index, &receipts, .{
                     .fanout_io = f.io,
                     .max_parallel_participants = 2,
                 }, &telemetry);
@@ -9573,7 +9677,7 @@ fn implementationTests() type {
                 var receipts = ready;
                 receipts[0] = .{};
                 var cleanup = Recorder{ .verify_ids = &canonical };
-                awaitStatementProjections(cleanup.worker(), &live_members, txn, 10_001, .full_index, &receipts, interrupted, null);
+                runTerminalFanout(.project, cleanup.worker(), &live_members, txn, 10_001, .full_index, &receipts, interrupted, null);
                 var incomplete = receipts;
                 incomplete[2] = .{ .err = error.LeaderUnavailable, .propagation_pending = true };
                 try std.testing.expect(acknowledgeStatementWindow(cleanup.worker(), txn, &live_members, &canonical, &incomplete, 3, true, interrupted));
