@@ -32372,7 +32372,11 @@ fn patchTransformerStageOp(ctx: *anyopaque, request: *const ops.PatchTransformer
                 try q_copy.copyFromDevice(c, input, bytes);
                 try k_copy.copyFromDevice(c, k, bytes);
                 try module.rotary(c, q_copy, k_copy, request.rows, request.grid_x);
-                if (!try patchAttentionCudnn(self, output.buffer, q_copy, k_copy, v, request.rows))
+                // The BF16 flash tiles of the encoder attention family where
+                // the build carries a 64-wide one, cuDNN's fused attention
+                // where installed, else the patch transformer's own stage.
+                if (!try self.kernels.launchAttentionTilesBf16(c, output.buffer, q_copy, k_copy, v, .{}, 1, request.rows, 16, 64, false, 0.125) and
+                    !try patchAttentionCudnn(self, output.buffer, q_copy, k_copy, v, request.rows))
                     try module.attention(c, output.buffer, q_copy, k_copy, v, request.rows);
             }
         },
