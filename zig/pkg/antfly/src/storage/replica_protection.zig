@@ -376,6 +376,7 @@ pub const Journal = union(enum) {
     /// the binding. LSM still authenticates the manifest under its lease.
     pub fn inspectWriter(io: std.Io, path: []const u8, options: anytype) !bool {
         const keys = options.directory_keyring;
+        if (keys == null) try rejectIndependentKeys(options);
         const provision = if (keys) |binding| binding.create_if_missing else false;
         const enrolled = isEnrolled(io, path, if (provision) .provision else .recover) catch |err| switch (err) {
             error.FileNotFound => if (keys == null or provision) return false else return err,
@@ -420,6 +421,12 @@ pub const Journal = union(enum) {
     fn validateOptions(options: anytype, keyring: []const u8, access: Access) !void {
         if (keyring.len == 0 or options.no_sync or options.resolvedBackend() != .lsm or
             (options.read_only and access != .retained)) return error.InvalidConfiguration;
+        try rejectIndependentKeys(options);
+    }
+
+    /// A physical LSM key alone cannot authenticate the replica's external
+    /// checkpoint files. Only the journal binding covers both storage paths.
+    fn rejectIndependentKeys(options: anytype) !void {
         if (@hasField(@TypeOf(options.*), "lsm_options") and
             (options.lsm_options.directory_key != null or options.lsm_options.wal_protection != null))
             return error.InvalidConfiguration;
@@ -676,8 +683,10 @@ test "replica protection shared WAL admission distinguishes recovery and retaine
         };
         var native = NativeOptions{};
         native.lsm_options.directory_key = 1;
+        try std.testing.expectError(error.InvalidConfiguration, Journal.inspectWriter(std.testing.io, "unused", &native));
         try std.testing.expectError(error.InvalidConfiguration, journal.bind(&native, &buffer, "keys", .retained));
         native.lsm_options = .{ .wal_protection = 1 };
+        try std.testing.expectError(error.InvalidConfiguration, Journal.inspectWriter(std.testing.io, "unused", &native));
         try std.testing.expectError(error.InvalidConfiguration, journal.bind(&native, &buffer, "keys", .retained));
         try std.testing.expect(native.directory_keyring == null and !native.read_only);
         native.lsm_options = .{};

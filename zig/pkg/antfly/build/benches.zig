@@ -396,6 +396,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .root_source_file = b.path("bench/consensus/raft_replica_process.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = options.strip,
     });
     raft_replica_module.addImport("antfly", antfly_mod);
     raft_replica_module.addImport("raft_engine", raft_engine_mod);
@@ -423,7 +424,9 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .root_source_file = b.path("pkg/antfly/src/replication/handoff.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = options.strip,
     });
+    receipt_module.addImport("replication_checkpoint", antfly_imports.replication_checkpoint);
     receipt_module.addImport("quepaxa", quepaxa_mod);
     receipt_module.addImport("raft_engine", raft_engine_mod);
     const receipt_tests = b.addTest(.{ .root_module = receipt_module });
@@ -432,6 +435,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .root_source_file = b.path("bench/consensus/handoff_fixture.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = options.strip,
     });
     source_tests.addImport("antfly", antfly_mod);
     source_tests.addImport("quepaxa", quepaxa_mod);

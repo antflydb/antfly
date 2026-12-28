@@ -1706,7 +1706,7 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, crossed_req
         {
             var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = voter.root.? });
             defer store.deinit();
-            try storage.WalReplicaState.stageRaftReturn(a, voter.root.?, id, migration, authorization, &seals, snapshot, receipts, &store);
+            try storage.WalReplicaState.stageRaftReturn(a, voter.root.?, id, .{}, migration, authorization, &seals, snapshot, receipts, &store);
         }
         try voter.open(id, migration, authorization.plan_digest, true);
     }

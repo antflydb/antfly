@@ -262,6 +262,12 @@ pub fn Replica(comptime voters: usize) type {
             defer parent.close(io);
             var genesis = try Genesis.open(io, parent, std.fs.path.basename(layout.root_dir), config, .provision);
             defer genesis.deinit();
+            // An import retry owns only the original journal. A selector
+            // hands recovery to the live voter, even if its old WAL remains.
+            // Check under the root lock before WAL.open can create anything.
+            if (try voter_wal.Generation.read(io, genesis.dir) != null)
+                return if (genesis.pending) error.InvalidReplicaEnrollment else error.ReplicaAlreadyParticipated;
+            try voter_wal.checkInitialWal(io, genesis.dir, genesis.pending);
             const path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{layout.root_dir}, 0);
             defer a.free(path);
             var journal = try replica_wal.open(io, path.ptr, config, genesis.pending);

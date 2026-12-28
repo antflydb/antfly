@@ -19,7 +19,8 @@ const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const threaded_io_limits = @import("antfly_runtime_fs").threaded_io_limits;
 const raft_engine = @import("raft_engine");
 const platform_time = @import("antfly_platform").time;
-const Journal = @import("../../storage/replica_protection.zig").Journal;
+const protection = @import("../../storage/replica_protection.zig");
+const Journal = protection.Journal;
 const Trigger = enum { records, size, time, snapshot, flush };
 
 const wal_mod = @import("../../storage/wal_runtime.zig");
@@ -56,7 +57,14 @@ const min_encoded_entry_len = 8 + 8 + 1 + 4;
 
 var applied_watermark_tmp_nonce: std.atomic.Value(u64) = .init(0);
 
+pub const NodeWalProtection = struct {
+    root_incarnation: u128,
+    keyring_path: []const u8,
+};
+
 pub const WalReplicaStateConfig = struct {
+    pub const OwnerBuffer = protection.OwnerBuffer;
+
     // A folded checkpoint is a single, potentially multi-MiB value. Probing
     // the entire block for compression during prefix reclamation stalls the
     // next Ready on every replica at once. Keep these short-lived runs raw.
@@ -76,6 +84,34 @@ pub const WalReplicaStateConfig = struct {
     checkpoint_replay_target_ns: u64 = 25 * std.time.ns_per_ms,
     checkpoint_replay_bytes_threshold: usize = 256 * 1024,
     applied_watermark_persist_interval: u64 = 64,
+
+    /// The caller owns the buffer through open. The journal and its snapshot
+    /// directory copy the same stable identity before returning to the host.
+    pub fn forNode(self: WalReplicaStateConfig, keys: ?NodeWalProtection, owner: *protection.OwnerBuffer, group: u64, node: u64, access: protection.Access) !WalReplicaStateConfig {
+        var config = self;
+        if (keys) |binding| {
+            const journal: Journal = .{ .raft = .{
+                .root_incarnation = binding.root_incarnation,
+                .group = group,
+                .node = node,
+            } };
+            try journal.bind(&config.wal, owner, binding.keyring_path, access);
+        }
+        return config;
+    }
+
+    /// Only ordinary per-node WALs can carry this handoff. Catalog and
+    /// controlled table owners have separate application admission rules.
+    /// Recovery of an existing source or return must never enroll a new key.
+    fn forHandoff(self: WalReplicaStateConfig, access: protection.Access) !WalReplicaStateConfig {
+        if (self.managed_row_log or self.wal.no_sync or self.wal.read_only) return error.InvalidConfiguration;
+        var config = self;
+        if (config.wal.directory_keyring) |*keys| {
+            _ = protection.Raft.parse(keys.owner) catch return error.InvalidReplicaEnrollment;
+            if (access == .recover) keys.create_if_missing = false;
+        }
+        return config;
+    }
 };
 
 pub const WalReplicaStateStats = struct {
@@ -242,6 +278,7 @@ pub const WalReplicaState = struct {
         alloc: std.mem.Allocator,
         base_dir: []const u8,
         node: u64,
+        cfg: WalReplicaStateConfig,
         plan: handoff.ReturnPlan,
         authorization: handoff.Authorization,
         seals: []const handoff.Receipt,
@@ -251,7 +288,7 @@ pub const WalReplicaState = struct {
     ) !void {
         try plan.verify(authorization, seals, snapshot, receipts);
         try application.requireRaftReturnStaging();
-        var self = try openReturnStaging(alloc, base_dir, node, plan, authorization.plan_digest, null);
+        var self = try openReturnStaging(alloc, base_dir, node, cfg, plan, authorization.plan_digest, null);
         defer self.deinit();
 
         // Raft disseminates the staged image, including the replay controls.
@@ -267,6 +304,7 @@ pub const WalReplicaState = struct {
         alloc: std.mem.Allocator,
         base_dir: []const u8,
         node: u64,
+        cfg: WalReplicaStateConfig,
         plan: handoff.ReturnPlan,
         authorization: handoff.Authorization,
         seals: []const handoff.Receipt,
@@ -280,7 +318,7 @@ pub const WalReplicaState = struct {
         if (prepared.image.len() > snapshot_payload_store.max_payload_bytes or
             prepared.image.manifest.len > snapshot_payload_store.max_application_manifest_bytes)
             return error.SnapshotPayloadTooLarge;
-        var self = try openReturnStaging(alloc, base_dir, node, plan, authorization.plan_digest, application);
+        var self = try openReturnStaging(alloc, base_dir, node, cfg, plan, authorization.plan_digest, application);
         defer self.deinit();
         if (self.wal.lastLsn() == 1) {
             try application.installRaftReturnImage(alloc, plan, prepared.image.bytes);
@@ -294,6 +332,7 @@ pub const WalReplicaState = struct {
         alloc: std.mem.Allocator,
         base_dir: []const u8,
         node: u64,
+        cfg: WalReplicaStateConfig,
         plan: handoff.ReturnPlan,
         authorized: [32]u8,
         image_application: anytype,
@@ -306,7 +345,7 @@ pub const WalReplicaState = struct {
         const guard: ReturnGuard = magic_prefix.* ++ authorized;
         var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(alloc, base_dir, plan.target_group, node);
         defer layout.deinit(alloc);
-        var self = try openOwner(alloc, layout, .{});
+        var self = try openOwner(alloc, layout, try cfg.forHandoff(.provision));
         errdefer self.deinit();
         if (self.wal.lastLsn() == 0) {
             if (image_return) try image_application.validateFreshRaftReturn(alloc, plan.target_group);
@@ -360,7 +399,7 @@ pub const WalReplicaState = struct {
         authorized: [32]u8,
         application: anytype,
     ) !WalReplicaState {
-        return initReturningFormat(alloc, base_dir, node, cfg, plan, authorized, application, .raw);
+        return initReturningFormat(alloc, base_dir, node, cfg, plan, authorized, application, .raw, .recover);
     }
 
     pub fn initReturningImage(
@@ -373,7 +412,23 @@ pub const WalReplicaState = struct {
         application: @import("../return_admission.zig").Application,
     ) !WalReplicaState {
         if (application.format != .native) return error.WrongHandoffApplication;
-        return initReturningFormat(alloc, base_dir, node, cfg, plan, authorized, application, .native);
+        return initReturningFormat(alloc, base_dir, node, cfg, plan, authorized, application, .native, .recover);
+    }
+
+    /// The staging controller has already verified the bundle, catalog and
+    /// projection. It may encounter a fresh journal before writing the guard.
+    /// A missing guard still reports IncompleteHandoff, never a usable voter.
+    pub fn probeNativeReturnStaging(
+        alloc: std.mem.Allocator,
+        base_dir: []const u8,
+        node: u64,
+        cfg: WalReplicaStateConfig,
+        plan: handoff.ReturnPlan,
+        authorized: [32]u8,
+        application: @import("../return_admission.zig").Application,
+    ) !WalReplicaState {
+        if (application.format != .native) return error.WrongHandoffApplication;
+        return initReturningFormat(alloc, base_dir, node, cfg, plan, authorized, application, .native, .provision);
     }
 
     fn initReturningFormat(
@@ -385,13 +440,14 @@ pub const WalReplicaState = struct {
         authorized: [32]u8,
         application: anytype,
         format: @import("../return_admission.zig").Format,
+        access: protection.Access,
     ) !WalReplicaState {
         if (cfg.wal.no_sync or !std.mem.eql(u8, &try plan.digest(), &authorized) or
             std.mem.indexOfScalar(u64, plan.target_voters, node) == null)
             return error.ConflictingHandoff;
         var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(alloc, base_dir, plan.target_group, node);
         defer layout.deinit(alloc);
-        var self = try openOwner(alloc, layout, cfg);
+        var self = try openOwner(alloc, layout, try cfg.forHandoff(access));
         errdefer self.deinit();
         const magic_prefix = switch (format) {
             .raw => return_guard_magic,
@@ -451,9 +507,9 @@ pub const WalReplicaState = struct {
     /// Acquire the same exclusive writer lock as Raft. The coordinator can
     /// hold all source preparations before publishing the first seal. Dropping
     /// an unsealed preparation releases the owner for an ordinary Raft restart.
-    pub fn prepareQuePaxaHandoff(alloc: std.mem.Allocator, base_dir: []const u8, node: u64, plan: handoff.Plan, signing_key: [32]u8, application: anytype) !PreparedHandoff {
+    pub fn prepareQuePaxaHandoff(alloc: std.mem.Allocator, base_dir: []const u8, node: u64, cfg: WalReplicaStateConfig, plan: handoff.Plan, signing_key: [32]u8, application: anytype) !PreparedHandoff {
         if (plan.native != null) return error.WrongHandoffApplication;
-        return prepareHandoff(alloc, base_dir, node, plan, signing_key, application);
+        return prepareHandoff(alloc, base_dir, node, cfg, plan, signing_key, application);
     }
 
     pub const NativeHandoffSource = struct {
@@ -465,7 +521,7 @@ pub const WalReplicaState = struct {
     /// Seal a native source using the catalog binding already verified by the
     /// offline controller. All voters check the same completed Raft prefix.
     /// The image producer also validates the approved physical payload.
-    pub fn prepareNativeQuePaxaHandoff(alloc: std.mem.Allocator, base_dir: []const u8, node: u64, plan: handoff.Plan, authorization: handoff.Authorization, source: NativeHandoffSource) !PreparedHandoff {
+    pub fn prepareNativeQuePaxaHandoff(alloc: std.mem.Allocator, base_dir: []const u8, node: u64, cfg: WalReplicaStateConfig, plan: handoff.Plan, authorization: handoff.Authorization, source: NativeHandoffSource) !PreparedHandoff {
         const native = plan.native orelse return error.WrongHandoffApplication;
         const identity = @import("../../replication/quepaxa_table_identity.zig");
         if (!native.eql(source.binding) or
@@ -473,7 +529,7 @@ pub const WalReplicaState = struct {
             return error.WrongHandoffApplication;
         if (!std.mem.eql(u8, &try plan.digest(), &authorization.plan_digest)) return error.UnauthorizedHandoff;
         const verifier: NativeHandoffVerifier = .{ .node = node, .snapshot = source.snapshot };
-        return prepareHandoff(alloc, base_dir, node, plan, handoff.voterKey(authorization.verification_root, plan.group, node), verifier);
+        return prepareHandoff(alloc, base_dir, node, cfg, plan, handoff.voterKey(authorization.verification_root, plan.group, node), verifier);
     }
 
     const NativeHandoffVerifier = struct {
@@ -503,11 +559,11 @@ pub const WalReplicaState = struct {
         }
     };
 
-    fn prepareHandoff(alloc: std.mem.Allocator, base_dir: []const u8, node: u64, plan: handoff.Plan, signing_key: [32]u8, application: anytype) !PreparedHandoff {
+    fn prepareHandoff(alloc: std.mem.Allocator, base_dir: []const u8, node: u64, cfg: WalReplicaStateConfig, plan: handoff.Plan, signing_key: [32]u8, application: anytype) !PreparedHandoff {
         const receipt = try plan.receipt(node, signing_key);
         var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(alloc, base_dir, plan.group, node);
         defer layout.deinit(alloc);
-        var self = try openOwner(alloc, layout, .{});
+        var self = try openOwner(alloc, layout, try cfg.forHandoff(.recover));
         errdefer self.deinit();
         const expected = receipt.frame();
         const last = self.wal.lastLsn();

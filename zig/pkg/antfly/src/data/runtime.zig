@@ -1849,6 +1849,7 @@ pub const RaftTableApplyStateMachine = struct {
     pub fn stageNativeRaftReturn(
         self: *RaftTableApplyStateMachine,
         node: u64,
+        journal: @import("../raft/storage/wal_replica_state.zig").WalReplicaStateConfig,
         binding: @import("quepaxa_table.zig").Binding,
         plan: @import("../replication/handoff.zig").ReturnPlan,
         authorization: @import("../replication/handoff.zig").Authorization,
@@ -1905,6 +1906,7 @@ pub const RaftTableApplyStateMachine = struct {
             self.alloc,
             self.write_source.replica_root_dir,
             node,
+            journal,
             plan,
             authorization,
             seals,
@@ -43194,12 +43196,16 @@ pub const DataServer = struct {
         _ = try self.ensureKernelOwnerSource();
         const apply = self.data_raft_apply orelse return error.StorageKernelSnapshotUnavailable;
         const projection = try apply.nativeRaftReturnProjection();
+        const raft = self.data_raft orelse return error.UnsupportedRaftReturnHost;
+        const provider = raft.host.owned_wal_replica_provider orelse return error.UnsupportedRaftReturnHost;
+        var owner: @import("../storage/replica_protection.zig").OwnerBuffer = undefined;
+        const journal = try provider.journalConfig(&owner, group, registration.node_id, .provision);
         const WAL = @import("../raft/storage/wal_replica_state.zig").WalReplicaState;
         const application = @import("raft_return_writer.zig").nativeApplication(projection);
-        var state = WAL.initReturningImage(self.alloc, self.write_source.replica_root_dir, registration.node_id, .{}, plan, authorization.authorized, application) catch |err| switch (err) {
+        var state = WAL.probeNativeReturnStaging(self.alloc, self.write_source.replica_root_dir, registration.node_id, journal, plan, authorization.authorized, application) catch |err| switch (err) {
             error.IncompleteHandoff => blk: {
-                try apply.stageNativeRaftReturn(registration.node_id, binding, plan, auth, bundle.metadata.seals, bundle.image, bundle.metadata.receipts);
-                break :blk try WAL.initReturningImage(self.alloc, self.write_source.replica_root_dir, registration.node_id, .{}, plan, authorization.authorized, application);
+                try apply.stageNativeRaftReturn(registration.node_id, journal, binding, plan, auth, bundle.metadata.seals, bundle.image, bundle.metadata.receipts);
+                break :blk try WAL.initReturningImage(self.alloc, self.write_source.replica_root_dir, registration.node_id, journal, plan, authorization.authorized, application);
             },
             else => return err,
         };

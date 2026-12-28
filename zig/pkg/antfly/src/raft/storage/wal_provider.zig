@@ -44,10 +44,7 @@ pub const ControlledWal = struct {
     }
 };
 
-pub const NodeWalProtection = struct {
-    root_incarnation: u128,
-    keyring_path: []const u8,
-};
+pub const NodeWalProtection = wal_replica_state.NodeWalProtection;
 
 pub const WalReplicaProviderConfig = struct {
     node_wal: ?NodeWalProtection = null,
@@ -483,6 +480,13 @@ pub const WalReplicaProvider = struct {
         }
     }
 
+    /// Offline staging and the eventual online voter must agree on the
+    /// durable owner. A controlled replica already owns an open WAL.
+    pub fn journalConfig(self: *const WalReplicaProvider, owner: *protection.OwnerBuffer, group: u64, node: u64, access: protection.Access) !wal_replica_state.WalReplicaStateConfig {
+        if (self.cfg.controlled != null) return error.InvalidPrimaryKeyPolicyBinding;
+        return self.cfg.state.forNode(self.cfg.node_wal, owner, group, node, access);
+    }
+
     fn ensureState(self: *WalReplicaProvider, record: catalog.ReplicaRecord) !*wal_replica_state.WalReplicaState {
         if ((record.bootstrap_mode == .native_raft_return or self.returnBinding(record.group_id) != null) and
             !acceptsRecord(self, record)) return error.ReplicaAdmissionRejected;
@@ -495,10 +499,13 @@ pub const WalReplicaProvider = struct {
 
         const state = try self.alloc.create(wal_replica_state.WalReplicaState);
         errdefer self.alloc.destroy(state);
-        state.* = if (self.returnBinding(record.group_id)) |binding| blk: {
+        var owner: protection.OwnerBuffer = undefined;
+        const returning = self.returnBinding(record.group_id);
+        const config = try self.journalConfig(&owner, record.group_id, record.local_node_id, if (returning == null) .provision else .recover);
+        state.* = if (returning) |binding| blk: {
             break :blk switch (binding.application.format) {
-                .raw => try wal_replica_state.WalReplicaState.initReturning(self.alloc, self.root_dir, record.local_node_id, self.cfg.state, binding.plan, binding.authorized, binding.application),
-                .native => try wal_replica_state.WalReplicaState.initReturningImage(self.alloc, self.root_dir, record.local_node_id, self.cfg.state, binding.plan, binding.authorized, binding.application),
+                .raw => try wal_replica_state.WalReplicaState.initReturning(self.alloc, self.root_dir, record.local_node_id, config, binding.plan, binding.authorized, binding.application),
+                .native => try wal_replica_state.WalReplicaState.initReturningImage(self.alloc, self.root_dir, record.local_node_id, config, binding.plan, binding.authorized, binding.application),
             };
         } else blk: {
             var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(self.alloc, self.root_dir, record.group_id, record.local_node_id);
@@ -508,17 +515,6 @@ pub const WalReplicaProvider = struct {
                 if (peer.isArtifactId(pin.snapshot_id)) .{ .group = record.group_id, .generation = try peer.artifactGeneration(pin.snapshot_id), .from = pin.from_node_id, .term = pin.term } else null
             else
                 null;
-            var config = self.cfg.state;
-            var owner: protection.OwnerBuffer = undefined;
-            if (self.cfg.node_wal) |keys| {
-                // The snapshot inherits the same stable node identity at open.
-                const journal: protection.Journal = .{ .raft = .{
-                    .root_incarnation = keys.root_incarnation,
-                    .group = record.group_id,
-                    .node = record.local_node_id,
-                } };
-                try journal.bind(&config.wal, &owner, keys.keyring_path, .provision);
-            }
             break :blk try wal_replica_state.WalReplicaState.initWithBootstrap(self.alloc, layout, config, bootstrap);
         };
         errdefer state.deinit();
