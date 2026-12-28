@@ -25,8 +25,8 @@ selects 69 encrypted replica cases. This record combines focused reruns.
 | QuePaxa recovery | Quorum loss, per-shard rosters, five-voter recovery and a full data voter replacement after restore takeover passed. | [Three restore cases](../../zig/e2e/antfly/test_backup_restore.py) on `fbd96d0bebe2` and [takeover](#december-28-utc-workflow-admission-and-restore-takeover) on `b3169a1dd208` |
 | Managed checkpoint replacement | Both Raft and QuePaxa replaced a voter, reopened twice and retained four rows and the revoked field grant. | [Four physical roots on an encrypted volume](../../zig/e2e/antfly/test_managed_checkpoint_replacement.py) on `16f4e28430b5` |
 | Remote grants | Both backends withheld a completed ranked page, highlights and buckets after revocation. They also denied withdrawn document, graph and shuffled join permissions. | [Remote reads](../../zig/e2e/antfly/test_remote_document_revocation.py) on `f1fe2bfcedd1` and [graph and joins](../../zig/e2e/antfly/test_context_sources_auth.py) on `afa57497c2ff` |
-| Derived data | Readers lost protected vector access during summarization and retained the expected policy on standby promotion. | [Summary and promotion reruns](#december-27-vector-grants-rewrap-and-merge-checks) on `2cef84ac806a` |
-| Managed columns | Both role layouts, a 256-row sparse join, failover and prepared reads after revocation passed in 793 seconds. | [Managed SQL on the checkpoint build](#december-27-managed-sql-on-the-checkpoint-build) on `16f4e28430b5` |
+| Derived data | Readers lost protected vector access during summarization. Ranked input, highlights and dependency checks held after promotion. | [Summary](#december-27-vector-grants-rewrap-and-merge-checks) on `2cef84ac806a` and [direct ranking checks](#generated-ranking-input-and-standby-promotion) on `5191a4d1b382` |
+| Managed columns | Both role layouts, a 256-row sparse join, failover and prepared reads after revocation passed. Mixed joins checked grants on each protected table. | [Managed SQL](#december-27-managed-sql-on-the-checkpoint-build) on `16f4e28430b5` and [three-table joins](#prepared-joins-with-two-protected-inputs) on `50a1b7ccd337` |
 | File lifecycle | Stopping a migration verifies the published prefix. Cancelling a verified retirement preserves the files and excludes reclaim under the cancelled receipts. | [Migration](../../scripts/managed_fleet.py) at `003695ad2a` and [retirement](../operations/managed-retirement.md) at `d889e35706` |
 | Standby authorization | The encrypted metadata seed, context vectors, artifact sources and ranked graph grants passed together. A later APFS remount preserved a row withdrawal for an existing bearer. | [Standby and receipt evidence](#december-27-standby-and-receipt-evidence) on `d2abce32926e` and [row withdrawal](#december-28-utc-cold-rejoin-signed-sdk-recovery-and-standby) on `242a44a92a32` |
 | Cluster admission and recovery | Voters must finish replay before contributing to readiness. An interrupted recovery discards scratch references while retaining observations of external files and permissions. | [Catalog merge and recovery retries](#december-27-catalog-merge-and-recovery-retries) |
@@ -66,8 +66,11 @@ suite membership.
   artifacts and checkpoints. Require each retained generation to appear in
   the key inventory and block retirement when evidence is incomplete.
   See the [local coverage and limits](#december-28-utc-index-protection-and-retained-generations).
-- [ ] Check row and field revocation across remote reads, joins, graph and
+- [x] Check row and field revocation across remote reads, joins, graph and
   ranked search, embeddings, snippets, generated answers and standby promotion.
+  See [remote and derived cases](#december-28-utc-local-qualification-summary)
+  and [prepared joins](#prepared-joins-with-two-protected-inputs). The
+  evidence covers these fixtures and their documented grant combinations.
 - [x] Reconcile durable proof families with mandatory ML-DSA-87 and historical
   verification policy. Keep fixtures for released signed artifacts and
   released plaintext upgrades. Remove compatibility with PR-only formats.
@@ -107,6 +110,128 @@ suite membership.
   size and comparison baseline. Use focused correctness tests between milestones.
 
 ## Follow-up evidence
+
+### QuePaxa restore admission and index mutation results
+
+Repeated runs on macOS arm64 exposed a truncated reply to a decoder
+capability probe during a signed restore. At `c5587ac24d`, the
+[peer client](../../zig/pkg/antfly/src/quepaxa/peer.zig) may repeat
+one of five read-only probes once using the original signed request,
+voter and remaining time. Votes and writes receive no such retry.
+Both stripped Debug HTTP suites passed (94 tests). All 47 metadata
+tests then passed on ten consecutive runs.
+
+The [index alias client](../../zig/e2e/antfly/index_alias_qualification.py)
+at `9945112a62` retries a superseded operation only when the server
+returns HTTP 503 with `not-applied-v1`. An uncertain result still
+requires reconciliation. All 20 catalog mutation client tests and
+56 native alias tests passed. Separately, all 270 storage, proof and
+authorization architecture tests passed before the artifact read
+changes below.
+
+### Version 9 retirement across a membership change
+
+All four [mounted handoff cases](../../scripts/test_verify_key_retirement_evidence.py)
+passed with macOS arm64 CLI `50a1b7ccd337` after `1ab719c895`.
+The matrix covers Raft and QuePaxa, each with an artifact root or a
+pgwire spool. Each plan includes a departing voter, a frozen copy,
+a selected snapshot, a retained backup and the standby pair.
+The verifier rejected each individually shortened and re-pinned audit,
+a changed snapshot pin and transfer keys withheld from the last voter
+before restart. With complete evidence it compared the final voter key
+index with the saved rolling checkpoint.
+
+These cases ran alongside the previously failing dependency, kind,
+transport, retained-package and GCS recovery test groups from
+`febf5f8972`. All 71 checks passed in 69 seconds. The synthetic
+provider inventories exercise reconciliation. They cannot establish
+whether a hosted account contains other copies.
+
+### Generated ranking input and standby promotion
+
+The [ranked graph test](../../zig/e2e/antfly/test_context_sources_auth.py)
+reads the generated ranking input itself, both downstream briefs and
+their dependency reports. Withholding the graph source or its middle
+hop hid the generated note and its highlighted search result. Readers
+could still obtain the public body. Withholding a separate source used
+only by the briefs left the note visible.
+
+CLI `5191a4d1b382` passed the expanded case on Raft in 92 seconds,
+QuePaxa in 161 seconds and after an encrypted APFS remount and
+[standby promotion](../../zig/e2e/antfly/test_standby.py) in 72 seconds.
+All three used macOS arm64. On the other host the earlier three-case
+QuePaxa rerun passed the vector and graph target checks but returned
+HTTP 504 reading the authorized brief after removal of a row filter.
+The targeted rerun kept the same deadline. A pass verifies the grant
+transition without establishing a latency bound.
+
+### Historical verifier recovery after a signer change
+
+At `4fb95a4919`, all 72 stripped Debug metadata proof-policy tests passed
+on macOS arm64. The [released v0.3.12 catalog](../../zig/pkg/antfly/src/metadata/testdata/v0.3.12/README.md)
+was recovered again after enrollment, signer replacement and a Raft
+snapshot. The test refused a substituted key and a stale archive.
+Restoring four verifier rows from the matching archive reproduced the
+entire checkpoint digest. Cold reopen accepted the original signed
+receipt and required the hybrid successor for the next boot generation.
+The released catalog is genuine. The post-rotation archive was created
+by the test.
+
+### Debug worker stack and storage test dependencies
+
+The [standalone foreign-key test](../../zig/e2e/antfly/test_relational_lifecycle.py)
+creates two child tables referencing the same parent. Before
+`20a7ea36ee`, the server aborted in the second schema change on Linux
+arm64 even with a 32 MiB main stack. The SQL job runs on a separate
+worker. The internally owned server runtime now gives the durable
+worker the same stack budget as the Debug catalog handler. Release
+builds retain the default.
+
+CLI `5912bb33563c` passed the isolated Linux arm64 reproduction with
+8 and 32 MiB main stacks. Both child constraints reached enforcement
+and both index lists were available. With macOS arm64 CLI
+`6c5706a6b678`, all 113 Better Auth tests passed in 679 seconds.
+The 74 background runtime tests included the default and catalog
+worker stack checks.
+
+The [ownership checks](../../zig/tools/test_check_storage_compilation.py)
+at `9d54d84945` trace the storage provider through the kernel while
+keeping the two independent test roots free of that dependency.
+All nine source checks passed. The compiler cache measurement on the
+Linux runner remains separate.
+
+### Frozen Raft checkpoint installation and lost replies
+
+After the merge through `febf5f8972`, stripped Debug CLI `5191a4d1b382`
+passed all three [Raft recovery cases](../../zig/e2e/antfly/test_backup_restore.py)
+on encrypted APFS on macOS arm64 in 427 seconds.
+
+| Case | What was checked |
+|---|---|
+| `test_raft_encrypted_frozen_checkpoint_installs_on_replacement` | A fourth store joined in place of a voter. Its installed snapshot, frozen archive and current row survived cold recovery. |
+| `test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter` | A returning voter caught up from a checkpoint. The receiver could read both generations with its own key. |
+| `test_encrypted_commit_disconnect_cold_receipt[raft]` | The client lost the completion reply. After a cold restart, issuer 3 resolved the original transaction from issuer 2. Six metadata directories were verified. |
+
+The forced disconnect is a separate case. The replacement test sends
+COMMIT once and looks up the original transaction ID if the server
+reports an uncertain outcome. A pass does not establish what caused
+the earlier uncertain response.
+
+### Prepared joins with two protected inputs
+
+At `7cf55eefe4`, the [planner](../../zig/pkg/antfly-embedded/src/sql/relation_access.zig)
+passes direct public text key restrictions through a chain of inner
+joins. It retains the SQL predicate and each input's access checks.
+The two stripped Debug runs passed 153 SQL tests, including seven
+access planning cases, and 35 managed relation tests.
+
+The [clustered range case](../../zig/e2e/antfly/test_managed_enrollment.py)
+passed on macOS arm64 with CLI `50a1b7ccd337` in 1,121 seconds.
+It reused a binary prepared statement across grants, revocation and
+regrant on an ordinary table joined to two protected tables. With all
+grants it returned the expected values on each side of the split and
+no rows for an absent key. With a missing grant the absent key still
+required authorization.
 
 ### Three-shard volume recovery and migration receipts
 
