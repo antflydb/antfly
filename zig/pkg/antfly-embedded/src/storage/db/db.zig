@@ -102909,6 +102909,109 @@ test "db dense index stores stable vector ids with ordinal filter mappings" {
     try std.testing.expectEqual(@as(u32, 1), dense_after_reassign.profile.raw_hit_count);
 }
 
+test "statement repair negative algebraic exclusions preserve source scope on key-list and pinned vector paths" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("statement-negative-scope");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{
+        .table_storage = .{ .dense_embeddings = .vector_store },
+        .ttl_cleanup = .{ .enabled = false },
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .start_independent_maintenance = false,
+    });
+    defer db.close();
+    try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json =
+        \\{"field":"embedding","dims":2,"metric":"cosine","external":true}
+    });
+    try db.addIndex(.{ .name = "alg", .kind = .algebraic, .config_json =
+        \\{"version":1,"table":"docs","group_fields":[{"name":"source","path":"source","type":"string"}],
+        \\ "materializations":[{"name":"counts","op":"count","group_by":["source"]}]}
+    });
+    // Both the excluded row and the other source outrank the authorized hit.
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value =
+        \\{"source":"allowed","_embeddings":{"vec":[1,0]}}
+        },
+        .{ .key = "b", .value =
+        \\{"source":"allowed","_embeddings":{"vec":[0.2,1]}}
+        },
+        .{ .key = "c", .value =
+        \\{"source":"other","_embeddings":{"vec":[0,1]}}
+        },
+    }, .sync_level = .full_index });
+    const revision = db.core.nextDerivedSequence();
+    const negative =
+        \\{"bool":{"must_not":[{"doc_id":["a","c"]}]}}
+    ;
+    const request: types.SearchRequest = .{
+        .index_name = "vec",
+        .read_mode = .published,
+        .include_stored = false,
+        .limit = 3,
+        .filter_doc_ids = &.{ "a", "b" },
+        .exclusion_query_json = negative,
+    };
+    // Pinned component admission cannot silently recover via a row scan.
+    {
+        lockApplyShared(&db);
+        defer db.core.unlockApplyShared();
+        var pinned = (try db.beginGuardedComponentRead(a, request, false)) orelse return error.MissingDenseQueryBundle;
+        defer pinned.deinit();
+        try std.testing.expectEqual(revision, pinned.snapshot.ann.sourceSequence());
+        try std.testing.expect(pinned.scope.key_filter == null);
+        try std.testing.expectEqual(0, pinned.scope.req.exclusion_query_json.len);
+        const membership = pinned.scope.resolved_doc_filter orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(?usize, 1), membership.include.estimatedCardinality());
+        try std.testing.expect(membership.include.containsOrdinal(1));
+        try std.testing.expect(!membership.exclude.containsOrdinal(1));
+    }
+    const dense: types.DenseKnnQuery = .{ .vector = &.{ 0, 1 }, .k = 3 };
+    var output = (try db.trySnapshotDenseSearch(a, request, dense, false)) orelse return error.MissingDenseQueryBundle;
+    defer output.result.deinit();
+    try std.testing.expectEqual(revision, output.result.read_revision.?);
+    try std.testing.expectEqual(1, output.result.hits.len);
+    try std.testing.expectEqualStrings("a", output.result.hits[0].id);
+
+    // An unmapped candidate forces keys, which cannot intersect the prior
+    // ordinal scope until subtraction removes that candidate. c still has a
+    // real posting, so only reapplying the source scope can remove it.
+    var source = try db.resolvedDocFilterForIdsAlloc(true, request.filter_doc_ids, &.{}, null);
+    defer source.deinit(a);
+    var fallback = request;
+    fallback.require_algebraic_filter_resolution = true;
+    fallback.resolved_doc_filter = &source;
+    fallback.filter_doc_ids = &.{ "a", "b", "c", "unmapped" };
+    for ([_]bool{ false, true }) |deny_a| {
+        fallback.exclude_doc_ids = if (deny_a) &.{"a"} else &.{};
+        var lowered = try db.searchRequestWithAlgebraicDocFilterAlloc(fallback);
+        defer lowered.deinit();
+        try std.testing.expect(lowered.key_filter != null);
+        try std.testing.expectEqual(0, lowered.req.exclusion_query_json.len);
+        const membership = lowered.resolved_doc_filter orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(?usize, 1), membership.include.estimatedCardinality());
+        try std.testing.expect(membership.include.containsOrdinal(1));
+        try std.testing.expectEqual(deny_a, membership.exclude.containsOrdinal(1));
+    }
+
+    // The known prefix of an unsupported exclusion grants no authority.
+    var unsupported = request;
+    unsupported.exclusion_query_json =
+        \\{"bool":{"must_not":[{"doc_id":["a"]},{"unknown":{}}]}}
+    ;
+    {
+        lockApplyShared(&db);
+        defer db.core.unlockApplyShared();
+        if (try db.beginGuardedComponentRead(a, unsupported, false)) |read| {
+            var unexpected = read;
+            defer unexpected.deinit();
+            return error.TestUnexpectedResult;
+        }
+    }
+    fallback.exclusion_query_json = unsupported.exclusion_query_json;
+    try std.testing.expectError(error.UnsupportedQueryRequest, db.searchRequestWithAlgebraicDocFilterAlloc(fallback));
+}
+
 test "db resolved doc filter normalizes doc keys before composing native ids" {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");

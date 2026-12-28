@@ -270,6 +270,7 @@ for required in \
     "io threaded visibility waits roll back a pause after cleanup retries are exhausted" \
     "lsm writer mutations avoid backend acquisition without a cursor snapshot" \
     "lsm remaining wins writer cursors pin base and promoted overlay roots" \
+    "statement repair negative algebraic exclusions preserve source scope on key-list and pinned vector paths" \
     "statement repair rebuilds algebraic facts and ordinals at the pinned cut before replay" \
     "algebraic storage accounting reuses transaction reads for updates" \
     "execution separates queue and disjoint page costs across repair yields" \
