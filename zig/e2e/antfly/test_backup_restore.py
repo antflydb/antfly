@@ -20409,6 +20409,7 @@ def test_released_plaintext_raft_rolling_upgrade(
             storage_mode,
             roll_order,
             shard_count,
+            through_restarted_voter=os.getenv("ANTFLY_QUALIFY_MIXED_FORWARDING") == "1",
         ) as (cluster, _, _):
             cluster.assert_processes_alive()
 
@@ -20471,6 +20472,7 @@ def test_released_plaintext_raft_verifier_upgrade(
             storage_mode,
             order,
             1,
+            through_restarted_voter=True,
             observe_release=observe_release,
         ) as (cluster, retained, rejected):
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
@@ -20534,6 +20536,7 @@ def _rolled_plaintext_raft(
     roll_order,
     shard_count,
     *,
+    through_restarted_voter,
     observe_release=None,
 ):
     """Keep the verified plaintext source alive for an optional encrypted transfer."""
@@ -20577,8 +20580,17 @@ def _rolled_plaintext_raft(
             # Keep one untouched row per shard alongside the overwritten row.
             before = rows("before", "unchanged")
             _seed_cluster_docs_when_writable(cluster, session, table, before)
-            primaries = list(cluster.root.rglob("table-db"))
-            assert len(primaries) == 3 * shard_count
+            # A quorum can acknowledge the seed before the third replica
+            # even creates its table-db. Prove the released binary applied
+            # every row locally before inspecting roots or rolling a voter.
+            _assert_group_local_rows(cluster, original, before)
+            primaries = {
+                cluster._data_volume(node)
+                / f"data-{node}-replicas/group-{gid}/table-db"
+                for node in cluster.data_node_ids
+                for gid in original[1]
+            }
+            assert set(cluster.root.rglob("table-db")) == primaries
             assert not any((path / "directory.key").exists() for path in primaries)
             if observe_release is not None:
                 observe_release(cluster)
@@ -20642,13 +20654,10 @@ def _rolled_plaintext_raft(
                             consistency="read_index",
                         )
                     active = cluster.wait_for_group_leader(group)["leader_store_id"]
-                    # Separate replication compatibility from forwarding a
-                    # new request envelope to a released leader.
+                    # Writing only through the incumbent can hide a newer
+                    # gateway sending an unreadable batch to a released leader.
                     target = cluster.data_node_ids.index(int(active))
-                    if (
-                        not metadata
-                        and os.getenv("ANTFLY_QUALIFY_MIXED_FORWARDING") == "1"
-                    ):
+                    if not metadata and through_restarted_voter:
                         target = index
                     if metadata:
                         upgraded_metadata.add(index)
@@ -20777,7 +20786,6 @@ def test_released_plaintext_raft_rolling_encrypted_transfer(
     released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
     current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     assert not os.path.samefile(released, current)
-    monkeypatch.setenv("ANTFLY_QUALIFY_MIXED_FORWARDING", "1")
     with encrypted_disk("rolled-to-keyed") as (work, volume_offline):
         _cross_backend_table_recovery(
             work,
@@ -21403,6 +21411,7 @@ def _cross_backend_table_recovery(
                         storage_mode,
                         roll_order,
                         shard_count,
+                        through_restarted_voter=True,
                     )
                 )
             else:

@@ -15954,10 +15954,13 @@ the roll it kills all six processes together, restarts the cluster from
 the same roots and repeats the row and relational index checks.
 
 The rolling test exercises metadata-first, data-first, data node order
-and data leader first. Set `ANTFLY_QUALIFY_MIXED_FORWARDING=1` to send
-each data-step batch through the restarted voter instead of the reported
-leader. A read-index check establishes read availability only. Stop the
-roll on a failed write. Reconcile an uncertain outcome before proceeding.
+and data leader first. Set `ANTFLY_QUALIFY_MIXED_FORWARDING=1` in the
+standalone rolling test to send each data-step batch through the restarted
+voter. The digest-pinned verifier upgrade and rolling encrypted transfer
+always exercise that route. The fixture checks both seed rows on every
+released replica before inspecting plaintext roots or restarting a voter.
+A read-index check establishes read availability only. Stop the roll on
+a failed write. Reconcile an uncertain outcome before proceeding.
 
 During an upgrade, a lookup can lack the incoming foreign key stamp.
 The trigger coordinator can skip row preparation only after a complete
@@ -15966,10 +15969,14 @@ and there is no trigger or graph work. Typed preimage checks remain
 mandatory when needed.
 
 For fresh, single-shard ordinary Raft inserts and deletes, a stable
-voter set containing a released protocol-31 peer can use the historical
-unlabelled row envelope. All peers must report either 31 or support
-the current row producer format. Missing routes, failed probes and
-joint membership do not authorize compatibility. This selection occurs
+voter set containing a released protocol-31 or protocol-34 peer can use
+the historical unlabelled row envelope. Every peer must report one of
+those two versions or support the current row producer format. The
+lowest released version bounds pending, active and durable protocol
+barriers. Releases through v0.3.12 assigned numbers 31 through 34 to
+other operations. History and completion controls require at least 35.
+Missing routes, failed probes and joint membership do not authorize
+compatibility. This selection occurs
 before proposal and retains the catalog route fence. A storage root
 that requires producer identity rejects unlabelled writes. The selection
 does not cover transactions, CDC, typed JSON nulls, explicit seeds,

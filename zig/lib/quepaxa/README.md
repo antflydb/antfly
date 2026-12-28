@@ -1806,6 +1806,34 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 28 mixed-version writes and replica readiness
+
+The [rolling Raft upgrade](../../e2e/antfly/test_backup_restore.py)
+from v0.3.12 failed in all 16 cases when a restarted voter had to forward
+ordinary writes to released peers. The [protocol check](../../pkg/antfly/src/common/data_raft_protocol.zig)
+now recognizes both released decoder ceilings, 31 and 34. Old activation
+barriers cannot enable the new history or completion controls. All 16
+cases passed on stripped Debug CLI `4135d63ff657` on macOS arm64 with
+restarted-voter ingress, one or three shards, document or relational
+storage and four restart orders. Each roll ended with a cold restart.
+The same 16 cases passed from v0.3.9 after the fixture began checking
+both seed rows on every voter before inspecting the replica directories.
+The v0.3.12 verifier upgrade also passed four Raft rolls with the stronger
+check, plus the standalone standby upgrade.
+
+A cold read quorum can form before every voter answers a decoder probe.
+The [QuePaxa table host](../../pkg/antfly/src/data/quepaxa_table.zig)
+rechecks transient failures before the first backup freeze and during
+restore. A single probe round still needs every voter, and an incompatible
+decoder stops admission immediately. The seven backup checks included
+cleanup when a voter stayed offline.
+
+PageRank scores are local to each replica. The [rename test](../../e2e/antfly/test_system_catalog.py)
+now waits for a strong query on each voter to return the expected scores
+before pausing computation. It checks the pause and both table identities
+after two cold majority restarts. It passed with Raft, QuePaxa and
+standalone storage.
+
 ### December 28 interrupted writes and cold recovery
 
 The [hosted register histories](../../bench/consensus/README.md#public-register-history-across-a-consensus-partition)
