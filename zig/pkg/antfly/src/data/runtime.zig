@@ -35569,7 +35569,9 @@ pub const DataServer = struct {
                 bounded.admission_deadline_ns = @min(source.routeFenceDeadline(fence) orelse std.math.maxInt(u64), budget.deadline_ns.?);
                 bounded.admission_deadline_io = budget.io;
                 if (bounded.statement_timeline != null) {
-                    if (bounded.route.group_id != group_id or incoming_req.transaction == null or route.write_identity != null) return error.InvalidBatchRequest;
+                    if (bounded.route.group_id != group_id or route.write_identity != null) return error.InvalidBatchRequest;
+                    if (incoming_req.transaction == null)
+                        try @import("statement_entry.zig").validateBackup(incoming_req, &bounded);
                     return @import("statement_recovery.zig").mountedDelivery(self.submitMountedStatementBatch(mounted, alloc, bounded, table_name, incoming_req, budget.cancellation, null, .ordinary));
                 }
                 return mounted.batcher().batchGroupRoutedWithCancellation(alloc, bounded, table_name, incoming_req, budget.cancellation);

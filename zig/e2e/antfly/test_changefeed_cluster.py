@@ -61,7 +61,7 @@ def _restart_data_voters(cluster):
         cluster.restart_crashed_node(metadata=False, index=index)
 
 
-@backups.both_replication_backends
+@backups._replication_backends(enroll_store_roots=True)
 def test_changefeed_starts_on_published_restore(
     distributed_feed_principal, three_by_three_backup_cluster
 ):
@@ -106,7 +106,7 @@ def test_changefeed_starts_on_published_restore(
             assert _published_feed_roster(client, base, table) == groups
 
 
-@backups.both_replication_backends
+@backups._replication_backends(enroll_store_roots=True)
 def test_distributed_changefeed_replays_snapshot_after_cold_voters(
     distributed_feed_principal, three_by_three_backup_cluster
 ):
@@ -796,7 +796,7 @@ def test_initial_fk_child_changefeed_streams_cascade(
         _changefeed_call(reader, "DELETE", url)
 
 
-@backups.both_replication_backends
+@backups._replication_backends(enroll_store_roots=True)
 def test_changefeed_continues_after_manual_shard_split(
     distributed_feed_principal, three_by_three_backup_cluster
 ):

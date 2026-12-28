@@ -822,6 +822,19 @@ pub fn applySeal(a: std.mem.Allocator, db: anytype, fence: *const Fence, receipt
     }, cmd.predecessor.term, cmd.action, cmd.seal);
 }
 
+/// Only an isolated backup command can take the non-row path without a
+/// transaction. Bind it to the same physical owner before proposal and at
+/// ordered replay, even when it crossed a mounted routing boundary.
+pub fn validateBackup(req: Request, route: *const Fence) !void {
+    if (req.sync_level != .write) return error.InvalidBatchRequest;
+    try BackupControl.topology.validateBackupControlBatch(req);
+    const backup = req.relational_topology.?.fence;
+    const ns = route.route.identity_namespace;
+    if (backup.owner_group_id != route.route.group_id or
+        !backup.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }))
+        return error.InvalidTimelineOwner;
+}
+
 // A backup changes the topology fence and the ordered receipt, never
 // document visibility. Keep it out of the row projector and changefeed.
 const BackupControl = struct {
@@ -831,11 +844,7 @@ const BackupControl = struct {
 
     fn request(self: @This(), route: *const Fence) !Request {
         const req = Request{ .relational_topology = .{ .fence = self.fence, .action = self.action } };
-        try topology.validateBackupControlBatch(req);
-        const ns = route.route.identity_namespace;
-        if (self.fence.owner_group_id != route.route.group_id or
-            !self.fence.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }))
-            return error.InvalidTimelineOwner;
+        try validateBackup(req, route);
         return req;
     }
 
@@ -1443,7 +1452,7 @@ pub fn transactionId(req: Request) !?[16]u8 {
 
 pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, probe: visibility.TimelineProbe, now: admission.Admission, last_index: u64, clock: visibility.RowClock, rows: Request, readback: ?ParticipantProbe, plan: ?*const DecisionPlan) ![]u8 {
     if (rows.relational_topology) |control| {
-        try BackupControl.topology.validateBackupControlBatch(rows);
+        try validateBackup(rows, target.fence);
         try admitMutation(target, before, probe, now, last_index, clock);
         return (BackupControl{ .fence = control.fence, .action = control.action }).encode(a, target);
     }
@@ -2033,6 +2042,15 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         const control = try Stamp.decode(&recovered.stamp, &fence);
         const decoded = try BackupControl.parse(a, &fence, control.backup, recovered.backup_body.?);
         try std.testing.expectEqual(action, decoded.relational_topology.?.action);
+        var mixed = decoded;
+        mixed.sync_level = .full_index;
+        try std.testing.expectError(error.InvalidBatchRequest, validateBackup(mixed, &fence));
+        mixed = decoded;
+        mixed.activate_range_tracking = true;
+        try std.testing.expectError(error.InvalidBatchRequest, validateBackup(mixed, &fence));
+        mixed = decoded;
+        mixed.relational_topology.?.fence.role = .rewrite_source;
+        try std.testing.expectError(error.InvalidBatchRequest, validateBackup(mixed, &fence));
         try std.testing.expectError(error.InvalidTimelineRecord, BackupControl.parse(a, &fence, control.backup, "{}"));
         backup.fence.owner_group_id = 7;
         backup.fence.peer_group_id = 7;

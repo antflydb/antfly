@@ -2382,7 +2382,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const probe = current.observed.progress;
             if (action == .mutation) {
                 const rows = action.mutation.rows;
-                if (rows.transaction != null) try self.validateTransaction(rows, read.fence, if (action.mutation.decision) |plan| plan.purge != null else false) else try requireRows(rows);
+                if (rows.relational_topology != null) {
+                    if (self.binding.native_first or action.mutation.request_id != null or action.mutation.decision != null or read.participant != null)
+                        return error.UnsupportedTableCommand;
+                    try commands.validateBackup(rows, &read.fence);
+                } else if (rows.transaction != null) {
+                    try self.validateTransaction(rows, read.fence, if (action.mutation.decision) |plan| plan.purge != null else false);
+                } else try requireRows(rows);
                 if (try runtime.DataServer.requiredSharedBatchProtocolVersion(alloc, rows) > active) return error.UnsupportedRaftBatchProtocolVersion;
             }
             const identity: ?RequestIdentity = if (action == .mutation and action.mutation.request_id != null) blk: {
