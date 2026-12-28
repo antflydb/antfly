@@ -111,6 +111,38 @@ suite membership.
 
 ## Follow-up evidence
 
+### Merge and benchmark checks on macOS arm64
+
+Merge `81167b2d4d` includes `dc690a91c2` from main. The cache
+permission test used to make the entire cache inaccessible on Python
+3.12, before the collector reached the intended file. At `fe76179250`
+the test denies access to that one consumer and checks that the
+collector attempted the read. All 39 cache and launcher unit tests
+passed on Python 3.12.11 and 3.15.2. These tests use simulated builds.
+
+At `bf68238a6e`, [directory comparisons](../../scripts/bench/directory_primary_encryption.py)
+pin the CLI and SDK across separate processes. Both timed dense passes
+request full effort and require exact self hits. Default-effort recall
+is measured separately. On the 65-row, 128-dimensional Debug fixture,
+the plain directory, managed directory and successor after rewrap
+each returned all eight default self hits. Text, sparse and both graph
+directions also passed. These are correctness checks.
+
+The [benchmark suite](../../scripts/bench/) passed 932 tests and
+285 subtests in 270 seconds with CLI `50a1b7ccd337` and SDK
+`56a54f87d386`. This included the native lifecycle check and all
+three [encrypted-volume tests](../../scripts/bench/test_embedded_volume_recovery.py).
+The separate process and volume checks used local APFS.
+
+### QuePaxa grant matrix before manifest changes
+
+CLI `112e68edabfa` passed the 47 distinct cases then selected by
+`encrypted-quepaxa-derived-grants` in 2,111 seconds. This run used
+macOS arm64 and stripped Debug. It predates the additional tenant
+move and manifest-list assertions. The architecture and CI suite
+also passed all 484 Python tests on Python 3.12.11 before the
+manifest-list controls and the cache merge.
+
 ### Authorization when a row moves during a read
 
 At `055ad321d1`, [artifact reads](../../zig/pkg/antfly/src/api/http_server.zig)
