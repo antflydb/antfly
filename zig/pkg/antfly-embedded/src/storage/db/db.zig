@@ -82841,7 +82841,15 @@ test "db dense default dynamic 0.2 percent numeric filter exact scores bounded c
     const path = path_tmp.path().ptr;
     defer cleanupTempDir(path);
 
-    var db = try DB.open(alloc, std.mem.span(path), .{});
+    // The profile reports the snapshot route when capture succeeds.
+    // Pin the live planner for its cold and measured route assertions, then
+    // repeat the selective query through the default scoped snapshot path.
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
+    resources.dense_query_snapshot = false;
+    resources.dense_scoped_query_snapshot = false;
+    resources.dense_query_snapshot_native_only = false;
+    var db = try DB.open(alloc, std.mem.span(path), .{ .resource_manager = &resources });
     defer db.close();
 
     const default_schema_json =
@@ -82912,6 +82920,7 @@ test "db dense default dynamic 0.2 percent numeric filter exact scores bounded c
         expected_scored: usize = eligible_count,
         expected_route: []const u8 = "exact_native_filter",
         expected_route_reason: []const u8 = "",
+        scoped_snapshot: bool = false,
     }{
         .{ .filter_query_json = "{\"numeric_range\":{\"field\":\"id\",\"min\":9980,\"inclusive_min\":true}}" },
         .{ .filter_query_json = "{\"term\":{\"bucket\":\"selected\"}}" },
@@ -82957,8 +82966,14 @@ test "db dense default dynamic 0.2 percent numeric filter exact scores bounded c
             .exclusion_query_json = "{\"numeric_range\":{\"field\":\"id\",\"max\":9979,\"inclusive_max\":true}}",
             .expected_candidates = 4000,
         },
+        .{
+            .filter_query_json = "{\"numeric_range\":{\"field\":\"id\",\"min\":9980,\"inclusive_min\":true}}",
+            .scoped_snapshot = true,
+            .expected_route = "hbc_snapshot",
+        },
     };
     for (cases, 0..) |case, case_index| {
+        resources.dense_scoped_query_snapshot = case.scoped_snapshot;
         var profiled = try db.searchDenseProfiled(alloc, .{
             .index_name = "dv_v1",
             .primary_text_index_name = "ft_v1",
@@ -99894,6 +99909,15 @@ test "db document extraction chunks units through source artifact enrichment" {
     defer orphaned_sparse.deinit();
     try std.testing.expectEqual(@as(usize, 0), orphaned_sparse.hits.len);
 
+    // The raw deletes above simulate orphaned hits and bypass the managed
+    // counters. Restore those records before checking normal source removal
+    // so the delete can account for the actual embedding dimensions.
+    try db.core.store.putBatch(&.{
+        .{ .key = chunk_key, .value = updated_chunk_payload },
+        .{ .key = dense_artifact_key, .value = refreshed_dense_artifact_payload },
+        .{ .key = sparse_artifact_key, .value = refreshed_sparse_artifact_payload },
+    }, &.{});
+
     try db.batch(.{
         .writes = &.{.{
             .key = "doc:a",
@@ -99906,6 +99930,7 @@ test "db document extraction chunks units through source artifact enrichment" {
     try std.testing.expectError(error.NotFound, db.core.store.get(alloc, dense_artifact_key));
     try std.testing.expectError(error.NotFound, db.core.store.get(alloc, sparse_artifact_key));
     try std.testing.expectEqual(@as(u64, 0), db.core.index_manager.denseIndex("document_vectors").?.index.metadata.active_count);
+    try std.testing.expectEqual(@as(?u64, 0), try DB.loadDenseArtifactTargetCounter(alloc, db.core.store, "document_vectors"));
 }
 
 test "db sync_level enrichments precompute for document-mode writes does not hold the apply lock" {
