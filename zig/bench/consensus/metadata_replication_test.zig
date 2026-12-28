@@ -1612,7 +1612,7 @@ const CatalogProbe = struct {
         return self.inner.execute(alloc, req);
     }
 
-    fn decoder(voter: *fixture.Group, value: u16) void {
+    fn decoder(voter: anytype, value: u16) void {
         voter.mutex.lockUncancelable(voter.io);
         defer voter.mutex.unlock(voter.io);
         voter.config.decoder_version = value;
@@ -4500,11 +4500,22 @@ test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
     try hosts[0].?.activate();
     const source = &hosts[0].?.voter.catalog;
     const token = try source.claimWork(0);
-    const receipt = try source.publishWork(token, 1, .{ .apply_table_topology = .{ .create = .{
+    // The object table has no owner installation. Its admission must stay
+    // stable while the hosted document table waits for its first timeline.
+    try source.applyObservedWork(token, null, .{ .apply_table_topology = .{ .create = .{
         .expected_transition_generation = 0,
-        .table = .{ .table_id = 7, .name = "hosted", .min_ranges = 1 },
-        .ranges = &.{.{ .group_id = 301, .range_id = 301, .table_id = 7, .start_key = "" }},
+        .table = .{ .table_id = 8, .name = "hosted-object", .storage = .{ .engine = .object }, .min_ranges = 0, .desired_replica_count = 0 },
+        .ranges = &.{},
     } } });
+    const create: antfly.metadata.TransitionCommand = .{ .apply_table_topology = .{ .create = .{
+        .expected_transition_generation = 0,
+        .table = .{ .table_id = 7, .name = "hosted", .min_ranges = 1, .requires_statement_timeline = true },
+        .ranges = &.{.{ .group_id = 301, .range_id = 301, .table_id = 7, .start_key = "" }},
+    } } };
+    // The first proposal enrolls all three voters and advances the prefix.
+    // Repeat the ownership check before committing the actual CREATE.
+    try std.testing.expectError(error.PrefixChanged, source.publishWork(token, 1, create));
+    const receipt = try source.publishWork(token, 1, create);
     hosts[0].?.deinit();
     hosts[0] = null;
 
@@ -4540,7 +4551,14 @@ test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
     var cursor = try client.fetchRoutingToken(uri, null);
     defer cursor.deinit();
     try std.testing.expectEqualDeep(route.value.change_token, cursor.value);
-    var admission = try client.fetchDecisionAdmission(uri, .{ .table_id = 7, .table_name = "hosted" }, null);
+    try std.testing.expect(route.value.tables[0].awaitingStatementTimeline());
+    var pending = try client.fetchDecisionAdmission(uri, .{ .table_id = 7, .table_name = "hosted" }, null);
+    defer pending.deinit();
+    try std.testing.expect(!pending.value.stable);
+    try std.testing.expectEqual(cursor.value.revision, pending.value.catalog_revision);
+    const control = (try survivor.store.getTable(tmp, catalog_group, 8)) orelse return error.MissingTable;
+    try std.testing.expectEqual(.object, control.storage.engine);
+    var admission = try client.fetchDecisionAdmission(uri, .{ .table_id = control.table_id, .table_name = control.name }, null);
     defer admission.deinit();
     try std.testing.expect(admission.value.stable);
     try std.testing.expectEqual(cursor.value.revision, admission.value.catalog_revision);
@@ -4579,6 +4597,7 @@ test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
     var first = try client.fetchLinearizableTableRoutingSnapshot(uri, name, null);
     defer first.deinit();
     try std.testing.expectEqual(1, first.value.tables.len);
+    try std.testing.expect(first.value.tables[0].awaitingStatementTimeline());
     try std.testing.expectEqual(2, first.value.ranges.len);
     // Remove a derived row while leaving its version marker and authoritative
     // record intact. The HTTP mutation must repair the index before admission.
@@ -4601,6 +4620,8 @@ test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
     try client.createTable(uri, name, definition);
     var recreated = try client.fetchLinearizableTableRoutingSnapshot(uri, name, null);
     defer recreated.deinit();
+    try std.testing.expectEqual(1, recreated.value.tables.len);
+    try std.testing.expect(recreated.value.tables[0].awaitingStatementTimeline());
     try std.testing.expectEqual(2, recreated.value.ranges.len);
     for (first.value.ranges) |prior| for (recreated.value.ranges) |current| {
         try std.testing.expect(prior.group_id != current.group_id);
@@ -4692,10 +4713,6 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         locks[i] = try runtime.lockMetadataRoot(a, io, roots[i], .quepaxa);
         try std.testing.expectError(error.MetadataRootAlreadyOpen, runtime.lockMetadataRoot(a, io, roots[i], .raft));
         hosts[i] = try Server.Host.open(a, if (i == 0) injected else io, profile, peer.node_id, &peers, roots[i], key, null);
-        // This voter rejoins below the restore floor later in the rolling
-        // history. Advertise that capability before the enrollment probe too.
-        if (history == .rolling_upgrade and i == 0)
-            hosts[i].?.voter.catalog.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_activation_decoder_version - 1;
         const local: Server.Address = .{ .host = "127.0.0.1", .port = 0 };
         servers[i] = try Server.start(a, io, hosts[i].?, local, local, credentials, .control_only);
     }
@@ -4776,6 +4793,21 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     var absent = try client.fetchLinearizableTableRoutingSnapshot(leader_uri, "signed", null);
     defer absent.deinit();
     try std.testing.expectEqual(0, absent.value.tables.len);
+    const wire = antfly.metadata.topology_protocol;
+    const enrollment_floor = if (history == .rolling_upgrade) wire.privacy_version else wire.split_vector_bootstrap_version;
+    if (history != .selector_failure) {
+        phase.* = "store decoder enrollment";
+        // Negotiate the store floor before the first document CREATE.
+        // Statement enrollment independently requires every current voter.
+        const voter = hosts[0].?.voter.catalog.peer;
+        const current = voter.config.decoder_version;
+        if (history == .rolling_upgrade) CatalogProbe.decoder(voter, antfly.metadata.quepaxa_catalog.restore_activation_decoder_version - 1);
+        defer if (history == .rolling_upgrade) CatalogProbe.decoder(voter, current);
+        try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(leader_uri));
+        try std.testing.expect(try client.storeRootSigningReadiness(leader_uri));
+        try std.testing.expect(try client.schemaReaderReadiness(leader_uri));
+    }
+    phase.* = "signed document CREATE";
     try client.createTable(leader_uri, "signed", "{}");
     phase.* = "selector staging";
     if (history == .selector_failure) {
@@ -4809,11 +4841,6 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         try std.testing.expectEqual(1, route.value.tables.len);
         return;
     }
-    const wire = antfly.metadata.topology_protocol;
-    const enrollment_floor = if (history == .rolling_upgrade) wire.privacy_version else wire.split_vector_bootstrap_version;
-    try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(leader_uri));
-    try std.testing.expect(try client.storeRootSigningReadiness(leader_uri));
-    try std.testing.expect(try client.schemaReaderReadiness(leader_uri));
     phase.* = "enrichment";
     try client.putArtifactEnrichment(leader_uri, "signed", "turns",
         \\{"name":"turns","kind":"group","source":{"group_by":"thread","order_by":"ordinal","segment_by":"turn","field":"text","max_bytes":8192,"max_members":16}}
@@ -5186,6 +5213,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     var projected = try client.fetchLinearizableTableRoutingSnapshot(follower_uri, "signed", null);
     defer projected.deinit();
     try std.testing.expectEqual(1, projected.value.tables.len);
+    try std.testing.expect(projected.value.tables[0].awaitingStatementTimeline());
     var admin = try client.fetchPagedSnapshot(follower_uri, true, false, null);
     defer admin.deinit();
     try std.testing.expectEqual(1, admin.value.tables.len);
@@ -5235,7 +5263,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try std.testing.expectEqual(4, refreshed.group_statuses[0].raft_term);
     phase.* = "surviving roster registration proof";
     const readiness_cut = try hosts[1].?.voter.catalog.readCut();
-    // The old decoder voter is offline. Its durable approval for privacy
+    // The voter that limited store enrollment is offline. Its approval for privacy
     // survives, but the majority cannot approve a higher enrollment.
     for (0..2) |_| {
         try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(follower_uri));
@@ -5863,7 +5891,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
             .cohort_digest = @as([32]u8, @splat(9)),
             .targets = .{.{
                 .source_table_id = @as(u64, 1),
-                .table = antfly.metadata.TableRecord{ .table_id = 701, .name = "restore_authority_fixture", .schema_json = "{}", .desired_replica_count = 3 },
+                .table = antfly.metadata.TableRecord{ .table_id = 701, .name = "restore_authority_fixture", .schema_json = "{}", .desired_replica_count = 3, .requires_statement_timeline = true },
                 .ranges = &[_]antfly.metadata.RangeRecord{.{
                     .table_id = 701,
                     .group_id = restore_group,
@@ -5905,11 +5933,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     hosts[0] = try Server.Host.open(a, io, recovery_profile, peers[0].node_id, &peers, roots[0], key, null);
     const recovered_voter = &hosts[0].?.voter.catalog;
     const restore_decoder = antfly.metadata.quepaxa_catalog.restore_activation_decoder_version;
-    {
-        recovered_voter.peer.mutex.lockUncancelable(io);
-        defer recovered_voter.peer.mutex.unlock(io);
-        recovered_voter.peer.config.decoder_version = restore_decoder - 1;
-    }
+    CatalogProbe.decoder(recovered_voter.peer, restore_decoder - 1);
     const local: Server.Address = .{ .host = "127.0.0.1", .port = 0 };
     servers[0] = try Server.start(a, io, hosts[0].?, local, local, credentials, .control_only);
     for (hosts) |host| {
@@ -5920,13 +5944,10 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, client.forwardSystemCatalog(follower_uri, reserve_restore, forwarding, true));
     try std.testing.expectEqualDeep(prior_floor, try survivor.store.topologyActivation(group));
     try std.testing.expect((try survivor.store.loadRestoreStagingProgress(tmp, group, restore_id)) == null);
-    {
-        recovered_voter.peer.mutex.lockUncancelable(io);
-        defer recovered_voter.peer.mutex.unlock(io);
-        recovered_voter.peer.config.decoder_version = restore_decoder;
-    }
+    CatalogProbe.decoder(recovered_voter.peer, restore_decoder);
     const original_restore_owner = try survivor.claimWork(scope_owner.generation);
     const restore_peer = &hosts[2].?.voter.catalog;
+    const current_decoder = restore_peer.peer.config.decoder_version;
     const restore_owner = try restore_peer.claimWork(original_restore_owner.generation);
     var owned_reservation: CatalogCall = .{ .restore_worker_apply = .{
         .owner = original_restore_owner,
@@ -5989,11 +6010,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try std.testing.expectEqual(null, try restore_peer.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = restore_owner }));
     _ = try survivor.readCut();
     try std.testing.expect((try survivor.store.quepaxaPlacementGenesis(tmp, group, restore_group)) == null);
-    {
-        recovered_voter.peer.mutex.lockUncancelable(io);
-        defer recovered_voter.peer.mutex.unlock(io);
-        recovered_voter.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_placement_decoder_version;
-    }
+    CatalogProbe.decoder(recovered_voter.peer, antfly.metadata.quepaxa_catalog.restore_placement_decoder_version);
     phase.* = "restore placement reservation fence";
     var retained_restore = (try survivor.store.loadRestoreStaging(tmp, group, restore_id)) orelse return error.RestoreAuthorityFixtureNotAdmitted;
     defer retained_restore.deinit();
@@ -6023,36 +6040,20 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try survivor.ensureRestorePlacementReady();
     servers[0].?.deinit(shutdown.afterMilliseconds(5000));
     servers[0] = null;
-    {
-        restore_peer.peer.mutex.lockUncancelable(io);
-        defer restore_peer.peer.mutex.unlock(io);
-        restore_peer.peer.config.decoder_version = restore_decoder;
-    }
+    CatalogProbe.decoder(restore_peer.peer, restore_decoder);
     try std.testing.expectError(error.ApplicationDecoderUnavailable, survivor.ensureRestorePlacementReady());
     phase.* = "restore placement surviving quorum";
-    {
-        restore_peer.peer.mutex.lockUncancelable(io);
-        defer restore_peer.peer.mutex.unlock(io);
-        restore_peer.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_placement_decoder_version;
-    }
+    CatalogProbe.decoder(restore_peer.peer, antfly.metadata.quepaxa_catalog.restore_placement_decoder_version);
     try survivor.ensureRestorePlacementReady();
     // The two surviving voters can now decode cancellation too. This is
     // insufficient to enroll it. Previously enrolled placement must remain
     // available without writing a new capability on just these two votes.
     phase.* = "restore placement without cancellation enrollment";
     const before_optional = try survivor.readCut();
-    {
-        restore_peer.peer.mutex.lockUncancelable(io);
-        defer restore_peer.peer.mutex.unlock(io);
-        restore_peer.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_cancel_placement_decoder_version;
-    }
+    CatalogProbe.decoder(restore_peer.peer, antfly.metadata.quepaxa_catalog.restore_cancel_placement_decoder_version);
     try survivor.ensureRestorePlacementReady();
     try std.testing.expectEqualDeep(before_optional, try survivor.readCut());
-    {
-        restore_peer.peer.mutex.lockUncancelable(io);
-        defer restore_peer.peer.mutex.unlock(io);
-        restore_peer.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_placement_decoder_version;
-    }
+    CatalogProbe.decoder(restore_peer.peer, antfly.metadata.quepaxa_catalog.restore_placement_decoder_version);
     phase.* = "restore placement reconciliation";
     for (0..8) |_| {
         _ = try restore_peer.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = restore_owner });
@@ -6088,6 +6089,9 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try std.testing.expect(!restored_scope.published);
     try std.testing.expect(admitted_owner.genesis.matchesPlacement(admitted_owner.intent));
     phase.* = "restore placement retry";
+    // With voter zero offline both survivors must decode the reserved
+    // document timeline, including a retry of the same restore plan.
+    CatalogProbe.decoder(restore_peer.peer, current_decoder);
     const retried_restore = try client.forwardSystemCatalog(peer_uri, reserve_restore, forwarding, true);
     defer a.free(retried_restore);
     try std.testing.expectEqualStrings(admitted_restore, retried_restore);
@@ -6116,8 +6120,12 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     defer full_restore.deinit();
     try std.testing.expectEqualDeep(compact_restore.value.progress, full_restore.value.progress);
     try std.testing.expect(full_restore.value.receipt == null);
-    const restored_plan = try std.json.parseFromSliceLeaky(struct { plan: struct { id: [16]u8 } }, tmp, full_restore.value.job_json.?, .{ .ignore_unknown_fields = true });
+    const restored_plan = try std.json.parseFromSliceLeaky(struct {
+        plan: struct { id: [16]u8, targets: []const struct { table: struct { requires_statement_timeline: bool } } },
+    }, tmp, full_restore.value.job_json.?, .{ .ignore_unknown_fields = true });
     try std.testing.expectEqual(restore_id, restored_plan.plan.id);
+    try std.testing.expectEqual(1, restored_plan.plan.targets.len);
+    try std.testing.expect(restored_plan.plan.targets[0].table.requires_statement_timeline);
 
     phase.* = "restore provisioning snapshot";
     var assigned_projection = try client.fetchProvisioningSnapshot(peer_uri, restore_node, null);
@@ -6224,13 +6232,13 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     defer canceled_genesis.deinit();
     try std.testing.expectEqual(restore_id, canceled_genesis.value.restore_reservation.?.plan_id);
 
-    const source_table: antfly.metadata.TableRecord = .{ .table_id = 901, .name = "rewrite_donor_fixture", .schema_json = "{\"version\":1,\"storage_mode\":\"document\"}", .min_ranges = 1, .desired_replica_count = 3 };
+    const source_table: antfly.metadata.TableRecord = .{ .table_id = 901, .name = "rewrite_donor_fixture", .schema_json = "{\"version\":1,\"storage_mode\":\"document\"}", .min_ranges = 1, .desired_replica_count = 3, .requires_statement_timeline = true };
     const source_range: antfly.metadata.RangeRecord = .{ .group_id = 902, .table_id = source_table.table_id, .range_id = 902, .start_key = "" };
     var destination = source_table;
     destination.table_id = 903;
     const destination_range: antfly.metadata.RangeRecord = .{ .group_id = 904, .table_id = destination.table_id, .range_id = 904, .doc_identity_shard_id = 904, .doc_identity_range_id = 904, .start_key = "" };
     phase.* = "restore source table placement";
-    const source_create = try survivor.propose(1310, .{ .apply_table_topology = .{ .create = .{
+    const source_create = try survivor.proposeAfter(try survivor.readCut(), 1310, .{ .apply_table_topology = .{ .create = .{
         .expected_transition_generation = 0,
         .table = source_table,
         .ranges = &.{source_range},

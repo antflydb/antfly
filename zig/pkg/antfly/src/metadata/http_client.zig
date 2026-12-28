@@ -2673,6 +2673,14 @@ pub const MetadataHttpClient = struct {
             return error.MetadataMutationOutcomeUnknown;
         };
         errdefer response.deinit(self.alloc);
+        // As on the forwarded path, a protocol error is definitive only
+        // with a single proof that this mutation never entered consensus.
+        if (response.status == 426) {
+            const proof = (try uniqueMutationOutcome(response)) orelse return error.MetadataMutationOutcomeUnknown;
+            if (!std.mem.eql(u8, proof, routes.Routes.raft_mutation_outcome_not_proposed))
+                return error.MetadataMutationOutcomeUnknown;
+            return error.TableTopologyProtocolUpgradeRequired;
+        }
         if (isMetadataMutationNotAdmittedResponse(response)) return error.NotLeader;
         if (mutationWasNotApplied(response)) return error.MetadataMutationNotApplied;
         return response;
@@ -5087,6 +5095,7 @@ fn consumerTests() type {
                 status: u16,
                 protocol_marker: bool = false,
                 conflicting_marker: bool = false,
+                not_proposed: bool = false,
                 attempts: usize = 0,
 
                 fn executor(self: *@This()) http_common.RequestExecutor {
@@ -5099,6 +5108,9 @@ fn consumerTests() type {
                     if (self.conflicting_marker) return @import("../api/http_route_helpers.zig").textResponseWithHeaders(alloc, self.status, "", &.{
                         .{ .name = routes.Routes.raft_mutation_outcome_header, .value = routes.Routes.raft_mutation_outcome_not_proposed },
                         .{ .name = "x-antfly-raft-mutation-outcome", .value = routes.Routes.raft_mutation_outcome_unknown },
+                    });
+                    if (self.not_proposed) return @import("../api/http_route_helpers.zig").textResponseWithHeaders(alloc, self.status, "", &.{
+                        .{ .name = routes.Routes.raft_mutation_outcome_header, .value = routes.Routes.raft_mutation_outcome_not_proposed },
                     });
                     if (self.protocol_marker) {
                         const headers = try alloc.alloc(http_common.Header, 1);
@@ -5115,6 +5127,17 @@ fn consumerTests() type {
                 }
             };
 
+            for ([_]StatusExecutor{
+                .{ .status = 426, .not_proposed = true },
+                .{ .status = 426 },
+                .{ .status = 426, .protocol_marker = true },
+                .{ .status = 426, .conflicting_marker = true },
+            }) |fixture| {
+                var server = fixture;
+                var direct = MetadataHttpClient.init(std.testing.allocator, server.executor());
+                try std.testing.expectError(if (fixture.not_proposed) error.TableTopologyProtocolUpgradeRequired else error.MetadataMutationOutcomeUnknown, direct.createTable("http://127.0.0.1:9000", "docs", "{}"));
+                try std.testing.expectEqual(1, server.attempts);
+            }
             var server_error = StatusExecutor{ .status = 500, .protocol_marker = true };
             var create_client = MetadataHttpClient.init(std.testing.allocator, server_error.executor());
             try std.testing.expectError(
