@@ -1817,6 +1817,13 @@ fn nextContactToken(input: *[]const u8) ?[]const u8 {
     return s[0..end];
 }
 
+/// A partial sheet can have fewer labels than the minimum needed
+/// to trust a recovered grid. This lower threshold only selects the
+/// crop prompt. Never use it to accept or publish a reading.
+pub fn suggestsPhotoSheet(text: []const u8) bool {
+    return std.mem.indexOfScalar(u8, text, '.') != null and contactCounts(text).labels >= 2;
+}
+
 pub fn hasNumberedPhotoLabels(text: []const u8) bool {
     return contactCounts(text).labels >= 4;
 }

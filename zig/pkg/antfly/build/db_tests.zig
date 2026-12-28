@@ -963,7 +963,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "postprocessTextSearchResult preserves exact upstream total when page is unchanged",
             "unit relevance grouping rejects source-backed text and vector results",
             "postprocessTextSearchResult forwards batch stored loader to pattern filters",
-            "parent field filter cache owns allocation failures and preserves input",
+            "parent field filter cache",
             "db document extraction concurrent writes with unchanged TTL timestamps converge",
             "db generated write read fences detect artifact mutations and ABA independently of TTL",
             "document mutation revision capture owns allocation failures and coalesces owners",

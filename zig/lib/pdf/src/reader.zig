@@ -13503,6 +13503,11 @@ pub const Reader = struct {
         // In that valid case, use the substitute face's metrics instead of
         // treating the descriptor parser's sentinel zero as a real advance.
         if (font_obj.get("FontDescriptor") == null) substitute.pdf_missing_width = null;
+        // The standard Courier family has a fixed 600-unit advance. Using
+        // proportional substitute metrics inserts spaces after narrow glyphs
+        // when the PDF places each character with an absolute text matrix.
+        if (standard14_bold != null and std.mem.startsWith(u8, base_font, "Courier") and substitute.pdf_widths == null)
+            substitute.pdf_missing_width = 600;
         // Bundled faces are immutable process-lifetime data. Every substitute
         // owns only its parsed directory/mappings, not another ~100 KiB copy.
         substitute.owns_bytes = false;
@@ -25295,6 +25300,35 @@ fn buildTextOrderingTestPdfAlloc(alloc: Allocator, content: []const u8) ![]u8 {
     };
     return buildImageDecodeTestPdfAlloc(alloc, &objects);
 }
+test "reader standard Courier respects fixed advances and explicit PDF widths" {
+    const a = std.testing.allocator;
+    const content = "BT /F1 10 Tf 1 0 0 1 30 50 Tm (iii) Tj ET\n";
+    const stream = try std.fmt.allocPrint(a, "4 0 obj\n<< /Length {d} >>\nstream\n{s}endstream\nendobj\n", .{ content.len, content });
+    defer a.free(stream);
+    for ([_]struct { font: []const u8, width: f64 }{
+        .{ .font = "/Courier", .width = 18 },
+        .{ .font = "/Courier-BoldOblique", .width = 18 },
+        .{ .font = "/Courier /FirstChar 105 /LastChar 105 /Widths [400]", .width = 12 },
+    }) |case| {
+        const font = try std.fmt.allocPrint(a, "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont {s} /Encoding /WinAnsiEncoding >>\nendobj\n", .{case.font});
+        defer a.free(font);
+        const sample = try buildImageDecodeTestPdfAlloc(a, &.{
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            "2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n",
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n",
+            stream,
+            font,
+        });
+        defer a.free(sample);
+        var reader = try Reader.init(a, sample);
+        defer reader.deinit();
+        var analysis = try reader.extractPageTextAnalysisAlloc(1);
+        defer analysis.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), analysis.runs.len);
+        try std.testing.expectApproxEqAbs(case.width, analysis.runs[0].advance_width, 0.001);
+    }
+}
+
 test "reader ActualText spans preserve source geometry across content streams" {
     const alloc = std.testing.allocator;
     var runs = std.ArrayList(TextRun).empty;
