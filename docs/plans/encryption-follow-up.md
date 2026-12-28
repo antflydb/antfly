@@ -60,9 +60,11 @@ suite membership.
   the key inventory and block retirement when evidence is incomplete.
 - [ ] Check row and field revocation across remote reads, joins, graph and
   ranked search, embeddings, snippets, generated answers and standby promotion.
-- [ ] Reconcile durable proof families with mandatory ML-DSA-87 and historical
+- [x] Reconcile durable proof families with mandatory ML-DSA-87 and historical
   verification policy. Keep fixtures for released signed artifacts and
   released plaintext upgrades. Remove compatibility with PR-only formats.
+  See [proof inventory and activation](#december-28-utc-proof-inventory-and-activation)
+  for the distinction between policy checks and historical vectors.
 - [ ] Exercise resumable migration, rewrap, rotation and restore through crash
   and retry boundaries. Verify progress, cold reads and quorum before retirement.
 - [x] Update the coverage record with tested boundaries and unresolved cases.
@@ -3865,3 +3867,73 @@ six voters. Earlier live receipts cover the earlier layout. At
 `259e4d4845`, 118 focused [staging tests](../../scripts/test_verify_retained_backup_keys.py)
 passed, including interrupted publication with the original donor
 payloads unavailable. These tests use a simulated native verifier.
+
+### December 28 UTC proof inventory and activation
+
+The [proof inventory](../../scripts/ci/proof_domains.json) contains 70
+ML-DSA-87 contexts and 18 paired root signing and acceptance domains.
+The [architecture checks](../../scripts/ci/test_zig_scratch_policy.py)
+passed 266 tests and 1,029 subtests on macOS arm64. They cover proof
+domains, activation floors, encrypted storage and scratch boundaries.
+The release vectors cover the child and foreign-key families. Other
+domains have implementation and policy checks. See the [released
+plaintext upgrades](#december-28-utc-released-plaintext-upgrades-and-managed-joins)
+and [signed fixtures](#december-28-utc-fixed-storage-envelopes-and-released-proof-checks).
+
+All 11 [verifier archive tests](../../zig/e2e/antfly/test_checkpoint_verifier_archive.py)
+passed in 11.94 seconds with stripped Debug CLI `9d1873df6caa`. The
+new test at `309b90a37e` constructs two valid checkpoints with identical
+public verifier rows before and after activation. Each recovered with
+its own archive. Substituting the other archive failed in both directions.
+Headers with either adjacent unpublished version also failed.
+
+### December 28 UTC enrollment, joins and recovery gates
+
+The following packaged runs used stripped Debug CLI `9d1873df6caa` on
+macOS arm64. Each encrypted volume run used a disposable APFS filesystem.
+
+- At `289573feb6`, the [managed range case](../../zig/e2e/antfly/test_managed_enrollment.py)
+  passed in 713 seconds. It exercised public text ranges in managed and
+  mixed joins, a 256-row sparse join, failover, loss of decrypt access,
+  public reads and spill cleanup. The filtered SQL target passed all 58
+  steps with 151 tests.
+- The [Raft relational merge](../../zig/e2e/antfly/test_backup_restore.py)
+  with five data voters and protected transfer passed in 49 seconds on
+  a fresh cluster. The previous run stopped after a transaction of
+  unknown outcome. The rerun did not replay that transaction.
+- The Raft frozen generation and QuePaxa lost commit response cases
+  passed together in 207 seconds. The QuePaxa receipt identified voter
+  2 as issuer, voter 1 as successor and six verified directories.
+- The SQL verifier restart and crash case passed in isolation in 38
+  seconds. A previous grouped run lost an unlogged row after a second
+  graceful stop. That intermittent result still needs investigation.
+
+At `4b93537094`, 11 local suites passed 4,485 tests in 962 seconds
+with CLI `846c4b4a8bc1` and library `7b6b93ed4534`. The [voter rotation
+checks](../../scripts/test_rewrap_stopped_voter.py) cover shared and
+independent account keys. Omitting a required account store prevents
+clearance. All 586 [rolling recovery tests](../../scripts/test_rolling_recovery.py)
+passed at `64a3e13701`. Two tests interrupted retirement immediately
+before unlink or after the unlink reply was lost. With an operator-supplied
+quorum gate, loss of the outgoing majority blocked both retries. Restoring
+the majority let the operation finish with one removal per file.
+
+### December 28 UTC remounted accounts and buffered joins
+
+At `a3f3ecd8eb`, the [local runner](../../scripts/recovery/local_transport.py)
+verified the following cases with stripped Debug CLI `9d1873df6caa` on
+macOS arm64. The volume cases used APFS. All 997 runner tests passed.
+
+| Selection | Observation |
+|---|---|
+| [Data account rotation](../../zig/e2e/antfly/test_data_auth_rotation.py) | Raft and QuePaxa passed in 85 seconds. On each backend, voter 4 used the primary key, voter 5 used the metadata fallback and voter 6 used a separate account key. After the rotation, all six processes stopped and the volume was detached. All 12 data envelopes matched after remount and fresh writes succeeded without the old primary key path or the bootstrap password. |
+| [Peer recovery](../../zig/e2e/antfly/test_post_quantum_ingress.py) | Both Raft cases passed together in 125 seconds. QuePaxa cold and rolling recovery passed separately in 73 and 105 seconds. Each report covered one remount and 54 Raft or 30 QuePaxa directories, including all six account stores. The rolling case read a new row through each returning gateway and checked the negotiated group on its replaced control listener. |
+| [Signed native manifests](../../zig/e2e/antfly/test_hosted_backup_signers.py) | Data and metadata recovery passed in 545 seconds. The metadata process exited after renaming the reference directory. With donor payloads offline, recovery rejected unrelated keys, then authenticated both installed generations before removing the marker. The fixture used the packaged verifier and a local repository. |
+
+At `f8534bf326`, the [buffered join](../../zig/e2e/antfly/test_context_sources_auth.py)
+tests passed on both encrypted consensus backends with the same CLI.
+Narrowing the left input by a column absent from the projection withheld
+the pending page with HTTP 403. The same credential saw 80 rows before
+the change, 72 on a fresh request and 80 after regrant. The independent
+control reader retained all rows. Withdrawing the key during another
+request withheld the response and the next attempt returned HTTP 401.
