@@ -87,7 +87,10 @@ const Owner = struct {
         noteGrow(self.plan_arena.buffer.len, bytes, before, self.temp_buffers.bytes);
         var old = self.plan_arena.buffer;
         self.plan_arena.buffer = grown;
-        if (old.ptr != 0) cuda_compute.retireDeviceBuffer(self, &old);
+        // Growth never synchronizes: the old buffer and the retired cache
+        // go to the deferred frees past their budget too, and the next
+        // synchronization frees them.
+        if (old.ptr != 0) cuda_compute.deferFreeWithoutWait(self, &old);
         return grown.ptr;
     }
 };

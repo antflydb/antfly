@@ -17545,8 +17545,29 @@ pub fn retireIdleTemporaries(self: *CudaCompute, bytes: usize) void {
     const keep = self.temp_buffers.bytes -| bytes;
     while (self.temp_buffers.bytes > keep and self.temp_buffers.buffers.items.len != 0) {
         var idle = self.temp_buffers.orderedRemove(0);
-        evictTempBufferUnlocked(self, &idle);
+        deferFreeUnlocked(self, &idle);
     }
+}
+
+/// Free `buffer` once the work queued on it is done, without waiting here:
+/// unlike `retireDeviceBuffer`, past the deferred-free budget too (that
+/// budget's forced drain synchronizes). The next synchronization frees it.
+/// For callers on a planned step's path, where a synchronization would
+/// stall the launch behind the step before it.
+pub fn deferFreeWithoutWait(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer) void {
+    while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
+    defer self.temp_buffer_mutex.unlock();
+    deferFreeUnlocked(self, buffer);
+}
+
+fn deferFreeUnlocked(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer) void {
+    if (buffer.ptr == 0) return;
+    if (!cudaDeferredFreeEnabled()) return evictTempBufferUnlocked(self, buffer);
+    self.deferred_device_frees.append(self.allocator, buffer.*) catch return evictTempBufferUnlocked(self, buffer);
+    self.stats.temp_buffer_evictions += 1;
+    self.deferred_device_free_bytes += buffer.len;
+    self.stats.deferred_free_queued += 1;
+    buffer.* = .{};
 }
 
 test "CUDA idle temporaries retire oldest first without waiting for the device" {
@@ -17567,6 +17588,26 @@ test "CUDA idle temporaries retire oldest first without waiting for the device" 
     if (cudaDeferredFreeEnabled()) try std.testing.expectEqual(queued + 2, compute.stats.deferred_free_queued);
     retireIdleTemporaries(&compute, 0);
     try std.testing.expectEqual(@as(usize, 4 << 20), compute.temp_buffers.bytes);
+}
+
+test "CUDA idle temporaries retire past the deferred-free budget without a forced drain" {
+    if (!cudaDeferredFreeEnabled()) return error.SkipZigTest;
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    try trimTemporaryCache(&compute, 0);
+    // A cache larger than the deferred-free budget, as after a long prefill.
+    compute.ocr_deferred_free_budget_bytes = 2 << 20;
+    defer compute.ocr_deferred_free_budget_bytes = null;
+    var buffers: [3]buffer_mod.DeviceBuffer = undefined;
+    for (&buffers) |*buffer| buffer.* = try allocDeviceBuffer(&compute, 2 << 20);
+    for (&buffers) |*buffer| releaseDeviceBuffer(&compute, buffer);
+    const forced = compute.stats.deferred_free_forced_drains;
+    retireIdleTemporaries(&compute, 6 << 20);
+    try std.testing.expectEqual(@as(usize, 0), compute.temp_buffers.bytes);
+    try std.testing.expectEqual(forced, compute.stats.deferred_free_forced_drains);
+    try std.testing.expect(compute.deferred_device_free_bytes >= 6 << 20);
+    try synchronizeAndDrainDeferredDeviceFrees(&compute);
+    try std.testing.expectEqual(@as(usize, 0), compute.deferred_device_free_bytes);
 }
 
 fn evictIdleTempBytes(self: *CudaCompute, bytes: usize) void {
