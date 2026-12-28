@@ -253,6 +253,7 @@ for required in \
     "statement repair no worker producer publication preserves earlier text insertions" \
     "statement repair no worker graph suffix cannot certify an untrusted checkpoint" \
     "statement repair rejects a future progress cursor before asynchronous graph appends" \
+    "retained read client search cohort keeps request and admission cancellation independent" \
     "statement repair no worker graph source TTL rejects untrusted checkpoints at the journal tip" \
     "statement repair no worker ordered vector publication cannot skip a pending delete" \
     "statement repair no worker full index cannot jump over a pending text insertion" \

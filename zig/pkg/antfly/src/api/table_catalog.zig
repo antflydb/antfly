@@ -33,6 +33,56 @@ const runtime_io_abi = @import("antfly_runtime_abi").io_abi;
 /// scans interruptible without putting a clock read on every range.
 pub const RoutingBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
 
+/// Borrowed for a synchronous routing operation. Admission can carry a
+/// renewable lease independent of the caller's cancellation signal. Never
+/// copy a token referring to this pair into a stored route or pending job.
+pub const AdmissionCancellation = struct {
+    const Token = @FieldType(RoutingBudget, "cancellation");
+    request: Token,
+    admission: Token,
+
+    pub fn token(self: *const @This()) Token {
+        if (self.admission.ptr == null or std.meta.eql(self.request, self.admission)) return self.request;
+        if (self.request.ptr == null) return self.admission;
+        return .{ .ptr = self, .check_fn = check, .is_cancelled_fn = cancelled };
+    }
+
+    fn check(ptr: *const anyopaque) !void {
+        const pair: *const @This() = @ptrCast(@alignCast(ptr));
+        try pair.request.check();
+        try pair.admission.check();
+    }
+
+    fn cancelled(ptr: *const anyopaque) bool {
+        const pair: *const @This() = @ptrCast(@alignCast(ptr));
+        return pair.request.isCancelled() or pair.admission.isCancelled();
+    }
+};
+
+test "retained read client search cohort keeps request and admission cancellation independent" {
+    const Check = struct {
+        count: usize = 0,
+        fn renew(raw: *const anyopaque) !void {
+            const state: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            state.count += 1;
+            if (state.count > 1) return error.LeaseExpired;
+        }
+    };
+    var state = Check{};
+    const lease: AdmissionCancellation.Token = .{ .ptr = &state, .check_fn = Check.renew };
+    const same = AdmissionCancellation{ .request = lease, .admission = lease };
+    try same.token().check();
+    try std.testing.expectEqual(1, state.count);
+
+    var stop = std.atomic.Value(bool).init(false);
+    const both = AdmissionCancellation{ .request = .fromAtomic(&stop), .admission = lease };
+    try std.testing.expectError(error.LeaseExpired, both.token().check());
+    stop.store(true, .release);
+    try std.testing.expect(both.token().isCancelled());
+    try std.testing.expectError(error.Canceled, both.token().check());
+    try std.testing.expectEqual(2, state.count);
+}
+
 /// Narrow a fence in its own clock domain. A timestamp and its clock are one
 /// budget; callers must never compare raw timestamps from different clocks.
 pub fn narrowRouteFenceBudget(fence: *metadata_api.CatalogRouteFence, source: RoutingBudget) void {

@@ -535,6 +535,9 @@ const DataRaftBatchRoute = struct {
     campaign_allowed: bool = true,
     forwards_remaining: u8 = data_raft_batch_initial_forwards,
     cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation = null,
+    // A local owner joining this task must be able to interrupt the
+    // post-dispatch wait. Cancellation never revokes an accepted proposal.
+    interruptible_apply_wait: bool = false,
     /// Borrowed only by the local visibility phase after Raft apply confirms
     /// the durable outcome. It is never forwarded or serialized.
     visibility_cancellation: antfly.db.types.CancellationToken = .none,
@@ -552,6 +555,10 @@ const DataRaftBatchRoute = struct {
     publication_capture_context: ?antfly.public_api.operation.RequestContext = null,
     index_owner_work: ?IndexOwnerWork = null,
     index_owner_permission: ?IndexOwnerPermission = null,
+
+    fn applyWaitSignal(self: *const @This(), context_dependency: bool) ?*const antfly.raft.transport.http_common.RequestCancellation {
+        return if (self.interruptible_apply_wait or context_dependency) self.cancellation else null;
+    }
 
     fn collectDecisionReceipt(self: *const @This(), a: std.mem.Allocator, body: []const u8) void {
         const out = self.decision_receipt orelse return;
@@ -12651,12 +12658,14 @@ pub const DataServer = struct {
             const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
             if (!std.meta.eql(job.lineage, timeline.lineage)) return error.InvalidTimelineOwner;
             const owner = server.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-            const until = owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
             job.mark(.descriptor);
-            var desc = try owner.loadDescriptorWithDeadline(server.alloc, group, job.table, until);
+            var desc = try owner.loadDescriptorWithContext(server.alloc, group, job.table, .{
+                .deadline_ns = deadline,
+                .cancellation = driver.peers.cancellation,
+            });
             defer desc.deinit(server.alloc);
             job.mark(.binding);
-            const binding = try owner.statementVerifier(group, job.table, desc, deadline).statementBinding();
+            const binding = try owner.statementVerifier(group, job.table, desc, deadline).statementBindingWithCancellation(driver.peers.cancellation);
             if (!std.meta.eql(binding.domain() orelse return error.InvalidTimelineOwner, job.incarnation)) return error.InvalidTimelineOwner;
             const recovery = @import("statement_recovery.zig");
             if (job.decision.phase == .begun or job.decision.phase == .prepared) {
@@ -12670,15 +12679,19 @@ pub const DataServer = struct {
                     return server.submitMountedStatementBatch(mounted, server.alloc, fence, job.table, .{
                         .sync_level = .write,
                         .transaction = .{ .resolve = .{ .txn_id = job.id, .status = .aborted, .commit_version = now } },
-                    }, .fromAtomic(&server.background_jobs_shutdown), null, .{ .recovery = .{ .driver = &driver, .deadline = driver.peers.deadline, .expired = &job.decision } });
+                    }, driver.peers.cancellation, null, .{ .recovery = .{ .driver = &driver, .deadline = driver.peers.deadline, .expired = &job.decision } });
                 }
                 // Only Raft apply makes this a decision. A later scan reads
                 // the outcome and resumes delivery, including lost replies.
+                const signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(driver.peers.cancellation);
                 try server.proposeRaftBatchGroupWithLeaderWait(server.alloc, group, job.table, .{
                     .sync_level = .write,
                     .transaction = .{ .resolve = .{ .txn_id = job.id, .status = .aborted, .commit_version = now } },
                 }, .{
                     .discovery = .cached,
+                    .cancellation = &signal,
+                    .interruptible_apply_wait = true,
+                    .visibility_cancellation = driver.peers.cancellation,
                     .required_local_work = try RaftLocalWork.fromProof(proof),
                     .allow_remote_forward = false,
                     .campaign_allowed = false,
@@ -12799,10 +12812,9 @@ pub const DataServer = struct {
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
         const decision = try readStatementParticipantControlled(ptr, alloc, group, table, id, fence, deadline, cancellation);
         const instant = try committedDecisionInstant(decision, group, version, groups);
-        const until = owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
-        var desc = try owner.loadDescriptorWithDeadline(alloc, group, table, until);
+        var desc = try owner.loadDescriptorWithContext(alloc, group, table, .{ .deadline_ns = deadline, .cancellation = cancellation });
         defer desc.deinit(alloc);
-        const binding = try owner.statementVerifier(group, table, desc, deadline).statementBinding();
+        const binding = try owner.statementVerifier(group, table, desc, deadline).statementBindingWithCancellation(cancellation);
         const incarnation = binding.domain() orelse return error.InvalidTimelineOwner;
         if (platform_time.monotonicNs() >= deadline) return error.Timeout;
         try cancellation.check();
@@ -13003,11 +13015,20 @@ pub const DataServer = struct {
             };
             try self.check();
             if (job.server.quepaxa_shards) |shards| switch (shards.route(group)) {
-                .mounted => |host| return job.server.submitMountedStatementBatch(host, alloc, dest, job.table, request, .fromAtomic(&job.server.background_jobs_shutdown), null, .{ .recovery = .{ .driver = self, .deadline = self.peers.deadline } }),
+                .mounted => |host| return job.server.submitMountedStatementBatch(host, alloc, dest, job.table, request, self.peers.cancellation, null, .{ .recovery = .{ .driver = self, .deadline = self.peers.deadline } }),
                 .unavailable => return error.ReadUnavailable,
                 .raft => {},
             };
-            try job.server.proposeRaftBatchGroupWithLeaderWait(alloc, group, job.table, request, .{ .discovery = .catalog, .write_route_fence = dest }, self.peers.deadline -| platform_time.monotonicNs());
+            // Only this synchronous call borrows the transport adapter. Its
+            // underlying token belongs to the server, never to the writer.
+            const signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(self.peers.cancellation);
+            try job.server.proposeRaftBatchGroupWithLeaderWait(alloc, group, job.table, request, .{
+                .discovery = .catalog,
+                .write_route_fence = dest,
+                .cancellation = &signal,
+                .interruptible_apply_wait = true,
+                .visibility_cancellation = self.peers.cancellation,
+            }, self.peers.deadline -| platform_time.monotonicNs());
         }
     };
 
@@ -13151,7 +13172,7 @@ pub const DataServer = struct {
             const raft = server.data_raft orelse return error.UnsupportedOperation;
             const host = raft.host.http_host.host;
             const observation = blk: {
-                if (!try statementLock(&server.data_raft_mutex, self.deadline)) return error.ReadUnavailable;
+                if (!try statementLockControlled(&server.data_raft_mutex, self.deadline, self.cancellation)) return error.ReadUnavailable;
                 defer server.data_raft_mutex.unlock();
                 break :blk .{ .here = host.isLocalLeader(group), .node = host.cfg.local_node_id, .leader = if (host.raftStatus(group)) |st| st.soft.leader_id else @as(?u64, null) };
             };
@@ -24280,9 +24301,15 @@ pub const DataServer = struct {
     // cross a busy Raft round instead of abandoning every earlier owner
     // in the migration. No RPC, proof validation or proposal is retried.
     fn statementLock(mutex: *std.atomic.Mutex, deadline: ?u64) !bool {
+        return statementLockControlled(mutex, deadline, .none);
+    }
+
+    fn statementLockControlled(mutex: *std.atomic.Mutex, deadline: ?u64, cancellation: antfly.db.types.CancellationToken) !bool {
         const until = deadline orelse return mutex.tryLock();
         var delay: u64 = 50 * std.time.ns_per_us;
         while (true) {
+            // A checkpoint can perform I/O. Only invoke it outside the lock.
+            try cancellation.check();
             const now = platform_time.monotonicNs();
             if (now >= until) return error.Timeout;
             if (mutex.tryLock()) return true;
@@ -25729,6 +25756,10 @@ pub const DataServer = struct {
     }
 
     fn captureStatementProof(self: *DataServer, group_id: u64, deadline: ?u64) !antfly.raft.ReadSafetyBarrier.FrozenProof {
+        return self.captureStatementProofControlled(group_id, deadline, .none);
+    }
+
+    fn captureStatementProofControlled(self: *DataServer, group_id: u64, deadline: ?u64, cancellation: antfly.db.types.CancellationToken) !antfly.raft.ReadSafetyBarrier.FrozenProof {
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |mounted| {
                 const barrier = mounted.readSafetyBarrier();
@@ -25739,7 +25770,7 @@ pub const DataServer = struct {
         };
         // Never wait for a Raft owner which may itself be waiting for the
         // caller's frozen apply lock. Failure releases the capture immediately.
-        if (!try statementLock(&self.data_raft_mutex, deadline)) return error.ReadUnavailable;
+        if (!try statementLockControlled(&self.data_raft_mutex, deadline, cancellation)) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
         return self.captureFrozenReadProofLocked(group_id);
     }
@@ -31651,7 +31682,11 @@ pub const DataServer = struct {
             var desc = (if (req.transaction != null and req.transaction.? == .resolve)
                 owner.loadDecisionDescriptor(alloc, table, &candidate, .{ .refresh = refresh_projection }, owner_budget)
             else
-                owner.loadDescriptorWithDeadline(alloc, group, table, until)) catch |err| {
+                owner.loadDescriptorWithContext(alloc, group, table, .{
+                    .deadline_ns = owner_budget.deadline_ns,
+                    .deadline_io = owner_budget.io,
+                    .cancellation = owner_budget.cancellation,
+                })) catch |err| {
                 if (recovery_api.beforeMountedProposal(err) != error.MountedOwnerPending) return err;
                 try self.waitForStatementObservation(&budget, error.MountedOwnerPending);
                 continue;
@@ -32261,7 +32296,7 @@ pub const DataServer = struct {
             .{ RaftTableApplyStateMachine.read_barrier_context_prefix, apply_sm.read_barriers.incarnation, request_id },
         );
 
-        if (!try statementLock(&self.data_raft_mutex, deadline_ns)) return error.ReadUnavailable;
+        if (!try statementLockControlled(&self.data_raft_mutex, deadline_ns, cancellation)) return error.ReadUnavailable;
         if (!raft.host.http_host.host.isLocalLeader(group_id)) {
             self.data_raft_mutex.unlock();
             return error.LeaderUnavailable;
@@ -32306,7 +32341,12 @@ pub const DataServer = struct {
         }
     };
 
-    fn readStatementParticipantOwner(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64, cancellation: antfly.db.types.CancellationToken, evidence: StatementEvidence) anyerror!ParticipantOwner {
+    fn readStatementParticipantOwner(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64, request_cancellation: antfly.db.types.CancellationToken, evidence: StatementEvidence) anyerror!ParticipantOwner {
+        const pair = antfly.public_api.table_catalog.AdmissionCancellation{
+            .request = request_cancellation,
+            .admission = fence.admission_cancellation,
+        };
+        const cancellation = pair.token();
         try cancellation.check();
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
@@ -32315,14 +32355,20 @@ pub const DataServer = struct {
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const routes = antfly.public_api.table_catalog;
         const catalog = self.write_source.catalog;
-        const budget = catalog.budget(null);
-        const until = budget.nowNs() +| (deadline_ns -| platform_time.monotonicNs());
-        try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, fence, until);
+        // Only the synchronous local validator borrows the combined token.
+        var validation = fence;
+        validation.admission_cancellation = cancellation;
+        const controls: antfly.public_api.operation.RequestContext = .{
+            .deadline_ns = deadline_ns,
+            .cancellation = cancellation,
+        };
+        const until = catalog.deadlineFrom(.{ .deadline_ns = deadline_ns });
+        try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, validation, until);
+        try cancellation.check();
         if (self.quepaxa_shards) |shards| switch (shards.route(group_id)) {
             .unavailable => return error.ReadUnavailable,
             .mounted => |mounted| {
-                const owner_deadline = owner.catalog.budget(null).nowNs() +| (deadline_ns -| platform_time.monotonicNs());
-                var desc = try owner.loadDescriptorWithDeadline(alloc, group_id, table_name, owner_deadline);
+                var desc = try owner.loadDescriptorWithContext(alloc, group_id, table_name, controls);
                 defer desc.deinit(alloc);
                 const cut = try mounted.observeStatement(.{
                     .owner = owner,
@@ -32334,7 +32380,8 @@ pub const DataServer = struct {
                     .cancellation = cancellation,
                     .deadline_ns = deadline_ns,
                 });
-                try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, fence, until);
+                try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, validation, until);
+                try cancellation.check();
                 switch (shards.route(group_id)) {
                     .mounted => |current| if (current != mounted) return error.ReadUnavailable,
                     else => return error.ReadUnavailable,
@@ -32351,26 +32398,26 @@ pub const DataServer = struct {
         };
         // No frozen apply lock is held here. Wait within the read budget
         // rather than throwing away a quorum read on a transient driver miss.
-        const before = try captureStatementProof(self, group_id, deadline_ns);
+        const before = try self.captureStatementProofControlled(group_id, deadline_ns, cancellation);
         const apply = try self.readTransactionBarrierControlled(group_id, deadline_ns, cancellation);
         if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
-        const owner_deadline = owner.catalog.budget(null).nowNs() +| (deadline_ns -| platform_time.monotonicNs());
-        var desc = try owner.loadDescriptorWithDeadline(alloc, group_id, table_name, owner_deadline);
+        var desc = try owner.loadDescriptorWithContext(alloc, group_id, table_name, controls);
         defer desc.deinit(alloc);
         const target: @import("statement_entry.zig").Target = .{ .table = table_name, .fence = &fence, .descriptor = desc.view() };
         try target.validate();
         // ReadIndex and descriptor loading can overlap an idle close. Start
         // the exact observation interval only after both have completed.
         try cancellation.check();
-        const sample = try captureStatementProof(self, group_id, deadline_ns);
+        const sample = try self.captureStatementProofControlled(group_id, deadline_ns, cancellation);
         try @import("statement_recovery.zig").checkParticipantReadStart(before, sample);
         // Reuse the descriptor just validated against this participant's
         // fence. A changed authority, root or registry watermark cannot
         // turn a stale descriptor into a vote. Keep both proof checks.
         const point = StatementPoint.bind(owner, table_name, fence, &desc);
         const observed = try owner.observeStatement(group_id, table_name, desc, timeline.lineage, txn_id, evidence, deadline_ns, cancellation, point);
-        try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, fence, until);
-        if (!try statementLock(&self.data_raft_mutex, deadline_ns)) return error.ReadUnavailable;
+        try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, validation, until);
+        try cancellation.check();
+        if (!try statementLockControlled(&self.data_raft_mutex, deadline_ns, cancellation)) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
         const completed = try self.statementBarrierLocked(group_id, sample);
@@ -35907,6 +35954,8 @@ pub const DataServer = struct {
                             break :decision descriptor;
                         } else if (completion_command)
                             try owner_source.loadCompletionDescriptor(alloc, group_id, table_name, completion_context)
+                        else if (req.transaction != null and proposal_fence != null and proposal_fence.?.statement_timeline != null and route.visibility_cancellation.ptr != null)
+                            try owner_source.loadDescriptorWithContext(alloc, group_id, table_name, completion_context)
                         else
                             try owner_source.loadDescriptor(alloc, group_id, table_name);
                         if (check_plan) {
@@ -36309,9 +36358,9 @@ pub const DataServer = struct {
                     .table_name = table_name,
                 }) catch return error.RaftBatchWriteOutcomeUnknown;
                 if (proposal_req.sync_level != .propose) {
-                    const context_cancellation = if (proposal_req.context_dependency != null) route.cancellation else null;
-                    self.waitForLocalRaftBatchApply(outcome_waiter_token.?, deadline_ns, context_cancellation) catch |err| {
-                        if (err == error.Canceled and context_cancellation != null) return error.RaftBatchWriteOutcomeUnknown;
+                    const wait_signal = route.applyWaitSignal(proposal_req.context_dependency != null);
+                    self.waitForLocalRaftBatchApply(outcome_waiter_token.?, deadline_ns, wait_signal) catch |err| {
+                        if (err == error.Canceled and wait_signal != null) return error.RaftBatchWriteOutcomeUnknown;
                         std.log.warn("data raft batch outcome unknown after proposal group_id={} index={} phase=apply_wait err={s}", .{
                             group_id,
                             index,
@@ -67865,8 +67914,13 @@ fn consumerTests() type {
                     future: ?*std.Io.Future(void) = null,
                     closing: std.atomic.Value(bool) = .init(false),
                     fn wait(self: *@This()) void {
-                        const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.closing };
-                        self.sm.waitApplyOutcome(self.token, 100 * std.time.ns_per_ms, if (self.mode == .owner_close) &cancellation else null) catch |err| {
+                        const cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(antfly.db.types.CancellationToken.fromAtomic(&self.closing));
+                        const route: DataRaftBatchRoute = .{
+                            .discovery = .catalog,
+                            .cancellation = &cancellation,
+                            .interruptible_apply_wait = self.mode == .owner_close,
+                        };
+                        self.sm.waitApplyOutcome(self.token, 100 * std.time.ns_per_ms, route.applyWaitSignal(false)) catch |err| {
                             self.failure = err;
                         };
                         self.completed_ns = std.Io.Clock.now(.awake, self.sm.apply_outcome_io).nanoseconds;
@@ -75802,6 +75856,43 @@ fn consumerTests() type {
             recovery_peers.cancellation = .none;
             recovery_peers.deadline = platform_time.monotonicNs();
             try std.testing.expectError(error.Timeout, recovery_peers.deliveryRoute(group));
+
+            // Cancel inside remote route validation, before the participant
+            // can request a read index or touch local storage. The original
+            // route carries no cancellation token.
+            const Guard = struct {
+                fn acquire(raw: *anyopaque, budget: antfly.public_api.table_catalog.RoutingBudget, _: bool) !*antfly.public_api.table_catalog.RoutingGeneration {
+                    const stop: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
+                    stop.store(true, .release);
+                    try budget.checkpoint();
+                    return error.TestUnexpectedResult;
+                }
+            };
+            var cancel_read = std.atomic.Value(bool).init(false);
+            var guarded = remote.catalogSource();
+            var callbacks = guarded.vtable.*;
+            callbacks.validate_route = null;
+            callbacks.resolve_route = null;
+            callbacks.acquire_routing_generation = Guard.acquire;
+            guarded.vtable = &callbacks;
+            guarded.ptr = &cancel_read;
+            server.kernel_owner_source = &owner;
+            defer server.kernel_owner_source = null;
+            server.write_source.catalog = guarded;
+            defer server.write_source.catalog = remote.catalogSource();
+            const read_deadline = platform_time.monotonicNs() +| std.time.ns_per_s;
+            try std.testing.expectError(error.Canceled, DataServer.readStatementParticipantControlled(
+                &server,
+                a,
+                group,
+                "docs",
+                @splat(1),
+                recovery_peers.fence,
+                read_deadline,
+                .fromAtomic(&cancel_read),
+            ));
+            try std.testing.expect(cancel_read.load(.acquire));
+            try std.testing.expect(recovery_peers.fence.admission_cancellation.ptr == null);
         }
 
         test "statement protocol preflight only hands off the exact durable coordinator decision" {
@@ -75837,6 +75928,21 @@ fn consumerTests() type {
             try std.testing.expectError(error.Timeout, DataServer.statementLock(&mutex, 0));
             try std.testing.expect(try DataServer.statementLock(&mutex, null));
             try std.testing.expect(!try DataServer.statementLock(&mutex, null));
+            const Stop = struct {
+                checks: usize = 0,
+                fn check(raw: *const anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+                    self.checks += 1;
+                    if (self.checks == 2) return error.Canceled;
+                }
+            };
+            var stop = Stop{};
+            try std.testing.expectError(error.Canceled, DataServer.statementLockControlled(
+                &mutex,
+                platform_time.monotonicNs() +| std.time.ns_per_s,
+                .{ .ptr = &stop, .check_fn = Stop.check },
+            ));
+            try std.testing.expectEqual(2, stop.checks);
             try std.testing.expectError(error.Timeout, DataServer.statementLock(&mutex, platform_time.monotonicNs() + std.time.ns_per_ms));
             mutex.unlock();
             try std.testing.expect(try DataServer.statementLock(&mutex, platform_time.monotonicNs() + std.time.ns_per_s));

@@ -11805,7 +11805,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         split_io: ?std.Io = null,
 
         fn acquireOwner(self: StatementVerifier) !Lease {
-            const controls = ReadControls{ .execution_deadline_ns = self.deadline, .recovery = .join };
+            return self.acquireOwnerControlled(null);
+        }
+
+        fn acquireOwnerControlled(self: StatementVerifier, cancellation: ?db_types.CancellationToken) !Lease {
+            const controls = ReadControls{ .execution_deadline_ns = self.deadline, .recovery = .join, .cancellation = cancellation };
             try controls.check();
             // A committed SSD1 describes the successor before it appears
             // in the public catalog. Never replace that descriptor with
@@ -11819,6 +11823,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 var lease = try self.source.acquireDescriptorWithMode(self.group, self.table, self.descriptor.path, descriptor, false, .resident, .{
                     .historical_raft_apply = true,
                     .execution_deadline_ns = self.deadline,
+                    .cancellation = cancellation,
                     .recovery = .join,
                 });
                 errdefer lease.deinit();
@@ -11833,6 +11838,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             }
             var held = try self.source.acquireWithControls(self.group, self.table, controls);
             errdefer held.deinit();
+            if (cancellation != null) try controls.check();
             lock(&self.source.mutex.state);
             defer self.source.mutex.unlock();
             if (held.entry.frozen_population_scope != null or !residentObservationMatches(held.entry, &self.descriptor))
@@ -11857,9 +11863,15 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
 
         pub fn statementBinding(self: StatementVerifier) !visibility.Binding {
-            var held = try self.acquireOwner();
+            return self.statementBindingWithCancellation(null);
+        }
+
+        pub fn statementBindingWithCancellation(self: StatementVerifier, cancellation: ?db_types.CancellationToken) !visibility.Binding {
+            var held = try self.acquireOwnerControlled(cancellation);
             defer held.deinit();
-            return (try held.owner().timelineOwner(self.table, self.group)).binding;
+            const binding = (try held.owner().timelineOwner(self.table, self.group)).binding;
+            if (cancellation) |token| try token.check();
+            return binding;
         }
 
         pub fn verifyOrderedTimelineBaseline(self: StatementVerifier, entry: visibility.Entry, instant: @FieldType(visibility.Progress, "closed"), bounds: [32]u8) !visibility.InstalledBaseline {
@@ -19761,6 +19773,8 @@ test "owner descriptor admission refreshes stale point captures once before exec
             try std.testing.expectEqual(@as(usize, 2), swap.samples);
             fixture.canceled.store(true, .release);
             try std.testing.expectError(error.Cancelled, source.acquireStatementOwner(2, "docs", fresh, controls, current));
+            const verifier = source.statementVerifier(2, "docs", fresh, std.math.maxInt(u64));
+            try std.testing.expectError(error.Cancelled, verifier.statementBindingWithCancellation(controls.cancellation));
             try std.testing.expectEqual(@as(usize, 2), fixture.captures);
             try std.testing.expectEqual(@as(usize, 0), fixture.confirmations);
             try std.testing.expectEqual(@as(usize, 1), entry.active_users);
