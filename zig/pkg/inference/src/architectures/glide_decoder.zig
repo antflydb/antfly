@@ -372,9 +372,15 @@ pub fn attendsPerKvHead(kind: @import("../graph/backend_contracts.zig").BackendK
 
 test "only Metal attends a long Decider segment one KV head at a time" {
     // Decider's full-attention layers: 16 query heads over 4 KV heads of 256.
-    // Past 131,072 tokens the grouped call outgrows the GEMM workspace.
-    try std.testing.expect(!attendsPerKvHead(.metal, .gemm, 128, 131072, 131072, 16, 4, 256));
+    // With a 128-row tile the grouped call needs 16 KiB per token plus 4 MiB,
+    // so past 130,816 tokens it outgrows the 2 GiB GEMM workspace; one KV
+    // head's call (4 KiB per token plus 1 MiB) fits up to 524,032 tokens.
+    try std.testing.expect(!attendsPerKvHead(.metal, .gemm, 128, 130816, 130816, 16, 4, 256));
+    try std.testing.expect(attendsPerKvHead(.metal, .gemm, 128, 130817, 130817, 16, 4, 256));
     try std.testing.expect(attendsPerKvHead(.metal, .gemm, 128, 262144, 262144, 16, 4, 256));
+    try std.testing.expect(attendsPerKvHead(.metal, .gemm, 128, 524032, 524032, 16, 4, 256));
+    // Past that, even one KV head outgrows the workspace and the call is not split.
+    try std.testing.expect(!attendsPerKvHead(.metal, .gemm, 128, 524033, 524033, 16, 4, 256));
     // CUDA split this call too, so its cuDNN flash graph never ran past 8,192 keys.
     try std.testing.expect(!attendsPerKvHead(.cuda, .gemm, 128, 262144, 262144, 16, 4, 256));
     try std.testing.expect(!attendsPerKvHead(.metal, .flash, 128, 262144, 262144, 16, 4, 256));
