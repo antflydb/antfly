@@ -8765,6 +8765,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "projected root fields ",
             "paired row filters share one projection for exact ranges and exclusions",
             "time series pinned pending ",
+            "time series pinned replay ",
             "time series pinned scalar coverage ",
             "time series pinned numeric ",
             "dense query bundle ",

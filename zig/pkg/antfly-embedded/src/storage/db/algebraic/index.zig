@@ -16767,13 +16767,9 @@ pub const Index = struct {
             error.NotFound => return,
             else => return err,
         };
-        var facts = fact_mod.decodeListAlloc(self.alloc, fact_payload) catch {
-            txn.delete(fact_key) catch |err| switch (err) {
-                error.NotFound => {},
-                else => return err,
-            };
-            return;
-        };
+        // Removing an unreadable fact would leave its contribution in the
+        // aggregate. Abort the entire batch, including the applied watermark.
+        var facts = try fact_mod.decodeListAlloc(self.alloc, fact_payload);
         defer facts.deinit(self.alloc);
 
         try self.applyDocFactDelta(txn, doc_key, facts.facts, -1);
@@ -16805,7 +16801,7 @@ pub const Index = struct {
             error.NotFound => return false,
             else => return err,
         };
-        var old_facts = fact_mod.decodeListAlloc(self.alloc, old_fact_payload) catch return false;
+        var old_facts = try fact_mod.decodeListAlloc(self.alloc, old_fact_payload);
         defer old_facts.deinit(self.alloc);
 
         const path_key = try self.pathFactKey(doc_key);
@@ -16814,7 +16810,7 @@ pub const Index = struct {
             error.NotFound => return false,
             else => return err,
         };
-        var old_projection = pathfact_mod.decodeProjectionAlloc(self.alloc, old_path_payload) catch return false;
+        var old_projection = try pathfact_mod.decodeProjectionAlloc(self.alloc, old_path_payload);
         defer old_projection.deinit(self.alloc);
 
         var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, value, .{}) catch return false;
@@ -17202,14 +17198,7 @@ pub const Index = struct {
             error.NotFound => return,
             else => return err,
         };
-        var projection = pathfact_mod.decodeProjectionAlloc(self.alloc, payload) catch {
-            txn.delete(path_key) catch |err| switch (err) {
-                error.NotFound => {},
-                else => return err,
-            };
-            try self.deletePathFactOrdinalIfAvailableTxn(txn, doc_key);
-            return;
-        };
+        var projection = try pathfact_mod.decodeProjectionAlloc(self.alloc, payload);
         defer projection.deinit(self.alloc);
         try self.applyReadyPathPromotionDelta(txn, doc_key, projection.facts, -1, maintenance_context);
         try self.deletePathFactLookupRows(txn, doc_key, projection.facts);
@@ -17780,7 +17769,7 @@ pub const Index = struct {
             error.NotFound => return,
             else => return err,
         };
-        var facts = fact_mod.decodeListAlloc(self.alloc, fact_payload) catch return;
+        var facts = try fact_mod.decodeListAlloc(self.alloc, fact_payload);
         defer facts.deinit(self.alloc);
         try self.applyAdaptiveDocFactDelta(txn, facts.facts, sign, maintenance_context);
     }
@@ -17803,7 +17792,7 @@ pub const Index = struct {
             error.NotFound => return,
             else => return err,
         };
-        var facts = fact_mod.decodeListAlloc(self.alloc, fact_payload) catch return;
+        var facts = try fact_mod.decodeListAlloc(self.alloc, fact_payload);
         defer facts.deinit(self.alloc);
         try self.applyAdaptiveDocFactDeltaAppendOnly(txn, accumulator, facts.facts, ctx);
     }
@@ -31629,6 +31618,64 @@ test "time series pinned count delta applies compound group selection to each co
     const unsupported = "{\"ts\":\"2026-11-06T12:01:00Z\",\"region\":\"west\",\"kind\":[\"alert\"]}";
     try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "rows", base.items, &.{.{ .key = "a", .document = unsupported }}, &budget, selection) == null);
     try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "rows", base.items, &.{.{ .key = "unknown", .document = sparse }}, &budget, selection) == null);
+}
+
+test "time series pinned replay preserves contributions and progress on unreadable prior facts" {
+    const a = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try Index.open(a, "series",
+        \\{"version":1,"table":"readings","time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],"materializations":[{"name":"rows","op":"count","time":"ts","bucket":"hour"}]}
+    );
+    defer index.close();
+    const early = "{\"ts\":\"2026-11-06T12:01:00Z\"}";
+    const late = "{\"ts\":\"2026-11-06T13:02:00Z\"}";
+    try index.applyBatch(&store, .{ .sequence = 1, .documents = &.{.{ .key = "a", .cleaned_value = early }} });
+
+    // Break the version of one projection without changing the byte count.
+    // Exercise both the coalesced replacement and explicit deletion paths.
+    for ([_]bool{ false, true }) |path| {
+        const key = if (path) try index.pathFactKey("a") else try index.docFactKey("a");
+        defer a.free(key);
+        const prior = try store.get(a, key);
+        defer a.free(prior);
+        const version = std.mem.indexOf(u8, prior, if (path) "pathfacts:v" else "facts:v1") orelse return error.TestUnexpectedResult;
+        const original = prior[version];
+        prior[version] = 'X';
+        try store.put(key, prior);
+        const failure: anyerror = if (path) error.InvalidPathFactList else error.InvalidAlgebraicFact;
+        try std.testing.expectError(failure, index.applyBatchWithOptions(&store, .{
+            .sequence = 2,
+            .overwritten_doc_keys = &.{"a"},
+            .documents = &.{.{ .key = "a", .cleaned_value = late }},
+        }, .{ .batch_options = .{ .mode = .bulk_ingest } }));
+        try std.testing.expectError(failure, index.applyBatch(&store, .{
+            .sequence = 2,
+            .deleted_keys = &.{"a"},
+        }));
+        const stored = try store.get(a, key);
+        defer a.free(stored);
+        try std.testing.expectEqualSlices(u8, prior, stored);
+        prior[version] = original;
+        try store.put(key, prior);
+    }
+
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    const watermark = try index.appliedGenerationKeyAlloc();
+    defer a.free(watermark);
+    const raw = try read.get(watermark);
+    try std.testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, raw[0..8], .big));
+    var budget = TemporalScanBudget{};
+    const rows = (try index.scanMaterializedExpressionRowsBudgetedTxn(&read, &.{"rows"}, &budget)).?;
+    defer {
+        for (rows) |*row| row.deinit(a);
+        a.free(rows);
+    }
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqualStrings("1", rows[0].values[0].?);
 }
 
 test "time series pinned count delta removes old contributions before adding final documents" {
