@@ -70,6 +70,13 @@ workloads and report outliers separately from correctness failures.
   cancelled admissions and monotonic progress across inline publication.
   A paused worker must retain the older graph and vector mutations.
   A fresh catalog check must reject replaced owners after a probe.
+- [x] Run `2118tenant` passed native access, publication and reopen
+  checks. Run `2118mediumA` completed 2,059 correct reads. This was
+  a loaded debug run with 85 unplanned exact scans.
+- [ ] Qualify `c49b10a071` or later. An active replay worker must
+  allow a pinned histogram and bounded corrections. Untrusted
+  checkpoints must fall back on the same primary root. Unreadable
+  prior facts must roll back replay without advancing progress.
 - [ ] Repeat `2118backfillA` with the inactive cleanup fix. The second
   replacement must materialize after a cancelled scan, even when the
   first checkpoint was never written and cleanup collected its directory.

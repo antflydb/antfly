@@ -9,6 +9,28 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- The stripped debug server at `265a293f58` passed native Sources
+  (scale 16), tenant publication and private/shared reopen in
+  `2118tenant`. These use a local server and synthetic principals.
+  They do not verify the production OAuth grants.
+- At the same revision, `2118mediumA` ran 100 indexed replacements
+  on 12,000 rows in 16 ranges, three ordinary readers and one exact
+  reader at 100 ms. All 2,059 completed reads were correct. Of the
+  ordinary reads, 1,778 used the histogram and 85 reported
+  `scan_temporal_index_not_ready`. There were 196 forced scans and
+  1,801 missed arrivals out of 3,860. All 103 decisions retired.
+  One-minute load rose from 38 to 57 on 14 CPUs. Write, ordinary
+  and forced-scan p99 were 2,417, 698 and 1,191 ms. Use these figures
+  only to reproduce contention. They cannot qualify release latency.
+- `c49b10a071` samples the live consumer before pinning the root
+  and validates lifecycle, configuration, effect ceiling and progress
+  against the pin. The catalog protects the immutable recipe. Replay
+  can commit cells concurrently. Only a certified durable prefix and
+  a complete journal permit a partial correction. A disappeared
+  deletion before-image forces exact execution on the same reader.
+  `8f342bb254` prevents replay from discarding a malformed prior
+  fact and committing the replacement on top of an orphaned count.
+
 - The Raft and QuePaxa `test_statement_delivery` cases passed in
   runs 2118remoteR and 2118remoteQ on `265a293f58`. In 2118backfillA
   the first population completed, but all 180 queries in the second
