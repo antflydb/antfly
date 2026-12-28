@@ -54,7 +54,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data raft protocol distinguishes released row decoders",
         "data raft protocol advertisement requires native history",
         "completion recovery protocol classifies",
-        "graph transaction protocol ",
+        // The storage suite owns the durable graph replay test. Both
+        // runtime roots import that store, so select only consumer tests.
+        "consumerTests.Suite.test.graph transaction protocol ",
         "data raft source plan",
         "data raft source scope",
         "context maintenance catalog",
@@ -268,6 +270,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "raft index owner scope binds actual leadership and leased roots",
         "raft batch protocol plan resolves only current group applying peers",
         "raft batch protocol cache reuses only short lived negative evidence",
+        "raft batch protocol cache retries a slow capability read",
         "raft batch protocol activation is reusable only in its accepted leader term",
         "raft batch protocol activation cleanup preserves in flight references",
         "time series document revision protocol dominates older envelope features",

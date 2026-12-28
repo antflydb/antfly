@@ -366,7 +366,10 @@ const data_raft_local_campaign_max_grace_ns: u64 = 500 * std.time.ns_per_ms;
 const data_raft_forward_response_reserve_ns: u64 = 50 * std.time.ns_per_ms;
 const data_raft_batch_initial_forwards: u8 = antfly.public_api.internal_batch_forwarding.max_forwards;
 const data_raft_protocol_capability_negative_cache_ttl_ns: u64 = std.time.ns_per_s;
-const data_raft_protocol_capability_probe_timeout_ms: u32 = 100;
+// A cold TLS handshake can outlive the first probe. A slow capability GET
+// gets one more chance within the original preflight deadline, before a
+// transport failure is shared with other requests for the same peer.
+const data_raft_protocol_probe_attempts_ms = [_]u32{ 100, 400 };
 const data_raft_metadata_sync_interval_ms: u64 = 250;
 const metadata_bootstrap_retry_base_ms: u64 = 250;
 const metadata_bootstrap_retry_max_ms: u64 = 5 * std.time.ms_per_s;
@@ -29516,6 +29519,28 @@ pub const DataServer = struct {
         return self.dataRaftMonotonicNs() < deadline_ns;
     }
 
+    fn readDataRaftCapabilities(
+        self: *DataServer,
+        client: *antfly.public_api.ApiHttpClient,
+        raft_url: []const u8,
+        deadline_ns: u64,
+        cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
+    ) !antfly.public_api.ApiHttpClient.DataRaftCapabilities {
+        for (data_raft_protocol_probe_attempts_ms, 0..) |limit_ms, attempt| {
+            if (!self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return error.Timeout;
+            const remaining_ms = self.dataRaftBatchHttpTimeoutMs(deadline_ns);
+            const caps = client.fetchDataRaftCapabilities(raft_url, @min(limit_ms, remaining_ms), cancellation) catch |err| {
+                // Neither a decoder rejection nor another transport error is
+                // a signal to repeat the request. No mutation has run here.
+                if (err == error.Timeout and attempt == 0 and remaining_ms > limit_ms) continue;
+                return err;
+            };
+            if (!self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return error.Timeout;
+            return caps;
+        }
+        unreachable;
+    }
+
     fn probeDataRaftBatchProtocolVersion(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -29546,14 +29571,14 @@ pub const DataServer = struct {
             self.api_server_cfg.internal_service_secret,
             self.api_server_cfg.internal_service_issuer,
         );
-        const version = client.fetchDataRaftBatchProtocolVersion(
-            raft_url,
-            @min(self.dataRaftBatchHttpTimeoutMs(deadline_ns), data_raft_protocol_capability_probe_timeout_ms),
-            cancellation,
-        ) catch |err| failed: {
+        const caps = self.readDataRaftCapabilities(&client, raft_url, deadline_ns, cancellation) catch |err| failed: {
+            // A canceled caller or exhausted request budget is not evidence
+            // about the endpoint. Do not suppress an independent fresh probe.
+            if (!self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return 0;
             std.log.debug("raft protocol capability unavailable node_id={} err={s}", .{ node_id, @errorName(err) });
-            break :failed 0;
+            break :failed antfly.public_api.ApiHttpClient.DataRaftCapabilities{};
         };
+        const version = caps.data_raft_batch_protocol_version;
         entry.protocol_version = version;
         entry.checked_at_ns = self.dataRaftMonotonicNs();
         entry.endpoint_hash = endpoint_hash;
@@ -31059,12 +31084,7 @@ pub const DataServer = struct {
         // for any pending batch barrier, scoped to this exact proposal.
         var ceiling: u16 = std.math.maxInt(u16);
         for (plan.peers) |peer| {
-            if (!self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return error.LeaderUnavailable;
-            const caps = client.fetchDataRaftCapabilities(
-                peer.raft_url,
-                @min(self.dataRaftBatchHttpTimeoutMs(deadline_ns), data_raft_protocol_capability_probe_timeout_ms),
-                cancellation,
-            ) catch return error.LeaderUnavailable;
+            const caps = self.readDataRaftCapabilities(&client, peer.raft_url, deadline_ns, cancellation) catch return error.LeaderUnavailable;
             if (caps.data_raft_batch_protocol_version < minimum_version or
                 caps.artifact_effect_protocol < minimum_effect)
                 return error.TableTopologyProtocolUpgradeRequired;
@@ -71076,6 +71096,69 @@ fn consumerTests() type {
             var incomplete = try server.dataRaftProtocolProbePlanLocked(alloc, &raft, 77, conf_state, 1);
             defer incomplete.deinit(alloc);
             try std.testing.expect(!incomplete.routes_complete);
+        }
+
+        test "time series raft batch protocol cache retries a slow capability read without reusing canceled evidence" {
+            const a = std.testing.allocator;
+            const Cancel = antfly.raft.transport.http_common.RequestCancellation;
+            const Fake = struct {
+                cancel: ?*Cancel = null,
+                refusal: ?anyerror = null,
+                timeouts: usize = 0,
+                calls: usize = 0,
+                fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expect(request.method == .GET);
+                    if (self.calls >= data_raft_protocol_probe_attempts_ms.len) return error.TooManyProbes;
+                    try std.testing.expectEqual(data_raft_protocol_probe_attempts_ms[self.calls], request.timeout_ms.?);
+                    self.calls += 1;
+                    if (self.cancel) |signal| signal.cancel();
+                    if (self.refusal) |err| return err;
+                    if (self.calls <= self.timeouts) return error.Timeout;
+                    return .{ .status = 200, .body = try allocator.dupe(u8,
+                        \\{"data_raft_batch_protocol_version":37,"artifact_effect_protocol":29}
+                    ) };
+                }
+            };
+            var fake = Fake{ .timeouts = 1 };
+            var http_host: antfly.raft.HttpHost = undefined;
+            http_host.request_executor = .{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } };
+            var raft: antfly.raft.ManagedHttpHostService = undefined;
+            raft.host.http_host = &http_host;
+            var server: DataServer = undefined;
+            server.alloc = a;
+            server.backend_runtime = null;
+            server.data_raft = &raft;
+            server.api_server_cfg = .{};
+            server.data_raft_protocol_capability_mutex = .unlocked;
+            server.data_raft_protocol_capabilities = .empty;
+            defer {
+                var it = server.data_raft_protocol_capabilities.valueIterator();
+                while (it.next()) |entry| a.destroy(entry.*);
+                server.data_raft_protocol_capabilities.deinit(a);
+            }
+            const deadline = std.math.maxInt(u64);
+            const url = "https://peer-2";
+            try std.testing.expectEqual(37, server.probeDataRaftBatchProtocolVersion(a, 2, url, deadline, null));
+            try std.testing.expectEqual(2, fake.calls);
+            var signal: Cancel = .{};
+            fake = .{ .cancel = &signal, .timeouts = 1 };
+            try std.testing.expectEqual(0, server.probeDataRaftBatchProtocolVersion(a, 2, url, deadline, &signal));
+            try std.testing.expectEqual(1, fake.calls);
+            fake = .{};
+            try std.testing.expectEqual(37, server.probeDataRaftBatchProtocolVersion(a, 2, url, deadline, null));
+            try std.testing.expectEqual(1, fake.calls);
+            const plan = DataRaftProtocolProbePlan{ .routes_complete = true, .peers = &.{.{ .node_id = 2, .raft_url = url }} };
+            fake = .{ .timeouts = 1 };
+            _ = try server.probeArtifactReaders(a, plan, 37, 29, deadline, null);
+            try std.testing.expectEqual(2, fake.calls);
+            fake = .{ .refusal = error.UnexpectedHttpStatus };
+            try std.testing.expectError(error.LeaderUnavailable, server.probeArtifactReaders(a, plan, 37, 29, deadline, null));
+            try std.testing.expectEqual(1, fake.calls);
+            fake = .{ .timeouts = 2 };
+            try std.testing.expectEqual(0, server.probeDataRaftBatchProtocolVersion(a, 2, url, deadline, null));
+            try std.testing.expectEqual(0, server.probeDataRaftBatchProtocolVersion(a, 2, url, deadline, null));
+            try std.testing.expectEqual(2, fake.calls);
         }
 
         test "time series raft batch protocol cache reuses only short lived negative evidence" {
