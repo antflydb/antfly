@@ -7,7 +7,7 @@ item only when its evidence identifies the revision, build, environment,
 test or drill, and result. Reuse existing evidence where it covers the same
 behavior.
 
-## December 27 local qualification summary
+## December 28 UTC local qualification summary
 
 Server IDs below are SHA-256 prefixes of stripped Debug binaries tested
 on disposable macOS arm64 clusters. A pass applies to the named scenario.
@@ -17,7 +17,7 @@ selects 68 encrypted replica cases. This record combines focused reruns.
 | Scenario | Verified behavior | Evidence |
 |---|---|---|
 | Mixed LEANN replacement | Generated and external indexes retained ownership across chained voter replacement. Rotating the wrapping key kept the predecessor dependency visible. | [Replacement and buffer loss](../../zig/e2e/antfly/test_backup_restore.py) on `98a17de3b49a` |
-| Interrupted rejoin | Raft and QuePaxa served from two cold majorities after voter 6 changed keys. Five further QuePaxa runs passed. | [Rejoin](../../zig/e2e/antfly/test_encrypted_mixed_rejoin.py) on `a70c67526852` |
+| Interrupted rejoin | Raft and QuePaxa both served from two cold majorities and rotated all three voters without regenerating embeddings. | [Rejoin](../../zig/e2e/antfly/test_encrypted_mixed_rejoin.py) on `ce010794a173` |
 | Packaged signed restore | All six client variants preserved the original document version across cold recovery and reuse of the old table name. | [Signed SDK recovery](#december-28-utc-cold-rejoin-signed-sdk-recovery-and-standby) on `242a44a92a32` |
 | QuePaxa recovery | Same-generation quorum loss, per-shard roster verification and all five voters reopening passed in 55 seconds. | [Three restore cases](../../zig/e2e/antfly/test_backup_restore.py) on `fbd96d0bebe2` |
 | Managed checkpoint replacement | Both Raft and QuePaxa replaced a voter, reopened twice and retained four rows and the revoked field grant. | [Four physical roots on an encrypted volume](../../zig/e2e/antfly/test_managed_checkpoint_replacement.py) on `16f4e28430b5` |
@@ -50,7 +50,7 @@ suite membership.
 
 - [ ] Review the outstanding CI results for the merged head and resolve failures
   on the follow-up branch.
-- [ ] Verify mixed generated and external LEANN indexes through voter loss,
+- [x] Verify mixed generated and external LEANN indexes through voter loss,
   source replacement, rejoin and rolling key changes on Raft and QuePaxa.
   Check rankings, stopped files, retained copies and provider request counts.
 - [ ] Verify QuePaxa restore authority, merge outcomes and session deadlines
@@ -3685,3 +3685,92 @@ disposable encrypted APFS volumes.
   process build even when the observations arrive in separate plans.
   These results establish no live cloud identity, hosted TLS negotiation
   or permission to retire provider keys.
+
+### December 28 UTC handoff, authority changes and retirement
+
+- On macOS arm64 with stripped Debug builds, the combined
+  [Raft handoff](../../zig/bench/consensus/raft_handoff.py), shard HTTP
+  and privacy targets passed 81 build steps and 52 Zig tests. Their
+  additional test runners reported 214, 98 and 2 passes. The shared
+  journal change is `3c76f57068`. The admission case at `c0d350469c`
+  keeps both producer and owner work schedulable during document sweeps
+  and preserves distinct receipts for validation requests.
+- CLI `a70c67526852` passed the mixed chained voter replacements on
+  encrypted APFS in 323 seconds for Raft and 359 seconds for QuePaxa.
+  These tests interrupt the second replacement and reopen both index
+  generations. A first QuePaxa run on the busy development host timed out
+  while building the baseline. The successful rerun used the same binary
+  and predates the admission change.
+- CLI `ce010794a173` passed all four cases of
+  `--focus encrypted-quepaxa-restore` in 116 seconds on loopback with
+  [the fixture at d36d0f2992](../../zig/e2e/antfly/test_backup_restore.py).
+  A successor resumed the same job at attempt 2 while worker 1 was paused.
+  The old worker suspended its assignment on resume. Separate cases covered
+  loss of quorum without reassignment, distinct per-shard rosters, and
+  five voters. The stopped audits checked 42, 42, 48 and 70 encrypted
+  directories respectively. All three ranges reopened on every assigned
+  voter, including 15 placements in the five-voter run.
+- The same CLI passed five selected encrypted APFS cases in 479 seconds.
+  Raft installed a frozen checkpoint on a replacement voter. A guarded
+  merge enforced source row grants. Mixed-index rejoin covered Raft,
+  QuePaxa atomic adoption and QuePaxa rollback. The separate interrupted
+  adoption test passed in 75 seconds after `574edefcbf`. The test proxy
+  refuses new batches for a stopped voter before forwarding. It still
+  drops a real adoption reply after acceptance and requires the same
+  certified finish after a cold restart.
+- At `115d078829` the full offline
+  [retirement suite](../../scripts/test_verify_key_retirement_evidence.py)
+  passed 2,197 cases with CLI `ce010794a173` and library `2bc037f408e1`.
+  Old key-only inventories must still cover retained catalog WAL and
+  apply directories, recognized voter WALs and rotation directories.
+  At `6e9d362b1b` the cross-provider checks also withhold clearance when
+  collectors disagree about classical signature rejection on the same
+  TLS connection. These checks use local evidence and fixtures.
+
+### December 28 UTC caches and SQL values
+
+- On macOS arm64 the stripped Debug serverless runtime suite passed 16
+  tests. At `ef353f3059`, configuring a plaintext range cache on a
+  protected node leaves its directory absent. A plaintext deployment
+  with an explicit cache directory still exercises the disk cache.
+- CLI `ce010794a173` passed the symmetric
+  [pgcrypto wire comparison](../../zig/e2e/antfly/test_pgcrypto.py)
+  against PostgreSQL 18.7 in 59 seconds. At `a98449fc80` the client keeps
+  at most 32 cached statements during this matrix. Failed executions can
+  leave named statements resident at the server after the driver drops
+  the corresponding entries. The server retains its 64-statement limit.
+  All 257 pgwire tests passed with the capacity diagnostic at `7dffcb1cfc`.
+- The same CLI passed the [clustered managed range
+  case](../../zig/e2e/antfly/test_managed_enrollment.py) on encrypted APFS
+  in 696 seconds on the second development host. At `3f324ccffd` a
+  statement-supplied public point can constrain a protected primary scan.
+  The 256-row sparse join, leader failover, revoked decrypt grant, public
+  access and spill cleanup passed. An earlier run on the first host lost
+  its pgwire connection during the large self-join. The cause is unconfirmed.
+- At `b521068fe8` the SQL command suite passed 67 tests. A finishing
+  command can reload a matching concurrent lease renewal. The forced
+  races cover delivered, acknowledged, absent and mismatched renewals.
+  This checks the state transition independently of the wire rerun.
+- At `da9c8942fb` the [standby vector
+  case](../../zig/e2e/antfly/test_standby.py) passed in 469 seconds using
+  CLI `ce010794a173` with one verified encrypted APFS remount. Both
+  readers returned 200 for the allowed brief and its dependency report
+  without disclosing chunks or vectors. The same bearer received 404,
+  404 and 403 for the withdrawn row, report and hybrid query.
+- At `343bd13c48` the portable backup targets passed 100 tests and the
+  focused managed recovery run passed three. The native repository
+  requires its signature policy during publication, pinned replay and
+  materialization. The offline installer can compare a sealed digest
+  before installing signatures without obtaining a restore handle.
+  The architecture checks at `19c662c815` passed 265 tests and 1,029
+  subtests. They inventory reviewed operations and do not establish
+  complete information flow through arbitrary helper functions.
+- At `480690a216`, the [rolling mixed-index
+  test](../../zig/e2e/antfly/test_encrypted_mixed_rejoin.py) passed on both
+  Raft and QuePaxa in 249 seconds with CLI `ce010794a173` on encrypted
+  APFS. The test interrupted voter 6 during journal publication, replaced
+  both sources while it was down and required it in two cold majorities.
+  Voters 4 and 5 rotated one at a time after rejoin. Each step verified
+  the surviving and reopened ranks and all six envelopes per voter.
+  The embedding request counters stayed fixed through the final remount.
+  This complements the chained replacement and retained-copy checks above.
