@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Build each arm once, then run identical #2164 traffic on disposable Raft clusters."""
+"""Build or reuse each arm, then run identical #2164 traffic on fresh Raft clusters."""
 
 import argparse
 import hashlib
@@ -90,6 +90,44 @@ def build_arm(source, dest, cmd, env):
             return False
         copy_binary(prefix / "bin/antfly", dest / "antfly")
     return True
+
+
+def sources_unchanged(controls, candidate):
+    for path, expected in (*controls.values(), (ROOT, candidate)):
+        if git(path, "rev-parse", "HEAD") != expected or git(
+            path, "status", "--porcelain"
+        ):
+            print("Checkout changed during comparison", path)
+            return False
+    return True
+
+
+def exact_build(prior, manifest, arms):
+    """Check build provenance independently of any previous timing verdict.
+
+    Layout, pacing and control tick are runtime inputs. The caller also checks
+    each copied executable against the digest and the current exact build argv.
+    """
+    return (
+        prior.get("build_verified") is True
+        and bool(manifest["host_id"])
+        and all(
+            prior.get(key) == manifest[key]
+            for key in (
+                "host_id",
+                "host",
+                "cpu",
+                "zig",
+                "optimize",
+                "upstream",
+                "release_line",
+                "candidate",
+            )
+        )
+        and prior.get("built_candidate", prior["candidate"]) == manifest["candidate"]
+        and isinstance(prior.get("binaries"), dict)
+        and set(prior["binaries"]) == set(arms)
+    )
 
 
 def comparable(load, previous, cpus):
@@ -394,6 +432,46 @@ def timing_exclusions(metrics, *, compiler_overlap=False):
     return reasons
 
 
+def workload_mismatches(manifest, arm, metrics):
+    """Bind a successful report to this invocation, even when binaries are reused."""
+    rows, shards, rounds = SIZES[manifest["size"]]
+    period = manifest["reader_period_ms"] * 1_000_000
+    expected = dict(
+        arm=arm,
+        size=manifest["size"],
+        layout=manifest["layout"],
+        unique_documents=manifest["unique_documents"],
+        workload=manifest["workload"],
+        reader_mode="mixed",
+        reader_period_ns=period,
+        data_control_tick_ms=manifest["data_control_tick_ms"],
+        replacement_sync="full_index",
+        rows=rows,
+        shards=shards,
+        requested=rounds,
+    )
+    mismatches = [
+        key
+        for key, value in expected.items()
+        if type(metrics.get(key)) is not type(value) or metrics[key] != value
+    ]
+    streams = metrics.get("reader_streams", ())
+    if len(streams) != 4 or any(
+        stream.get("reader") != i
+        or stream.get("kind") != ("forced" if i == 3 else "normal")
+        or (stream.get("scheduled") is not None) != bool(period)
+        for i, stream in enumerate(streams)
+    ):
+        mismatches.append("reader_streams")
+    receipts = metrics.get("receipts", ())
+    if len(receipts) != rounds or any(
+        type(receipt.get("rows")) is not int or receipt["rows"] != (24, 120)[i % 2]
+        for i, receipt in enumerate(receipts)
+    ):
+        mismatches.append("receipt_rows")
+    return mismatches
+
+
 def covered_metrics(run):
     """Check the sample populations independently of the latency limits."""
     metrics = run.get("metrics", {})
@@ -401,6 +479,7 @@ def covered_metrics(run):
     writes = metrics.get("requested")
     if (
         run.get("exit_code") != 0
+        or run.get("workload_mismatches")
         or run.get("compiler_overlap") is not False
         or metrics.get("workload_verified") is not True
         or (run.get("arm") == "fresh" and not internal_admission_ok(metrics))
@@ -539,7 +618,7 @@ def main():
     )
     parser.add_argument("--base-ref", default="origin/main")
     parser.add_argument(
-        "--reuse", type=Path, help="reuse verified binaries for a diagnostic rerun"
+        "--reuse", type=Path, help="reuse verified binaries, always rerun measurements"
     )
     parser.add_argument(
         "--data-control-tick-ms",
@@ -609,6 +688,7 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     env = {k: v for k, v in os.environ.items() if not k.startswith("ANTFLY_")}
     optimized = args.optimized or args.size == "release"
+    node = platform.node()
     manifest = dict(
         optimize="fast" if optimized else "debug",
         upstream=base,
@@ -623,9 +703,11 @@ def main():
         if args.isolated
         else "concurrent",
         host=platform.platform(),
+        host_id=hashlib.sha256(node.encode()).hexdigest() if node else None,
         cpu=os.cpu_count(),
         zig=subprocess.check_output(["zig", "version"], text=True).strip(),
         binaries={},
+        build_verified=False,
         runs=[],
         reader_period_ms=args.reader_period_ms,
         data_control_tick_ms=args.data_control_tick_ms,
@@ -640,9 +722,11 @@ def main():
 
     prior = None
     if args.reuse:
-        if check_targets:
-            parser.error("Release qualification requires fresh builds")
         prior = json.loads((args.reuse / "manifest.json").read_text())
+        if check_targets and not exact_build(prior, manifest, arms):
+            parser.error(
+                "Release reuse requires a verified build of these exact arms on this host"
+            )
         if any(
             prior[key] != manifest[key] for key in ("host", "cpu", "zig", "upstream")
         ):
@@ -712,6 +796,17 @@ def main():
             manifest["complete"] = False
             save()
             return 1
+    # Seal build provenance before waiting for an idle host. Neither a busy
+    # machine nor a missed timing target invalidates an otherwise clean build.
+    # Diagnostic reuse of older or different sources cannot certify a new build.
+    if not sources_unchanged(controls, candidate):
+        manifest["complete"] = False
+        save()
+        return 1
+    manifest["build_verified"] = not failed and (
+        prior is None or exact_build(prior, manifest, arms)
+    )
+    save()
     # Mirror the order to expose cache warming and host drift. Never overlap
     # compilers and measured requests or share a database between arms.
     order = arms + arms[::-1] if args.size != "small" else arms
@@ -786,6 +881,12 @@ def main():
         if report.exists():
             metrics = json.loads(report.read_text())
             run["metrics"] = metrics
+            if proc.returncode == 0:
+                mismatch = workload_mismatches(manifest, arm, metrics)
+                if mismatch:
+                    run["workload_mismatches"] = mismatch
+                    print("Workload mismatch", arm, mismatch, flush=True)
+                    failed = True
             # Include active samples. Startup load by itself misses a second
             # workload starting halfway through a run. Host load includes
             # the fixture, so report drift separately from compiler overlap.
@@ -849,6 +950,7 @@ def main():
                     },
                     "writer_window": metrics.get("writer_window"),
                     "confirmed_batches_s": metrics.get("confirmed_batches_s"),
+                    "batch_latency": metrics.get("batch_latency"),
                 },
                 flush=True,
             )
@@ -862,16 +964,13 @@ def main():
         if max(loads) - min(loads) > os.cpu_count() / 4:
             print("Pre-run load varied too much to attribute performance")
             failed = True
-    for path, expected in (*controls.values(), (ROOT, candidate)):
-        if git(path, "rev-parse", "HEAD") != expected or git(
-            path, "status", "--porcelain"
-        ):
-            print("Checkout changed during comparison", path)
-            failed = True
+    if not sources_unchanged(controls, candidate):
+        failed = True
     # A control can finish the workload and still return a torn result.
     # Never count that as a passing comparison or use it to claim a speedup.
     manifest["measured_all_arms"] = len(manifest["runs"]) == len(order) and all(
-        "outcomes" in r.get("metrics", {})
+        not r.get("workload_mismatches")
+        and "outcomes" in r.get("metrics", {})
         and r["metrics"]["batches"] == r["metrics"]["requested"]
         for r in manifest["runs"]
     )

@@ -1,0 +1,288 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import importlib.util
+import io
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location(
+    "compare", Path(__file__).with_name("zig-statement-compare.py")
+)
+compare = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(compare)
+
+
+def release_report(arm, rounds=100):
+    def samples(n):
+        return dict(client=[20] * n, admission=[10] * n)
+
+    counts = {"normal/materialized_temporal": 300, "forced/scan": 100}
+    clocks = {
+        "admission_" + phase: dict(samples=400)
+        for phase in ("elapsed", "route", "route_lookup", "route_descriptors")
+    }
+    metrics = dict(
+        arm=arm,
+        size="release",
+        workload="concurrent",
+        layout="skewed",
+        reader_mode="mixed",
+        reader_period_ns=0,
+        data_control_tick_ms=5,
+        rows=120000,
+        shards=16,
+        unique_documents=False,
+        replacement_sync="full_index",
+        reader_streams=[
+            dict(
+                reader=i,
+                kind="forced" if i == 3 else "normal",
+                issued=100,
+                scheduled=None,
+            )
+            for i in range(4)
+        ],
+        requested=rounds,
+        batches=rounds,
+        completed=400,
+        receipts=[
+            dict(
+                batch=i,
+                rows=24 if i % 2 else 120,
+                status="committed",
+                ack_ns=1,
+                confirmed_ns=2,
+            )
+            for i in range(1, rounds + 1)
+        ],
+        batch_latency={
+            str(rows): {"confirmed": {"p99_ms": 0.000002}} for rows in (24, 120)
+        },
+        writer_window=dict(materialized=300),
+        replacement_overlap=dict(advanced=counts, delivered=counts),
+        read_samples_ns={key: samples(n) for key, n in counts.items()},
+        latency_by_route={key: dict(count=n) for key, n in counts.items()},
+        native_phases=dict(complete=400, samples=400, milliseconds=clocks),
+        admission=dict(counts={}),
+        workload_verified=True,
+        outcomes={"ok": 400},
+        convergence_only=False,
+        host_samples=2,
+        host_longest_gap_seconds=1,
+        competing_zig_by_batch={},
+        competing_antfly_by_batch={},
+    )
+    metrics["p99_observations"] = compare.p99_observations(metrics)
+    return metrics
+
+
+class ComparisonTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name).resolve()
+        self.builds = []
+        self.launches = []
+        self.changed = False
+        self.report = None
+
+    def git(self, path, *args):
+        if args[0] == "status":
+            return " M dirty" if self.changed and self.builds else ""
+        if args[0] == "diff":
+            return ""
+        if args == ("rev-parse", "HEAD") and path == compare.ROOT:
+            return "candidate"
+        return "base"
+
+    def build(self, source, dest, cmd, env):
+        self.builds.append(dest.name)
+        (dest / "antfly").write_bytes(dest.name.encode())
+        return True
+
+    def measure(self, cmd, *, env, **kwargs):
+        self.assertEqual(cmd[1:3], ["-m", "pytest"])
+        self.launches.append(env)
+        if self.report:
+            report = self.report(env["ANTFLY_COMPARISON_ARM"])
+            Path(env["ANTFLY_COMPARISON_REPORT"]).write_text(json.dumps(report))
+            return SimpleNamespace(returncode=0)
+        # An excluded measurement must not invalidate the build.
+        return SimpleNamespace(returncode=1)
+
+    def invoke(self, directory, *args, expected=1):
+        output = self.root / directory
+        argv = ["compare", str(self.root / "base"), str(output), *args]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.multiple(
+                compare,
+                git=self.git,
+                build_arm=self.build,
+                copy_binary=shutil.copy2,
+                host_sample=lambda: dict(zig_processes=0, load=[0, 0, 0]),
+                platform=SimpleNamespace(platform=lambda: "os", node=lambda: "node"),
+                subprocess=SimpleNamespace(
+                    check_output=lambda *a, **k: "version", run=self.measure, STDOUT=-2
+                ),
+            ),
+            patch.object(
+                shutil, "disk_usage", return_value=SimpleNamespace(free=40 << 30)
+            ),
+            redirect_stderr(io.StringIO()),
+            redirect_stdout(io.StringIO()) as message,
+        ):
+            self.assertEqual(compare.main(), expected)
+            self.message = message.getvalue()
+        return json.loads((output / "manifest.json").read_text())
+
+    def test_reuse_keeps_rejected_timing_out_of_next_cell(self):
+        first = self.invoke("first", "--size", "release")
+        self.assertFalse(first["complete"])
+        self.assertTrue(first["build_verified"])
+        self.assertEqual(len(self.launches), 6)
+        self.launches.clear()
+        second = self.invoke(
+            "second",
+            "--size",
+            "release",
+            "--reuse",
+            str(self.root / "first"),
+            "--layout",
+            "balanced",
+            "--reader-period-ms",
+            "100",
+            "--data-control-tick-ms",
+            "100",
+        )
+        self.assertEqual(second["binaries"], first["binaries"])
+        self.assertEqual(self.builds, list(compare.ARMS))
+        self.assertEqual(len(self.launches), 6)
+        for env in self.launches:
+            self.assertEqual(env["ANTFLY_READER_PERIOD_MS"], "100")
+            self.assertEqual(env["ANTFLY_COMPARISON_LAYOUT"], "balanced")
+            self.assertEqual(env["ANTFLY_E2E_DATA_CONTROL_TICK_MS"], "100")
+            self.assertEqual(
+                Path(env["ANTFLY_BIN"]).parent.parent, self.root / "second"
+            )
+
+    def test_release_rejects_wrong_sources_platform_or_artifacts(self):
+        prior = self.invoke("first", "--size", "release")
+        changes = dict(
+            candidate="other",
+            built_candidate="old",
+            build_verified=False,
+            upstream="old",
+            release_line="other",
+            host_id="other",
+            host="linux",
+            cpu=0,
+            zig="different",
+            optimize="debug",
+            binaries={},
+        )
+        for field, value in changes.items():
+            with self.subTest(field=field):
+                wrong = dict(prior, **{field: value})
+                self.assertFalse(compare.exact_build(wrong, prior, compare.ARMS))
+
+        first = self.root / "first"
+        reuse = ("--size", "release", "--reuse", str(first))
+        (first / "fresh/antfly").write_bytes(b"other")
+        with self.assertRaises(SystemExit):
+            self.invoke("changed", *reuse)
+        (first / "fresh/antfly").write_bytes(b"fresh")
+        prior["binaries"]["off"]["build"].remove("-Dstrip=true")
+        (first / "manifest.json").write_text(json.dumps(prior))
+        with self.assertRaises(SystemExit):
+            self.invoke("flags", *reuse)
+        self.assertEqual(len(self.launches), 6)
+
+    def test_dirty_build_and_legacy_diagnostic_cannot_certify_release(self):
+        self.changed = True
+        failed = self.invoke("dirty", "--size", "release")
+        self.assertFalse(failed["build_verified"])
+        self.assertFalse(self.launches)
+        self.changed = False
+        old = self.root / "dirty"
+        del failed["build_verified"]
+        (old / "manifest.json").write_text(json.dumps(failed))
+        rerun = self.invoke("diagnostic", "--optimized", "--reuse", str(old))
+        self.assertFalse(rerun["build_verified"])
+        with self.assertRaises(SystemExit):
+            self.invoke(
+                "release", "--size", "release", "--reuse", str(self.root / "diagnostic")
+            )
+        self.assertEqual(self.builds, list(compare.ARMS))
+        self.assertEqual(len(self.launches), 3)
+
+    def test_one_mislabeled_repeat_invalidates_the_comparison(self):
+        def report(arm):
+            metrics = release_report(arm)
+            if len(self.launches) == 12:
+                metrics["layout"] = "balanced"
+            return metrics
+
+        self.report = report
+        with patch.dict(compare.SIZES, release=(120000, 16, 100)):
+            first = self.invoke("ok", "--size", "release", expected=0)
+            self.assertTrue(first["complete"])
+            self.assertIn(str(release_report("fresh")["batch_latency"]), self.message)
+            bad = self.invoke(
+                "bad", "--size", "release", "--reuse", str(self.root / "ok")
+            )
+        self.assertFalse(bad["measured_all_arms"])
+        self.assertEqual(bad["runs"][-1]["workload_mismatches"], ["layout"])
+        self.assertEqual(bad["comparison_coverage"]["upstream"]["covered"], [])
+        self.assertIn("upstream", bad["missing_comparisons"])
+
+    def test_workload_provenance_checks_each_replacement_and_reader(self):
+        report = release_report("fresh", rounds=1200)
+        report["reader_period_ns"] = 100_000_000
+        for stream in report["reader_streams"]:
+            stream["scheduled"] = 100
+        request = dict(report, reader_period_ms=100)
+        check = compare.workload_mismatches
+        self.assertEqual(check(request, "fresh", report), [])
+        for key in (
+            "arm",
+            "size",
+            "layout",
+            "unique_documents",
+            "reader_period_ns",
+            "data_control_tick_ms",
+            "replacement_sync",
+            "reader_mode",
+            "requested",
+            "workload",
+            "rows",
+            "shards",
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(
+                    check(request, "fresh", dict(report, **{key: None})), [key]
+                )
+        report["receipts"][-1]["rows"] = 24
+        self.assertEqual(check(request, "fresh", report), ["receipt_rows"])
+        report["reader_streams"][-1]["kind"] = "normal"
+        self.assertIn("reader_streams", check(request, "fresh", report))
