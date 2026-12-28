@@ -104,6 +104,9 @@ const Output = struct {
     dtype: @FieldType(CudaTensor, "dtype"),
     shape: []i64,
     elem_count: usize,
+    /// A strict resident result (the boundary entries' tensors) is made
+    /// again as one.
+    strict_resident: bool = false,
 };
 
 /// A relaunchable frame's recording.
@@ -454,8 +457,12 @@ pub fn noteRelease(self: *CudaCompute, address: u64) void {
 
 /// Every field but storage, type and shape at its default: a header that
 /// `relaunchFrame` can make again.
-fn plainHeader(tensor: *const CudaTensor) bool {
-    const blank: CudaTensor = .{ .buffer = .{}, .dtype = tensor.dtype, .shape = &.{}, .elem_count = 0 };
+/// A header the relaunch can make again from its storage: nothing but its
+/// buffer, type and shape, or those of a strict resident tensor of this
+/// backend (`resident_owner` and `strict_resident_training`).
+fn plainHeader(self: *const CudaCompute, tensor: *const CudaTensor) bool {
+    const strict = tensor.strict_resident_training and tensor.resident_owner == self;
+    const blank: CudaTensor = .{ .buffer = .{}, .dtype = tensor.dtype, .shape = &.{}, .elem_count = 0, .resident_owner = if (strict) tensor.resident_owner else null, .strict_resident_training = strict };
     const info = @typeInfo(CudaTensor).@"struct";
     inline for (info.field_names) |name| {
         const skip = comptime std.mem.eql(u8, name, "buffer") or std.mem.eql(u8, name, "dtype") or std.mem.eql(u8, name, "shape") or
@@ -475,11 +482,11 @@ fn finishLog(self: *CudaCompute, log: *Log, outputs: []const CT) !bool {
     };
     for (outputs) |ct| {
         const tensor = cuda_compute.tensorFromCt(ct);
-        if (!plainHeader(tensor)) return false;
+        if (!plainHeader(self, tensor)) return false;
         const event = for (log.events.items, 0..) |event, index| {
             if (event == .place and event.place.address == tensor.buffer.ptr and event.place.len == tensor.buffer.len) break index;
         } else return false;
-        made[count] = .{ .event = @intCast(event), .dtype = tensor.dtype, .shape = try self.allocator.dupe(i64, tensor.shape), .elem_count = tensor.elem_count };
+        made[count] = .{ .event = @intCast(event), .dtype = tensor.dtype, .shape = try self.allocator.dupe(i64, tensor.shape), .elem_count = tensor.elem_count, .strict_resident = tensor.strict_resident_training };
         count += 1;
     }
     log.outputs = made;
@@ -582,6 +589,10 @@ pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegme
         const shape = try self.allocator.dupe(i64, output.shape);
         errdefer self.allocator.free(shape);
         slot.* = try cuda_compute.createTensorWithDType(self, .{ .ptr = place.address, .len = place.len, .borrowed = true }, shape, output.elem_count, output.dtype);
+        if (output.strict_resident) {
+            cuda_compute.tensorFromCt(slot.*).resident_owner = self;
+            cuda_compute.tensorFromCt(slot.*).strict_resident_training = true;
+        }
         made += 1;
     }
     try self.ctx.launchGraph(entry.exec);
