@@ -5603,6 +5603,10 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
         }
 
         fn invalidateCursorSnapshot(self: *@This()) void {
+            // ensureCursorSnapshot installs the transaction-private overlay
+            // with the complete pin set. A retained reader alone survives
+            // invalidation until commit/abort and needs no per-key release.
+            if (self.cursor_overlay == null) return;
             const locked = lockBackend(BackendType, self.backend);
             defer unlockBackend(BackendType, self.backend, locked);
             self.invalidateCursorSnapshotLocked();
@@ -10062,6 +10066,10 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
         }
 
         fn invalidateCursorSnapshot(self: *@This()) void {
+            // ensureCursorSnapshot installs the transaction-private overlay
+            // with the complete pin set. A retained reader alone survives
+            // invalidation until commit/abort and needs no per-key release.
+            if (self.cursor_overlay == null) return;
             const locked = lockBackend(BackendType, self.backend);
             defer unlockBackend(BackendType, self.backend, locked);
             self.invalidateCursorSnapshotLocked();
@@ -10952,6 +10960,56 @@ test "lsm cold optimization mixed batch owns immutable values before releasing i
     try std.testing.expect(values[1] == null);
 }
 
+test "lsm writer mutations avoid backend acquisition without a cursor snapshot" {
+    const CountingBackend = struct {
+        allocator: Allocator = std.testing.allocator,
+        mu: std.atomic.Mutex = .unlocked,
+        mutable: State = .{},
+        releases: usize = 0,
+        readers: usize = 0,
+
+        pub fn unlockWithReclamation(self: *@This()) void {
+            self.releases += 1;
+            self.mu.unlock();
+        }
+
+        pub fn retainReader(self: *@This()) void {
+            self.readers += 1;
+        }
+
+        pub fn releaseReader(self: *@This()) void {
+            self.readers -= 1;
+        }
+
+        fn beginBatchMode(_: *@This(), _: backend_types.BatchOptions) void {}
+        fn finishBatchMode(_: *@This(), _: backend_types.BatchOptions) void {}
+    };
+    var backend: CountingBackend = .{};
+    const ns: backend_types.Namespace = .{ .name = "docs" };
+    for ([_]backend_types.BatchOptions{ .{}, .{ .mode = .bulk_ingest } }) |options| {
+        {
+            var bound = try BoundWriteTxn(CountingBackend).openWithOptions(&backend, ns, options);
+            defer bound.abort();
+            const opened = backend.releases;
+            try std.testing.expect(opened > 0);
+            try bound.appendPut("a", "one");
+            try bound.put("b", "two");
+            try bound.delete("a");
+            try std.testing.expectEqual(opened, backend.releases);
+        }
+        {
+            var many = try NamespaceWriteTxn(CountingBackend).openWithOptions(&backend, options);
+            defer many.abort();
+            const opened = backend.releases;
+            try many.appendPut(ns, "a", "one");
+            try many.put(ns, "b", "two");
+            try many.delete(ns, "a");
+            try std.testing.expectEqual(opened, backend.releases);
+        }
+        try std.testing.expectEqual(0, backend.readers);
+    }
+}
+
 test "lsm remaining wins writer cursors pin base and promoted overlay roots" {
     const B = @import("../lsm_backend.zig").Backend;
     const Budget = @import("../lite/test_allocator.zig").BudgetAllocator;
@@ -10985,6 +11043,12 @@ test "lsm remaining wins writer cursors pin base and promoted overlay roots" {
     try state_mod.applyState(&copied, a, &backend.mutable);
     const copy_extra = count.peak - old_live;
     copied.deinit(a);
+    try write.put("overlay", "changed");
+    try std.testing.expect(write.cursor_overlay == null and write.cursor_read_view == null);
+    try std.testing.expect(write.cursor_base_mutable == null and write.cursor_immutable_memtables.len == 0);
+    try write.put("overlay", "changed again");
+    try write.ensureCursorSnapshot();
+    try std.testing.expectEqualStrings("changed again", try write.cursor_overlay.?.get(.{ .name = "docs" }, "overlay"));
     write.invalidateCursorSnapshot();
     const warm_live = count.live;
     count.peak = warm_live;
@@ -11005,9 +11069,13 @@ test "lsm remaining wins writer cursors pin base and promoted overlay roots" {
     try std.testing.expect(ns_write.mutable.ordered_enabled);
     try std.testing.expect(ns_write.cursor_overlay.?.ordered_root == ns_write.mutable.ordered.root);
     try std.testing.expectEqualStrings("v", try ns_write.cursor_overlay.?.get(.{ .name = "graph" }, "edge"));
+    try ns_write.delete(.{ .name = "graph" }, "edge");
+    try std.testing.expect(ns_write.cursor_overlay == null and ns_write.cursor_read_view == null);
+    try std.testing.expect(ns_write.cursor_base_mutable == null and ns_write.cursor_immutable_memtables.len == 0);
+    try ns_write.put(.{ .name = "graph" }, "edge", "new");
     var cursor = try ns_write.openCursor(.{ .name = "graph" });
     defer cursor.close();
-    try std.testing.expectEqualStrings("v", (try cursor.seekAtOrAfter("edge")).?.value);
+    try std.testing.expectEqualStrings("new", (try cursor.seekAtOrAfter("edge")).?.value);
 }
 
 test "lsm remaining wins async candidate cursor preserves precedence without pair storage" {
