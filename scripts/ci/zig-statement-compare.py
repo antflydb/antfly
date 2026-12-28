@@ -21,6 +21,7 @@ import json
 import os
 import platform
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -514,6 +515,72 @@ def release_progress_ok(report, shards, rounds):
     return completed == report.get("completed")
 
 
+def release_window_ok(report, period):
+    """Bind host coverage and offered demand to the writer's independent clock."""
+    end = 0
+    for receipt in report.get("receipts", ()):
+        start, elapsed = receipt.get("start_ns"), receipt.get("confirmed_ns")
+        if (
+            type(start) is not int
+            or type(elapsed) is not int
+            or start < end
+            or elapsed <= 0
+        ):
+            return False
+        end = start + elapsed
+    # The last confirmation closes dispatch. Host probes also bracket the
+    # final replies, but those extra seconds create no new reader slots.
+    probes = report.get("host_samples")
+    gap = report.get("host_longest_gap_seconds")
+    drain, seconds = report.get("reader_drain_seconds"), report.get("seconds")
+    if (
+        not end
+        or type(probes) is not int
+        or type(gap) not in (int, float)
+        or type(drain) not in (int, float)
+        or type(seconds) not in (int, float)
+        or not 0 <= drain <= seconds <= (probes - 1) * gap + 1e-9
+        or not abs(seconds - drain - end / 1e9) <= 1e-9
+    ):
+        return False
+    if not period:
+        return True
+    slots = (end + period - 1) // period
+    streams = report["reader_streams"]
+    if any(
+        stream.get("scheduled") != slots
+        or type(stream.get("issued")) is not int
+        or not 0 <= stream["issued"] <= slots
+        or stream.get("missed") != slots - stream["issued"]
+        for stream in streams
+    ):
+        return False
+    for kind, readers, limit_ms in (("normal", 3, 50), ("forced", 1, 200)):
+        issued = sum(s["issued"] for s in streams if s["kind"] == kind)
+        offered = readers * slots
+        rank = (99 * offered + 99) // 100
+        pace = report.get("pacing_by_intent", {}).get(kind, {})
+        on_time = pace.get("on_time")
+        # Dispatch delay can only reduce the number meeting the slot deadline.
+        possible = sum(
+            type(ns) is int and 0 < ns < limit_ms * 1_000_000
+            for key, samples in report.get("read_samples_ns", {}).items()
+            if key.startswith(kind + "/")
+            for ns in samples["client"]
+        )
+        if (
+            pace.get("scheduled") != offered
+            or pace.get("issued") != issued
+            or pace.get("offered_rank") != rank
+            or type(on_time) is not int
+            or not 0 <= on_time <= min(issued, possible)
+            or pace.get("offered_target_met")
+            is not (on_time >= rank if issued >= rank else None)
+        ):
+            return False
+    return True
+
+
 def workload_mismatches(manifest, arm, metrics):
     """Bind a successful report to this invocation, even when binaries are reused."""
     rows, shards, rounds = SIZES[manifest["size"]]
@@ -551,6 +618,18 @@ def workload_mismatches(manifest, arm, metrics):
         for i, receipt in enumerate(receipts)
     ):
         mismatches.append("receipt_rows")
+    if manifest["size"] == "release" and not mismatches:
+        # Bind the layout to the actual seeded ranges on every arm. A
+        # smaller roster can otherwise hide a stalled owner on fresh.
+        seed = [rows // shards] * shards
+        if manifest["layout"] == "skewed":
+            seed = [0] * shards
+            for index, weight in ((0, 3), (7, 1), (9, 2), (15, 6)):
+                seed[index] = rows // 12 * weight
+        if metrics.get("seed_rows_by_range") != seed:
+            mismatches.append("seed_rows_by_range")
+        if not release_window_ok(metrics, period):
+            mismatches.append("release_window")
     if (
         arm == "fresh"
         and manifest["size"] == "release"
@@ -820,6 +899,7 @@ def main():
         host=platform.platform(),
         host_id=hashlib.sha256(node.encode()).hexdigest() if node else None,
         cpu=os.cpu_count(),
+        nofile=resource.getrlimit(resource.RLIMIT_NOFILE),
         zig=subprocess.check_output(["zig", "version"], text=True).strip(),
         binaries={},
         build_verified=False,

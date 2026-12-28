@@ -32,7 +32,7 @@ compare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(compare)
 
 
-def release_report(arm, rounds=100):
+def release_report(arm, rounds=100, *, paced=False):
     def samples(n):
         return dict(client=[20] * n, admission=[10] * n)
 
@@ -47,10 +47,11 @@ def release_report(arm, rounds=100):
         workload="concurrent",
         layout="skewed",
         reader_mode="mixed",
-        reader_period_ns=0,
+        reader_period_ns=100_000_000 if paced else 0,
         data_control_tick_ms=5,
         rows=120000,
         shards=16,
+        seed_rows_by_range=[30000] + [0] * 6 + [10000, 0, 20000] + [0] * 5 + [60000],
         unique_documents=False,
         replacement_sync="full_index",
         reader_streams=[
@@ -58,18 +59,22 @@ def release_report(arm, rounds=100):
                 reader=i,
                 kind="forced" if i == 3 else "normal",
                 issued=100,
-                scheduled=None,
+                scheduled=100 if paced else None,
+                missed=0 if paced else None,
             )
             for i in range(4)
         ],
         requested=rounds,
         batches=rounds,
         completed=400,
+        seconds=10,
+        reader_drain_seconds=0,
         receipts=[
             dict(
                 batch=i,
                 rows=24 if i % 2 else 120,
                 status="committed",
+                start_ns=i * 10_000_000_000 // rounds - 2,
                 ack_ns=1,
                 confirmed_ns=2,
             )
@@ -87,13 +92,24 @@ def release_report(arm, rounds=100):
         workload_verified=True,
         outcomes={"ok": 400},
         convergence_only=False,
-        host_samples=2,
+        host_samples=11,
         host_longest_gap_seconds=1,
         competing_zig_by_batch={},
         competing_antfly_by_batch={},
     )
+    if paced:
+        metrics["pacing_by_intent"] = {
+            kind: dict(
+                scheduled=n,
+                issued=n,
+                offered_rank=n * 99 // 100,
+                on_time=n,
+                offered_target_met=True,
+            )
+            for kind, n in (("normal", 300), ("forced", 100))
+        }
+        metrics["admission_by_intent"] = dict(fixed_3_to_1_p99_ms=0.00001)
     if arm == "fresh":
-        metrics["seed_rows_by_range"] = [60000] * 2 + [0] * 14
         parts = {}
         starts = range(0, rounds, 200)
         for route, count in counts.items():
@@ -111,7 +127,7 @@ def release_report(arm, rounds=100):
                     dict(
                         after_confirmed=start,
                         through_batch=min(start + 200, rounds),
-                        reads_advanced=2,
+                        reads_advanced=4,
                         stalled_with_new_target=0,
                         **progress_samples(share + int(i < extra)),
                     )
@@ -119,7 +135,7 @@ def release_report(arm, rounds=100):
                 ],
             )
         metrics["revision_progress"] = dict(
-            evidence="by_dispatch", populated_shards=2, by_route=parts
+            evidence="by_dispatch", populated_shards=4, by_route=parts
         )
     metrics["p99_observations"] = compare.p99_observations(metrics)
     return metrics
@@ -517,11 +533,46 @@ class ComparisonTests(unittest.TestCase):
                     windows.pop()
                 self.assertFalse(compare.release_progress_ok(report, 16, 1200))
 
+    def test_release_rejects_shortened_schedule_and_unmonitored_drain(self):
+        def report(arm):
+            metrics = release_report(arm, paced=True)
+            if len(self.launches) == 7:
+                # The control omitted the last 100 offers from all its counters.
+                metrics["receipts"][-1]["start_ns"] += 10_000_000_000
+                metrics.update(seconds=20, host_samples=21)
+            return metrics
+
+        self.report = report
+        args = ("--size", "release", "--reader-period-ms", "100")
+        with patch.dict(compare.SIZES, release=(120000, 16, 100)):
+            self.invoke("control", *args, expected=0)
+            bad = self.invoke("short", *args)
+        self.assertEqual(bad["runs"][0]["workload_mismatches"], ["release_window"])
+        self.assertFalse(bad["comparison_coverage"]["upstream"]["covered"])
+
+        metrics = release_report("fresh", paced=True)
+        metrics.update(seconds=11, reader_drain_seconds=1)
+        self.assertFalse(compare.release_window_ok(metrics, 100_000_000))
+        metrics["host_samples"] += 1
+        self.assertTrue(compare.release_window_ok(metrics, 100_000_000))
+        metrics["pacing_by_intent"]["forced"]["on_time"] = 98
+        self.assertFalse(compare.release_window_ok(metrics, 100_000_000))
+        metrics["pacing_by_intent"]["forced"]["on_time"] = 99
+        self.assertTrue(compare.release_window_ok(metrics, 100_000_000))
+        metrics["read_samples_ns"]["forced/scan"]["client"][:2] = [200_000_000] * 2
+        self.assertFalse(compare.release_window_ok(metrics, 100_000_000))
+
+    def test_release_requires_matching_seed_layout_on_all_arms(self):
+        for arm in compare.ARMS:
+            metrics = release_report(arm, rounds=1200)
+            request = dict(metrics, reader_period_ms=0)
+            metrics["seed_rows_by_range"] = [7500] * 16
+            self.assertIn(
+                "seed_rows_by_range", compare.workload_mismatches(request, arm, metrics)
+            )
+
     def test_workload_provenance_checks_each_replacement_and_reader(self):
-        report = release_report("fresh", rounds=1200)
-        report["reader_period_ns"] = 100_000_000
-        for stream in report["reader_streams"]:
-            stream["scheduled"] = 100
+        report = release_report("fresh", rounds=1200, paced=True)
         request = dict(report, reader_period_ms=100)
         check = compare.workload_mismatches
         self.assertEqual(check(request, "fresh", report), [])
