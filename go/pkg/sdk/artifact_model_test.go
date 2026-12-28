@@ -62,6 +62,64 @@ func TestReplaceArtifactModelNeverFollowsRedirects(t *testing.T) {
 	}
 }
 
+type artifactModelBody struct {
+	*strings.Reader
+	closed bool
+}
+
+func (b *artifactModelBody) Close() error { b.closed = true; return nil }
+
+type artifactModelTransport struct {
+	ordinary, guarded int
+}
+
+func (d *artifactModelTransport) Do(*http.Request) (*http.Response, error) {
+	d.ordinary++
+	return nil, io.ErrUnexpectedEOF
+}
+
+func (d *artifactModelTransport) DoArtifactModelNoReplay(r *http.Request) (*http.Response, error) {
+	d.guarded++
+	defer r.Body.Close()
+	if r.Method != http.MethodPatch || r.GetBody != nil {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(strings.NewReader("{\"job_id\":42}"))}, nil
+}
+
+func TestReplaceArtifactModelCustomTransport(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method == http.MethodPatch {
+			w.Header().Set("Location", "/status")
+			w.WriteHeader(http.StatusSeeOther)
+			return
+		}
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer server.Close()
+	// An ordinary wrapper can follow a 303 even with GetBody disabled.
+	// Never turn an unrelated GET into a successful acknowledgement.
+	var unguarded oapi.HttpRequestDoer = struct{ *http.Client }{server.Client()}
+	guarded := new(artifactModelTransport)
+	for _, transport := range []oapi.HttpRequestDoer{unguarded, guarded} {
+		client, err := oapi.NewClientWithResponses(server.URL, oapi.WithHTTPClient(transport))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := &artifactModelBody{Reader: strings.NewReader("{\"model\":\"next\",\"provider\":\"openai\"}")}
+		reply, err := client.ReplaceArtifactModelWithBodyWithResponse(t.Context(), "docs", "pages", "application/json", body)
+		if transport == unguarded {
+			if err == nil || calls.Load() != 0 || !body.closed {
+				t.Fatalf("unguarded transport: %v, %d requests, closed %t", err, calls.Load(), body.closed)
+			}
+		} else if err != nil || reply.JSON202 == nil || reply.JSON202.JobId != 42 || guarded.ordinary != 0 || guarded.guarded != 1 || !body.closed {
+			t.Fatalf("guarded transport: %v, %#v, %v, closed %t", err, reply, guarded, body.closed)
+		}
+	}
+}
+
 func TestReplaceArtifactModelRejectsInvalidSuccess(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

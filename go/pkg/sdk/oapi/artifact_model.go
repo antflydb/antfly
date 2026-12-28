@@ -23,17 +23,33 @@ import (
 
 const artifactModelMaxResponseBytes = 1 << 20
 
+// ArtifactModelNoReplayDoer is the contract for custom model transports.
+// Implementations must not redirect or retry a possibly delivered PATCH.
+// Supply an ordinary *http.Client to have the SDK enforce this policy.
+type ArtifactModelNoReplayDoer interface {
+	DoArtifactModelNoReplay(*http.Request) (*http.Response, error)
+}
+
 // A redirect can replay a delivered PATCH or replace its reply with a
 // successful GET. Keep the caller's pool and timeout, and apply this
 // operation's policy after request editors have run.
 func executeArtifactModelRequest(doer HttpRequestDoer, request *http.Request) (*http.Response, error) {
 	request.GetBody = nil
-	if client, ok := doer.(*http.Client); ok {
+	var response *http.Response
+	var err error
+	switch client := doer.(type) {
+	case *http.Client:
 		owned := *client
 		owned.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		doer = &owned
+		response, err = owned.Do(request)
+	case ArtifactModelNoReplayDoer:
+		response, err = client.DoArtifactModelNoReplay(request)
+	default:
+		if request.Body != nil {
+			_ = request.Body.Close()
+		}
+		return nil, errors.New("artifact model custom transport must implement ArtifactModelNoReplayDoer")
 	}
-	response, err := doer.Do(request)
 	if err != nil {
 		return response, err
 	}
