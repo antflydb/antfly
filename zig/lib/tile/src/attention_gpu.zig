@@ -1321,6 +1321,10 @@ pub fn renderScoreSoftmax(comptime sm: attention.ScoreSoftmax, comptime lang: La
         const d: Dialect = .{ .lang = lang };
         const u = d.uint();
         const T = sm.threads;
+        // CUDA strides by the block's thread count as the original kernel did
+        // (`blockDim.x`; the launch always uses `threads`). NVCC schedules
+        // that loop better than one with a literal step.
+        const stride = if (d.cu()) "blockDim.x" else fmt("{d}u", .{T});
         const W = T / 32;
         var s: []const u8 = d.pick("#include <metal_stdlib>\nusing namespace metal;\n", "#include <cuda_fp16.h>\n#include <cuda_bf16.h>\n");
         s = s ++ "#ifndef ANTFLY_TILE_SCORE_SOFTMAX_PARAMS\n#define ANTFLY_TILE_SCORE_SOFTMAX_PARAMS\nstruct antfly_tile_score_softmax_params {";
@@ -1360,13 +1364,13 @@ pub fn renderScoreSoftmax(comptime sm: attention.ScoreSoftmax, comptime lang: La
             }
         }.f;
         s = s ++ "    float maximum = " ++ d.negInf() ++ ";\n";
-        s = s ++ fmt("    for ({s} key = tid; key < p.width; key += {d}u) maximum = ", .{ u, T }) ++ d.fmax("maximum", "(" ++ valid ++ ") ? " ++ load ++ " : " ++ d.negInf()) ++ ";\n";
+        s = s ++ fmt("    for ({s} key = tid; key < p.width; key += {s}) maximum = ", .{ u, stride }) ++ d.fmax("maximum", "(" ++ valid ++ ") ? " ++ load ++ " : " ++ d.negInf()) ++ ";\n";
         s = s ++ reduce(.maximum, "maximum");
-        s = s ++ fmt("    float sum = 0.0f;\n    for ({s} key = tid; key < p.width; key += {d}u) {{\n", .{ u, T });
+        s = s ++ fmt("    float sum = 0.0f;\n    for ({s} key = tid; key < p.width; key += {s}) {{\n", .{ u, stride });
         s = s ++ "        const float value = (" ++ valid ++ ") ? " ++ d.exp(sm.exp, d.subtract(sm.rn, load, "maximum")) ++ " : 0.0f;\n";
         s = s ++ "        probabilities[base + key] = value;\n        sum = " ++ d.add(sm.rn, "sum", "value") ++ ";\n    }\n";
         s = s ++ reduce(.sum, "sum");
-        s = s ++ fmt("    for ({s} key = tid; key < p.width; key += {d}u) probabilities[base + key] = ", .{ u, T }) ++ "sum > 0.0f ? " ++ d.div(sm.rn, "probabilities[base + key]", "sum") ++ " : 0.0f;\n}\n";
+        s = s ++ fmt("    for ({s} key = tid; key < p.width; key += {s}) probabilities[base + key] = ", .{ u, stride }) ++ "sum > 0.0f ? " ++ d.div(sm.rn, "probabilities[base + key]", "sum") ++ " : 0.0f;\n}\n";
         return s;
     }
 }
