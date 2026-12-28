@@ -17465,13 +17465,7 @@ pub const TransitionCommand = union(enum) {
                     for (create.ranges) |record| metadata_table_manager.freeRange(alloc, record);
                     alloc.free(create.ranges);
                 },
-                .drop => |drop| {
-                    alloc.free(drop.expected_name);
-                    switch (drop.range_contract) {
-                        .membership => {},
-                        .legacy_group_ids => |ids| alloc.free(ids),
-                    }
-                },
+                .drop => |drop| alloc.free(drop.expected_name),
             },
             .upsert_restore_progress => |*record| {
                 metadata_table_manager.freeRestoreProgress(alloc, record.*);
@@ -17708,18 +17702,6 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
             .drop => |drop| {
                 if (drop.table_id == 0 or drop.expected_name.len == 0)
                     return error.InvalidTableTopologyMutation;
-                switch (drop.range_contract) {
-                    .membership => {},
-                    .legacy_group_ids => |ids| {
-                        var previous_group_id: u64 = 0;
-                        for (ids, 0..) |range_group_id, index| {
-                            try group_ids.requireDataGroupId(range_group_id);
-                            if (index > 0 and range_group_id <= previous_group_id)
-                                return error.InvalidTableTopologyMutation;
-                            previous_group_id = range_group_id;
-                        }
-                    },
-                }
             },
         },
         .apply_extension_lifecycle => |delta| {
@@ -18123,27 +18105,45 @@ test "table topology mutation compact drop wire contract remains bounded beyond 
     try std.testing.expect(encoded.len < 128);
     var decoded = (try decodeTransitionCommand(std.testing.allocator, encoded)).?;
     defer decoded.deinit(std.testing.allocator);
-    try std.testing.expect(decoded.apply_table_topology.drop.range_contract == .membership);
     try std.testing.expect(decoded.apply_table_topology.drop.range_contract.membership.eql(expected));
 }
 
-test "table topology mutation legacy drop decoder derives its allocation bound from the frame" {
-    const ids = try std.testing.allocator.alloc(u64, 65_537);
-    defer std.testing.allocator.free(ids);
-    for (ids, 0..) |*id, index| id.* = 10_000 + @as(u64, @intCast(index));
-    const encoded = try encodeTransitionCommand(std.testing.allocator, .{
-        .apply_table_topology = .{ .drop = .{
-            .table_id = 7,
-            .expected_name = "docs",
-            .expected_transition_generation = 11,
-            .range_contract = .{ .legacy_group_ids = ids },
-        } },
-    });
-    defer std.testing.allocator.free(encoded);
-    var decoded = (try decodeTransitionCommand(std.testing.allocator, encoded)).?;
-    defer decoded.deinit(std.testing.allocator);
-    try std.testing.expect(decoded.apply_table_topology.drop.range_contract == .legacy_group_ids);
-    try std.testing.expectEqual(@as(usize, 65_537), decoded.apply_table_topology.drop.range_contract.legacy_group_ids.len);
+fn testDropMembership(table: u64, ids: []const u64) !topology_protocol.RangeMembership {
+    var membership: topology_protocol.RangeMembershipAccumulator = .{};
+    for (ids) |id| try membership.add(id);
+    return membership.finish(table);
+}
+
+test "table topology mutation rejects obsolete unfenced create and explicit-list drop" {
+    const a = std.testing.allocator;
+    const table = testTransitionTableRecord();
+    const ranges = [_]metadata.RangeRecord{testTransitionRangeRecord(101, test_transition_table_contract.source_identity, "a", "z")};
+    const create = try encodeTransitionCommand(a, .{ .apply_table_topology = .{ .create = .{
+        .table = table,
+        .expected_transition_generation = 0,
+        .ranges = &ranges,
+    } } });
+    defer a.free(create);
+    // Preserve a complete old frame so failures cannot come from truncation.
+    const kind = transition_magic.len + 1;
+    try std.testing.expectEqual(@as(u8, 4), create[kind]);
+    create[kind] = 1;
+    std.mem.copyForwards(u8, create[kind + 1 .. create.len - 8], create[kind + 9 ..]);
+    try std.testing.expectError(error.InvalidMetadataTransitionEncoding, decodeTransitionCommand(a, create[0 .. create.len - 8]));
+
+    const drop = try encodeTransitionCommand(a, .{ .apply_table_topology = .{ .drop = .{
+        .table_id = table.table_id,
+        .expected_name = table.name,
+        .expected_transition_generation = 1,
+        .range_contract = .{ .membership = try testDropMembership(table.table_id, &.{101}) },
+    } } });
+    defer a.free(drop);
+    try std.testing.expectEqual(@as(u8, 3), drop[kind]);
+    drop[kind] = 2;
+    const start = drop.len - topology_protocol.range_membership_digest_len - 8;
+    std.mem.writeInt(u32, drop[start..][0..4], 1, .little);
+    std.mem.writeInt(u64, drop[start + 4 ..][0..8], 101, .little);
+    try std.testing.expectError(error.InvalidMetadataTransitionEncoding, decodeTransitionCommand(a, drop[0 .. start + 12]));
 }
 
 test "table topology mutation decoder rejects frames above the legal command ceiling" {
@@ -18982,7 +18982,7 @@ test "table topology mutation atomically creates and drops catalog ranges" {
             .table_id = table.table_id,
             .expected_name = table.name,
             .expected_transition_generation = create_fence.generation,
-            .range_contract = .{ .legacy_group_ids = &.{301} },
+            .range_contract = .{ .membership = try testDropMembership(table.table_id, &.{301}) },
         } },
     });
     defer std.testing.allocator.free(incomplete_drop);
@@ -19007,14 +19007,14 @@ test "table topology mutation atomically creates and drops catalog ranges" {
     const current_fence = try store.getTableTransitionFence(metadata_group_id, table.table_id);
     try std.testing.expectEqual(@as(u64, 2), current_fence.generation);
 
-    // Even a legacy command with the current generation must contain the
+    // Even a command with the current generation must attest to the
     // exact range set; otherwise it could delete the table and orphan ranges.
     const incomplete_current_drop = try encodeTransitionCommand(std.testing.allocator, .{
         .apply_table_topology = .{ .drop = .{
             .table_id = table.table_id,
             .expected_name = table.name,
             .expected_transition_generation = current_fence.generation,
-            .range_contract = .{ .legacy_group_ids = &.{ 301, 302 } },
+            .range_contract = .{ .membership = try testDropMembership(table.table_id, &.{ 301, 302 }) },
         } },
     });
     defer std.testing.allocator.free(incomplete_current_drop);
@@ -19107,7 +19107,6 @@ test "table topology mutation atomically creates and drops catalog ranges" {
     defer std.testing.allocator.free(drop);
     var decoded_drop = (try decodeTransitionCommand(std.testing.allocator, drop)).?;
     defer decoded_drop.deinit(std.testing.allocator);
-    try std.testing.expect(decoded_drop.apply_table_topology.drop.range_contract == .membership);
     try std.testing.expect(decoded_drop.apply_table_topology.drop.range_contract.membership.eql(
         current_fence.membership(table.table_id),
     ));
@@ -59893,8 +59892,7 @@ pub const ApplyStore = struct {
                 if (!generation_drop and try self.fkGenerationTableLockedTxn(txn, group_id, drop.table_id)) return false;
                 const fence = try self.loadTableTransitionFenceTxn(txn, group_id, drop.table_id);
                 if (fence.active() or fence.generation != drop.expected_transition_generation) return false;
-                if (drop.range_contract == .membership and
-                    !fence.membership(drop.table_id).eql(drop.range_contract.membership)) return false;
+                if (!fence.membership(drop.table_id).eql(drop.range_contract.membership)) return false;
 
                 var table_key_buf: [160]u8 = undefined;
                 const table_key = try tableKeyForGroup(&table_key_buf, group_id, drop.table_id);
@@ -59913,49 +59911,14 @@ pub const ApplyStore = struct {
                 // can have been published since the DROP admission snapshot.
                 if (!generation_drop and try self.relationalDropBlockedTxn(txn, group_id, existing)) return false;
 
-                var owned_range_group_ids: ?[]u64 = null;
-                defer if (owned_range_group_ids) |ids| self.alloc.free(ids);
-                var ranges_validated = false;
-                const range_group_ids = switch (drop.range_contract) {
-                    .membership => |membership| blk: {
-                        owned_range_group_ids = (try self.compactDropRangeIdsTxn(
-                            txn,
-                            group_id,
-                            drop.table_id,
-                            membership,
-                        )) orelse return false;
-                        ranges_validated = true;
-                        break :blk owned_range_group_ids.?;
-                    },
-                    .legacy_group_ids => |ids| blk: {
-                        // V1 carried the full set directly. Recompute its
-                        // compact proof so a malformed legacy entry cannot
-                        // omit a range and orphan it when deleting the table.
-                        var membership: topology_protocol.RangeMembershipAccumulator = .{};
-                        for (ids) |range_group_id| try membership.add(range_group_id);
-                        if (!membership.finish(drop.table_id).eql(fence.membership(drop.table_id)))
-                            return false;
-                        break :blk ids;
-                    },
-                };
+                const range_group_ids = (try self.compactDropRangeIdsTxn(
+                    txn,
+                    group_id,
+                    drop.table_id,
+                    drop.range_contract.membership,
+                )) orelse return false;
+                defer self.alloc.free(range_group_ids);
 
-                // The generation CAS proves that no legitimate membership
-                // mutation occurred after admission. The fixed-size digest
-                // validates the local table-keyed index, whose rare repair
-                // path falls back to the primary range projection.
-                if (!ranges_validated) {
-                    for (range_group_ids) |range_group_id| {
-                        var range_key_buf: [160]u8 = undefined;
-                        const range_key = try rangeKeyForGroup(&range_key_buf, group_id, range_group_id);
-                        const encoded_range = txn.get(range_key) catch |err| switch (err) {
-                            error.NotFound => return false,
-                            else => return err,
-                        };
-                        const record = try decodeRangeRecord(self.alloc, encoded_range);
-                        defer metadata_table_manager.freeRange(self.alloc, record);
-                        if (record.table_id != drop.table_id) return false;
-                    }
-                }
                 if (try self.tableHasPendingQuePaxaSuccessorTxn(txn, group_id, drop.table_id)) return false;
                 for (range_group_ids) |range_group_id| {
                     if (try self.pendingSourceSuccessorPinsRangeTxn(txn, group_id, range_group_id)) return false;
@@ -72112,7 +72075,6 @@ fn statementTransition(bytes: []const u8, comptime mode: enum { exact, batch }) 
             if (mode == .batch) return true;
             const record = if (tag == .upsert_table) bytes[pos..] else blk: {
                 switch (readInt(bytes, &pos, u8) catch return true) {
-                    1 => {}, // CREATE before the generation fence
                     4 => _ = readInt(bytes, &pos, u64) catch return true,
                     else => return false,
                 }
@@ -74129,30 +74091,13 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
                     }
                 },
                 .drop => |drop| {
-                    try out.append(alloc, switch (drop.range_contract) {
-                        .legacy_group_ids => 2,
-                        .membership => 3,
-                    });
+                    try out.append(alloc, 3);
                     try appendInt(alloc, &out, u64, drop.table_id);
                     try appendRequiredString(alloc, &out, drop.expected_name);
                     try appendInt(alloc, &out, u64, drop.expected_transition_generation);
-                    switch (drop.range_contract) {
-                        .membership => |membership| {
-                            try appendInt(alloc, &out, u64, membership.count);
-                            try out.appendSlice(alloc, &membership.digest);
-                        },
-                        .legacy_group_ids => |ids| {
-                            try appendInt(
-                                alloc,
-                                &out,
-                                u32,
-                                std.math.cast(u32, ids.len) orelse
-                                    return error.InvalidMetadataTransitionEncoding,
-                            );
-                            for (ids) |range_group_id|
-                                try appendInt(alloc, &out, u64, range_group_id);
-                        },
-                    }
+                    const membership = drop.range_contract.membership;
+                    try appendInt(alloc, &out, u64, membership.count);
+                    try out.appendSlice(alloc, &membership.digest);
                 },
             }
         },
@@ -74943,32 +74888,6 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
             if (encoded.len > topology_protocol.max_transition_command_bytes)
                 return error.InvalidMetadataTransitionEncoding;
             const kind = try readInt(encoded, &pos, u8);
-            if (kind == 1) {
-                const table = try readFramedTableRecord(alloc, encoded, &pos);
-                errdefer metadata_table_manager.freeTable(alloc, table);
-                const range_count = try readInt(encoded, &pos, u32);
-                if ((range_count == 0 and table.storage.engine != .object) or range_count > topology_protocol.max_initial_ranges)
-                    return error.InvalidMetadataTransitionEncoding;
-                const ranges = try alloc.alloc(metadata.RangeRecord, range_count);
-                var decoded_count: usize = 0;
-                errdefer {
-                    for (ranges[0..decoded_count]) |record| metadata_table_manager.freeRange(alloc, record);
-                    alloc.free(ranges);
-                }
-                for (ranges) |*record| {
-                    const frame_len = try readInt(encoded, &pos, u32);
-                    if (frame_len == 0 or pos + frame_len > encoded.len)
-                        return error.InvalidMetadataTransitionEncoding;
-                    record.* = try decodeRangeRecord(alloc, encoded[pos .. pos + frame_len]);
-                    pos += frame_len;
-                    decoded_count += 1;
-                }
-                break :blk .{ .apply_table_topology = .{ .create = .{
-                    .expected_transition_generation = 0,
-                    .table = table,
-                    .ranges = ranges,
-                } } };
-            }
             if (kind == 4) {
                 const expected_transition_generation = try readInt(encoded, &pos, u64);
                 const table = try readFramedTableRecord(alloc, encoded, &pos);
@@ -74994,26 +74913,6 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
                     .expected_transition_generation = expected_transition_generation,
                     .table = table,
                     .ranges = ranges,
-                } } };
-            }
-            if (kind == 2) {
-                const table_id = try readInt(encoded, &pos, u64);
-                const expected_name = try readRequiredString(alloc, encoded, &pos);
-                errdefer alloc.free(expected_name);
-                const expected_transition_generation = try readInt(encoded, &pos, u64);
-                const range_count = try readInt(encoded, &pos, u32);
-                if (range_count > topology_protocol.max_legacy_drop_range_count or
-                    range_count > (encoded.len - pos) / @sizeOf(u64))
-                    return error.InvalidMetadataTransitionEncoding;
-                const range_group_ids = try alloc.alloc(u64, range_count);
-                errdefer alloc.free(range_group_ids);
-                for (range_group_ids) |*range_group_id|
-                    range_group_id.* = try readInt(encoded, &pos, u64);
-                break :blk .{ .apply_table_topology = .{ .drop = .{
-                    .table_id = table_id,
-                    .expected_name = expected_name,
-                    .expected_transition_generation = expected_transition_generation,
-                    .range_contract = .{ .legacy_group_ids = range_group_ids },
                 } } };
             }
             if (kind == 3) {
@@ -95312,7 +95211,7 @@ test "row-policy publication persists exact owner ACKs and leader install cut" {
             .table_id = table.table_id,
             .expected_name = table.name,
             .expected_transition_generation = fence.generation,
-            .range_contract = .{ .legacy_group_ids = &.{range.group_id} },
+            .range_contract = .{ .membership = fence.membership(table.table_id) },
         } } });
         const after_drop_bytes = try reopened.sqlPolicyPublicationWorkJson(alloc, group, 0);
         defer alloc.free(after_drop_bytes);
@@ -111940,7 +111839,7 @@ test "metadata alias presence lookup is bounded and rebuilds across migration re
     try std.testing.expect(!try peer.hasIndexAliases(group));
     try peer.applyStandaloneCommand(group, .{ .upsert_table = first });
     const fence = try peer.getTableTransitionFence(group, 42);
-    try peer.applyStandaloneCommand(group, .{ .apply_table_topology = .{ .drop = .{ .table_id = 42, .expected_name = "docs", .expected_transition_generation = fence.generation, .range_contract = .{ .legacy_group_ids = &.{} } } } });
+    try peer.applyStandaloneCommand(group, .{ .apply_table_topology = .{ .drop = .{ .table_id = 42, .expected_name = "docs", .expected_transition_generation = fence.generation, .range_contract = .{ .membership = fence.membership(42) } } } });
     try std.testing.expect(!try peer.hasIndexAliases(group));
     // A warmed lookup must never enumerate or decode unrelated table rows.
     {

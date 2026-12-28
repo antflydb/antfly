@@ -243,12 +243,8 @@ pub const TableTopologyMutation = union(enum) {
         table_id: u64,
         expected_name: []const u8,
         expected_transition_generation: u64,
-        range_contract: union(enum) {
-            /// Fixed-size membership proof used by topology protocol v2.
+        range_contract: struct {
             membership: topology_protocol.RangeMembership,
-            /// Decode-only compatibility for v1 entries already present in a
-            /// Raft log during a rolling binary upgrade.
-            legacy_group_ids: []const u64,
         },
     },
 };
