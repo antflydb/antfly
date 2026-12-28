@@ -8972,7 +8972,8 @@ fn implementationTests() type {
                 fn complete(ptr: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, req: TxnAcknowledgeManyRequest) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (self.barrier != null) {
-                        try std.testing.expect(self.waited != 0 and self.follower_waited == 2);
+                        try std.testing.expect(self.waited != 0);
+                        try std.testing.expectEqual([2]usize{ 1, 1 }, self.follower_waited);
                         try std.testing.expect(self.delivered < 4);
                         try std.testing.expectEqual(self.delivered == 0 or self.delivered == 3, group == 7001);
                         try std.testing.expectEqual(@as(usize, if (self.delivered == 0) 1 else 3), req.participants.len);
