@@ -17770,6 +17770,88 @@ still queued behind the GPU lock when this was written.
   the session (fixed separately on plan-2106-prunefix). These rows are from
   full builds.
 
+## Shared vision encoder block, 2026-12-28
+
+Goal: one `ComputeBackend` vision encoder block that every vision tower runs
+on under plan execution, so the per-model and per-backend towers can be
+deleted.
+
+### What changed
+
+- `architectures/vision_encoder_ops.zig` is the block: a pre-norm ViT layer,
+  a two-layer projector, an F32 spatial merger and the planned encode. A
+  model supplies its weights as block layers, a `Config` (width, heads, head
+  width, MLP width, epsilon, precision, activation, rotary) and its own
+  embedding stage; nothing in the block is named for a model. Two precisions
+  share the layer: BF16 rows (the patch transformer's norm and
+  scaled-residual stages, `bf16Linear`, `visionAttention`) and F32 rows
+  (`layerNorm`, fused QKV, the two-axis rotary split, the unmasked vision
+  attention, `linear` in row chunks above `projection_row_limit`). A
+  per-layer capture (`Encoder.capture`) feeds reference checks.
+- `visionAttention` is a new `ComputeBackend` entry (head count, head width,
+  scale, rotary kind `none` or `patch_grid`). It replaces the patch
+  transformer's attention stage. CUDA runs the BF16 flash tiles at the
+  request's head width, with the patch transformer stage as the d64
+  fallback; Metal runs the patch transformer stage.
+- Inkling 2's tower (`inkling2_vision.zig`) and LightOnOCR-3's
+  (`qwen3vl_projector.towerForward`) run on the block;
+  `inkling2_vision_ops.zig` and `qwen3vl_vision_ops.zig` are deleted. The
+  op chains, kernels and the order tensors are freed are those of the
+  forwards they replace, so LightOnOCR's CUDA plan rewrites match as before
+  and its Metal admission bound (`residentOpsForwardBytes`) holds.
+- `scripts/inkling2/vision_reference.py` restates vLLM 0.35's Inkling 2
+  tower (`vllm/models/inkling2/nvidia/vision.py` and its Triton ops) in
+  plain PyTorch F32 with SDPA attention and dumps every layer;
+  `vision_reference_vllm.py` compares vLLM's own BF16 tower with that dump.
+
+### What failed
+
+- The Inkling 2 ops vision release test failed on a 1,672-byte leak in both
+  trees. Verified cause (allocation trace): `native_inkling2_ops.Opened.close`
+  closed the Metal weights but never destroyed the store `open` allocated;
+  `native_qwen4_ops` had the same bug. Fixed in both.
+
+### Equality
+
+Inkling 2, released weights, test "Inkling 2 ops vision tower gives the
+resident encoder's image rows" (Debug), hash of the image rows:
+
+| Backend | Image | Before (inkling2_vision_ops) | After (block) | vs resident encoder |
+|---|---|---|---|---|
+| Metal (laptop) | 57x62 | ad765e86a02300bb | ad765e86a02300bb | 0 of 9,216 values differ |
+| Metal (laptop) | 201x123 | 60aa5ce2ea049b53 | 60aa5ce2ea049b53 | 0 of 55,296 values differ |
+| CUDA (GB10) | 57x62, 201x123 | pending | pending | |
+
+Planned replays give the same rows. LightOnOCR-3: the GPU tower hash test
+("LightOnOCR3 GPU tower rows print a hash per page size", 16, 1,024 and
+16,384 tokens) on CUDA and a byte comparison of greedy page reads on Metal
+are pending.
+
+Inkling 2 against the F32 restatement of vLLM's tower, test "Inkling 2 ops
+vision tower layers follow the F32 reference", Metal (laptop, the tower without a plan, through its capture):
+
+| Image | Layer 0 rel. L2 | Layer 22 rel. L2 | Rows rel. L2 | Rows worst cosine | Rows max diff |
+|---|---|---|---|---|---|
+| 57x62 | 0.0040 | 0.0115 | 0.0084 | 0.99983 | 0.059 |
+| 201x123 | 0.0041 | 0.0140 | 0.0128 | 0.99954 | 0.024 |
+
+The error grows smoothly over the 23 layers (BF16 rounding), with no layer
+where padding, position interpolation, rotary pairing or the merge order
+would show as a jump. vLLM's own BF16 tower against the same reference, and
+both at 2048x1536 and 4096x4096 on CUDA, are pending.
+
+### Not done
+
+- Timing and memory per migration (served TTFT across image sizes against
+  vLLM and llama.cpp, peak device memory); the op chains are unchanged, so
+  no change is expected, but it is not measured.
+- Image size as a plan bound (`setArenaScope` with bucketed row bounds) once
+  that lands on plan-2106, measured just above bucket edges.
+- Gemma 4, EmbeddingGemma 2 and DiffusionGemma towers onto the block (a
+  separate agent, started), then Qwen3-VL's DeepStack towers and Gemma 3.
+- Metal BF16 attention tiles for the block (lib/tile `simd_rows` d64 landed
+  on plan-2106-tilemove), segment masks for packed images.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
