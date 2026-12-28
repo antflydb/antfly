@@ -587,8 +587,8 @@ pub const CloseSchedule = struct {
             pass.least_closed = @min(pass.least_closed, @backingInt(progress.closed));
             // Raft and mounted ranges can use different clock rounding
             // within one pass. The last visit need not be the narrow one.
-            const target = visit.target.decision orelse Time.tick(visit.target.physical_ns);
-            pass.least_target = @min(pass.least_target, @backingInt(target));
+            const visit_target = visit.target.decision orelse Time.tick(visit.target.physical_ns);
+            pass.least_target = @min(pass.least_target, @backingInt(visit_target));
             if (!pass.narrowed or !pass.complete()) return;
             // A missed notice or an assignment on a later range can put
             // already visited owners behind. Schedule the exact maximum,
