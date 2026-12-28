@@ -12114,7 +12114,9 @@ pub const ProvisionedTableWriteSource = struct {
         try cancellation.check();
         try fence.admission_cancellation.check();
         if (routing_out) |out| {
-            const budget = self.catalog.budget(admission_deadline_ns);
+            var budget = self.catalog.budget(admission_deadline_ns);
+            const pair = table_catalog.AdmissionCancellation{ .request = cancellation, .admission = fence.admission_cancellation };
+            budget.cancellation = pair.token();
             var routing = (try table_catalog.captureTableRouting(alloc, self.catalog, table_name, budget, true)) orelse return error.TopologyChanged;
             errdefer routing.deinit(alloc);
             try routing.validateGroupFence(fence, budget);

@@ -7313,6 +7313,13 @@ pub const ProvisionedKernelOwnerSource = struct {
         _ = try lease.owner().preflightWriteAdmissionJson(table_name, encoded);
     }
 
+    pub fn ownsDocumentProposalChecks(self: *ProvisionedKernelOwnerSource, source: ?table_write_source.TableWriteSource) bool {
+        const local = source orelse return false;
+        return local.ptr == @as(*anyopaque, self) and
+            local.vtable.preflight_write_admission_group_local == preflightWriteAdmissionGroupLocal and
+            local.vtable.preflight_grouped_source_batch_group_local == preflightGroupedSourceBatchGroupLocal;
+    }
+
     /// For a paired kernel writer, return the exact descriptor that passed
     /// pressure and grouped-source admission. Other providers and older
     /// catalogs keep their independent preflights.
@@ -7325,10 +7332,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         req: db_types.BatchRequest,
         context: request_operation.RequestContext,
     ) !?LoadedDescriptor {
-        const local = source orelse return null;
-        if (local.ptr != @as(*anyopaque, self) or self.catalog.vtable.table_routing_snapshot == null or
-            local.vtable.preflight_write_admission_group_local != preflightWriteAdmissionGroupLocal or
-            local.vtable.preflight_grouped_source_batch_group_local != preflightGroupedSourceBatchGroupLocal) return null;
+        if (!self.ownsDocumentProposalChecks(source) or self.catalog.vtable.table_routing_snapshot == null) return null;
         try context.ensureActive();
         const controls = ReadControls{
             .execution_deadline_ns = context.deadline_ns,

@@ -2483,14 +2483,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (remaining == 0) return error.DeadlineExceeded;
             const deadline = source.catalog.budget(null).nowNs() +| remaining;
             const rows = if (mutation) |value| value.* else types.BatchRequest{};
-            var gate = try source.acquireProposalAdmission(alloc, read.table, read.fence, deadline, read.cancellation, if (rows.transaction) |txn| switch (txn) {
-                .begin => .begin,
-                .resolve => .decision,
-                else => .ordinary,
-            } else .ordinary);
+            var routing: catalog.AuthoritativeTableRoutingSnapshot = undefined;
+            var gate = source.acquireProposalWithRouting(
+                alloc,
+                read.table,
+                read.fence,
+                deadline,
+                read.cancellation,
+                rows.transaction != null and rows.transaction.? == .resolve,
+                if (mutation != null) &routing else null,
+            ) catch |err| return catalog.catalogAdmissionFailure(rows.transaction != null and rows.transaction.? == .begin, err);
             errdefer gate.deinit();
             if (mutation != null) {
-                var routing = try catalog.authoritativeTableRoutingSnapshot(alloc, source.catalog, read.table, deadline) orelse return error.TopologyChanged;
                 defer routing.deinit(alloc);
                 _ = try self.checkRouting(read.table, read.fence, &routing, rows, null, false);
                 var verified = try self.preflightRows(alloc, rows, read.fence, routing.snapshot.value, deadline, read.cancellation, true) orelse return error.InvalidTimelineOwner;
@@ -2501,7 +2505,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // The structural digest intentionally ignores indexes. A
                 // replacement since observation requires a fresh proposal
                 // cut before ordering any of the old projection bytes.
-                if (gate.decision_group != null and !std.mem.eql(u8, checked.descriptor.indexes_json, target.descriptor.indexes_json))
+                if (read.work != null or (rows.transaction != null and rows.transaction.? == .prepare)) {
+                    try requireCurrentProjection(target.fence.catalog_revision, target.descriptor.indexes_json, routing.snapshot.value.catalog_revision, checked.descriptor.indexes_json);
+                } else if (gate.decision_group != null and !std.mem.eql(u8, checked.descriptor.indexes_json, target.descriptor.indexes_json))
                     return error.StorageReadTemporarilyUnavailable;
             }
             try checkActive(source, read.fence, read.cancellation, deadline);
@@ -3858,18 +3864,20 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 _ = try quorum.nextWait();
                 const remaining = quorum.clock.deadline_ns.? -| quorum.clock.nowNs();
                 if (remaining == 0) return error.DeadlineExceeded;
+                const until_ns = @import("antfly_platform").time.monotonicNs() +| remaining;
+                var bound = fence;
+                const pair = catalog.AdmissionCancellation{ .request = quorum.cancellation, .admission = fence.admission_cancellation };
+                var budget = owner.catalog.budget(until);
+                budget.cancellation = pair.token();
+                const descriptor = try owner.loadDecisionDescriptor(a, table, &bound, .{ .refresh = true }, budget);
                 var read = TableHost.StatementRead{
                     .owner = owner,
                     .table = table,
-                    .descriptor = try owner.loadDescriptorWithContext(a, group, table, .{
-                        .deadline_ns = until,
-                        .deadline_io = owner.catalog.budget(null).io,
-                        .cancellation = quorum.cancellation,
-                    }),
-                    .fence = fence,
+                    .descriptor = descriptor,
+                    .fence = bound,
                     .participant = null,
                     .work = .{ .token = token, .receipt = receipt },
-                    .deadline_ns = @import("antfly_platform").time.monotonicNs() +| remaining,
+                    .deadline_ns = until_ns,
                     .cancellation = quorum.cancellation,
                 };
                 defer read.descriptor.deinit(a);
@@ -6240,6 +6248,20 @@ const ConsensusWait = struct {
         return .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(wait_ns) } };
     }
 };
+
+fn requireCurrentProjection(revision: u64, indexes: []const u8, current_revision: u64, current_indexes: []const u8) !void {
+    if (revision == 0 or current_revision < revision or !std.mem.eql(u8, indexes, current_indexes))
+        return error.StorageReadTemporarilyUnavailable;
+}
+
+test "QuePaxa mounted votes and artifact controls reject stale projections before dispatch" {
+    try requireCurrentProjection(7, "old", 7, "old");
+    // Unrelated catalog changes do not invalidate an unchanged projection.
+    try requireCurrentProjection(7, "old", 8, "old");
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, requireCurrentProjection(7, "old", 8, "new"));
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, requireCurrentProjection(8, "new", 7, "new"));
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, requireCurrentProjection(0, "old", 7, "old"));
+}
 
 fn checkActive(source: *writes.ProvisionedTableWriteSource, fence: metadata.CatalogRouteFence, cancellation: types.CancellationToken, deadline: u64) !void {
     try cancellation.check();

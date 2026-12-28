@@ -19261,12 +19261,18 @@ pub const DataServer = struct {
         upload_standby_journal: bool = false,
         publication_digest: [32]u8 = @splat(0),
         next_chunk: usize = 0,
-        graph_publication: bool = false,
+        // Non-graph commands have no DAG routing dependency. A graph upload
+        // must finish under the same routing mode that selected its manifest.
+        graph_upload_has_dag: ?bool = null,
         table_name: ?[]u8 = null,
         raft_work: ?RaftLocalWork = null,
         work_token: ?@import("quepaxa_table.zig").WorkToken = null,
         scheduled: ?DeferredWork = null,
         work_fence: ?antfly.metadata_api.CatalogRouteFence = null,
+
+        fn requireUploadRoute(self: *const ArtifactPublicationJob, has_dag: bool) !void {
+            if (self.graph_upload_has_dag) |prior| if (prior != has_dag) return error.TopologyChanged;
+        }
 
         /// Complete one attempt and transfer the following task, if any,
         /// into the current worker. Upload handoff moves the entire slot.
@@ -19478,7 +19484,7 @@ pub const DataServer = struct {
         return metadata.graphPublicationJournalReady(source.fence, .{ .deadline_ns = deadline.deadline_ns.?, .io = self.dataRaftIo(), .cancellation = &signal });
     }
 
-    fn captureArtifactWorkRoute(job: *ArtifactPublicationJob, cancellation: antfly.db.types.CancellationToken) !void {
+    fn captureArtifactWorkRoute(job: *ArtifactPublicationJob, cancellation: antfly.db.types.CancellationToken) !bool {
         const self = job.server;
         const table_catalog = antfly.public_api.table_catalog;
         var budget = self.write_source.catalog.budget(null);
@@ -19497,6 +19503,7 @@ pub const DataServer = struct {
         var fence = snapshot.fenceForRoute(snapshot.routeForRange(range));
         table_catalog.narrowRouteFenceBudget(&fence, budget);
         job.work_fence = fence;
+        return snapshot.has_dag;
     }
 
     fn submitArtifactPublicationBatch(job: *ArtifactPublicationJob, request: antfly.db.types.BatchRequest, route: DataRaftBatchRoute) !void {
@@ -19578,12 +19585,17 @@ pub const DataServer = struct {
         const codec = @import("antfly_local_sources").storage_db_artifact_publication_transport_codec;
         const transport = @import("antfly_local_sources").storage_db_artifact_publication_transport;
         const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown };
-        const table_has_dag = try resolveArtifactPublicationTable(job, &cancellation);
+        const routing_has_dag = try resolveArtifactPublicationTable(job, &cancellation);
         const table_name = job.table_name.?;
         const control_route = artifactPublicationRoute(&cancellation, false);
         if (job.work_token == null and self.data_raft == null) return error.ArtifactCatalogDrift;
-        if (job.work_token != null or (job.raft_work != null and statementProtocolReady()))
-            try captureArtifactWorkRoute(job, cancellation.token());
+        // Index DDL can change graph routing without moving this namespace.
+        // Choose the journal and recovery path from the same cut as the fence.
+        const table_has_dag = if (job.work_token != null or (job.raft_work != null and statementProtocolReady()))
+            try captureArtifactWorkRoute(job, cancellation.token())
+        else
+            routing_has_dag;
+        try job.requireUploadRoute(table_has_dag);
         // Both proposal encodings use the same ordered owner and activation policy.
         if (std.mem.startsWith(u8, job.proposal.command, "ACP1")) {
             const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
@@ -19620,10 +19632,9 @@ pub const DataServer = struct {
             // publication_digest against all command bytes. Reuse that digest
             // instead of hashing a maximum-size payload two more times here.
             if (!std.mem.eql(u8, &command.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
-            // The compact routing observation selects transport only. The
-            // ordered writer still checks any binding installed since this cut.
-            job.graph_publication = table_has_dag and command.mode == .publish and command.producer_kind == .graph;
-            if (job.proposal.command.len <= codec.chunk_bytes and !job.graph_publication) {
+            if (command.mode == .publish and command.producer_kind == .graph) job.graph_upload_has_dag = table_has_dag;
+            const graph_publication = job.graph_upload_has_dag orelse false;
+            if (job.proposal.command.len <= codec.chunk_bytes and !graph_publication) {
                 var route = local_route;
                 route.local_proposal = &job.observed;
                 defer if (job.observed.index != 0) {
@@ -19638,8 +19649,8 @@ pub const DataServer = struct {
                 hashes[ordinal] = transport.chunkDigest(ordinal, job.proposal.command[offset..@min(offset + codec.chunk_bytes, job.proposal.command.len)]);
             }
             var begin: transport.Request = .{ .action = .begin, .model_reader = command.requiresModelReader(), .repair_reader = command.requiresRepairReader(), .namespace = command.namespace, .publication_digest = command.publication_digest, .command_digest = command.publication_digest, .encoded_len = @intCast(job.proposal.command.len), .chunk_hashes = hashes[0..count], .control = transport.usesReservedControl(command.mode, job.proposal.command.len) };
-            if (job.work_token == null and (command.producer_kind != .graph or job.graph_publication))
-                job.upload_term = try self.selectArtifactUploadFormat(job.proposal.group_id, table_name, &begin, job.graph_publication, cancellation.token());
+            if (job.work_token == null and (command.producer_kind != .graph or graph_publication))
+                job.upload_term = try self.selectArtifactUploadFormat(job.proposal.group_id, table_name, &begin, graph_publication, cancellation.token());
             try submitArtifactPublicationBatch(job, .{ .artifact_publication_transport = begin, .sync_level = .write }, local_route);
             job.upload_standby_journal = begin.standby_journal;
             job.upload_root = begin.proposedManifest().root();
@@ -19683,7 +19694,7 @@ pub const DataServer = struct {
         }
         // The durable recovery hint carries the exact begin index even when
         // this job retried an upload that another leader had already begun.
-        if (job.graph_publication) return;
+        if (job.graph_upload_has_dag orelse false) return;
         var finalize_route = local_route;
         finalize_route.local_proposal = &job.observed;
         try submitArtifactPublicationBatch(job, .{ .artifact_publication_transport = .{ .action = .finalize, .standby_journal = job.upload_standby_journal, .namespace = job.proposal.namespace, .publication_digest = job.publication_digest, .manifest_root = root }, .sync_level = .write }, finalize_route);
@@ -31761,7 +31772,7 @@ pub const DataServer = struct {
             // Once a proposal needs a new observation, do not repeatedly
             // choose a stale index definition from the same replica.
             defer refresh_projection = true;
-            var desc = (if (req.transaction != null and req.transaction.? == .resolve)
+            var desc = (if (req.transaction != null and (req.transaction.? == .resolve or req.transaction.? == .prepare))
                 owner.loadDecisionDescriptor(alloc, table, &candidate, .{ .refresh = refresh_projection }, owner_budget)
             else
                 owner.loadDescriptorWithContext(alloc, group, table, .{
@@ -36037,6 +36048,15 @@ pub const DataServer = struct {
                     required_protocol_version = @max(required_protocol_version, minimum_protocol_version);
                 }
                 const admission_source = if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else &self.write_source;
+                // A queued producer or a prepared vote may still have the
+                // original placement after an index replacement. Rebind only
+                // its projection under ordinary admission, never a decision gate.
+                const bind_projection = linked_storage and req.restore_staging_scope == null and route.initial_child_bootstrap == null and !completion_command and proposal_fence != null and
+                    proposal_fence.?.statement_timeline != null and
+                    ((req.transaction != null and req.transaction.? == .prepare) or req.artifact_catalog != null or
+                        req.artifact_publication != null or req.artifact_publication_transport != null);
+                var projection: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
+                defer if (projection) |*point| point.deinit(alloc);
                 if (req.restore_staging_scope) |scope| {
                     if (comptime linked_storage) {
                         const owner_source = try self.ensureKernelOwnerSource();
@@ -36072,7 +36092,29 @@ pub const DataServer = struct {
                     }
                     const admission_deadline_ns = admission_source.catalog.budget(null).nowNs() +|
                         (deadline_ns - admission_now_ns);
-                    routed_write_admission = try admission_source.acquireProposalAdmission(
+                    if (bind_projection) {
+                        // The snapshot checked under proposal admission owns the
+                        // catalog revision and the physical index definitions.
+                        // A second lookup could observe a different projection.
+                        var point: antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = undefined;
+                        const signal_pair = antfly.public_api.table_catalog.AdmissionCancellation{
+                            .request = route.visibility_cancellation,
+                            .admission = if (route.cancellation) |signal| signal.token() else .none,
+                        };
+                        routed_write_admission = try admission_source.acquireProposalWithRouting(
+                            alloc,
+                            table_name,
+                            fence,
+                            admission_deadline_ns,
+                            signal_pair.token(),
+                            false,
+                            &point,
+                        );
+                        projection = point;
+                        const revision = point.snapshot.value.catalog_revision;
+                        if (revision == 0 or revision < fence.catalog_revision) return error.StorageReadTemporarilyUnavailable;
+                        proposal_fence.?.catalog_revision = revision;
+                    } else routed_write_admission = try admission_source.acquireProposalAdmission(
                         alloc,
                         table_name,
                         fence,
@@ -36109,19 +36151,23 @@ pub const DataServer = struct {
                 const check_pressure = ordinary and storage_owner_descriptor == null and !check_plan and needsDenseRepairWritePreflight(req);
                 const check_groups = ordinary and req.merge_page == null and req.split_replication == null and
                     req.merge_replication == null and (req.writes.len != 0 or req.transforms.len != 0);
-                // The kernel checks dense pressure before inspecting grouped
-                // sources on the same lease. Carry that admission's descriptor
-                // into the log without two more catalog reads.
+                // Keep the paired kernel preflight on the exact descriptor
+                // used for the vote. Other providers keep their own checks.
+                var check_bound_documents = false;
                 if (comptime linked_storage) {
                     if (check_pressure and check_groups and !completion_command and route.index_owner_permission == null) {
                         if (self.kernel_owner_source) |owners| {
-                            var admission_context = completion_context;
-                            if (route.cancellation) |signal| admission_context.cancellation = signal.token();
-                            storage_owner_descriptor = try owners.preflightDocumentProposal(alloc, admission_source.local_write_source, group_id, table_name, req, admission_context);
+                            if (bind_projection) {
+                                check_bound_documents = owners.ownsDocumentProposalChecks(admission_source.local_write_source);
+                            } else {
+                                var admission_context = completion_context;
+                                if (route.cancellation) |signal| admission_context.cancellation = signal.token();
+                                storage_owner_descriptor = try owners.preflightDocumentProposal(alloc, admission_source.local_write_source, group_id, table_name, req, admission_context);
+                            }
                         }
                     }
                 }
-                if (storage_owner_descriptor == null) {
+                if (storage_owner_descriptor == null and !check_bound_documents) {
                     if (check_pressure) try admission_source.preflightDenseRepairWriteAdmission(group_id, table_name);
                     if (check_groups) try admission_source.preflightGroupedSourceWriteAdmission(alloc, group_id, table_name, req);
                 }
@@ -36132,7 +36178,12 @@ pub const DataServer = struct {
                             try owner_source.loadInitialChildDescriptor(alloc, group_id, table_name, bootstrap)
                         else if (onlineMergeMaintenanceScope(req)) |scope|
                             try owner_source.loadOnlineMergeMaintenanceDescriptor(alloc, group_id, table_name, scope)
-                        else if (routed_write_admission != null and routed_write_admission.?.decision_group != null and
+                        else if (projection) |*point| paired: {
+                            const descriptor = try owner_source.loadDescriptorFromRoutingSnapshot(alloc, group_id, table_name, point.snapshot.value);
+                            if (point.authoritativePoint(owner_source.catalog) != null)
+                                decision_point = StatementPoint.bind(owner_source, table_name, proposal_fence.?, &descriptor);
+                            break :paired descriptor;
+                        } else if (routed_write_admission != null and routed_write_admission.?.decision_group != null and
                             proposal_fence.?.statement_timeline != null)
                         decision: {
                             var budget = owner_source.catalog.budget(owner_source.catalog.routeFenceDeadline(proposal_fence.?));
@@ -36151,7 +36202,7 @@ pub const DataServer = struct {
                             try owner_source.loadDescriptorWithContext(alloc, group_id, table_name, completion_context)
                         else
                             try owner_source.loadDescriptor(alloc, group_id, table_name);
-                        if (check_plan) {
+                        if (check_plan or check_bound_documents) {
                             var admission_context = completion_context;
                             if (route.cancellation) |signal| admission_context.cancellation = signal.token();
                             try owner_source.preflightReplicatedWrite(alloc, group_id, table_name, &storage_owner_descriptor.?, req, admission_context);
@@ -36215,7 +36266,7 @@ pub const DataServer = struct {
             var vote: ?statement_commands.StagedPrepare = prepare: {
                 const input = stamped orelse break :prepare null;
                 if (req.transaction == null or req.transaction.? != .prepare) break :prepare null;
-                const fence = route.write_route_fence.?;
+                const fence = proposal_fence.?;
                 const physical = self.dataRaftRealtimeNs();
                 // Staging transforms the request before the per-peer
                 // protocol check. Use the actual pinned packet's floor here.
@@ -85545,6 +85596,9 @@ fn implementationTests() type {
             queued.upload_root = @splat(2);
             queued.upload_term = 6;
             queued.upload_standby_journal = true;
+            try queued.requireUploadRoute(true);
+            try queued.requireUploadRoute(false);
+            queued.graph_upload_has_dag = false;
             queued.publication_digest = @splat(3);
             queued.next_chunk = 4;
             queued.table_name = try alloc.dupe(u8, "items");
@@ -85580,6 +85634,8 @@ fn implementationTests() type {
             try std.testing.expectEqualDeep(queued.upload_root, successor.upload_root);
             try std.testing.expectEqual(queued.upload_term, successor.upload_term);
             try std.testing.expect(successor.upload_standby_journal);
+            try successor.requireUploadRoute(false);
+            try std.testing.expectError(error.TopologyChanged, successor.requireUploadRoute(true));
             try std.testing.expectEqualDeep(queued.publication_digest, successor.publication_digest);
             previous.deinit(previous.ptr);
             try std.testing.expect(!receipt.abandoned());
