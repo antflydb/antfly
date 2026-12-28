@@ -35011,6 +35011,7 @@ pub const IndexManager = struct {
         pending: []PendingDenseVectorMapping,
     ) !void {
         errdefer self.rollbackPendingDenseVectors(entry, pending);
+        var mapping_io = @import("../../benchmark_device_io.zig").CatchUp.begin();
         // Resolve each identity once. Keep the proof on the pending row
         // through commit so publication needs no second lookup or buffer.
         for (pending) |*mapping| {
@@ -35019,6 +35020,7 @@ pub const IndexManager = struct {
             }
             try self.writeDenseVectorMappingTxnOptionalOrdinal(txn, index_name, mapping.doc_key, mapping.vector_id, mapping.vector_fingerprint, mapping.ordinal);
         }
+        if (mapping_io) |*span| span.mark("bookkeeping", "mappings");
         const trace_scope = wal_trace.scope(.hbc_metadata_commit);
         defer trace_scope.end();
         batch.commit() catch |err| {
@@ -35027,8 +35029,10 @@ pub const IndexManager = struct {
             }
             return err;
         };
+        if (mapping_io) |*span| span.mark("bookkeeping", "commit");
         if (!entry.memberBacked() and entry.embedding_names.len == 0)
             applyDenseOrdinalVectorCacheUpdates(self.alloc, entry, pending);
+        if (mapping_io) |*span| span.mark("bookkeeping", "cache");
     }
 
     fn applyDenseOrdinalVectorCacheUpdates(
