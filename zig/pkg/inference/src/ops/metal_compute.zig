@@ -30280,6 +30280,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                                         metal_runtime.beginFrame(frame_runtime) catch break :framed;
                                         var settled = false;
                                         defer if (!settled) metal_runtime.cancelFrame(frame_runtime) catch {};
+                                        // As a plan frame runs it: its parallel row
+                                        // kernels select the wide decode attention, where
+                                        // without them a donor read past 4,096 rows takes
+                                        // the one-thread-per-head kernel (3.5 s at 18,285
+                                        // rows, 50 s at 124,264).
+                                        const parallel_before = self.frame_parallel_row_kernels;
+                                        decoderRuntimeSetParallelRowKernelsOp(@ptrCast(self), true);
+                                        defer decoderRuntimeSetParallelRowKernelsOp(@ptrCast(self), parallel_before);
                                         const framed_result = try metal_runtime.decoderRuntimeApplyPagedKvAttentionSlotOnActiveFrame(self.provider_impl, .{
                                             .destination = destination,
                                             .q = q_mt,
