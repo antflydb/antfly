@@ -127,6 +127,7 @@ pub const Record = struct {
             .lineage = self.fence.statement_timeline.?.lineage,
             .incarnation = lease.binding.domain() orelse return error.InvalidTimelineOwner,
         };
+        try self.requireInstalledPosition(.{ .term = prior.raw_term, .index = prior.raw_index });
         const frozen: visibility.SourceSeal = .{ .plan = prior.plan, .bounds = prior.bounds, .copy = prior.copy };
         try frozen.validate();
         var used_parent_bounds = false;
@@ -145,6 +146,9 @@ pub const Record = struct {
         }
         if (used_parent_bounds) return error.InvalidTimelineOwner;
         try self.requireInstalledPosition(head.position);
+        if (head.position.index > prior.raw_index or head.position.term > prior.raw_term or
+            (head.position.index == prior.raw_index and head.position.term != prior.raw_term))
+            return error.InvalidTimelinePosition;
     }
 
     fn requireInstalledPosition(self: *const Record, position: Position) !void {

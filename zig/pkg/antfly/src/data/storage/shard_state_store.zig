@@ -1955,6 +1955,7 @@ const RouteLineage = struct {
             return error.InvalidTimelineOwner;
         if (replay == null) return null;
         return .{
+            .raw_head = installed,
             .frozen = try decodeStatementEffect(tail[96..208]),
             .seal = (try decodeStatementSeal(tail[96..208])) orelse return error.InvalidTimelineOwner,
             .previous_digest = tail[0..32].*,
@@ -1993,6 +1994,7 @@ const RouteLineage = struct {
 /// parent when the raw successor has been committed. An earlier replayed
 /// entry can belong to a different route further back in this same chain.
 pub const StatementPredecessor = struct {
+    raw_head: StatementPosition,
     frozen: StatementPosition,
     seal: statement_visibility.SourceSeal,
     previous_digest: [32]u8,
@@ -2028,7 +2030,9 @@ pub fn predecessorStatementCut(store: *docstore.DocStore, alloc: std.mem.Allocat
             return error.InvalidTimelineOwner;
     }
     // Read the borrowed edge bytes last. No further reads may replace them.
-    return RouteLineage.inspect(try RouteLineage.read(&txn, group), route_bytes, installed, .{ .term = term, .index = index });
+    var prior = try RouteLineage.inspect(try RouteLineage.read(&txn, group), route_bytes, installed, .{ .term = term, .index = index }) orelse return error.InvalidTimelineOwner;
+    prior.raw_head = head.position;
+    return prior;
 }
 
 pub const StatementCut = struct {
@@ -6642,6 +6646,7 @@ test "shard state snapshot recovers the installed statement route after owner re
                         group: u64 = 91,
                         table: []const u8,
                         active_bounds: [32]u8,
+                        observed_position: ?receipts.OrderedApplyReceipt = null,
 
                         pub fn replayHead(self: @This(), lineage: [16]u8, expected_bounds: [32]u8) !?receipts.visibility.Progress {
                             if (!std.meta.eql(expected_bounds, self.active_bounds)) return error.InvalidTimelineOwner;
@@ -6650,7 +6655,9 @@ test "shard state snapshot recovers the installed statement route after owner re
                             const effective = receipts.visibility.Owner{ .lineage = lineage, .incarnation = self.binding.domain() orelse return error.InvalidTimelineOwner };
                             const marker = try receipts.readOrderedApplyReceiptTxn(&tx) orelse return null;
                             try receipts.visibility.verifyHead(&tx, effective, marker);
-                            return try receipts.visibility.Progress.load(&tx, effective);
+                            var progress = try receipts.visibility.Progress.load(&tx, effective);
+                            if (self.observed_position) |override| progress.position = override;
+                            return progress;
                         }
 
                         pub fn applyOrderedTimelineBaseline(_: @This(), _: receipts.visibility.Entry, _: @FieldType(receipts.visibility.Progress, "closed"), _: [32]u8) !receipts.visibility.InstalledBaseline {
@@ -6678,6 +6685,8 @@ test "shard state snapshot recovers the installed statement route after owner re
                         .current_route = cut.route[0..32].*,
                         .frozen_term = historical.frozen.term,
                         .frozen_index = historical.frozen.index,
+                        .raw_term = historical.raw_head.term,
+                        .raw_index = historical.raw_head.index,
                         .plan = historical.seal.plan,
                         .bounds = historical.seal.bounds,
                         .copy = historical.seal.copy,
@@ -6697,6 +6706,17 @@ test "shard state snapshot recovers the installed statement route after owner re
                     try std.testing.expectError(error.InvalidTimelineOwner, installed_route.value.requireNativeCoverage(native_check, claim));
                     native_check.active_bounds = installed_route.value.bounds;
                     try installed_route.value.requireNativeCoverage(native_check, claim);
+                    // The mounted prefix can trail the durable raw projection
+                    // after a crash. It cannot overtake or contradict it.
+                    var ahead = claim;
+                    ahead.raw_index += 2;
+                    var recovered_check = native_check;
+                    recovered_check.observed_position = .{ .term = ahead.raw_term, .index = ahead.raw_index - 1 };
+                    try installed_route.value.requireNativeCoverage(recovered_check, ahead);
+                    recovered_check.observed_position = .{ .term = ahead.raw_term + 1, .index = ahead.raw_index };
+                    try std.testing.expectError(error.InvalidTimelinePosition, installed_route.value.requireNativeCoverage(recovered_check, ahead));
+                    recovered_check.observed_position = .{ .term = ahead.raw_term, .index = ahead.raw_index + 1 };
+                    try std.testing.expectError(error.InvalidTimelinePosition, installed_route.value.requireNativeCoverage(recovered_check, ahead));
                     const confirmed = try activation.Split.Installed.recover(a, &prepared, prepared.next.ranges[0], proof, key.public_key, 0, &installed_route.value, native_check, key);
                     try std.testing.expectEqualDeep(installed_left, confirmed);
                 }

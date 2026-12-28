@@ -85,6 +85,8 @@ pub const StatementPredecessor = struct {
     current_route: [32]u8,
     frozen_term: u64,
     frozen_index: u64,
+    raw_term: u64,
+    raw_index: u64,
     plan: [32]u8,
     bounds: [32]u8,
     copy: [32]u8,
@@ -94,6 +96,8 @@ pub const StatementPredecessor = struct {
         errdefer writer.deinit();
         try writer.int(u64, self.frozen_term);
         try writer.int(u64, self.frozen_index);
+        try writer.int(u64, self.raw_term);
+        try writer.int(u64, self.raw_index);
         inline for (.{ self.current_route, self.plan, self.bounds, self.copy }) |bytes|
             try writer.bytes_list.appendSlice(alloc, &bytes);
         return writer.finish();
@@ -103,13 +107,17 @@ pub const StatementPredecessor = struct {
         var reader = try Reader.init(encoded, .statement_predecessor);
         const term = try reader.int(u64);
         const index = try reader.int(u64);
-        if (term == 0 or index == 0 or reader.encoded.len - reader.position != 128)
+        const raw_term = try reader.int(u64);
+        const raw_index = try reader.int(u64);
+        if (term == 0 or index == 0 or raw_term < term or raw_index <= index or reader.encoded.len - reader.position != 128)
             return error.InvalidProjectionWire;
         const bytes = reader.encoded[reader.position..];
         return .{
             .current_route = bytes[0..32].*,
             .frozen_term = term,
             .frozen_index = index,
+            .raw_term = raw_term,
+            .raw_index = raw_index,
             .plan = bytes[32..64].*,
             .bounds = bytes[64..96].*,
             .copy = bytes[96..128].*,
@@ -767,6 +775,8 @@ test "projection wire rejects truncation and trailing bytes" {
         .current_route = @splat(1),
         .frozen_term = 3,
         .frozen_index = 4,
+        .raw_term = 4,
+        .raw_index = 6,
         .plan = @splat(2),
         .bounds = @splat(3),
         .copy = @splat(4),

@@ -2153,6 +2153,18 @@ first unseen transition against the local owner before accepting a newer
 snapshot. This history changes on topology transitions alone. Ordinary
 queries neither append to it nor consult it to choose a read timestamp.
 
+During cold recovery the raw projection may already hold the successor
+while consensus redelivers an entry from an earlier range. Match the
+entry, including term and payload, with the durable projection and
+identify its route in the validated chain. Reject zero parent digests
+even on an empty receiver. A gap between freeze and installation is
+not evidence of a statement effect. The mounted receipt must match
+the exact final frozen parent or belong to the current range between
+the installation and the raw projected head. Check both terms for an
+equal log position. Coverage lets replay move forward without applying
+the entry again. It cannot supply the original outcome of an outstanding
+client request.
+
 The successor starts at the greatest logical assignment or close of every
 parent. A child receives no history before this instant. A retained parent
 database must match the exact drained receipt and clock again at install.
