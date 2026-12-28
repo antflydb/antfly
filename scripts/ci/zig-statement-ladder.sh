@@ -494,7 +494,7 @@ run_profile stress-medium
 run_convergence() {
     ANTFLY_STATEMENT_PHASES=1 ANTFLY_COMPARISON_ARM=fresh \
         ANTFLY_COMPARISON_SIZE="$2" ANTFLY_COMPARISON_WORKLOAD="$3" \
-        ANTFLY_COMPARISON_DRAIN=1 ANTFLY_READER_PERIOD_MS="$4" \
+        ANTFLY_COMPARISON_CONVERGENCE_ONLY=1 ANTFLY_COMPARISON_DRAIN=1 ANTFLY_READER_PERIOD_MS="$4" \
         ANTFLY_COMPARISON_REPORT="$reports/$1.json" \
         run_case test_hourly_comparison "$1" test_hourly_comparison
 }

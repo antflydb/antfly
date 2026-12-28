@@ -81,11 +81,8 @@ class HostActivity:
         self.longest_gap = 0.0
 
     @contextmanager
-    def monitoring(self, enabled, current_batch, *, interval=1.0):
+    def monitoring(self, current_batch, *, interval=1.0):
         """Independently sample even during a slow write or a slow disk walk."""
-        if not enabled:
-            yield
-            return
         stop = Event()
 
         def monitor():
@@ -190,7 +187,7 @@ def test_host_monitor_catches_new_process_without_writer_or_sampler_progress(
     monkeypatch.setattr(
         time, "monotonic_ns", lambda: (activity.samples + 1) * 1_000_000_000
     )
-    with activity.monitoring(True, lambda: 3, interval=0.005):
+    with activity.monitoring(lambda: 3, interval=0.005):
         assert observed.wait(5)
     assert activity.competitors == {3: dict(cpu_seconds=2, wall_seconds=1)}
     assert activity.samples >= 3 and activity.longest_gap == 1
@@ -214,7 +211,7 @@ def test_host_monitor_propagates_failed_probe(monkeypatch):
 
     monkeypatch.setattr(activity, "sample", sample)
     with pytest.raises(RuntimeError, match="probe"):
-        with activity.monitoring(True, lambda: 0, interval=0.005):
+        with activity.monitoring(lambda: 0, interval=0.005):
             assert failed.wait(5)
 
 
@@ -3329,11 +3326,53 @@ def test_materialized_target_requires_identified_routes():
         client_latencies({"forced/scanner": Counter({5: 1})})
 
 
-def comparison_coverage_fixture():
+def comparison_runner():
     import runpy
 
     root = Path(__file__).resolve().parents[3]
-    runner = runpy.run_path(str(root / "scripts/ci/zig-statement-compare.py"))
+    return runpy.run_path(str(root / "scripts/ci/zig-statement-compare.py"))
+
+
+def require_convergence(report):
+    """Only a verified handoff, terminal retirement and owner drain can stand alone."""
+    assert report["arm"] == "fresh" and report["reader_mode"] == "mixed"
+    assert report["replacement_sync"] == "full_index"
+    seeds = report["seed_receipts"]
+    receipts = report["receipts"]
+    assert len(receipts) == report["batches"] == report["requested"] > 0
+    assert all(r.get("confirmed_ns") is not None for r in (*seeds, *receipts))
+    # require_retirement returns the observed count only after all unique
+    # committed IDs also have a terminal retirement, before the sentinel.
+    assert report.get("retired_after_seed") == len(seeds) > 0
+    assert report.get("retired_after_workload") == len(seeds) + len(receipts)
+    handoff = report.get("write_phases", {}).get("write_retirement_handoff", {})
+    assert handoff.get("samples", 0) > 0
+    # observe_drain requires consecutive fresh publications across all
+    # owners before the deadline. A late recovery never counts as drained.
+    drain = report.get("drain", {})
+    assert drain.get("state") == "drained"
+    assert len(drain.get("observations", ())) >= 2
+
+
+@contextmanager
+def record_workload(report, output, *, convergence_only=False):
+    """Save the workload verdict even when host activity disqualifies timing."""
+    report["convergence_only"] = convergence_only
+    report["host_exclusions"] = comparison_runner()["host_exclusions"](report)
+    report["workload_verified"] = False
+    try:
+        yield
+        if convergence_only:
+            require_convergence(report)
+        report["workload_verified"] = True
+    finally:
+        output.write_text(json.dumps(report, indent=2))
+    if not convergence_only:
+        assert not report["host_exclusions"], report["host_exclusions"]
+
+
+def comparison_coverage_fixture():
+    runner = comparison_runner()
     order = ("upstream", "fresh", "fresh", "upstream")
     runs = []
     for arm in order:
@@ -3346,6 +3385,12 @@ def comparison_coverage_fixture():
         metrics = dict(
             completed=4,
             workload="concurrent",
+            workload_verified=True,
+            convergence_only=False,
+            host_samples=3,
+            host_longest_gap_seconds=1.5,
+            competing_zig_by_batch={},
+            competing_antfly_by_batch={},
             writer_window=dict(materialized=2),
             outcomes={"ok": 4},
             reader_streams=[
@@ -3492,6 +3537,97 @@ def test_comparison_keeps_paced_demand_separate_from_issued_samples():
     assert cadence(metrics) is False
     streams[1].update(issued=4, scheduled=6)
     assert cadence(metrics) is False
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(host_samples=0),
+        dict(host_samples=1),
+        dict(host_longest_gap_seconds=None),
+        dict(host_longest_gap_seconds=2.01),
+        dict(competing_zig_by_batch={3: 1}),
+        dict(competing_antfly_by_batch=None),
+        dict(workload_verified=False),
+    ],
+)
+def test_timing_rejects_unverified_or_unobserved_workloads(change):
+    runner, runs, order = comparison_coverage_fixture()
+    run = runs[1]
+    run["metrics"].update(change)
+    # Reject a questionable repeat even if its process exited successfully
+    # and the arm-level overlap flag stayed false.
+    assert runner["covered_metrics"](run) == set()
+    paired = runner["comparison_coverage"](runs, order)
+    assert paired["upstream"]["comparable_to_fresh"] == []
+
+
+def test_host_classification_preserves_the_workload_verdict(tmp_path):
+    runner, runs, _ = comparison_coverage_fixture()
+    report = runs[1]["metrics"]
+    output = tmp_path / "workload.json"
+    report["competing_zig_by_batch"] = {4: 1}
+    with pytest.raises(AssertionError, match="zig_overlap"):
+        with record_workload(report, output):
+            pass
+    data = json.loads(output.read_text())
+    assert data["workload_verified"] and data["host_exclusions"] == ["zig_overlap"]
+    assert not runner["covered_metrics"](dict(runs[1], metrics=data))
+    # Competition must never hide an incorrect result.
+    with pytest.raises(AssertionError, match="mixed revision"):
+        with record_workload(report, output):
+            raise AssertionError("mixed revision")
+    assert not json.loads(output.read_text())["workload_verified"]
+
+
+def test_convergence_only_needs_proof_and_never_qualifies_timing(tmp_path, monkeypatch):
+    runner, runs, _ = comparison_coverage_fixture()
+    run = runs[1]
+    report = run["metrics"]
+    queue = iter([drain_sample(2), drain_sample(3)])
+    monkeypatch.setitem(observe_drain.__globals__, "debt_sample", lambda _: next(queue))
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    monkeypatch.setattr(time, "monotonic_ns", lambda: 102)
+    report.update(
+        arm="fresh",
+        reader_mode="mixed",
+        seed_receipts=[dict(confirmed_ns=1)],
+        retired_after_seed=1,
+        retired_after_workload=2,
+        write_phases=dict(write_retirement_handoff=dict(samples=1)),
+        drain=observe_drain(None, drain_sample(1), 100),
+    )
+    output = tmp_path / "convergence.json"
+    for overlap in ({}, {4: 1}):
+        report["competing_zig_by_batch"] = overlap
+        with record_workload(report, output, convergence_only=True):
+            pass
+        data = json.loads(output.read_text())
+        assert data["workload_verified"] and data["convergence_only"]
+        assert "convergence_only" in runner["timing_exclusions"](data)
+        assert not runner["covered_metrics"](dict(run, metrics=data))
+    # The default is still a timing run, even with complete drain evidence.
+    with pytest.raises(AssertionError, match="zig_overlap"):
+        with record_workload(report, output):
+            pass
+    for change in (
+        dict(arm="off"),
+        dict(write_phases={}),
+        dict(drain={"state": "timeout"}),
+        dict(retired_after_seed=None),
+        dict(retired_after_workload=1),
+        dict(batches=0),
+    ):
+        with pytest.raises(AssertionError):
+            with record_workload(dict(report, **change), output, convergence_only=True):
+                pass
+        failed = json.loads(output.read_text())
+        assert not failed["workload_verified"]
+        assert failed["host_exclusions"] == ["zig_overlap"]
+    with pytest.raises(AssertionError, match="wrong bucket"):
+        with record_workload(report, output, convergence_only=True):
+            raise AssertionError("wrong bucket")
+    assert not json.loads(output.read_text())["workload_verified"]
 
 
 def test_control_coverage_rejects_missing_failed_and_overlapped_repeats():
@@ -4326,8 +4462,9 @@ def test_hourly_comparison(stateful_api):
 
     trace = bool(os.getenv("ANTFLY_STATEMENT_PHASES"))
     retirement = active and os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1"
+    retired_after_seed = retired_after_workload = None
     if retirement:
-        require_retirement(api, len(seed_receipts))
+        retired_after_seed = require_retirement(api, len(seed_receipts))
     stopped = None
     # Reader-only controls finish before the first write. Capture their
     # slow records too, even with verbose statement tracing disabled.
@@ -4339,9 +4476,8 @@ def test_hourly_comparison(stateful_api):
     # first write. Adding a sampler slot there would run serial readers
     # concurrently and could start a queued reader before the barrier.
     slots = workers if isolated else workers + 1 + int(check_drain)
-    watch_host = os.environ["ANTFLY_COMPARISON_SIZE"] in ("medium", "release")
     with (
-        host_activity.monitoring(watch_host, lambda: len(receipts)),
+        host_activity.monitoring(lambda: len(receipts)),
         ThreadPoolExecutor(slots) as pool,
     ):
         sampler = ResourceSampler(pool, sample)
@@ -4397,7 +4533,9 @@ def test_hourly_comparison(stateful_api):
         end = reader_window.workload_end_ns()
         read_end = data_path.stat().st_size
         if retirement and not stopped:
-            require_retirement(api, len(seed_receipts) + rounds)
+            retired_after_workload = require_retirement(
+                api, len(seed_receipts) + rounds
+            )
         if trace:
             phase_end = api._server.data_log_path.stat().st_size
         # Preserve end-of-workload resources before waiting for drain.
@@ -4584,6 +4722,8 @@ def test_hourly_comparison(stateful_api):
         batches=sum(batches.values()),
         receipts=receipts,
         seed_receipts=seed_receipts,
+        retired_after_seed=retired_after_seed,
+        retired_after_workload=retired_after_workload,
         requested=rounds,
         startup_failure=startup_failure,
         visibility_ms=ready_ms,
@@ -4671,65 +4811,66 @@ def test_hourly_comparison(stateful_api):
     report["p99_observations"] = p99_observations(report)
     if drain is not None:
         report["drain"] = drain
-    Path(os.environ["ANTFLY_COMPARISON_REPORT"]).write_text(
-        json.dumps(report, indent=2)
-    )
-    assert startup_failure is None and stopped is None and all(route_counts), report
-    assert initial == "ok" and (
-        not reader_count or any(r["materialized_temporal"] for r in route_counts[:3])
-    ), report
-    assert set(outcomes) == ({"ok"} if reader_count else set()) and final == [
-        "ok",
-        "ok",
-    ], report
-    assert sentinel == ["ok", "ok"], report
-    if arm == "fresh" and diagnostic and os.getenv("ANTFLY_SLOW_OPERATION_MS") == "0":
-        # A linked ReleaseFast server must observe WAL work in both worker
-        # paths. An inlined weak TLS accessor can silently report all zeros.
-        for op in ("consensus_apply", "consensus_projection"):
-            assert worker_io[op + "_wal_append_ns_samples"] > 0, worker_io
-    if trace and retirement:
-        assert report["write_phases"].get("write_retirement_handoff"), report
-    if not isolated and reader_count:
-        required = {"normal", "forced"} if reader_mode == "mixed" else {"normal"}
-        assert required <= {key.split("/")[0] for key in verified}, report
-        if active:
-            # A quiet probe or a response after the final write cannot
-            # certify acceleration during concurrent ingestion.
-            assert verified["normal/materialized_temporal"] > 0, report
-        if os.environ["ANTFLY_COMPARISON_SIZE"] == "release":
-            # Equal buckets cannot distinguish a changing publication from a
-            # cached seed. Controls without native proofs establish overlap only.
-            evidence = overlap["advanced" if active else "delivered"]
-            assert any(key.startswith("normal/") for key in evidence), overlap
+    with record_workload(
+        report,
+        Path(os.environ["ANTFLY_COMPARISON_REPORT"]),
+        convergence_only=os.getenv("ANTFLY_COMPARISON_CONVERGENCE_ONLY") == "1",
+    ):
+        assert startup_failure is None and stopped is None and all(route_counts), report
+        assert initial == "ok" and (
+            not reader_count
+            or any(r["materialized_temporal"] for r in route_counts[:3])
+        ), report
+        assert set(outcomes) == ({"ok"} if reader_count else set()) and final == [
+            "ok",
+            "ok",
+        ], report
+        assert sentinel == ["ok", "ok"], report
+        if (
+            arm == "fresh"
+            and diagnostic
+            and os.getenv("ANTFLY_SLOW_OPERATION_MS") == "0"
+        ):
+            # A linked ReleaseFast server must observe WAL work in both worker
+            # paths. An inlined weak TLS accessor can silently report all zeros.
+            for op in ("consensus_apply", "consensus_projection"):
+                assert worker_io[op + "_wal_append_ns_samples"] > 0, worker_io
+        if trace and retirement:
+            assert report["write_phases"].get("write_retirement_handoff"), report
+        if not isolated and reader_count:
+            required = {"normal", "forced"} if reader_mode == "mixed" else {"normal"}
+            assert required <= {key.split("/")[0] for key in verified}, report
             if active:
-                assert evidence.get("normal/materialized_temporal", 0) > 0, overlap
-            if reader_mode == "mixed":
-                assert any(key.startswith("forced/") for key in evidence), overlap
-    assert not isolated or outcomes.total() == 4 * rounds, report
-    populated = sum(n > 0 for n in seed_rows_by_range)
-    assert not active or advanced(*cuts, populated), report
-    if arm == "fresh":
-        assert native.complete == native.samples == outcomes["ok"], report[
-            "native_phases"
-        ]
-        for clock_name in ("route", "route_lookup", "route_descriptors"):
-            measured = report["native_phases"]["milliseconds"].get(
-                "admission_" + clock_name, {}
-            )
-            assert measured.get("samples", 0) == native.complete, (
-                clock_name,
-                measured,
-                native.complete,
-            )
-    if check_drain:
-        assert report["drain"]["state"] == "drained", report["drain"]
-    assert not host_activity.compilers, (
-        f"Zig overlap invalidates timing comparison {host_activity.compilers}"
-    )
-    assert not host_activity.competitors, (
-        f"Antfly overlap invalidates timing comparison {host_activity.competitors}"
-    )
+                # A quiet probe or a response after the final write cannot
+                # certify acceleration during concurrent ingestion.
+                assert verified["normal/materialized_temporal"] > 0, report
+            if os.environ["ANTFLY_COMPARISON_SIZE"] == "release":
+                # Equal buckets cannot distinguish a changing publication from a
+                # cached seed. Controls without native proofs establish overlap only.
+                evidence = overlap["advanced" if active else "delivered"]
+                assert any(key.startswith("normal/") for key in evidence), overlap
+                if active:
+                    assert evidence.get("normal/materialized_temporal", 0) > 0, overlap
+                if reader_mode == "mixed":
+                    assert any(key.startswith("forced/") for key in evidence), overlap
+        assert not isolated or outcomes.total() == 4 * rounds, report
+        populated = sum(n > 0 for n in seed_rows_by_range)
+        assert not active or advanced(*cuts, populated), report
+        if arm == "fresh":
+            assert native.complete == native.samples == outcomes["ok"], report[
+                "native_phases"
+            ]
+            for clock_name in ("route", "route_lookup", "route_descriptors"):
+                measured = report["native_phases"]["milliseconds"].get(
+                    "admission_" + clock_name, {}
+                )
+                assert measured.get("samples", 0) == native.complete, (
+                    clock_name,
+                    measured,
+                    native.complete,
+                )
+        if check_drain:
+            assert report["drain"]["state"] == "drained", report["drain"]
 
 
 @pytest.mark.skipif(

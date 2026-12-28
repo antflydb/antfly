@@ -140,6 +140,37 @@ def offered_p99_observable(metrics):
     )
 
 
+def host_exclusions(metrics, *, compiler_overlap=False):
+    """A missing observation is not evidence that no other work ran."""
+    reasons = []
+    samples = metrics.get("host_samples")
+    gap = metrics.get("host_longest_gap_seconds")
+    # The independent one-second monitor samples both endpoints. Allow
+    # scheduling jitter, but exclude gaps spanning two polling intervals.
+    if type(samples) is not int or samples < 2:
+        reasons.append("missing_host_samples")
+    if type(gap) not in (int, float) or not 0 < gap <= 2:
+        reasons.append("host_probe_gap")
+    for name in ("zig", "antfly"):
+        competing = metrics.get("competing_" + name + "_by_batch")
+        if not isinstance(competing, dict):
+            reasons.append("missing_" + name + "_samples")
+        elif competing or (name == "zig" and compiler_overlap):
+            reasons.append(name + "_overlap")
+    return reasons
+
+
+def timing_exclusions(metrics, *, compiler_overlap=False):
+    reasons = host_exclusions(metrics, compiler_overlap=compiler_overlap)
+    if metrics.get("convergence_only") is not False:
+        reasons.append(
+            "convergence_only"
+            if metrics.get("convergence_only")
+            else "missing_timing_intent"
+        )
+    return reasons
+
+
 def covered_metrics(run):
     """Check the sample populations independently of the latency limits."""
     metrics = run.get("metrics", {})
@@ -148,7 +179,8 @@ def covered_metrics(run):
     if (
         run.get("exit_code") != 0
         or run.get("compiler_overlap") is not False
-        or metrics.get("competing_antfly_by_batch")
+        or metrics.get("workload_verified") is not True
+        or timing_exclusions(metrics)
         or not reads
         or metrics.get("outcomes") != {"ok": reads}
         or not writes
@@ -532,10 +564,11 @@ def main():
                 or sample["zig_processes"]
             )
             run["antfly_overlap"] = bool(metrics.get("competing_antfly_by_batch"))
-            if args.size == "release" and (
-                run["compiler_overlap"] or run["antfly_overlap"]
-            ):
-                print("Competing Zig or Antfly workload during", arm, flush=True)
+            run["timing_exclusions"] = timing_exclusions(
+                metrics, compiler_overlap=run["compiler_overlap"]
+            )
+            if run["timing_exclusions"]:
+                print("Timing excluded", arm, run["timing_exclusions"], flush=True)
                 failed = True
             run["offered_p99_observable"] = offered_p99_observable(metrics)
             if check_targets and run["offered_p99_observable"] is False:

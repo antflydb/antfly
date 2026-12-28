@@ -670,7 +670,7 @@ def require_retirement(api, expected):
             count, pending = retirement_counts(events)
             if count == expected and not pending:
                 print(f"hourly retired={count} pending=0", flush=True)
-                return
+                return count
             if count > expected or time.monotonic() >= deadline:
                 pytest.fail(f"expected={expected} commits={count} pending={pending}")
             time.sleep(0.25)
