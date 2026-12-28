@@ -706,7 +706,10 @@ pub const CloseSchedule = struct {
             const observed = self.observed[i].sample(physical_ns);
             // Keep the worker's own eligible floor through a lost close
             // or handoff without overwriting concurrently pending hints.
-            if (!future) self.observed[i].record(floor, physical_ns);
+            // An older attempt may be much further ahead after rollback.
+            // Keep the nearest pending tick even if it is not yet reachable.
+            // Only a later sweep may use this newly recorded observation.
+            self.observed[i].record(floor, physical_ns);
             if (!sample and !future) continue;
 
             // dispatch already retained even a future value in attempted.
@@ -1285,6 +1288,24 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     _ = schedule.sweepTime(physical + 1);
     try std.testing.expectEqual(@as(?Time, later), try schedule.target("docs", mounted).through(idle));
     schedule.finish(2 * q);
+    // A completed, higher attempt must not hide a newly delivered
+    // logical suffix while the worker clock is catching back up.
+    var behind: CloseSchedule = .{};
+    behind.dispatch(0);
+    behind.finish(0);
+    behind.committed("docs", 1, past, physical + q);
+    behind.dispatch(1);
+    _ = behind.sweepTime(physical + q);
+    behind.finish(1);
+    behind.committed("docs", 1, later_bytes, physical + 1);
+    behind.dispatch(period);
+    _ = behind.sweepTime(physical);
+    try std.testing.expect(try behind.target("docs", mounted).through(idle) == null);
+    behind.finish(period);
+    behind.dispatch(2 * period);
+    _ = behind.sweepTime(physical + 1);
+    try std.testing.expectEqual(@as(?Time, later), try behind.target("docs", mounted).through(idle));
+
     // A recreated table can have the same name and logical time.
     var recreated = schedule;
     recreated.committed("docs", 23, later_bytes, physical + 1);
