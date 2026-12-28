@@ -3805,8 +3805,11 @@ fn lateVisibilityExactCandidateBudgetFromRaw(raw: ?[]const u8) u32 {
     return if (parsed == 0) std.math.maxInt(u32) else parsed;
 }
 
+threadlocal var test_exact_candidate_budget: ?u32 = null;
+
 /// Shared ceiling for plans that leave exact predicate evaluation to candidates.
 pub fn lateVisibilityExactCandidateBudget() u32 {
+    if (builtin.is_test) if (test_exact_candidate_budget) |budget| return budget;
     return lateVisibilityExactCandidateBudgetFromRaw(getenv("ANTFLY_TEXT_LATE_VISIBILITY_EXACT_CANDIDATE_BUDGET"));
 }
 
@@ -17762,6 +17765,20 @@ fn searchTextQueryScoped(
         else
             !collect_window_candidates or candidate_limit >= full_candidate_limit or
                 (result.total_hits_relation == .exact and result.total_hits <= candidate_limit);
+        // The scorer selected a bounded relevance window. A key predicate
+        // narrows eligibility, but cannot prove that later matches would
+        // sort behind this page. Reject before loading or shaping hits.
+        if (requires_field_sort and !candidates_exhausted) {
+            logExactSortBudgetRejection(
+                "text",
+                .text_field_sort_candidate_window,
+                effective_req.index_name,
+                result.total_hits,
+                candidate_limit,
+                field_sort_plan,
+            );
+            return error.QueryCandidateBudgetExceeded;
+        }
         const candidate_ceiling_reached = candidate_limit >= candidate_ceiling;
         const candidate_tail_score: ?f32 = if (result.hits.len > 0)
             result.hits[result.hits.len - 1].score
@@ -17910,17 +17927,6 @@ fn searchTextQueryScoped(
         {
             out.total_hits = visible_candidate_count;
             out.total_hits_relation = .gte;
-        }
-        if (doc_predicate == null and requires_field_sort and !candidates_exhausted) {
-            logExactSortBudgetRejection(
-                "text",
-                .text_field_sort_candidate_window,
-                effective_req.index_name,
-                result.total_hits,
-                candidate_limit,
-                field_sort_plan,
-            );
-            return error.QueryCandidateBudgetExceeded;
         }
         try checkSearchRequestDeadline(effective_req);
         if (requires_field_sort) {
@@ -34780,16 +34786,16 @@ test "text score query exposes score top k sort profile" {
     const text_fields_beta = [_]introducer_mod.TextField{.{ .field_name = "body", .text = "beta" }};
     const docs = [_]introducer_mod.TextDocument{
         .{
-            .id = "doc:a",
-            .stored_data = "{\"body\":\"alpha\"}",
-            .text_fields = &text_fields_alpha,
-            .doc_ordinal = 101,
-        },
-        .{
             .id = "doc:b",
             .stored_data = "{\"body\":\"alpha beta\"}",
             .text_fields = &text_fields_beta,
             .doc_ordinal = 102,
+        },
+        .{
+            .id = "doc:a",
+            .stored_data = "{\"body\":\"alpha\"}",
+            .text_fields = &text_fields_alpha,
+            .doc_ordinal = 101,
         },
     };
     const segment = try introducer_mod.buildSegmentFromTextWithAnalysisOptions(alloc, &docs, &analysis_mod.default_analyzer, .{}, .{});
@@ -34933,6 +34939,45 @@ test "text score query exposes score top k sort profile" {
     try std.testing.expectEqual(@as(usize, 1), source_result.hits.len);
     try std.testing.expectEqual(@as(usize, 1), harness.load_count);
     try std.testing.expectEqualStrings("{\"body\":\"primary:doc:a\"}", source_result.hits[0].stored_data.?);
+
+    // Only one score candidate fits. Its physical ID sorts last by the
+    // requested order. A storage predicate cannot certify an incomplete
+    // window, but it may reduce the eligible population to fit exactly.
+    const Gate = struct {
+        only_a: bool = false,
+        fn allows(raw: *anyopaque, key: []const u8) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return !self.only_a or std.mem.eql(u8, key, "doc:a");
+        }
+    };
+    var gate: Gate = .{};
+    const req: types.SearchRequest = .{
+        .index_name = "ft",
+        .include_stored = false,
+        .limit = 1,
+        .order_by = &.{.{ .field = "_id" }},
+        .native_key_predicate = .{ .ptr = &gate, .allows = Gate.allows },
+    };
+    const executor: SearchTextQueryExecutor = .{
+        .ctx = &harness,
+        .text_index_entry = Harness.textIndexEntry,
+        .text_index_is_chunk_backed = Harness.textIndexIsChunkBacked,
+        .search_match_all = Harness.searchMatchAll,
+        .project_stored_search = Harness.projectStoredSearch,
+        .load_stored = Harness.loadStored,
+        .postprocess = Harness.postprocess,
+    };
+    test_exact_candidate_budget = 1;
+    defer test_exact_candidate_budget = null;
+    const before = harness.postprocess_count;
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, searchTextQuery(alloc, req, .{ .match_all = {} }, executor));
+    try std.testing.expectEqual(before, harness.postprocess_count);
+    gate.only_a = true;
+    var complete = try searchTextQuery(alloc, req, .{ .match_all = {} }, executor);
+    defer complete.deinit();
+    try std.testing.expectEqual(1, complete.total_hits);
+    try std.testing.expectEqual(1, complete.hits.len);
+    try std.testing.expectEqualStrings("doc:a", complete.hits[0].id);
 }
 
 test "text query drops hits with missing stored documents and lowers total_hits" {
