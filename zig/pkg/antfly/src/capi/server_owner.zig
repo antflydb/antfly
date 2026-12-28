@@ -10498,12 +10498,10 @@ pub fn storageOwnerSnapshotCapture(owner: ?*anyopaque, group_id: u64, through_in
         return storageOwnerStatusFromError(err);
     };
     capture.* = .{ .capture = pinned };
-    if (handle.db.core.primary_store_owner.lsmBackend()) |backend| {
-        if (backend.directoryKeyForRead()) |key| capture.managed_source = .{
-            .primary = key,
-            .frozen = if (pinned.archive != null) handle.db.frozen_directory_key else null,
-        };
-    }
+    if (handle.db.core.primary_store_owner.storageMount().directoryKeyForRead()) |key| capture.managed_source = .{
+        .primary = key,
+        .frozen = if (pinned.archive != null) handle.db.frozen_directory_key else null,
+    };
     out_capture.* = capture;
     return .ok;
 }

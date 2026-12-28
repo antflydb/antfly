@@ -141,14 +141,20 @@ pub const Mount = struct {
         return Manager.initWithOptions(alloc, path, options);
     }
 
+    /// Borrow one provider for the whole read, including any retained files.
+    /// A later operation observes a completed rewrap through the same mount.
+    pub fn directoryKeyForRead(self: Mount) ?lsm_backend_mod.DirectoryKey {
+        const backend = self.primary orelse return null;
+        return backend.directoryKeyForRead();
+    }
+
     pub fn checkpoint(self: Mount, io: std.Io, artifact_version: u32) !lsm_backend_mod.Options {
         var opts = lsm_backend_mod.Options{
             .backend = .{ .read_only = true, .create_if_missing = false },
             .read_runtime = lsm_backend_mod.storage_io.ReadRuntime.init(io),
         };
         if (@import("../lsm_backend/wal_checkpoint.zig").isManagedVersion(artifact_version)) {
-            const owner = self.primary orelse return error.LsmDirectoryKeyRequired;
-            opts.directory_key = owner.directoryKeyForRead() orelse return error.LsmDirectoryKeyRequired;
+            opts.directory_key = self.directoryKeyForRead() orelse return error.LsmDirectoryKeyRequired;
         } else if (artifact_version >= 2) {
             const owner = self.primary orelse return error.LsmWalKeyRequired;
             opts.wal_protection = owner.options.wal_protection orelse return error.LsmWalKeyRequired;

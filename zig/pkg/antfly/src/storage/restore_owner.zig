@@ -57,8 +57,7 @@ fn snapshotRecord(source: Source) backups.ShardSnapshot {
 }
 
 fn restoreSpoolKey(target: *db.DB, scope: staging.Scope, owner: *[64]u8) ?@import("antfly_local_sources").common_directory_key.Managed {
-    const primary = target.core.primary_store_owner.lsmBackend() orelse return null;
-    const mounted = primary.directoryKeyForRead() orelse return null;
+    const mounted = target.core.primary_store_owner.storageMount().directoryKeyForRead() orelse return null;
     owner.* = @import("../api/restore_spool.zig").ownerForScope(scope.digest(), mounted.owner);
     return .{
         .io = mounted.io,
@@ -126,11 +125,11 @@ fn openSourceDecoder(alloc: std.mem.Allocator, env: Environment, target: *db.DB,
             opts.primary_backend.lsm.directory_key.?.owner = directory_owner.*.?;
         } else if (logical_key) return error.LsmDirectoryKeyRequired;
     } else if (directory_owner.*) |owner| {
-        const primary = target.core.primary_store_owner.lsmBackend() orelse return error.NativeBackupRestoreKeyringUnavailable;
-        const mounted = primary.directoryKeyForRead() orelse return error.NativeBackupRestoreKeyringUnavailable;
-        // Use the mounted provider's retained keys with the verified source
-        // owner. The target's owner identity and its write policy stay local.
-        opts.primary_backend.lsm.directory_key = .{ .io = mounted.io, .provider = mounted.provider, .owner = owner };
+        // Reuse the provider selected for this decoder's spools, even if a
+        // concurrent rewrap changes the mount. Only the archive supplies the
+        // verified read owner. The target's write policy stays local.
+        const key = protection orelse return error.NativeBackupRestoreKeyringUnavailable;
+        opts.primary_backend.lsm.directory_key = .{ .io = key.io, .provider = key.provider, .owner = owner };
     }
     const vectors = if (physical or try restoreFilePresent(alloc, env.io, path, vector_spool.basename ++ "/" ++ vector_spool.marker_name))
         try vector_spool.View.open(alloc, env.io, path, null, &manifest, input.scope, protection orelse return error.LsmDirectoryKeyRequired)
@@ -513,7 +512,11 @@ fn releaseSourceAt(alloc: std.mem.Allocator, env: Environment, scope: staging.Sc
     if (existing) |bytes| {
         defer alloc.free(bytes);
         if (!std.mem.eql(u8, bytes, &scope.digest())) return error.RestoreStagingScopeChanged;
-        return;
+        const confirmed = transition.confirmRetirement() catch |err| switch (err) {
+            error.GenerationDurabilityUncertain, error.GenerationRollbackDurabilityUncertain => return error.RestoreSourceDurabilityUncertain,
+            else => return err,
+        };
+        if (confirmed) return;
     }
     var candidate = try transition.beginStaging();
     defer candidate.deinit();
@@ -1596,6 +1599,59 @@ test "restore owner verified decoder protects portable staging across reopen" {
     try testVerifiedDecoderOrigin(true, false, true, .bounded);
 }
 
+fn testInterruptedRelease(alloc: std.mem.Allocator, env: Environment, target: *db.DB, scope: staging.Scope) !void {
+    const spool = @import("../api/restore_spool.zig");
+    var scoped_owner: [64]u8 = undefined;
+    const key = restoreSpoolKey(target, scope, &scoped_owner) orelse return error.TestUnexpectedResult;
+    for ([_]bool{ true, false }) |prepared| {
+        var work = env;
+        const root = try std.fmt.allocPrint(alloc, "{s}.release-{s}", .{ env.cache_path, if (prepared) "prepared" else "committed" });
+        defer alloc.free(root);
+        work.cache_path = root;
+        try @import("antfly_runtime_fs").fs_paths.createDirPathPortable(env.io, root);
+        {
+            var source = try spool.Spool.open(alloc, env.io, root, 3, key);
+            defer source.deinit();
+            _ = try source.append(0, "row", &.{});
+            try source.file.sync(env.io);
+        }
+        const retired = interrupted: {
+            var transition = try generation.beginProcessExclusiveWithRuntimeAndIo(root, env.runtime, env.io);
+            defer transition.deinit();
+            var candidate = try transition.beginStaging();
+            defer candidate.deinit();
+            const marker = try std.fs.path.join(alloc, &.{ candidate.path(), "restore-source.released" });
+            defer alloc.free(marker);
+            _ = try native_backup.writeFileDurable(env.io, marker, &scope.digest());
+            const old = try alloc.dupe(u8, candidate.path());
+            errdefer alloc.free(old);
+            if (prepared) {
+                _ = try candidate.publishPrepared();
+                candidate.abandonForCrashForTest();
+            } else {
+                generation.failNextPublishedParentSyncForTest();
+                try std.testing.expectEqual(generation.PublicationOutcome.durability_uncertain, try candidate.publish());
+            }
+            break :interrupted old;
+        };
+        defer alloc.free(retired);
+        var other = scope;
+        other.plan_digest[0] ^= 1;
+        try std.testing.expectError(error.RestoreStagingScopeChanged, releaseSourceAt(alloc, work, other));
+        try std.testing.expect(try restoreFilePresent(alloc, env.io, retired, spool.key_name));
+        if (!prepared) {
+            generation.failNextReconciliationSyncForTest();
+            try std.testing.expectError(error.RestoreSourceDurabilityUncertain, releaseSourceAt(alloc, work, scope));
+            try std.testing.expect(try restoreFilePresent(alloc, env.io, retired, spool.key_name));
+        }
+        try releaseSourceAt(alloc, work, scope);
+        try std.testing.expect(!try restoreFilePresent(alloc, env.io, retired, spool.key_name));
+        try std.testing.expect(!try restoreFilePresent(alloc, env.io, root, spool.key_name));
+        try std.testing.expect(try restoreFilePresent(alloc, env.io, root, "restore-source.released"));
+        try releaseSourceAt(alloc, work, scope);
+    }
+}
+
 fn testVerifiedDecoder(comptime portable: bool) !void {
     return testVerifiedDecoderOrigin(portable, false, false, .bounded);
 }
@@ -1709,6 +1765,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
     const Keyring = @import("antfly_local_sources").common_secret_keyring.Keyring;
     var source_keys: Keyring = .{ .alloc = alloc, .io = std.testing.io, .path = keyring_path, .wrapping_key_id = "archive" };
     var target_keys: Keyring = .{ .alloc = alloc, .io = std.testing.io, .path = keyring_path };
+    var replacement = target_keys;
     const target_entry = "{\"id\":\"destination\",\"key\":\"" ++ "3131313131313131313131313131313131313131313131313131313131313131" ++ "\"}";
     const archive_entry = "{\"id\":\"archive\",\"key\":\"" ++ "2323232323232323232323232323232323232323232323232323232323232323" ++ "\"}";
     const keyring = "{\"active\":\"destination\",\"keys\":[" ++ target_entry ++ "," ++ archive_entry ++ "]}";
@@ -2144,6 +2201,12 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
     target = try db.DB.open(alloc, target_path, target_options);
     target_open = true;
     try std.testing.expect(target.restore_decoder_cache.decoder == null);
+    // Resolve the next decoder from the mounted provider, not the original
+    // open options. Both keyring instances retain the archived wrapping keys.
+    if (encrypted and portable and mode == .bounded) {
+        const backend = target.core.primary_store_owner.lsmBackend() orelse return error.TestUnexpectedResult;
+        try backend.rewrapDirectoryKey(replacement.provider());
+    }
     if (encrypted and (portable or single_pass or !protected_source)) {
         const key = @import("antfly_local_sources").common_directory_key;
         const envelope_path = try std.fs.path.join(alloc, &.{ cache_path, key.basename });
@@ -2152,6 +2215,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         defer alloc.free(envelope);
         var scratch_owner: [64]u8 = undefined;
         const expected = restoreSpoolKey(&target, scope, &scratch_owner) orelse return error.TestUnexpectedResult;
+        if (portable and mode == .bounded) try std.testing.expect(expected.provider.ptr == replacement.provider().ptr);
         var material = try key.open(alloc, expected, envelope);
         defer material.deinit();
         var other_scope = scope;
@@ -2254,6 +2318,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
     try std.testing.expectEqual(staging.Phase.published, published.phase);
     try std.testing.expect(target.restore_decoder_cache.decoder == null);
     try std.testing.expect(!try generation.hasPublishedGenerationReadWithIo(cache_path, std.testing.io));
+    if (encrypted and portable and mode == .bounded) try testInterruptedRelease(alloc, env, &target, scope);
     const repeated = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .publish }, .{});
     try std.testing.expectEqualSlices(u8, &published.receipt, &repeated.receipt);
     try std.testing.expectError(error.RestoreStagingScopeChanged, executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = source_request }, .{}));
