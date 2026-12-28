@@ -788,17 +788,17 @@ test "retained read client search cohort binds participant readback to transacti
         .completion_context = .{ .batch_decision = &floor },
         .report_post_commit_failure = false,
     };
-    try std.testing.expect(!tryDecisionHandoff(a, options, &participants, @splat(255), 42, .propose));
+    try std.testing.expect(tryDecisionHandoff(a, options, &participants, @splat(255), 42, .propose) == .none);
     try std.testing.expectEqual(2, proof_calls);
     try std.testing.expectEqual(@as(u128, 123), floor.?.instant);
     floor = null;
     options.decision_handoff.?.observe = Handoff.lose;
-    try std.testing.expect(!tryDecisionHandoff(a, options, &participants, @splat(255), 42, .propose));
+    try std.testing.expect(tryDecisionHandoff(a, options, &participants, @splat(255), 42, .propose) == .none);
     try std.testing.expectEqual(4, proof_calls);
     try std.testing.expect(floor == null);
     options.decision_handoff.?.submit = Handoff.late;
     options.external_deadline_ns = platform_time.monotonicNs() + 2 * std.time.ns_per_ms;
-    try std.testing.expect(!tryDecisionHandoff(a, options, &participants, @splat(255), 42, .propose));
+    try std.testing.expect(tryDecisionHandoff(a, options, &participants, @splat(255), 42, .propose) == .none);
     try std.testing.expectEqual(5, proof_calls);
     try std.testing.expectEqual(@as(u128, 124), floor.?.instant);
 
@@ -839,7 +839,7 @@ test "retained read client search cohort binds participant readback to transacti
     try std.testing.expect(floor == null);
     bindDecisionReceipt(options, &participants, @splat(255), 42, response_ack);
     try std.testing.expectEqual(@as(u128, 125), floor.?.instant);
-    try std.testing.expect(!tryDecisionHandoff(a, options, &participants, @splat(255), 42, .propose));
+    try std.testing.expect(tryDecisionHandoff(a, options, &participants, @splat(255), 42, .propose) == .retirement);
     try std.testing.expectEqual(6, proof_calls);
     try std.testing.expectEqual(@as(u128, 125), floor.?.instant);
     try std.testing.expectError(error.InvalidParticipantResponse, accepted.decode(bytes));
@@ -4962,9 +4962,11 @@ fn executeMultiTableCommitOnce(
     // The coordinator has applied COMMIT at .write. Only a fresh public
     // proposal may defer delivery. Explicit durability and index visibility
     // levels, stable sessions and ambiguous decisions keep their barriers.
-    if (collect_decision and !visibility_pending and !propagation_pending and !propagation_failed and
-        tryDecisionHandoff(alloc, options, participants.items, txn_id, commit_version, sync_level))
-    {
+    const background: DecisionBackgroundWork = if (collect_decision and !visibility_pending and !propagation_pending and !propagation_failed)
+        tryDecisionHandoff(alloc, options, participants.items, txn_id, commit_version, sync_level)
+    else
+        .none;
+    if (background == .delivery) {
         const first = participants.items[0];
         if (trace_writer) |tw| tw.traceEvent(&.{ .name = "CommitTransaction", .txn_id = txn_id, .shard_id = "", .timestamp = commit_version });
         return .{ .committed = .{
@@ -4975,7 +4977,8 @@ fn executeMultiTableCommitOnce(
         } };
     }
     var delivery_options = options;
-    if (resume_committed or sync_level == .propose or visibility_pending or propagation_pending or propagation_failed)
+    if (resume_committed or (sync_level == .propose and background != .retirement) or
+        visibility_pending or propagation_pending or propagation_failed)
         delivery_options.statement_retirement = null;
     runResolveFollowerFanout(
         worker,
@@ -8267,14 +8270,16 @@ fn wantsDecisionReceipt(options: ExecuteOptions, count: usize, level: db_mod.typ
         count >= 2 and count <= 64 and options.completion_context.batch_decision != null;
 }
 
-fn tryDecisionHandoff(alloc: std.mem.Allocator, options: ExecuteOptions, participants: []const ParticipantTxn, id: [16]u8, version: u64, level: db_mod.types.SyncLevel) bool {
-    if (!wantsDecisionReceipt(options, participants.len, level)) return false;
-    const port = options.decision_handoff orelse return false;
-    const receipt = options.completion_context.batch_decision orelse return false;
+const DecisionBackgroundWork = enum { none, retirement, delivery };
+
+fn tryDecisionHandoff(alloc: std.mem.Allocator, options: ExecuteOptions, participants: []const ParticipantTxn, id: [16]u8, version: u64, level: db_mod.types.SyncLevel) DecisionBackgroundWork {
+    if (!wantsDecisionReceipt(options, participants.len, level)) return .none;
+    const port = options.decision_handoff orelse return .none;
+    const receipt = options.completion_context.batch_decision orelse return .none;
     const first = participants[0];
-    const fence = first.route_fence orelse return false;
-    const timeline = fence.statement_timeline orelse return false;
-    const context = options.completion_context.platformDeadline() catch return false;
+    const fence = first.route_fence orelse return .none;
+    const timeline = fence.statement_timeline orelse return .none;
+    const context = options.completion_context.platformDeadline() catch return .none;
     // The transport reserves part of this same deadline for the reply.
     const cap = platform_time.monotonicNs() +| (50 + contract.status_server_response_reserve_ms) * std.time.ns_per_ms;
     var groups: [64]u64 = undefined;
@@ -8283,35 +8288,40 @@ fn tryDecisionHandoff(alloc: std.mem.Allocator, options: ExecuteOptions, partici
     const roster = groups[0..participants.len];
     const accepted = port.submit(port.ptr, alloc, first.table_name, fence, id, version, roster, deadline, options.post_commit_cancellation) catch |err| failed: {
         if (StatementWriteTimer.trace) std.debug.print("statement_handoff side=coordinator stage=submit group={} cause={s}\n", .{ first.group_id, @errorName(err) });
+        // Only an already verified coordinator receipt permits the usual
+        // cleanup queue on a transient handoff failure. Still deliver every
+        // follower at .write. acknowledgeStatementWindow checks each receipt
+        // before offering the seal, and a refused queue falls back inline.
+        if (receipt.* != null) return switch (err) {
+            error.Timeout, error.ResourceBudgetExceeded, error.ReadUnavailable => .retirement,
+            else => .none,
+        };
         break :failed null;
     };
     // Verification establishes the floor even if the caller lost time
     // after the acknowledgement. A late proof cannot defer delivery.
     if (accepted) |instant| {
-        if (instant == 0 or instant == std.math.maxInt(u128)) return false;
+        if (instant == 0 or instant == std.math.maxInt(u128)) return .none;
         if (receipt.*) |confirmed| {
             if (confirmed.table_id != fence.table_id or !std.meta.eql(confirmed.lineage, timeline.lineage) or
-                confirmed.instant != instant) return false;
+                confirmed.instant != instant) return .none;
         }
         receipt.* = .{ .table_id = fence.table_id, .lineage = timeline.lineage, .instant = instant };
-        return platform_time.monotonicNs() < deadline;
+        return if (platform_time.monotonicNs() < deadline) .delivery else .none;
     }
-    // The commit acknowledgement proves the floor, not a recovery
-    // reservation. Finish delivery inline without another leader probe.
-    if (receipt.* != null) return false;
 
     // A lost reply or saturated recovery lane says nothing about the
     // logical instant. Recover only that fact from the coordinator before
     // foreground completion can retire the decision. Never infer admission
     // from a successful read or substitute the physical commit_version.
-    const observe = port.observe orelse return false;
-    allowStatementRediscovery(options) catch return false;
+    const observe = port.observe orelse return .none;
+    allowStatementRediscovery(options) catch return .none;
     const limit = platform_time.monotonicNs() +| coordinator_resolution_timeout_ns;
     const until = @min(limit, context.deadline_ns orelse limit, options.external_deadline_ns orelse limit);
-    const proven = observe(port.ptr, alloc, first.table_name, fence, id, version, roster, until, options.post_commit_cancellation) catch return false;
-    if (platform_time.monotonicNs() >= until or proven == 0 or proven == std.math.maxInt(u128)) return false;
+    const proven = observe(port.ptr, alloc, first.table_name, fence, id, version, roster, until, options.post_commit_cancellation) catch return .none;
+    if (platform_time.monotonicNs() >= until or proven == 0 or proven == std.math.maxInt(u128)) return .none;
     receipt.* = .{ .table_id = fence.table_id, .lineage = timeline.lineage, .instant = proven };
-    return false;
+    return .none;
 }
 
 fn statementParticipants(participants: []const ParticipantTxn) !bool {
@@ -8888,6 +8898,10 @@ fn implementationTests() type {
                 decision: ?TxnResolveRequest = null,
                 lose_decision_reply: bool = false,
                 hosted_proposal: bool = false,
+                handoff: enum { timeout, saturated, unavailable_owner, conflicting, rejected, no_receipt, lost_follower, queue_full } = .timeout,
+                submissions: usize = 0,
+                offers: usize = 0,
+                job: ?StatementRetirement = null,
                 receipt_fault: enum { none, empty, wrong_roster, lost_then_empty } = .none,
                 decision_fence: ?StatementFence = null,
                 status_probes: usize = 0,
@@ -8956,6 +8970,7 @@ fn implementationTests() type {
                             try std.testing.expect(req.decision_receipt == null);
                             try std.testing.expect(self.decision != null);
                             self.deliveries += 1;
+                            if (self.handoff == .lost_follower) return error.RaftBatchWriteOutcomeUnknown;
                             return;
                         }
                         try std.testing.expectEqual(7001, group);
@@ -9063,6 +9078,34 @@ fn implementationTests() type {
                     return error.UnexpectedLegacyAck;
                 }
 
+                fn submit(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: StatementFence, _: [16]u8, _: u64, groups: []const u64, _: u64, _: db_mod.types.CancellationToken) !u128 {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqualSlices(u64, &.{ 7001, 7002 }, groups);
+                    try std.testing.expect(self.decisions == 1 and self.deliveries == 0);
+                    self.submissions += 1;
+                    return switch (self.handoff) {
+                        .saturated => error.ResourceBudgetExceeded,
+                        .unavailable_owner => error.ReadUnavailable,
+                        .conflicting => 124,
+                        .rejected => error.InvalidTimelineDecision,
+                        else => error.Timeout,
+                    };
+                }
+
+                fn unavailable(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: StatementFence, _: [16]u8, _: u64, _: []const u64, _: u64, _: db_mod.types.CancellationToken) !u128 {
+                    return error.ReadUnavailable;
+                }
+
+                fn retire(ptr: *anyopaque, work: *const StatementRetirement) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expect(self.deliveries == 1 and self.delivered == 0);
+                    try std.testing.expectEqualDeep(self.decision.?.txn_id, work.txn_id);
+                    try std.testing.expectEqualSlices(u64, &.{ 7001, 7002 }, work.groups[0..work.count]);
+                    self.offers += 1;
+                    if (self.handoff == .queue_full) return error.ResourceBudgetExceeded;
+                    self.job = work.*;
+                }
+
                 fn complete(ptr: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, req: TxnAcknowledgeManyRequest) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (self.barrier != null) {
@@ -9118,6 +9161,40 @@ fn implementationTests() type {
                 const token = try @import("antfly_local_sources").api_query_contract.encodeStatementRevision(std.testing.allocator, "docs", floor);
                 defer std.testing.allocator.free(token);
                 try std.testing.expect(std.mem.startsWith(u8, token, "rev3_"));
+            }
+            // A failed handoff never authorizes skipping a follower. After
+            // confirmed delivery, a queued seal owns a copy of the roster.
+            for ([_]@FieldType(Fixture, "handoff"){ .timeout, .saturated, .unavailable_owner, .conflicting, .rejected, .no_receipt, .lost_follower, .queue_full }) |mode| {
+                fixture = .{
+                    .tables = fixture.tables,
+                    .hosted_proposal = true,
+                    .handoff = mode,
+                    .receipt_fault = if (mode == .no_receipt) .wrong_roster else .none,
+                };
+                var receipt: ?db_mod.types.StatementMinimum = null;
+                const result = try executeMultiTableCommitWithOptions(std.testing.allocator, source, worker, @splat(7), 10_000, 10_001, &.{.{
+                    .table_name = "docs",
+                    .writes = &.{ .{ .key = "doc:a", .value = "{}" }, .{ .key = "doc:z", .value = "{}" } },
+                }}, .propose, null, .{
+                    .report_post_commit_failure = false,
+                    .completion_context = .{ .batch_decision = &receipt },
+                    .decision_handoff = .{ .ptr = &fixture, .submit = Fixture.submit, .observe = Fixture.unavailable },
+                    .statement_retirement = .{ .ptr = &fixture, .submit = Fixture.retire },
+                });
+                try std.testing.expect(result == .committed);
+                try std.testing.expectEqual(mode == .lost_follower, result.committed.propagation_pending);
+                try std.testing.expectEqual(mode == .no_receipt, receipt == null);
+                if (receipt) |floor| try std.testing.expectEqual(@as(u128, 123), floor.instant);
+                try std.testing.expectEqual(1, fixture.submissions);
+                try std.testing.expectEqual(1, fixture.deliveries);
+                const queued = mode == .timeout or mode == .saturated or mode == .unavailable_owner;
+                try std.testing.expectEqual(@as(usize, @intFromBool(queued or mode == .queue_full)), fixture.offers);
+                try std.testing.expectEqual(queued, fixture.job != null);
+                if (fixture.job) |*job| {
+                    try std.testing.expectEqual(0, fixture.delivered);
+                    try job.run(std.testing.allocator, worker, null, std.math.maxInt(u64), .none);
+                }
+                try std.testing.expectEqual(@as(usize, if (mode == .lost_follower) 0 else 3), fixture.delivered);
             }
             for ([_]db_mod.types.SyncLevel{ .full_index, .enrichments, .full_text }) |level| {
                 // A status probe proves durability only. The final barrier
