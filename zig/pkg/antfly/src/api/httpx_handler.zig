@@ -637,7 +637,7 @@ test "internal capabilities advertise only the serving history apply profile" {
     var handler: AntflyApiHandler = undefined;
     var response = try handler.internalCapabilities(&context);
     defer response.deinit();
-    const Parsed = struct { data_raft_batch_protocol_version: u16, catalog_route_fence_protocol_version: u16 };
+    const Parsed = struct { data_raft_batch_protocol_version: u16, artifact_effect_protocol: u16, catalog_route_fence_protocol_version: u16 };
     var parsed = try std.json.parseFromSlice(Parsed, a, response.body.?, .{});
     defer parsed.deinit();
     const protocol = @import("../common/data_raft_protocol.zig");
@@ -645,6 +645,7 @@ test "internal capabilities advertise only the serving history apply profile" {
     try std.testing.expect(protocol.maximumForHistoryApply(false) < protocol.batch_history_control_protocol_version);
     const expected = if (@import("storage_source_options").control_only) protocol.batch_protocol_version else protocol.batch_history_control_protocol_version - 1;
     try std.testing.expectEqual(expected, parsed.value.data_raft_batch_protocol_version);
+    try std.testing.expectEqual(if (@import("storage_source_options").control_only) protocol.artifact_effect_protocol else @as(u16, 0), parsed.value.artifact_effect_protocol);
     try std.testing.expectEqual(metadata_api.catalog_route_fence_protocol_current, parsed.value.catalog_route_fence_protocol_version);
 }
 
@@ -6448,6 +6449,7 @@ pub const AntflyApiHandler = struct {
     fn internalCapabilities(_: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return ctx.json(.{
             .data_raft_batch_protocol_version = @import("../common/data_raft_protocol.zig").maximumForHistoryApply(@import("storage_source_options").control_only),
+            .artifact_effect_protocol = if (@import("storage_source_options").control_only) @import("../common/data_raft_protocol.zig").artifact_effect_protocol else @as(u16, 0),
             .catalog_route_fence_protocol_version = metadata_api.catalog_route_fence_protocol_current,
         });
     }
@@ -8699,6 +8701,17 @@ pub const AntflyApiHandler = struct {
             error.ChangefeedCapabilityUnsupported => return textResponse(ctx, 503, "transaction capability unavailable"),
             error.TransactionTooLarge => return textResponse(ctx, 413, "transaction exceeds preparation capacity; reduce the write set or split it into smaller transactions"),
             error.InvalidBatchRequest,
+            // A coordinated participant can reject the same artifact seeds as
+            // the single-group fast path. An uncertain abort is reported
+            // separately by the coordinator.
+            error.InvalidArtifactSeed,
+            error.UnknownArtifactSeed,
+            error.ArtifactSeedNotAccepted,
+            error.ArtifactSeedDocumentNotFound,
+            error.ArtifactSeedSourceBindingRequired,
+            error.ArtifactSeedConflict,
+            error.ArtifactSeedMissing,
+            error.ArtifactSeedSourceMismatch,
             error.InvalidArgument,
             error.InvalidGraphEdges,
             error.UnsupportedTransformOperation,
@@ -16440,6 +16453,21 @@ pub const AntflyApiHandler = struct {
         return self.privacyRequest(ctx, table_name, .findings, "");
     }
 
+    pub fn replaceArtifactModel(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8) !httpx.Response {
+        var authenticated_identity: ?AuthenticatedIdentity = null;
+        defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
+        if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
+        const alloc = ctx.allocator;
+        const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
+        defer alloc.free(decoded_table_name);
+        const decoded_artifact_name = (try decodePathParamOrBadRequest(ctx, artifact_name)) orelse return ctx.text("invalid path parameter");
+        defer alloc.free(decoded_artifact_name);
+        const body_data = (try ctx.body()) orelse "";
+        const mutation = tableMutationContext(ctx, &authenticated_identity);
+        var resp = try self.api_server.handleModelReplacement(decoded_table_name, decoded_artifact_name, body_data, mutation);
+        return respondOwnedApiResponseWithAllocator(ctx, &resp, self.api_server.alloc);
+    }
+
     pub fn putArtifactEnrichment(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
@@ -18162,6 +18190,57 @@ test "internal routed batch preserves typed validation across the HTTP forwardin
         wire.unknown = false;
         wire.status = 500;
         try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchGroupBatchWithForwarding("http://127.0.0.1", 7, "docs", body, 1000, forwarding, null, null));
+    }
+}
+
+test "httpx model replacement owns responses and fences the observed catalog" {
+    const Source = struct {
+        const tm = @import("../metadata/table_manager.zig");
+        reads: usize = 0,
+        unavailable: bool = false,
+
+        fn load(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8) !?tm.TableRecord {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.unavailable) return error.ConnectionTimedOut;
+            self.reads += 1;
+            const catalog =
+                \\{"enrichments":[{"name":"pdf","kind":"asset","producer_json":"{\"type\":\"reader\",\"config\":{\"provider\":\"antfly\",\"model\":\"a/one\"}}"}]}
+            ;
+            // Simulate recreation between preparing the change and CAS admission.
+            return try tm.cloneTable(alloc, .{ .table_id = self.reads, .name = name, .indexes_json = catalog });
+        }
+    };
+    const alloc = std.testing.allocator;
+    var source = Source{};
+    var api = ApiHttpServer.init(alloc, .{}, .{ .ptr = &source, .vtable = &.{ .status = undefined, .table_record = Source.load } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    for ([_]u16{ 200, 409, 503 }) |expected| {
+        // Server-owned buffers must not be freed through the request arena.
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        var request = try httpx.Request.init(arena.allocator(), .PATCH, "http://127.0.0.1/db/v1/tables/docs/artifacts/pdf/enrichment");
+        defer request.deinit();
+        try request.setBody(if (expected == 200)
+            \\{"provider":"antfly","model":"a/one"}
+        else
+            \\{"provider":"antfly","model":"a/two"}
+        );
+        source.reads = 0;
+        source.unavailable = expected == 503;
+        var ctx = httpx.Context.init(arena.allocator(), std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.replaceArtifactModel(&ctx, "docs", "pdf");
+        defer response.deinit();
+        try std.testing.expectEqual(expected, response.status.code);
+        switch (expected) {
+            200 => {
+                try std.testing.expectEqualStrings("{}", response.body.?);
+                try std.testing.expectEqual(@as(usize, 1), source.reads);
+            },
+            409 => try std.testing.expectEqual(@as(usize, 2), source.reads),
+            else => try std.testing.expectEqualStrings("1", response.headers.get("Retry-After").?),
+        }
     }
 }
 

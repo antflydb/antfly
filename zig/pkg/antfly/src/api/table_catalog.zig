@@ -2600,6 +2600,29 @@ pub fn tableGroupDescriptorProjectionControlled(
     return null;
 }
 
+/// All publishers affected by one catalog update must use the same
+/// physical definition. A compact, catalog-wide projection omits it.
+pub fn captureOwnerTable(catalog: CatalogSource, table: []const u8, budget: RoutingBudget) !OwnedRoutingSnapshot {
+    try budget.checkpoint();
+    const capture = catalog.vtable.linearizable_table_routing_snapshot orelse return error.CatalogRoutingUnavailable;
+    if (catalog.vtable.free_routing_snapshot == unsupportedFreeRoutingSnapshot) return error.CatalogRoutingUnavailable;
+    return .{
+        .source = .{ .ptr = catalog.ptr, .snapshot = unsupportedRoutingSnapshot, .free_snapshot = catalog.vtable.free_routing_snapshot },
+        .value = if (catalog.vtable.table_routing_snapshot_with_budget) |controlled|
+            try controlled(catalog.ptr, table, budget, true)
+        else
+            try capture(catalog.ptr, table, budget.deadline_ns),
+    };
+}
+
+pub fn ownerObservation(snapshot: metadata_api.CatalogRoutingSnapshot) metadata_api.CatalogRoutingChangeToken {
+    return .{
+        .metadata_group_id = snapshot.metadata_group_id,
+        .metadata_incarnation = snapshot.metadata_incarnation,
+        .revision = snapshot.catalog_revision,
+    };
+}
+
 pub fn descriptorProjectionFromRoutingSnapshot(
     alloc: std.mem.Allocator,
     snapshot: metadata_api.CatalogRoutingSnapshot,
@@ -2610,11 +2633,7 @@ pub fn descriptorProjectionFromRoutingSnapshot(
     for (snapshot.ranges) |range| {
         if (range.table_id != table.table_id or range.group_id != group_id) continue;
         var projection = try descriptorProjectionFromTableRange(alloc, table.*, range);
-        projection.catalog_observation = .{
-            .metadata_group_id = snapshot.metadata_group_id,
-            .metadata_incarnation = snapshot.metadata_incarnation,
-            .revision = snapshot.catalog_revision,
-        };
+        projection.catalog_observation = ownerObservation(snapshot);
         return projection;
     }
     return null;

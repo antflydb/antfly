@@ -648,7 +648,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const parsePatternRfc3339ToNs = preparation.parsePatternRfc3339ToNs;
         pub const pendingGeneratedCoverageDocKeysForIndexAlloc = materialization.pendingGeneratedCoverageDocKeysForIndexAlloc;
         pub const planGeneratedEnrichmentsForRows = preparation.planGeneratedEnrichmentsForRows;
-        pub const precomputeAssetProducerBatchBytes = materialization.precomputeAssetProducerBatchBytes;
         pub const precomputeAssetProducerBatchItemBytes = materialization.precomputeAssetProducerBatchItemBytes;
         pub const precomputedCoverageOutcomePriority = materialization.precomputedCoverageOutcomePriority;
         pub const precomputedEmbeddingCoverageOutcome = materialization.precomputedEmbeddingCoverageOutcome;

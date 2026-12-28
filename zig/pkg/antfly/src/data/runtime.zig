@@ -15686,6 +15686,9 @@ pub const DataServer = struct {
     pub fn initApiServer(self: *DataServer) !void {
         if (self.http_server != null) return;
         var api_server_cfg = self.api_server_cfg;
+        if (api_server_cfg.artifact_reprocess_job_directory == null and api_server_cfg.deployment_mode == .distributed and
+            self.remote_metadata != null and self.write_source.replica_root_dir.len != 0)
+            api_server_cfg.artifact_reprocess_job_directory = .{ .root = self.write_source.replica_root_dir, .issuer = .data };
         if (api_server_cfg.pgwire) |wire| if (wire.replication_spool) |spool| {
             if (api_server_cfg.pgwire_spool_store != null) return error.PgSpoolStorageUnsupported;
             self.pgwire_spool_files = try @import("../serverless/artifacts/fs_store.zig").FsStore.openReplicationSpool(self.alloc, spool.directory, spool.keyring_path);
@@ -16808,14 +16811,17 @@ pub const DataServer = struct {
         const class = try artifactPublicationClass(self.alloc, namespace, command, require_control);
         const attempt_work = if (raft_work) |work| encodeRaftWork(group_id, work) else authored_work;
         const proposal = (try self.artifact_publication_queue.reserveForWork(io, self.alloc, group_id, namespace, command, class, attempt_work, receipt)) orelse return;
-        errdefer self.artifact_publication_queue.release(io, proposal);
         errdefer if (receipt) |out| {
             out.release();
             out.* = .{};
         };
-        const job = try self.alloc.create(ArtifactPublicationJob);
-        errdefer self.alloc.destroy(job);
+        const job = self.alloc.create(ArtifactPublicationJob) catch |err| {
+            self.artifact_publication_queue.release(io, proposal);
+            return err;
+        };
         job.* = .{ .server = self, .proposal = proposal, .io = io, .raft_work = raft_work, .work_token = quepaxa_work, .scheduled = scheduled };
+        errdefer deinitArtifactPublicationJob(job);
+        if (class == .producer and self.artifact_publication_queue.followGeneration(io, proposal, job)) return;
         try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = runArtifactPublicationJob, .deinit = deinitArtifactPublicationJob });
     }
 
@@ -16856,14 +16862,43 @@ pub const DataServer = struct {
         work_token: ?@import("quepaxa_table.zig").WorkToken = null,
         scheduled: ?DeferredWork = null,
         work_fence: ?antfly.metadata_api.CatalogRouteFence = null,
+
+        /// Complete one attempt and transfer the following task, if any,
+        /// into the current worker. Upload handoff moves the entire slot.
+        fn advance(self: *ArtifactPublicationJob) bool {
+            if (!self.owns_proposal) return false;
+            self.owns_proposal = false;
+            const server = self.server;
+            if (self.table_name) |name| server.alloc.free(name);
+            const raw = server.artifact_publication_queue.finishAndTakeNext(self.io, self.proposal, self.observed) orelse return false;
+            const next: *ArtifactPublicationJob = @ptrCast(@alignCast(raw));
+            self.* = next.*;
+            server.alloc.destroy(next);
+            return true;
+        }
     };
 
     fn runArtifactPublicationJob(ptr: *anyopaque) !void {
-        return runArtifactPublicationJobInner(ptr) catch |err| {
-            const job: *ArtifactPublicationJob = @ptrCast(@alignCast(ptr));
-            std.log.debug("artifact publication proposal deferred group_id={d} chunk={d} error={s}", .{ job.proposal.group_id, job.next_chunk, @errorName(err) });
-            return err;
-        };
+        const job: *ArtifactPublicationJob = @ptrCast(@alignCast(ptr));
+        var completed: usize = 0;
+        while (true) {
+            runArtifactPublicationJobInner(job) catch |err| {
+                std.log.debug("artifact publication proposal deferred group_id={d} chunk={d} error={s}", .{ job.proposal.group_id, job.next_chunk, @errorName(err) });
+                return err;
+            };
+            if (!job.advance()) return;
+            completed += 1;
+            // Let other owners run between bursts. If the executor is
+            // full, retain the admitted page and make progress in place.
+            if (completed == 4) {
+                const server = job.server;
+                const runtime = server.backend_runtime orelse return error.Canceled;
+                if (!runtime.durable_jobs.isAccepting()) return error.Canceled;
+                const owner = try server.dataServerBackgroundOwnerId(runtime);
+                if (submitArtifactPublicationSuccessor(job, runtime, owner)) return;
+                completed = 0;
+            }
+        }
     }
 
     fn artifactPublicationRoute(cancellation: *const antfly.raft.transport.http_common.RequestCancellation, local_only: bool) DataRaftBatchRoute {
@@ -17191,7 +17226,7 @@ pub const DataServer = struct {
                 const offset = ordinal * codec.chunk_bytes;
                 hashes[ordinal] = transport.chunkDigest(ordinal, job.proposal.command[offset..@min(offset + codec.chunk_bytes, job.proposal.command.len)]);
             }
-            var begin: transport.Request = .{ .action = .begin, .namespace = command.namespace, .publication_digest = command.publication_digest, .command_digest = command.publication_digest, .encoded_len = @intCast(job.proposal.command.len), .chunk_hashes = hashes[0..count], .control = transport.usesReservedControl(command.mode, job.proposal.command.len) };
+            var begin: transport.Request = .{ .action = .begin, .model_reader = command.requiresModelReader(), .repair_reader = command.requiresRepairReader(), .namespace = command.namespace, .publication_digest = command.publication_digest, .command_digest = command.publication_digest, .encoded_len = @intCast(job.proposal.command.len), .chunk_hashes = hashes[0..count], .control = transport.usesReservedControl(command.mode, job.proposal.command.len) };
             if (job.work_token == null and (command.producer_kind != .graph or job.graph_publication))
                 job.upload_term = try self.selectArtifactUploadFormat(job.proposal.group_id, table_name, &begin, job.graph_publication, cancellation.token());
             try submitArtifactPublicationBatch(job, .{ .artifact_publication_transport = begin, .sync_level = .write }, local_route);
@@ -17380,12 +17415,10 @@ pub const DataServer = struct {
 
     fn deinitArtifactPublicationJob(ptr: *anyopaque) void {
         const job: *ArtifactPublicationJob = @ptrCast(@alignCast(ptr));
-        const self = job.server;
-        if (job.owns_proposal) {
-            if (job.table_name) |name| self.alloc.free(name);
-            self.artifact_publication_queue.finish(job.io, job.proposal, job.observed);
-        }
-        self.alloc.destroy(job);
+        // A failed or canceled append cannot release a later page for
+        // execution. Publish abandonment for every dependent attempt.
+        while (job.advance()) {}
+        job.server.alloc.destroy(job);
     }
 
     const CompletionRecoveryJob = struct {
@@ -21989,7 +22022,7 @@ pub const DataServer = struct {
         const apply_sm = self.data_raft_apply orelse return error.NotLeader;
         if (comptime linked_storage) {
             const owner = try self.ensureKernelOwnerSource();
-            owner.waitForCurrentSyncGroupLocalWithCancellation(group_id, table_name, .full_index, bounded_cancellation) catch |err| return deadline.classify(err);
+            owner.waitForQuorumReadVisibility(group_id, table_name, bounded_cancellation) catch |err| return deadline.classify(err);
         } else {
             apply_sm.write_source.syncReplicatedBatchGroupLocalWithCancellation(
                 alloc,
@@ -28623,9 +28656,11 @@ pub const DataServer = struct {
         return @import("antfly_local_sources").storage_db_artifact_seeds.hasExplicitMembers(alloc, req);
     }
 
-    const RaftBatchRequirements = struct {
+    pub const RaftBatchRequirements = struct {
         version: u16,
-        seed_preparation: enum { none, explicit, check_mappings },
+        // Resolution has no original transforms or predicates. A seed
+        // vote must persist the admitted effects before voting to commit.
+        seed_preparation: enum { none, explicit, vote, check_mappings },
     };
 
     /// The request shapes a leader may prepare seeds for. Seeds that come only
@@ -28841,7 +28876,7 @@ pub const DataServer = struct {
         return result;
     }
 
-    fn sharedBatchRequirements(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !RaftBatchRequirements {
+    pub fn sharedBatchRequirements(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !RaftBatchRequirements {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
         const protocol = @import("../common/data_raft_protocol.zig");
@@ -28917,7 +28952,7 @@ pub const DataServer = struct {
         }
         return .{
             .version = required,
-            .seed_preparation = if (!candidate) .none else if (explicit_seeds) .explicit else .check_mappings,
+            .seed_preparation = if (!candidate) .none else if (!explicit_seeds) .check_mappings else if (req.transaction != null) .vote else .explicit,
         };
     }
 
@@ -30813,8 +30848,9 @@ pub const DataServer = struct {
 
     /// One proposal's leader seed preparation (#1791).
     const SeedPreparationAttempt = struct {
-        /// Cleared for the last attempt, which accepts the seeds at apply.
+        /// An ordinary write can accept its seeds at apply on the last attempt.
         allowed: bool = true,
+        required_vote: bool = false,
         /// This server started preparing the write as its leader.
         started: bool = false,
         /// The preparation itself is running: nothing has been proposed.
@@ -30856,10 +30892,9 @@ pub const DataServer = struct {
         return error.TopologyChanged;
     }
 
-    /// Leader seed preparation is an optimization, never a precondition of the
-    /// write: a write whose preparation lost a race is prepared again, then
-    /// proposed without a packet so its seeds are accepted at apply. A
-    /// conflict the request itself asked for repeats there and is reported.
+    /// Retry an invalidated packet within the original proposal deadline.
+    /// Only ordinary batches can perform first-time seed validation at apply.
+    /// A participant must report conflicts while the coordinator can abort.
     fn proposeRaftBatchGroupWithLeaderWait(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -30915,6 +30950,9 @@ pub const DataServer = struct {
             const remaining_ns = if (deadline_ns) |deadline| deadline -| self.dataRaftMonotonicNs() else leader_wait_ns;
             if (route.local_write) |observed| observed.* = .{};
             return self.proposeRaftBatchGroupAttempt(alloc, group_id, table_name, incoming_req, route, remaining_ns, &seeds) catch |err| {
+                // A rejected prepare cannot fall back to an unvalidated
+                // intent. Reprepare only a packet invalidated after capture.
+                if (seeds.required_vote and (seeds.preparing or attempts + 1 >= max_seed_preparations)) return err;
                 const unavailable = seeds.preparing and SeedPreparationAttempt.unavailable(err);
                 if (unavailable) can_prepare = false;
                 if (!unavailable and (!seeds.started or !SeedPreparationAttempt.raced(err))) return err;
@@ -30923,6 +30961,59 @@ pub const DataServer = struct {
                 continue;
             };
         }
+    }
+
+    // Probe only on catalog installation. Do not infer support from a
+    // snapshot barrier or reuse a quorum after its membership has changed.
+    fn requireArtifactReaders(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        minimum_version: u16,
+        minimum_effect: u16,
+        deadline_ns: u64,
+        cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
+    ) !DataRaftBatchProtocolPreflight {
+        const raft = self.data_raft orelse return error.GroupLeaderUnavailable;
+        var plan = blk: {
+            lockAtomic(&self.data_raft_mutex);
+            defer self.data_raft_mutex.unlock();
+            const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.GroupLeaderUnavailable;
+            break :blk try self.dataRaftProtocolProbePlanLocked(alloc, raft, group_id, status.conf_state, raft.host.http_host.host.cfg.local_node_id);
+        };
+        defer plan.deinit(alloc);
+        return self.probeArtifactReaders(alloc, plan, minimum_version, minimum_effect, deadline_ns, cancellation);
+    }
+
+    fn probeArtifactReaders(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        plan: DataRaftProtocolProbePlan,
+        minimum_version: u16,
+        minimum_effect: u16,
+        deadline_ns: u64,
+        cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
+    ) !DataRaftBatchProtocolPreflight {
+        if (!plan.routes_complete) return error.LeaderUnavailable;
+        const raft = self.data_raft orelse return error.GroupLeaderUnavailable;
+        var client = antfly.public_api.ApiHttpClient.init(alloc, raft.host.http_host.request_executor);
+        _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+        // One response covers both capabilities. Keep the peer minimum
+        // for any pending batch barrier, scoped to this exact proposal.
+        var ceiling: u16 = std.math.maxInt(u16);
+        for (plan.peers) |peer| {
+            if (!self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return error.LeaderUnavailable;
+            const caps = client.fetchDataRaftCapabilities(
+                peer.raft_url,
+                @min(self.dataRaftBatchHttpTimeoutMs(deadline_ns), data_raft_protocol_capability_probe_timeout_ms),
+                cancellation,
+            ) catch return error.LeaderUnavailable;
+            if (caps.data_raft_batch_protocol_version < minimum_version or
+                caps.artifact_effect_protocol < minimum_effect)
+                return error.TableTopologyProtocolUpgradeRequired;
+            ceiling = @min(ceiling, caps.data_raft_batch_protocol_version);
+        }
+        return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .activatable_version = ceiling };
     }
 
     fn requireArtifactJournalStandbys(self: *DataServer, req: antfly.db.types.BatchRequest) !void {
@@ -30938,7 +31029,11 @@ pub const DataServer = struct {
         const graph_begin = if (req.artifact_publication_transport) |upload| upload.graph_journal else false;
         const restored_artifact_page = if (req.restore_staging) |command| command.carriesArtifactJournalPage() else false;
         const restores_query_lineage = if (req.restore_staging) |command| command.restoresQueryLineage() else false;
-        const format = if (restores_query_lineage)
+        const format = if (antfly.db.types.requiresOrderedRepairReader(req))
+            api.ordered_repair_reader
+        else if (antfly.db.types.requiresModelRotationReader(req))
+            api.model_rotation_reader
+        else if (restores_query_lineage)
             api.restore_query_lineage_reader
         else if (restored_artifact_page)
             api.ordered_restore_artifact_page_reader
@@ -31033,6 +31128,7 @@ pub const DataServer = struct {
         var proposal_req = req;
         const protocol = @import("../common/data_raft_protocol.zig");
         const requirements = try raftBatchRequirements(alloc, req);
+        seeds.required_vote = requirements.seed_preparation == .vote;
         var minimum_protocol_version = protocol.withExactEnvelopeFloor(
             requirements.version,
             @import("antfly_local_sources").api_internal_batch.requiresExactPrepareProtocol(req),
@@ -31087,6 +31183,7 @@ pub const DataServer = struct {
             var restore_owner_descriptor: ?antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor = null;
             defer if (restore_owner_descriptor) |*descriptor| descriptor.deinit(alloc);
             var protocol_preflight: DataRaftBatchProtocolPreflight = .{};
+            var artifact_preflight: ?DataRaftBatchProtocolPreflight = null;
             var protocol_activation_entry: ?*DataRaftProtocolActivationEntry = null;
             var protocol_activation_lock_owned = false;
             var routed_write_admission: ?antfly.public_api.table_writes.ProvisionedTableWriteSource.RoutedWriteAdmission = null;
@@ -31177,6 +31274,13 @@ pub const DataServer = struct {
                         if (merge_source.phase == .finalized) return error.MergeSourceFenced;
                     }
                 }
+                if (antfly.db.types.installsCatalogEffectProtocol(req, protocol.model_rotation_protocol)) {
+                    const floor = if (antfly.db.types.installsCatalogEffectProtocol(req, protocol.ordered_repair_protocol))
+                        protocol.ordered_repair_protocol
+                    else
+                        protocol.model_rotation_protocol;
+                    artifact_preflight = try self.requireArtifactReaders(alloc, group_id, minimum_protocol_version, floor, deadline_ns, route.cancellation);
+                }
                 const activation_entry = try self.dataRaftProtocolActivationEntry(group_id);
                 protocol_activation_entry = activation_entry;
                 const active = activation_entry.protocol_version.load(.acquire);
@@ -31209,12 +31313,12 @@ pub const DataServer = struct {
                         required_protocol_version = protocol.batch_context_inherited_rows_protocol_version;
                     }
                 }
-                // Leader seed preparation is an optional upgrade: without it
-                // every replica accepts the seeds at apply, as before.
+                // Explicit seed votes require leader preparation. Ordinary
+                // writes retain their apply-time fallback on contention.
                 if (comptime linked_storage) {
                     if (seed_preparation == null) seed_preparation = route.write_identity == null and seeds.allowed and switch (requirements.seed_preparation) {
                         .none => false,
-                        .explicit => true,
+                        .explicit, .vote => true,
                         .check_mappings => seedMappingsSignal(self, group_id, table_name),
                     };
                     if (seed_preparation.?)
@@ -31265,6 +31369,8 @@ pub const DataServer = struct {
                     activation_entry.observeDurable(durable_version);
                     if (durable_version >= required_protocol_version) {
                         protocol_preflight.activatable_version = durable_version;
+                    } else if (artifact_preflight) |checked| {
+                        protocol_preflight = checked;
                     } else {
                         var protocol_plan: DataRaftProtocolProbePlan = preflight: {
                             lockAtomic(&self.data_raft_mutex);
@@ -31340,8 +31446,7 @@ pub const DataServer = struct {
                 }
                 // Leader seed preparation (#1791): accept the write's seeds once,
                 // here, without inference, and propose the accepted output.
-                // Only when every applying peer decodes the packet; otherwise
-                // replicas keep accepting the seeds at apply.
+                // Only when every applying peer decodes the packet.
                 if (comptime linked_storage) if (seed_preparation orelse false) if (req.prepared_enrichments_json == null) if (protocol_activation_entry) |activation| {
                     const seed_version = @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version;
                     if (activation.protocol_version.load(.acquire) >= seed_version or protocol_preflight.activatable_version >= seed_version or activation.pending_version.load(.acquire) >= seed_version) {
@@ -31362,6 +31467,8 @@ pub const DataServer = struct {
                         if (self.dataRaftMonotonicNs() >= deadline_ns) return error.LeaderUnavailable;
                     }
                 };
+                if (seeds.required_vote and req.prepared_enrichments_json == null)
+                    return protocol_preflight.admissionFailure(minimum_protocol_version, required_protocol_version);
                 // A mapping can first become visible in the pinned plan.
                 // Raise the mandatory floor before append. If the first probe
                 // was for a lower version, keep the prepared bytes and retry
@@ -31552,6 +31659,9 @@ pub const DataServer = struct {
                             }
                             const provider = raft.host.owned_wal_replica_provider orelse return error.IdentifiedBatchUnsupported;
                             if (!provider.supportsNativeReturnIdentifiedRows(group_id)) return error.IdentifiedBatchUnsupported;
+                        }
+                        if (artifact_preflight) |checked| {
+                            if (checked.conf_state_fingerprint != dataRaftConfStateFingerprint(status.conf_state)) return error.TopologyChanged;
                         }
                         // Recheck the shared state while proposal ordering is
                         // locked. A concurrent request may have appended the
@@ -70143,6 +70253,60 @@ fn consumerTests() type {
             }
         }
 
+        test "raft model protocol preflight checks the artifact reader independently of the batch floor" {
+            const a = std.testing.allocator;
+            const Peer = struct {
+                upgraded: bool = false,
+                repair: bool = false,
+                probes: usize = 0,
+                fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.probes += 1;
+                    const old = !self.upgraded and std.mem.startsWith(u8, request.uri, "http://peer-3/");
+                    const response = if (old)
+                        \\{"data_raft_batch_protocol_version":122}
+                    else if (self.repair)
+                        \\{"data_raft_batch_protocol_version":37,"artifact_effect_protocol":30}
+                    else
+                        \\{"data_raft_batch_protocol_version":37,"artifact_effect_protocol":29}
+                    ;
+                    return .{ .status = 200, .body = try allocator.dupe(u8, response) };
+                }
+            };
+            var fake: Peer = .{};
+            var http_host: antfly.raft.HttpHost = undefined;
+            http_host.request_executor = .{ .ptr = &fake, .vtable = &.{ .execute = Peer.execute } };
+            var raft: antfly.raft.ManagedHttpHostService = undefined;
+            raft.host.http_host = &http_host;
+            var server: DataServer = undefined;
+            server.alloc = a;
+            server.backend_runtime = null;
+            server.data_raft = &raft;
+            server.api_server_cfg = .{};
+            var plan = DataRaftProtocolProbePlan{
+                .routes_complete = true,
+                .conf_state_fingerprint = 123,
+                .peers = &.{ .{ .node_id = 2, .raft_url = "http://peer-2" }, .{ .node_id = 3, .raft_url = "http://peer-3" } },
+            };
+            const deadline = std.math.maxInt(u64);
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, server.probeArtifactReaders(a, plan, 37, 29, deadline, null));
+            fake.upgraded = true;
+            const checked = try server.probeArtifactReaders(a, plan, 37, 29, deadline, null);
+            try std.testing.expectEqual(plan.conf_state_fingerprint, checked.conf_state_fingerprint);
+            try std.testing.expectEqual(@as(u16, 37), checked.activatable_version);
+            try std.testing.expectEqual(@as(usize, 4), fake.probes);
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, server.probeArtifactReaders(a, plan, 38, 29, deadline, null));
+            try std.testing.expectError(error.LeaderUnavailable, server.probeArtifactReaders(a, plan, 37, 29, 0, null));
+            plan.routes_complete = false;
+            try std.testing.expectError(error.LeaderUnavailable, server.probeArtifactReaders(a, plan, 37, 29, deadline, null));
+            try std.testing.expectEqual(@as(usize, 5), fake.probes);
+            plan.routes_complete = true;
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, server.probeArtifactReaders(a, plan, 37, 30, deadline, null));
+            fake.repair = true;
+            _ = try server.probeArtifactReaders(a, plan, 37, 30, deadline, null);
+            try std.testing.expectEqual(@as(usize, 8), fake.probes);
+        }
+
         test "raft cleanup protocol preflight rejects mixed decoders and rechecks upgraded peers" {
             const alloc = std.testing.allocator;
             const cleanup = @import("../common/data_raft_protocol.zig").batch_graph_cleanup_neutral_protocol_version;
@@ -78473,6 +78637,99 @@ fn implementationTests() type {
                 .free_admin_snapshot = CatalogProbe.free,
                 .admin_snapshot_with_budget = CatalogProbe.adminWithBudget,
             };
+            {
+                // Only one worker is available. A selection must follow its
+                // own append without occupying a second worker or overtaking
+                // it. Other generations remain independently schedulable.
+                const local = @import("antfly_local_sources");
+                const publication = local.storage_db_artifact_publication;
+                const generations = local.storage_db_artifact_chunk_generation;
+                const chunks = local.storage_db_artifact_chunk_manifest;
+                const codec = local.storage_db_artifact_publication_transport_codec;
+                const scope = try chunks.keyAlloc(alloc, "doc", "units");
+                defer alloc.free(scope);
+                const empty = chunks.Builder.init().finish();
+                var command: publication.Command = .{
+                    .mode = .append_chunks,
+                    .producer_kind = .enrichment,
+                    .namespace = @splat(1),
+                    .authority_epoch = 1,
+                    .catalog_digest = @splat(2),
+                    .producer_name = "units",
+                    .producer_artifact_name = "units",
+                    .producer_generation = 1,
+                    .sources = &.{.{ .document_key = "doc", .content_digest = @splat(3), .timestamp = 4, .input_position = null }},
+                    .mutations = &.{},
+                    .publication_digest = @splat(0),
+                };
+                const spec = try generations.Spec.init(command.planAuthority(), scope, command.inputDigest(), empty, 1);
+                const encoded = spec.encode();
+                command.chunk_generation = .{ .spec = encoded, .previous = empty };
+                command.publication_digest = command.digest();
+                const append = try codec.encodeAlloc(alloc, command);
+                defer alloc.free(append);
+                var first: artifact_publication_dispatch.Receipt = .{};
+                defer first.release();
+                try DataServer.enqueueTrackedArtifactPublication(&server, 17, command.namespace, append, &first);
+                defer if (lane.pending) |task| {
+                    lane.pending = null;
+                    task.deinit(task.ptr);
+                };
+                var plan = try generations.Plan.init(alloc, scope, spec);
+                defer plan.deinit();
+                command.mode = .publish;
+                command.chunk_generation = .{ .spec = encoded };
+                command.mutations = &.{
+                    .{ .family = .document_artifact, .key = plan.head_key, .value = &encoded, .source_index = 0 },
+                    .{ .family = .document_artifact, .key = scope, .value = &empty.encode(), .source_index = 0 },
+                };
+                command.publication_digest = command.digest();
+                const select = try codec.encodeAlloc(alloc, command);
+                defer alloc.free(select);
+                var last: artifact_publication_dispatch.Receipt = .{};
+                defer last.release();
+                try DataServer.enqueueTrackedArtifactPublication(&server, 17, command.namespace, select, &last);
+                try std.testing.expectEqual(2, server.artifact_publication_queue.jobs);
+                try std.testing.expectEqual(.active, first.observe().?.state);
+                try std.testing.expectEqual(.active, last.observe().?.state);
+                try std.testing.expectError(error.ConcurrencyUnavailable, DataServer.enqueueArtifactPublication(&server, 18, command.namespace, select));
+                const task = lane.pending.?;
+                lane.pending = null;
+                task.deinit(task.ptr);
+                try std.testing.expect(first.abandoned());
+                try std.testing.expect(last.abandoned());
+                try std.testing.expectEqual(0, server.artifact_publication_queue.jobs);
+                try std.testing.expectEqual(0, server.artifact_publication_queue.bytes);
+
+                // The earlier reservation can still be copying its bytes.
+                // A retry can observe it, but cannot submit a later page.
+                {
+                    const q = &server.artifact_publication_queue;
+                    const starting = (try q.reserve(std.testing.io, alloc, 17, command.namespace, append)).?;
+                    defer q.release(std.testing.io, starting);
+                    try std.testing.expect((try q.reserve(std.testing.io, alloc, 17, command.namespace, append)) == null);
+                    try std.testing.expectError(error.ResourceLimitExceeded, q.reserve(std.testing.io, alloc, 17, command.namespace, select));
+                }
+                var previous: artifact_publication_dispatch.Receipt = .{};
+                defer previous.release();
+                var next: artifact_publication_dispatch.Receipt = .{};
+                defer next.release();
+                try DataServer.enqueueTrackedArtifactPublication(&server, 17, command.namespace, append, &previous);
+                try DataServer.enqueueTrackedArtifactPublication(&server, 17, command.namespace, select, &next);
+                const current: *DataServer.ArtifactPublicationJob = @ptrCast(@alignCast(lane.pending.?.ptr));
+                current.observed = .{ .state = .ordered, .term = 3, .index = 5 };
+                try std.testing.expect(current.advance());
+                try std.testing.expectEqual(1, server.artifact_publication_queue.jobs);
+                try std.testing.expectEqualSlices(u8, select, current.proposal.command);
+                try std.testing.expectEqual(.ordered, previous.observe().?.state);
+                try std.testing.expectEqual(5, previous.observe().?.index);
+                try std.testing.expectEqual(.active, next.observe().?.state);
+                current.observed = .{ .state = .ordered, .term = 3, .index = 6 };
+                try std.testing.expect(!current.advance());
+                try std.testing.expectEqual(6, next.observe().?.index);
+                try std.testing.expectEqual(0, server.artifact_publication_queue.jobs);
+                try std.testing.expectEqual(0, server.artifact_publication_queue.bytes);
+            }
             const BusyOwner = struct {
                 mutex: *std.atomic.Mutex,
                 checks: usize = 0,

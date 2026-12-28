@@ -83,6 +83,8 @@ pub const EmbeddingOptions = struct {
     }
 };
 pub const DeciderConfig = struct {
+    pub const default_jev_model = "jev-latest";
+
     provider: Provider = .antfly,
     decision_method: enum { typed, embedding_similarity, generated, cascade } = .typed,
     /// `decision_method: cascade` only: `{"stages":[...],"budget":{...}}`. Each
@@ -123,7 +125,7 @@ pub const DeciderConfig = struct {
             if (self.decision_method != .typed or self.url.len != 0 or self.api_key != null or self.account_id != null or self.gateway_id != null) return error.InvalidDeciderConfig;
         } else if (self.provider == .cloudflare) {
             if (self.account_id == null or self.decision_method != .typed) return error.InvalidDeciderConfig;
-            if (!std.mem.eql(u8, self.model, "@cf/cloudflare/clef") and !std.mem.eql(u8, self.model, "@cf/cloudflare/clef-flash")) return error.UnsupportedCloudflareModel;
+            if (contract.cloudflare.routing.nativeTask(self.model) != .decide) return error.UnsupportedCloudflareModel;
             var buf: [1024]u8 = undefined;
             var fixed = std.heap.FixedBufferAllocator.init(&buf);
             _ = try contract.cloudflare.endpoint(fixed.allocator(), self.account_id.?, self.model);
@@ -222,7 +224,7 @@ pub const DeciderConfig = struct {
     }
     pub fn modelName(self: @This()) []const u8 {
         if (self.decision_method == .cascade) return "cascade";
-        return if (self.embedder) |name| name else if (self.generator) |generator| generator.model else if (self.model.len != 0) self.model else "jev-latest";
+        return if (self.embedder) |name| name else if (self.generator) |generator| generator.model else if (self.model.len != 0) self.model else default_jev_model;
     }
     pub fn baseUrl(self: @This()) []const u8 {
         return if (self.url.len != 0) self.url else switch (self.provider) {

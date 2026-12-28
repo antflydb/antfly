@@ -226,11 +226,142 @@ pub const ChunkGeneration = struct {
     /// Each retirement page has its own immutable transport identity.
     retired_through: ?u32 = null,
 };
+/// The scan selects one revision per document. No source or provider bytes
+/// enter the control command. The worker matches the target again immediately
+/// before dispatch, even after leadership changes.
+pub const InvocationPage = struct {
+    generation: u64,
+    catalog_revision: u64 = 0,
+    rows: []const Row,
+
+    pub const Row = struct { document: []const u8, target: Digest };
+
+    pub const max_rows = 1000;
+    pub const page_bytes = 512 * 1024;
+
+    // Each retained worker group owns a copy of the producer name even
+    // when a journal page stores it only once.
+    pub fn retainedBytes(name: []const u8, document: []const u8) usize {
+        return (4 + @sizeOf(@import("types.zig").ModelRotation.InvocationTarget)) +| name.len +| document.len;
+    }
+};
+
+/// Short-lived admission observations are independent of output proofs.
+/// Keep 16 recent requests in each of 4096 buckets, including under key
+/// churn or concurrent advances starting at the same document. Eviction
+/// can make a response ambiguous but must never acknowledge different work.
+pub const ReplayProbe = struct {
+    digest: Digest,
+    after: u64 = 0,
+
+    const prefix = "\x00\x00__artifact_publication__:invocation-request:";
+    const record_len = @sizeOf(Digest) + @sizeOf(u64);
+    const capacity = 16 * record_len;
+
+    pub fn init(command: *const Command) ReplayProbe {
+        std.debug.assert(command.mode == .request_invocation);
+        return .{ .digest = command.publication_digest };
+    }
+
+    fn key(self: ReplayProbe) [prefix.len + 2]u8 {
+        return prefix.* ++ [2]u8{ self.digest[0], self.digest[1] & 0x0f };
+    }
+
+    fn bucket(self: ReplayProbe, txn: anytype) ![]const u8 {
+        const raw = txn.get(&self.key()) catch |err| if (err == error.NotFound) return "" else return err;
+        if (raw.len == 0 or raw.len > capacity or raw.len % record_len != 0) return error.ArtifactCatalogCorrupt;
+        return raw;
+    }
+
+    // Repeating an identical selection after a failed provider must
+    // observe a new journal entry, even if the target is unchanged.
+    pub fn acceptedIndex(self: ReplayProbe, txn: anytype) !u64 {
+        var records = try self.bucket(txn);
+        while (records.len != 0) : (records = records[record_len..]) {
+            if (std.mem.eql(u8, records[0..32], &self.digest))
+                return std.mem.readInt(u64, records[32..record_len], .little);
+        }
+        return 0;
+    }
+
+    pub fn stage(self: ReplayProbe, txn: anytype, index: u64) !void {
+        var raw: [capacity]u8 = undefined;
+        raw[0..32].* = self.digest;
+        std.mem.writeInt(u64, raw[32..record_len], index, .little);
+        var used: usize = record_len;
+        var prior = try self.bucket(txn);
+        while (prior.len != 0 and used < capacity) : (prior = prior[record_len..]) {
+            if (std.mem.eql(u8, prior[0..32], &self.digest)) continue;
+            @memcpy(raw[used..][0..record_len], prior[0..record_len]);
+            used += record_len;
+        }
+        try txn.put(&self.key(), raw[0..used]);
+    }
+};
+
+test "ordered artifact inventory model replay observes overlapping advances with bounded history" {
+    const Bucket = struct {
+        data: [ReplayProbe.capacity]u8 = undefined,
+        len: usize = 0,
+
+        pub fn get(self: *@This(), _: []const u8) ![]const u8 {
+            if (self.len == 0) return error.NotFound;
+            return self.data[0..self.len];
+        }
+
+        pub fn put(self: *@This(), _: []const u8, value: []const u8) !void {
+            @memcpy(self.data[0..value.len], value);
+            self.len = value.len;
+        }
+    };
+    var bucket: Bucket = .{};
+    const original = ReplayProbe{ .digest = @splat(0) };
+    var other = original;
+    try original.stage(&bucket, 1);
+    for (2..17) |i| {
+        other.digest[31] = @intCast(i);
+        try std.testing.expectEqual(@as(u64, 0), try other.acceptedIndex(&bucket));
+        try other.stage(&bucket, i);
+    }
+    try std.testing.expectEqual(ReplayProbe.capacity, bucket.len);
+    try std.testing.expectEqual(@as(u64, 1), try original.acceptedIndex(&bucket));
+    try other.stage(&bucket, 17);
+    try std.testing.expectEqual(@as(u64, 17), try other.acceptedIndex(&bucket));
+    try std.testing.expectEqual(@as(u64, 1), try original.acceptedIndex(&bucket));
+    other.digest[31] = 18;
+    try other.stage(&bucket, 18);
+    try std.testing.expectEqual(@as(u64, 0), try original.acceptedIndex(&bucket));
+    try std.testing.expectEqual(ReplayProbe.capacity, bucket.len);
+    bucket.len -= 1;
+    try std.testing.expectError(error.ArtifactCatalogCorrupt, other.acceptedIndex(&bucket));
+}
+
+/// The protocol-29 invocation envelope shares its optional fields
+/// between the transport and stored proof. Older envelopes used bit 0
+/// alone. Reject unknown bits so neither decoder loses alignment.
+pub const InvocationFlags = packed struct(u8) {
+    execution: bool = false,
+    input: bool = false,
+    reserved: u6 = 0,
+
+    pub fn encode(value: anytype) u8 {
+        return @bitCast(InvocationFlags{ .execution = value.execution_identity != null, .input = value.invocation_input != null });
+    }
+
+    pub fn decode(byte: u8) ?InvocationFlags {
+        const flags: InvocationFlags = @bitCast(byte);
+        return if (flags.reserved == 0) flags else null;
+    }
+};
+
 pub const Command = struct {
     /// Null for ordinary work. Zero selects all review reasons.
     extraction_review_mask: ?u8 = null,
+    extraction_model_binding: ?@import("types.zig").ModelRotation.Binding = null,
+    extraction_model_revision: u64 = 0,
     extraction_digest_only: bool = false,
-    mode: enum { activate, publish, baseline, validate_inputs, census, complete_streams, reconcile_units, append_chunks, prune_chunks, request_extraction } = .publish,
+    extraction_guarded_all: bool = false,
+    mode: enum(u8) { activate, publish, baseline, validate_inputs, census, complete_streams, reconcile_units, append_chunks, prune_chunks, request_extraction, request_invocation = 10 } = .publish,
     producer_kind: enum { index, enrichment, resolver, graph, promotion } = .index,
     namespace: Namespace,
     authority_epoch: u64,
@@ -238,6 +369,13 @@ pub const Command = struct {
     producer_name: []const u8,
     producer_generation: u64,
     execution_identity: ?Digest = null,
+    /// Identity of an actual direct provider invocation. Independent of
+    /// vector revisions and rendered context, which can change separately.
+    invocation_digest: ?Digest = null,
+    /// The rendered producer input and immutable recipe at dispatch.
+    /// Distinct from the complete causal read set used for acceptance.
+    invocation_input: ?Digest = null,
+    invocation_replay: ?InvocationPage = null,
     producer_artifact_name: []const u8 = "",
     /// Empty for document-wide work; otherwise the exact logical chunk/unit
     /// input guard. Distinct units never replace each other's receipts.
@@ -257,6 +395,61 @@ pub const Command = struct {
 
     pub fn planAuthority(self: Command) Authority {
         return .{ .namespace = self.namespace, .epoch = self.authority_epoch, .catalog_digest = self.catalog_digest };
+    }
+
+    pub fn requestInvocation(owner: Authority, name: []const u8, page: InvocationPage) Command {
+        var command: Command = .{
+            .mode = .request_invocation,
+            .producer_kind = .enrichment,
+            .namespace = owner.namespace,
+            .authority_epoch = owner.epoch,
+            .catalog_digest = owner.catalog_digest,
+            .producer_name = name,
+            .producer_artifact_name = name,
+            .producer_generation = owner.epoch,
+            .invocation_replay = page,
+            .sources = &.{},
+            .mutations = &.{},
+            .publication_digest = undefined,
+        };
+        command.publication_digest = command.digest();
+        return command;
+    }
+
+    pub fn adoptsRepair(self: Command) bool {
+        return self.mode == .request_extraction and self.artifact_sources.len == 1 and
+            @import("artifact_seed_chunks.zig").isRepairKey(self.artifact_sources[0].key);
+    }
+
+    pub fn omitsExtraction(self: Command) bool {
+        return self.mode == .publish and self.chunk_generation != null and self.mutations.len == 2 and
+            self.mutations[0].value == null and keys.isAssetArtifactKey(self.mutations[0].key);
+    }
+
+    /// Omission can retire an old replay receipt in the same transaction.
+    /// The accepted proof observes the resulting absence. Preparation
+    /// requires the original receipt in the sorted output preconditions
+    /// and the writer checks those as well.
+    pub fn priorArtifactInputs(self: Command) []const ArtifactSource {
+        if (self.omitsExtraction() and self.mutation_preconditions.len == 3) return &.{};
+        return self.artifact_sources;
+    }
+
+    /// Retained unit references and proofs over an older directory
+    /// require the same reader floor as ordered page repair. This applies
+    /// to whole commands and to the beginning of a fragmented upload.
+    pub fn requiresRepairReader(self: Command) bool {
+        if (self.adoptsRepair() or self.omitsExtraction()) return true;
+        const page = self.chunk_generation orelse return false;
+        if (self.mode == .append_chunks)
+            return (@import("artifact_chunk_staging.zig").retainedAppendBytes(self) catch return true) != 0;
+        if (self.mode != .publish) return false;
+        const spec = @import("artifact_chunk_generation.zig").Spec.decode(&page.spec) catch return true;
+        return spec.authority.epoch != self.authority_epoch;
+    }
+
+    pub fn requiresModelReader(self: Command) bool {
+        return self.mode == .request_invocation or self.invocation_digest != null or self.extraction_model_binding != null or self.extraction_guarded_all;
     }
 
     pub fn requiresLocalPlan(self: Command) bool {
@@ -293,6 +486,27 @@ pub const Command = struct {
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly-artifact-publication-v1\x00");
         bytes(&hash, @tagName(self.mode));
+        if (self.invocation_replay) |page| {
+            number(&hash, page.generation);
+            if (page.catalog_revision != 0) {
+                hash.update("invocation-catalog-revision\x00");
+                number(&hash, page.catalog_revision);
+            }
+            number(&hash, page.rows.len);
+            for (page.rows) |row| {
+                bytes(&hash, row.document);
+                hash.update(&row.target);
+            }
+        }
+        if (self.extraction_model_binding) |binding| {
+            hash.update("extraction-model-binding-v1\x00");
+            hash.update(&binding);
+            if (self.extraction_model_revision != 0) {
+                hash.update("extraction-catalog-revision\x00");
+                number(&hash, self.extraction_model_revision);
+            }
+        }
+        if (self.extraction_guarded_all) hash.update("extraction-guarded-all-v1\x00");
         if (self.extraction_digest_only) hash.update("extraction-page-digests-v1\x00");
         if (self.extraction_review_mask) |mask| {
             hash.update("extraction-review-v1\x00");
@@ -310,6 +524,14 @@ pub const Command = struct {
             hash.update("execution-identity-v1\x00");
             hash.update(&value);
         }
+        if (self.invocation_digest) |value| {
+            hash.update("direct-invocation-v1\x00");
+            hash.update(&value);
+        }
+        if (self.invocation_input) |value| {
+            hash.update("direct-invocation-input-v1\x00");
+            hash.update(&value);
+        }
         number(&hash, self.sources.len);
         for (self.sources) |source| {
             bytes(&hash, source.document_key);
@@ -318,22 +540,8 @@ pub const Command = struct {
             number(&hash, source.timestamp);
             hash.update(&positionBytes(source.input_position));
         }
-        number(&hash, self.artifact_sources.len);
-        for (self.artifact_sources) |source| {
-            bytes(&hash, source.key);
-            number(&hash, source.source_index);
-            hash.update(&.{@intFromBool(source.content_digest != null)});
-            if (source.content_digest) |digest_value| hash.update(&digest_value);
-            hash.update(&positionBytes(source.input_position));
-        }
-        number(&hash, self.mutation_preconditions.len);
-        for (self.mutation_preconditions) |source| {
-            bytes(&hash, source.key);
-            number(&hash, source.source_index);
-            hash.update(&.{@intFromBool(source.content_digest != null)});
-            if (source.content_digest) |digest_value| hash.update(&digest_value);
-            hash.update(&positionBytes(source.input_position));
-        }
+        hashArtifactSources(&hash, self.artifact_sources);
+        hashArtifactSources(&hash, self.mutation_preconditions);
         number(&hash, self.mutations.len);
         for (self.mutations) |mutation| {
             bytes(&hash, @tagName(mutation.family));
@@ -393,6 +601,17 @@ pub const Command = struct {
         return out;
     }
 
+    fn hashArtifactSources(hash: *std.crypto.hash.Blake3, inputs: []const ArtifactSource) void {
+        number(hash, inputs.len);
+        for (inputs) |source| {
+            bytes(hash, source.key);
+            number(hash, source.source_index);
+            hash.update(&.{@intFromBool(source.content_digest != null)});
+            if (source.content_digest) |digest_value| hash.update(&digest_value);
+            hash.update(&positionBytes(source.input_position));
+        }
+    }
+
     /// Provider outputs are deliberately excluded. A winning result is
     /// canonical only for this complete immutable input read-set.
     pub fn inputDigest(self: Command) Digest {
@@ -400,6 +619,14 @@ pub const Command = struct {
         hash.update("antfly-producer-input-set-v1\x00");
         if (self.execution_identity) |value| {
             hash.update("execution-identity-v1\x00");
+            hash.update(&value);
+        }
+        if (self.invocation_digest) |value| {
+            hash.update("direct-invocation-v1\x00");
+            hash.update(&value);
+        }
+        if (self.invocation_input) |value| {
+            hash.update("direct-invocation-input-v1\x00");
             hash.update(&value);
         }
         number(&hash, self.sources.len);
@@ -410,14 +637,12 @@ pub const Command = struct {
             number(&hash, source.timestamp);
             hash.update(&positionBytes(source.input_position));
         }
-        number(&hash, self.artifact_sources.len);
-        for (self.artifact_sources) |source| {
-            bytes(&hash, source.key);
-            number(&hash, source.source_index);
-            hash.update(&.{@intFromBool(source.content_digest != null)});
-            if (source.content_digest) |value| hash.update(&value);
-            hash.update(&positionBytes(source.input_position));
-        }
+        hashArtifactSources(&hash, self.artifact_sources);
+        // A model replay selects an output revision. Two attempts against
+        // that revision must agree, but a later explicit full replay can
+        // legitimately run the same model against its successor. Ordinary
+        // producers retain their original precondition-independent identity.
+        if (self.invocation_digest != null) hashArtifactSources(&hash, self.mutation_preconditions);
         var result: Digest = undefined;
         hash.final(&result);
         return result;
@@ -426,8 +651,33 @@ pub const Command = struct {
     /// Structural validation is shared by proposal and apply. Family-specific
     /// codecs and catalog consumer authorization are checked by the owner too.
     pub fn validate(self: Command, alloc: std.mem.Allocator) !void {
+        return self.validatePublication(alloc, .proposal);
+    }
+
+    /// A prepared direct write commits source and output in one transaction.
+    /// Only its local proof builder may omit the asynchronous output guard.
+    pub fn validatePublication(self: Command, alloc: std.mem.Allocator, mode: enum { proposal, prepared }) !void {
+        if ((self.mode == .request_invocation) != (self.invocation_replay != null)) return error.InvalidBatchRequest;
+        if (self.invocation_input != null and self.invocation_digest == null) return error.InvalidBatchRequest;
+        if (self.extraction_model_revision != 0 and self.extraction_model_binding == null) return error.InvalidBatchRequest;
+        if (self.extraction_model_binding) |binding| {
+            if (@import("artifact_reprocess_intent.zig").ModelSelection.decode(&binding) == null or self.extraction_digest_only or self.extraction_review_mask != null or self.mode != .request_extraction or self.mutation_preconditions.len != 2) return error.InvalidBatchRequest;
+        }
+        if (self.extraction_guarded_all and (self.extraction_model_binding != null or self.extraction_review_mask != null or
+            self.extraction_digest_only or self.mode != .request_extraction or self.mutation_preconditions.len != 2)) return error.InvalidBatchRequest;
         if (self.extraction_digest_only and self.extraction_review_mask != null) return error.InvalidBatchRequest;
         if ((self.extraction_review_mask != null or self.extraction_digest_only) and (self.mode != .request_extraction or self.mutation_preconditions.len != 2)) return error.InvalidBatchRequest;
+        if (self.invocation_digest != null) {
+            if (self.mode != .publish or self.producer_kind != .enrichment or self.producer_scope_key.len != 0 or
+                self.mutations.len != 1 or self.mutations[0].family != .document_artifact or self.mutations[0].value == null or
+                !keys.isAssetArtifactKey(self.mutations[0].key) or !keys.matchesAssetArtifactName(self.mutations[0].key, self.producer_artifact_name)) return error.InvalidBatchRequest;
+            switch (mode) {
+                .proposal => if (self.mutation_preconditions.len != 1 or
+                    !std.mem.eql(u8, self.mutations[0].key, self.mutation_preconditions[0].key)) return error.InvalidBatchRequest,
+                .prepared => if (self.mutation_preconditions.len != 0 or self.artifact_sources.len != 0 or
+                    self.sources.len != 1 or self.execution_identity != null) return error.InvalidBatchRequest,
+            }
+        }
         if (self.execution_identity != null) {
             // Index vectors bind the deployed model revision; enrichment
             // assets built from context sources bind the rendered context.
@@ -482,7 +732,34 @@ pub const Command = struct {
             if (self.mode == .append_chunks and self.mutations.len > 128) return error.InvalidBatchRequest;
             if (self.mode == .prune_chunks and self.mutations.len != 0) return error.InvalidBatchRequest;
         }
+        if (self.invocation_replay) |page| {
+            if (mode != .proposal or self.producer_kind != .enrichment or self.producer_scope_key.len != 0 or
+                self.producer_generation == 0 or self.producer_generation != self.authority_epoch or
+                self.producer_name.len == 0 or self.producer_name.len > 1024 * 1024 or
+                !std.mem.eql(u8, self.producer_name, self.producer_artifact_name) or
+                std.mem.allEqual(u8, &self.namespace, 0) or std.mem.allEqual(u8, &self.catalog_digest, 0) or
+                self.sources.len != 0 or self.artifact_sources.len != 0 or self.mutation_preconditions.len != 0 or self.mutations.len != 0 or
+                page.generation > std.math.maxInt(i64) or page.rows.len == 0 or page.rows.len > InvocationPage.max_rows) return error.InvalidBatchRequest;
+            // A single long key may fill a page. Bound the aggregate of
+            // normal keys and reject duplicate or out-of-order witnesses.
+            var remaining: usize = if (page.rows.len == 1) max_cursor_bytes + InvocationPage.retainedBytes(self.producer_name, "") else InvocationPage.page_bytes;
+            // Previously admitted, unstamped pages used a 48-byte target.
+            // Preserve that wire limit when recovering an old log.
+            if (page.catalog_revision == 0 and page.rows.len > 1) remaining += page.rows.len * @sizeOf(u64);
+            var previous: ?[]const u8 = null;
+            for (page.rows) |row| {
+                if (previous) |key| if (std.mem.order(u8, key, row.document) != .lt) return error.InvalidBatchRequest;
+                try consume(&remaining, InvocationPage.retainedBytes(self.producer_name, row.document));
+                previous = row.document;
+            }
+            if (!std.mem.eql(u8, &self.publication_digest, &self.digest())) return error.InvalidBatchRequest;
+            return;
+        }
         if (self.mode == .request_extraction) {
+            if (self.adoptsRepair() and (self.mutation_preconditions.len != 2 or self.artifact_sources[0].content_digest == null or
+                self.artifact_sources[0].input_position != null or self.extraction_model_binding != null or
+                self.extraction_review_mask != null or self.extraction_digest_only or self.extraction_guarded_all))
+                return error.InvalidBatchRequest;
             if (self.producer_kind != .enrichment or self.producer_scope_key.len != 0 or
                 self.producer_generation != self.authority_epoch or !std.mem.eql(u8, self.producer_name, self.producer_artifact_name) or
                 self.sources.len != 1 or !self.sources[0].exists or self.artifact_sources.len != 1 or
@@ -522,10 +799,13 @@ pub const Command = struct {
         }
         var mutations: std.StringHashMapUnmanaged(void) = .empty;
         defer mutations.deinit(alloc);
-        for ([_][]const ArtifactSource{ self.artifact_sources, self.mutation_preconditions }) |guards| {
+        for ([_][]const ArtifactSource{ self.artifact_sources, self.mutation_preconditions }, 0..) |guards, set| {
             mutations.clearRetainingCapacity();
             for (guards, 0..) |source, source_order| {
-                if (source.source_index >= self.sources.len or !guardedArtifactKey(source.key)) return error.InvalidBatchRequest;
+                // The repair record can authorize only a one-time adoption.
+                // Ordinary publications continue to guard the receipt.
+                if (source.source_index >= self.sources.len or
+                    (!guardedArtifactKey(source.key) and !(set == 0 and self.adoptsRepair()))) return error.InvalidBatchRequest;
                 if (source_order != 0 and std.mem.order(u8, guards[source_order - 1].key, source.key) != .lt) return error.InvalidBatchRequest;
                 try consume(&identities, source.key.len);
                 if (source.input_position) |position| position.requireNamespace(namespaceFromBytes(self.namespace)) catch return error.InvalidBatchRequest;
@@ -863,10 +1143,9 @@ pub fn stageArtifactRevisions(alloc: std.mem.Allocator, txn: anytype, command: C
     }
 }
 
-/// Adoption of an absent output can create its first local tombstone witness
-/// without replaying a donor mutation. The caller must CAS both absence and
-/// missing revision before staging this in the same writer transaction.
-pub fn stageArtifactTombstoneRevision(txn: anytype, namespace: Namespace, artifact_key: []const u8, position: Position) !void {
+/// Bind a guarded auxiliary record (or tombstone) to its ordered write.
+/// The caller compares the prior value and revision in this transaction.
+pub fn stageArtifactRevision(txn: anytype, namespace: Namespace, artifact_key: []const u8, position: Position) !void {
     if (!guardedArtifactKey(artifact_key)) return error.InvalidBatchRequest;
     try position.requireNamespace(namespaceFromBytes(namespace));
     const encoded = try position.encode();
@@ -1395,6 +1674,10 @@ pub const DispatchReceipt = owner_abi.ArtifactDispatchReceipt;
 pub const WorkToken = owner_abi.ArtifactWorkToken;
 
 pub const Dispatcher = struct {
+    pub fn catalogRevision(self: Dispatcher) u64 {
+        return @atomicLoad(u64, self.catalog_revision orelse return 0, .acquire);
+    }
+
     const named = @import("../named_callback.zig");
     const native = @import("antfly_runtime_abi").native_abi;
     const RecoveryInvocation = struct {
@@ -1407,6 +1690,7 @@ pub const Dispatcher = struct {
     const EnqueueCallback = *const fn (*anyopaque, Namespace, []const u8) anyerror!void;
     const NativeCallbacks = struct { enqueue: EnqueueCallback, recover: RecoveryReceiver };
     const NativeBoundary = named.Boundary(NativeCallbacks);
+    catalog_revision: ?*const u64 = null,
     callback_dispatch: named.Dispatch = NativeBoundary.local_dispatch,
     recovery_receiver: RecoveryReceiver = receiveRecovery,
 
@@ -1590,11 +1874,46 @@ pub const PreparedEffects = struct {
     graph_publication_digest: ?Digest = null,
     coverage: []const Coverage = &.{},
     chunk_fence: ?@import("artifact_chunk_publication.zig").Fence = null,
+    extraction_arena: ?std.heap.ArenaAllocator = null,
+    empty_extraction: ?*@import("artifact_extraction_generation.zig").Plan = null,
     extraction_projection: []const @import("../docstore.zig").KVPair = &.{},
     extraction_deletes: []const []const u8 = &.{},
+    extraction_text: ?struct {
+        targets: []const @import("derived/derived_types.zig").DerivedTargetRef,
+        changed: []const []const u8 = &.{},
+    } = null,
     chunk_vector_fence: ?@import("artifact_chunk_vector_publication.zig").Fence = null,
     asset_upstream_fences: []@import("artifact_asset_publication.zig").UpstreamFence = &.{},
     target_hints: ?[]const @import("derived/change_journal.zig").TargetHint = null,
+    /// Retained directory metadata uses the same budget as transient page
+    /// scopes. The caller owns the backing allocator through deinit, even
+    /// when a writer guard rejects the prepared projection.
+    pub fn extractionAllocator(self: *PreparedEffects, backing: std.mem.Allocator) std.mem.Allocator {
+        if (self.extraction_arena == null) self.extraction_arena = .init(backing);
+        return self.extraction_arena.?.allocator();
+    }
+
+    /// Directory membership is unique by construction. Encode its borrowed
+    /// logical keys directly, without cloning page bodies or rebuilding sets
+    /// of keys for each index. Only an inline executor needs document structs.
+    pub fn encodeExtractionReplay(self: *PreparedEffects, alloc: std.mem.Allocator, apply_inline: bool) ![]u8 {
+        const text = self.extraction_text.?;
+        if (apply_inline) {
+            const docs = try self.extractionAllocator(alloc).alloc(@import("derived/derived_types.zig").DerivedDocument, text.changed.len);
+            for (docs, text.changed, 1..) |*doc, key, position| {
+                doc.* = .{ .key = key, .action = .upsert, .targets = text.targets };
+                doc.setTextPosition(std.math.cast(u24, position) orelse return error.InvalidDocVersion);
+            }
+            self.batch.documents = docs;
+        }
+        return @import("derived/change_journal.zig").encodeRecord(alloc, .{
+            .changed_doc_keys = text.changed,
+            .deleted_doc_keys = self.batch.deleted_keys,
+            .changed_artifact_keys = self.batch.changed_artifact_keys,
+            .target_hints = self.target_hints.?,
+        });
+    }
+
     /// Derive authority inputs from the authenticated final graph replay
     /// effects. The caller supplies the constrained index and edge type.
     pub fn dagReplacements(self: *@This(), index: []const u8, edge_type: []const u8) ![]const @import("../../graph/dag_authority.zig").Contributions.Replacement {
@@ -1661,6 +1980,8 @@ pub const PreparedEffects = struct {
     }
 
     pub fn deinit(self: *@This()) void {
+        if (self.empty_extraction) |plan| plan.deinit();
+        if (self.extraction_arena) |*arena| arena.deinit();
         self.arena.deinit();
         self.* = undefined;
     }
