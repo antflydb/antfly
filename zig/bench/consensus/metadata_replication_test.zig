@@ -5233,9 +5233,14 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const refreshed = (try hosts[1].?.voter.catalog.store.readStoreGroupFacts(a, group, registration.store_id)).?;
     defer antfly.metadata.table_manager.freeStore(a, refreshed);
     try std.testing.expectEqual(4, refreshed.group_statuses[0].raft_term);
+    phase.* = "surviving roster registration proof";
     const readiness_cut = try hosts[1].?.voter.catalog.readCut();
-    try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(follower_uri));
-    try std.testing.expectEqual(readiness_cut.index, (try hosts[1].?.voter.catalog.readCut()).index);
+    // The old decoder voter is offline. Its durable approval for privacy
+    // survives, but the majority cannot approve a higher enrollment.
+    for (0..2) |_| {
+        try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(follower_uri));
+        try std.testing.expectEqual(readiness_cut.index, (try hosts[1].?.voter.catalog.readCut()).index);
+    }
     var drop = try client.forwardTableDropMutationExact(follower_uri, "signed", .{
         .remaining_ms = 5000,
         .forwards_remaining = 2,

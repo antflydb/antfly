@@ -1818,11 +1818,21 @@ fn AdapterFor(comptime Group: type) type {
                     const self: *Group = @ptrCast(@alignCast(raw));
                     var session = CatalogMutation.init(self, request);
                     try session.ensureLinearizableReadWithContext(request);
-                    // A definite decoder refusal leaves an older voter at
-                    // its prior floor. All other errors stop this enrollment.
+                    // Only a definite version refusal can initiate lower
+                    // enrollment. An unavailable voter cannot revoke proof
+                    // already published for this exact group and roster.
                     const activated = if (comptime required_version == topology_protocol.privacy_version)
                         session.ensureDecoderActivation(topology_protocol.split_vector_bootstrap_version) catch |err| switch (err) {
                             error.TableTopologyProtocolUpgradeRequired => try session.ensureDecoderActivation(required_version),
+                            error.MetadataMutationNotApplied => existing: {
+                                // Refresh after the unsuccessful upgrade. Never
+                                // use an old cut or issue a fallback proposal.
+                                try session.ensureLinearizableReadWithContext(request);
+                                const cut = session.cut orelse return err;
+                                const proof = try self.store.topologyActivation(cut.group) orelse return err;
+                                if (!proof.satisfies(self.topologyActivation(required_version))) return err;
+                                break :existing proof.version;
+                            },
                             else => return err,
                         }
                     else
