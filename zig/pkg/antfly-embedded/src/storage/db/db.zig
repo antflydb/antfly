@@ -148967,6 +148967,13 @@ test "statement repair corrects paused temporal deletes and replacements on the 
     // Neither pin may count this resurrection or apply the delta twice.
     try db.batch(.{ .writes = &.{.{ .key = "drop", .value = T.early }}, .sync_level = .full_index });
     try T.expectMaterialized(&before_replay);
+    for ([_]*DB.RankedStatement{ &before_replay, &after_replay }, [_]?u32{ 3, null }) |pin, expected_keys| {
+        const bytes = try pin.temporalReduce(std.testing.allocator, null);
+        defer std.testing.allocator.free(bytes);
+        const shard = try std.json.parseFromSlice(T.wire.TemporalShard, std.testing.allocator, bytes, .{});
+        defer shard.deinit();
+        try std.testing.expectEqual(expected_keys, shard.value.pending_keys);
+    }
     try T.expectExact(&before_replay);
     try T.expectMaterialized(&after_replay);
 }

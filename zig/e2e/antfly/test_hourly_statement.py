@@ -279,8 +279,23 @@ def failure_category(response):
     return "unknown"
 
 
-def scan_route(route):
+def scan_route(route, *, forced_native=False):
+    # The exclusion in hourly_query disables the native temporal probe.
+    # A scan_* decline can combine materialized and exact owner results.
+    # Legacy servers may report the decline even on the forced path.
+    if forced_native:
+        return route == "scan"
     return isinstance(route, str) and (route == "scan" or route.startswith("scan_"))
+
+
+def test_native_forced_scan_rejects_partial_temporal_folds():
+    assert scan_route("scan", forced_native=True)
+    for route in ("scan_stale_temporal_index", "scan_temporal_index_not_ready"):
+        assert scan_route(route)
+        assert not scan_route(route, forced_native=True)
+    for route in (None, "materialized_temporal", "scanner"):
+        assert not scan_route(route)
+        assert not scan_route(route, forced_native=True)
 
 
 def successful(outcome):
@@ -2131,6 +2146,75 @@ ADMISSION_MISS_FIELDS = (
 )
 
 
+def temporal_coverage(result, shards):
+    """Summarize only the contributing owners of a delivered histogram."""
+    wrapper = result.get("profile")
+    stats = wrapper.get("execution_stats") if isinstance(wrapper, dict) else None
+    raw = stats.get("temporal") if isinstance(stats, dict) else None
+    if raw is None:
+        return {}
+    assert isinstance(raw, dict)
+    fields = (
+        "materialized_shards",
+        "exact_shards",
+        "pending_shards",
+        "pending_keys",
+        "pending_cells",
+    )
+    counts = {key: raw.get(key) for key in fields}
+    assert all(type(n) is int and n >= 0 for n in counts.values())
+    materialized, exact, pending, keys, cells = counts.values()
+    assert materialized + exact == shards and pending <= materialized
+    if pending:
+        assert min(keys, cells) >= pending
+    else:
+        assert keys == cells == 0
+    route = wrapper.get("aggregation_execution")
+    if route == "materialized_temporal":
+        assert exact == 0
+    elif route == "scan":
+        assert materialized == 0
+    else:
+        assert scan_route(route) and exact > 0
+    return counts
+
+
+def test_temporal_coverage_counts_only_returned_contributions():
+    raw = dict(
+        materialized_shards=2,
+        exact_shards=2,
+        pending_shards=1,
+        pending_keys=3,
+        pending_cells=1,
+    )
+    stats = {"temporal": {**raw, "opaque_key": "private"}}
+    profile = {
+        "aggregation_execution": "scan_stale_temporal_index",
+        "execution_stats": stats,
+    }
+    result = {"profile": profile}
+    assert temporal_coverage(result, 4) == raw
+    assert not temporal_coverage({}, 4)
+    for key, bad in (
+        ("exact_shards", 3),
+        ("pending_cells", 0),
+        ("pending_keys", True),
+        ("pending_shards", -1),
+    ):
+        stats["temporal"] = {**raw, key: bad}
+        with pytest.raises(AssertionError):
+            temporal_coverage(result, 4)
+    stats["temporal"] = raw
+    profile["aggregation_execution"] = "scan"
+    with pytest.raises(AssertionError):
+        temporal_coverage(result, 4)
+    stats["temporal"] = dict.fromkeys(raw, 0) | {"exact_shards": 4}
+    assert temporal_coverage(result, 4)["pending_keys"] == 0
+    profile["aggregation_execution"] = "materialized_temporal"
+    stats["temporal"] = {**raw, "exact_shards": 0}
+    assert temporal_coverage(result, 2)["pending_keys"] == 3
+
+
 def execution_timings(result):
     # Never forward arbitrary profile keys or strings from a server.
     wrapper = result.get("profile")
@@ -2544,6 +2628,31 @@ def test_hourly_latency_bins():
     assert percentile_99_ms({13: 1}) == 13
 
 
+def observed_intermediate_tag(outcome, diagnostics, committed, rounds):
+    # Visibility may lead or trail the writer's acknowledgement. Require an
+    # intermediate version and a completion inside the confirmed write window.
+    tag = diagnostics.get("batch_tag")
+    return (
+        successful(outcome)
+        and tag is not None
+        and 0 < tag < rounds
+        and 0 < committed < rounds
+    )
+
+
+def test_intermediate_tag_requires_success_during_confirmed_writes():
+    route = ("materialized_temporal",)
+    # Neither quiet proof, a failed read, nor a response drained after the
+    # last write can prove that readers observed progress under ingestion.
+    assert not observed_intermediate_tag(route, {}, 2, 4)
+    assert not observed_intermediate_tag(("mixed_batch",), {"batch_tag": 1}, 2, 4)
+    for endpoint in (0, 4):
+        assert not observed_intermediate_tag(route, {"batch_tag": endpoint}, 2, 4)
+        assert not observed_intermediate_tag(route, {"batch_tag": 1}, endpoint, 4)
+    assert observed_intermediate_tag(route, {"batch_tag": 1}, 2, 4)
+    assert observed_intermediate_tag(("scan",), {"batch_tag": 3}, 2, 4)
+
+
 def record_tag_time(windows, batch, instant):
     # Readers can finish out of order. Different full-table versions must
     # still have strictly disjoint, ordered logical visibility intervals.
@@ -2903,9 +3012,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     # primary commits outrun projection replay, after a fully indexed seed.
     lag_run = os.getenv("ANTFLY_HOURLY_PENDING") == "1"
     if lag_run:
-        assert (
-            distributed_indexed and os.getenv("ANTFLY_BENCH_WRITE_STALL_TRACE") == "1"
-        )
+        assert distributed_indexed and qualified and rounds > 1
 
     def write(ids, shift):
         nonlocal committed
@@ -3055,8 +3162,13 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         route = result.get("profile", {}).get("aggregation_execution")
         if diagnostics is not None:
             diagnostics.update(execution_timings(result))
+            if tagged and writing:
+                diagnostics["batch_tag"] = batch
+            if lag_run and writing and not compound:
+                diagnostics["coverage"] = temporal_coverage(result, shards)
         if compound:
-            if not scan_route(route):
+            # Tagged h+x reads omit the exclusion and can legitimately decline.
+            if not scan_route(route, forced_native=qualified and not tagged):
                 errors.append(f"unexpected_{route}")
         elif restrict and mode == "backfill":
             # The owner can certify histogram mass as the exact hit count
@@ -3349,6 +3461,8 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     reader_count = int(os.getenv("ANTFLY_HOURLY_STRESS_READERS", "4")) if stress else 4
     if not 4 <= reader_count <= 16:
         pytest.fail("ANTFLY_HOURLY_STRESS_READERS must be between 4 and 16")
+    tag_progress = [False] * reader_count
+    pending_progress = [Counter() for _ in range(reader_count)]
     ready = Barrier(reader_count + 1, timeout=60)
     stop = Event()
 
@@ -3393,8 +3507,17 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                     on_failure=on_failure,
                 )
                 if exact and successful(outcome):
-                    assert scan_route(outcome[0]), outcome
+                    assert scan_route(outcome[0], forced_native=qualified), outcome
                     scan_progress[committed - before] += 1
+                if tagged and observed_intermediate_tag(
+                    outcome, diagnostics, committed, rounds
+                ):
+                    tag_progress[index] = True
+                if lag_run and successful(outcome):
+                    coverage = diagnostics.get("coverage")
+                    if coverage and coverage["pending_shards"]:
+                        pending_progress[index].update(coverage)
+                        pending_progress[index]["responses"] += 1
                 if elapsed_ms >= 1000:
                     print(
                         f"slow reader={index} start_ms={(started - epoch) // 1_000_000} "
@@ -3513,13 +3636,11 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                     f"p99_ms={percentile_99_ms(samples)} max_ms={max(samples)}"
                 )
     if lag_run:
-        deltas = Counter()
-        for line in rotation_lines():
-            match = re.search(r"antfly_temporal_delta keys=([1-9]\d*) cells=\d+$", line)
-            if match:
-                deltas[int(match[1])] += 1
-        assert deltas, "No nonempty pinned replay delta observed"
-        print(f"hourly delta_folds={sum(deltas.values())} max_keys={max(deltas)}")
+        pending = sum(pending_progress, Counter())
+        assert pending["responses"], (
+            "No correct response used a nonempty pinned replay delta"
+        )
+        print(f"hourly verified_incremental={dict(pending)}")
     for (route, forced), bins in sorted(by_route.items()):
         print(
             f"hourly route={route} forced_scan={forced} reads={sum(bins.values())} "
@@ -3582,6 +3703,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         if qualified:
             assert sorted(tagged_times) == tags
         assert tags[0] == 0 and tags[-1] == rounds
+        assert any(tag_progress), ("no_intermediate_tag_during_writes", tags)
         groups = set(accelerated) - {"token"}
         assert all(set(ranges) == groups for ranges in tagged_versions.values())
         changed = [g for g in groups if final_cut[g] > accelerated[g]]

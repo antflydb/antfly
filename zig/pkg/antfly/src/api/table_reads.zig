@@ -13020,6 +13020,7 @@ fn temporalScanReason(err: anyerror) ?[]const u8 {
 // charge one shared transfer budget for probes, the fold and residual scans.
 const MixedTemporal = struct {
     covered: []const bool,
+    coverage: query_contract.operation_trace.TemporalCoverage,
     first: usize,
     total: u32,
     reason: []const u8,
@@ -13048,6 +13049,7 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     const unfiltered = unfilteredTemporal(req);
     const requests = try query_api.parseAggregationRequestsJson(a, req.aggregations_json);
     const grouped_only = !unfiltered and aggregation_contract.needsTemporalMatchCount(requests);
+    var coverage = query_contract.operation_trace.TemporalCoverage{};
     var proved_total: u64 = 0;
     const payloads = try pinnedTemporalPayloads(statement_id, a, req, readers, transfer, null, io_impl);
     for (payloads, 0..) |data, i| {
@@ -13073,9 +13075,20 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
         if (used == 0) {
             first = i;
         } else if (!std.mem.eql(u8, shards[0].signature, shard.signature)) return error.StatementProjectionMismatch;
-        for (shard.partials) |cells| if (!transfer.acceptCells(cells.len)) return error.StatementTransferLimit;
+        var cell_count: u64 = 0;
+        for (shard.partials) |cells| {
+            if (!transfer.acceptCells(cells.len)) return error.StatementTransferLimit;
+            cell_count += cells.len;
+        }
+        coverage.materialized_shards += 1;
+        if (cell_count != 0 and (shard.pending_keys orelse 0) != 0) {
+            coverage.pending_shards += 1;
+            coverage.pending_keys += shard.pending_keys.?;
+            coverage.pending_cells += cell_count;
+        }
         covered[i] = true;
         shards[used] = shard;
+        shards[used].pending_keys = null;
         used += 1;
     }
     if (decline) |err| {
@@ -13084,7 +13097,7 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
         if (!additiveHistograms(requests)) return err;
     }
     try checkQueryDeadline(req);
-    const shard_payload = try std.json.Stringify.valueAlloc(a, shards[0..used], .{});
+    const shard_payload = try std.json.Stringify.valueAlloc(a, shards[0..used], .{ .emit_null_optional_fields = false });
     try checkQueryDeadline(req);
     if (shard_payload.len > local_query_contract.temporal_max_bytes) return error.StatementTransferLimit;
     const folded = try readers[first].value.temporalReduceTraced(a, shard_payload, .{ .statement_id = if (statement_id.stats) |stats| stats.statement_id else 0, .shard = ids[first] });
@@ -13119,6 +13132,7 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
         const reason = temporalScanReason(err) orelse return err;
         return .{ .mixed = .{
             .covered = try alloc.dupe(bool, covered),
+            .coverage = coverage,
             .first = first,
             .total = result.total_hits,
             .reason = reason,
@@ -13138,6 +13152,7 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     out.shard_reads = observations;
     out.aggregation_results = meta.aggregation_results;
     out.aggregation_execution = "materialized_temporal";
+    if (statement_id.stats) |stats| stats.temporal = coverage;
     return .{ .complete = result };
 }
 
@@ -13323,6 +13338,11 @@ fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     out.shard_reads = meta.shard_reads;
     out.aggregation_results = meta.aggregation_results;
     out.aggregation_execution = reason;
+    if (statement_id.stats) |stats| {
+        var coverage = if (mixed) |fold| fold.coverage else query_contract.operation_trace.TemporalCoverage{};
+        coverage.exact_shards = ids.len - coverage.materialized_shards;
+        stats.temporal = coverage;
+    }
     return result;
 }
 
@@ -37657,6 +37677,7 @@ fn implementationTests() type {
                         if (self.decline != null) return error.UnexpectedFold;
                         const folded = try std.json.parseFromSliceLeaky([]const local_query_contract.TemporalShard, a, request, .{});
                         try std.testing.expectEqual(2, folded.len);
+                        try std.testing.expect(folded[0].pending_keys == null);
                         self.folds += 1;
                         return a.dupe(u8,
                             \\[{"name":"h","field":"at","type":"date_histogram","buckets":[{"key_json":"\"1970-01-01T00:00:00Z\"","count":2}]}]
@@ -37664,7 +37685,10 @@ fn implementationTests() type {
                     }
                     self.probes += 1;
                     if (self.decline) |reason| return std.json.Stringify.valueAlloc(a, reason, .{});
-                    // Each healthy owner has one row without a timestamp.
+                    // Only one successful shard has a pending interval.
+                    if (std.mem.eql(u8, self.key, "02")) return a.dupe(u8,
+                        \\{"signature":"same","primary_total":2,"pending_keys":3,"partials":[[{"canonical_axis":"one","law_id":"count","value":"1"}]]}
+                    );
                     return a.dupe(u8,
                         \\{"signature":"same","primary_total":2,"partials":[[]]}
                     );
@@ -37700,12 +37724,22 @@ fn implementationTests() type {
                 var meta = query_api.QueryResponseMeta{};
                 defer meta.deinit(a);
                 var transfer = local_query_contract.TemporalTransferBudget{};
-                var fold = (try reducePinnedTemporal(.{}, null, a, req, &ids, &readers, &transfer, &meta)).mixed;
+                var stats = query_contract.operation_trace.Execution{};
+                const statement: StatementTrace = .{ .stats = &stats };
+                var fold = (try reducePinnedTemporal(statement, null, a, req, &ids, &readers, &transfer, &meta)).mixed;
                 defer fold.deinit(a);
                 try std.testing.expectEqualStrings(if (missing) "scan_missing_temporal_index" else "scan_stale_temporal_index", fold.reason);
-                var result = (try scanPinnedHistograms(.{}, null, a, req, &ids, &readers, 100, &transfer, &fold, fold.reason, &meta)) orelse return error.MissingHistogram;
+                try std.testing.expect(stats.temporal == null);
+                var result = (try scanPinnedHistograms(statement, null, a, req, &ids, &readers, 100, &transfer, &fold, fold.reason, &meta)) orelse return error.MissingHistogram;
                 defer result.deinit();
                 try std.testing.expectEqual(6, result.total_hits);
+                try std.testing.expectEqualDeep(query_contract.operation_trace.TemporalCoverage{
+                    .materialized_shards = 2,
+                    .exact_shards = 2,
+                    .pending_shards = 1,
+                    .pending_keys = 3,
+                    .pending_cells = 1,
+                }, stats.temporal.?);
                 try std.testing.expectEqual(4, meta.shard_reads.len);
                 try std.testing.expectEqual(1, meta.aggregation_results[0].buckets.len);
                 try std.testing.expectEqual(4, meta.aggregation_results[0].buckets[0].count);
@@ -37718,9 +37752,11 @@ fn implementationTests() type {
                 }
                 // A missing range proof forbids mixing even a valid sibling.
                 // The caller can still push exact work to all original pins.
+                stats = .{};
                 readers[3].proof.range_digest = null;
                 const expected: anyerror = if (missing) error.StatementIndexMissing else error.StatementProjectionBehind;
-                try std.testing.expectError(expected, reducePinnedTemporal(.{}, null, a, req, &ids, &readers, &transfer, &meta));
+                try std.testing.expectError(expected, reducePinnedTemporal(statement, null, a, req, &ids, &readers, &transfer, &meta));
+                try std.testing.expect(stats.temporal == null);
                 try std.testing.expectEqual(1, readers[1].value.folds);
             }
         }

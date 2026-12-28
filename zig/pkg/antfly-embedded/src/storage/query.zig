@@ -712,10 +712,6 @@ pub const TemporalProjection = struct {
             if (total_cells > contract.temporal_max_cells) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
         }
         try execution.check();
-        if (projection.changes) |changes| {
-            if (@import("db/write_stall_trace.zig").enabled())
-                std.log.info("antfly_temporal_delta keys={d} cells={d}", .{ changes.len, total_cells });
-        }
         // Terms need a separate partition of the input, including rows with
         // no group key. Use the same snapshot, delta and shared scan budget.
         // The planner rejects layouts with unproved extra group dimensions.
@@ -734,7 +730,9 @@ pub const TemporalProjection = struct {
             }
             break :total sum;
         } else null;
+        const pending_keys = if (projection.changes) |changes| changes.len else 0;
         const response = try std.json.Stringify.valueAlloc(alloc, contract.TemporalShard{
+            .pending_keys = if (pending_keys != 0 and total_cells != 0) @intCast(pending_keys) else null,
             .signature = signature,
             .partials = partials,
             .primary_total = projection.primary_total,

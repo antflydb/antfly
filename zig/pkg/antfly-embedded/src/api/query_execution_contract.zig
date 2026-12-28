@@ -8298,6 +8298,9 @@ fn collectTemporalTextPredicate(a: std.mem.Allocator, query: db_mod.types.TextQu
 /// Private coarse protocol: planners and physical index handles stay at the
 /// storage owner. Shards export complete algebraic states, never local top-N.
 pub const TemporalShard = struct {
+    /// Distinct pending keys evaluated against this owner's pinned base.
+    /// An advisory count only, never evidence of completeness or authority.
+    pending_keys: ?u32 = null,
     primary_total: ?u64 = null,
     /// Number of primary rows satisfying a filtered, grouped-only statement.
     /// Absent proof always requires an exact read on the same pinned readers.

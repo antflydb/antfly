@@ -45,6 +45,7 @@ from test_hourly_statement import (
     confirm_batch,
     enroll_local_owner,
     execution_timings,
+    temporal_coverage,
     measured_log_lines,
     measured_log_records,
     failure_category,
@@ -2077,10 +2078,7 @@ def check_read(
     route = profile.get("aggregation_execution")
     if active and not str(result.get("revision_token", "")).startswith("rev3_"):
         return "missing_timeline_token"
-    # On the native path the exclusion in hourly_query disables the
-    # temporal probe entirely. A scan_* fallback can fold materialized
-    # results from some owners and scan only the remaining owners.
-    if exact and (route != "scan" if active else not scan_route(route)):
+    if exact and not scan_route(route, forced_native=active):
         return "unexpected_exact_route"
     if active:
         instant = profile["statement_read_time"]
@@ -2397,7 +2395,7 @@ def client_latencies(latency):
         if route == "failed":
             continue
         if kind == "forced":
-            # check_read accepts scan and reason-specific scan_* responses.
+            # check_read can accept reason-specific scan_* on legacy arms.
             assert scan_route(route)
             forced.update(bins)
         else:
@@ -2678,6 +2676,7 @@ class NativePhases:
         self.samples = 0
         self.complete = 0
         self.admission_counts = Counter()
+        self.coverage = Counter()
         self.slowest_admission = None
         self.admission_paths = defaultdict(Counter)
         self.admission_miss_paths = defaultdict(Counter)
@@ -2687,6 +2686,12 @@ class NativePhases:
     def observe(self, result, elapsed_ns, shards, *, forced=None, delivery_ns=None):
         self.samples += 1
         row = execution_timings(result)
+        coverage = temporal_coverage(result, shards)
+        if coverage:
+            self.coverage.update(coverage)
+            self.coverage["responses"] += 1
+            if coverage["pending_shards"]:
+                self.coverage["incremental_responses"] += 1
         # Lookup and descriptor fetch are disjoint sub-intervals on the
         # admitting thread, including failed attempts. Validate in ns on
         # each request, never by adding rounded values or percentiles.
@@ -2865,6 +2870,7 @@ class NativePhases:
     def merge(self, other):
         self.keep_admission(other.slowest_admission)
         self.admission_counts.update(other.admission_counts)
+        self.coverage.update(other.coverage)
         self.slow_admission.update(other.slow_admission)
         for client, counts in other.client_misses.items():
             self.client_misses[client].update(counts)
@@ -2898,6 +2904,7 @@ class NativePhases:
             "slowest": self.slowest,
             "slowest_admission": self.slowest_admission,
             "admission_counts": dict(self.admission_counts),
+            "temporal_coverage": dict(self.coverage),
             "slow_admission": dict(self.slow_admission),
             "client_misses": {k: dict(v) for k, v in self.client_misses.items()},
             "admission_paths": paths(self.admission_paths),

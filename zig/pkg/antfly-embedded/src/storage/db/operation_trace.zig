@@ -187,8 +187,19 @@ pub const Admission = struct {
 
 pub const Route = metrics.Route;
 
+/// Count only owners contributing to the returned histograms. Discarded
+/// probes and abandoned folds must never make a full scan look incremental.
+pub const TemporalCoverage = struct {
+    materialized_shards: usize = 0,
+    exact_shards: usize = 0,
+    pending_shards: usize = 0,
+    pending_keys: u64 = 0,
+    pending_cells: u64 = 0,
+};
+
 pub const Execution = struct {
     aggregation_route: ?Route = null,
+    temporal: ?TemporalCoverage = null,
     merge_ns: u64 = 0,
     waves: usize = 0,
     wave_wall_ns: u64 = 0,
