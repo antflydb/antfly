@@ -54796,10 +54796,12 @@ pub const DB = struct {
                         try self.populateConfiguredDerivedCoverageCounts(item.name, item);
                     if (!item.graph_counts_pending) visible_doc_count = @max(visible_doc_count, item.doc_count);
                 },
-                .algebraic => {
+                .algebraic => algebraic_status: {
                     if (self.core.index_manager.algebraicIndex(item.name)) |entry| {
-                        const status_value = entry.index.status();
-                        item.algebraic_parse_error_count = status_value.parse_error_count;
+                        item.algebraic_parse_error_count = entry.index.parseErrorCount();
+                        const borrowed = entry.index.tryBorrowDiagnosticStatus(entry.apply_mutex) orelse break :algebraic_status;
+                        defer borrowed.release();
+                        const status_value = borrowed.value;
                         item.algebraic_minmax_cache_hits = status_value.minmax_cache_hits;
                         item.algebraic_minmax_cache_misses = status_value.minmax_cache_misses;
                         item.algebraic_minmax_support_scans = status_value.minmax_support_scans;
@@ -58183,9 +58185,8 @@ pub const DB = struct {
 
     fn populateAlgebraicIndexStats(self: *DB, alloc: Allocator, index_name: []const u8, item: *types.DBIndexStats, include_adaptive_scans: bool) !void {
         const entry = self.core.index_manager.algebraicIndex(index_name) orelse return;
-        const status_value = entry.index.status();
         const cfg = entry.index.config();
-        item.algebraic_parse_error_count = status_value.parse_error_count;
+        item.algebraic_parse_error_count = entry.index.parseErrorCount();
         item.algebraic_schema_version = cfg.schema_version;
         if (cfg.capability_fingerprint.len > 0) {
             item.algebraic_capability_fingerprint = try alloc.dupe(u8, cfg.capability_fingerprint);
@@ -58199,39 +58200,11 @@ pub const DB = struct {
         item.algebraic_skipped_dynamic_fields = cfg.skipped_dynamic_fields;
         item.algebraic_skipped_complex_fields = cfg.skipped_complex_fields;
         item.algebraic_skipped_unbounded_fields = cfg.skipped_unbounded_fields;
-        item.algebraic_minmax_cache_hits = status_value.minmax_cache_hits;
-        item.algebraic_minmax_cache_misses = status_value.minmax_cache_misses;
-        item.algebraic_minmax_support_scans = status_value.minmax_support_scans;
-        item.algebraic_planner_selected = status_value.planner_algebraic_selected;
-        item.algebraic_planner_fallback_count = status_value.planner_fallback_count;
-        if (status_value.planner_last_decision) |value| {
-            item.algebraic_planner_last_decision = try alloc.dupe(u8, value);
-        }
-        if (status_value.planner_last_fallback_reason) |value| {
-            item.algebraic_planner_last_fallback_reason = try alloc.dupe(u8, value);
-        }
-        item.algebraic_planner_last_estimated_scan_rows = if (status_value.planner_last_estimated_scan_rows) |value| @intCast(value) else null;
-        item.algebraic_planner_last_estimated_result_buckets = if (status_value.planner_last_estimated_result_buckets) |value| @intCast(value) else null;
-        item.algebraic_planner_lifecycle_ready = status_value.planner_lifecycle_ready;
-        if (status_value.planner_lifecycle_blocking_reason) |value| {
+        item.algebraic_planner_lifecycle_ready = entry.index.plannerLifecycleReady();
+        if (entry.index.plannerLifecycleBlockingReason()) |value| {
             item.algebraic_planner_lifecycle_blocking_reason = try alloc.dupe(u8, value);
         }
-        item.algebraic_dictionary_registry_claimed_count = status_value.dictionary_registry_claimed_count;
-        item.algebraic_dictionary_registry_already_owned_count = status_value.dictionary_registry_already_owned_count;
-        item.algebraic_dictionary_registry_owned_by_other_count = status_value.dictionary_registry_owned_by_other_count;
-        item.algebraic_dictionary_registry_ready_hit_count = status_value.dictionary_registry_ready_hit_count;
-        item.algebraic_dictionary_registry_ready_miss_count = status_value.dictionary_registry_ready_miss_count;
-        item.algebraic_distributed_partial_validation_proven_count = status_value.distributed_partial_validation_proven_count;
-        item.algebraic_distributed_partial_validation_rejected_count = status_value.distributed_partial_validation_rejected_count;
-        item.algebraic_distributed_partial_rows_exported_count = status_value.distributed_partial_rows_exported_count;
-        item.algebraic_vector_filter_attempt_count = status_value.vector_filter_attempt_count;
-        item.algebraic_vector_filter_resolved_count = status_value.vector_filter_resolved_count;
-        item.algebraic_vector_filter_unsupported_count = status_value.vector_filter_unsupported_count;
-        item.algebraic_vector_filter_fail_closed_count = status_value.vector_filter_fail_closed_count;
-        item.algebraic_vector_filter_include_doc_id_count = status_value.vector_filter_include_doc_id_count;
-        item.algebraic_vector_filter_exclude_doc_id_count = status_value.vector_filter_exclude_doc_id_count;
-        item.algebraic_observed_query_shape_count = status_value.observed_query_shape_count;
-        item.algebraic_recommendation_count = status_value.recommendation_count;
+        try copyAlgebraicRuntimeStatus(alloc, entry, item);
         if (include_adaptive_scans) {
             const adaptive_candidates = try entry.index.scanPersistedAdaptiveCandidates(self.core.store);
             defer {
@@ -58424,27 +58397,53 @@ pub const DB = struct {
                 );
             }
         }
+    }
+
+    // The caller owns the partially filled item on failure. Keep the borrow
+    // entirely within this copy, before any reads of persisted adaptive state.
+    fn copyAlgebraicRuntimeStatus(alloc: Allocator, entry: *index_manager_mod.IndexManager.AlgebraicIndex, item: *types.DBIndexStats) !void {
+        const borrowed = entry.index.tryBorrowDiagnosticStatus(entry.apply_mutex) orelse return;
+        defer borrowed.release();
+        const status_value = borrowed.value;
+        item.algebraic_parse_error_count = status_value.parse_error_count;
+        item.algebraic_minmax_cache_hits = status_value.minmax_cache_hits;
+        item.algebraic_minmax_cache_misses = status_value.minmax_cache_misses;
+        item.algebraic_minmax_support_scans = status_value.minmax_support_scans;
+        item.algebraic_planner_selected = status_value.planner_algebraic_selected;
+        item.algebraic_planner_fallback_count = status_value.planner_fallback_count;
+        if (status_value.planner_last_decision) |value| {
+            item.algebraic_planner_last_decision = try alloc.dupe(u8, value);
+        }
+        if (status_value.planner_last_fallback_reason) |value| {
+            item.algebraic_planner_last_fallback_reason = try alloc.dupe(u8, value);
+        }
+        item.algebraic_planner_last_estimated_scan_rows = if (status_value.planner_last_estimated_scan_rows) |value| @intCast(value) else null;
+        item.algebraic_planner_last_estimated_result_buckets = if (status_value.planner_last_estimated_result_buckets) |value| @intCast(value) else null;
+        item.algebraic_dictionary_registry_claimed_count = status_value.dictionary_registry_claimed_count;
+        item.algebraic_dictionary_registry_already_owned_count = status_value.dictionary_registry_already_owned_count;
+        item.algebraic_dictionary_registry_owned_by_other_count = status_value.dictionary_registry_owned_by_other_count;
+        item.algebraic_dictionary_registry_ready_hit_count = status_value.dictionary_registry_ready_hit_count;
+        item.algebraic_dictionary_registry_ready_miss_count = status_value.dictionary_registry_ready_miss_count;
+        item.algebraic_distributed_partial_validation_proven_count = status_value.distributed_partial_validation_proven_count;
+        item.algebraic_distributed_partial_validation_rejected_count = status_value.distributed_partial_validation_rejected_count;
+        item.algebraic_distributed_partial_rows_exported_count = status_value.distributed_partial_rows_exported_count;
+        item.algebraic_vector_filter_attempt_count = status_value.vector_filter_attempt_count;
+        item.algebraic_vector_filter_resolved_count = status_value.vector_filter_resolved_count;
+        item.algebraic_vector_filter_unsupported_count = status_value.vector_filter_unsupported_count;
+        item.algebraic_vector_filter_fail_closed_count = status_value.vector_filter_fail_closed_count;
+        item.algebraic_vector_filter_include_doc_id_count = status_value.vector_filter_include_doc_id_count;
+        item.algebraic_vector_filter_exclude_doc_id_count = status_value.vector_filter_exclude_doc_id_count;
+        item.algebraic_observed_query_shape_count = status_value.observed_query_shape_count;
+        item.algebraic_recommendation_count = status_value.recommendation_count;
         if (status_value.last_error_doc_key) |value| {
             item.algebraic_last_error_doc_key = try alloc.dupe(u8, value);
         }
-        errdefer if (item.algebraic_last_error_doc_key) |value| {
-            alloc.free(value);
-            item.algebraic_last_error_doc_key = null;
-        };
         if (status_value.last_error_reason) |value| {
             item.algebraic_last_error_reason = try alloc.dupe(u8, value);
         }
-        errdefer if (item.algebraic_last_error_reason) |value| {
-            alloc.free(value);
-            item.algebraic_last_error_reason = null;
-        };
         if (status_value.last_observed_query_shape) |value| {
             item.algebraic_last_observed_query_shape = try alloc.dupe(u8, value);
         }
-        errdefer if (item.algebraic_last_observed_query_shape) |value| {
-            alloc.free(value);
-            item.algebraic_last_observed_query_shape = null;
-        };
         if (status_value.last_recommended_materialization) |value| {
             item.algebraic_last_recommended_materialization = try alloc.dupe(u8, value);
         }
@@ -91857,6 +91856,53 @@ test "db dense filter hydration only looks up required hit ordinals" {
             for (result.hits) |hit| try std.testing.expect(hit.doc_ordinal != null);
         }
     }
+}
+
+test "algebraic diagnostics skip contended apply and own mutable strings" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("algebraic-status");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.addIndex(.{
+        .name = "alg",
+        .kind = .algebraic,
+        .config_json =
+        \\{"version":1,"table":"orders","group_fields":[{"name":"customer","path":"customer","type":"string"}],"materializations":[{"name":"counts","op":"count","group_by":["customer"]}]}
+        ,
+    });
+    const entry = db.core.index_manager.algebraicIndex("alg").?;
+    try entry.index.applyBatch(db.core.store, .{ .documents = &.{.{ .key = "bad", .action = .upsert, .cleaned_value = "{" }} });
+    entry.index.recordPlannerFallback("first", null, null);
+    {
+        try std.testing.expect(entry.apply_mutex.tryLock());
+        defer entry.apply_mutex.unlock();
+        const busy = try db.diagnosticStats(alloc);
+        defer types.freeDBStats(alloc, busy);
+        try std.testing.expectEqual(1, busy.indexes.len);
+        try std.testing.expectEqual(1, busy.indexes[0].algebraic_parse_error_count);
+        try std.testing.expect(busy.indexes[0].algebraic_last_error_doc_key == null);
+        try std.testing.expect(busy.indexes[0].algebraic_last_error_reason == null);
+    }
+    {
+        try std.testing.expect(entry.index.query_status_mutex.tryLock());
+        defer entry.index.query_status_mutex.unlock();
+        try std.testing.expect(entry.index.tryBorrowDiagnosticStatus(entry.apply_mutex) == null);
+        try std.testing.expect(entry.apply_mutex.tryLock());
+        entry.apply_mutex.unlock();
+    }
+    const captured = try db.diagnosticStats(alloc);
+    defer types.freeDBStats(alloc, captured);
+    try entry.index.applyBatch(db.core.store, .{ .documents = &.{.{ .key = "new", .action = .upsert, .cleaned_value = "[]" }} });
+    entry.index.recordPlannerFallback("later", null, null);
+    try std.testing.expectEqualStrings("bad", captured.indexes[0].algebraic_last_error_doc_key.?);
+    try std.testing.expectEqualStrings("invalid_json", captured.indexes[0].algebraic_last_error_reason.?);
+    try std.testing.expectEqualStrings("first", captured.indexes[0].algebraic_planner_last_fallback_reason.?);
+    const current = try db.diagnosticStats(alloc);
+    defer types.freeDBStats(alloc, current);
+    try std.testing.expectEqualStrings("new", current.indexes[0].algebraic_last_error_doc_key.?);
+    try std.testing.expectEqualStrings("non_object_json", current.indexes[0].algebraic_last_error_reason.?);
+    try std.testing.expectEqualStrings("later", current.indexes[0].algebraic_planner_last_fallback_reason.?);
 }
 
 test "db stats report engine-owned algebraic adaptive observation status" {

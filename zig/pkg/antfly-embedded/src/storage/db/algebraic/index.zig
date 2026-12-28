@@ -2887,6 +2887,10 @@ pub const Index = struct {
     planner_algebraic_selected: u64 = 0,
     planner_fallback_count: u64 = 0,
     planner_last_decision: ?PlannerDecision = null,
+    // Planner observations can also change on read paths outside worker apply.
+    // These in-memory samples are best effort. Never nest a blocking acquisition
+    // with replay or a store operation.
+    query_status_mutex: std.atomic.Mutex = .unlocked,
     planner_last_fallback_reason: ?[]u8 = null,
     planner_last_estimated_scan_rows: ?usize = null,
     planner_last_estimated_result_buckets: ?usize = null,
@@ -13210,14 +13214,52 @@ pub const Index = struct {
         return self.parsed.value;
     }
 
-    pub fn hasErrors(self: *const Index) bool {
-        return self.parse_error_count.load(.acquire) > 0;
+    pub fn parseErrorCount(self: *const Index) u64 {
+        return self.parse_error_count.load(.acquire);
     }
 
+    pub fn hasErrors(self: *const Index) bool {
+        return self.parseErrorCount() > 0;
+    }
+
+    pub const DiagnosticStatus = struct {
+        value: Status,
+        apply_mutex: *std.atomic.Mutex,
+        query_mutex: *std.atomic.Mutex,
+
+        pub fn release(self: DiagnosticStatus) void {
+            self.query_mutex.unlock();
+            self.apply_mutex.unlock();
+        }
+    };
+
+    /// Copy borrowed bytes before release. The DB does not expose pending HLL
+    /// counts, so never wait on their separate flush lock while holding apply.
+    pub fn tryBorrowDiagnosticStatus(self: *Index, apply_mutex: *std.atomic.Mutex) ?DiagnosticStatus {
+        if (!apply_mutex.tryLock()) return null;
+        if (!self.query_status_mutex.tryLock()) {
+            apply_mutex.unlock();
+            return null;
+        }
+        return .{
+            .value = self.statusWithoutPendingHll(),
+            .apply_mutex = apply_mutex,
+            .query_mutex = &self.query_status_mutex,
+        };
+    }
+
+    /// Borrowed status for callers with exclusive access to this index.
     pub fn status(self: *const Index) Status {
         const hll_observations = self.hllObservationStatus();
+        var result = self.statusWithoutPendingHll();
+        result.pending_hll_observation_count = hll_observations.count;
+        result.pending_hll_observation_bytes = hll_observations.bytes;
+        return result;
+    }
+
+    fn statusWithoutPendingHll(self: *const Index) Status {
         return .{
-            .parse_error_count = self.parse_error_count.load(.acquire),
+            .parse_error_count = self.parseErrorCount(),
             .last_error_doc_key = self.last_error_doc_key,
             .last_error_reason = self.last_error_reason,
             .join_facts_scanned = self.join_facts_scanned,
@@ -13239,8 +13281,6 @@ pub const Index = struct {
             .planner_lifecycle_blocking_reason = self.plannerLifecycleBlockingReason(),
             .observed_query_shape_count = self.observed_query_shape_count,
             .recommendation_count = self.recommendation_count,
-            .pending_hll_observation_count = hll_observations.count,
-            .pending_hll_observation_bytes = hll_observations.bytes,
             .dropped_hll_observation_count = self.droppedHllObservationCount(),
             .last_observed_query_shape = self.last_observed_query_shape,
             .last_recommended_materialization = self.last_recommended_materialization,
@@ -13270,6 +13310,8 @@ pub const Index = struct {
     }
 
     pub fn recordPlannerSelected(self: *Index, estimated_scan_rows: ?usize, estimated_result_buckets: ?usize) void {
+        if (!self.query_status_mutex.tryLock()) return;
+        defer self.query_status_mutex.unlock();
         self.planner_algebraic_selected += 1;
         self.planner_last_decision = .selected;
         self.planner_last_estimated_scan_rows = estimated_scan_rows;
@@ -13277,6 +13319,8 @@ pub const Index = struct {
     }
 
     pub fn recordPlannerFallback(self: *Index, reason: []const u8, estimated_scan_rows: ?usize, estimated_result_buckets: ?usize) void {
+        if (!self.query_status_mutex.tryLock()) return;
+        defer self.query_status_mutex.unlock();
         self.planner_fallback_count += 1;
         self.planner_last_decision = .fallback;
         self.planner_last_estimated_scan_rows = estimated_scan_rows;
@@ -13297,21 +13341,29 @@ pub const Index = struct {
     }
 
     pub fn recordVectorFilterAttempt(self: *Index) void {
+        if (!self.query_status_mutex.tryLock()) return;
+        defer self.query_status_mutex.unlock();
         self.vector_filter_attempt_count += 1;
     }
 
     pub fn recordVectorFilterResolved(self: *Index, include_count: usize, exclude_count: usize) void {
+        if (!self.query_status_mutex.tryLock()) return;
+        defer self.query_status_mutex.unlock();
         self.vector_filter_resolved_count += 1;
         self.vector_filter_include_doc_id_count += @intCast(include_count);
         self.vector_filter_exclude_doc_id_count += @intCast(exclude_count);
     }
 
     pub fn recordVectorFilterUnsupported(self: *Index, fail_closed: bool) void {
+        if (!self.query_status_mutex.tryLock()) return;
+        defer self.query_status_mutex.unlock();
         self.vector_filter_unsupported_count += 1;
         if (fail_closed) self.vector_filter_fail_closed_count += 1;
     }
 
     pub fn recordObservedQueryShape(self: *Index, query: ir.Query, reason: []const u8) void {
+        if (!self.query_status_mutex.tryLock()) return;
+        defer self.query_status_mutex.unlock();
         const shape = adaptive_mod.shapeKeyAlloc(self.alloc, query) catch return;
         errdefer self.alloc.free(shape);
         if (self.last_observed_query_shape) |old| self.alloc.free(old);
@@ -13323,8 +13375,9 @@ pub const Index = struct {
         if (gop.found_existing) {
             self.alloc.free(shape);
             gop.value_ptr.count += 1;
+            const replacement = self.alloc.dupe(u8, reason) catch return;
             self.alloc.free(gop.value_ptr.last_reason);
-            gop.value_ptr.last_reason = self.alloc.dupe(u8, reason) catch return;
+            gop.value_ptr.last_reason = replacement;
         } else {
             gop.key_ptr.* = shape;
             gop.value_ptr.* = .{
@@ -13797,6 +13850,12 @@ pub const Index = struct {
         errdefer self.alloc.free(shape);
         const reason = try self.alloc.dupe(u8, observation.reason);
         errdefer self.alloc.free(reason);
+        // Complete fallible copies before replacing the old diagnostics or
+        // transferring shape and reason to the map.
+        const latest = try self.alloc.dupe(u8, observation.shape);
+        errdefer self.alloc.free(latest);
+        const next_recommendation = if (observation.recommendation) |text| try self.alloc.dupe(u8, text) else null;
+        errdefer if (next_recommendation) |value| self.alloc.free(value);
         const gop = try self.observed_query_shapes.getOrPut(self.alloc, shape);
         if (gop.found_existing) {
             self.alloc.free(shape);
@@ -13812,11 +13871,11 @@ pub const Index = struct {
         }
         self.observed_query_shape_count += observation.count;
         if (self.last_observed_query_shape) |old| self.alloc.free(old);
-        self.last_observed_query_shape = try self.alloc.dupe(u8, observation.shape);
-        if (observation.recommendation) |recommendation| {
+        self.last_observed_query_shape = latest;
+        if (next_recommendation) |recommendation| {
             self.recommendation_count += observation.count;
             if (self.last_recommended_materialization) |old| self.alloc.free(old);
-            self.last_recommended_materialization = try self.alloc.dupe(u8, recommendation);
+            self.last_recommended_materialization = recommendation;
         }
     }
 

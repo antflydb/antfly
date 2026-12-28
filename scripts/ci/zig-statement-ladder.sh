@@ -49,6 +49,7 @@ if [[ "$stage" == release ]]; then
         "algebraic index rebuilds materialized expression cache from aggregate materialization"
         "db explicit doc-id filter resolution honors identity generation"
         "db resolved doc filter normalizes doc keys before composing native ids"
+        "algebraic diagnostics skip contended apply and own mutable strings"
         "time series pinned scalar coverage follows structural path facts across reopen and replay"
         "time series pinned numeric coverage survives replay and declines lossy generations"
         "time series pinned numeric minimum drops signed zero support on replay"
