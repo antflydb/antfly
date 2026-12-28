@@ -1038,12 +1038,15 @@ pub const Port = struct {
         if (parsed.value.next_work != null) return error.InvalidSqlBackendResponse;
         if (parsed.value.scope) |scope| {
             if (scope.registration.lease.expires_at_ms != value.registration.lease.expires_at_ms and !value.recovery) {
-                // A renewal can reach metadata between loading the idle
-                // source and observing its scope. Reject this cut. Admission
-                // must prove the renewal in the source and obtain a new cut.
+                // A supervisor can renew between loading the source and
+                // reading its native scope, including while the next request
+                // assists FINISH. Only the matching renewal outbox proves
+                // the new expiry. Discard every other stale cut and reload
+                // the source before delivering any control. Identity and
+                // backwards expiry mismatches above remain hard failures.
                 if (mode == .admission) return error.SqlConnectionChanged;
-                const pending = value.pending orelse return error.InvalidSqlBackendResponse;
-                if (pending.operation != .renew or scope.registration.lease.expires_at_ms != pending.operation.renew.expires_at_ms) return error.InvalidSqlBackendResponse;
+                const pending = value.pending orelse return error.SqlConnectionChanged;
+                if (pending.operation != .renew or scope.registration.lease.expires_at_ms != pending.operation.renew.expires_at_ms) return error.SqlConnectionChanged;
             }
         }
         return parsed;

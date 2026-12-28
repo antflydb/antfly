@@ -2403,6 +2403,11 @@ test "SQL command producer native completion renews pending control without repl
             native.after = true;
             try std.testing.expectError(error.MetadataMutationOutcomeUnknown, producer.maintain(&source, a, pending.value, instance, 25000, native.nonce(), native.port(), .control));
             try std.testing.expectEqual(before + 1, native.calls);
+            // The next statement may already have loaded the previous FINISH
+            // when its supervisor installs the renewal. It must reload the
+            // source, never deliver stale FINISH or invalidate the connection.
+            try std.testing.expectError(error.SqlConnectionChanged, producer.advance(&source, a, "alice", pending.value, instance, 25000, native.nonce(), native.port()));
+            try std.testing.expectEqual(before + 1, native.calls);
         }
         metadata.deinit();
         metadata = try storage.RaftApplyStore.init(a, .{ .root_dir = path });

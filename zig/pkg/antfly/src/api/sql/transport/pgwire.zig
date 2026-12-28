@@ -4172,10 +4172,10 @@ const Job = struct {
                 const mapped = @import("../execution/managed_relation.zig").trackedCommandError(err, self.managed_write_applied);
                 // Report the failing boundary without logging statement text,
                 // credentials, parameters or a replayable ticket.
-                if ((mapped == error.SqlStatementReadUnavailable or mapped == error.SqlCommandAdmissionUnavailable or
+                if ((mapped == error.InvalidSqlBackendResponse or mapped == error.SqlStatementReadUnavailable or mapped == error.SqlCommandAdmissionUnavailable or
                     mapped == error.SqlMutationOutcomeUnknown or mapped == error.SqlWriteCapacityUnavailable) and
                     receipt_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
-                    std.log.warn("managed SQL deferred action={s} stage={s} err={s}", .{ @tagName(request.action), @tagName(self.managed_stage), @errorName(err) });
+                    std.log.warn("managed SQL {s} action={s} stage={s} err={s}", .{ if (mapped == error.InvalidSqlBackendResponse) "failed" else "deferred", @tagName(request.action), @tagName(self.managed_stage), @errorName(err) });
                 return mapped;
             }
             return err;
