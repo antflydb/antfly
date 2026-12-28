@@ -52696,7 +52696,7 @@ test "document remote HTTP execution persists a whole PDF through a duplex owner
     defer client.deinit();
     var owner = try protocol.Owner.init(a, io, capability.view(), request);
     defer owner.deinit();
-    var response = try client.requestToWriter(.POST, url, .{ .headers = &.{ .{ "Content-Type", protocol.content_type }, .{ "X-Antfly-Document-Model", "antfly/native-document" }, .{ "X-Antfly-Document-Token-Budget", "0" } }, .body_stream = .{ .context = &owner.upload, .read = protocol.Queue.read }, .timeout_ms = 10_000, .max_retries = 0, .follow_redirects = false }, &owner, null, null);
+    var response = try client.requestToWriter(.POST, url, .{ .headers = &.{ .{ "Content-Type", protocol.content_type }, .{ "X-Antfly-Document-Model", "antfly/native-document" }, .{ "X-Antfly-Document-Token-Budget", "0" } }, .body_stream = owner.upload.stream(), .timeout_ms = 10_000, .max_retries = 0, .follow_redirects = false }, &owner, null, null);
     defer response.deinit();
     try std.testing.expectEqual(@as(u16, 200), response.status.code);
     const final = owner.final orelse return error.MissingDocumentResult;

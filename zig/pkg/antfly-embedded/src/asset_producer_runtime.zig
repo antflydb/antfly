@@ -3825,7 +3825,7 @@ pub const Runtime = struct {
             .headers = headers[0..count],
             .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms",
             .response_reserve_ms = 2000,
-            .body_stream = .{ .context = &transport.upload, .read = protocol.Queue.read },
+            .body_stream = transport.upload.stream(),
             .timeout_ms = try self.execution.remainingTimeoutMs(platform.time.monotonicNs(), max_asset_provider_timeout_ms),
             .cancellation = httpx.CancellationToken.fromCallback(self.execution.cancellation.ptr, self.execution.cancellation.is_cancelled_fn),
             .max_retries = 0,
