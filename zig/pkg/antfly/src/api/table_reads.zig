@@ -38043,12 +38043,12 @@ fn implementationTests() type {
                 }
 
                 pub const Statement = ProvisionedTableReadSource.RankedRead(false);
-                pub fn verifyHistogramHandoff(source: *ProvisionedTableReadSource, a: std.mem.Allocator, req: db_mod.types.SearchRequest, pins: *Statement, validations: *usize) !void {
+                pub fn verifyHistogramHandoff(source: *ProvisionedTableReadSource, a: std.mem.Allocator, req: db_mod.types.SearchRequest, statement: *Statement, validations: *usize) !void {
                     const before = validations.*;
-                    var response = try ProvisionedTableReadSource.executeRankedPage(source, a, a, "docs", req, &.{ 34, 21 }, pins, source.monotonicNs(), null);
+                    var response = try ProvisionedTableReadSource.executeRankedPage(source, a, a, "docs", req, &.{ 34, 21 }, statement, source.monotonicNs(), null);
                     defer response.deinit(a);
                     try std.testing.expectEqual(before + 1, validations.*);
-                    try std.testing.expectEqual(0, pins.pins.readers.len);
+                    try std.testing.expectEqual(0, statement.pins.readers.len);
                 }
 
                 pub fn verifyDelivery(revoke: *bool, source: *ProvisionedTableReadSource, a: std.mem.Allocator, request: db_mod.types.SearchRequest) !void {
@@ -38158,16 +38158,16 @@ fn implementationTests() type {
                         revoke.* = false;
                         if (req.aggregations_json.len != 0 or req.field_projection_json.len != 0) {
                             const collect = (try ownerRankedShardRequest(a, statementProjectionInput(req))).?;
-                            var pins = try acquire(source, a, collect, false);
-                            defer pins.deinit();
+                            var statement = Statement{ .pins = try acquire(source, a, collect, false), .direct = {} };
+                            defer statement.deinit();
                             var output = req;
                             output.defer_stored_projection = req.field_projection_json.len != 0;
                             var workspace = ProvisionedTableReadSource.RankedWorkspace{ .backing = a, .limit = 1 };
-                            try std.testing.expectError(error.QueryCandidateBudgetExceeded, ProvisionedTableReadSource.reduceRankedPage(reader, &workspace, "docs", output, &ids, &pins, reader.monotonicNs(), null));
+                            try std.testing.expectError(error.QueryCandidateBudgetExceeded, ProvisionedTableReadSource.reduceRankedPage(reader, &workspace, "docs", output, &ids, &statement, reader.monotonicNs(), null));
                             try std.testing.expectEqual(0, workspace.live);
                             workspace = .{ .backing = a, .limit = 64 << 20 };
-                            var recovered = try ProvisionedTableReadSource.reduceRankedPage(reader, &workspace, "docs", output, &ids, &pins, reader.monotonicNs(), null);
-                            try std.testing.expectEqual(0, pins.readers.len);
+                            var recovered = try ProvisionedTableReadSource.reduceRankedPage(reader, &workspace, "docs", output, &ids, &statement, reader.monotonicNs(), null);
+                            try std.testing.expectEqual(0, statement.pins.readers.len);
                             defer recovered.deinit(a);
                             try std.testing.expect(workspace.peak > 1 and workspace.peak <= workspace.limit);
                             try std.testing.expectEqual(0, workspace.live);
