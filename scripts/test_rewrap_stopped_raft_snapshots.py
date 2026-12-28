@@ -15,6 +15,7 @@
 
 import hashlib
 import json
+import os
 import sys
 
 import pytest
@@ -239,6 +240,84 @@ def test_batched_resume_after_atomic_replace(stopped, monkeypatch, interrupt):
     assert result["pending"] == []
     assert rotation.run(advance) == result
     assert sorted(writes) == sorted((root / "snapshots").rglob("*.snap"))
+
+
+@pytest.mark.parametrize("interrupted", [1, 2], ids=("retained", "live"))
+@pytest.mark.parametrize("advance", [False, True], ids=("inspect", "continue"))
+@pytest.mark.parametrize("barrier", ["retained", "snapshots"])
+def test_uncertain_snapshot_rename_needs_durable_retry(
+    stopped, monkeypatch, interrupted, advance, barrier
+):
+    root, args, writes = stopped
+    native = rotation.native_report
+
+    def lost_reply(command, timeout):
+        receipt = native(command, timeout)
+        if receipt["changed"] and len(writes) == interrupted:
+            raise TimeoutError("lost snapshot rename reply")
+        return receipt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rotation, "native_report", lost_reply)
+        with pytest.raises(TimeoutError, match="lost snapshot rename reply"):
+            rotation.run([*args, "--advance", "--batch-size", "2"])
+    assert len(writes) == interrupted
+    snapshots = root / "snapshots"
+    retained = snapshots / "retained"
+    sync = os.fsync
+    barriers = []
+
+    def observe(fd):
+        for directory in (retained, snapshots):
+            if os.path.samestat(os.fstat(fd), directory.stat()):
+                barriers.append(directory.name)
+                if directory.name == barrier:
+                    raise OSError("unconfirmed snapshot publication")
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", observe)
+        with pytest.raises(OSError, match="unconfirmed snapshot publication"):
+            rotation.run([*args, "--advance"] if advance else args)
+        assert len(writes) == interrupted
+        barrier = None
+        barriers.clear()
+        resumed = rotation.run(args)
+        assert barriers == ["retained", "snapshots"]
+        assert len(resumed["pending"]) == 2 - interrupted
+    assert len(writes) == interrupted
+    complete = rotation.run([*args, "--advance"])
+    assert not complete["pending"] and rotation.run(args) == complete
+    assert sorted(writes) == sorted(snapshots.rglob("*.snap"))
+
+
+@pytest.mark.parametrize("fault", ["approval", "generation", "lock"])
+def test_snapshot_retry_rechecks_approval_before_next_name(
+    stopped, tmp_path, monkeypatch, fault
+):
+    root, args, writes = stopped
+    rotation.run([*args, "--advance"])
+    retained = root / "snapshots/retained"
+    sync = os.fsync
+
+    def withdraw(fd):
+        sync(fd)
+        if os.path.samestat(os.fstat(fd), retained.stat()):
+            if fault == "lock":
+                lock = root / "quepaxa-replica.lock"
+                lock.rename(tmp_path / "displaced.lock")
+                lock.touch()
+            else:
+                path = tmp_path / "plan" if fault == "approval" else writes[0]
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(path.read_bytes())
+                replacement.replace(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", withdraw)
+        with pytest.raises(ValueError, match="changed"):
+            rotation.run([*args, "--advance"])
+    assert len(writes) == 1
 
 
 def test_recheck_remaining_snapshot_between_batch_writes(stopped, monkeypatch):
