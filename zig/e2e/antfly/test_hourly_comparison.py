@@ -1502,6 +1502,9 @@ antfly_data_replay_debt_groups antfly_async_index_workers_with_replay_debt
 antfly_lsm_active_immutable_logical_bytes antfly_lsm_compactions_total
 antfly_raft_pending_apply_entries antfly_lsm_write_stalls_total
 antfly_statement_close_pending_slots
+antfly_lake_query_public_binding_calls_total antfly_lake_query_public_binding_nanoseconds_total
+antfly_lake_query_public_dispatch_calls_total antfly_lake_query_public_dispatch_nanoseconds_total
+antfly_lake_query_public_total_calls_total antfly_lake_query_public_total_nanoseconds_total
 antfly_statement_close_active
 antfly_statement_close_attempts_total antfly_statement_close_accepted_total
 antfly_statement_close_hint_attempts_total antfly_statement_close_hint_accepted_total
@@ -1552,6 +1555,10 @@ def test_native_close_queue_is_separate_from_consensus(monkeypatch):
             'antfly_operation_duration_seconds_sum{operation="consensus_queue"} 0.007\n'
             'antfly_operation_duration_seconds_sum{operation="unknown"} 1.0\n'
             "antfly_statement_close_raised_targets_total 7\n"
+            "antfly_lake_query_public_binding_nanoseconds_total 19\n"
+            "antfly_lake_query_public_dispatch_calls_total 2\n"
+            "antfly_lake_query_public_total_nanoseconds_total 40\n"
+            "antfly_lake_query_public_unknown_calls_total 31\n"
         ),
     )
     monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
@@ -1560,6 +1567,9 @@ def test_native_close_queue_is_separate_from_consensus(monkeypatch):
         "statement_close_sum": 0.005,
         "consensus_queue_sum": 0.007,
         "antfly_statement_close_raised_targets_total": 7,
+        "antfly_lake_query_public_binding_nanoseconds_total": 19,
+        "antfly_lake_query_public_dispatch_calls_total": 2,
+        "antfly_lake_query_public_total_nanoseconds_total": 40,
     }
 
 
@@ -3031,13 +3041,23 @@ class NativePhases:
         else:
             path = outer + ("_repinned" if repins else "_no_repins")
         elapsed = row["admission_elapsed_ns"]
-        # Admission ends before ranked execution. This residual also includes
-        # Python, transport, routing outside admission and server delivery.
-        # The pre-execution clock overlaps admission. Worker clocks overlap
-        # each other. Never subtract those or subtract latency quantiles.
+        # Partition each response independently. Before-execution contains
+        # admission. Its absence (or an inconsistent clock) must not assign
+        # all residual time to one phase. Never subtract quantiles.
         measured = elapsed + row["execution_ns"]
         if type(delivery_ns) is int and measured <= delivery_ns <= elapsed_ns:
             row["delivery_outside_phases_ns"] = delivery_ns - measured
+            before = row.get("before_execution_ns")
+            if (
+                before is not None
+                and elapsed <= before <= delivery_ns - row["execution_ns"]
+            ):
+                row["preparation_outside_admission_ns"] = before - elapsed
+                # Includes uninstrumented work, transport, server handoff
+                # and client scheduling. It is not a server-only metric.
+                row["delivery_unaccounted_ns"] = (
+                    delivery_ns - before - row["execution_ns"]
+                )
         duration = duration_bin_us(elapsed)
         self.admission_paths[path][duration] += 1
         # The legacy paths partition by outer attempts and alignment.
@@ -3123,6 +3143,8 @@ class NativePhases:
             "preparation_preflight_ns",
             "preparation_identity_ns",
             "delivery_outside_phases_ns",
+            "preparation_outside_admission_ns",
+            "delivery_unaccounted_ns",
             "execution_ns",
             "merge_ns",
             "wave_wall_ns",
@@ -3303,6 +3325,31 @@ def test_delivery_residual_pairs_disjoint_clocks_and_excludes_validation():
     assert times["delivery_outside_phases"] == dict(
         samples=2, p50_ms=0, p95_ms=10, p99_ms=10
     )
+    for part in ("preparation_outside_admission", "delivery_unaccounted"):
+        assert times[part] == dict(samples=1, p50_ms=5, p95_ms=5, p99_ms=5)
+
+
+def test_delivery_partition_accepts_zero_but_requires_matching_clocks():
+    phases = NativePhases()
+    ms = 1_000_000
+    for before in (None, 19, 20, 25, 26):
+        stats = dict(
+            shards=2,
+            worker_calls=2,
+            before_execution_ns=None if before is None else before * ms,
+            admission=dict(elapsed_ns=20 * ms),
+            execution_ns=10 * ms,
+        )
+        phases.observe(
+            {"profile": {"execution_stats": stats}},
+            80 * ms,
+            2,
+            delivery_ns=35 * ms,
+        )
+    times = phases.report()["milliseconds"]
+    assert times["delivery_outside_phases"]["samples"] == 5
+    for part in ("preparation_outside_admission", "delivery_unaccounted"):
+        assert times[part] == dict(samples=2, p50_ms=0, p95_ms=5, p99_ms=5)
 
 
 def test_native_phases_count_zero_route_clocks_without_creating_missing_ones():
