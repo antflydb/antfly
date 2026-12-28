@@ -47,7 +47,7 @@ pub const Cipher = enum(u16) {
 const default_cipher: Cipher = .aes256_gcm;
 const frames_per_gcm_key = 4096;
 const chunk_bytes = 256 * 1024;
-const max_key_envelope = record.header_bytes + 3 * 1024 + record.max_wrapped_key_bytes + 32 + tag_length;
+const max_key_envelope = KeyEnvelope.maxEncodedBytes(.{});
 pub const max_manifest_bytes = @import("../api/backups.zig").max_backup_manifest_bytes;
 const Prefix = [prefix_length]u8;
 

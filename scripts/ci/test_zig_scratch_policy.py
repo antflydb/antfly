@@ -254,7 +254,15 @@ def record_operations(source):
     pairs = delimiter_pairs(ts)
     values = [token.value for token in ts]
     aliases = set()
+    skip = -1
     for i, name in enumerate(values):
+        if i <= skip:
+            continue
+        if name == "test" and ts[i].kind == "identifier":
+            body = i + (2 if ts[i + 1].kind == "string" else 1)
+            if values[body : body + 1] == ["{"]:
+                skip = pairs[body]
+                continue
         if name == "const":
             target = namespace_alias_target(ts, pairs, i)
             if target is not None and values[target] == "common_secret_record":
@@ -270,7 +278,7 @@ def record_operations(source):
             continue
         if values[end : end + 1] == ["."]:
             method = values[end + 1]
-            if method in ("open", "seal", "KeyEnvelope", "KeyEnvelopeSet"):
+            if method in ("open", "seal", "KeyEnvelope"):
                 yield method
         elif i >= 3 and values[i - 3] == "const" and values[i - 1] == "=":
             aliases.add(values[i - 2])
@@ -8652,10 +8660,21 @@ class StorageKeyPolicy(unittest.TestCase):
             ),
         )
 
-    def test_directory_keys_use_bounded_envelopes(self):
-        path = ROOT / "antfly-embedded/src/common/directory_key.zig"
-        production = path.read_text().split('\ntest "', 1)[0]
-        self.assertEqual(list(record_operations(production)), ["KeyEnvelopeSet"])
+    def test_storage_keys_share_fixed_envelope_limits(self):
+        for owner in (
+            "antfly-embedded/src/common/directory_key.zig",
+            "antfly-embedded/src/common/lake_cache_key.zig",
+            "antfly-embedded/src/storage/encrypted_backup.zig",
+            "antfly-embedded/src/storage/raft_snapshot_cipher.zig",
+            "antfly/src/api/restore_spool.zig",
+            "antfly/src/serverless/artifacts/protected_file.zig",
+        ):
+            with self.subTest(owner=owner):
+                source = (ROOT / owner).read_text()
+                self.assertEqual(list(record_operations(source)), ["KeyEnvelope"])
+                self.assertIn(".maxEncodedBytes(", source)
+                self.assertNotIn("max_wrapped_key_bytes", source)
+                self.assertNotIn("record.max_record_bytes", source)
 
     def test_native_plaintext_restore_inherits_protected_primary_storage(self):
         server = ROOT / "antfly/src"
@@ -8705,16 +8724,20 @@ class StorageKeyPolicy(unittest.TestCase):
         const records = @import("../common/secret_record.zig");
         const alias = records;
         const read = alias.@"open";
+        test "malformed key fixture" {
+            if (true) _ = records.seal;
+        }
         const write = @import("../common/secret_record.zig").seal;
+        test { _ = alias.open; }
         const envelope = local.common_secret_record.KeyEnvelope;
         const qualified: type = local.common_secret_record;
-        const bounded = qualified.KeyEnvelopeSet;
+        const bounded = qualified.KeyEnvelope;
         // records.open
         try db.open();
         """
         self.assertEqual(
             list(record_operations(source)),
-            ["open", "seal", "KeyEnvelope", "KeyEnvelopeSet"],
+            ["open", "seal", "KeyEnvelope", "KeyEnvelope"],
         )
 
 

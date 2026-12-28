@@ -18,19 +18,28 @@
 const std = @import("std");
 const contract = @import("secret_contract.zig");
 const callback = @import("../runtime_callback_abi.zig");
-const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+const Legacy = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
 const Aes = std.crypto.aead.aes_gcm.Aes256Gcm;
+
+// AFSE reserves the same nonce field and tag width for both record
+// versions. AES-GCM authenticates the whole header, including the suffix.
+const wire_nonce_bytes = 24;
+comptime {
+    std.debug.assert(Aes.key_length == Legacy.key_length);
+    std.debug.assert(Aes.tag_length == Legacy.tag_length);
+    std.debug.assert(wire_nonce_bytes == Legacy.nonce_length and Aes.nonce_length <= wire_nonce_bytes);
+}
 
 pub const Identity = contract.Identity;
 pub const SecretBytes = contract.SecretBytes;
-pub const DataKey = [Aead.key_length]u8;
+pub const DataKey = [Aes.key_length]u8;
 pub const version: u16 = 1;
 pub const algorithm: u16 = 1; // XChaCha20-Poly1305
 const aes_version: u16 = 2;
 const aes_algorithm: u16 = 2;
 pub const max_wrapped_key_bytes = 64 * 1024;
 pub const header_bytes = 54;
-pub const max_record_bytes = header_bytes + 3 * contract.max_identity_bytes + max_wrapped_key_bytes + contract.max_value_bytes + Aead.tag_length;
+pub const max_record_bytes = header_bytes + 3 * contract.max_identity_bytes + max_wrapped_key_bytes + contract.max_value_bytes + Aes.tag_length;
 const magic = "AFSE";
 
 pub const Cipher = enum {
@@ -88,9 +97,9 @@ pub const View = struct {
     identity: Identity,
     key_id: []const u8,
     wrapped_key: []const u8,
-    nonce: [Aead.nonce_length]u8,
+    nonce: [wire_nonce_bytes]u8,
     ciphertext: []const u8,
-    tag: [Aead.tag_length]u8,
+    tag: [Aes.tag_length]u8,
     associated_data: []const u8,
 };
 
@@ -102,7 +111,7 @@ pub fn seal(alloc: std.mem.Allocator, io: std.Io, provider: KeyProvider, identit
     var key: DataKey = undefined;
     defer std.crypto.secureZero(u8, &key);
     try io.randomSecure(&key);
-    var nonce: [Aead.nonce_length]u8 = undefined;
+    var nonce: [wire_nonce_bytes]u8 = undefined;
     try io.randomSecure(&nonce);
     var wrapped = try provider.wrap(alloc, identity, &key);
     defer wrapped.deinit(alloc);
@@ -111,11 +120,11 @@ pub fn seal(alloc: std.mem.Allocator, io: std.Io, provider: KeyProvider, identit
     return encode(alloc, identity, plaintext, wrapped, nonce, &key);
 }
 
-fn encode(alloc: std.mem.Allocator, identity: Identity, plaintext: []const u8, wrapped: WrappedKey, nonce: [Aead.nonce_length]u8, key: *const DataKey) ![]u8 {
+fn encode(alloc: std.mem.Allocator, identity: Identity, plaintext: []const u8, wrapped: WrappedKey, nonce: [wire_nonce_bytes]u8, key: *const DataKey) ![]u8 {
     // AFSE v1 is read-only for credentials from released servers.
     if (wrapped.cipher != .aes256_gcm) return error.UnsupportedVersion;
     const prefix_len = header_bytes + identity.scope.len + identity.key.len + wrapped.key_id.len + wrapped.bytes.len;
-    const out = try alloc.alloc(u8, prefix_len + plaintext.len + Aead.tag_length);
+    const out = try alloc.alloc(u8, prefix_len + plaintext.len + Aes.tag_length);
     @memcpy(out[0..4], magic);
     std.mem.writeInt(u16, out[4..6], aes_version, .little);
     std.mem.writeInt(u16, out[6..8], aes_algorithm, .little);
@@ -131,18 +140,18 @@ fn encode(alloc: std.mem.Allocator, identity: Identity, plaintext: []const u8, w
         @memcpy(out[offset..][0..field.len], field);
         offset += field.len;
     }
-    var tag: [Aead.tag_length]u8 = undefined;
+    var tag: [Aes.tag_length]u8 = undefined;
     const ciphertext = out[prefix_len..][0..plaintext.len];
     const associated = out[0..prefix_len];
     // Each record has a freshly generated, independent data key. AES-GCM
     // uses the first 12 nonce bytes and authenticates the full header.
     Aes.encrypt(ciphertext, &tag, plaintext, associated, nonce[0..Aes.nonce_length].*, key.*);
-    @memcpy(out[out.len - Aead.tag_length ..], &tag);
+    @memcpy(out[out.len - Aes.tag_length ..], &tag);
     return out;
 }
 
 pub fn decode(encoded: []const u8) !View {
-    if (encoded.len < header_bytes + Aead.tag_length or encoded.len > max_record_bytes) return error.CorruptInput;
+    if (encoded.len < header_bytes + Aes.tag_length or encoded.len > max_record_bytes) return error.CorruptInput;
     if (!std.mem.eql(u8, encoded[0..4], magic)) return error.CorruptInput;
     const wire_version = std.mem.readInt(u16, encoded[4..6], .little);
     const wire_algorithm = std.mem.readInt(u16, encoded[6..8], .little);
@@ -164,7 +173,7 @@ pub fn decode(encoded: []const u8) !View {
         ciphertext_len > contract.max_value_bytes) return error.CorruptInput;
     // Bounds above make these sums safe even on 32-bit hosts.
     const prefix_len = header_bytes + scope_len + key_len + key_id_len + wrapped_len;
-    if (encoded.len != prefix_len + ciphertext_len + Aead.tag_length) return error.CorruptInput;
+    if (encoded.len != prefix_len + ciphertext_len + Aes.tag_length) return error.CorruptInput;
     const identity = Identity{
         .scope = encoded[header_bytes..][0..scope_len],
         .key = encoded[header_bytes + scope_len ..][0..key_len],
@@ -180,63 +189,48 @@ pub fn decode(encoded: []const u8) !View {
         .wrapped_key = encoded[prefix_len - wrapped_len .. prefix_len],
         .nonce = encoded[30..54].*,
         .ciphertext = encoded[prefix_len..][0..ciphertext_len],
-        .tag = encoded[encoded.len - Aead.tag_length ..][0..Aead.tag_length].*,
+        .tag = encoded[encoded.len - Aes.tag_length ..][0..Aes.tag_length].*,
         .associated_data = encoded[0..prefix_len],
     };
 }
 
-/// Storage formats can have several distinct authenticated layouts. The
-/// allowed plaintext sizes are fixed by the owner, never by the envelope.
-pub fn KeyEnvelopeSet(comptime sizes: []const usize, comptime bad_size: anyerror) type {
-    comptime {
-        std.debug.assert(sizes.len > 0);
-        for (sizes) |size| std.debug.assert(size > 0 and size <= contract.max_value_bytes);
-    }
-    return struct {
-        const Self = @This();
-        provider: KeyProvider,
-        identity: Identity,
-
-        pub fn wrap(self: Self, a: std.mem.Allocator, io: std.Io, payload: []const u8) ![]u8 {
-            if (std.mem.indexOfScalar(usize, sizes, payload.len) == null) return bad_size;
-            return seal(a, io, self.provider, self.identity, payload);
-        }
-
-        /// The returned descriptor borrows the encoded envelope. No
-        /// provider is retained by the unwrapped key or consulted per page.
-        pub fn unlock(self: Self, encoded: []const u8, out: []u8) !struct { len: usize, dependency: KeyDependency } {
-            errdefer std.crypto.secureZero(u8, out);
-            try self.identity.validate();
-            const view = try decode(encoded);
-            // Released secrets may use AFSE v1. Storage envelopes never shipped with it.
-            if (view.cipher != .aes256_gcm) return error.UnsupportedVersion;
-            const len = view.ciphertext.len;
-            if (len > out.len or std.mem.indexOfScalar(usize, sizes, len) == null) return bad_size;
-            try authenticate(self.provider, self.identity, view, out[0..len]);
-            std.crypto.secureZero(u8, out[len..]);
-            return .{ .len = len, .dependency = .{ .identity = view.identity, .key_id = view.key_id, .cipher = view.cipher } };
-        }
-    };
-}
-
-/// Preserve the fixed-size pointer contract for single-layout owners.
+/// One fixed authenticated payload per storage owner. Credential records
+/// have separate historical read rules and never supply a storage key.
 pub fn KeyEnvelope(comptime size: usize, comptime bad_size: anyerror) type {
-    const Layout = KeyEnvelopeSet(&.{size}, bad_size);
+    comptime std.debug.assert(size > 0 and size <= contract.max_value_bytes);
     return struct {
         const Self = @This();
         provider: KeyProvider,
         identity: Identity,
 
-        fn layout(self: Self) Layout {
-            return .{ .provider = self.provider, .identity = self.identity };
+        /// Limit reads before allocating a buffer or contacting a provider.
+        /// Owners can pin narrower identity fields when the layout fixes them.
+        pub fn maxEncodedBytes(comptime bounds: struct {
+            scope: usize = contract.max_identity_bytes,
+            key: usize = contract.max_identity_bytes,
+        }) usize {
+            comptime {
+                std.debug.assert(bounds.scope > 0 and bounds.scope <= contract.max_identity_bytes);
+                std.debug.assert(bounds.key > 0 and bounds.key <= contract.max_identity_bytes);
+            }
+            return header_bytes + bounds.scope + bounds.key + contract.max_identity_bytes +
+                max_wrapped_key_bytes + size + Aes.tag_length;
         }
 
         pub fn wrap(self: Self, a: std.mem.Allocator, io: std.Io, payload: *const [size]u8) ![]u8 {
-            return self.layout().wrap(a, io, payload);
+            return seal(a, io, self.provider, self.identity, payload);
         }
 
+        /// The descriptor borrows the authenticated envelope. No provider
+        /// is retained by the unwrapped key or consulted per page.
         pub fn unlock(self: Self, encoded: []const u8, out: *[size]u8) !KeyDependency {
-            return (try self.layout().unlock(encoded, out)).dependency;
+            errdefer std.crypto.secureZero(u8, out);
+            try self.identity.validate();
+            const view = try decode(encoded);
+            if (view.cipher != .aes256_gcm) return error.UnsupportedVersion;
+            if (view.ciphertext.len != size) return bad_size;
+            try authenticate(self.provider, self.identity, view, out);
+            return .{ .identity = view.identity, .key_id = view.key_id, .cipher = view.cipher };
         }
     };
 }
@@ -368,7 +362,7 @@ fn authenticate(provider: KeyProvider, expected: Identity, view: View, out: []u8
     defer std.crypto.secureZero(u8, &key);
     try provider.unwrap(expected, view.key_id, view.wrapped_key, &key);
     switch (view.cipher) {
-        .xchacha20_poly1305 => Aead.decrypt(out, view.ciphertext, view.tag, view.associated_data, view.nonce, key) catch return error.CorruptInput,
+        .xchacha20_poly1305 => Legacy.decrypt(out, view.ciphertext, view.tag, view.associated_data, view.nonce, key) catch return error.CorruptInput,
         .aes256_gcm => Aes.decrypt(out, view.ciphertext, view.tag, view.associated_data, view.nonce[0..Aes.nonce_length].*, key) catch return error.CorruptInput,
     }
 }
@@ -402,7 +396,7 @@ const TestProvider = struct {
         errdefer alloc.free(bytes);
         try std.Options.debug_io.randomSecure(bytes[0..24]);
         var tag: [16]u8 = undefined;
-        Aead.encrypt(bytes[24..56], &tag, key, identity.scope, bytes[0..24].*, self.key);
+        Legacy.encrypt(bytes[24..56], &tag, key, identity.scope, bytes[0..24].*, self.key);
         @memcpy(bytes[56..72], &tag);
         return .{ .key_id = id, .bytes = bytes };
     }
@@ -411,7 +405,7 @@ const TestProvider = struct {
         self.unwrap_calls += 1;
         if (self.unavailable) return error.Unavailable;
         if (!std.mem.eql(u8, key_id, "test-key-1") or bytes.len != 72) return error.CorruptInput;
-        Aead.decrypt(key, bytes[24..56], bytes[56..72].*, identity.scope, bytes[0..24].*, self.key) catch return error.CorruptInput;
+        Legacy.decrypt(key, bytes[24..56], bytes[56..72].*, identity.scope, bytes[0..24].*, self.key) catch return error.CorruptInput;
     }
 };
 
@@ -579,25 +573,22 @@ test "secret record storage key envelope rejects malformed payloads before provi
     try std.testing.expectEqual(2, backend.unwrap_calls);
 }
 
-test "secret record storage key envelope set rejects gaps and wipes unused capacity" {
+test "secret record storage key envelope rejects both size mismatches without unwrapping" {
     const a = std.testing.allocator;
     var backend: TestProvider = .{};
-    const envelope: KeyEnvelopeSet(&.{ 4, 6 }, error.BadKeySize) = .{ .provider = backend.provider(), .identity = test_identity };
-    var out: [6]u8 = @splat(0xff);
-    try std.testing.expectError(error.BadKeySize, envelope.wrap(a, std.testing.io, "12345"));
-    const gap = try seal(a, std.testing.io, backend.provider(), test_identity, "12345");
-    defer a.free(gap);
-    try std.testing.expectError(error.BadKeySize, envelope.unlock(gap, &out));
-    try std.testing.expect(std.mem.allEqual(u8, &out, 0));
-    const encoded = try envelope.wrap(a, std.testing.io, "1234");
-    defer a.free(encoded);
-    try std.testing.expectError(error.BadKeySize, envelope.unlock(encoded, out[0..3]));
+    const Envelope = KeyEnvelope(4, error.BadKeySize);
+    const envelope: Envelope = .{ .provider = backend.provider(), .identity = test_identity };
+    const bound = Envelope.maxEncodedBytes(.{ .scope = test_identity.scope.len, .key = test_identity.key.len });
+    try std.testing.expectEqual(header_bytes + test_identity.scope.len + test_identity.key.len +
+        contract.max_identity_bytes + max_wrapped_key_bytes + 4 + Aes.tag_length, bound);
+    for ([_][]const u8{ "123", "12345" }) |plaintext| {
+        const encoded = try seal(a, std.testing.io, backend.provider(), test_identity, plaintext);
+        defer a.free(encoded);
+        var out: [4]u8 = @splat(0xff);
+        try std.testing.expectError(error.BadKeySize, envelope.unlock(encoded, &out));
+        try std.testing.expect(std.mem.allEqual(u8, &out, 0));
+    }
     try std.testing.expectEqual(0, backend.unwrap_calls);
-    out = @splat(0xff);
-    const result = try envelope.unlock(encoded, &out);
-    try std.testing.expectEqual(4, result.len);
-    try std.testing.expectEqualStrings("1234\x00\x00", &out);
-    try std.testing.expectEqual(1, backend.unwrap_calls);
 }
 
 test "backup preflight secret record dependency architecture shares one versioned envelope projection across lifecycle roles" {

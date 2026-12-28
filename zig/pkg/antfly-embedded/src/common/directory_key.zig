@@ -19,15 +19,13 @@
 //! A wrapping-key change only requires replacing this small file.
 const std = @import("std");
 const record = @import("secret_record.zig");
-const contract = @import("secret_contract.zig");
 const wal = @import("../storage/lsm_backend/wal_cipher.zig");
 
 pub const basename = "directory.key";
 const scope = "antfly/directory-primary-key/v1";
 const payload_bytes = 16 + @sizeOf(record.DataKey);
 const pinned_payload_bytes = payload_bytes + 1 + @sizeOf(u16);
-pub const max_envelope_bytes = record.header_bytes + scope.len + 2 * contract.max_identity_bytes +
-    record.max_wrapped_key_bytes + pinned_payload_bytes + std.crypto.aead.aes_gcm.Aes256Gcm.tag_length;
+pub const max_envelope_bytes = Envelope.maxEncodedBytes(.{ .scope = scope.len });
 
 /// Standalone primary storage and fully indexed storage are separate roles.
 /// Unassigned tags must fail decoding even on a primary-only mount.
@@ -73,7 +71,7 @@ pub const Managed = struct {
     }
 };
 
-const Envelope = record.KeyEnvelopeSet(&.{pinned_payload_bytes}, error.CorruptInput);
+const Envelope = record.KeyEnvelope(pinned_payload_bytes, error.CorruptInput);
 
 fn keyEnvelope(managed: Managed) Envelope {
     return .{ .provider = managed.provider, .identity = managed.identity() };
@@ -118,14 +116,13 @@ pub fn open(_: std.mem.Allocator, managed: Managed, encoded: []const u8) !Materi
 /// outlives the envelope on a normal directory mount.
 pub fn unlock(managed: Managed, encoded: []const u8, dependency: *record.KeyDependency) !Material {
     if (encoded.len > max_envelope_bytes) return error.CorruptInput;
-    var buffer: [pinned_payload_bytes]u8 = undefined;
-    defer std.crypto.secureZero(u8, &buffer);
-    const opened = try keyEnvelope(managed).unlock(encoded, &buffer);
-    const payload = buffer[0..opened.len];
+    var payload: [pinned_payload_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &payload);
+    const opened = try keyEnvelope(managed).unlock(encoded, &payload);
     const format = std.enums.fromInt(IndexFormat, payload[payload_bytes]) orelse return error.CorruptInput;
     if (!format.includes(managed.minimum_index_format)) return error.LsmDirectoryIndexProtectionRequired;
     const required = std.enums.fromInt(WalCipher, std.mem.readInt(u16, payload[payload_bytes + 1 ..][0..2], .little)) orelse return error.CorruptInput;
-    dependency.* = opened.dependency;
+    dependency.* = opened;
     return .{ .index_format = format, .required_wal_cipher = required, .store_id = payload[0..16].*, .key = payload[16..][0..32].* };
 }
 
