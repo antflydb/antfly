@@ -714,10 +714,16 @@ pub const CloseSchedule = struct {
         group: u64,
         catalog_until: u64,
         started_ns: u64,
-        raised: ?Target,
         attempt: u8 = 0,
         ready_ns: u64 = 0,
         fallback: Target = undefined,
+
+        // Recheck after each cooldown. Another commit may now be eligible,
+        // or a clock rollback may have made a borrowed target unreachable.
+        // Only the detached sweep minimum belongs in the retry queue.
+        pub fn raised(v: Visit, schedule: *const CloseSchedule, physical_ns: u64) ?Target {
+            return schedule.pendingVisit(v.table, physical_ns);
+        }
 
         pub fn deadline(v: Visit) u64 {
             return v.started_ns +| operation_ns;
@@ -1196,7 +1202,7 @@ fn checkCloseRounds() !void {
     const ms = std.time.ns_per_ms;
     const end = Schedule.quantum;
     const goal = Schedule.Target{ .physical_ns = 1, .decision = Time.tick(1) };
-    const first = Schedule.Visit{ .table = "orders", .table_id = 9, .group = 1, .catalog_until = 40 * ms, .started_ns = 0, .raised = null };
+    const first = Schedule.Visit{ .table = "orders", .table_id = 9, .group = 1, .catalog_until = 40 * ms, .started_ns = 0 };
     var schedule: Schedule = .{};
     var retries: Schedule.Retries = .{};
 
@@ -1337,9 +1343,18 @@ fn checkPendingVisits(progress: visibility.Progress, mounted: bool, same_tick: b
     ranges[0].closed = first;
     ranges[1].closed = first;
     var closes: usize = 0;
+    var retries: CloseSchedule.Retries = .{};
     for (&ranges, 0..) |*item, index| {
+        if (index == 5) {
+            // The last idle owner encountered before the next commit is
+            // still busy. Its queued visit must not freeze the old target.
+            const job = CloseSchedule.Visit{ .table = "docs", .table_id = 1, .group = 5, .catalog_until = q, .started_ns = 1 };
+            try std.testing.expect(job.raised(&schedule, 10) == null);
+            try std.testing.expect(try retries.busy(&schedule, job, base, error.StorageBusy, 1, q));
+            continue;
+        }
         if (index == 6) {
-            // Both participants committed again after four idle ranges.
+            // Both participants committed again after four idle visits.
             ranges[0].closed = second;
             ranges[1].closed = second;
             std.mem.writeInt(u128, &hint, @backingInt(second), .big);
@@ -1360,9 +1375,16 @@ fn checkPendingVisits(progress: visibility.Progress, mounted: bool, same_tick: b
         }
         try std.testing.expectEqual(if (index < 6) first else second, item.closed);
     }
+    const retry = retries.pop();
+    try std.testing.expectEqual(@as(?Time, first), retry.fallback.decision);
+    try std.testing.expect(retry.raised(&schedule, second_clock - 1) == null);
+    const latest = retry.raised(&schedule, second_clock) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?Time, second), try latest.through(ranges[5]));
+    ranges[5].closed = second;
+    closes += 1;
     try std.testing.expectEqual(14, closes);
     try std.testing.expectEqual(@as(?Time, first), schedule.target("docs", mounted).decision);
-    schedule.finish(2);
+    schedule.finish(retry.ready_ns);
     const next = 1 + CloseSchedule.minimum_spacing;
     try std.testing.expect(schedule.due(next));
     schedule.dispatch(next);
@@ -1377,7 +1399,9 @@ fn checkPendingVisits(progress: visibility.Progress, mounted: bool, same_tick: b
         }
         try std.testing.expectEqual(second, item.closed);
     }
-    try std.testing.expectEqual(18, closes);
+    // The three earlier idle owners still close again. The retry has
+    // already covered the second decision without an intermediate append.
+    try std.testing.expectEqual(17, closes);
     schedule.finish(next);
     try std.testing.expectEqual(0, schedule.pendingSlots());
     schedule.committed("docs", 1, hint, second_clock);

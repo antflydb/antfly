@@ -994,8 +994,9 @@ separately to measure actual write savings.
 A lagging clock postpones the exact target. A retry preserves the requested
 floor and reacquires authority. When an exact decision arrives mid-sweep,
 an unvisited range can use the higher target if the local clock permits.
-Choose it once per visit. Keep the detached minimum for retry accounting
-and leave the newer hint pending so earlier ranges receive a second pass.
+Check again after each owner cooldown, including for a clock rollback.
+Keep the detached minimum for retry accounting and leave the newer hint
+pending so earlier ranges receive a second pass.
 On that pass the applied prefix can suppress another close. The hint alone
 never establishes coverage.
 Bound pre-dispatch owner contention to three attempts within the original

@@ -12358,15 +12358,12 @@ pub const DataServer = struct {
             const table = visit.table orelse continue;
             if (table.statement_timeline == null or !self.statement_closes.includes(table.name)) continue;
             attempted += 1;
-            const pending_visit = self.statement_closes.pendingVisit(table.name, self.dataRaftRealtimeNs());
-            if (pending_visit != null) self.statement_stats.add(.close_raised_targets, 1);
             try self.visitStatementClose(batch, &retries, deadline, .{
                 .table = table.name,
                 .table_id = table.table_id,
                 .group = visit.range.group_id,
                 .catalog_until = budget.nowNs() +| operation_ns,
                 .started_ns = self.dataRaftMonotonicNs(),
-                .raised = pending_visit,
             });
 
             // On a stationary clock, a new leader may host none of the
@@ -12427,8 +12424,10 @@ pub const DataServer = struct {
             return;
         }
         const goal = self.statement_closes.target(job.table, route != .raft);
+        const raised = job.raised(&self.statement_closes, self.dataRaftRealtimeNs());
+        if (raised != null) self.statement_stats.add(.close_raised_targets, 1);
         var retry_goal = goal;
-        self.tryCloseStatementRange(batch, job.table_id, job.table, job.group, job.catalog_until, job.deadline(), route, job.raised orelse goal, &retry_goal) catch |err| switch (err) {
+        self.tryCloseStatementRange(batch, job.table_id, job.table, job.group, job.catalog_until, job.deadline(), route, raised orelse goal, &retry_goal) catch |err| switch (err) {
             // Discard the local sample without retrying this
             // proposal on a follower.
             error.NotLeader, error.LeaderTransferInProgress, error.TopologyChanged => {
