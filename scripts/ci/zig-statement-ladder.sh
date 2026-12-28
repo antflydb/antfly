@@ -108,6 +108,7 @@ if [[ "$stage" == release ]]; then
         "statement repair pins a grouped hourly count before clipping and through pending changes"
         "statement repair corrects paused temporal deletes and replacements on the pinned generation"
         "statement repair declines untrusted temporal progress even at the current row count"
+        "statement repair pins readers through text preparation but never through publication"
         "statement repair reads uncheckpointed algebraic windows on the same primary and cell cut"
         "statement repair applies identity and authority checks to a filtered replayed temporal index"
         "time series projected batches preserve date-only UTC midnight before the epoch"

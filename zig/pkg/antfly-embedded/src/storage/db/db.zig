@@ -150916,6 +150916,130 @@ test "statement repair declines untrusted temporal progress even at the current 
     try T.expectMaterialized(&corrected);
 }
 
+test "statement repair pins readers through text preparation but never through publication" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("statement-text-preparation");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .start_independent_maintenance = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const ref = index_manager_mod.ManagedIndexRef{ .name = "text", .kind = .full_text };
+    try db.addIndex(.{ .name = ref.name, .kind = ref.kind, .config_json = "{}" });
+    try std.testing.expect(db.async_context.versioned_projection_replay);
+    try db.batch(.{ .writes = &.{.{ .key = "k", .value = "{\"body\":\"initial\"}" }}, .sync_level = .full_index });
+    const first = db.core.nextDerivedSequence();
+    try db.batch(.{ .writes = &.{.{ .key = "k", .value = "{\"body\":\"updated\"}" }}, .sync_level = .write });
+    const batch = derived_types.DerivedBatch{
+        .sequence = db.core.nextDerivedSequence(),
+        .overwritten_doc_keys = &.{"k"},
+        .documents = &.{.{ .key = "k", .action = .upsert }},
+    };
+
+    const Manager = index_manager_mod.IndexManager;
+    const Check = struct {
+        threadlocal var owner: *DB = undefined;
+        threadlocal var retained: *?DB.RankedStatement = undefined;
+        threadlocal var allow_read: bool = true;
+        threadlocal var failure: enum { preparation, publication, none } = .preparation;
+        threadlocal var prepared: usize = 0;
+        threadlocal var published: usize = 0;
+
+        fn beforePrepare(_: *Manager, _: *docstore_mod.DocStore) !void {
+            prepared += 1;
+            if (try owner.tryEmbeddedBackupReadFence()) |held| {
+                var image = held;
+                image.release();
+                return error.BackupOverlappedTextPreparation;
+            }
+            if (try owner.tryRankedStatementReadFence()) |held| {
+                var reader = held;
+                defer reader.release();
+                if (!allow_read) return error.ReaderOverlappedCoverageChange;
+                if (retained.* == null) retained.* = try owner.captureRankedStatementAtFence(std.testing.allocator, .{
+                    .index_name = "text",
+                    .full_text = .{ .match = .{ .field = "body", .text = "initial" } },
+                    .include_stored = true,
+                    .read_mode = .published,
+                    .limit = 1,
+                }, &reader);
+            } else if (allow_read) return error.ReaderWaitedForTextPreparation;
+            if (failure == .preparation) return error.InjectedPreparationFailure;
+        }
+        fn beforePublish() !void {
+            published += 1;
+            if (owner.core.snapshot_replay_admission.tryAcquireLogicalCapture()) |held| {
+                var reader = held;
+                reader.release();
+                return error.ReaderOverlappedTextPublication;
+            }
+            if (failure == .publication) return error.InjectedPublicationFailure;
+        }
+        fn expectReleased() !void {
+            var image = (try owner.tryEmbeddedBackupReadFence()) orelse return error.LeakedTextReplayLease;
+            image.release();
+        }
+    };
+    var retained: ?DB.RankedStatement = null;
+    defer if (retained) |*pin| pin.deinit();
+    Check.retained = &retained;
+    Check.owner = &db;
+    Check.allow_read = true;
+    Check.prepared = 0;
+    Check.published = 0;
+    Manager.test_before_text_mapper_preparation = Check.beforePrepare;
+    defer Manager.test_before_text_mapper_preparation = null;
+    Manager.test_before_text_mapper_publication = Check.beforePublish;
+    defer Manager.test_before_text_mapper_publication = null;
+    Check.failure = .preparation;
+    try std.testing.expectError(error.InjectedPreparationFailure, applyDerivedBatchToIndexAsync(db.async_context, batch, ref, .{}));
+    try Check.expectReleased();
+    Check.failure = .publication;
+    try std.testing.expectError(error.InjectedPublicationFailure, applyDerivedBatchToIndexAsync(db.async_context, batch, ref, .{}));
+    try Check.expectReleased();
+    try std.testing.expectEqual(2, Check.prepared);
+    try std.testing.expectEqual(1, Check.published);
+
+    // A real coverage retirement must retain exclusion even during the
+    // first preparation. The previous attempts found no matching receipt.
+    const generation = db.core.index_manager.coverageGenerationForIndex(ref.name).?;
+    const marker = try internal_keys.derivedCoverageOutcomeKeyAlloc(a, ref.name, generation, "k");
+    defer a.free(marker);
+    const count = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(a, ref.name, generation, "produced");
+    defer a.free(count);
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        var bytes: [8]u8 = undefined;
+        try txn.put(marker, "produced");
+        try txn.put(count, internal_keys.encodeDerivedCoverageOutcomeCount(&bytes, 1));
+        try txn.commit();
+    }
+    var prior = try db.core.store.beginReadTxn();
+    defer prior.abort();
+    Check.allow_read = false;
+    Check.failure = .none;
+    try std.testing.expect(try applyDerivedBatchToIndexAsync(db.async_context, batch, ref, .{}));
+    try Check.expectReleased();
+    try std.testing.expect(Check.prepared >= 3);
+    try std.testing.expect(Check.published >= 2);
+    try std.testing.expectEqualStrings("produced", try prior.get(marker));
+    try std.testing.expectEqual(1, try internal_keys.decodeDerivedCoverageOutcomeCount(try prior.get(count)));
+    try std.testing.expectError(error.NotFound, db.core.store.get(a, marker));
+    const total = try db.core.store.get(a, count);
+    defer a.free(total);
+    try std.testing.expectEqual(0, try internal_keys.decodeDerivedCoverageOutcomeCount(total));
+    const held = if (retained) |*pin| pin else return error.MissingRankedReader;
+    try std.testing.expectEqual(first, held.revision());
+    var old = try held.search(a, &.{});
+    defer old.result.deinit();
+    try std.testing.expectEqual(1, old.result.hits.len);
+    try std.testing.expect(std.mem.indexOf(u8, old.result.hits[0].stored_data.?, "initial") != null);
+}
+
 test "statement repair reads uncheckpointed algebraic windows on the same primary and cell cut" {
     const T = StatementTemporalCoverageTest;
     const ref: index_manager_mod.ManagedIndexRef = .{ .name = T.cfg.name, .kind = .algebraic };

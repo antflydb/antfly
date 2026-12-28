@@ -24317,6 +24317,7 @@ pub const IndexManager = struct {
         return .{ .alloc = context.alloc, .chunks = try chunks.toOwnedSlice(context.alloc) };
     }
 
+    pub threadlocal var test_before_text_mapper_publication: ?*const fn () anyerror!void = null;
     pub threadlocal var test_before_text_mapper_preparation: ?*const fn (*IndexManager, *docstore_mod.DocStore) anyerror!void = null;
 
     /// Build immutable text segments while only read locks are held. This is
@@ -25293,6 +25294,7 @@ pub const IndexManager = struct {
         prepared: *PreparedTextMapperPublication,
         opts: IndexBatchOptions,
     ) !void {
+        if (builtin.is_test) if (test_before_text_mapper_publication) |hook| try hook();
         if (delete_keys.len == 0 and prepared.segments.len == 0 and prepared.observed_field_analyzers.len == 0) return;
         for (self.text_indexes.items) |*entry| {
             if (!std.mem.eql(u8, entry.config.name, index_name)) continue;
