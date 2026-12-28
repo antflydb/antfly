@@ -3616,42 +3616,82 @@ pub const ProvisionedTableReadSource = struct {
         }
     };
 
-    const LocalRankedCohort = if (control_only_storage_sources) void else struct {
-        alloc: std.mem.Allocator,
-        owners: []LocalQueryDbOwner,
-        pins: @import("search_cohort.zig").Cohort(db_mod.DB.RankedStatement),
-        origin: *ProvisionedTableReadSource,
-        table: []const u8,
-        prepared: *const PreparedSpanRead,
-        generations: []const u64,
+    // Direct storage borrows the DB behind each pin. Routed pins already
+    // own their leases. Both paths use the same admission and delivery.
+    fn RankedRead(comptime local: bool) type {
+        if (local and control_only_storage_sources) return void;
+        return struct {
+            const Owner = struct { handle: LocalQueryDbOwner, generation: u64 };
+            pins: @import("search_cohort.zig").Cohort(if (local) db_mod.DB.RankedStatement else RoutedRankedPin),
+            direct: if (local) struct {
+                owners: []Owner,
+                origin: *ProvisionedTableReadSource,
+                table: []const u8,
+                prepared: *const PreparedSpanRead,
+            } else void,
 
-        // Admission retries may have released structural activity. Recheck
-        // the original owner proof after scoring, before exposing any bytes.
-        fn validateAuthority(self: *const @This(), deadline: ?u64) !void {
-            if (self.prepared.activity == null) try table_catalog.validatePinnedTopologyEpochUntil(
-                self.alloc,
-                self.origin.catalog,
-                self.table,
-                self.prepared.topology_epoch,
-                deadline,
-            );
-            for (self.prepared.group_ids, self.generations) |id, generation| {
-                if (self.origin.visibleRootGeneration(id) != generation) return error.CatalogGenerationChanged;
+            fn admit(
+                self: *@This(),
+                catalog: table_catalog.CatalogSource,
+                join: ?*JoinStatement,
+                ranges: []const *const metadata_table_manager.RangeRecord,
+                cleanup: *@import("search_cohort.zig").LeaseCleanup,
+            ) !void {
+                // The joined snapshot is provisional until the entire cover
+                // has passed validation within the admission budget.
+                errdefer {
+                    self.close(cleanup);
+                    if (!local) {
+                        if (join) |binding| binding.reset();
+                    }
+                }
+                try requireRankedRanges(&self.pins, ranges);
+                try table_catalog.validateStatementTimeline(catalog, self.pins.read_time != null, self.pins.catalog_timeline);
+                try checkQueryDeadline(.{ .execution_deadline_ns = cleanup.deadline_ns, .cancellation = cleanup.cancellation });
             }
-        }
 
-        pub fn reader(self: *@This(), group_id: u64) !*db_mod.DB.RankedStatement {
-            return self.pins.reader(group_id);
-        }
+            fn validateAuthority(self: *const @This(), deadline: ?u64) !void {
+                if (!local) return;
+                const scope = self.direct;
+                if (scope.prepared.activity == null) try table_catalog.validatePinnedTopologyEpochUntil(
+                    self.pins.alloc,
+                    scope.origin.catalog,
+                    scope.table,
+                    scope.prepared.topology_epoch,
+                    deadline,
+                );
+                for (scope.prepared.group_ids, scope.owners) |id, *owner| {
+                    if (scope.origin.visibleRootGeneration(id) != owner.generation) return error.CatalogGenerationChanged;
+                }
+            }
 
-        pub fn deinit(self: *@This()) void {
-            self.pins.deinit();
-            self.alloc.free(self.generations);
-            for (self.owners) |*owner| owner.deinit();
-            self.alloc.free(self.owners);
-            self.* = undefined;
-        }
-    };
+            fn validateDelivery(self: *const @This(), req: db_mod.types.SearchRequest, times: *query_contract.operation_trace.Handoff) !void {
+                {
+                    const start = platform_time.monotonicNs();
+                    defer times.readers_ns = platform_time.monotonicNs() -| start;
+                    try validateStatementDelivery(self.pins.readers, req);
+                }
+                if (local) {
+                    const authority_start = platform_time.monotonicNs();
+                    defer times.authority_ns = platform_time.monotonicNs() -| authority_start;
+                    try self.validateAuthority(req.execution_deadline_ns);
+                }
+            }
+
+            fn close(self: *@This(), cleanup: *@import("search_cohort.zig").LeaseCleanup) void {
+                self.pins.releasePinsUsing(cleanup);
+                if (local) {
+                    for (self.direct.owners) |*owner| owner.handle.deinit();
+                    self.pins.alloc.free(self.direct.owners);
+                }
+                self.* = undefined;
+            }
+
+            pub fn deinit(self: *@This()) void {
+                self.close(&self.pins.lease_cleanup);
+            }
+        };
+    }
 
     /// Each participant admits its requested consistency before pinning.
     /// Open all owners before fencing any of them. Keep DB addresses stable
@@ -3854,7 +3894,7 @@ pub const ProvisionedTableReadSource = struct {
     // Reacquire the whole vector only during admission. Each attempt
     // has unwound all fences, prepared tokens and readers before waiting.
     // Never retry scoring, projection or delivery.
-    fn acquireStatement(self: *ProvisionedTableReadSource, comptime local: bool, ranges: []const *const metadata_table_manager.RangeRecord, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, minimum: []const db_mod.types.ShardMinimum, logical_floor: ?db_mod.types.StatementMinimum, consistency: raft_mod.ReadConsistency) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
+    fn acquireStatement(self: *ProvisionedTableReadSource, comptime local: bool, ranges: []const *const metadata_table_manager.RangeRecord, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, minimum: []const db_mod.types.ShardMinimum, logical_floor: ?db_mod.types.StatementMinimum, consistency: raft_mod.ReadConsistency) !RankedRead(local) {
         var span = query_contract.operation_trace.Span.begin(.statement_admission);
         var observation: ?query_contract.operation_trace.Admission = null;
         defer span.finishAdmission(observation);
@@ -3866,7 +3906,7 @@ pub const ProvisionedTableReadSource = struct {
             span.failure = failure;
             return failure;
         };
-        const pins = if (local) &cohort.pins else &cohort;
+        const pins = &cohort.pins;
         // The admission clock expires independently of a successfully
         // retained query. Keep its unspent allowance and the caller's clock.
         pins.lease_cleanup.deadline_ns = req.execution_deadline_ns;
@@ -3875,7 +3915,7 @@ pub const ProvisionedTableReadSource = struct {
         return cohort;
     }
 
-    fn acquireStatementInner(self: *ProvisionedTableReadSource, comptime local: bool, ranges: []const *const metadata_table_manager.RangeRecord, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, minimum: []const db_mod.types.ShardMinimum, logical_floor: ?db_mod.types.StatementMinimum, consistency: raft_mod.ReadConsistency, observation: *?query_contract.operation_trace.Admission) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
+    fn acquireStatementInner(self: *ProvisionedTableReadSource, comptime local: bool, ranges: []const *const metadata_table_manager.RangeRecord, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, minimum: []const db_mod.types.ShardMinimum, logical_floor: ?db_mod.types.StatementMinimum, consistency: raft_mod.ReadConsistency, observation: *?query_contract.operation_trace.Admission) !RankedRead(local) {
         const deadline = @min(req.execution_deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
         const budget = self.catalog.budget(self.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
         if (req.prepared_read_table_id != 0 and req.prepared_read_table_id != prepared.table_id)
@@ -3913,11 +3953,7 @@ pub const ProvisionedTableReadSource = struct {
         // Keep all attempts inside the physical owner and route lifetimes.
         // Bind all attempts to the same native deadline. The replay budget
         // may use a different clock. Never shorten the lifetime of admitted pins.
-        prepared.statement_admission_ns = deadline;
-        defer prepared.statement_admission_ns = null;
         var cleanup = @import("search_cohort.zig").LeaseCleanup{ .deadline_ns = deadline, .cancellation = req.cancellation };
-        prepared.lease_cleanup = &cleanup;
-        defer prepared.lease_cleanup = null;
         prepared.replay_budget = budget;
         defer prepared.replay_budget = null;
         const start = platform_time.monotonicNs();
@@ -4037,7 +4073,7 @@ pub const ProvisionedTableReadSource = struct {
             const attempt_start = platform_time.monotonicNs();
             turn.startPhase(.route, 0, attempt_start);
             attempts += 1;
-            var candidate = self.acquireRangeCheckedCohort(local, a, table, prepared, req, consistency, ranges) catch |err| {
+            const candidate = self.acquireRangeCheckedCohort(local, a, table, prepared, req, consistency, ranges, &cleanup) catch |err| {
                 turn.failAttempt();
                 failed_phases[@backingInt(turn.phase)] +|= 1;
                 if (err == error.CatalogRoutingSnapshotTimeout) return error.Timeout;
@@ -4100,12 +4136,6 @@ pub const ProvisionedTableReadSource = struct {
                 continue;
             };
             turn.stopPhase();
-            if (platform_time.monotonicNs() >= deadline) {
-                if (!local) candidate.releasePinsUsing(&cleanup);
-                candidate.deinit();
-                try checkQueryDeadline(req);
-                return error.Timeout;
-            }
             // Coverage is an execution choice. A lagging accelerator must
             // never discard a valid statement and force new admission.
             // The reducer can use exact rows on these same pins.
@@ -4113,15 +4143,13 @@ pub const ProvisionedTableReadSource = struct {
         }
     }
 
-    fn acquireOwnerRankedCohort(self: *ProvisionedTableReadSource, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, ranges: []const *const metadata_table_manager.RangeRecord, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) !@import("search_cohort.zig").Cohort(RoutedRankedPin) {
+    fn acquireOwnerRankedCohort(self: *ProvisionedTableReadSource, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, ranges: []const *const metadata_table_manager.RangeRecord, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency, cleanup: *@import("search_cohort.zig").LeaseCleanup) !@import("search_cohort.zig").Cohort(RoutedRankedPin) {
         const sc = @import("search_cohort.zig");
         const count = prepared.group_ids.len;
         if (!prepared.full_ranked_span or count == 0 or count != prepared.routes.len) return error.CatalogGenerationChanged;
         if (count > 256) return error.QueryCandidateBudgetExceeded;
         try validateResolvedDocFilterForGroups(a, self.catalog, table, prepared.group_ids, req);
-        const admission_deadline = prepared.statement_admission_ns orelse req.execution_deadline_ns;
-        var local_cleanup = sc.LeaseCleanup{ .deadline_ns = admission_deadline, .cancellation = req.cancellation };
-        const cleanup = prepared.lease_cleanup orelse &local_cleanup;
+        const admission_deadline = cleanup.deadline_ns;
         var admission = req;
         admission.execution_deadline_ns = admission_deadline;
         const opts = db_mod.types.ScanOptions{ .privacy_policy_version = req.privacy_policy_version, .execution_deadline_ns = admission_deadline, .cancellation = req.cancellation };
@@ -4313,7 +4341,8 @@ pub const ProvisionedTableReadSource = struct {
         table_name: []const u8,
         prepared: *const PreparedSpanRead,
         req: db_mod.types.SearchRequest,
-    ) !LocalRankedCohort {
+        cleanup: *@import("search_cohort.zig").LeaseCleanup,
+    ) !RankedRead(true) {
         if (comptime control_only_storage_sources) return error.UnsupportedQueryRequest;
         if (self.local_read_source != null or self.distributed_router != null or
             req.native_query_cut != null or !prepared.full_ranked_span) return error.UnsupportedQueryRequest;
@@ -4323,35 +4352,33 @@ pub const ProvisionedTableReadSource = struct {
         if (count == 0 or count != prepared.group_ids.len) return error.CatalogGenerationChanged;
         if (!db_mod.types.canonicalHierarchyExecutionWithinBudget(req)) return error.InvalidQueryRequest;
         try validateResolvedDocFilterForGroups(alloc, self.catalog, table_name, prepared.group_ids, req);
-        const owners = try alloc.alloc(LocalQueryDbOwner, count);
+        const owners = try alloc.alloc(RankedRead(true).Owner, count);
         errdefer alloc.free(owners);
         var opened: usize = 0;
-        errdefer for (owners[0..opened]) |*owner| owner.deinit();
+        errdefer for (owners[0..opened]) |*owner| owner.handle.deinit();
         const groups = try alloc.alloc(Group, count);
         defer alloc.free(groups);
         const participants = try alloc.alloc(sc.Participant(db_mod.DB.RankedStatement), count);
         defer alloc.free(participants);
-        const generations = try alloc.alloc(u64, count);
-        errdefer alloc.free(generations);
 
         var admission = req;
-        admission.execution_deadline_ns = prepared.statement_admission_ns orelse req.execution_deadline_ns;
+        admission.execution_deadline_ns = cleanup.deadline_ns;
         for (prepared.routes, prepared.group_ids, 0..) |route, group_id, i| {
             try checkQueryDeadline(admission);
             const namespace = docIdentityNamespaceForRoute(route);
             if (route.group_id != group_id or namespace.table_id != prepared.table_id or
                 namespace.range_id != route.range_id) return error.CatalogGenerationChanged;
-            generations[i] = self.visibleRootGeneration(group_id);
+            owners[i].generation = self.visibleRootGeneration(group_id);
             // The route supplies the identity namespace for all three kinds
             // of owner. Release the owners only after their statement pins.
-            owners[i] = try provisionedLocalQueryDbOwnerPinned(
+            owners[i].handle = try provisionedLocalQueryDbOwnerPinned(
                 self.resident_db,
                 self.cache,
                 self.replica_root_dir,
                 self.catalog,
                 alloc,
                 group_id,
-                generations[i],
+                owners[i].generation,
                 self.backend_runtime,
                 table_name,
                 prepared.activity != null,
@@ -4360,7 +4387,7 @@ pub const ProvisionedTableReadSource = struct {
             opened += 1;
             var reads = raft_mod.FeatureDBReads.init(group_id, self.read_safety_barrier);
             try reads.reads.prepareSearchWithConsistency(group_id, admission, .stale);
-            groups[i] = .{ .db = owners[i].db(), .request = &req, .group_id = group_id, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch };
+            groups[i] = .{ .db = owners[i].handle.db(), .request = &req, .group_id = group_id, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch };
             participants[i] = groups[i].participant();
         }
         const lineage = try prepared.requiredLineage();
@@ -4371,6 +4398,7 @@ pub const ProvisionedTableReadSource = struct {
             null;
         var pins = sc.acquireRouted(db_mod.DB.RankedStatement, alloc, participants, prepared.group_ids, .{
             .parallel = parallel,
+            .lease_cleanup = cleanup,
             .replay_budget = if (prepared.activity == null) prepared.replay_budget else null,
             .minimums = prepared.statement_minimums,
             .floor_domain = prepared.statement_floor_domain,
@@ -4393,14 +4421,9 @@ pub const ProvisionedTableReadSource = struct {
         errdefer pins.deinit();
         // Never call the catalog or wait for a generation while holding a
         // primary or replay fence. Activity protects structural admission.
-        const cohort = LocalRankedCohort{
-            .alloc = alloc,
-            .owners = owners,
+        const cohort = RankedRead(true){
             .pins = pins,
-            .origin = self,
-            .table = table_name,
-            .prepared = prepared,
-            .generations = generations,
+            .direct = .{ .owners = owners, .origin = self, .table = table_name, .prepared = prepared },
         };
         try cohort.validateAuthority(prepared.routing_deadline_ns);
         try checkQueryDeadline(admission);
@@ -4408,8 +4431,6 @@ pub const ProvisionedTableReadSource = struct {
     }
 
     const PreparedSpanRead = struct {
-        statement_admission_ns: ?u64 = null,
-        lease_cleanup: ?*@import("search_cohort.zig").LeaseCleanup = null,
         statement_minimums: []const u64 = &.{},
         statement_floor_time: ?u128 = null,
         statement_floor_domain: ?[16]u8 = null,
@@ -6693,21 +6714,13 @@ pub const ProvisionedTableReadSource = struct {
         req: db_mod.types.SearchRequest,
         consistency: raft_mod.ReadConsistency,
         ranges: []const *const metadata_table_manager.RangeRecord,
-    ) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
-        var candidate = if (local)
-            try self.acquireLocalRankedCohort(a, table, prepared, req)
+        cleanup: *@import("search_cohort.zig").LeaseCleanup,
+    ) !RankedRead(local) {
+        var candidate: RankedRead(local) = if (local)
+            try self.acquireLocalRankedCohort(a, table, prepared, req, cleanup)
         else
-            try self.acquireOwnerRankedCohort(a, table, prepared, ranges, req, consistency);
-        errdefer {
-            if (!local) if (prepared.lease_cleanup) |cleanup| candidate.releasePinsUsing(cleanup);
-            candidate.deinit();
-            if (!local) {
-                if (self.join_statement) |binding| binding.reset();
-            }
-        }
-        const cohort = if (local) &candidate.pins else &candidate;
-        try requireRankedRanges(cohort, ranges);
-        try table_catalog.validateStatementTimeline(self.catalog, cohort.read_time != null, cohort.catalog_timeline);
+            .{ .pins = try self.acquireOwnerRankedCohort(a, table, prepared, ranges, req, consistency, cleanup), .direct = {} };
+        try candidate.admit(self.catalog, self.join_statement, ranges, cleanup);
         return candidate;
     }
 
@@ -6825,7 +6838,7 @@ pub const ProvisionedTableReadSource = struct {
         prepared.published_admission = !joining and ordinaryPublication(req, consistency);
         prepared.ranked_graph_indexes = indexes;
         defer prepared.ranked_graph_indexes = &.{};
-        var pins = coordinator.acquireStatement(false, ranges, alloc, table, prepared, shard, req.minimum_shard_revisions, req.minimum_statement, consistency) catch |err| {
+        var statement = coordinator.acquireStatement(false, ranges, alloc, table, prepared, shard, req.minimum_shard_revisions, req.minimum_statement, consistency) catch |err| {
             // The join owns the catalog outside the primary query. A retry
             // inside this session would reuse the rejected right-hand cut.
             if (joining and err == error.TopologyChanged) {
@@ -6835,10 +6848,10 @@ pub const ProvisionedTableReadSource = struct {
             return err;
         };
         statementPhase(origin, start_ns, "pinned", 0);
-        defer pins.deinit();
+        defer statement.deinit();
         defer statementPhase(origin, start_ns, "release", 0);
         if (reachable) {
-            var graph = RankedGraphReader{ .pins = &pins, .ranges = ranges };
+            var graph = RankedGraphReader{ .pins = &statement.pins, .ranges = ranges };
             resolved = try distributed_reachable.resolvePinned(alloc, &graph, table, &req);
             var resolved_input = statementProjectionInput(req);
             resolved_input.graph_table_read_authorizer = null;
@@ -6846,7 +6859,7 @@ pub const ProvisionedTableReadSource = struct {
                 try textCountShardRequest(scratch, resolved_input)
             else
                 (try scopedRankedShardRequest(alloc, resolved_input, true)) orelse return error.UnsupportedQueryRequest;
-            for (pins.readers) |*entry| {
+            for (statement.pins.readers) |*entry| {
                 try checkQueryDeadline(req);
                 try entry.value.bindScope(bound);
             }
@@ -6855,7 +6868,7 @@ pub const ProvisionedTableReadSource = struct {
         // still need the full winner until the public encoder runs.
         var output = req;
         output.defer_stored_projection = req.field_projection_json.len != 0;
-        return try finishRankedQuery(origin, alloc, table, output, span.group_ids, &pins, start_ns, delivery);
+        return try finishRankedQuery(origin, alloc, table, output, span.group_ids, &statement, start_ns, delivery);
     }
 
     fn finishRankedQuery(
@@ -6909,8 +6922,7 @@ pub const ProvisionedTableReadSource = struct {
     ) !query_api.QueryResponse {
         statementPhase(self, start_ns, "execute", 0);
         defer statementPhase(self, start_ns, "executed", 0);
-        const direct = @TypeOf(handle) == *LocalRankedCohort;
-        const pins = if (direct) &handle.pins else handle;
+        const pins = &handle.pins;
         var meta: query_api.QueryResponseMeta = .{ .shard_count = @intCast(groups.len), .merged = true };
         defer meta.deinit(alloc);
         const ranked = try statementWindow(statementProjectionInput(req));
@@ -6932,11 +6944,10 @@ pub const ProvisionedTableReadSource = struct {
             return failure;
         };
         const Handoff = struct {
-            cohort: @TypeOf(pins),
+            statement: @TypeOf(handle),
             source: @TypeOf(self),
             table_name: []const u8,
             scratch: std.mem.Allocator,
-            authority: @TypeOf(handle),
             request: *const db_mod.types.SearchRequest,
             execution: *query_contract.operation_trace.Execution,
 
@@ -6944,16 +6955,7 @@ pub const ProvisionedTableReadSource = struct {
                 const state: *@This() = @ptrCast(@alignCast(raw));
                 state.execution.handoff = .{};
                 const times = &state.execution.handoff.?;
-                {
-                    const started = platform_time.monotonicNs();
-                    defer times.readers_ns = platform_time.monotonicNs() -| started;
-                    try validateStatementDelivery(state.cohort.readers, state.request.*);
-                }
-                if (comptime direct) {
-                    const started = platform_time.monotonicNs();
-                    defer times.authority_ns = platform_time.monotonicNs() -| started;
-                    try state.authority.validateAuthority(state.request.execution_deadline_ns);
-                }
+                try state.statement.validateDelivery(state.request.*, times);
                 if (state.request.privacy_policy_version != null) {
                     const started = platform_time.monotonicNs();
                     defer times.policy_ns = platform_time.monotonicNs() -| started;
@@ -6963,7 +6965,7 @@ pub const ProvisionedTableReadSource = struct {
                 // Finalized source bytes belong to merged hits, which live
                 // through delivery. No operator may revisit an owner here.
                 const release_start = platform_time.monotonicNs();
-                state.cohort.releasePins();
+                state.statement.pins.releasePins();
                 times.release_ns = platform_time.monotonicNs() -| release_start;
                 try checkQueryDeadline(state.request.*);
             }
@@ -6988,8 +6990,8 @@ pub const ProvisionedTableReadSource = struct {
         if (meta.aggregation_execution) |route| {
             stats.aggregation_route = std.meta.stringToEnum(query_contract.operation_trace.Route, route) orelse .other;
         }
-        meta.execution_stats = stats;
-        var handoff = Handoff{ .source = self, .table_name = table, .scratch = alloc, .cohort = pins, .authority = handle, .request = &req, .execution = &stats };
+        if (req.profile) meta.execution_stats = stats;
+        var handoff = Handoff{ .source = self, .table_name = table, .scratch = alloc, .statement = handle, .request = &req, .execution = &stats };
         checkQueryDeadline(req) catch |failure| {
             telemetry.failure = failure;
             return failure;
@@ -25688,6 +25690,46 @@ fn consumerTests() type {
             }
         }
 
+        test "retained read client search cohort unwinds an unadmitted join exactly once" {
+            const Probe = struct {
+                fn open(_: *anyopaque, _: std.mem.Allocator, _: table_read_source.RelationalStatementScan) !table_read_source.RelationalReadView {
+                    unreachable;
+                }
+                fn release(ptr: *anyopaque) void {
+                    const closes: *usize = @ptrCast(@alignCast(ptr));
+                    closes.* += 1;
+                }
+            };
+            const a = std.testing.allocator;
+            const sc = @import("search_cohort.zig");
+            const Reason = enum { expired, cancelled, live };
+            for ([_]Reason{ .expired, .cancelled, .live }) |reason| {
+                var closes: usize = 0;
+                var view = table_read_source.JoinReadView{
+                    .source = undefined,
+                    .destroy = undefined,
+                    .joined_snapshot = .{ .ptr = &closes, .vtable = &.{ .open = Probe.open, .close = Probe.release } },
+                };
+                var binding = JoinStatement{ .alloc = a, .view = &view, .session = undefined, .budget = undefined };
+                const signal = std.atomic.Value(bool).init(reason == .cancelled);
+                var budget = sc.LeaseCleanup{ .deadline_ns = if (reason == .expired) 0 else null, .cancellation = .fromAtomic(&signal) };
+                var read = ProvisionedTableReadSource.RankedRead(false){ .pins = .{ .alloc = a, .readers = &.{} }, .direct = {} };
+                const admitted = read.admit(.{ .ptr = undefined, .vtable = undefined }, &binding, &.{}, &budget);
+                switch (reason) {
+                    .expired => try std.testing.expectError(error.Timeout, admitted),
+                    .cancelled => try std.testing.expectError(error.Cancelled, admitted),
+                    .live => {
+                        try admitted;
+                        read.deinit();
+                    },
+                }
+                try std.testing.expectEqual(@intFromBool(reason != .live), closes);
+                try std.testing.expectEqual(reason == .live, view.joined_snapshot != null);
+                binding.reset();
+                try std.testing.expectEqual(1, closes);
+            }
+        }
+
         test "retained read client search cohort bounds preparation and retained pin transport by the same allowance" {
             const sc = @import("search_cohort.zig");
             const Group = ProvisionedTableReadSource.RankedGroup;
@@ -37471,18 +37513,19 @@ fn implementationTests() type {
                 var sentinel: u8 = 0;
                 local_only.resolved_doc_filter = &sentinel;
                 const hits_before = cache.hit_count.load(.monotonic);
-                try std.testing.expectError(error.UnsupportedQueryRequest, source.acquireLocalRankedCohort(alloc, "docs", &prepared, local_only));
+                var cleanup = @import("search_cohort.zig").LeaseCleanup{ .deadline_ns = local_only.execution_deadline_ns };
+                try std.testing.expectError(error.UnsupportedQueryRequest, source.acquireLocalRankedCohort(alloc, "docs", &prepared, local_only, &cleanup));
                 try std.testing.expectEqual(hits_before, cache.hit_count.load(.monotonic));
                 {
                     const second = prepared.group_ids[1];
                     defer prepared.group_ids[1] = second;
                     prepared.group_ids[1] = prepared.group_ids[0];
-                    try std.testing.expectError(error.CatalogGenerationChanged, source.acquireLocalRankedCohort(alloc, "docs", &prepared, shard));
+                    try std.testing.expectError(error.CatalogGenerationChanged, source.acquireLocalRankedCohort(alloc, "docs", &prepared, shard, &cleanup));
                     // The second route failed after the first owner opened.
                     // No workers use this private cache between acquisitions.
                     try std.testing.expectEqual(0, cache.activeLeaseCountForTableLocked("docs"));
                 }
-                var held = try source.acquireLocalRankedCohort(alloc, "docs", &prepared, shard);
+                var held = try source.acquireLocalRankedCohort(alloc, "docs", &prepared, shard, &cleanup);
                 defer held.deinit();
                 var meta: query_api.QueryResponseMeta = .{};
                 defer meta.deinit(alloc);
@@ -37492,7 +37535,7 @@ fn implementationTests() type {
                 {
                     const original = source.group_visible_root_generation;
                     defer source.group_visible_root_generation = original;
-                    var replacement_generation = held.generations[0] +% 1;
+                    var replacement_generation = held.direct.owners[0].generation +% 1;
                     source.group_visible_root_generation = .{ .ptr = &replacement_generation, .visible_root_generation_for_group = struct {
                         fn generation(ptr: *anyopaque, _: u64) u64 {
                             return @as(*const u64, @ptrCast(@alignCast(ptr))).*;
@@ -37999,12 +38042,13 @@ fn implementationTests() type {
                     }
                 }
 
-                pub fn verifyHistogramHandoff(source: *ProvisionedTableReadSource, a: std.mem.Allocator, req: db_mod.types.SearchRequest, pins: anytype, validations: *usize) !void {
+                pub const Statement = ProvisionedTableReadSource.RankedRead(false);
+                pub fn verifyHistogramHandoff(source: *ProvisionedTableReadSource, a: std.mem.Allocator, req: db_mod.types.SearchRequest, pins: *Statement, validations: *usize) !void {
                     const before = validations.*;
                     var response = try ProvisionedTableReadSource.executeRankedPage(source, a, a, "docs", req, &.{ 34, 21 }, pins, source.monotonicNs(), null);
                     defer response.deinit(a);
                     try std.testing.expectEqual(before + 1, validations.*);
-                    try std.testing.expectEqual(0, pins.readers.len);
+                    try std.testing.expectEqual(0, pins.pins.readers.len);
                 }
 
                 pub fn verifyDelivery(revoke: *bool, source: *ProvisionedTableReadSource, a: std.mem.Allocator, request: db_mod.types.SearchRequest) !void {
@@ -38061,7 +38105,7 @@ fn implementationTests() type {
                             var withheld = req;
                             withheld.privacy_policy_version = @splat(0);
                             const collect = (try ownerRankedShardRequest(a, statementProjectionInput(req))).?;
-                            var held = try acquire(source, a, collect, false);
+                            var held = Statement{ .pins = try acquire(source, a, collect, false), .direct = {} };
                             defer held.deinit();
                             try std.testing.expectError(error.IndexRebuilding, ProvisionedTableReadSource.finishRankedQuery(&routed, a, "docs", withheld, &ids, &held, reader.monotonicNs(), .{ .ptr = &started, .start_fn = Sink.start, .write_fn = Sink.write }));
                             try std.testing.expect(checked and !started);
@@ -38201,10 +38245,11 @@ fn implementationTests() type {
                     if (admit) {
                         const left = metadata_table_manager.RangeRecord{ .table_id = 7, .group_id = 21, .range_id = 21, .start_key = "", .end_key = "m" };
                         const right = metadata_table_manager.RangeRecord{ .table_id = 7, .group_id = 34, .range_id = 34, .start_key = "m" };
-                        return source.acquireStatement(false, &.{ &left, &right }, a, "docs", &span, shard, &.{}, null, .stale);
+                        return (try source.acquireStatement(false, &.{ &left, &right }, a, "docs", &span, shard, &.{}, null, .stale)).pins;
                     }
                     span.replay_budget = budget;
-                    return source.acquireOwnerRankedCohort(a, "docs", &span, &.{}, shard, .stale);
+                    var cleanup = @import("search_cohort.zig").LeaseCleanup{ .deadline_ns = shard.execution_deadline_ns, .cancellation = shard.cancellation };
+                    return source.acquireOwnerRankedCohort(a, "docs", &span, &.{}, shard, .stale, &cleanup);
                 }
             };
             try @import("local_search_cohort_test.zig").rankedAggregation(Owner);

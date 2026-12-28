@@ -1775,7 +1775,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     defer if (scoped_live) scoped_rows.deinit();
     // Fold on the remote owner. Reopening a live primary here would lose
     // two cells after the writes below.
-    var pinned_hours = try Owner.acquire(&coordinator, alloc, hour_req, true);
+    var pinned_hours = Owner.Statement{ .pins = try Owner.acquire(&coordinator, alloc, hour_req, true), .direct = {} };
     var hours_live = true;
     defer if (hours_live) pinned_hours.deinit();
     var mixed = try Owner.acquire(&coordinator, alloc, shard, false);
@@ -1853,7 +1853,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     {
         var meta = query_api.QueryResponseMeta{};
         defer meta.deinit(alloc);
-        var page = try primary_routes.executeRankedCohort(alloc, &.{ 34, 21 }, bounded.req, &pinned_hours, &meta);
+        var page = try primary_routes.executeRankedCohort(alloc, &.{ 34, 21 }, bounded.req, &pinned_hours.pins, &meta);
         defer page.deinit();
         try std.testing.expectEqual(@as(u32, if (missing_projection) 4 else 5), page.total_hits);
         try std.testing.expectEqual(0, page.hits.len);

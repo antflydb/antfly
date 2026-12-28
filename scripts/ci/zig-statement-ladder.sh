@@ -429,6 +429,7 @@ for required in \
     "graph admission reserves SQL cursor cleanup storage before opening an owner" \
     "relational statement retries unavailable capture and releases fences before pages or deadline" \
     "retained read client search cohort retires local snapshot forks before a shared remote cleanup" \
+    "retained read client search cohort unwinds an unadmitted join exactly once" \
     "retained read client search cohort cancels only the unacknowledged snapshot fork" \
     "retained read client search cohort isolates lost graph and cursor acknowledgements" \
     "retained read owner cancellation and expiry during capture or fork release unfinished resources" \
