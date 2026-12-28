@@ -330,6 +330,8 @@ pub const CloseSchedule = struct {
     // clock (rounded for a mounted range) is known.
     changes: std.atomic.Value(u64) = .init(0),
     sample_slots: u64 = 0,
+    wall_slots: u64 = 0,
+    local_passes: [64]LocalPass = @splat(.{}),
     retry_slots: u64 = 0,
     spacing_until: u64 = 0,
     floors: [64]std.atomic.Value(u128) = @splat(.init(0)),
@@ -528,6 +530,112 @@ pub const CloseSchedule = struct {
         }
     };
 
+    // Only the sweep worker accesses these samples. A sample survives at
+    // most until the next periodic pass. It can reduce speculative closes,
+    // never select a read version, establish ownership or admit a proposal.
+    const LocalPass = struct {
+        const Layout = struct {
+            metadata_group: u64,
+            incarnation: [32]u8,
+            timeline: Timeline,
+            table: u64,
+            epoch: u64,
+            revision: u64,
+            ranges: usize,
+        };
+        layout: ?Layout = null,
+        invalid: bool = false,
+        narrowed: bool = false,
+        seen: u64 = 0,
+        latest: u128 = 0,
+        least_closed: u128 = std.math.maxInt(u128),
+        previous: u128 = 0,
+
+        fn complete(self: *const LocalPass) bool {
+            const layout = self.layout orelse return false;
+            return !self.invalid and @popCount(self.seen) == layout.ranges;
+        }
+
+        fn begin(self: *LocalPass) void {
+            self.* = if (self.complete())
+                .{ .layout = self.layout, .previous = self.latest }
+            else
+                .{};
+        }
+    };
+
+    pub const RangeVisit = struct {
+        target: Target,
+        pass: ?*LocalPass = null,
+        bit: u64 = 0,
+        bounded: bool = false,
+
+        pub fn observe(visit: RangeVisit, schedule: *CloseSchedule, table: []const u8, progress: visibility.Progress) void {
+            schedule.observeProgress(table, progress);
+            const pass = visit.pass orelse return;
+            if (progress.seal != null or !std.meta.eql(progress.owner.lineage, pass.layout.?.timeline.lineage)) {
+                pass.invalid = true;
+                return;
+            }
+            // Record actual durable progress, including old assignments
+            // below the rounded wall clock and inherited split baselines.
+            if (visit.bounded and @backingInt(progress.last) >> 64 > visit.target.physical_ns) pass.invalid = true;
+            pass.seen |= visit.bit;
+            pass.latest = @max(pass.latest, @backingInt(progress.last));
+            pass.least_closed = @min(pass.least_closed, @backingInt(progress.closed));
+            if (!visit.bounded or !pass.complete()) return;
+            // A missed notice or an assignment on a later range can put
+            // already visited owners behind. Schedule the exact maximum,
+            // preserving the normal spacing and local-clock constraints.
+            if (pass.least_closed < pass.latest and pass.latest > @backingInt(visit.target.decision.?) and
+                pass.latest >> 64 <= visit.target.physical_ns)
+                schedule.retry(table, .{ .physical_ns = visit.target.physical_ns, .decision = @as(Time, @fromBackingInt(pass.latest)) });
+        }
+    };
+
+    /// Called only with an ordinal from a verified, keyspace-covering
+    /// projection. Missing owners leave holes in the mask, even when the
+    /// operation itself returns success. The next pass then uses the wall
+    /// clock. Cold, changing and partly remote tables keep normal sweeps.
+    pub fn rangeVisit(self: *CloseSchedule, table: []const u8, goal: Target, fence: *const Fence, ordinal: usize, ranges: usize) RangeVisit {
+        const fallback = RangeVisit{ .target = goal };
+        if (!self.periodic_pass or self.active == 0 or self.needsPeerClock()) return fallback;
+        const i = slot(table);
+        const pass = &self.local_passes[i];
+        if (pass.invalid) return fallback;
+        if (ranges > 64 or ordinal >= ranges or fence.metadata_group_id == 0 or fence.metadata_incarnation == null or
+            fence.catalog_revision == 0 or fence.statement_timeline == null or fence.route.execution != .replicated)
+        {
+            pass.invalid = true;
+            return fallback;
+        }
+        const layout = LocalPass.Layout{
+            .metadata_group = fence.metadata_group_id,
+            .incarnation = fence.metadata_incarnation.?,
+            .timeline = fence.statement_timeline.?,
+            .table = fence.table_id,
+            .epoch = fence.topology_epoch,
+            .revision = fence.catalog_revision,
+            .ranges = ranges,
+        };
+        if (pass.layout) |previous| {
+            if (!std.meta.eql(previous, layout)) {
+                pass.invalid = true;
+                return fallback;
+            }
+        } else pass.layout = layout;
+        var visit = RangeVisit{ .target = goal, .pass = pass, .bit = @as(u64, 1) << @intCast(ordinal) };
+        // Never narrow a decision, an unclassified mutation or a retry.
+        const dirty = self.wall_slots | self.retry_slots;
+        if (goal.decision != null or pass.previous == 0 or dirty & (@as(u64, 1) << i) != 0) return visit;
+        const floor = @max(self.detached[i], pass.previous);
+        if (floor >= @backingInt(Time.tick(goal.physical_ns))) return visit;
+        visit.target = .{ .physical_ns = self.sweep_physical_ns.?, .decision = @as(Time, @fromBackingInt(floor)), .sample_last = true };
+        pass.narrowed = true;
+        visit.bounded = true;
+        return visit;
+    }
+
     pub fn target(self: *const CloseSchedule, table: []const u8, mounted: bool) Target {
         const floor = self.detached[slot(table)];
         const sample = self.sweep_physical_ns.?;
@@ -642,6 +750,8 @@ pub const CloseSchedule = struct {
         self.retry_slots = self.deferred.fetchAnd(~selected, .acq_rel) & selected;
         const changes = if (regular) self.changes.swap(0, .acq_rel) else 0;
         self.periodic_pass = now >= self.periodic_ns;
+        self.wall_slots = changes;
+        if (self.periodic_pass) for (&self.local_passes) |*pass| pass.begin();
         self.sample_slots = if (self.periodic_pass) all else changes;
         self.active = self.sample_slots;
         @memset(&self.detached, 0);
@@ -735,6 +845,14 @@ pub const CloseSchedule = struct {
 
     pub fn finish(self: *CloseSchedule, now: u64) void {
         if (self.periodic_pass) {
+            // A handoff or clock jump may invalidate the sample after we
+            // visited an earlier range. Repair that slot at the next regular
+            // tick. A persistently remote table never enters this path.
+            var repair: u64 = 0;
+            for (&self.local_passes, 0..) |*pass, i| {
+                if (pass.narrowed and !pass.complete()) repair |= @as(u64, 1) << @intCast(i);
+            }
+            if (repair != 0) _ = self.changes.fetchOr(repair, .release);
             if (self.needsPeerClock()) self.clock_round +%= 1;
             if (self.sweep_physical_ns) |sample| self.periodic_high_ns = @max(self.periodic_high_ns orelse 0, sample);
             self.periodic_ns = now +| std.time.ns_per_s;
@@ -1550,6 +1668,127 @@ fn checkDecisionSchedule(progress: visibility.Progress) !void {
     try std.testing.expectEqual(at_ns + 10, schedule.target("docs", false).physical_ns);
 }
 
+fn checkLocalPeriodicTargets(fence: *const Fence, seed: visibility.Progress, mounted: bool) !void {
+    const Table = struct {
+        schedule: CloseSchedule = .{},
+        owners: [16]visibility.Progress,
+        closes: usize = 0,
+
+        fn start(t: *@This(), now: u64, clock: u64) void {
+            t.closes = 0;
+            t.schedule.dispatch(now);
+            _ = t.schedule.sweepTime(clock);
+        }
+
+        fn visit(t: *@This(), cut: *const Fence, i: usize, voter: bool, bounded: bool) !void {
+            const plan = t.schedule.rangeVisit("docs", t.schedule.target("docs", voter), cut, i, t.owners.len);
+            try std.testing.expectEqual(bounded, plan.bounded);
+            const progress = &t.owners[i];
+            plan.observe(&t.schedule, "docs", progress.*);
+            if (try plan.target.through(progress.*)) |through| {
+                t.closes += 1;
+                progress.closed = through;
+            }
+        }
+    };
+    const period = std.time.ns_per_s;
+    const quantum = CloseSchedule.quantum;
+    var table = Table{ .owners = @splat(seed) };
+    var now: u64 = 0;
+    var clock: u64 = 2 * period + quantum / 3;
+    table.start(now, clock);
+    for (0..16) |i| try table.visit(fence, i, mounted, false);
+    try std.testing.expectEqual(16, table.closes);
+    table.schedule.finish(now);
+
+    // Cross several periodic boundaries. Four participants close at commit.
+    // Only the twelve idle ranges need a proposal, even when the sample is
+    // much later than the announced decision.
+    for (0..4) |_| {
+        const at = try Time.tick(clock + quantum).next();
+        for (table.owners[0..4]) |*owner| {
+            owner.last = at;
+            owner.closed = at;
+        }
+        var encoded: [16]u8 = undefined;
+        std.mem.writeInt(u128, &encoded, @backingInt(at), .big);
+        table.schedule.committed("docs", 1, encoded, clock + quantum);
+        now += period;
+        clock += period;
+        table.start(now, clock);
+        for (0..16) |i| try table.visit(fence, i, mounted, true);
+        try std.testing.expectEqual(12, table.closes);
+        for (table.owners) |owner| try std.testing.expectEqual(at, owner.closed);
+        table.schedule.finish(now);
+    }
+    now += period;
+    clock += period;
+    table.start(now, clock);
+    for (0..16) |i| try table.visit(fence, i, mounted, true);
+    try std.testing.expectEqual(0, table.closes);
+    table.schedule.finish(now);
+
+    // No notification. The last owner has advanced below the rounded tick,
+    // as can happen after a split. Earlier owners still owe its assignment.
+    const lost = try Time.tick(clock + quantum).next();
+    table.owners[15].last = lost;
+    table.owners[15].closed = lost;
+    now += period;
+    clock += period;
+    table.start(now, clock);
+    for (0..16) |i| try table.visit(fence, i, mounted, true);
+    try std.testing.expectEqual(1, table.schedule.pendingSlots());
+    table.schedule.finish(now);
+    table.start(now + quantum, clock + quantum);
+    try std.testing.expectEqual(@as(?Time, lost), table.schedule.target("docs", mounted).decision);
+    for (0..16) |i| try table.visit(fence, i, mounted, false);
+    try std.testing.expectEqual(15, table.closes);
+    table.schedule.finish(now + quantum);
+
+    // An owner disappeared or changed leader before observation. A second
+    // observation of the same ordinal cannot replace a missing owner.
+    now += period;
+    clock += period;
+    table.start(now, clock);
+    const remote_at = Time.tick(clock - quantum);
+    table.owners[15].closed = remote_at;
+    table.owners[15].last = remote_at;
+    for (0..16) |i| try table.visit(fence, if (i == 15) 0 else i, mounted, true);
+    table.schedule.finish(now);
+    try std.testing.expect(table.schedule.due(now + quantum));
+    table.start(now + quantum, clock + quantum);
+    for (0..15) |i| {
+        try table.visit(fence, i, mounted, false);
+        try std.testing.expect(@backingInt(table.owners[i].closed) >= @backingInt(remote_at));
+    }
+    table.schedule.finish(now + quantum);
+    try std.testing.expectEqual(0, table.schedule.pendingSlots());
+    now += period;
+    clock += period;
+    table.start(now, clock);
+    for (0..16) |i| try table.visit(fence, i, mounted, false);
+    try std.testing.expectEqual(16, table.closes);
+    table.schedule.finish(now);
+
+    // Unknown row changes, rollback, a replacement topology, or a table
+    // too large for the inline mask retain the existing clock sweep.
+    const sampled = table;
+    inline for (.{ .changed, .rollback, .split, .oversized, .restored, .realm, .group }) |reason| {
+        table = sampled;
+        var next = fence.*;
+        if (reason == .changed) table.schedule.changed("docs");
+        if (reason == .split) next.topology_epoch += 1;
+        if (reason == .realm) next.metadata_incarnation.?[0] ^= 1;
+        if (reason == .group) next.metadata_group_id += 1;
+        if (reason == .restored) next.statement_timeline.?.lineage[0] ^= 1;
+        table.start(now + period, if (reason == .rollback) clock - period else clock + period);
+        const goal = table.schedule.target("docs", mounted);
+        const plan = table.schedule.rangeVisit("docs", goal, &next, 0, if (reason == .oversized) 65 else 16);
+        try std.testing.expect(!plan.bounded);
+        try std.testing.expectEqualDeep(goal, plan.target);
+    }
+}
+
 pub fn checkAdmission() !void { // idle close requires a stable activated leader and suppresses outstanding proposals
     const realm: [32]u8 = @splat('a');
     const timeline = try Timeline.derive(realm, 1, 3);
@@ -1594,6 +1833,8 @@ pub fn checkAdmission() !void { // idle close requires a stable activated leader
         .prefix = @splat(9),
     } };
     const mounted = try Admission.atPrefix(2, timeline, voter);
+    try checkLocalPeriodicTargets(&fence, progress, false);
+    try checkLocalPeriodicTargets(&fence, progress, true);
     try checkDecisionSchedule(progress);
     const decision = try Time.tick(9).next();
     const target = CloseSchedule.Target{ .physical_ns = 15, .decision = decision };

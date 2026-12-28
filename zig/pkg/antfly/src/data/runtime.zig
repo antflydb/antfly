@@ -10498,6 +10498,7 @@ const StatementStats = struct {
         close_projection_ns,
         close_slice_reuses,
         close_raised_targets,
+        close_periodic_bounded,
         close_clock_samples,
         close_clock_misses,
         close_deferred_busy,
@@ -12357,7 +12358,8 @@ pub const DataServer = struct {
                 // A fresh dispatch will recheck the placement.
                 if (route == .unavailable) break;
                 const goal = self.statement_closes.target(table.name, route != .raft);
-                self.tryCloseStatementRange(batch, table.table_id, table.name, visit.range.group_id, until, close_deadline, route, pending_visit orelse goal) catch |err| switch (err) {
+                var retry_goal = goal;
+                self.tryCloseStatementRange(batch, table.table_id, table.name, visit.range.group_id, until, close_deadline, route, pending_visit orelse goal, &retry_goal) catch |err| switch (err) {
                     // Sample again on the periodic pass, with a new route
                     // and proof. Followers must not schedule active retries.
                     error.NotLeader, error.LeaderTransferInProgress, error.TopologyChanged => break,
@@ -12365,17 +12367,17 @@ pub const DataServer = struct {
                     // Resample on a later sweep and never resend this close.
                     error.PrefixChanged, error.RaftBatchWriteOutcomeUnknown, error.StatementClockBehind => {
                         self.statement_stats.add(if (err == error.StatementClockBehind) .close_deferred_clock else .close_deferred_prefix, 1);
-                        self.statement_closes.retry(table.name, goal);
+                        self.statement_closes.retry(table.name, retry_goal);
                         break;
                     },
                     error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => {
                         self.statement_stats.add(.close_deferred_timeout, 1);
-                        self.statement_closes.retry(table.name, goal);
+                        self.statement_closes.retry(table.name, retry_goal);
                         break;
                     },
                     else => {
                         const remaining = @min(deadline, close_deadline) -| self.dataRaftMonotonicNs();
-                        if (!try self.statement_closes.retryBusy(table.name, goal, err, attempt, remaining)) {
+                        if (!try self.statement_closes.retryBusy(table.name, retry_goal, err, attempt, remaining)) {
                             self.statement_stats.add(.close_deferred_busy, 1);
                             break;
                         }
@@ -13622,7 +13624,7 @@ pub const DataServer = struct {
         var snapshot: StatementCloseProjection = .{};
         defer snapshot.clear(self.alloc);
         const duration = 5 * std.time.ns_per_s;
-        try self.tryCloseStatementRange(&snapshot, table_id, table, group, self.write_source.catalog.budget(null).nowNs() +| duration, self.dataRaftMonotonicNs() +| duration, self.statementCloseRoute(group), .{ .physical_ns = physical_ns });
+        try self.tryCloseStatementRange(&snapshot, table_id, table, group, self.write_source.catalog.budget(null).nowNs() +| duration, self.dataRaftMonotonicNs() +| duration, self.statementCloseRoute(group), .{ .physical_ns = physical_ns }, null);
     }
 
     const StatementCloseRoute = @import("quepaxa_shards.zig").Host.Route;
@@ -13713,7 +13715,7 @@ pub const DataServer = struct {
         return batch.current();
     }
 
-    fn tryCloseStatementRange(self: *DataServer, batch: *StatementCloseProjection, table_id: u64, table: []const u8, group: u64, until: u64, deadline: u64, close_route: StatementCloseRoute, goal: @import("statement_close.zig").CloseSchedule.Target) !void {
+    fn tryCloseStatementRange(self: *DataServer, batch: *StatementCloseProjection, table_id: u64, table: []const u8, group: u64, until: u64, deadline: u64, close_route: StatementCloseRoute, goal: @import("statement_close.zig").CloseSchedule.Target, retry_goal: ?*@import("statement_close.zig").CloseSchedule.Target) !void {
         const owner = self.kernel_owner_source orelse return;
         // No apply fence, write admission or owner lease is held yet. Join
         // a nearby Raft turn rather than repeatedly losing the same try-lock.
@@ -13744,12 +13746,12 @@ pub const DataServer = struct {
         const catalog = self.write_source.catalog;
         const routes = antfly.public_api.table_catalog;
         const snapshot = try self.acquireStatementCloseProjection(batch, table_id, table, until) orelse return;
-        const fence = for (snapshot.ranges) |range| {
-            if (range.group_id != group) continue;
-            const route = snapshot.resolveRouteForKey(range.start_key) orelse return;
-            if (route.group_id != group) return;
-            break snapshot.fenceForRoute(route);
+        const ordinal = for (snapshot.ranges, 0..) |range, i| {
+            if (range.group_id == group) break i;
         } else return;
+        const route = snapshot.resolveRouteForKey(snapshot.ranges[ordinal].start_key) orelse return;
+        if (route.group_id != group) return;
+        const fence = snapshot.fenceForRoute(route);
         const timeline = fence.statement_timeline orelse return;
         if (comptime @hasField(@TypeOf(fence.route), "execution")) {
             if (fence.route.execution != .replicated) return;
@@ -13771,6 +13773,20 @@ pub const DataServer = struct {
         defer desc.deinit(self.alloc);
         if (point != null) self.statement_stats.add(.close_descriptor_reuses, 1);
         try owner.catalog.budget(owner_deadline).checkpoint();
+        // Use only the authoritative projection, never the compact sweep's
+        // visitation count. The owner contributes a bit only after observing
+        // durable progress under its local leadership or mounted prefix.
+        const RangeVisit = @import("statement_close.zig").CloseSchedule.RangeVisit;
+        const scheduled = if (point != null)
+            self.statement_closes.rangeVisit(table, goal, &fence, ordinal, snapshot.ranges.len)
+        else
+            RangeVisit{ .target = goal };
+        if (scheduled.bounded) {
+            // Retrying the original speculative clock for one busy range
+            // would reopen work on every already-current participant.
+            if (retry_goal) |retry| retry.* = scheduled.target;
+            self.statement_stats.add(.close_periodic_bounded, 1);
+        }
         if (mounted) |host| {
             visit.enter(.observe, self.dataRaftMonotonicNs());
             const read = @import("quepaxa_table.zig").TableHost.StatementRead{
@@ -13786,15 +13802,16 @@ pub const DataServer = struct {
                 server: *DataServer,
                 name: []const u8,
                 timing: *StatementStats.CloseVisit,
+                scheduled_visit: RangeVisit,
 
                 fn observed(ptr: *anyopaque, progress: @import("quepaxa_table.zig").TableHost.CloseObserver.Progress) void {
                     const sample: *@This() = @ptrCast(@alignCast(ptr));
-                    sample.server.statement_closes.observeProgress(sample.name, progress);
+                    sample.scheduled_visit.observe(&sample.server.statement_closes, sample.name, progress);
                     sample.timing.enter(.append, sample.server.dataRaftMonotonicNs());
                 }
             };
-            var sample = Sample{ .server = self, .name = table, .timing = &visit };
-            if (try host.tryCloseStatement(read, goal, .{ .ptr = &sample, .sampled = Sample.observed }) == null) {
+            var sample = Sample{ .server = self, .name = table, .timing = &visit, .scheduled_visit = scheduled };
+            if (try host.tryCloseStatement(read, scheduled.target, .{ .ptr = &sample, .sampled = Sample.observed }) == null) {
                 self.statement_stats.add(.close_suppressed, 1);
                 return;
             }
@@ -13811,8 +13828,8 @@ pub const DataServer = struct {
         const owner_point = if (point != null) StatementPoint.bind(owner, table, fence, &desc) else null;
         const probe = (try owner.observeStatement(group, table, desc, timeline.lineage, null, .decision, platform_time.monotonicNs() +| remaining, .fromAtomic(&self.background_jobs_shutdown), owner_point)).progress;
         // Encode and revalidate the catalog outside the Raft critical section.
-        self.statement_closes.observeProgress(table, probe.progress);
-        const through = try goal.through(probe.progress) orelse {
+        scheduled.observe(&self.statement_closes, table, probe.progress);
+        const through = try scheduled.target.through(probe.progress) orelse {
             self.statement_stats.add(.close_suppressed, 1);
             return;
         };
@@ -76643,7 +76660,7 @@ fn consumerTests() type {
             server.kernel_owner_source = null;
             var close_batch: DataServer.StatementCloseProjection = .{};
             defer close_batch.clear(server.alloc);
-            try server.tryCloseStatementRange(&close_batch, 1, "docs", 21, deadline, deadline, server.statementCloseRoute(21), .{ .physical_ns = server.dataRaftRealtimeNs() });
+            try server.tryCloseStatementRange(&close_batch, 1, "docs", 21, deadline, deadline, server.statementCloseRoute(21), .{ .physical_ns = server.dataRaftRealtimeNs() }, null);
             try std.testing.expect(close_batch.point == null);
             try std.testing.expectError(error.NotLeader, server.appendStatementInstallLocked(21, .{
                 .incarnation = 7,

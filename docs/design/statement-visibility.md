@@ -948,10 +948,32 @@ probe, never a claim that a range is safe. Skip a proposal when the
 durable prefix already covers the requested decision. Prefix and seal
 checks still apply on both consensus engines.
 
-Each sweep detaches the work and samples one clock. On a periodic sweep,
-or for an unknown row assignment, use the later of the exact hint and
-the applicable clock. Round a mounted range's idle clock to the maintenance
-quantum. A Raft range on the same server still uses the original clock.
+Each sweep detaches the work and samples one clock. An unknown row
+assignment requires the later of the exact hint and the applicable
+clock. The same rule applies to cold and incomplete periodic sweeps.
+Round a mounted range's idle clock to the maintenance quantum. A Raft
+range on the same server uses the original clock.
+
+A periodic pass can avoid closing every idle range just because time
+elapsed. The close worker records the maximum durable assignment from
+the preceding pass only when it observed all authoritative range
+ordinals locally. It uses a 64-bit mask per scheduling slot. Larger
+tables keep the ordinary sweep. A new metadata authority, catalog
+revision, table, topology or timeline revokes the hint. The optimization
+is disabled during clock rollback, unknown changes and retries.
+
+For one pass, target the later of the eligible detached decision and
+that maximum. Still check every owner and honor its own later assignment.
+If the last observation reveals an assignment beyond an earlier range's
+closure, queue that exact target. If leadership moves, an owner goes
+missing or an assignment exceeds the local clock, schedule one ordinary
+clock sweep at the next control tick. An incomplete sample cannot renew
+itself. No scheduling observation enters a read token or replaces any
+admission, transaction debt, placement or quorum check. The counter
+`antfly_statement_close_periodic_bounded_total` counts visits whose
+speculative clock target was reduced. Compare accepted proposals
+separately to measure actual write savings.
+
 A lagging clock postpones the exact target. A retry preserves the requested
 floor and reacquires authority. When an exact decision arrives mid-sweep,
 an unvisited range can use the higher target if the local clock permits.
