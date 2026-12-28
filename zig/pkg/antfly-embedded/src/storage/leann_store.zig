@@ -1429,9 +1429,19 @@ pub const LeannStore = struct {
         self.pending_of.deinit(self.alloc);
     }
 
+    // Generic artifact dispatch is compiled even where open() cannot
+    // create a LEANN store. A logical path is never a host generation.
+    fn statHostPublication(self: *const LeannStore) (std.Io.Dir.StatFileError || error{NativeBackupProjectionBackendUnsupported})!std.Io.File.Stat {
+        if (comptime @import("builtin").os.tag == .freestanding) return error.NativeBackupProjectionBackendUnsupported;
+        if (self.opts.storage) |storage| if (!storage.supportsHostPathGenerationPublication()) return error.NativeBackupProjectionBackendUnsupported;
+        return std.Io.Dir.cwd().statFile(self.io, self.path, .{ .follow_symlinks = false });
+    }
+
     fn observePublication(self: *LeannStore) !void {
-        if (self.opts.storage) |storage| if (!storage.supportsHostPathGenerationPublication()) return;
-        const stat = try std.Io.Dir.cwd().statFile(self.io, self.path, .{ .follow_symlinks = false });
+        const stat = self.statHostPublication() catch |err| switch (err) {
+            error.NativeBackupProjectionBackendUnsupported => return,
+            else => return err,
+        };
         if (stat.kind != .file) return error.UnsupportedFileType;
         self.published_graph = NativeFileGeneration.fromStat(stat);
     }
@@ -1675,8 +1685,7 @@ pub const LeannStore = struct {
     }
 
     fn publicationPinLocked(self: *LeannStore) !?NativeBackupPin {
-        if (self.opts.storage) |storage| if (!storage.supportsHostPathGenerationPublication()) return error.NativeBackupProjectionBackendUnsupported;
-        const current = std.Io.Dir.cwd().statFile(self.io, self.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        const current = self.statHostPublication() catch |err| switch (err) {
             error.FileNotFound => if (self.published_graph == null) return null else return error.NativeBackupProjectionNotQuiescent,
             else => return err,
         };
@@ -2520,12 +2529,14 @@ test "leann store: persists through a storage provider and reopens" {
     defer alloc.free(data);
     var vectors = TestVectors{ .data = data, .dims = dims };
     const opts = Options{ .dims = dims, .metric = .l2_squared, .max_degree = 8, .build_threshold = 100, .storage = memory.storage() };
+    const seal = ReplaySeal{ .root = 17, .namespace = @splat(1), .generation = 3, .config_hash = 7, .applied_sequence = 1 };
     {
         var store = try LeannStore.open(alloc, io, "__test/leann_idx", opts);
         defer store.deinit();
         store.setLoader(vectors.loader());
         try addAll(alloc, store, data, dims, 0, n);
         try store.sync();
+        try store.publishReplaySeal(seal, 0);
         // Native backups pin host files only.
         try testing.expectError(error.NativeBackupProjectionBackendUnsupported, store.nativeBackupPath());
     }
@@ -2533,6 +2544,8 @@ test "leann store: persists through a storage provider and reopens" {
     defer reopened.deinit();
     reopened.setLoader(vectors.loader());
     try testing.expectEqual(@as(u64, n), reopened.liveCount());
+    // A sealed provider graph stays searchable but cannot certify a host file.
+    try testing.expect((try reopened.projectionStatus(seal, n)) == .pending);
     var res = try reopened.search(alloc, .{ .query = data[42 * dims ..][0..dims], .k = 3 });
     defer res.deinit();
     try testing.expectEqual(@as(u64, 42), res.items.items[0].vector_id);

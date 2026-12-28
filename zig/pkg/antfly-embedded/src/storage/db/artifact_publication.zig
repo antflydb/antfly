@@ -1745,7 +1745,10 @@ pub const WorkToken = owner_abi.ArtifactWorkToken;
 
 pub const Dispatcher = struct {
     pub fn catalogRevision(self: Dispatcher) u64 {
-        return @atomicLoad(u64, self.catalog_revision orelse return 0, .acquire);
+        const revision = self.catalog_revision orelse return 0;
+        // A single-threaded wasm32 reader has no concurrent publisher and
+        // cannot issue a 64-bit atomic load. Keep the full revision width.
+        return if (comptime @import("builtin").single_threaded) revision.* else @atomicLoad(u64, revision, .acquire);
     }
 
     const named = @import("../named_callback.zig");
@@ -1855,6 +1858,17 @@ pub const Dispatcher = struct {
         };
     }
 };
+
+test "ordered artifact inventory producer dispatch keeps all catalog revision bits" {
+    var owner: u8 = 0;
+    var dispatcher = Dispatcher{ .ptr = &owner };
+    try std.testing.expectEqual(0, dispatcher.catalogRevision());
+    var revision: u64 = (@as(u64, 1) << 40) + 7;
+    dispatcher.catalog_revision = &revision;
+    try std.testing.expectEqual(revision, dispatcher.catalogRevision());
+    revision += 1;
+    try std.testing.expectEqual(revision, dispatcher.catalogRevision());
+}
 
 test "ordered artifact inventory producer dispatch backpressure is not terminal inference failure" {
     const Harness = struct {
