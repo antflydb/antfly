@@ -356,6 +356,9 @@ pub const EntitySink = struct {
         table: []const u8 = "",
         key: []const u8,
         work: WorkToken,
+        /// Borrowed until the synchronous sink returns. An owner being
+        /// replaced must be able to join its promoter before reopening.
+        cancellation: @import("antfly_cancellation").CancellationToken = .none,
     };
 
     const NativeBoundary = named.Boundary(VTable);

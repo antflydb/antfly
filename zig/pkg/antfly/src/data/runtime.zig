@@ -25912,7 +25912,13 @@ pub const DataServer = struct {
     ) !?antfly.public_api.distributed_txn.CommitOutcome {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (source.group == 0 or source.table.len == 0 or source.key.len == 0) return error.InvalidParticipant;
-        const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&self.background_jobs_shutdown);
+        // Retirement waits for the promotion worker. Its source predicate
+        // read or prepare may need the replacement owner to finish replay.
+        const lifetime: antfly.common.http.http_common.RequestCancellation = .{
+            .borrowed = &self.background_jobs_shutdown,
+            .borrowed_token = source.cancellation,
+        };
+        const cancellation = lifetime.token();
         try cancellation.check();
         const work: ShardWork = switch (if (self.quepaxa_shards) |host| host.route(source.group) else .raft) {
             .raft => .{ .raft = try decodeRaftWork(source.group, source.work) },
@@ -25930,6 +25936,7 @@ pub const DataServer = struct {
             .include_primary_digest = true,
         }, .read_index);
         defer if (row) |*value| value.deinit(a);
+        try cancellation.check();
 
         // The source participates even when the entity batch is entirely
         // remote. Commit requires a prepare ordered by its captured owner.
