@@ -29622,7 +29622,7 @@ pub const ApiHttpServer = struct {
             }
         };
         var bridge: ?Bridge = if (delivery) |target| .{ .pages = &pages, .server = self, .table_name = table_name, .target = target } else null;
-        var resolver = CatalogQueryResolver{ .first_pages = &pages, .arena = catalog_arena.allocator(), .request_id = request_id, .query_started_ns = public_started, .response_started_ns = response_started, .prefer_retained_snapshot = if (delivery) |d| d.prefer_retained_snapshot else false, .delivery = if (bridge) |*value| .{ .ptr = value, .typed_result = if (value.target.typed_result != null) .{ .ptr = value, .consume = Bridge.consume } else null, .start_fn = Bridge.start, .write_fn = Bridge.write, .max_bytes = value.target.max_bytes, .preparation_bytes = value.target.preparation_bytes, .spill_io = self.embedding_provider_runtime.io, .consume_columns = value.target.typed_result == null } else null };
+        var resolver = CatalogQueryResolver{ .first_pages = &pages, .arena = catalog_arena.allocator(), .request_id = request_id, .query_started_ns = public_started, .response_started_ns = response_started, .prefer_retained_snapshot = if (delivery) |d| d.prefer_retained_snapshot else false, .delivery = if (bridge) |*value| .{ .ptr = value, .authorization = value.target.authorization, .typed_result = if (value.target.typed_result != null) .{ .ptr = value, .consume = Bridge.consume } else null, .start_fn = Bridge.start, .write_fn = Bridge.write, .max_bytes = value.target.max_bytes, .preparation_bytes = value.target.preparation_bytes, .spill_io = self.embedding_provider_runtime.io, .consume_columns = value.target.typed_result == null } else null };
         var binding = bind: {
             const started = platform_time.monotonicNs();
             defer public_profile.record(&self.lake_query_metrics, .public_binding, started);
@@ -70291,9 +70291,32 @@ test "system catalog plain retries and joined graph reads reuse request identity
 test "system catalog NDJSON reuses one query definition without administrative snapshots" {
     const alloc = std.testing.allocator;
     const Fake = struct {
+        const Output = @import("antfly_local_sources").api_query_response;
         bindings: usize = 0,
         queries: usize = 0,
         single: ?query_contract.operation_trace.Preparation = null,
+        checks: usize = 0,
+        consumers: usize = 0,
+
+        fn deny(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.checks += 1;
+            return error.Forbidden;
+        }
+        fn consume(ptr: *anyopaque, _: Output.ResultView) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.consumers += 1;
+        }
+        fn start(_: *anyopaque, _: usize) !void {
+            return error.UnexpectedDelivery;
+        }
+        fn write(_: *anyopaque, _: []const u8) !void {
+            return error.UnexpectedDelivery;
+        }
+        fn deliver(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency, delivery: ?Output.Delivery) !?query_api.QueryResponse {
+            const sink = delivery orelse return query(ptr, a, table, req, consistency);
+            return try query_api.encodeValidatedQueryResponses(a, table, req, .{}, .{ .alloc = a, .hits = &.{}, .total_hits = 0 }, sink, null);
+        }
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{} };
         }
@@ -70323,7 +70346,7 @@ test "system catalog NDJSON reuses one query definition without administrative s
         }
     };
     var fake = Fake{};
-    const reads: table_reads.TableReadSource = .{ .ptr = &fake, .vtable = &.{ .lookup = Fake.lookup, .scan = Fake.scan, .query = Fake.query } };
+    const reads: table_reads.TableReadSource = .{ .ptr = &fake, .vtable = &.{ .lookup = Fake.lookup, .scan = Fake.scan, .query = Fake.query, .query_with_delivery = Fake.deliver } };
     var server = ApiHttpServer.init(alloc, .{}, .{ .ptr = &fake, .vtable = &.{ .status = Fake.status, .admin_snapshot = Fake.snapshot, .system_catalog = Fake.catalog, .supports_query_definitions = true } }, reads, null);
     defer server.deinit();
     const line = "{\"table\":\"docs\",\"full_text_search\":{\"match_all\":{}}}\n";
@@ -70344,6 +70367,20 @@ test "system catalog NDJSON reuses one query definition without administrative s
     try std.testing.expect(stages.ingress_policy_ns != null);
     try std.testing.expect(stages.catalog_resolve_ns.? <= stages.public_binding_ns.?);
     try std.testing.expect(stages.public_binding_ns.? + stages.authorization_ns.? <= stages.before_dispatch_ns.?);
+
+    // Catalog binding wraps a typed consumer with first-page tracking.
+    // Its caller's own authorization still guards the final handoff.
+    var denied = try server.consumePublicTableQuery("docs", "{\"full_text_search\":{\"match_all\":{}}}", null, null, .{
+        .ptr = &fake,
+        .authorization = Fake.Output.Delivery.Authorization.init(&fake, Fake.deny),
+        .typed_result = .{ .ptr = &fake, .consume = Fake.consume },
+        .start_fn = Fake.start,
+        .write_fn = Fake.write,
+    });
+    defer denied.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 403), denied.status);
+    try std.testing.expectEqual(@as(usize, 1), fake.checks);
+    try std.testing.expectEqual(@as(usize, 0), fake.consumers);
 }
 
 test "cold serving catalog lists a routed table while storage is recovering" {

@@ -413,6 +413,7 @@ for required in \
     "retained read client search cohort samples committed row clocks only on the bound maintenance route" \
     "retained read client search cohort binds participant readback to transaction, table, destination and live deadline" \
     "api query contract published consistency identifies the physical vector index locally and per shard" \
+    "external lake streamed column delivery validates limits before headers and closes failed writes" \
     "retained read client search cohort forwards published pins only from a capable storage owner" \
     "retained read client search cohort cold sort only defers ordinary published warmup" \
     "retained read client search cohort preserves participant catalog revision and guarded observations" \

@@ -5256,8 +5256,8 @@ fn encodeColumnWire(alloc: std.mem.Allocator, graph_wire: ?BorrowedGraphMap, req
         try sink.start(plan.length);
         var output: @import("query_response.zig").Delivery.Writer = .{ .sink = sink };
         output.init(sink);
-        plan.emit(&output.writer, req) catch return error.QueryDeliveryFailed;
-        output.writer.flush() catch return error.QueryDeliveryFailed;
+        plan.emit(&output.writer, req) catch |err| return deliveryFailure(output.failure orelse err);
+        output.writer.flush() catch |err| return deliveryFailure(output.failure orelse err);
         delivered.* = plan.length;
         return empty;
     }
@@ -5520,6 +5520,16 @@ pub fn encodeQueryResponsesWithDelivery(
 
 pub const DeliveryValidation = @import("query_response.zig").DeliveryValidation;
 
+// A streaming write can revalidate a grant after the headers have been
+// committed. Preserve its terminal cause for the caller, including when
+// std.Io.Writer has collapsed the sink failure to WriteFailed.
+fn deliveryFailure(err: anyerror) anyerror {
+    return switch (err) {
+        error.Forbidden, error.Unauthorized, error.Canceled, error.Cancelled, error.QueryCanceled, error.Timeout, error.DeadlineExceeded => err,
+        else => error.QueryDeliveryFailed,
+    };
+}
+
 fn validateHandoff(validation: ?DeliveryValidation, delivery: ?@import("query_response.zig").Delivery) !void {
     // Remote owner validation may block. Recheck the local principal last.
     if (validation) |owner| try owner.validate();
@@ -5634,10 +5644,7 @@ pub fn encodeValidatedQueryResponses(
             if (sink.hydrator != null) return error.InvalidArgument;
             try checkResponseActivity(req);
             try validateHandoff(validation, delivery);
-            target.deliver(.{ .result = query_results[0], .encoded_sources = encoded_sources }) catch |err| switch (err) {
-                error.Forbidden, error.Unauthorized, error.Canceled, error.Cancelled, error.QueryCanceled, error.Timeout, error.DeadlineExceeded => return err,
-                else => return error.QueryDeliveryFailed,
-            };
+            target.deliver(.{ .result = query_results[0], .encoded_sources = encoded_sources }) catch |err| return deliveryFailure(err);
             delivered = 0;
             break :blk try alloc.alloc(u8, 0);
         };
@@ -21402,7 +21409,7 @@ test "external lake streamed column delivery validates limits before headers and
         starts: usize = 0,
         length: usize = 0,
         writes: usize = 0,
-        fail: bool = false,
+        failure: ?anyerror = null,
         fn start(raw: *anyopaque, length: usize) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.starts += 1;
@@ -21410,7 +21417,7 @@ test "external lake streamed column delivery validates limits before headers and
         }
         fn write(raw: *anyopaque, bytes: []const u8) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.fail) return error.ClientDisconnected;
+            if (self.failure) |err| return err;
             self.writes += 1;
             try self.bytes.appendSlice(std.testing.allocator, bytes);
         }
@@ -21429,7 +21436,7 @@ test "external lake streamed column delivery validates limits before headers and
     try std.testing.expectEqualStrings(expected.json, capture.bytes.items);
     try std.testing.expect(capture.writes > 1);
     try std.testing.expectEqual(@as(usize, 1), capture.starts);
-    capture.fail = true;
+    capture.failure = error.ClientDisconnected;
     try std.testing.expectError(error.QueryDeliveryFailed, encodeQueryResponsesWithDelivery(a, "docs", .{}, .{}, result, capture.sink(expected.json.len)));
     try std.testing.expectEqual(@as(usize, 2), capture.starts);
     // Invalid JSON is rejected during plan preparation before a sink starts.
@@ -21440,7 +21447,15 @@ test "external lake streamed column delivery validates limits before headers and
     defer bad_hit.deinit(a);
     try std.testing.expectError(error.SyntaxError, encodeQueryResponsesWithDelivery(a, "docs", .{}, .{}, .{ .alloc = a, .hits = @as(*[1]db_mod.types.SearchHit, @ptrCast(&bad_hit)), .total_hits = 1 }, capture.sink(expected.json.len)));
     try std.testing.expectEqual(@as(usize, 2), capture.starts);
-    capture.fail = false;
+    for ([_]anyerror{ error.Forbidden, error.Cancelled, error.DeadlineExceeded }) |cause| {
+        const starts = capture.starts;
+        const writes = capture.writes;
+        capture.failure = cause;
+        try std.testing.expectError(cause, encodeQueryResponsesWithDelivery(a, "docs", .{}, .{}, result, capture.sink(expected.json.len)));
+        try std.testing.expectEqual(starts + 1, capture.starts);
+        try std.testing.expectEqual(writes, capture.writes);
+    }
+    capture.failure = null;
     capture.bytes.clearRetainingCapacity();
     var consuming = capture.sink(expected.json.len);
     consuming.consume_columns = true;
