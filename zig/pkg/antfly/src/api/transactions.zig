@@ -1950,11 +1950,10 @@ pub const DurableSessionStore = struct {
                             txn.abort();
                             return err;
                         };
-                    } else |_| {}
-                    _ = finishSessionWrite(&txn, result, options.creating and session.graph_receipt) catch |err| {
-                        if (guarded and retrySessionCompare(err, attempt)) continue;
-                        return err;
-                    };
+                    } else |err| {
+                        if (retryRejectedSessionEdit(&txn, guarded, attempt, err)) continue;
+                    }
+                    _ = try finishSessionWriteAttempt(&txn, result, options.creating and session.graph_receipt, if (guarded) attempt else null) orelse continue;
                     break;
                 }
             },
@@ -2108,12 +2107,9 @@ pub const DurableSessionStore = struct {
                         txn.abort();
                         return err;
                     };
-                    const changed = finishSessionWrite(&txn, result, session.graph_receipt and expected == null) catch |err| {
-                        // Only a staged write can have failed its commit compare.
-                        // Never retry an ownership error from building the change set.
-                        if (opening and (result catch false) and retrySessionCompare(err, attempt)) continue;
-                        return err;
-                    };
+                    // Only a staged write can have failed its commit compare.
+                    // Never retry an ownership error from building the change set.
+                    const changed = try finishSessionWriteAttempt(&txn, result, session.graph_receipt and expected == null, if (opening) attempt else null) orelse continue;
                     if (changed) self.publishVolatileSession(session);
                     break :blk changed;
                 }
@@ -2154,6 +2150,13 @@ pub const DurableSessionStore = struct {
     // Capacity bootstrap is the only write a rejected BEGIN can publish.
     // Both create paths check membership before staging session or lease data.
     fn finishSessionWrite(txn: anytype, result: anyerror!bool, graph_admission: bool) !bool {
+        return (try finishSessionWriteAttempt(txn, result, graph_admission, null)).?;
+    }
+
+    // Null consumes a refused writer. The caller must rebuild its comparison
+    // with the original identity, expected version and lease. Classify the
+    // refusal before translating proposal errors to public storage errors.
+    fn finishSessionWriteAttempt(txn: anytype, result: anyerror!bool, graph_admission: bool, guarded_attempt: ?usize) !?bool {
         const changed = result catch |err| {
             if (err == error.SessionCountInitializedAtLimit) {
                 errdefer txn.abort();
@@ -2164,6 +2167,12 @@ pub const DurableSessionStore = struct {
         if (changed) {
             errdefer txn.abort();
             txn.commit() catch |err| {
+                if (guarded_attempt) |attempt| {
+                    if (retrySessionCompare(err, attempt)) {
+                        txn.abort();
+                        return null;
+                    }
+                }
                 // The replicated store bounds its encoded change set before
                 // proposing it. Other commit failures can lose the reply.
                 if (err == error.SessionWriteNotLeaderBeforeProposal) return error.NotLeader;
@@ -2282,10 +2291,14 @@ pub const DurableSessionStore = struct {
     }
 
     fn loadForRouting(self: *DurableSessionStore, id: db_mod.types.TxnId, context: RoutingContext) !?Session {
+        return self.loadIntoControlled(self.alloc, id, context);
+    }
+
+    pub fn loadIntoControlled(self: *DurableSessionStore, alloc: std.mem.Allocator, id: db_mod.types.TxnId, context: RoutingContext) !?Session {
         try context.ensureActive();
         return switch (self.backend) {
-            .docstore => self.load(id),
-            .runtime => |store| self.loadRemoteSession(store, self.alloc, id, null, context),
+            .docstore => self.loadInto(alloc, id),
+            .runtime => |store| self.loadRemoteSession(store, alloc, id, null, context),
         };
     }
 

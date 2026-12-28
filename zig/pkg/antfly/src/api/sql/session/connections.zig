@@ -1216,11 +1216,14 @@ test "HTTP connection recovers BEGIN count contention without replaying lost rep
         physical: *local.storage_backend_erased.Store,
         competitor: ?*local.storage_backend_erased.Store = null,
         reject_next: usize = 0,
+        refuse_next: ?anyerror = null,
         rejected: usize = 0,
         proposals: usize = 0,
         lose_reply: bool = false,
-        fn read(ptr: *anyopaque, _: std.mem.Allocator) !local.storage_backend_erased.ReadTxn {
+        read_deadline: ?u64 = null,
+        fn read(ptr: *anyopaque, _: std.mem.Allocator, context: local.api_operation.RequestContext) !local.storage_backend_erased.ReadTxn {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.read_deadline = context.deadline_ns;
             return self.physical.beginRead();
         }
         fn term(_: *anyopaque, _: local.api_operation.RequestContext) !?u64 {
@@ -1229,6 +1232,10 @@ test "HTTP connection recovers BEGIN count contention without replaying lost rep
         fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, _: local.api_operation.RequestContext) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.proposals += 1;
+            if (self.refuse_next) |err| {
+                self.refuse_next = null;
+                return err;
+            }
             if (self.reject_next > 0) {
                 self.reject_next -= 1;
                 return false;
@@ -1260,7 +1267,7 @@ test "HTTP connection recovers BEGIN count contention without replaying lost rep
     defer physical.deinit();
     var host: Host = .{ .physical = &physical };
     var replicated: @import("../../../metadata/transaction_session_store.zig").Store = .{
-        .host = .{ .ptr = &host, .read = Host.read, .term = Host.term, .propose = Host.propose },
+        .host = .{ .ptr = &host, .controlled_read = Host.read, .term = Host.term, .propose = Host.propose },
         .group = 7,
     };
     var logical = replicated.runtime(a);
@@ -1278,8 +1285,24 @@ test "HTTP connection recovers BEGIN count contention without replaying lost rep
     var remote = peer.runtime(a);
     defer remote.deinit();
     host.competitor = &remote;
+    // The first proposal cannot start, the next loses a comparison with
+    // the competitor. Both refusals must preserve the original BEGIN ID.
+    host.refuse_next = error.QuorumUnavailable;
     _ = try registry.beginForPrincipalWithSettingsAndId(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7, "alice", &.{}, id, txn_id);
     try std.testing.expectEqual(@as(usize, 1), host.rejected);
+    {
+        // Completion re-reads the durable decision through the same routing
+        // boundary. Retain its absolute deadline across the remote lookup.
+        store.routing_access = .{ .ptr = &replicated, .vtable = &.{ .read = @TypeOf(replicated).readControlled, .write = @TypeOf(replicated).writeControlled } };
+        defer store.routing_access = null;
+        const deadline = std.math.maxInt(u64);
+        var observed = (try store.loadIntoControlled(a, txn_id, .{ .deadline_ns = deadline })).?;
+        defer observed.deinit(a);
+        try std.testing.expectEqual(txn_id, observed.txn_id);
+        try std.testing.expectEqual(@as(?u64, deadline), host.read_deadline);
+        try std.testing.expectError(error.DeadlineExceeded, store.loadIntoControlled(a, txn_id, .{ .deadline_ns = 0 }));
+        try std.testing.expectEqual(@as(?u64, deadline), host.read_deadline);
+    }
     const before = host.proposals;
     host.lose_reply = true;
     try std.testing.expectError(error.SessionWriteOutcomeUnknown, mutate(&store, .{ .bind = .{ .id = id, .txn_id = txn_id } }, "alice", 7, 3));
@@ -1292,9 +1315,10 @@ test "HTTP connection recovers BEGIN count contention without replaying lost rep
     host.lose_reply = false;
     const guard = try registry.mutation(a, txn_id, 7);
     const staged = host.proposals;
+    host.refuse_next = error.NotLeader;
     host.reject_next = 1;
     _ = (try registry.stageValidated(a, guard, &.{ .tables = &.{} }, null)).?;
-    try std.testing.expectEqual(staged + 2, host.proposals);
+    try std.testing.expectEqual(staged + 3, host.proposals);
 
     // A rejected compare is definitive. A lost reply from that same
     // persistence path may have published the edit and must stop immediately.
