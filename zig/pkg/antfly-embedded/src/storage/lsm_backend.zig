@@ -17556,9 +17556,13 @@ fn implementationTests() type {
                     // refusal before commitTracked leaves this exact overlay live.
                     backend.enterOrdinaryCommit();
                     defer backend.leaveOrdinaryCommit();
+                    try std.testing.expect(intent.deferred_credit == null);
                     for (0..2) |_| {
                         try std.testing.expectError(error.WriterLocked, intent.commit());
                         try std.testing.expect(!progress.maybe_applied);
+                        const expected = try backend.prepareManifestCredit(&intent.mutable, &intent.bulk_appends);
+                        try std.testing.expect(expected > 0);
+                        try std.testing.expectEqual(@as(?u64, expected), intent.deferred_credit);
                         try std.testing.expectEqual(attempts, backend.write_publication_attempts);
                         try std.testing.expectEqual(bytes, backend.write_stats.wal_append_bytes);
                         try std.testing.expectEqualStrings("prepared", try intent.get("doc"));
@@ -17579,6 +17583,26 @@ fn implementationTests() type {
                 try std.testing.expectEqual(0, backend.active_readers);
                 try std.testing.expect(backend.tryReserveMetadata());
                 backend.releaseMetadata();
+
+                // A refused batch remains mutable. Cached credit for its
+                // original overlay cannot cover a subsequent edit.
+                var changed = try runtime_mod.BoundWriteTxn(Backend).openWithOptions(&backend, ns, .{ .try_write_gate = true, .write_domain = .primary, .worker_publication = worker });
+                defer changed.abort();
+                try changed.put("first", "original");
+                {
+                    backend.enterOrdinaryCommit();
+                    defer backend.leaveOrdinaryCommit();
+                    try std.testing.expectError(error.WriterLocked, changed.commit());
+                    const original_credit = changed.deferred_credit orelse return error.TestExpectedEqual;
+                    try changed.put("second", "additional value");
+                    try std.testing.expect(changed.deferred_credit == null);
+                    try std.testing.expectError(error.WriterLocked, changed.commit());
+                    const edited_credit = try backend.prepareManifestCredit(&changed.mutable, &changed.bulk_appends);
+                    try std.testing.expectEqual(@as(?u64, edited_credit), changed.deferred_credit);
+                    try std.testing.expect(edited_credit > original_credit);
+                }
+                try changed.commit();
+                try std.testing.expectEqualStrings("additional value", try backend.getMergedWithMutable(&backend.mutable, ns, "second"));
             }
         }
 

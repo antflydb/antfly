@@ -5029,6 +5029,15 @@ pub fn BoundProbeCursor(comptime BackendType: type) type {
     };
 }
 
+// Cost depends only on the transaction's overlay and immutable options.
+// Walk the keys before taking a late publication lease. The writer still
+// admits this credit against current manifest debt under the backend lock.
+fn estimateCommitCredit(batch: anytype) !u64 {
+    if (comptime !@hasDecl(@TypeOf(batch.backend.*), "prepareManifestCredit")) return 0;
+    @import("../db/write_stall_trace.zig").sourcePhase("lsm_manifest_estimate");
+    return batch.backend.prepareManifestCredit(&batch.mutable, &batch.bulk_appends);
+}
+
 pub fn BoundWriteTxn(comptime BackendType: type) type {
     const LocalCursor = MergeCursor(BackendType, State);
     return struct {
@@ -5049,6 +5058,9 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
         cursor_levels: []RunLevel = &.{},
         held_values: PointResultValues = .empty,
         batch_options: backend_types.BatchOptions = .{},
+        // Valid only after a late reservation refusal, until the next
+        // mutation. This is a size bound, never a retained admission.
+        deferred_credit: ?u64 = null,
         cursor_reader_retained: bool = false,
         closed: bool = false,
 
@@ -5110,6 +5122,14 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
         /// failures as unknown rather than "not applied".
         pub fn commit(self: *@This()) !void {
             if (self.closed) return error.TransactionClosed;
+            const trace = @import("../db/write_stall_trace.zig");
+            const previous = trace.currentBatch();
+            if (trace.enabled() and previous == null and self.batch_options.write_domain == .projection)
+                _ = trace.enter(platform_time.monotonicNs());
+            defer _ = trace.enter(previous);
+            defer trace.sourcePhase("lsm_commit_end");
+            const wire_credit = self.deferred_credit orelse try estimateCommitCredit(self);
+            trace.sourcePhase("lsm_publication_admission");
             const primary = self.batch_options.write_domain == .primary;
             const early = self.batch_options.reservesAtOpen();
             if (primary and !early) {
@@ -5119,10 +5139,12 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 else
                     self.backend.tryReserveMetadata();
                 if (!reserved) {
-                    @import("../db/write_stall_trace.zig").deferred("lsm_late_publication", @intFromPtr(self.backend), 0);
+                    self.deferred_credit = wire_credit;
+                    trace.deferred("lsm_late_publication", @intFromPtr(self.backend), 0);
                     return error.WriterLocked;
                 }
             }
+            self.deferred_credit = null;
             if (@hasDecl(BackendType, "enterOrdinaryCommit") and !primary) self.backend.enterOrdinaryCommit();
             defer if (@hasDecl(BackendType, "leaveOrdinaryCommit")) {
                 // An early lease belongs to the batch until commit or abort.
@@ -5130,7 +5152,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 if (!primary) self.backend.leaveOrdinaryCommit() else if (!early or self.closed) self.backend.releaseMetadata();
             };
             var maybe_applied = false;
-            self.commitTracked(&maybe_applied) catch |err| {
+            self.commitTracked(wire_credit, &maybe_applied) catch |err| {
                 if (maybe_applied) {
                     if (backend_types.commit_progress) |progress| progress.maybe_applied = true;
                     noteFailedAppliedCommit(self.backend);
@@ -5139,20 +5161,12 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
             };
         }
 
-        fn commitTracked(self: *@This(), maybe_applied: *bool) !void {
-            if (self.closed) return error.TransactionClosed;
+        fn commitTracked(self: *@This(), wire_credit: u64, maybe_applied: *bool) !void {
             defer if (self.closed) {
                 self.bulk_index.deinit(self.allocator);
                 self.prefix_index.deinit(self.allocator);
             };
             const trace = @import("../db/write_stall_trace.zig");
-            const previous = trace.currentBatch();
-            if (trace.enabled() and previous == null and self.batch_options.write_domain == .projection)
-                _ = trace.enter(platform_time.monotonicNs());
-            defer _ = trace.enter(previous);
-            defer trace.sourcePhase("lsm_commit_end");
-            trace.sourcePhase("lsm_manifest_estimate");
-            const wire_credit = if (comptime @hasDecl(BackendType, "prepareManifestCredit")) try self.backend.prepareManifestCredit(&self.mutable, &self.bulk_appends) else 0;
             trace.sourcePhase("lsm_commit_lock");
             const locked = lockBackend(BackendType, self.backend);
             defer unlockBackend(BackendType, self.backend, locked);
@@ -5258,6 +5272,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
 
         fn drainBulkAppendsToMutable(self: *@This()) !void {
             if (self.bulk_appends.entryCount() == 0) return;
+            self.deferred_credit = null;
             try state_mod.applyStateMoveToMutable(&self.mutable, self.allocator, &self.bulk_appends);
             self.bulk_index.clear();
         }
@@ -5509,6 +5524,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
 
         pub fn put(self: *@This(), key: []const u8, value: []const u8) !void {
             if (self.closed) return error.TransactionClosed;
+            self.deferred_credit = null;
             try self.drainBulkAppendsToMutable();
             try self.mutable.upsert(self.allocator, self.namespace, key, value, false);
             self.invalidateCursorSnapshot();
@@ -5517,6 +5533,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
 
         pub fn appendPut(self: *@This(), key: []const u8, value: []const u8) !void {
             if (self.closed) return error.TransactionClosed;
+            self.deferred_credit = null;
             if (self.batch_options.mode == .bulk_ingest and self.mutable.entryCount() == 0) {
                 try self.bulk_index.append(self.allocator, &self.bulk_appends, self.namespace, key, value);
                 self.invalidateCursorSnapshot();
@@ -5530,6 +5547,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
 
         pub fn delete(self: *@This(), key: []const u8) !void {
             if (self.closed) return error.TransactionClosed;
+            self.deferred_credit = null;
             try self.drainBulkAppendsToMutable();
             try self.mutable.upsert(self.allocator, self.namespace, key, "", true);
             self.invalidateCursorSnapshot();
@@ -9666,10 +9684,13 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
         /// write is already durable or visible; public callers classify such
         /// failures as unknown rather than "not applied".
         pub fn commit(self: *@This()) !void {
+            if (self.closed) return error.TransactionClosed;
+            const wire_credit = try estimateCommitCredit(self);
+            @import("../db/write_stall_trace.zig").sourcePhase("lsm_publication_admission");
             if (@hasDecl(BackendType, "enterOrdinaryCommit")) self.backend.enterOrdinaryCommit();
             defer if (@hasDecl(BackendType, "leaveOrdinaryCommit")) self.backend.leaveOrdinaryCommit();
             var maybe_applied = false;
-            self.commitTracked(&maybe_applied) catch |err| {
+            self.commitTracked(wire_credit, &maybe_applied) catch |err| {
                 if (maybe_applied) {
                     if (backend_types.commit_progress) |progress| progress.maybe_applied = true;
                     noteFailedAppliedCommit(self.backend);
@@ -9678,8 +9699,7 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
             };
         }
 
-        fn commitTracked(self: *@This(), maybe_applied: *bool) !void {
-            if (self.closed) return error.TransactionClosed;
+        fn commitTracked(self: *@This(), wire_credit: u64, maybe_applied: *bool) !void {
             defer if (self.closed) {
                 self.bulk_index.deinit(self.allocator);
                 self.prefix_index.deinit(self.allocator);
@@ -9687,8 +9707,6 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 self.probe_scratch.deinit(self.metadata_allocator);
             };
             const trace = @import("../db/write_stall_trace.zig");
-            trace.sourcePhase("lsm_manifest_estimate");
-            const wire_credit = if (comptime @hasDecl(BackendType, "prepareManifestCredit")) try self.backend.prepareManifestCredit(&self.mutable, &self.bulk_appends) else 0;
             trace.sourcePhase("lsm_commit_lock");
             const locked = lockBackend(BackendType, self.backend);
             defer unlockBackend(BackendType, self.backend, locked);
