@@ -72,7 +72,7 @@ class ZigValidationScopeTests(unittest.TestCase):
         builds = [
             shlex.split(line)
             for line in workflow.splitlines()
-            if "tools/run_bounded_zig_build.py -- build" in line
+            if "tools/run_bounded_zig_build.py -- build" in line or "zig build " in line
         ]
         native = next(
             args for args in builds if "lake-execution-abi-integration-test" in args
@@ -88,7 +88,10 @@ class ZigValidationScopeTests(unittest.TestCase):
         )
         self.assertIn("lake-execution-abi-integration-test", replay)
         self.assertIn("LAKE_S3_QUALIFIED source=s3", fixture)
-        for args in (native, replay, archives):
+        self.assertTrue(
+            any("storage-fd-admission-link-test" in args for args in builds)
+        )
+        for args in [*builds, replay]:
             self.assertEqual(
                 [arg for arg in args if arg.startswith("-Dstrip=")], ["-Dstrip=true"]
             )
