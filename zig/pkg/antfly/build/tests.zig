@@ -1360,6 +1360,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     ordinary_catalog_step.dependOn(&ordinary_catalog_run.step);
     const sql_index_ddl_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = api_http_runtime_test_mod, .filters = &.{ "SQL catalog", "SQL index DDL", "SQL policy DDL", "SQL pgwire", "SQL rewrite response", "httpx SQL original nullability relaxation" } });
     const sql_command_producer_tests = b.addTest(.{
+        .name = "sql-command-producer-tests",
         .root_module = api_http_runtime_test_mod,
         .filters = &.{ "SQL command producer native", "SQL relation lifetime source outbox owns TEMP through discard generation failure and retired cleanup", "SQL execution lease borrowing", "HTTP connection", "HTTP sequence sessions", "SQL connection admission", "durable SQL session rejects duplicate savepoint ids", "durable SQL connection execution projection", "distributed txn session preserves numeric tokens" },
         .max_rss = @as(usize, if (target.result.os.tag == .macos) 28 else 7) * 1024 * 1024 * 1024,
@@ -1383,6 +1384,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "SQL command producer native outbox aborts every staged write before WAL publication",
         "SQL command producer native providers must prove transaction-wide shared writer serialization",
         "SQL command producer native idle renewal during observation preserves one execution permit",
+        "SQL command producer native finishing renewal during observation preserves one successor permit",
         "SQL command producer native idle facade handoff stages one command and cannot adopt ready or executing SQL",
         "SQL command producer native restarted process adopts a durable connection with its open transaction",
         "SQL command producer native orphaned connections retire through native fences without evaluating SQL",
