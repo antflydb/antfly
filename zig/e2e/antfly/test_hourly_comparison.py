@@ -2413,6 +2413,7 @@ def client_latencies(latency):
     def attempts(successes, failures):
         return dict(**summary(successes + failures), failures=failures.total())
 
+    materialized = normal.total() - fallback - other
     normal_failed = latency.get("normal/failed", Counter())
     forced_failed = latency.get("forced/failed", Counter())
     return dict(
@@ -2423,6 +2424,10 @@ def client_latencies(latency):
         ),
         normal=dict(
             **summary(normal),
+            materialized_count=materialized,
+            materialized_fraction=materialized / normal.total()
+            if normal and not other
+            else None,
             fallback_count=fallback,
             other_count=other,
             fallback_fraction=fallback / normal.total()
@@ -2619,6 +2624,8 @@ def test_client_latencies_include_all_scan_labels_and_keep_failures_separate():
         p50_ms=10,
         p95_ms=10,
         p99_ms=260,
+        materialized_count=98,
+        materialized_fraction=0.98,
         fallback_count=2,
         other_count=0,
         fallback_fraction=0.02,
@@ -2632,6 +2639,8 @@ def test_client_latencies_include_all_scan_labels_and_keep_failures_separate():
     unknown = client_latencies({"normal/unreported": Counter({20_000: 1})})
     assert unknown["normal"]["other_count"] == 1
     assert unknown["normal"]["fallback_fraction"] is None
+    assert unknown["normal"]["materialized_fraction"] is None
+    assert client_latencies({})["normal"]["materialized_fraction"] is None
     assert unknown["forced"] == dict(count=0, p50_ms=None, p95_ms=None, p99_ms=None)
 
 
@@ -2720,7 +2729,9 @@ class NativePhases:
             client = "forced" if forced else "normal"
             limit = CLIENT_TARGET_MS[client] * 1_000_000
             if elapsed_ns >= limit:
-                self._record_miss(client, limit, row if complete else None)
+                self._record_miss(
+                    client, limit, row if complete else None, elapsed_ns, delivery_ns
+                )
         if not complete:
             return
         # Count each request once. A retry may include alignment, so
@@ -2740,7 +2751,7 @@ class NativePhases:
         # The pre-execution clock overlaps admission. Worker clocks overlap
         # each other. Never subtract those or subtract latency quantiles.
         measured = elapsed + row["execution_ns"]
-        if delivery_ns is not None and measured <= delivery_ns <= elapsed_ns:
+        if type(delivery_ns) is int and measured <= delivery_ns <= elapsed_ns:
             row["delivery_outside_phases_ns"] = delivery_ns - measured
         duration = duration_bin_us(elapsed)
         self.admission_paths[path][duration] += 1
@@ -2832,10 +2843,27 @@ class NativePhases:
             self.slowest = dict(row, client_ns=elapsed_ns)
         return elapsed
 
-    def _record_miss(self, client, limit, row):
+    def _record_miss(self, client, limit, row, client_ns, delivery_ns):
         """Pair each client miss with the phases on that request."""
         missed = self.client_misses[client]
         missed["requests"] += 1
+        # Both server phases must fit before delivery (or the client clock
+        # when delivery was not measured). The residual includes transport
+        # and validation. It cannot be inferred by subtracting percentiles.
+        bound = client_ns if delivery_ns is None else delivery_ns
+        paired = (
+            row is not None
+            and type(client_ns) is int
+            and type(bound) is int
+            and row["admission_elapsed_ns"] + row["execution_ns"] <= bound <= client_ns
+        )
+        missed["client_pair_unknown"] += int(not paired)
+        if paired:
+            admission = row["admission_elapsed_ns"]
+            missed["admission_at_least_half_client"] += int(2 * admission >= client_ns)
+            missed["outside_admission_at_least_target"] += int(
+                client_ns - admission >= limit
+            )
         if row is None:
             missed["incomplete"] += 1
             return
@@ -2907,6 +2935,11 @@ class NativePhases:
             "slowest_admission": self.slowest_admission,
             "admission_counts": dict(self.admission_counts),
             "temporal_coverage": dict(self.coverage),
+            "temporal_profiles": {
+                "samples": self.coverage["responses"],
+                "missing": self.samples - self.coverage["responses"],
+                "complete": 0 < self.samples == self.coverage["responses"],
+            },
             "slow_admission": dict(self.slow_admission),
             "client_misses": {k: dict(v) for k, v in self.client_misses.items()},
             "admission_paths": paths(self.admission_paths),
@@ -3045,6 +3078,9 @@ def test_client_misses_pair_each_request_with_its_own_complete_clocks():
             neither=1,
             admission_measured=3,
             admission_at_least_20ms=3,
+            client_pair_unknown=0,
+            admission_at_least_half_client=2,
+            outside_admission_at_least_target=1,
             admission_only=1,
             both=1,
             cpu_measured=2,
@@ -3055,11 +3091,74 @@ def test_client_misses_pair_each_request_with_its_own_complete_clocks():
             incomplete=1,
             admission_measured=2,
             admission_at_least_20ms=0,
+            client_pair_unknown=1,
+            admission_at_least_half_client=0,
+            outside_admission_at_least_target=2,
             execution_only=2,
             cpu_measured=1,
             tail_cpu_over_budget=1,
         ),
     }
+
+
+def test_client_attribution_ignores_missing_and_contradictory_pairs():
+    ms = 1_000_000
+    phases = NativePhases()
+    for admission, execution, delivery in (
+        (50 * ms, 50 * ms, 100 * ms),  # Both comparisons include equality.
+        (49 * ms, 10 * ms, 90 * ms),
+        (80 * ms, 10 * ms, 89 * ms),
+        (10 * ms, 91 * ms, None),
+        (50 * ms, 10 * ms, 101 * ms),
+        (50 * ms, 10 * ms, "unknown"),
+        (True, 10 * ms, 70 * ms),
+        (50 * ms, None, 70 * ms),
+    ):
+        stats = dict(
+            shards=2,
+            worker_calls=2,
+            execution_ns=execution,
+            admission=dict(elapsed_ns=admission),
+        )
+        phases.observe(
+            {"profile": {"execution_stats": stats}},
+            100 * ms,
+            2,
+            forced=False,
+            delivery_ns=delivery,
+        )
+    misses = phases.report()["client_misses"]["normal"]
+    assert misses["requests"] == 8 and misses["client_pair_unknown"] == 6
+    assert misses["admission_at_least_half_client"] == 1
+    assert misses["outside_admission_at_least_target"] == 2
+
+
+def test_temporal_profile_coverage_keeps_unreported_samples_on_merge():
+    phases = NativePhases()
+    absent = NativePhases()
+    assert not absent.report()["temporal_profiles"]["complete"]
+    absent.observe({}, 100, 2)
+    stats = dict(
+        temporal=dict(
+            materialized_shards=1,
+            exact_shards=1,
+            pending_shards=0,
+            pending_keys=0,
+            pending_cells=0,
+        )
+    )
+    profile = dict(
+        aggregation_execution="scan_stale_temporal_index", execution_stats=stats
+    )
+    phases.observe({"profile": profile}, 100, 2)
+    assert phases.report()["temporal_profiles"] == dict(
+        samples=1, missing=0, complete=True
+    )
+    phases.merge(absent)
+    report = phases.report()
+    assert report["temporal_profiles"] == dict(samples=1, missing=1, complete=False)
+    assert report["temporal_coverage"]["pending_shards"] == 0
+    assert report["milliseconds"] == {}
 
 
 def test_client_misses_pair_admission_target_and_route_shares_by_intent():
