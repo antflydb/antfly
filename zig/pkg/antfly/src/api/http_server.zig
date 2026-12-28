@@ -2046,6 +2046,7 @@ pub const ApiHttpServerConfig = struct {
     join_job_lease_ttl_ms: ?u64 = null,
     join_job_retention_ms: ?u64 = null,
     artifact_reprocess_job_store_path: ?[]const u8 = null,
+    artifact_reprocess_job_directory: ?artifact_reprocess_jobs.NodeDirectory = null,
     artifact_reprocess_job_retention_ms: ?u64 = null,
     /// Durable research-agent jobs: an engine-owned store (standalone), else
     /// a docstore at this path, else `<session_store_path>.research_jobs`.
@@ -3409,6 +3410,11 @@ pub const ApiHttpServer = struct {
                 .join_job_retention_ms = cfg.join_job_retention_ms,
             }),
             .artifact_reprocess_job_store = artifact_reprocess_jobs.Store.init(owner_alloc, .{
+                .issuer_seed = if (cfg.deployment_mode == .distributed) blk: {
+                    var seed: u64 = undefined;
+                    api_io.random(std.mem.asBytes(&seed));
+                    break :blk @as(u52, @truncate(seed));
+                } else null,
                 .artifact_reprocess_job_store_path = cfg.artifact_reprocess_job_store_path,
                 .artifact_reprocess_job_retention_ms = cfg.artifact_reprocess_job_retention_ms,
             }),
@@ -4010,6 +4016,15 @@ pub const ApiHttpServer = struct {
             opened.* = try repair_jobs.OpenedStore.open(alloc, job_path);
             errdefer opened.deinit();
             try server.repair_job_store.attachOpenedStore(opened);
+        }
+        if (server.artifact_reprocess_job_store.docstore == null) {
+            if (server.repair_job_store.opened_store) |owner| {
+                // Disjoint prefixes in the same standalone / Lite database.
+                // The artifact store is deinitialized before the repair owner.
+                try server.artifact_reprocess_job_store.attachBorrowedStore(owner.docstore);
+            } else if (cfg.artifact_reprocess_job_directory) |dir| {
+                try server.artifact_reprocess_job_store.configureNodeDirectory(dir);
+            }
         }
         if (cfg.restore_job_store) |store| {
             try server.restore_job_store.attachRuntime(store);
@@ -23443,7 +23458,10 @@ pub const ApiHttpServer = struct {
             return metadataAccessFailure(err);
         }) orelse return error.NotFound;
         defer metadata_table_manager.freeTable(alloc, table_before);
-        const request_json = table_contract.parseArtifactEnrichmentRequest(alloc, artifact_name, body) catch |err| {
+        const request_json = if (request.model_catalog_guard) |guard| blk: {
+            if (!std.meta.eql(guard, artifact_reprocess_jobs.ModelChange.guard(table_before))) return error.Conflict;
+            break :blk alloc.dupe(u8, body) catch return error.InternalFailure;
+        } else table_contract.parseArtifactEnrichmentRequest(alloc, artifact_name, body) catch |err| {
             std.log.warn("artifact enrichment validation failed stage=request table={s} artifact={s} err={s} request_id={s}", .{ table_name, artifact_name, @errorName(err), request.request_id });
             return switch (err) {
                 error.UseNestedEmbeddingRetrieval => error.UseNestedEmbeddingRetrieval,
@@ -23571,7 +23589,7 @@ pub const ApiHttpServer = struct {
         indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, expected_indexes_json) catch |err| {
             std.log.warn("artifact enrichment validation failed stage=validate_table_artifacts table={s} artifact={s} err={s} request_id={s}", .{ table_name, artifact_name, @errorName(err), request.request_id });
             switch (err) {
-                error.InvalidEnrichmentConfig, error.ConflictingEnrichmentConfig, error.InvalidDocumentExtractionConfig, error.DocumentExtractionModelRequired => return error.InvalidEnrichmentRequest,
+                error.InvalidEnrichmentConfig, error.InvalidEnrichmentExecutionConfig, error.ConflictingEnrichmentConfig, error.InvalidDocumentExtractionConfig, error.DocumentExtractionModelRequired => return error.InvalidEnrichmentRequest,
                 else => return error.InternalFailure,
             }
         };
@@ -23624,6 +23642,7 @@ pub const ApiHttpServer = struct {
                 },
             };
         }
+        if (admitted.replaces_existing) try self.refreshArtifactPublishers(table_name, table_before.table_id, request);
     }
 
     fn executePublicDeleteArtifactEnrichment(
@@ -23682,6 +23701,37 @@ pub const ApiHttpServer = struct {
                 },
             };
         }
+        try self.refreshArtifactPublishers(table_name, table_before.table_id, request);
+    }
+
+    fn documentArtifactReadError(err: anyerror, table: []const u8, key: []const u8, name: ?[]const u8) public_table_http.TableApi.ExecuteDocumentArtifactManifestsError {
+        return switch (err) {
+            error.DocIdentityNamespaceMismatch => error.DocIdentityUnavailable,
+            error.HAReadRequiresPrimary => error.ReadRequiresPrimary,
+            error.HAReadWaitForApply,
+            error.HAReadWaitForMetadata,
+            error.StorageDescriptorPressure,
+            error.ProcessFdQuotaExceeded,
+            error.SystemFdQuotaExceeded,
+            error.PersistentDescriptorAdmissionExhausted,
+            => error.ReadUnavailable,
+            error.StorageKernelOwnerStaleDescriptor,
+            error.StorageBusy,
+            error.StorageOwnerAdmissionPending,
+            error.WriterLocked,
+            error.CatalogRoutingSnapshotTimeout,
+            error.Timeout,
+            => error.StorageReadTemporarilyUnavailable,
+            error.Canceled, error.Cancelled => error.Canceled,
+            error.DeadlineExceeded => error.DeadlineExceeded,
+            error.NotFound, error.TableNotFound, error.InvalidArgument => error.NotFound,
+            else => {
+                if (@import("read_operational_errors.zig").normalizeDistributedQueryOperationalError(err) == error.DistributedQueryUnavailable)
+                    return error.StorageReadTemporarilyUnavailable;
+                std.log.err("public document artifact manifest lookup failed table={s} key_bytes={d} artifact={s} err={}", .{ table, key.len, name orelse "(list)", err });
+                return error.InternalFailure;
+            },
+        };
     }
 
     fn executePublicDocumentArtifactManifest(
@@ -23695,23 +23745,9 @@ pub const ApiHttpServer = struct {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         try ensureTableOperationActive(request);
         const source = self.table_reads orelse return error.NotFound;
-        return (source.documentArtifactManifest(alloc, table_name, doc_key, artifact_name, .read_index) catch |err| switch (err) {
-            error.DocIdentityNamespaceMismatch => return error.DocIdentityUnavailable,
-            error.HAReadRequiresPrimary => return error.ReadRequiresPrimary,
-            error.HAReadWaitForApply,
-            error.HAReadWaitForMetadata,
-            error.StorageDescriptorPressure,
-            error.ProcessFdQuotaExceeded,
-            error.SystemFdQuotaExceeded,
-            error.PersistentDescriptorAdmissionExhausted,
-            => return error.ReadUnavailable,
-            error.StorageReadTemporarilyUnavailable, error.StorageKernelOwnerStaleDescriptor => return error.StorageReadTemporarilyUnavailable,
-            error.ResourceBudgetExceeded => return error.ResourceBudgetExceeded,
-            error.InvalidArgument => return error.NotFound,
-            else => {
-                std.log.err("public document artifact manifest lookup failed table={s} doc={s} artifact={s} err={}", .{ table_name, doc_key, artifact_name, err });
-                return error.InternalFailure;
-            },
+        return (source.documentArtifactManifest(alloc, table_name, doc_key, artifact_name, .read_index) catch |err| {
+            if (err == error.ResourceBudgetExceeded) return error.ResourceBudgetExceeded;
+            return documentArtifactReadError(err, table_name, doc_key, artifact_name);
         }) orelse error.NotFound;
     }
 
@@ -23725,23 +23761,8 @@ pub const ApiHttpServer = struct {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         try ensureTableOperationActive(request);
         const source = self.table_reads orelse return error.NotFound;
-        return (source.documentArtifactManifests(alloc, table_name, doc_key, .read_index) catch |err| switch (err) {
-            error.DocIdentityNamespaceMismatch => return error.DocIdentityUnavailable,
-            error.HAReadRequiresPrimary => return error.ReadRequiresPrimary,
-            error.HAReadWaitForApply,
-            error.HAReadWaitForMetadata,
-            error.StorageDescriptorPressure,
-            error.ProcessFdQuotaExceeded,
-            error.SystemFdQuotaExceeded,
-            error.PersistentDescriptorAdmissionExhausted,
-            => return error.ReadUnavailable,
-            error.StorageReadTemporarilyUnavailable, error.StorageKernelOwnerStaleDescriptor => return error.StorageReadTemporarilyUnavailable,
-            error.InvalidArgument => return error.NotFound,
-            else => {
-                std.log.err("public document artifact manifest list failed table={s} doc={s} err={}", .{ table_name, doc_key, err });
-                return error.InternalFailure;
-            },
-        }) orelse error.NotFound;
+        return (source.documentArtifactManifests(alloc, table_name, doc_key, .read_index) catch |err|
+            return documentArtifactReadError(err, table_name, doc_key, null)) orelse error.NotFound;
     }
 
     fn executePublicReprocessDocumentArtifact(
@@ -30855,6 +30876,60 @@ pub const ApiHttpServer = struct {
         return try self.repair_job_store.recordPass(self.alloc, running_state, result);
     }
 
+    /// Returning success must fence already-running publishers even when
+    /// the structural queue has not reached this catalog revision yet.
+    fn refreshArtifactPublishers(self: *ApiHttpServer, table: []const u8, table_id: u64, request: api_operation.RequestContext) error{ArtifactProjectionPending}!void {
+        if (!self.cfg.deployment_mode.isStandalone()) return;
+        const source = self.table_writes orelse return;
+        source.refreshArtifactPublishers(self.alloc, table, table_id, request) catch |err| {
+            std.log.warn("artifact publisher projection pending table={s} err={s}", .{ table, @errorName(err) });
+            return error.ArtifactProjectionPending;
+        };
+    }
+
+    pub fn handleModelReplacement(self: *ApiHttpServer, table_name: []const u8, artifact_name: []const u8, body: []const u8, request: api_operation.RequestContext) !public_table_http.OwnedResponse {
+        const Change = artifact_reprocess_jobs.ModelChange;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const change = std.json.parseFromSliceLeaky(Change, a, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return publicOperationTextResponse(self.alloc, 400, "invalid model replacement"),
+        };
+        if (self.table_writes == null and change.reprocess.selection != .none) return publicOperationTextResponse(self.alloc, 405, "reprocessing unavailable");
+        const before = (self.loadOwnedTableRecord(self.alloc, table_name) catch |err| {
+            if (!isTransientMetadataObservationError(err)) return err;
+            var response = try publicOperationTextResponse(self.alloc, 503, "artifact catalog temporarily unavailable");
+            response.retry_after_seconds = 1;
+            return response;
+        }) orelse return publicOperationTextResponse(self.alloc, 404, "table not found");
+        defer metadata_table_manager.freeTable(self.alloc, before);
+        var seed: u64 = undefined;
+        self.inferenceIo().random(std.mem.asBytes(&seed));
+        const update = (change.prepare(a, before.indexes_json, artifact_name, @truncate(seed)) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.PrivacyManagedArtifact => return publicOperationJsonResponse(self.alloc, 409, "{\"error\":\"privacy-managed artifacts must be changed through the table Privacy API\"}"),
+            error.ProtectedArtifactGraph => return publicOperationJsonResponse(self.alloc, 409, "{\"error\":\"change the table Privacy policy before modifying its protected index or artifact graph\"}"),
+            error.ArtifactNotFound => return publicOperationTextResponse(self.alloc, 404, "artifact not found"),
+            error.ProviderMismatch => return publicOperationTextResponse(self.alloc, 400, "provider must match the installed connection"),
+            error.InvalidSelection => return publicOperationTextResponse(self.alloc, 400, "invalid reprocess selection, limit or reasons"),
+            else => return publicOperationTextResponse(self.alloc, 400, "expected a compatible artifact role, model and revision"),
+        }) orelse {
+            // A retry after a projection failure still has to cross the fence.
+            self.refreshArtifactPublishers(table_name, before.table_id, request) catch return public_table_http.artifactProjectionPendingResponse(self.alloc);
+            return publicOperationJsonResponse(self.alloc, 200, "{}");
+        };
+        var mutation = request;
+        mutation.model_catalog_guard = Change.guard(before);
+        var result = try public_table_http.handlePutArtifactEnrichment(self.alloc, table_name, artifact_name, update.admitted, self.tableApi(mutation));
+        if (result.status != 201) return result;
+        result.deinit(self.alloc);
+        const job = update.job orelse return publicOperationJsonResponse(self.alloc, 200, "{}");
+        const encoded = self.artifact_reprocess_job_store.startJob(self.alloc, table_name, artifact_name, job) catch return publicOperationTextResponse(self.alloc, 503, "model updated but reprocess job creation failed");
+        defer self.alloc.free(encoded);
+        return self.catalogJobResponse(artifact_reprocess_jobs.JobState, 202, encoded);
+    }
+
     pub fn handlePublicStartDocumentArtifactReprocessJob(self: *ApiHttpServer, table_name: []const u8, encoded_artifact_name: []const u8, body: []const u8) !public_table_http.OwnedResponse {
         if (self.table_writes == null) return try publicOperationTextResponse(self.alloc, 405, "method not allowed");
         const artifact_name = try decodeRequestPathParamAlloc(self.alloc, encoded_artifact_name);
@@ -30865,6 +30940,7 @@ pub const ApiHttpServer = struct {
         defer parsed.deinit();
 
         if (parsed.value.reasons.len != 0 and parsed.value.selection != .needs_review) return try publicOperationTextResponse(self.alloc, 400, "reasons require needs_review");
+        if (parsed.value.selection == .previous_model or parsed.value.model_binding != null) return publicOperationTextResponse(self.alloc, 400, "previous_model requires a model replacement");
         if (parsed.value.selection == .preview_review) return try publicOperationTextResponse(self.alloc, 400, "use dry_run on the bounded reprocess endpoint");
         const encoded = try self.artifact_reprocess_job_store.startJob(self.alloc, table_name, artifact_name, parsed.value);
         defer self.alloc.free(encoded);
@@ -30942,17 +31018,34 @@ pub const ApiHttpServer = struct {
             return try self.catalogJobResponse(artifact_reprocess_jobs.JobState, 200, encoded);
         }
 
+        // Read the coordinator's projection once per page, before taking
+        // the job lease. A transient metadata outage leaves it retryable.
+        const current = if (state.model_binding) |*binding| blk: {
+            const table = (self.loadOwnedTableRecord(self.alloc, table_name) catch |err| {
+                if (!isTransientMetadataObservationError(err)) return err;
+                var response = try publicOperationTextResponse(self.alloc, 503, "artifact catalog temporarily unavailable");
+                response.retry_after_seconds = 1;
+                return response;
+            }) orelse return publicOperationTextResponse(self.alloc, 404, "table not found");
+            defer metadata_table_manager.freeTable(self.alloc, table);
+            break :blk try artifact_reprocess_jobs.ModelChange.stillInstalled(self.alloc, table.indexes_json, artifact_name, binding);
+        } else true;
         const begin = try self.artifact_reprocess_job_store.beginAdvance(self.alloc, state);
-        defer self.alloc.free(begin.encoded);
+        defer begin.deinit(self.alloc);
         var parsed_running = std.json.parseFromSlice(artifact_reprocess_jobs.JobState, self.alloc, begin.encoded, .{ .ignore_unknown_fields = true }) catch {
             return try publicOperationTextResponse(self.alloc, 500, "invalid job state");
         };
         defer parsed_running.deinit();
         const running_state = parsed_running.value;
-        if (!begin.started) {
+        if (!begin.started()) {
             return try self.catalogJobResponse(artifact_reprocess_jobs.JobState, if (artifact_reprocess_jobs.isTerminalPhase(running_state.phase)) 200 else 202, begin.encoded);
         }
 
+        if (!current) {
+            const failed = try self.artifact_reprocess_job_store.markPhase(self.alloc, running_state, .failed, "model replacement superseded");
+            defer self.alloc.free(failed);
+            return publicOperationTextResponse(self.alloc, 400, "model replacement superseded");
+        }
         const source = self.table_writes orelse {
             const failed = try self.artifact_reprocess_job_store.markPhase(self.alloc, running_state, .failed, "method not allowed");
             defer self.alloc.free(failed);
@@ -30961,25 +31054,27 @@ pub const ApiHttpServer = struct {
 
         const shard_resumes = try self.alloc.alloc(db_mod.types.DocumentArtifactReprocessShardResume, running_state.shard_cursors.len);
         defer self.alloc.free(shard_resumes);
-        for (running_state.shard_cursors, shard_resumes) |cursor, *out_resume| {
-            out_resume.* = .{
-                .initial_bound = cursor.initial_bound,
-                .group_id = cursor.group_id,
-                .next_key = cursor.next_key,
-                .limit = cursor.limit,
-            };
-        }
+        for (running_state.shard_cursors, shard_resumes) |cursor, *out_resume|
+            out_resume.* = .fromCursor(cursor);
         const req = db_mod.types.DocumentArtifactTableReprocessRequest{
             .defer_unassigned = true,
             .resume_from_key = shard_resumes.len == 0 and running_state.next_key != null,
             .from_key = if (shard_resumes.len > 0) "" else (running_state.next_key orelse running_state.from_key),
             .to_key = running_state.to_key,
+            .model_binding = running_state.model_binding,
             .selection = running_state.selection,
             .reasons = running_state.reasons,
             .limit = running_state.limit,
             .shard_cursors = shard_resumes,
         };
         const result = source.reprocessDocumentArtifactRange(self.alloc, table_name, artifact_name, req) catch |err| switch (err) {
+            // No shard set was admitted. Per-shard refusals after routing
+            // already carry a resumable cursor in the successful page.
+            error.ArtifactPublicationPending => {
+                const queued = try self.artifact_reprocess_job_store.markPhase(self.alloc, running_state, .queued, null);
+                defer self.alloc.free(queued);
+                return try self.catalogJobResponse(artifact_reprocess_jobs.JobState, 202, queued);
+            },
             error.DocIdentityNamespaceMismatch => {
                 const failed = try self.artifact_reprocess_job_store.markPhase(self.alloc, running_state, .failed, @errorName(err));
                 defer self.alloc.free(failed);
@@ -32457,6 +32552,12 @@ pub const ApiHttpServer = struct {
         defer arena.deinit();
         const a = arena.allocator();
         var state = try std.json.parseFromSliceLeaky(State, a, encoded, .{ .ignore_unknown_fields = true });
+        if (comptime State == artifact_reprocess_jobs.JobState) {
+            state.model_binding = null;
+            // This freshly parsed cursor array belongs to the response
+            // arena. Keep deferred range markers in the durable job only.
+            for (@constCast(state.shard_cursors)) |*cursor| cursor.initial_bound = null;
+        }
         if (comptime State == repair_jobs.JobState) {
             state.auto_advance = null;
             state.pending_observation = null;
@@ -39995,6 +40096,8 @@ pub fn shouldRetryMetadataMutation(err: anyerror, elapsed_ns: u64, timeout_ns: u
 fn isTransientMetadataObservationError(err: anyerror) bool {
     if (metadata_authority.isRetryableError(err)) return true;
     return switch (err) {
+        error.ConcurrencyUnavailable,
+        error.ResourceTemporarilyUnavailable,
         error.Timeout,
         error.ConnectionTimedOut,
         error.HttpConnectionClosing,
@@ -54731,8 +54834,12 @@ test "api http server preserves public query availability errors" {
         defer server.deinit();
 
         if (case.query_error == error.StorageKernelOwnerStaleDescriptor) {
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, ApiHttpServer.executePublicDocumentArtifactManifest(&server, alloc, "docs", "doc:a", "chunks", .{}));
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, ApiHttpServer.executePublicDocumentArtifactManifests(&server, alloc, "docs", "doc:a", .{}));
+            for ([_]anyerror{ error.StorageKernelOwnerStaleDescriptor, error.StorageBusy, error.ConcurrencyUnavailable, error.ConnectionResetByPeer, error.Timeout }) |failure| {
+                reads.query_error = failure;
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, ApiHttpServer.executePublicDocumentArtifactManifest(&server, alloc, "docs", "doc:a", "chunks", .{}));
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, ApiHttpServer.executePublicDocumentArtifactManifests(&server, alloc, "docs", "doc:a", .{}));
+            }
+            reads.query_error = case.query_error;
         }
 
         var resp = try server.handlePublicTableQuery("docs",

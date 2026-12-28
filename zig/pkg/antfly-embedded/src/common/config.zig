@@ -1032,6 +1032,7 @@ pub const Config = struct {
             .allocate = .alloc_always,
         });
         defer raw_tree.deinit();
+        try @import("model_replacement.zig").applyRegistry(raw_tree.arena.allocator(), &raw_tree.value);
         const raw_root = switch (raw_tree.value) {
             .object => |object| object,
             else => return error.InvalidConfig,
@@ -1052,6 +1053,7 @@ pub const Config = struct {
             for (replacement_strings.items) |value| alloc.free(value);
             replacement_strings.deinit(alloc);
         }
+        try @import("model_replacement.zig").applyRegistry(parsed_tree.arena.allocator(), &parsed_tree.value);
         try resolveSecretReferencesInValue(alloc, &parsed_tree.value, secret_store, &replacement_strings, .config_root);
         const root = switch (parsed_tree.value) {
             .object => |object| object,
@@ -3647,6 +3649,146 @@ fn resolveSecretReferencesInValue(
             }
         },
         else => {},
+    }
+}
+
+test "common config model replacements use the effective decider and reranker models" {
+    const a = std.testing.allocator;
+    var cfg = try Config.parseFromSlice(a,
+        \\{"deciders":{"labels":{"provider":"jev","model":""}},
+        \\ "rerankers":{"search":{"provider":"cohere","field":"body"}},
+        \\ "model_replacements":{"deciders/labels":{"model":"jev-v2"},
+        \\                       "rerankers/search":{"model":"rank-v4","provider":"cohere"}}}
+    );
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("jev-v2", (try cfg.registry.getDeciderConfig("labels")).modelName());
+    try std.testing.expectEqualStrings("rank-v4", (try cfg.registry.getRerankerConfig("search")).model);
+}
+
+test "common config model replacements write only the provider speech selector" {
+    const a = std.testing.allocator;
+    var cfg = try Config.parseFromSlice(a,
+        \\{"text_to_speech":{"basic":{"provider":"openai"},
+        \\                   "narration":{"provider":"elevenlabs","voice_id":"speaker","model_id":"eleven_multilingual_v2"}},
+        \\ "model_replacements":{"text_to_speech/basic":{"model":"tts-1-hd"},
+        \\                       "text_to_speech/narration":{"model":"eleven_turbo_v2_5"}}}
+    );
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("tts-1-hd", (try cfg.text_to_speech.getConfig("basic")).model.?);
+    const voice = try cfg.text_to_speech.getConfig("narration");
+    try std.testing.expect(voice.model == null);
+    try std.testing.expectEqualStrings("eleven_turbo_v2_5", voice.model_id.?);
+    try std.testing.expectEqualStrings("speaker", voice.voice_id.?);
+}
+
+test "common config model replacements reject ignored and incompatible speech selectors" {
+    const a = std.testing.allocator;
+    inline for (.{
+        "{\"provider\":\"vertex\",\"model\":\"ignored\"}",
+        "{\"provider\":\"cloudflare\",\"account_id\":\"worker\",\"model\":\"@cf/myshell-ai/melotts\"}",
+        "{\"provider\":\"elevenlabs\",\"model\":\"ambiguous\",\"model_id\":\"first\"}",
+    }) |speech| {
+        try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, "{\"text_to_speech\":{\"speech\":" ++ speech ++ "},\"model_replacements\":{\"text_to_speech/speech\":{\"model\":\"@cf/cloudflare/clef\"}}}"));
+    }
+}
+
+test "common config model replacements verify the runtime binding default connection" {
+    const a = std.testing.allocator;
+    const base =
+        \\{"predictors":{"risk":{"model":"old"}},"model_replacements":{"predictors/risk":{"model":"new","connection":
+    ;
+    var cfg = try Config.parseFromSlice(a, base ++ "\"local-inference\"}}}");
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("new", cfg.registry.predictor_configs.get("risk").?.model);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, base ++ "\"other\"}}}"));
+}
+
+test "common config model replacements reject unsupported speech models" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a,
+        \\{"transcribers":{"speech":{"provider":"cloudflare","account_id":"worker","model":"@cf/openai/whisper-large-v3-turbo"}},
+        \\ "model_replacements":{"transcribers/speech":{"model":"@cf/cloudflare/clef"}}}
+    ));
+}
+
+test "common config model replacements can override implicit provider defaults" {
+    const a = std.testing.allocator;
+    var cfg = try Config.parseFromSlice(a,
+        \\{"readers":{"image":{"provider":"openai"}},
+        \\ "transcribers":{"speech":{"provider":"openai","model":null}},
+        \\ "model_replacements":{"readers/image":{"model":"image-next","provider":"openai"},
+        \\                       "transcribers/speech":{"model":"speech-next"}}}
+    );
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("image-next", (try cfg.readers.getConfig("image")).model.?);
+    try std.testing.expectEqualStrings("speech-next", (try cfg.transcribers.getConfig("speech")).model.?);
+}
+
+test "common config model replacements honor the typed decider default provider" {
+    const a = std.testing.allocator;
+    const base =
+        \\{"deciders":{"labels":{"model":"old"}},"model_replacements":{"deciders/labels":{"model":"new","provider":
+    ;
+    var cfg = try Config.parseFromSlice(a, base ++ "\"antfly\"}}}");
+    defer cfg.deinit();
+    const labels = try cfg.registry.getDeciderConfig("labels");
+    try std.testing.expect(labels.provider == .antfly);
+    try std.testing.expectEqualStrings("new", labels.model);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, base ++ "\"openai\"}}}"));
+}
+
+test "common config model replacements keep qualified model names inside one connection" {
+    const a = std.testing.allocator;
+    const base =
+        \\{"generators":{"advisor":{"provider":"antfly","model":"connections/models/models/old"}},
+        \\"model_replacements":{"generators/advisor":{"model":
+    ;
+    const valid = "connections/models/models/vendor/model.v1:latest";
+    const asserted = base ++ "\"" ++ valid ++ "\",\"connection\":";
+    var matched = try Config.parseFromSlice(a, asserted ++ "\"models\"}}}");
+    defer matched.deinit();
+    try std.testing.expectEqualStrings(valid, (try matched.registry.getGeneratorConfig("advisor")).model);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, asserted ++ "\"other\"}}}"));
+    var cfg = try Config.parseFromSlice(a, base ++ "\"" ++ valid ++ "\"}}}");
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings(valid, (try cfg.registry.getGeneratorConfig("advisor")).model);
+    inline for (.{ "other", "connections/other/models/new", "connections/models/models/", "connections/models/models/./new" }) |invalid| {
+        try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, base ++ "\"" ++ invalid ++ "\"}}}"));
+    }
+    const models = @import("model_replacement.zig");
+    try std.testing.expect(!models.sameConnection("connections/a/b/models/old", "connections/a/b/models/new"));
+    try std.testing.expect(!models.sameConnection("connections//models/old", "connections//models/new"));
+    try std.testing.expect(!models.sameConnection("connections/site/models/", "connections/site/models/new"));
+}
+
+test "common config model replacements resolve named inference without changing the embedding space" {
+    const models = @import("model_replacement.zig");
+    try std.testing.expect(!models.sameConnection("original", "connections/other/models/next"));
+    try std.testing.expect(!models.sameConnection("connections/private/models/old", "connections/other/models/next"));
+    try std.testing.expect(models.sameConnection("connections/private/models/old", "connections/private/models/next"));
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator,
+        \\{"deciders":{"labels":{"decision_method":"embedding_similarity","model":"old"}},"model_replacements":{"deciders/labels":{"model":"new"}}}
+    ));
+    const alloc = std.testing.allocator;
+    const base =
+        \\{"generators":{"advisor":{"provider":"antfly","model":"old"}},
+        \\"rerankers":{"search":{"provider":"antfly","model":"old","field":"body"}},
+        \\"embedders":{"vectors":{"provider":"antfly","model":"fixed"}},
+        \\"model_replacements":
+    ;
+    const replacements =
+        \\{"generators/advisor":{"model":"new","provider":"antfly"},
+        \\"rerankers/search":{"model":"other","reprocess":{"selection":"none"}}}}
+    ;
+    var cfg = try Config.parseFromSlice(alloc, base ++ replacements);
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("other", (try cfg.registry.getRerankerConfig("search")).model);
+    try std.testing.expectEqualStrings("new", (try cfg.registry.getGeneratorConfig("advisor")).model);
+    inline for (.{ "embedders/vectors", "rerankers/unknown" }) |name| {
+        try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(alloc, base ++ "{\"" ++ name ++ "\":{\"model\":\"other\"}}}"));
+    }
+    inline for (.{ "\"provider\":\"other\"", "\"api_url\":\"http://wrong\"", "\"reprocess\":{\"selection\":\"all\"}" }) |bad| {
+        try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(alloc, base ++ "{\"rerankers/search\":{\"model\":\"other\"," ++ bad ++ "}}}"));
     }
 }
 

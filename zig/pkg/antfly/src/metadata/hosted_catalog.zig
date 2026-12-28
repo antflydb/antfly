@@ -215,6 +215,10 @@ pub const Application = struct {
 
         var cfg = base;
         options.services.install(&cfg, options.executor);
+        // Reprocess cursors belong to the accepting API issuer. Both
+        // colocated and routed catalogs can serve these public requests.
+        if (cfg.artifact_reprocess_job_directory == null and cfg.deployment_mode == .distributed and options.root.len != 0)
+            cfg.artifact_reprocess_job_directory = .{ .root = options.root, .issuer = .metadata };
         cfg.backend_runtime = options.runtime;
         cfg.privacy_scan_coordinator = true;
         cfg.session_maintenance_local_only = true;

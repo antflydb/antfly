@@ -25,13 +25,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	antfly "github.com/antflydb/antfly/go/pkg/sdk"
@@ -163,10 +161,12 @@ func corpusGraphCmd(args []string) error {
 // observed before another write is attempted. Replaying an individual write
 // could instead reuse a stale transaction precondition.
 func reconcileCorpusGraphSourceWithRetry(client *http.Client, tableURL string, record corpusRecord) (int, int, bool, error) {
+	// A lost response may follow a committed transaction. Reconcile its
+	// revision again before submitting another conditional write.
 	for attempt := 0; ; attempt++ {
 		submitted, deleted, unchanged, err := reconcileCorpusGraphSource(client, tableURL, record)
 		var response *corpusHTTPError
-		if err == nil || attempt >= 6 || !corpusGraphRetryableError(err) {
+		if err == nil || attempt >= 6 || !transientCorpusError(err) {
 			return submitted, deleted, unchanged, err
 		}
 		delay := time.Duration(1<<attempt) * 250 * time.Millisecond
@@ -178,22 +178,6 @@ func reconcileCorpusGraphSourceWithRetry(client *http.Client, tableURL string, r
 		}
 		time.Sleep(delay)
 	}
-}
-
-func corpusGraphRetryableError(err error) bool {
-	var response *corpusHTTPError
-	if errors.As(err, &response) {
-		return response.StatusCode == 429 || response.StatusCode == 502 || response.StatusCode == 503 || response.StatusCode == 504
-	}
-	// A lost response may follow a committed transaction. Reconcile its
-	// revision again rather than replaying stale conditional writes.
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.EPIPE) {
-		return true
-	}
-	var network net.Error
-	return errors.As(err, &network) && network.Timeout()
 }
 
 func readCorpusGraphManifest(client *http.Client, tableURL string, record corpusRecord) (corpusGraphManifest, error) {
