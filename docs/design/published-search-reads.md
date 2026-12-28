@@ -58,12 +58,16 @@ workloads and report outliers separately from correctness failures.
   and catalog activation passed on a replicated cluster. The storage
   changes below postdate this run.
 - [x] Run 2116 passed both replicated join shapes plus displacement
-  and revocation. The graph query failed at local acquisition.
-- [ ] On `05494b93d4` or later, run the graph fixture from every
-  coordinator. Require exact inclusion and exclusion across eight
-  replacements, revocation at handoff and no avoidable 422 or 503.
-  Require split recovery to retain the unconsumed suffix and advance
-  the full-text cursor past it on the next indexed batch.
+  and revocation. The placement-dependent graph 422 reproduced there.
+  Run 2118graphA on `265a293f58` passed all coordinator placements,
+  eight replacements, minimum revisions and reachable exclusions.
+- [ ] Verify revoked delivery in the component suite and confirm split
+  recovery retains the unconsumed suffix. A new indexed batch must
+  advance the full-text cursor past it.
+- [ ] Test workerless replay and catalog reuse on `b5d655829c` or
+  later. Require ordered replay on cancellation, no duplicate
+  aggregates, no stale graph edges or erased replacement vectors,
+  and a fresh routed descriptor after schema or authority changes.
 - [ ] Qualify the integrated repair, prefix and scheduling fixes.
   Require the old rows and ordinals throughout a pinned page, then the
   new hourly count after replay. Both builds of a replacement must

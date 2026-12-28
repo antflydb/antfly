@@ -9,6 +9,29 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Run 2117 rejected optional unwrapping of resolved storage settings.
+  After `a5cfafe9b6`, run 2118 built a stripped Debug server from
+  `265a293f58`. Run `2118graphA` passed the replicated
+  `test_hourly_ranked_reachable_replacements` workload (23.99 s test
+  body). This tests the scoped graph results across owners. The
+  coordinator owns the release callback and checks it at delivery.
+  The release callback cannot cross the owner transport.
+- The next integration tree through `b5d655829c` routes workerless
+  projection through the durable journal in order. Inline writes
+  require a covered predecessor. Caller replay claims the lane before
+  selecting its cursor, stops at the statement cut, and records progress
+  only after applying effects. Graph expiration leaves untrusted
+  checkpoints to repair. An ordered row lost after commit is checked on
+  reopen. The storage boundary checks the batch option layout.
+- In Debug run 2110d, 500 full close projections occupied 11.20 s of
+  17.13 s of close worker time. `897549a910` retains at most one complete
+  table projection and validates authority and revision against a fresh
+  compact probe before reuse. No lease, placement or consensus proof
+  survives dispatch. `b5d655829c` evicts inactive entries. Run
+  2118token2 passed 179 offline harness checks (six skipped and 36 live
+  cases excluded). Measure reuse, missed targets and end-to-end tail
+  latency on an uncontended optimized build before claiming a speedup.
+
 - The 2116 replicated cluster tests passed owner replacement, restore
   isolation, catalog activation, both `hourly_pinned_ranked_join`
   variants, revocation and displaced delivery. Graph tests remained
