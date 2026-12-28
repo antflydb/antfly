@@ -25,31 +25,48 @@ import (
 
 const artifactModelMaxResponseBytes = 1 << 20
 
+// ArtifactModelNoReplayDoer is the contract for custom model transports.
+// Implementations must not redirect or retry a possibly delivered PATCH.
+// Supply an ordinary *http.Client to have the SDK enforce this policy.
+type ArtifactModelNoReplayDoer interface {
+	DoArtifactModelNoReplay(*http.Request) (*http.Response, error)
+}
+
 // A redirect can replay a delivered PATCH or replace its reply with a
 // successful GET. Keep the caller's pool and timeout, and apply this
 // operation's policy after request editors have run.
 func executeArtifactModelRequest(doer HttpRequestDoer, request *http.Request) (*http.Response, error) {
 	request.GetBody = nil
 
+	var response *http.Response
+	var err error
 	if owner, ok := doer.(*admission.Client); ok {
-		return owner.DoOperation(request, sendArtifactModelRequest)
+		response, err = owner.DoOperation(request, sendArtifactModelRequest)
+	} else {
+		response, err = sendArtifactModelRequest(request, doer)
 	}
-	return sendArtifactModelRequest(request, doer)
-}
-
-func sendArtifactModelRequest(request *http.Request, doer admission.Doer) (*http.Response, error) {
-	if client, ok := doer.(*http.Client); ok {
-		owned := *client
-		owned.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		doer = &owned
-	}
-	response, err := doer.Do(request)
 	if err != nil {
 		return response, err
 	}
-	// A fresh job has no history or shard cursors. Limit streamed replies
-	// as well as declared lengths, including for generated-client callers.
+	// Bound the admitted body. Even an early size rejection must let
+	// its owner cancel the request before joining the transport's Close.
 	return boundNoReplayResponse(response, artifactModelMaxResponseBytes, "artifact model replacement")
+}
+
+func sendArtifactModelRequest(request *http.Request, doer admission.Doer) (*http.Response, error) {
+	switch client := doer.(type) {
+	case *http.Client:
+		owned := *client
+		owned.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		return owned.Do(request)
+	case ArtifactModelNoReplayDoer:
+		return client.DoArtifactModelNoReplay(request)
+	default:
+		if request.Body != nil {
+			_ = request.Body.Close()
+		}
+		return nil, errors.New("artifact model custom transport must implement ArtifactModelNoReplayDoer")
+	}
 }
 
 // ParseReplaceArtifactModelResponse also accepts responses supplied

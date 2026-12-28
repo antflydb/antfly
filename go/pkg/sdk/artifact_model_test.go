@@ -75,6 +75,141 @@ func TestReplaceArtifactModelNeverFollowsRedirects(t *testing.T) {
 	}
 }
 
+type artifactModelBody struct {
+	*strings.Reader
+	closed bool
+}
+
+func (b *artifactModelBody) Close() error { b.closed = true; return nil }
+
+type artifactModelTransport struct {
+	ordinary, guarded int
+}
+
+func (d *artifactModelTransport) Do(*http.Request) (*http.Response, error) {
+	d.ordinary++
+	return nil, io.ErrUnexpectedEOF
+}
+
+func (d *artifactModelTransport) DoArtifactModelNoReplay(r *http.Request) (*http.Response, error) {
+	d.guarded++
+	defer r.Body.Close()
+	if r.Method != http.MethodPatch || r.GetBody != nil {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(strings.NewReader("{\"job_id\":42}"))}, nil
+}
+
+func TestReplaceArtifactModelCustomTransport(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method == http.MethodPatch {
+			w.Header().Set("Location", "/status")
+			w.WriteHeader(http.StatusSeeOther)
+			return
+		}
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer server.Close()
+	// An ordinary wrapper can follow a 303 even with GetBody disabled.
+	// Never turn an unrelated GET into a successful acknowledgement.
+	var unguarded oapi.HttpRequestDoer = struct{ *http.Client }{server.Client()}
+	guarded := new(artifactModelTransport)
+	for _, wrap := range []bool{false, true} {
+		for _, next := range []oapi.HttpRequestDoer{unguarded, guarded} {
+			*guarded = artifactModelTransport{}
+			transport := next
+			if wrap {
+				owner, err := NewBoundedHTTPClient(next, &RequestAdmissionConfig{MaxConcurrentRequests: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				transport = owner
+			}
+			client, err := oapi.NewClientWithResponses(server.URL, oapi.WithHTTPClient(transport))
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := &artifactModelBody{Reader: strings.NewReader("{\"model\":\"next\",\"provider\":\"openai\"}")}
+			reply, err := client.ReplaceArtifactModelWithBodyWithResponse(t.Context(), "docs", "pages", "application/json", body)
+			if owner, ok := transport.(*BoundedHTTPClient); ok {
+				assertAdmissionDrained(t, owner)
+				_ = owner.Close()
+			}
+			if next == unguarded {
+				if err == nil || calls.Load() != 0 || !body.closed {
+					t.Fatalf("unguarded transport: %v, %d requests, closed %t", err, calls.Load(), body.closed)
+				}
+			} else if err != nil || reply.JSON202 == nil || reply.JSON202.JobId != 42 || guarded.ordinary != 0 || guarded.guarded != 1 || !body.closed {
+				t.Fatalf("guarded transport: %v, %#v, %v, closed %t", err, reply, guarded, body.closed)
+			}
+		}
+	}
+}
+
+type replacementResponseBody struct {
+	*strings.Reader
+	closes             int
+	ctx                context.Context
+	canceledWhenClosed bool
+}
+
+func (b *replacementResponseBody) Close() error {
+	b.closes++
+	if b.closes == 1 {
+		b.canceledWhenClosed = b.ctx.Err() != nil
+	}
+	return nil
+}
+
+type replacementOversizeDoer struct {
+	body   *replacementResponseBody
+	length int64
+}
+
+func (d replacementOversizeDoer) Do(*http.Request) (*http.Response, error) {
+	return nil, io.ErrUnexpectedEOF
+}
+
+func (d replacementOversizeDoer) DoArtifactModelNoReplay(request *http.Request) (*http.Response, error) {
+	defer request.Body.Close()
+	d.body.ctx = request.Context()
+	return &http.Response{StatusCode: http.StatusOK, ContentLength: d.length, Body: d.body}, nil
+}
+
+func TestReplaceArtifactModelClosesOversizedStreamOnce(t *testing.T) {
+	body := &replacementResponseBody{Reader: strings.NewReader("{}" + strings.Repeat(" ", 1<<20))}
+	client, err := oapi.NewClientWithResponses("http://localhost", oapi.WithHTTPClient(replacementOversizeDoer{body: body, length: -1}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.ReplaceArtifactModelWithResponse(t.Context(), "docs", "units", oapi.ArtifactModelReplacement{Model: "next", Provider: "openai"})
+	if err == nil || body.closes != 1 {
+		t.Fatalf("oversized stream: %v, closed %d times", err, body.closes)
+	}
+}
+
+func TestReplaceArtifactModelCancelsBeforeClosingOversizedBody(t *testing.T) {
+	for _, length := range []int64{-1, (1 << 20) + 2} {
+		body := &replacementResponseBody{Reader: strings.NewReader("{}" + strings.Repeat(" ", 1<<20))}
+		owner, err := NewBoundedHTTPClient(replacementOversizeDoer{body: body, length: length}, &RequestAdmissionConfig{MaxConcurrentRequests: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := oapi.NewClientWithResponses("http://localhost", oapi.WithHTTPClient(owner))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.ReplaceArtifactModelWithResponse(t.Context(), "docs", "units", oapi.ArtifactModelReplacement{Model: "next", Provider: "openai"})
+		assertAdmissionDrained(t, owner)
+		_ = owner.Close()
+		if err == nil || body.closes != 1 || !body.canceledWhenClosed {
+			t.Errorf("length %d: %v, closed %d times with canceled=%t", length, err, body.closes, body.canceledWhenClosed)
+		}
+	}
+}
+
 func TestReplaceArtifactModelRejectsInvalidSuccess(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

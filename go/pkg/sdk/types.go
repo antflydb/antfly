@@ -156,6 +156,7 @@ type (
 	DocumentArtifactReprocessJob             = oapi.DocumentArtifactReprocessJob
 	DocumentArtifactReprocessJobPhase        = oapi.DocumentArtifactReprocessJobPhase
 	DocumentArtifactReprocessJobStartRequest = oapi.DocumentArtifactReprocessJobStartRequest
+	ArtifactModelNoReplayDoer                = oapi.ArtifactModelNoReplayDoer
 	ArtifactModelReplacement                 = oapi.ArtifactModelReplacement
 	ArtifactModelReplacementRole             = oapi.ArtifactModelReplacementRole
 	ModelReprocessOptions                    = oapi.ModelReprocessOptions
