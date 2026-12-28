@@ -53238,10 +53238,10 @@ pub const DB = struct {
 
     const projectionCheckpointStatusName = status_projection.projectionCheckpointStatusName;
 
-    fn artifactSourceTargetSequence(self: *DB, alloc: Allocator, artifact_name: []const u8, published_sequence: u64, aggregate_target_sequence: u64) !u64 {
+    fn artifactSourceTargetSequence(read: *docstore_mod.DocStore.Txn, alloc: Allocator, artifact_name: []const u8, published_sequence: u64, aggregate_target_sequence: u64) !u64 {
         const key = try internal_keys.artifactSourceRevisionKeyAlloc(alloc, artifact_name);
         defer alloc.free(key);
-        const raw = self.core.store.get(alloc, key) catch |err| switch (err) {
+        const raw = read.get(key) catch |err| switch (err) {
             // Old stores and imported replay tails predate source markers.
             // Attribute their aggregate debt conservatively to every source;
             // this may delay a per-source ready signal but can never produce a
@@ -53249,7 +53249,6 @@ pub const DB = struct {
             error.NotFound => return @max(published_sequence, aggregate_target_sequence),
             else => return err,
         };
-        defer alloc.free(raw);
         if (raw.len != @sizeOf(u64)) return error.InvalidArtifactSourceRevision;
         return @max(published_sequence, std.mem.readInt(u64, raw[0..8], .big));
     }
@@ -53290,53 +53289,56 @@ pub const DB = struct {
         defer if (names.len > 0) alloc.free(names);
         if (names.len == 0) return;
 
+        errdefer for (names) |name| alloc.free(name);
         const statuses = try alloc.alloc(types.IndexSourceReplayStatus, names.len);
-        var initialized: usize = 0;
-        errdefer {
-            for (statuses[0..initialized]) |status| alloc.free(status.artifact_name);
-            for (names[initialized..]) |name| alloc.free(name);
-            alloc.free(statuses);
+        errdefer alloc.free(statuses);
+        const repair_summary_ready = try self.artifactRepairSummaryReady(alloc);
+        for (statuses, names) |*status, name| {
+            const repair = try self.artifactRepairSummarySourceSnapshot(alloc, index_name, name, repair_summary_ready);
+            status.* = .{
+                .artifact_name = name,
+                .published_sequence = published_sequence,
+                .failed = repair.ready and repair.count != 0,
+                .repair_issue_count = repair.count,
+                .repair_summary_ready = repair.ready,
+            };
         }
+        try self.refreshIndexSourceProgress(alloc, item, statuses, aggregate_target_sequence);
+        item.source_replay = statuses;
+    }
+
+    // Receiver-local witness settlement can leave every replay sequence
+    // unchanged. Even a cached overlay must sample the producer proof under
+    // the same apply guard as the target. Never advance the observed replay
+    // prefix or discard independent source failures from the cached sample.
+    fn refreshIndexSourceProgress(self: *DB, alloc: Allocator, item: *const types.DBIndexStats, statuses: []types.IndexSourceReplayStatus, aggregate_target_sequence: u64) !void {
+        if (statuses.len == 0) return;
+        const index_name = item.name;
         var producer_plan = try self.core.index_manager.acquireWritePlanSnapshot();
         defer producer_plan.release();
         var producer_read = try self.core.store.beginReadTxn();
         defer producer_read.abort();
         const legacy = try @import("artifact_publication.zig").authority(&producer_read) == null;
-        const repair_summary_ready = try self.artifactRepairSummaryReady(alloc);
         const input_count = try range_cardinality.loadOrProveEmptyFromTxn(&producer_read);
         const inputs_empty = input_count != null and input_count.? == 0;
-        for (names) |name| {
-            const source_repair = try self.artifactRepairSummarySourceSnapshot(
-                alloc,
-                index_name,
-                name,
-                repair_summary_ready,
-            );
-            const local_scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(alloc, index_name, name, producer_plan.plan());
-            defer alloc.free(local_scope);
+        for (statuses) |*source| {
+            const name = source.artifact_name;
             const legacy_complete = if (legacy) blk: {
+                const local_scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(alloc, index_name, name, producer_plan.plan());
+                defer alloc.free(local_scope);
                 const generation = self.core.index_manager.coverageGenerationForIndex(index_name) orelse break :blk false;
                 const counts = try DerivedCoverageCounters.load(alloc, &producer_read, if (item.kind == .dense_vector or item.kind == .sparse_vector) index_name else local_scope, generation);
                 // Fresh empty stores have no cardinality record until their
                 // first primary mutation. Prove that case at the SAME source
                 // cut; a missing counter in a populated legacy store stays
                 // unknown, and ordered producers still require their registry.
-                const total = counts.source_total orelse (try range_cardinality.loadOrProveEmptyFromTxn(&producer_read)) orelse break :blk false;
+                const total = counts.source_total orelse input_count orelse break :blk false;
                 break :blk if (total == 0) true else counts.produced != null and counts.skipped != null and counts.terminal_failed == 0 and
                     counts.produced.? +| counts.skipped.? == total;
             } else false;
-            statuses[initialized] = .{
-                .artifact_name = name,
-                .published_sequence = published_sequence,
-                .target_sequence = try self.artifactSourceTargetSequence(alloc, name, published_sequence, aggregate_target_sequence),
-                .failed = source_repair.ready and source_repair.count != 0,
-                .repair_issue_count = source_repair.count,
-                .repair_summary_ready = source_repair.ready,
-                .producer_complete = legacy_complete or try @import("artifact_producer_readiness.zig").sourceComplete(alloc, &producer_read, producer_plan.plan(), self.root_incarnation, name, inputs_empty),
-            };
-            initialized += 1;
+            source.target_sequence = try artifactSourceTargetSequence(&producer_read, alloc, name, source.published_sequence, aggregate_target_sequence);
+            source.producer_complete = legacy_complete or try @import("artifact_producer_readiness.zig").sourceComplete(alloc, &producer_read, producer_plan.plan(), self.root_incarnation, name, inputs_empty);
         }
-        item.source_replay = statuses;
     }
 
     fn applyProjectionCheckpointStats(item: *types.DBIndexStats, checkpoint: apply_state.ProjectionCheckpoint, target_sequence: u64) void {
@@ -54362,14 +54364,7 @@ pub const DB = struct {
                     self.samplePostingFrontierLocked(item);
                 }
             }
-            for (item.source_replay) |*source| {
-                source.target_sequence = try self.artifactSourceTargetSequence(
-                    stats_alloc,
-                    source.artifact_name,
-                    source.published_sequence,
-                    item.replay_target_sequence,
-                );
-            }
+            try self.refreshIndexSourceProgress(stats_alloc, item, item.source_replay, item.replay_target_sequence);
         }
         runtime_stats.doc_count = visible_doc_count;
         runtime_stats.text_merge = if (self.text_merge_runtime) |runtime| runtime.statsAssumeApplyLockHeld() else self.core.index_manager.textMergeStatsSnapshot();
@@ -191350,7 +191345,22 @@ test "scalar text asset chunks asynchronous mixed parents settle publication" {
     try db.addIndex(.{ .name = "units_text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"content_units\",\"field\":\"text\"}]}" });
     try db.addIndex(.{ .name = "chunks_text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"content_chunks\",\"field\":\"text\"}]}" });
     try db.batch(.{ .writes = &.{ .{ .key = "text", .value = "{\"content\":{\"text\":\"launch at 04:12\"}}" }, .{ .key = "image", .value = "{\"content\":{\"resource\":{\"uri\":\"image\"}}}" } }, .sync_level = .write });
+    var cached = try db.runtimeStatusStatsConsistent(a);
+    defer types.freeDBStats(a, cached);
+    var pending: usize = 0;
+    for (cached.indexes) |index| {
+        for (index.source_replay) |source| {
+            if (!source.producer_complete) pending += 1;
+        }
+    }
+    try std.testing.expect(pending != 0);
     try db.runEnrichmentUntil(db.core.nextEnrichmentSequence());
+    // A notification can refresh a cached observation without a fresh replay
+    // sequence. The previous producer debt must not stick to the new sample.
+    try db.overlayRuntimeStatusConsistent(a, &cached);
+    for (cached.indexes) |index| {
+        for (index.source_replay) |source| try std.testing.expect(source.producer_complete);
+    }
     for ([_][]const u8{ "units_text", "chunks_text" }) |index| {
         var status = types.DBIndexStats{ .name = try a.dupe(u8, index), .kind = .full_text };
         defer types.freeDBIndexStatsItem(a, status);

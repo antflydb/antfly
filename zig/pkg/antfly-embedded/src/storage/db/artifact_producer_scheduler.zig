@@ -56,7 +56,9 @@ pub const Scheduler = struct {
             // Local verification shares the flight guard and scratch budget,
             // but must not reset the producer cursor, retry round or deadline.
             const progressed = try port.page(port.ptr, .readiness);
-            self.readiness_requested.store(progressed, .release);
+            // The entry swap consumed only the request that started this page.
+            // A new witness may have arrived after the page took its snapshot.
+            if (progressed) self.resumeReadiness();
             return progressed;
         }
         errdefer {
@@ -310,6 +312,33 @@ test "producer scheduler rechecks backoff after admission handoff" {
     fixture.now_ns = deadline;
     try std.testing.expectError(error.Refused, scheduler.advance(fixture.port()));
     try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+}
+
+test "producer scheduler coverage retains a wake arriving after the final page snapshot" {
+    const Fixture = struct {
+        scheduler: Scheduler = .{},
+        calls: usize = 0,
+        fn now(_: *anyopaque) u64 {
+            return 100;
+        }
+        fn page(ptr: *anyopaque, mode: Scheduler.Mode) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(Scheduler.Mode.readiness, mode);
+            self.calls += 1;
+            if (self.calls == 1) self.scheduler.resumeReadiness();
+            return false;
+        }
+    };
+    var f: Fixture = .{};
+    const port: Scheduler.Port = .{ .ptr = &f, .now = Fixture.now, .page = Fixture.page };
+    f.scheduler.retry_after_ns.store(500, .release);
+    f.scheduler.resumeReadiness();
+    try std.testing.expect(!try f.scheduler.advance(port));
+    try std.testing.expect(f.scheduler.active(100));
+    try std.testing.expect(!try f.scheduler.advance(port));
+    try std.testing.expect(!f.scheduler.active(100));
+    try std.testing.expectEqual(2, f.calls);
+    try std.testing.expectEqual(500, f.scheduler.retry_after_ns.load(.acquire));
 }
 
 test "producer scheduler coverage keeps local verification running when publication loses ownership" {
