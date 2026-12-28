@@ -12911,6 +12911,23 @@ pub const ApiHttpServer = struct {
         return self.source.tableRecord(alloc, table_name);
     }
 
+    // Capture the issuer's physical table identity. Catalog-less embedded
+    // owners have no authenticated table namespace to rebind.
+    fn catalogJobOwner(self: *ApiHttpServer, table_name: []const u8) !?u64 {
+        if (!self.cfg.auth_enabled and self.source.vtable.table_record == null and self.source.vtable.admin_snapshot == null) return null;
+        const table = (try self.loadOwnedTableRecord(self.alloc, table_name)) orelse return error.NotFound;
+        defer metadata_table_manager.freeTable(self.alloc, table);
+        return table.table_id;
+    }
+
+    fn requireCatalogJobOwner(self: *ApiHttpServer, table_name: []const u8, owner_table_id: ?u64) !void {
+        const expected = owner_table_id orelse {
+            if (self.cfg.auth_enabled) return error.NotFound;
+            return;
+        };
+        if ((try self.catalogJobOwner(table_name)) != expected) return error.NotFound;
+    }
+
     pub fn docMatchesRowFilter(
         self: *ApiHttpServer,
         source: table_reads.TableReadSource,
@@ -23364,25 +23381,53 @@ pub const ApiHttpServer = struct {
         names: []const []const u8,
         document: *std.json.ObjectMap,
     ) anyerror!bool {
-        try request.ensureActive();
-        if (self.requireDerivedProjectionReads(alloc, request, reads, tables, owner, names)) |_| {
-            return false;
-        } else |err| switch (err) {
-            error.Forbidden, error.NotFound, error.ContextSourceTableUnavailable => if (names.len > 1) {
-                const mid = names.len / 2;
-                const left = try self.filterDerivedProjections(alloc, request, reads, tables, owner, names[0..mid], document);
-                const right = try self.filterDerivedProjections(alloc, request, reads, tables, owner, names[mid..], document);
-                return left or right;
-            },
-            error.StorageReadTemporarilyUnavailable, error.CatalogGenerationChanged, error.TopologyChanged => {},
+        const visible = try alloc.alloc(bool, names.len);
+        defer alloc.free(visible);
+        self.derivedReadMask(alloc, request, reads, tables, owner, names, visible) catch |err| switch (err) {
+            // The caller can still receive independent public fields.
+            error.StorageReadTemporarilyUnavailable, error.CatalogGenerationChanged, error.TopologyChanged => @memset(visible, false),
             else => return err,
-        }
+        };
+        if (std.mem.allEqual(bool, visible, true)) return false;
         for ([_][]const u8{ "_artifacts", "_chunks", "_embeddings" }) |field| {
             const values = document.getPtr(field) orelse continue;
             if (values.* != .object) return error.InvalidDependencyState;
-            for (names) |name| _ = values.object.orderedRemove(name);
+            for (names, visible) |name, allowed| {
+                if (!allowed) _ = values.object.orderedRemove(name);
+            }
         }
         return true;
+    }
+
+    /// Descriptors and inspection reports can span several publications.
+    /// Check declared and retained producers together. Split only a denied
+    /// batch, so one restricted sibling cannot hide unrelated public data.
+    fn derivedReadMask(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        request: api_operation.RequestContext,
+        reads: table_reads.TableReadSource,
+        tables: []const @import("context_host.zig").TableInfo,
+        owner: @import("context_host.zig").TableInfo,
+        names: []const []const u8,
+        visible: []bool,
+    ) anyerror!void {
+        std.debug.assert(names.len == visible.len);
+        try request.ensureActive();
+        if (names.len == 0) return;
+        if (self.requireDerivedProjectionReads(alloc, request, reads, tables, owner, names, .document)) |_| {
+            @memset(visible, true);
+        } else |err| switch (err) {
+            error.Forbidden, error.NotFound, error.ContextSourceTableUnavailable => if (names.len > 1) {
+                const mid = names.len / 2;
+                try self.derivedReadMask(alloc, request, reads, tables, owner, names[0..mid], visible[0..mid]);
+                try self.derivedReadMask(alloc, request, reads, tables, owner, names[mid..], visible[mid..]);
+            } else {
+                visible[0] = false;
+            },
+            else => return err,
+        }
+        try request.ensureActive();
     }
 
     fn requireDerivedProjectionReads(
@@ -23393,12 +23438,16 @@ pub const ApiHttpServer = struct {
         tables: []const @import("context_host.zig").TableInfo,
         owner: @import("context_host.zig").TableInfo,
         names: []const []const u8,
+        scope: enum { document, range, maintenance },
     ) !void {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
         const producers = try @import("context_index_access.zig").producerScopeAlloc(a, tables, owner, names);
         var lineage = try ArtifactLineage.init(a, tables, &.{});
+        // A job reports bounds, cursor keys and failures across the entire
+        // destination range. No point lookup can prove that audience.
+        if (scope != .document) try lineage.addUnscoped(a, owner.name);
         // These representations have no row-image commitment of their own.
         // A filtered source grant cannot authorize the whole derived value.
         for (producers.source_tables) |source| try lineage.addUnscoped(a, source);
@@ -23407,7 +23456,10 @@ pub const ApiHttpServer = struct {
         // Recheck after collecting historical sources even if none were added.
         if (lineage.sources.count() != 0) try self.requireLineageSourceReads(a, request, &lineage);
         var checked: std.StringArrayHashMapUnmanaged(void) = .empty;
-        try self.collectRecordedContextAudience(a, request, reads, owner, producers.owner_artifacts, &lineage, &checked);
+        // Repair totals and cursors are table-wide, including publications
+        // whose declarations disappeared before the operator polled the job.
+        const owner_names = if (scope == .maintenance) null else producers.owner_artifacts;
+        try self.collectRecordedContextAudience(a, request, reads, owner, owner_names, &lineage, &checked);
         for (producers.upstream) |upstream| {
             try self.collectRecordedContextAudience(a, request, reads, upstream.table, upstream.artifacts, &lineage, &checked);
         }
@@ -23543,9 +23595,10 @@ pub const ApiHttpServer = struct {
 
     /// The row can leave the caller's scope without a change to the
     /// credential. Recheck it after collecting the report, including the
-    /// source identifiers returned with a freshness timeout. An unfiltered
-    /// caller needs no additional storage or catalog read.
-    fn releaseDependencyReport(
+    /// source identifiers returned with a freshness timeout and the source
+    /// metadata in a manifest. Consume the response on success and failure.
+    /// An unfiltered caller needs no additional storage or catalog read.
+    pub fn releaseArtifactReport(
         self: *ApiHttpServer,
         alloc: std.mem.Allocator,
         request: api_operation.RequestContext,
@@ -23556,6 +23609,7 @@ pub const ApiHttpServer = struct {
         var owned = response;
         errdefer owned.deinit(alloc);
         try request.ensureActive();
+        if (owned.status != 200 and owned.status != 409) return owned;
         if (request.row_policy_credential) |raw| {
             const admitted: *const ?AuthenticatedIdentity = @ptrCast(@alignCast(raw));
             if (!try self.sourceDocumentVisibleToIdentity(table, key, admitted.*, request)) return error.NotFound;
@@ -23589,7 +23643,7 @@ pub const ApiHttpServer = struct {
             const scratch = initial.allocator();
             const read = try self.readArtifactDependencies(scratch, request, table, if (catalog) |cut| cut.owner.table_id else null, key, artifact, enforce_sources);
             try self.requireArtifactLineageReads(scratch, request, tables, sources, table, artifact, read.report);
-            if (!require_current) return self.releaseDependencyReport(alloc, request, table, key, .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, try read.publicReport(scratch), .{}), .json = true });
+            if (!require_current) return self.releaseArtifactReport(alloc, request, table, key, .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, try read.publicReport(scratch), .{}), .json = true });
         }
         const dependent_identity = try context_host.identityAlloc(a, catalog.?.owner.table_id);
         const deadline = platform_time.monotonicNs() +| @as(u64, @min(wait_timeout_ms, 30_000)) * std.time.ns_per_ms;
@@ -23606,10 +23660,10 @@ pub const ApiHttpServer = struct {
             if (outcome.pending.len == 0) {
                 var report = try outcome.read.publicReport(scratch);
                 if (report == .object) try report.object.put(scratch, "current", .{ .bool = true });
-                return self.releaseDependencyReport(alloc, request, table, key, .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, report, .{}), .json = true });
+                return self.releaseArtifactReport(alloc, request, table, key, .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, report, .{}), .json = true });
             }
             if (platform_time.monotonicNs() >= deadline) {
-                return self.releaseDependencyReport(alloc, request, table, key, .{ .status = 409, .body = try std.json.Stringify.valueAlloc(alloc, .{
+                return self.releaseArtifactReport(alloc, request, table, key, .{ .status = 409, .body = try std.json.Stringify.valueAlloc(alloc, .{
                     .@"error" = "artifact_not_current",
                     .message = "the artifact did not become current before the wait ended",
                     .retryable = true,
@@ -23812,7 +23866,7 @@ pub const ApiHttpServer = struct {
             }
         }
         try out.print(alloc, "],\"complete\":{},\"traversal\":{f},\"semantics\":\"possible impact: dependency edges establish that outputs consumed the input, not that regenerated bytes differ\"}}", .{ complete, std.json.fmt(req.traversal, .{}) });
-        return self.releaseDependencyReport(alloc, request, table, req.key, .{ .status = 200, .body = try out.toOwnedSlice(alloc), .json = true });
+        return self.releaseArtifactReport(alloc, request, table, req.key, .{ .status = 200, .body = try out.toOwnedSlice(alloc), .json = true });
     }
 
     fn badRequest(alloc: std.mem.Allocator, message: []const u8) !public_table_http.OwnedResponse {
@@ -24084,6 +24138,72 @@ pub const ApiHttpServer = struct {
         try self.refreshArtifactPublishers(table_name, table_before.table_id, request);
     }
 
+    /// Pin the destination identity before reading inspection data. A raw
+    /// manifest can contain producer state, source URLs and earlier retries.
+    /// A grant on the destination alone cannot authorize that history.
+    const ManifestAdmission = struct {
+        server: *ApiHttpServer,
+        reads: table_reads.TableReadSource,
+        request: api_operation.RequestContext,
+        table: []const u8,
+        key: []const u8,
+        owner_id: ?u64 = null,
+
+        fn capture(server: *ApiHttpServer, arena: std.mem.Allocator, request: api_operation.RequestContext, table: []const u8, key: []const u8) !ManifestAdmission {
+            try request.ensureActive();
+            var admission = ManifestAdmission{
+                .server = server,
+                .reads = server.table_reads orelse return error.NotFound,
+                .request = request,
+                .table = table,
+                .key = key,
+            };
+            if (server.cfg.auth_enabled or request.principal != null) {
+                admission.request = try artifactReadBudget(request);
+                const route = try table_catalog.routedGroupSnapshotUntil(arena, server.catalogSource(), table, key, admission.request.deadline_ns);
+                const fence = route.fence() orelse return error.TopologyChanged;
+                admission.owner_id = fence.table_id;
+            }
+            return admission;
+        }
+
+        fn visibility(self: ManifestAdmission, arena: std.mem.Allocator, items: []const db_mod.types.DocumentArtifactManifest) !?[]const bool {
+            try self.request.ensureActive();
+            const id = self.owner_id orelse return null;
+            if (items.len == 0) return null;
+            const names = try arena.alloc([]const u8, items.len);
+            for (items, names) |item, *name| {
+                if (!std.mem.eql(u8, item.document_id, self.key) or item.artifact_name.len == 0) return error.InvalidDependencyState;
+                name.* = item.artifact_name;
+            }
+            const catalog = try ProjectionCatalog.capture(self.server, arena, self.request, self.table, id);
+            const visible = try arena.alloc(bool, names.len);
+            try self.server.derivedReadMask(arena, self.request, self.reads, catalog.tables, catalog.owner, names, visible);
+            return visible;
+        }
+
+        fn filterList(self: ManifestAdmission, alloc: std.mem.Allocator, arena: std.mem.Allocator, list: *db_mod.types.DocumentArtifactManifestList) !void {
+            if (!std.mem.eql(u8, list.document_id, self.key)) return error.InvalidDependencyState;
+            const visible = (try self.visibility(arena, list.artifacts)) orelse return;
+            const count = std.mem.count(bool, visible, &.{true});
+            if (count == visible.len) return;
+            // Allocate the exact result before transferring or freeing any
+            // elements, so deinit always owns a complete allocation.
+            const kept = try alloc.alloc(db_mod.types.DocumentArtifactManifest, count);
+            var next: usize = 0;
+            for (list.artifacts, visible) |*item, allowed| {
+                if (allowed) {
+                    kept[next] = item.*;
+                    next += 1;
+                } else {
+                    item.deinit(alloc);
+                }
+            }
+            alloc.free(list.artifacts);
+            list.artifacts = kept;
+        }
+    };
+
     fn documentArtifactReadError(err: anyerror, table: []const u8, key: []const u8, name: ?[]const u8) public_table_http.TableApi.ExecuteDocumentArtifactManifestsError {
         return switch (err) {
             error.DocIdentityNamespaceMismatch => error.DocIdentityUnavailable,
@@ -24100,11 +24220,15 @@ pub const ApiHttpServer = struct {
             error.StorageOwnerAdmissionPending,
             error.WriterLocked,
             error.CatalogRoutingSnapshotTimeout,
+            error.CatalogGenerationChanged,
+            error.TopologyChanged,
+            error.StorageReadTemporarilyUnavailable,
+            error.MetadataUnavailable,
             error.Timeout,
             => error.StorageReadTemporarilyUnavailable,
             error.Canceled, error.Cancelled => error.Canceled,
             error.DeadlineExceeded => error.DeadlineExceeded,
-            error.NotFound, error.TableNotFound, error.InvalidArgument => error.NotFound,
+            error.NotFound, error.TableNotFound, error.InvalidArgument, error.Forbidden => error.NotFound,
             else => {
                 if (@import("read_operational_errors.zig").normalizeDistributedQueryOperationalError(err) == error.DistributedQueryUnavailable)
                     return error.StorageReadTemporarilyUnavailable;
@@ -24123,12 +24247,24 @@ pub const ApiHttpServer = struct {
         request: api_operation.RequestContext,
     ) public_table_http.TableApi.ExecuteDocumentArtifactManifestError!db_mod.types.DocumentArtifactManifest {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
-        try ensureTableOperationActive(request);
-        const source = self.table_reads orelse return error.NotFound;
-        return (source.documentArtifactManifest(alloc, table_name, doc_key, artifact_name, .read_index) catch |err| {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const access = ManifestAdmission.capture(self, arena.allocator(), request, table_name, doc_key) catch |err|
+            return documentArtifactReadError(err, table_name, doc_key, artifact_name);
+        var manifest = (access.reads.documentArtifactManifestControlled(alloc, table_name, doc_key, artifact_name, .read_index, .{
+            .execution_deadline_ns = access.request.deadline_ns,
+            .execution_io = access.request.deadline_io,
+            .cancellation = if (access.request.cancellation.ptr != null) access.request.cancellation else null,
+        }) catch |err| {
             if (err == error.ResourceBudgetExceeded) return error.ResourceBudgetExceeded;
             return documentArtifactReadError(err, table_name, doc_key, artifact_name);
-        }) orelse error.NotFound;
+        }) orelse return error.NotFound;
+        errdefer manifest.deinit(alloc);
+        if (!std.mem.eql(u8, manifest.artifact_name, artifact_name)) return error.NotFound;
+        const visible = access.visibility(arena.allocator(), &.{manifest}) catch |err|
+            return documentArtifactReadError(err, table_name, doc_key, artifact_name);
+        if (visible) |mask| if (!mask[0]) return error.NotFound;
+        return manifest;
     }
 
     fn executePublicDocumentArtifactManifests(
@@ -24139,10 +24275,20 @@ pub const ApiHttpServer = struct {
         request: api_operation.RequestContext,
     ) public_table_http.TableApi.ExecuteDocumentArtifactManifestsError!db_mod.types.DocumentArtifactManifestList {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
-        try ensureTableOperationActive(request);
-        const source = self.table_reads orelse return error.NotFound;
-        return (source.documentArtifactManifests(alloc, table_name, doc_key, .read_index) catch |err|
-            return documentArtifactReadError(err, table_name, doc_key, null)) orelse error.NotFound;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const access = ManifestAdmission.capture(self, arena.allocator(), request, table_name, doc_key) catch |err|
+            return documentArtifactReadError(err, table_name, doc_key, null);
+        var list = (access.reads.documentArtifactManifestsControlled(alloc, table_name, doc_key, .read_index, .{
+            .execution_deadline_ns = access.request.deadline_ns,
+            .execution_io = access.request.deadline_io,
+            .cancellation = if (access.request.cancellation.ptr != null) access.request.cancellation else null,
+        }) catch |err|
+            return documentArtifactReadError(err, table_name, doc_key, null)) orelse return error.NotFound;
+        errdefer list.deinit(alloc);
+        access.filterList(alloc, arena.allocator(), &list) catch |err|
+            return documentArtifactReadError(err, table_name, doc_key, null);
+        return list;
     }
 
     fn executePublicReprocessDocumentArtifact(
@@ -30881,7 +31027,11 @@ pub const ApiHttpServer = struct {
         if (control_job) parsed.value.target = "index";
         repair_jobs.validateStartRequest(parsed.value) catch return try publicOperationTextResponse(self.alloc, 400, "invalid repair job request");
 
-        const encoded = try self.repair_job_store.startJob(self.alloc, table_name, .{
+        const owner_table_id = self.catalogJobOwner(table_name) catch |err| switch (err) {
+            error.NotFound => return publicOperationTextResponse(self.alloc, 404, "not found"),
+            else => return err,
+        };
+        const encoded = try self.repair_job_store.startJobForTable(self.alloc, table_name, owner_table_id, .{
             .target = parsed.value.target,
             .control = parsed.value.control,
             .repair_id = parsed.value.repair_id,
@@ -30903,16 +31053,54 @@ pub const ApiHttpServer = struct {
         return try self.catalogJobResponse(repair_jobs.JobState, 202, encoded);
     }
 
-    pub fn handlePublicTableRepairJob(self: *ApiHttpServer, table_name: []const u8, encoded_job_id: []const u8) !public_table_http.OwnedResponse {
-        const job_id = parseArtifactReprocessJobId(encoded_job_id) catch return try publicOperationTextResponse(self.alloc, 400, "invalid job id");
-        const encoded = (try self.repair_job_store.loadJobAlloc(self.alloc, job_id)) orelse return try publicOperationTextResponse(self.alloc, 404, "not found");
-        defer self.alloc.free(encoded);
-        var parsed = std.json.parseFromSlice(repair_jobs.JobState, self.alloc, encoded, .{ .ignore_unknown_fields = true }) catch {
-            return try publicOperationTextResponse(self.alloc, 500, "repair job failed");
+    pub fn handlePublicTableRepairJob(self: *ApiHttpServer, alloc: std.mem.Allocator, request: api_operation.RequestContext, table_name: []const u8, encoded_job_id: []const u8) !public_table_http.OwnedResponse {
+        try request.ensureActive();
+        const job_id = parseArtifactReprocessJobId(encoded_job_id) catch return try publicOperationTextResponse(alloc, 400, "invalid job id");
+        const encoded = (try self.repair_job_store.loadJobAlloc(alloc, job_id)) orelse return try publicOperationTextResponse(alloc, 404, "not found");
+        defer alloc.free(encoded);
+        var parsed = std.json.parseFromSlice(repair_jobs.JobState, alloc, encoded, .{ .ignore_unknown_fields = true }) catch {
+            return try publicOperationTextResponse(alloc, 500, "repair job failed");
         };
         defer parsed.deinit();
-        if (!std.mem.eql(u8, parsed.value.table_name, table_name)) return try publicOperationTextResponse(self.alloc, 404, "not found");
-        return try self.catalogJobResponse(repair_jobs.JobState, 200, encoded);
+        const job = parsed.value;
+        if (!std.mem.eql(u8, job.table_name, table_name)) return publicOperationTextResponse(alloc, 404, "not found");
+        const protected = self.cfg.auth_enabled or request.principal != null;
+        const bounded = if (protected) try artifactReadBudget(request) else request;
+        if (protected) {
+            const owner_id = job.owner_table_id orelse return publicOperationTextResponse(alloc, 404, "not found");
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const catalog = ProjectionCatalog.capture(self, a, bounded, table_name, owner_id) catch |err| switch (err) {
+                error.TableNotFound, error.CatalogGenerationChanged => return publicOperationTextResponse(alloc, 404, "not found"),
+                else => return err,
+            };
+            const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
+            const selected = try @import("context_index_access.zig").selectAlloc(a, catalog.owner.indexes_json, .{ .fields = &.{"_artifacts"} });
+            self.requireDerivedProjectionReads(alloc, bounded, reads, catalog.tables, catalog.owner, selected.roots, .maintenance) catch |err| switch (err) {
+                error.Forbidden, error.NotFound, error.ContextSourceTableUnavailable => return publicOperationTextResponse(alloc, 404, "not found"),
+                else => return err,
+            };
+        } else if (job.control == null and repair_jobs.isTerminalPhase(job.phase)) {
+            // A terminal report obtains a live failure summary during rendering.
+            self.requireCatalogJobOwner(table_name, job.owner_table_id) catch |err| switch (err) {
+                error.NotFound => return publicOperationTextResponse(alloc, 404, "not found"),
+                else => return err,
+            };
+        }
+        try bounded.ensureActive();
+        var response = try self.catalogJobResponseAlloc(alloc, repair_jobs.JobState, 200, encoded);
+        errdefer response.deinit(alloc);
+        self.requireCatalogJobOwner(table_name, job.owner_table_id) catch |err| switch (err) {
+            error.NotFound => {
+                const missing = try publicOperationTextResponse(alloc, 404, "not found");
+                response.deinit(alloc);
+                return missing;
+            },
+            else => return err,
+        };
+        try bounded.ensureActive();
+        return response;
     }
 
     pub fn handlePublicAdvanceTableRepairJob(self: *ApiHttpServer, table_name: []const u8, encoded_job_id: []const u8) !public_table_http.OwnedResponse {
@@ -30924,6 +31112,10 @@ pub const ApiHttpServer = struct {
         };
         defer parsed.deinit();
         if (!std.mem.eql(u8, parsed.value.table_name, table_name)) return try publicOperationTextResponse(self.alloc, 404, "not found");
+        self.requireCatalogJobOwner(table_name, parsed.value.owner_table_id) catch |err| switch (err) {
+            error.NotFound => return publicOperationTextResponse(self.alloc, 404, "not found"),
+            else => return err,
+        };
         return try self.advanceTableRepairJobState(table_name, parsed.value);
     }
 
@@ -30936,6 +31128,10 @@ pub const ApiHttpServer = struct {
         };
         defer parsed.deinit();
         if (!std.mem.eql(u8, parsed.value.table_name, table_name)) return try publicOperationTextResponse(self.alloc, 404, "not found");
+        self.requireCatalogJobOwner(table_name, parsed.value.owner_table_id) catch |err| switch (err) {
+            error.NotFound => return publicOperationTextResponse(self.alloc, 404, "not found"),
+            else => return err,
+        };
         const cancelled = try self.repair_job_store.requestCancel(self.alloc, parsed.value);
         defer self.alloc.free(cancelled);
         var parsed_cancelled = std.json.parseFromSlice(repair_jobs.JobState, self.alloc, cancelled, .{ .ignore_unknown_fields = true }) catch {
@@ -31182,6 +31378,14 @@ pub const ApiHttpServer = struct {
     }
 
     fn runTableRepairJobPass(self: *ApiHttpServer, table_name: []const u8, running_state: repair_jobs.JobState) ![]u8 {
+        // A restart or deferred worker may outlive the original table.
+        // Never issue a repair or a durable pause against its replacement.
+        if (!std.mem.eql(u8, table_name, running_state.table_name))
+            return self.repair_job_store.markPhase(self.alloc, running_state, .failed, "TableNotFound");
+        self.requireCatalogJobOwner(table_name, running_state.owner_table_id) catch |err| switch (err) {
+            error.NotFound => return self.repair_job_store.markPhase(self.alloc, running_state, .failed, "TableNotFound"),
+            else => return self.repair_job_store.recordRetryableFailure(self.alloc, running_state, @errorName(err)),
+        };
         const source = self.table_writes orelse {
             return try self.repair_job_store.markPhase(self.alloc, running_state, .failed, "method not allowed");
         };
@@ -31190,6 +31394,7 @@ pub const ApiHttpServer = struct {
         };
         if (repair_jobs.requiresDurableCancel(running_state)) {
             var cancel_result = (source.repairArtifactIssuesControlled(self.alloc, table_name, .{
+                .owner_table_id = running_state.owner_table_id,
                 .target = .index,
                 .index_name = running_state.index,
                 .limit = running_state.limit,
@@ -31216,6 +31421,7 @@ pub const ApiHttpServer = struct {
             .attempt_id = running_state.attempt_id,
         };
         var result = (source.repairArtifactIssuesControlled(self.alloc, table_name, .{
+            .owner_table_id = running_state.owner_table_id,
             .target = target,
             .control = running_state.control,
             .repair_id = if (running_state.repair_id) |raw| try std.fmt.parseInt(u128, raw, 10) else null,
@@ -31306,7 +31512,7 @@ pub const ApiHttpServer = struct {
         if (result.status != 201) return result;
         result.deinit(self.alloc);
         const job = update.job orelse return publicOperationJsonResponse(self.alloc, 200, "{}");
-        const encoded = self.artifact_reprocess_job_store.startJob(self.alloc, table_name, artifact_name, job) catch return publicOperationTextResponse(self.alloc, 503, "model updated but reprocess job creation failed");
+        const encoded = self.artifact_reprocess_job_store.startJobForTable(self.alloc, table_name, before.table_id, artifact_name, job) catch return publicOperationTextResponse(self.alloc, 503, "model updated but reprocess job creation failed");
         defer self.alloc.free(encoded);
         return self.catalogJobResponse(artifact_reprocess_jobs.JobState, 202, encoded);
     }
@@ -31323,7 +31529,11 @@ pub const ApiHttpServer = struct {
         if (parsed.value.reasons.len != 0 and parsed.value.selection != .needs_review) return try publicOperationTextResponse(self.alloc, 400, "reasons require needs_review");
         if (parsed.value.selection == .previous_model or parsed.value.model_binding != null) return publicOperationTextResponse(self.alloc, 400, "previous_model requires a model replacement");
         if (parsed.value.selection == .preview_review) return try publicOperationTextResponse(self.alloc, 400, "use dry_run on the bounded reprocess endpoint");
-        const encoded = try self.artifact_reprocess_job_store.startJob(self.alloc, table_name, artifact_name, parsed.value);
+        const owner = self.catalogJobOwner(table_name) catch |err| switch (err) {
+            error.NotFound => return publicOperationTextResponse(self.alloc, 404, "table not found"),
+            else => return err,
+        };
+        const encoded = try self.artifact_reprocess_job_store.startJobForTable(self.alloc, table_name, owner, artifact_name, parsed.value);
         defer self.alloc.free(encoded);
         if (parsed.value.advance) {
             var parsed_state = std.json.parseFromSlice(artifact_reprocess_jobs.JobState, self.alloc, encoded, .{ .ignore_unknown_fields = true }) catch {
@@ -31335,20 +31545,45 @@ pub const ApiHttpServer = struct {
         return try self.catalogJobResponse(artifact_reprocess_jobs.JobState, 202, encoded);
     }
 
-    pub fn handlePublicDocumentArtifactReprocessJob(self: *ApiHttpServer, table_name: []const u8, encoded_artifact_name: []const u8, encoded_job_id: []const u8) !public_table_http.OwnedResponse {
-        const artifact_name = try decodeRequestPathParamAlloc(self.alloc, encoded_artifact_name);
-        defer self.alloc.free(artifact_name);
-        const job_id = parseArtifactReprocessJobId(encoded_job_id) catch return try publicOperationTextResponse(self.alloc, 400, "invalid job id");
-        const encoded = (try self.artifact_reprocess_job_store.loadJobAlloc(self.alloc, job_id)) orelse return try publicOperationTextResponse(self.alloc, 404, "not found");
-        defer self.alloc.free(encoded);
-        var parsed = std.json.parseFromSlice(artifact_reprocess_jobs.JobState, self.alloc, encoded, .{ .ignore_unknown_fields = true }) catch {
-            return try publicOperationTextResponse(self.alloc, 500, "artifact reprocess job failed");
+    pub fn handlePublicDocumentArtifactReprocessJob(self: *ApiHttpServer, alloc: std.mem.Allocator, request: api_operation.RequestContext, table_name: []const u8, encoded_artifact_name: []const u8, encoded_job_id: []const u8) !public_table_http.OwnedResponse {
+        try request.ensureActive();
+        const artifact_name = try decodeRequestPathParamAlloc(alloc, encoded_artifact_name);
+        defer alloc.free(artifact_name);
+        const job_id = parseArtifactReprocessJobId(encoded_job_id) catch return try publicOperationTextResponse(alloc, 400, "invalid job id");
+        const encoded = (try self.artifact_reprocess_job_store.loadJobAlloc(alloc, job_id)) orelse return try publicOperationTextResponse(alloc, 404, "not found");
+        defer alloc.free(encoded);
+        var parsed = std.json.parseFromSlice(artifact_reprocess_jobs.JobState, alloc, encoded, .{ .ignore_unknown_fields = true }) catch {
+            return try publicOperationTextResponse(alloc, 500, "artifact reprocess job failed");
         };
         defer parsed.deinit();
         if (!std.mem.eql(u8, parsed.value.table_name, table_name) or !std.mem.eql(u8, parsed.value.artifact_name, artifact_name)) {
-            return try publicOperationTextResponse(self.alloc, 404, "not found");
+            return try publicOperationTextResponse(alloc, 404, "not found");
         }
-        return try self.catalogJobResponse(artifact_reprocess_jobs.JobState, 200, encoded);
+        if (self.cfg.auth_enabled or request.principal != null) {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const bounded = try artifactReadBudget(request);
+            const catalog = try ProjectionCatalog.capture(self, arena.allocator(), bounded, table_name, null);
+            if (parsed.value.owner_table_id != catalog.owner.table_id) return publicOperationTextResponse(alloc, 404, "not found");
+            const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
+            self.requireDerivedProjectionReads(alloc, bounded, reads, catalog.tables, catalog.owner, &.{artifact_name}, .range) catch |err| switch (err) {
+                error.Forbidden, error.NotFound, error.ContextSourceTableUnavailable => return publicOperationTextResponse(alloc, 404, "not found"),
+                else => return err,
+            };
+            try bounded.ensureActive();
+        }
+        var response = try self.catalogJobResponseAlloc(alloc, artifact_reprocess_jobs.JobState, 200, encoded);
+        errdefer response.deinit(alloc);
+        self.requireCatalogJobOwner(table_name, parsed.value.owner_table_id) catch |err| switch (err) {
+            error.NotFound => {
+                const missing = try publicOperationTextResponse(alloc, 404, "not found");
+                response.deinit(alloc);
+                return missing;
+            },
+            else => return err,
+        };
+        try request.ensureActive();
+        return response;
     }
 
     pub fn handlePublicAdvanceDocumentArtifactReprocessJob(self: *ApiHttpServer, table_name: []const u8, encoded_artifact_name: []const u8, encoded_job_id: []const u8) !public_table_http.OwnedResponse {
@@ -31380,6 +31615,10 @@ pub const ApiHttpServer = struct {
         if (!std.mem.eql(u8, parsed.value.table_name, table_name) or !std.mem.eql(u8, parsed.value.artifact_name, artifact_name)) {
             return try publicOperationTextResponse(self.alloc, 404, "not found");
         }
+        self.requireCatalogJobOwner(table_name, parsed.value.owner_table_id) catch |err| switch (err) {
+            error.NotFound => return publicOperationTextResponse(self.alloc, 404, "not found"),
+            else => return err,
+        };
         if (artifact_reprocess_jobs.isTerminalPhase(parsed.value.phase)) {
             return try self.catalogJobResponse(artifact_reprocess_jobs.JobState, 200, encoded);
         }
@@ -31393,6 +31632,10 @@ pub const ApiHttpServer = struct {
     }
 
     fn advanceDocumentArtifactReprocessJobState(self: *ApiHttpServer, table_name: []const u8, artifact_name: []const u8, state: artifact_reprocess_jobs.JobState) !public_table_http.OwnedResponse {
+        self.requireCatalogJobOwner(table_name, state.owner_table_id) catch |err| switch (err) {
+            error.NotFound => return publicOperationTextResponse(self.alloc, 404, "not found"),
+            else => return err,
+        };
         if (artifact_reprocess_jobs.isTerminalPhase(state.phase)) {
             const encoded = try artifact_reprocess_jobs.encodeState(self.alloc, state);
             defer self.alloc.free(encoded);
@@ -31409,6 +31652,7 @@ pub const ApiHttpServer = struct {
                 return response;
             }) orelse return publicOperationTextResponse(self.alloc, 404, "table not found");
             defer metadata_table_manager.freeTable(self.alloc, table);
+            if (state.owner_table_id) |owner| if (owner != table.table_id) return publicOperationTextResponse(self.alloc, 404, "not found");
             break :blk try artifact_reprocess_jobs.ModelChange.stillInstalled(self.alloc, table.indexes_json, artifact_name, binding);
         } else true;
         const begin = try self.artifact_reprocess_job_store.beginAdvance(self.alloc, state);
@@ -31438,6 +31682,7 @@ pub const ApiHttpServer = struct {
         for (running_state.shard_cursors, shard_resumes) |cursor, *out_resume|
             out_resume.* = .fromCursor(cursor);
         const req = db_mod.types.DocumentArtifactTableReprocessRequest{
+            .owner_table_id = running_state.owner_table_id,
             .defer_unassigned = true,
             .resume_from_key = shard_resumes.len == 0 and running_state.next_key != null,
             .from_key = if (shard_resumes.len > 0) "" else (running_state.next_key orelse running_state.from_key),
@@ -32932,17 +33177,23 @@ pub const ApiHttpServer = struct {
     }
 
     fn catalogJobResponse(self: *ApiHttpServer, comptime State: type, status: u16, encoded: []const u8) !public_table_http.OwnedResponse {
+        return self.catalogJobResponseAlloc(self.alloc, State, status, encoded);
+    }
+
+    fn catalogJobResponseAlloc(self: *ApiHttpServer, alloc: std.mem.Allocator, comptime State: type, status: u16, encoded: []const u8) !public_table_http.OwnedResponse {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
         var state = try std.json.parseFromSliceLeaky(State, a, encoded, .{ .ignore_unknown_fields = true });
         if (comptime State == artifact_reprocess_jobs.JobState) {
+            state.owner_table_id = null;
             state.model_binding = null;
             // This freshly parsed cursor array belongs to the response
             // arena. Keep deferred range markers in the durable job only.
             for (@constCast(state.shard_cursors)) |*cursor| cursor.initial_bound = null;
         }
         if (comptime State == repair_jobs.JobState) {
+            state.owner_table_id = null;
             state.auto_advance = null;
             state.pending_observation = null;
             state.pending_index_groups = null;
@@ -32950,6 +33201,8 @@ pub const ApiHttpServer = struct {
             state.document_page_retry_at_millis = null;
             state.resume_document_page = false;
             state.observe_index_groups = null;
+            state.result.pending_index_groups = null;
+            state.result.pending_document_pages = null;
             state.result.terminal_error = null;
             if (state.control == null and repair_jobs.isTerminalPhase(state.phase)) {
                 // Live from the repair issues, which stay the source of truth
@@ -32967,7 +33220,7 @@ pub const ApiHttpServer = struct {
         var names = RestoreCatalogNames{ .source = self.source, .arena = a };
         const target = try system_catalog.Target.parse(try names.resolve(state.table_name));
         state.table_name = try target.displayNameAlloc(a);
-        return .{ .status = status, .json = true, .body = try std.json.Stringify.valueAlloc(self.alloc, state, .{ .emit_null_optional_fields = false }) };
+        return .{ .status = status, .json = true, .body = try std.json.Stringify.valueAlloc(alloc, state, .{ .emit_null_optional_fields = false }) };
     }
 
     /// Request-arena-owned projection shared by authorization and rendering.
@@ -55369,7 +55622,7 @@ test "api http server preserves public query availability errors" {
             return self.query_error;
         }
 
-        fn artifactManifests(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: raft_mod.ReadConsistency) !?db_mod.types.DocumentArtifactManifestList {
+        fn artifactManifests(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: raft_mod.ReadConsistency, _: db_mod.types.LookupOptions) !?db_mod.types.DocumentArtifactManifestList {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.query_error;
         }
@@ -59718,7 +59971,11 @@ test "artifact graph expansion rechecks historical target producers and rejects 
             try std.testing.expectEqualStrings("entities", table);
             try std.testing.expectEqual(@as(u64, 32), group);
             try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
-            try std.testing.expect(std.mem.indexOf(u8, opts.relational_topology_json, "summary") != null);
+            if (std.mem.indexOf(u8, opts.relational_topology_json, "public_sibling") != null and
+                std.mem.indexOf(u8, opts.relational_topology_json, "summary") == null)
+                return .{ .version = 1, .json = try a.dupe(u8, "[]") };
+            try std.testing.expect(std.mem.indexOf(u8, opts.relational_topology_json, "summary") != null or
+                std.mem.indexOf(u8, opts.relational_topology_json, "all_artifact_publication_audiences") != null);
             return .{ .version = 1, .json = try a.dupe(u8, "[\"srv:9\"]") };
         }
     };
@@ -59902,6 +60159,14 @@ test "artifact graph expansion rechecks historical target producers and rejects 
             try std.testing.expectError(error.NotFound, server.handlePublicArtifactDependencies(a, point, "entities", "item", "summary", true, 0));
             try std.testing.expectEqual(2, fixture.poll.?.reports);
         }
+        // Manifest handlers use the same boundary after serializing their
+        // source metadata. A failed storage read has no manifest to check.
+        fixture.poll = .{ .pending = false, .outcome = .moved, .reports = 2 };
+        try std.testing.expectError(error.NotFound, server.releaseArtifactReport(a, point, "entities", "item", .{ .status = 200, .body = try a.dupe(u8, "manifest") }));
+        var unavailable = try server.releaseArtifactReport(a, point, "entities", "item", .{ .status = 503, .body = try a.dupe(u8, "unavailable") });
+        defer unavailable.deinit(a);
+        try std.testing.expectEqual(503, unavailable.status);
+        try std.testing.expectEqual(1, fixture.poll.?.rows);
         fixture.poll = .{ .pending = false, .outcome = .canceled };
         try std.testing.expectError(error.Canceled, server.handlePublicArtifactDependencies(a, point, "entities", "item", "summary", true, 0));
         fixture.stopped = false;
@@ -59911,6 +60176,119 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         defer unfiltered.deinit(a);
         try std.testing.expectEqual(200, unfiltered.status);
         try std.testing.expectEqual(0, fixture.poll.?.rows);
+
+        // The declaration disappeared, but the summary's retained audience
+        // still names private. Keep the independent public sibling in place.
+        fixture.tables[0].indexes_json = "{}";
+        server.table_reads = binding.reads;
+        identity.?.permissions = permissions[0..1];
+        // A repair status can expose a cursor before the first pass. The
+        // original table and every producer must still be readable.
+        {
+            const repair_json = try server.repair_job_store.startJobForTable(a_ctx, "entities", 7, .{ .advance = false, .cursor = "private-cursor" });
+            const repair = try std.json.parseFromSliceLeaky(repair_jobs.JobState, a_ctx, repair_json, .{});
+            const repair_id = try std.fmt.allocPrint(a_ctx, "{d}", .{repair.job_id});
+            var repair_denied = try server.handlePublicTableRepairJob(a, point, "entities", repair_id);
+            defer repair_denied.deinit(a);
+            try std.testing.expectEqual(404, repair_denied.status);
+            try std.testing.expectEqualStrings("not found", repair_denied.body);
+            identity.?.permissions = &permissions;
+            identity.?.row_filter = &scope;
+            var repair_restricted = try server.handlePublicTableRepairJob(a, point, "entities", repair_id);
+            defer repair_restricted.deinit(a);
+            try std.testing.expectEqual(404, repair_restricted.status);
+            identity.?.row_filter = &.{};
+            var visible_job = try server.handlePublicTableRepairJob(a, point, "entities", repair_id);
+            defer visible_job.deinit(a);
+            try std.testing.expectEqual(200, visible_job.status);
+            try std.testing.expect(std.mem.indexOf(u8, visible_job.body, "private-cursor") != null);
+            try std.testing.expect(std.mem.indexOf(u8, visible_job.body, "owner_table_id") == null);
+
+            const legacy_json = try server.repair_job_store.startJob(a_ctx, "entities", .{ .advance = false });
+            const legacy_job = try std.json.parseFromSliceLeaky(repair_jobs.JobState, a_ctx, legacy_json, .{});
+            const legacy_id = try std.fmt.allocPrint(a_ctx, "{d}", .{legacy_job.job_id});
+            var unbound = try server.handlePublicTableRepairJob(a, point, "entities", legacy_id);
+            defer unbound.deinit(a);
+            try std.testing.expectEqual(404, unbound.status);
+
+            fixture.tables[0].table_id = 8;
+            var repair_detached = try server.handlePublicTableRepairJob(a, point, "entities", repair_id);
+            defer repair_detached.deinit(a);
+            try std.testing.expectEqual(404, repair_detached.status);
+            var detached_advance = try server.handlePublicAdvanceTableRepairJob("entities", repair_id);
+            defer detached_advance.deinit(server.alloc);
+            try std.testing.expectEqual(404, detached_advance.status);
+            var detached_cancel = try server.handlePublicCancelTableRepairJob("entities", repair_id);
+            defer detached_cancel.deinit(server.alloc);
+            try std.testing.expectEqual(404, detached_cancel.status);
+            const begun = try server.repair_job_store.beginAdvance(a_ctx, repair);
+            try std.testing.expect(begun.started);
+            const running_repair = try std.json.parseFromSliceLeaky(repair_jobs.JobState, a_ctx, begun.encoded, .{});
+            const stopped_json = try server.runTableRepairJobPass("entities", running_repair);
+            defer server.alloc.free(stopped_json);
+            const stopped_repair = try std.json.parseFromSliceLeaky(repair_jobs.JobState, a_ctx, stopped_json, .{});
+            try std.testing.expectEqualStrings("failed", stopped_repair.phase);
+            try std.testing.expectEqualStrings("TableNotFound", stopped_repair.last_error.?);
+            fixture.tables[0].table_id = 7;
+            identity.?.permissions = permissions[0..1];
+        }
+
+        const access = try ApiHttpServer.ManifestAdmission.capture(&server, a_ctx, point, "entities", "item");
+        const entries = try a.alloc(db_mod.types.DocumentArtifactManifest, 2);
+        for (entries, [_][]const u8{ "summary", "public_sibling" }) |*entry, name| entry.* = .{
+            .document_id = try a.dupe(u8, "item"),
+            .artifact_name = try a.dupe(u8, name),
+            .artifact_id = try a.dupe(u8, name),
+            .manifest_json = try a.dupe(u8, name),
+        };
+        var list: db_mod.types.DocumentArtifactManifestList = .{ .document_id = try a.dupe(u8, "item"), .artifacts = entries };
+        defer list.deinit(a);
+        try std.testing.expect(!(try access.visibility(a_ctx, entries[0..1])).?[0]);
+        identity.?.permissions = &permissions;
+        try std.testing.expect((try access.visibility(a_ctx, entries[0..1])).?[0]);
+        identity.?.permissions = permissions[0..1];
+        try access.filterList(a, a_ctx, &list);
+        try std.testing.expectEqual(1, list.artifacts.len);
+        try std.testing.expectEqualStrings("public_sibling", list.artifacts[0].manifest_json);
+        fixture.tables[0].table_id = 8;
+        try std.testing.expectError(error.CatalogGenerationChanged, access.filterList(a, a_ctx, &list));
+        fixture.tables[0].table_id = 7;
+
+        // Job polling also returns document keys. Removing the declaration
+        // cannot authorize a job from a retained private producer.
+        const queued = try server.artifact_reprocess_job_store.startJobForTable(a_ctx, "entities", fixture.tables[0].table_id, "summary", .{ .advance = false, .from_key = "private-bound" });
+        const job = try std.json.parseFromSliceLeaky(artifact_reprocess_jobs.JobState, a_ctx, queued, .{});
+        const id = try std.fmt.allocPrint(a_ctx, "{d}", .{job.job_id});
+        var missing_source = try server.handlePublicDocumentArtifactReprocessJob(a, point, "entities", "summary", id);
+        defer missing_source.deinit(a);
+        try std.testing.expectEqual(404, missing_source.status);
+        try std.testing.expectEqualStrings("not found", missing_source.body);
+        identity.?.permissions = &permissions;
+        identity.?.row_filter = &scope;
+        var filtered_job = try server.handlePublicDocumentArtifactReprocessJob(a, point, "entities", "summary", id);
+        defer filtered_job.deinit(a);
+        try std.testing.expectEqual(404, filtered_job.status);
+        try std.testing.expectEqualStrings("not found", filtered_job.body);
+        identity.?.row_filter = &.{};
+        var complete = try server.handlePublicDocumentArtifactReprocessJob(a, point, "entities", "summary", id);
+        defer complete.deinit(a);
+        try std.testing.expectEqual(200, complete.status);
+        try std.testing.expect(std.mem.indexOf(u8, complete.body, "private-bound") != null);
+        try std.testing.expect(std.mem.indexOf(u8, complete.body, "owner_table_id") == null);
+        fixture.tables[0].table_id = 8;
+        var replaced = try server.handlePublicDocumentArtifactReprocessJob(a, point, "entities", "summary", id);
+        defer replaced.deinit(a);
+        try std.testing.expectEqual(404, replaced.status);
+        try std.testing.expectEqualStrings("not found", replaced.body);
+        var unowned = try server.handlePublicCancelDocumentArtifactReprocessJob("entities", "summary", id);
+        defer unowned.deinit(server.alloc);
+        try std.testing.expectEqual(404, unowned.status);
+        var detached = try server.handlePublicAdvanceDocumentArtifactReprocessJob("entities", "summary", id);
+        defer detached.deinit(server.alloc);
+        try std.testing.expectEqual(404, detached.status);
+        fixture.tables[0].table_id = 7;
+        const current = (try server.artifact_reprocess_job_store.loadJobAlloc(a_ctx, job.job_id)).?;
+        try std.testing.expectEqualStrings(queued, current);
     }
 
     // Projected documents include current declarations. Remove the

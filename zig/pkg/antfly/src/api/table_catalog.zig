@@ -564,6 +564,7 @@ pub const RoutingGeneration = struct {
 };
 
 pub const RepairRoute = struct {
+    table_id: u64,
     fence: u64,
     group_present: bool = false,
 };
@@ -790,12 +791,12 @@ pub const RoutingSession = struct {
 
     pub fn repairRoute(self: *const RoutingSession, table_name: []const u8, group_id: ?u64, budget: RoutingBudget) !?RepairRoute {
         const view = (try self.repairRoutingView(table_name, budget)) orelse return null;
-        const id = group_id orelse return .{ .fence = view.fence };
+        const id = group_id orelse return .{ .table_id = view.table_id, .fence = view.fence };
         _ = self.rangeForGroup(view.table_id, id, budget) catch |err| switch (err) {
-            error.TopologyChanged => return .{ .fence = view.fence },
+            error.TopologyChanged => return .{ .table_id = view.table_id, .fence = view.fence },
             else => return err,
         };
-        return .{ .fence = view.fence, .group_present = true };
+        return .{ .table_id = view.table_id, .fence = view.fence, .group_present = true };
     }
 
     /// A published group identifies exactly one range in a generation; setup

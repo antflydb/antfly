@@ -451,6 +451,7 @@ def derived_matrix(backend):
     replicated["lineage_wait_loses_admission"] = (
         f"regrant-{backend}",
         f"withdraw-key-{backend}",
+        f"move-row-{backend}",
     )
     replicated["artifact_row_filter_checks_bound_source_image"] = tuple(
         f"{backend}-{source}"
@@ -931,6 +932,22 @@ VOLUME_ONLY_CASES = frozenset(
         if focus not in VOLUME_FOCUSES
     ),
 )
+# A report can contain a subset of a focus. Bind each receipt to the
+# producing case, retaining mounted mode for IDs shared with ordinary runs.
+DERIVED_STORAGE_CASES = {
+    name: backend
+    for focus, backend in (
+        (RAFT_DERIVED_FOCUS, "Raft"),
+        (QUEPAXA_DERIVED_FOCUS, "QuePaxa"),
+    )
+    for name in expected_cases(FOCUSED[focus])
+}
+DATA_ACCOUNT_CASES = expected_cases(FOCUSED[DATA_ACCOUNT_FOCUS])
+PEER_DISK_CASES = expected_cases(FOCUSED[PEER_DISK_FOCUS])
+MANAGED_SQL_CASES = expected_cases(FOCUSED[MANAGED_SQL_FOCUS])
+ROTATION_CASES = expected_cases(FOCUSED[ROTATION_FOCUS])
+RANKED_CASES = expected_cases(FOCUSED[RANKED_FOCUS])
+REMOTE_DOCUMENT_CASES = expected_cases(FOCUSED[REMOTE_DOCUMENT_FOCUS])
 ARCHIVE_REMOUNT_CASES = expected_cases(FOCUSED[NATIVE_FOCUS])
 STANDBY_REMOUNT_CASES = expected_cases(FOCUSED[STANDBY_FOCUS]) | expected_cases(
     FOCUSED[STANDBY_UPGRADE_FOCUS]
@@ -1866,10 +1883,38 @@ CASE_EVIDENCE = {
 }
 
 
+# These measurements are validated directly on each testcase. A duplicate
+# or contradictory copy elsewhere cannot be treated as diagnostic metadata.
+ARCHIVE_MARKER = "encrypted_archive_destination_remount"
+CHECKPOINT_MARKER = "encrypted_checkpoint_volume"
+STANDBY_MARKER = "encrypted_standby_verifier_remount"
+METADATA_MARKER = "encrypted_standby_metadata_key_remount"
+VOLUME_MARKERS = {ARCHIVE_MARKER, CHECKPOINT_MARKER, STANDBY_MARKER, METADATA_MARKER}
+DERIVED_MARKERS = {"raft_derived_storage", "quepaxa_derived_storage"}
+CASE_MEASUREMENTS = {
+    *VOLUME_MARKERS,
+    *DERIVED_MARKERS,
+    *CATALOG_CASES.values(),
+    *CUTOVER_METRICS,
+    "commit_disconnect",
+    "local_managed_rotation",
+}
+
+
 def index_case_evidence(report):
     pending = {prefix: set() for prefix in CASE_EVIDENCE}
+    assigned = {
+        prop
+        for case in report.iter("testcase")
+        for prop in case.findall("./properties/property")
+    }
     for prop in report.iter("property"):
         name = prop.get("name", "")
+        if prop not in assigned and (
+            name in CASE_MEASUREMENTS
+            or name.startswith(("issuer_", "session_expiry_", "tenant_"))
+        ):
+            raise ValueError(f"misplaced case measurement: {name}")
         for prefix, entries in pending.items():
             if name.startswith(prefix):
                 entries.add(prop)
@@ -1881,10 +1926,6 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
     # Keep the full focus when selecting cases. Several checks depend on
     # the grant, backend and volume requirements of the original inventory.
     expected = selected_cases(matrix, selection)
-    archive_marker = "encrypted_archive_destination_remount"
-    checkpoint_marker = "encrypted_checkpoint_volume"
-    standby_marker = "encrypted_standby_verifier_remount"
-    metadata_marker = "encrypted_standby_metadata_key_remount"
     # Only the checkpoint suite intentionally shares an identical matrix
     # between two modes. All other mounted focuses inherit this requirement.
     mounted = require_volume or (
@@ -1894,13 +1935,27 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
     seen = set()
     timings = {}
     report = ET.parse(path)
+    for node in report.iter():
+        if node.tag == "testcase" and any(
+            node.find(tag) is not None for tag in ("failure", "error", "skipped")
+        ):
+            name = f"{node.get('classname')}.py::{node.get('name')}"
+            raise ValueError(f"required test did not pass: {name}")
+        if node.tag in ("failure", "error", "skipped"):
+            raise ValueError("test suite did not pass (misplaced outcome)")
+        if node.tag not in ("testsuite", "testsuites"):
+            continue
+        if any(node.get(key, "0") != "0" for key in ("errors", "failures", "skipped")):
+            raise ValueError("required test suite did not pass")
+        if "tests" in node.attrib and node.get("tests") != str(
+            sum(1 for _ in node.iter("testcase"))
+        ):
+            raise ValueError("test suite count disagrees with recorded cases")
     pending = index_case_evidence(report)
     for case in report.iter("testcase"):
         name = f"{case.get('classname')}.py::{case.get('name')}"
         if name not in expected or name in seen:
             raise ValueError(f"unexpected or repeated test: {name}")
-        if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
-            raise ValueError(f"required test did not pass: {name}")
         # Bind the signer pair and independent verifier to this case even
         # for selected reruns and packaged SDK restore drills.
         if name in SIGNED_NATIVE_CASES:
@@ -1920,20 +1975,20 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 raise ValueError(f"missing or invalid native manifest evidence: {name}")
             pending["native_manifest_"].difference_update(properties)
             timings.setdefault("native_manifests", {})[name] = observed
-        if matrix in (FOCUSED[RAFT_DERIVED_FOCUS], FOCUSED[QUEPAXA_DERIVED_FOCUS]):
-            consensus = "Raft" if matrix == FOCUSED[RAFT_DERIVED_FOCUS] else "QuePaxa"
-            checks = [
-                (prop.get("name"), prop.get("value"))
-                for prop in case.findall("./properties/property")
-                if prop.get("name")
-                in ("raft_derived_storage", "quepaxa_derived_storage")
-            ]
+        checks = [
+            (prop.get("name"), prop.get("value"))
+            for prop in case.findall("./properties/property")
+            if prop.get("name") in DERIVED_MARKERS
+        ]
+        if consensus := DERIVED_STORAGE_CASES.get(name):
             if checks != [
                 (f"{consensus.lower()}_derived_storage", "authenticated-and-scanned")
             ]:
                 raise ValueError(
                     f"missing or invalid {consensus} storage evidence: {name}"
                 )
+        elif checks:
+            raise ValueError(f"misplaced derived storage evidence: {name}")
         if name in QUEPAXA_STATEMENT_CASES:
             properties = case.findall(
                 "./properties/property[@name='quepaxa_statement_grants']"
@@ -1949,25 +2004,26 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         # The remounted owner is a property of the case. A focused rerun
         # must exercise the same storage path as a complete matrix.
         expected_marker = (
-            checkpoint_marker if mounted or name in VOLUME_ONLY_CASES else None
+            CHECKPOINT_MARKER if mounted or name in VOLUME_ONLY_CASES else None
         )
         if name in ARCHIVE_REMOUNT_CASES:
-            expected_marker = archive_marker
+            expected_marker = ARCHIVE_MARKER
         elif name == f"test_standby.py::{STANDBY_METADATA_CASE}":
-            expected_marker = metadata_marker
+            expected_marker = METADATA_MARKER
         elif name in STANDBY_REMOUNT_CASES:
-            expected_marker = standby_marker
+            expected_marker = STANDBY_MARKER
+        markers = [
+            (prop.get("name"), prop.get("value"))
+            for prop in case.findall("./properties/property")
+            if prop.get("name") in VOLUME_MARKERS
+        ]
         if expected_marker:
-            markers = [
-                (prop.get("name"), prop.get("value"))
-                for prop in case.findall("./properties/property")
-                if prop.get("name")
-                in (archive_marker, checkpoint_marker, standby_marker, metadata_marker)
-            ]
             if markers != [(expected_marker, volume_profile())]:
                 raise ValueError(
                     f"missing or invalid encrypted volume evidence: {name}"
                 )
+        elif markers:
+            raise ValueError(f"misplaced encrypted volume evidence: {name}")
         if name in SECONDARY_CASES:
             backend, voters, profile = SECONDARY_CASES[name]
             facts = case.findall(
@@ -1981,7 +2037,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 "data_voters": voters,
                 "protection": profile,
             }
-        if matrix == FOCUSED[DATA_ACCOUNT_FOCUS]:
+        if name in DATA_ACCOUNT_CASES:
             backend = name.rsplit("[", 1)[1].removesuffix("]")
             receipts = case.findall("./properties/property[@name='cold_data_account']")
             wanted = {
@@ -1998,7 +2054,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 {"voter": node, "provider": provider, "verified_directories": 4}
                 for node, provider in DATA_ACCOUNT_VOTERS.items()
             ]
-        if matrix == FOCUSED[PEER_DISK_FOCUS]:
+        if expected_marker and name in PEER_DISK_CASES:
             # The same stopped cut covers all three metadata and data voters.
             # Each catalog has a WAL, projection and auth store. Data has a
             # local auth, session and apply roots plus four directories per shard.
@@ -2049,11 +2105,11 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                     case, catalog, pending["managed_checkpoint_replacement"]
                 )
             )
-        if matrix == FOCUSED[MANAGED_SQL_FOCUS]:
+        if expected_marker and name in MANAGED_SQL_CASES:
             timings.setdefault("managed_sql_grants", {})[name] = managed_sql_grants(
                 case, pending["managed_sql_grant"]
             )
-        if matrix == FOCUSED[ROTATION_FOCUS]:
+        if name in ROTATION_CASES:
             timings["local_managed_rotation"] = managed_rotation_progress(managed)
         elif managed:
             raise ValueError("misplaced local managed rotation evidence")
@@ -2103,7 +2159,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             }
         if observed := query_revocations(case, pending["query_revocation"]):
             timings.setdefault("query_revocation", {})[name] = observed
-        if matrix == FOCUSED[RANKED_FOCUS]:
+        if name in RANKED_CASES:
             engine = name.rsplit("[", 1)[1].removesuffix("]")
             props = case.findall("./properties/property[@name='ranked_revocation']")
             pending["ranked_revocation"].difference_update(props)
@@ -2113,7 +2169,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             timings.setdefault("ranked_revocation", {})[engine] = checks
         elif case.find("./properties/property[@name='ranked_revocation']") is not None:
             raise ValueError(f"misplaced ranked revocation evidence: {name}")
-        if matrix == FOCUSED[REMOTE_DOCUMENT_FOCUS]:
+        if name in REMOTE_DOCUMENT_CASES:
             backend = name.rsplit("[", 1)[1].removesuffix("]")
             timings.setdefault("remote_document_grants", {})[backend] = (
                 remote_document_grants(case, backend, pending["remote_document_grant"])

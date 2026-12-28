@@ -697,6 +697,7 @@ pub const TableReadSource = struct {
             table_name: []const u8,
             doc_key: []const u8,
             consistency: read_gate.ReadConsistency,
+            opts: db_types.LookupOptions,
         ) anyerror!?db_types.DocumentArtifactManifestList = null,
         document_artifact_manifest_group_local: ?*const fn (
             ptr: *anyopaque,
@@ -726,8 +727,9 @@ pub const TableReadSource = struct {
             table_name: []const u8,
             doc_key: []const u8,
             consistency: read_gate.ReadConsistency,
+            opts: db_types.LookupOptions,
         ) anyerror!?db_types.DocumentArtifactManifestList = null,
-        document_artifact_manifests_group_local_routed: ?*const fn (*anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, u64, []const u8, []const u8, read_gate.ReadConsistency) anyerror!?db_types.DocumentArtifactManifestList = null,
+        document_artifact_manifests_group_local_routed: ?*const fn (*anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, u64, []const u8, []const u8, read_gate.ReadConsistency, db_types.LookupOptions) anyerror!?db_types.DocumentArtifactManifestList = null,
         bind_incoming_graph_routes: ?*const fn (
             ptr: *anyopaque,
             cache: *IncomingGraphRouteCache,
@@ -1072,8 +1074,23 @@ pub const TableReadSource = struct {
         doc_key: []const u8,
         consistency: read_gate.ReadConsistency,
     ) !?db_types.DocumentArtifactManifestList {
+        return self.documentArtifactManifestsControlled(alloc, table_name, doc_key, consistency, .{});
+    }
+
+    pub fn documentArtifactManifestsControlled(
+        self: TableReadSource,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        doc_key: []const u8,
+        consistency: read_gate.ReadConsistency,
+        opts: db_types.LookupOptions,
+    ) !?db_types.DocumentArtifactManifestList {
+        try checkManifestControl(opts);
         const fn_ptr = self.vtable.document_artifact_manifests orelse return null;
-        return try BoundaryAbi.call("document_artifact_manifests", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name, doc_key, consistency });
+        var result = try BoundaryAbi.call("document_artifact_manifests", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name, doc_key, consistency, opts });
+        errdefer if (result) |*list| list.deinit(alloc);
+        try checkManifestControl(opts);
+        return result;
     }
 
     pub fn documentArtifactManifestsGroupLocal(
@@ -1084,12 +1101,29 @@ pub const TableReadSource = struct {
         doc_key: []const u8,
         consistency: read_gate.ReadConsistency,
     ) !?db_types.DocumentArtifactManifestList {
-        if (self.route_fence) |fence| {
+        return self.documentArtifactManifestsGroupLocalControlled(alloc, group_id, table_name, doc_key, consistency, .{});
+    }
+
+    pub fn documentArtifactManifestsGroupLocalControlled(
+        self: TableReadSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        doc_key: []const u8,
+        consistency: read_gate.ReadConsistency,
+        opts: db_types.LookupOptions,
+    ) !?db_types.DocumentArtifactManifestList {
+        try checkManifestControl(opts);
+        var result = if (self.route_fence) |fence| blk: {
             const routed = self.vtable.document_artifact_manifests_group_local_routed orelse return error.CatalogRouteFenceUnsupported;
-            return try BoundaryAbi.call("document_artifact_manifests_group_local_routed", self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, doc_key, consistency });
-        }
-        const fn_ptr = self.vtable.document_artifact_manifests_group_local orelse return null;
-        return try BoundaryAbi.call("document_artifact_manifests_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, doc_key, consistency });
+            break :blk try BoundaryAbi.call("document_artifact_manifests_group_local_routed", self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, doc_key, consistency, opts });
+        } else blk: {
+            const fn_ptr = self.vtable.document_artifact_manifests_group_local orelse return null;
+            break :blk try BoundaryAbi.call("document_artifact_manifests_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, doc_key, consistency, opts });
+        };
+        errdefer if (result) |*list| list.deinit(alloc);
+        try checkManifestControl(opts);
+        return result;
     }
 
     const visuals = @import("page_visuals.zig");

@@ -1442,9 +1442,12 @@ pub const Operations = struct {
         table_name: []const u8,
         doc_key: []const u8,
     ) Error!db_mod.types.DocumentArtifactManifestList {
-        try request.ensureActive();
-        const reads = try self.routedReads(alloc, request, group_id);
-        return (reads.documentArtifactManifestsGroupLocal(alloc, group_id, table_name, doc_key, .read_index) catch |err| {
+        const control = try request.platformDeadline();
+        const reads = try self.routedReads(alloc, control, group_id);
+        return (reads.documentArtifactManifestsGroupLocalControlled(alloc, group_id, table_name, doc_key, .read_index, .{
+            .execution_deadline_ns = control.deadline_ns,
+            .cancellation = if (control.cancellation.ptr != null) control.cancellation else null,
+        }) catch |err| {
             if (mapCommonReadError(err)) |mapped| return mapped;
             return switch (err) {
                 error.UnknownGroup, error.TableNotFound, error.NotFound => error.NotFound,
@@ -2627,6 +2630,50 @@ fn consumerTests() type {
             try std.testing.expectEqual(metadata_mod.IndexActivationProgress.FailureCode.conflicting_target, conflict.error_code.?);
         }
 
+        test "typed internal group reads discard a manifest list cancelled during owner enumeration" {
+            const alloc = std.testing.allocator;
+            const Probe = struct {
+                cancelled: std.atomic.Value(bool) = .init(false),
+                deadline: u64,
+                calls: usize = 0,
+
+                fn list(raw: *anyopaque, a: std.mem.Allocator, group: u64, table: []const u8, key: []const u8, consistency: raft_mod.ReadConsistency, opts: db_mod.types.LookupOptions) !?db_mod.types.DocumentArtifactManifestList {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.calls += 1;
+                    try std.testing.expectEqual(@as(u64, 7), group);
+                    try std.testing.expectEqualStrings("docs", table);
+                    try std.testing.expectEqualStrings("doc:a", key);
+                    try std.testing.expectEqual(.read_index, consistency);
+                    try std.testing.expectEqual(@as(?u64, self.deadline), opts.execution_deadline_ns);
+                    try std.testing.expect(opts.cancellation != null);
+                    self.cancelled.store(true, .release);
+                    try std.testing.expect(opts.cancellation.?.isCancelled());
+                    const id = try a.dupe(u8, key);
+                    errdefer a.free(id);
+                    return .{ .document_id = id, .artifacts = try a.alloc(db_mod.types.DocumentArtifactManifest, 0) };
+                }
+            };
+            var probe = Probe{ .deadline = platform_time.monotonicNs() + std.time.ns_per_s };
+            const operations = Operations{
+                .reads = .{ .ptr = &probe, .vtable = &.{
+                    .lookup = undefined,
+                    .scan = undefined,
+                    .query = undefined,
+                    .document_artifact_manifests_group_local = Probe.list,
+                } },
+                .shard_db_adapter = null,
+            };
+            const request = operation.RequestContext{
+                .deadline_ns = probe.deadline,
+                .cancellation = CancellationToken.fromAtomic(&probe.cancelled),
+            };
+            try std.testing.expectError(error.DeadlineExceeded, operations.documentArtifactManifests(alloc, .{ .deadline_ns = 0 }, 7, "docs", "doc:a"));
+            try std.testing.expectEqual(@as(usize, 0), probe.calls);
+            try std.testing.expectError(error.Canceled, operations.documentArtifactManifests(alloc, request, 7, "docs", "doc:a"));
+            try std.testing.expectError(error.Canceled, operations.documentArtifactManifests(alloc, request, 7, "docs", "doc:a"));
+            try std.testing.expectEqual(@as(usize, 1), probe.calls);
+        }
+
         test "typed internal group reads preserve retryable resident storage failures" {
             const alloc = std.testing.allocator;
             try std.testing.expectEqual(error.GenerationTransitionActive, Operations.mapCommonReadError(error.GenerationTransitionActive).?);
@@ -2719,8 +2766,9 @@ fn consumerTests() type {
                     return self.artifact_error;
                 }
 
-                fn artifacts(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: []const u8, _: raft_mod.ReadConsistency) !?db_mod.types.DocumentArtifactManifestList {
-                    return error.StorageReadTemporarilyUnavailable;
+                fn artifacts(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: []const u8, _: raft_mod.ReadConsistency, _: db_mod.types.LookupOptions) !?db_mod.types.DocumentArtifactManifestList {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    return self.artifact_error;
                 }
             };
 

@@ -1047,6 +1047,54 @@ def test_partial_inventory_inherits_owner_volume_evidence(tmp_path, focus):
 
 
 @pytest.mark.parametrize(
+    "focus,marker",
+    [
+        (local.QUEPAXA_DERIVED_FOCUS, "quepaxa_derived_storage"),
+        (local.RAFT_DERIVED_FOCUS, "raft_derived_storage"),
+        (local.DATA_ACCOUNT_FOCUS, "cold_data_account"),
+        (local.PEER_DISK_FOCUS, "peer_recovery"),
+        (local.MANAGED_SQL_FOCUS, "managed_sql_grant"),
+        (local.RANKED_FOCUS, "ranked_revocation"),
+        (local.REMOTE_DOCUMENT_FOCUS, "remote_document_grant.get_present"),
+    ],
+)
+def test_partial_inventory_requires_the_same_case_receipts(tmp_path, focus, marker):
+    name = min(local.expected_cases(local.FOCUSED[focus]))
+    module, node = name.split(".py::")
+    matrix = {module: {node: (None,)}}
+    mounted = focus in local.VOLUME_FOCUSES
+    path = tmp_path / "results.xml"
+    suite = results(path, [name], volume=mounted)
+    assert local.verify_results(path, matrix, require_volume=mounted) == (
+        local.verify_results(path, local.FOCUSED[focus], selection=[name])
+    )
+    receipt = suite.find(f"./testcase/properties/property[@name='{marker}']")
+    assert receipt is not None
+    for props in suite[0].findall("properties"):
+        if receipt in props:
+            props.remove(receipt)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError):
+        local.verify_results(path, matrix, require_volume=mounted)
+
+
+@pytest.mark.parametrize(
+    "marker", ["raft_derived_storage", "encrypted_checkpoint_volume"]
+)
+def test_storage_evidence_cannot_change_mode(tmp_path, marker):
+    matrix = local.FOCUSED[local.PEER_FOCUS]
+    selection = sorted(local.expected_cases(matrix))[:1]
+    path = tmp_path / "results.xml"
+    suite = results(path, selection)
+    local.verify_results(path, matrix, selection=selection)
+    props = ET.SubElement(suite[0], "properties")
+    ET.SubElement(props, "property", name=marker, value="unverified")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="misplaced"):
+        local.verify_results(path, matrix, selection=selection)
+
+
+@pytest.mark.parametrize(
     "change",
     (
         "absent",
@@ -1251,6 +1299,39 @@ def test_unsuccessful_case(tmp_path, outcome):
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="did not pass"):
         local.verify_results(path, local.SERVER)
+
+
+@pytest.mark.parametrize("status", ["failures", "errors", "skipped"])
+@pytest.mark.parametrize("wrapper", [True, False])
+def test_suite_summary_cannot_contradict_case_outcomes(tmp_path, status, wrapper):
+    path = tmp_path / "report.xml"
+    suite = results(path, local.expected_cases(local.ARCHIVE))
+    root = ET.Element("testsuites") if wrapper else suite
+    if wrapper:
+        root.append(suite)
+    ET.SubElement(ET.SubElement(root, "properties"), "property", name="debug")
+    root.set("tests", str(len(local.expected_cases(local.ARCHIVE))))
+    root.set(status, "0")
+    ET.ElementTree(root).write(path)
+    local.verify_results(path, local.ARCHIVE)
+    root.set(status, "1")
+    ET.ElementTree(root).write(path)
+    with pytest.raises(ValueError, match="did not pass"):
+        local.verify_results(path, local.ARCHIVE)
+    root.set(status, "0")
+    root.set("tests", "0")
+    ET.ElementTree(root).write(path)
+    with pytest.raises(ValueError, match="suite count"):
+        local.verify_results(path, local.ARCHIVE)
+
+
+def test_case_summary_cannot_hide_misplaced_error(tmp_path):
+    path = tmp_path / "report.xml"
+    suite = results(path, local.expected_cases(local.ARCHIVE))
+    ET.SubElement(suite, "error")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="did not pass"):
+        local.verify_results(path, local.ARCHIVE)
 
 
 @pytest.mark.parametrize("replacement", [None, "duplicate", "substitute"])
@@ -1666,9 +1747,9 @@ def test_sdk_recovery_requires_stable_library(
         ("managed-checkpoints", 8, {"antfly", "haproxy", "openssl"}),
         ("encrypted-peer-recovery", 4, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
-        ("encrypted-quepaxa-derived-grants", 47, {"antfly"}),
-        ("encrypted-raft-derived-grants", 42, {"antfly"}),
-        ("encrypted-derived-grants", 27, {"antfly"}),
+        ("encrypted-quepaxa-derived-grants", 48, {"antfly"}),
+        ("encrypted-raft-derived-grants", 43, {"antfly"}),
+        ("encrypted-derived-grants", 28, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
         ("encrypted-replica-recovery", 69, {"antfly"}),
@@ -2415,6 +2496,20 @@ def test_cold_account_recovery_requires_each_voter_and_provider(tmp_path, change
 @pytest.mark.parametrize(
     "focus,marker,error",
     [
+        (local.QUEPAXA_DERIVED_FOCUS, "quepaxa_derived_storage", "misplaced"),
+        (local.RAFT_DERIVED_FOCUS, "raft_derived_storage", "misplaced"),
+        (local.REPLICA_FOCUS, "encrypted_checkpoint_volume", "misplaced"),
+        (local.NATIVE_FOCUS, "encrypted_archive_destination_remount", "misplaced"),
+        (local.STANDBY_FOCUS, "encrypted_standby_metadata_key_remount", "misplaced"),
+        (
+            local.STANDBY_UPGRADE_FOCUS,
+            "encrypted_standby_verifier_remount",
+            "misplaced",
+        ),
+        (local.ROTATION_FOCUS, "local_managed_rotation", "misplaced"),
+        (local.TENANT_VOLUME_FOCUS, "tenant_cold_inventory_members", "misplaced"),
+        (local.SESSION_FOCUS, "session_expiry_original_voter", "misplaced"),
+        (local.ISSUER_FOCUS, "issuer_rejection", "misplaced"),
         (local.PEER_DISK_FOCUS, "peer_recovery", "peer recovery"),
         (local.RANKED_FOCUS, "ranked_revocation", "ranked revocation"),
         (

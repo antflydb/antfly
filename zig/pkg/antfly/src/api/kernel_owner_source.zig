@@ -13778,10 +13778,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         table_name: []const u8,
         doc_key: []const u8,
         consistency: read_gate.ReadConsistency,
+        opts: db_types.LookupOptions,
     ) !?db_types.DocumentArtifactManifestList {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
         try self.validateRoutedRead(alloc, fence, group_id, table_name);
-        return try documentArtifactManifestsGroupLocalAdmitted(ptr, alloc, group_id, table_name, doc_key, consistency, fence);
+        return try documentArtifactManifestsGroupLocalAdmitted(ptr, alloc, group_id, table_name, doc_key, consistency, opts, fence);
     }
 
     fn preflightQueryGroupLocalRouted(
@@ -14339,8 +14340,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         table_name: []const u8,
         doc_key: []const u8,
         consistency: read_gate.ReadConsistency,
+        opts: db_types.LookupOptions,
     ) !?db_types.DocumentArtifactManifestList {
-        return documentArtifactManifestsGroupLocalAdmitted(ptr, alloc, group_id, table_name, doc_key, consistency, null);
+        return documentArtifactManifestsGroupLocalAdmitted(ptr, alloc, group_id, table_name, doc_key, consistency, opts, null);
     }
 
     fn documentArtifactManifestsGroupLocalAdmitted(
@@ -14350,16 +14352,17 @@ pub const ProvisionedKernelOwnerSource = struct {
         table_name: []const u8,
         doc_key: []const u8,
         consistency: read_gate.ReadConsistency,
+        opts: db_types.LookupOptions,
         route: ?metadata_api.CatalogRouteFence,
     ) !?db_types.DocumentArtifactManifestList {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
-        if (!nativeReadRoute(route)) try self.prepareLookupRead(group_id, doc_key, .{}, consistency);
+        if (!nativeReadRoute(route)) try self.prepareLookupRead(group_id, doc_key, opts, consistency);
         const request_json = try table_reads.encodeStorageKernelDocumentArtifactManifestsRequest(
             alloc,
             doc_key,
         );
         defer alloc.free(request_json);
-        var lease = try self.acquireWithControls(group_id, table_name, controlsForReadRoute(.{}, route));
+        var lease = try self.acquireWithControls(group_id, table_name, controlsForReadRoute(.from(opts), route));
         defer lease.deinit();
         var response = try lease.owner().documentArtifactManifestsJson(
             table_name,

@@ -2470,10 +2470,11 @@ pub const BoundTableReadSource = struct {
         table_name: []const u8,
         doc_key: []const u8,
         consistency: raft_mod.ReadConsistency,
+        opts: db_mod.types.LookupOptions,
     ) !?db_mod.types.DocumentArtifactManifestList {
         const self: *BoundTableReadSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, table_name, self.table_name)) return null;
-        return try self.reads.documentArtifactManifestsWithConsistency(alloc, self.db, doc_key, consistency);
+        return try self.reads.documentArtifactManifestsWithConsistencyControlled(alloc, self.db, doc_key, consistency, opts);
     }
 
     fn lsmStorageStats(
@@ -5341,31 +5342,26 @@ pub const ProvisionedTableReadSource = struct {
         table_name: []const u8,
         doc_key: []const u8,
         consistency: raft_mod.ReadConsistency,
+        opts: db_mod.types.LookupOptions,
     ) !?db_mod.types.DocumentArtifactManifestList {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try self.ensureHotStandbyReadAllowed(consistency);
         if (self.distributed_router != null) {
             var hosted = self.routedHostedSource();
-            return HostedProvisionedTableReadSource.documentArtifactManifests(
-                &hosted,
-                alloc,
-                table_name,
-                doc_key,
-                consistency,
-            );
+            return HostedProvisionedTableReadSource.documentArtifactManifests(&hosted, alloc, table_name, doc_key, consistency, opts);
         }
         var attempt: usize = 0;
         while (attempt < topology_read_attempt_limit) : (attempt += 1) {
-            var prepared = try self.prepareRoutedKeyRead(alloc, table_name, doc_key, .{ .lookup = .{ .key = doc_key, .opts = .{} } }, consistency, .general);
+            var prepared = try self.prepareRoutedKeyRead(alloc, table_name, doc_key, .{ .lookup = .{ .key = doc_key, .opts = opts } }, consistency, .general);
             defer prepared.deinit();
             const route = prepared.route orelse return null;
             const group_id = route.group_id;
             const result = if (comptime control_only_storage_sources)
-                self.groupLocalSourceWithFence(prepared.fence(.{}, null).?).documentArtifactManifestsGroupLocal(alloc, group_id, table_name, doc_key, .stale)
+                self.groupLocalSourceWithFence(prepared.fence(.{ .deadline_ns = opts.execution_deadline_ns, .io = opts.execution_io }, opts.cancellation).?).documentArtifactManifestsGroupLocalControlled(alloc, group_id, table_name, doc_key, .stale, opts)
             else if (self.local_read_source != null)
-                self.groupLocalSourceWithFence(prepared.fence(.{}, null).?).documentArtifactManifestsGroupLocal(alloc, group_id, table_name, doc_key, .stale)
+                self.groupLocalSourceWithFence(prepared.fence(.{ .deadline_ns = opts.execution_deadline_ns, .io = opts.execution_io }, opts.cancellation).?).documentArtifactManifestsGroupLocalControlled(alloc, group_id, table_name, doc_key, .stale, opts)
             else
-                documentArtifactManifestsProvisionedHostedLocal(self.resident_db, self.cache, self.replica_root_dir, self.catalog, self.read_safety_barrier, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, doc_key, .stale, prepared.activity != null, docIdentityNamespaceForRoute(route));
+                documentArtifactManifestsProvisionedHostedLocal(self.resident_db, self.cache, self.replica_root_dir, self.catalog, self.read_safety_barrier, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, doc_key, .stale, prepared.activity != null, docIdentityNamespaceForRoute(route), opts);
             return result catch |err| switch (err) {
                 error.ResidentDbRetryRequired => {
                     prepared.releaseActivity();
@@ -5909,13 +5905,13 @@ pub const ProvisionedTableReadSource = struct {
         return try documentArtifactManifestGroupLocalControlled(&routed, alloc, group_id, table_name, doc_key, artifact_name, consistency, opts);
     }
 
-    fn documentArtifactManifestsGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, doc_key: []const u8, consistency: raft_mod.ReadConsistency) !?db_mod.types.DocumentArtifactManifestList {
+    fn documentArtifactManifestsGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, doc_key: []const u8, consistency: raft_mod.ReadConsistency, opts: db_mod.types.LookupOptions) !?db_mod.types.DocumentArtifactManifestList {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         var route_storage: [1]table_catalog.CatalogGroupRoute = undefined;
         var pinned: RoutePinnedCatalog = undefined;
         var routed: ProvisionedTableReadSource = undefined;
         try self.bindRouteFence(table_name, fence, &route_storage, &pinned, &routed);
-        return try documentArtifactManifestsGroupLocal(&routed, alloc, group_id, table_name, doc_key, consistency);
+        return try documentArtifactManifestsGroupLocal(&routed, alloc, group_id, table_name, doc_key, consistency, opts);
     }
 
     fn preflightQueryGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency, max_work: u32) !?db_mod.RuntimePreflightSummary {
@@ -6168,15 +6164,16 @@ pub const ProvisionedTableReadSource = struct {
         table_name: []const u8,
         doc_key: []const u8,
         consistency: raft_mod.ReadConsistency,
+        opts: db_mod.types.LookupOptions,
     ) !?db_mod.types.DocumentArtifactManifestList {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try self.ensureHotStandbyReadAllowed(consistency);
         var attempt: usize = 0;
         while (attempt < topology_read_attempt_limit) : (attempt += 1) {
-            var read_activity = try self.prepareKnownGroupRead(alloc, group_id, table_name, .{ .lookup = .{ .key = doc_key, .opts = .{} } }, consistency, .general, 0);
+            var read_activity = try self.prepareKnownGroupRead(alloc, group_id, table_name, .{ .lookup = .{ .key = doc_key, .opts = opts } }, consistency, .general, 0);
             defer if (read_activity) |*activity| activity.deinit();
-            const local_source = try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{}, null);
-            return local_source.documentArtifactManifestsGroupLocal(alloc, group_id, table_name, doc_key, .stale) catch |err| switch (err) {
+            const local_source = try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{ .deadline_ns = opts.execution_deadline_ns, .io = opts.execution_io }, opts.cancellation);
+            return local_source.documentArtifactManifestsGroupLocalControlled(alloc, group_id, table_name, doc_key, .stale, opts) catch |err| switch (err) {
                 error.ResidentDbRetryRequired => {
                     if (read_activity) |*activity| activity.deinit();
                     read_activity = null;
@@ -6197,9 +6194,10 @@ pub const ProvisionedTableReadSource = struct {
         table_name: []const u8,
         doc_key: []const u8,
         consistency: raft_mod.ReadConsistency,
+        opts: db_mod.types.LookupOptions,
     ) !?db_mod.types.DocumentArtifactManifestList {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        return try documentArtifactManifestsProvisionedHostedLocal(self.resident_db, self.cache, self.replica_root_dir, self.catalog, self.read_safety_barrier, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, doc_key, consistency, self.callerReadActivityHeld(), self.expectedIdentityNamespace(group_id));
+        return try documentArtifactManifestsProvisionedHostedLocal(self.resident_db, self.cache, self.replica_root_dir, self.catalog, self.read_safety_barrier, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, doc_key, consistency, self.callerReadActivityHeld(), self.expectedIdentityNamespace(group_id), opts);
     }
 
     fn preflightQueryGroupLocal(
@@ -7569,13 +7567,13 @@ pub const HostedProvisionedTableReadSource = struct {
         return try documentArtifactManifestGroupLocalControlled(&routed, alloc, group_id, table_name, doc_key, artifact_name, consistency, opts);
     }
 
-    fn documentArtifactManifestsGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, doc_key: []const u8, consistency: raft_mod.ReadConsistency) !?db_mod.types.DocumentArtifactManifestList {
+    fn documentArtifactManifestsGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, doc_key: []const u8, consistency: raft_mod.ReadConsistency, opts: db_mod.types.LookupOptions) !?db_mod.types.DocumentArtifactManifestList {
         const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         var route_storage: [1]table_catalog.CatalogGroupRoute = undefined;
         var pinned: RoutePinnedCatalog = undefined;
         var routed: HostedProvisionedTableReadSource = undefined;
         try self.bindRouteFence(alloc, table_name, fence, &route_storage, &pinned, &routed);
-        return try documentArtifactManifestsGroupLocal(&routed, alloc, group_id, table_name, doc_key, consistency);
+        return try documentArtifactManifestsGroupLocal(&routed, alloc, group_id, table_name, doc_key, consistency, opts);
     }
 
     fn preflightQueryGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency, max_work: u32) !?db_mod.RuntimePreflightSummary {
@@ -7937,9 +7935,10 @@ pub const HostedProvisionedTableReadSource = struct {
         table_name: []const u8,
         doc_key: []const u8,
         consistency: raft_mod.ReadConsistency,
+        opts: db_mod.types.LookupOptions,
     ) !?db_mod.types.DocumentArtifactManifestList {
         const hosted: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        const routed = try table_catalog.routedGroupSnapshotUntil(alloc, hosted.catalog, table_name, doc_key, null);
+        const routed = try table_catalog.routedGroupSnapshotUntil(alloc, hosted.catalog, table_name, doc_key, lookupRoutingDeadline(hosted.catalog, opts));
         const fence = routed.fence() orelse return null;
         var route_storage: [1]table_catalog.CatalogGroupRoute = undefined;
         var pinned = routePinnedCatalogForFence(hosted.catalog, table_name, fence, &route_storage);
@@ -7947,7 +7946,7 @@ pub const HostedProvisionedTableReadSource = struct {
         routed_source.catalog = pinned.source();
         const self = &routed_source;
         const group_id = fence.route.group_id;
-        return try documentArtifactManifestsHostedRoute(self, alloc, group_id, table_name, doc_key, consistency);
+        return try documentArtifactManifestsHostedRoute(self, alloc, group_id, table_name, doc_key, consistency, opts);
     }
 
     fn documentArtifactManifestHostedRoute(
@@ -7990,12 +7989,13 @@ pub const HostedProvisionedTableReadSource = struct {
         table_name: []const u8,
         doc_key: []const u8,
         consistency: raft_mod.ReadConsistency,
+        opts: db_mod.types.LookupOptions,
     ) !?db_mod.types.DocumentArtifactManifestList {
-        var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router, group_id, routePolicyForConsistency(consistency))) orelse return null;
+        var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(opts)), group_id, routePolicyForConsistency(consistency))) orelse return null;
         defer route.deinit(alloc);
         return switch (route) {
-            .local => (try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{}, null)).documentArtifactManifestsGroupLocal(alloc, group_id, table_name, doc_key, consistency),
-            .remote => |remote| documentArtifactManifestsRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, doc_key) catch |err| switch (err) {
+            .local => (try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{ .deadline_ns = opts.execution_deadline_ns, .io = opts.execution_io }, opts.cancellation)).documentArtifactManifestsGroupLocalControlled(alloc, group_id, table_name, doc_key, consistency, opts),
+            .remote => |remote| documentArtifactManifestsRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, doc_key, opts) catch |err| switch (err) {
                 error.NotFound => null,
                 else => err,
             },
@@ -8794,9 +8794,10 @@ pub const HostedProvisionedTableReadSource = struct {
         table_name: []const u8,
         doc_key: []const u8,
         consistency: raft_mod.ReadConsistency,
+        opts: db_mod.types.LookupOptions,
     ) !?db_mod.types.DocumentArtifactManifestList {
         const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        return try (try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{}, null)).documentArtifactManifestsGroupLocal(alloc, group_id, table_name, doc_key, consistency);
+        return try (try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{ .deadline_ns = opts.execution_deadline_ns, .io = opts.execution_io }, opts.cancellation)).documentArtifactManifestsGroupLocalControlled(alloc, group_id, table_name, doc_key, consistency, opts);
     }
 
     fn documentArtifactManifestsGroupLocalPhysical(
@@ -8806,9 +8807,10 @@ pub const HostedProvisionedTableReadSource = struct {
         table_name: []const u8,
         doc_key: []const u8,
         consistency: raft_mod.ReadConsistency,
+        opts: db_mod.types.LookupOptions,
     ) !?db_mod.types.DocumentArtifactManifestList {
         const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        return try documentArtifactManifestsProvisionedHostedLocal(null, null, self.replica_root_dir, self.catalog, self.read_safety_barrier, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, doc_key, consistency, false, null);
+        return try documentArtifactManifestsProvisionedHostedLocal(null, null, self.replica_root_dir, self.catalog, self.read_safety_barrier, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, doc_key, consistency, false, null, opts);
     }
 
     fn preflightQueryGroupLocal(
@@ -13702,11 +13704,12 @@ fn documentArtifactManifestsProvisionedLocal(
     consistency: raft_mod.ReadConsistency,
     read_activity_held: bool,
     expected_identity_namespace: ?db_mod.DocIdentityNamespace,
+    opts: db_mod.types.LookupOptions,
 ) !?db_mod.types.DocumentArtifactManifestList {
     var owner = try provisionedLocalQueryDbOwnerPinned(resident_db, cache, replica_root_dir, catalog, alloc, group_id, lsm_root_generation, backend_runtime, table_name, read_activity_held, expected_identity_namespace);
     defer owner.deinit();
     var reads = raft_mod.FeatureDBReads.init(group_id, read_safety_barrier);
-    return try reads.documentArtifactManifestsWithConsistency(alloc, owner.db(), doc_key, consistency);
+    return try reads.documentArtifactManifestsWithConsistencyControlled(alloc, owner.db(), doc_key, consistency, opts);
 }
 
 fn documentArtifactManifestsProvisionedHostedLocal(
@@ -13724,9 +13727,10 @@ fn documentArtifactManifestsProvisionedHostedLocal(
     consistency: raft_mod.ReadConsistency,
     read_activity_held: bool,
     expected_identity_namespace: ?db_mod.DocIdentityNamespace,
+    opts: db_mod.types.LookupOptions,
 ) !?db_mod.types.DocumentArtifactManifestList {
-    return documentArtifactManifestsProvisionedLocal(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, backend_runtime, table_name, doc_key, consistency, read_activity_held, expected_identity_namespace) catch |err| switch (err) {
-        error.NotLeader => if (consistency != .leader_lease) err else try documentArtifactManifestsProvisionedLocal(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, backend_runtime, table_name, doc_key, .stale, read_activity_held, expected_identity_namespace),
+    return documentArtifactManifestsProvisionedLocal(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, backend_runtime, table_name, doc_key, consistency, read_activity_held, expected_identity_namespace, opts) catch |err| switch (err) {
+        error.NotLeader => if (consistency != .leader_lease) err else try documentArtifactManifestsProvisionedLocal(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, backend_runtime, table_name, doc_key, .stale, read_activity_held, expected_identity_namespace, opts),
         else => err,
     };
 }
@@ -17850,9 +17854,10 @@ fn documentArtifactManifestsRemote(
     group_id: u64,
     table_name: []const u8,
     doc_key: []const u8,
+    opts: db_mod.types.LookupOptions,
 ) !?db_mod.types.DocumentArtifactManifestList {
     var client = http_client.ApiHttpClient.init(alloc, executor);
-    var result = try client.fetchGroupDocumentArtifactManifests(base_uri, group_id, table_name, doc_key);
+    var result = try client.fetchGroupDocumentArtifactManifestsControlled(base_uri, group_id, table_name, doc_key, opts);
     defer result.deinit(alloc);
     return try parseStorageKernelDocumentArtifactManifestsResponse(alloc, result.body);
 }
@@ -33436,7 +33441,7 @@ fn implementationTests() type {
             try std.testing.expectError(error.NotLeader, scanProvisionedHostedLocalToSink(null, null, path, catalog, gate, alloc, 7001, 0, null, "docs", "", "", .{}, .read_index, false, null, .{ .context = null, .start_fn = NoOutput.start, .write_fn = NoOutput.write }));
             try std.testing.expectError(error.NotLeader, queryHostedLocalDetailed(null, null, path, catalog, gate, alloc, 7001, 0, .{}, "docs", query, .read_index, false));
             try std.testing.expectError(error.NotLeader, documentArtifactManifestProvisionedHostedLocalControlled(null, null, path, catalog, gate, alloc, 7001, 0, null, "docs", "doc:a", "summary", .read_index, false, null, .{}));
-            try std.testing.expectError(error.NotLeader, documentArtifactManifestsProvisionedHostedLocal(null, null, path, catalog, gate, alloc, 7001, 0, null, "docs", "doc:a", .read_index, false, null));
+            try std.testing.expectError(error.NotLeader, documentArtifactManifestsProvisionedHostedLocal(null, null, path, catalog, gate, alloc, 7001, 0, null, "docs", "doc:a", .read_index, false, null, .{}));
             try std.testing.expectEqual(@as(usize, 8), barrier.count);
         }
 

@@ -50669,6 +50669,7 @@ const RemoteMetadataSource = struct {
 
     const TableRepairRoutes = struct {
         name: []u8,
+        table_id: u64,
         token: antfly.metadata_api.CatalogRoutingChangeToken,
         fence: u64,
         groups: std.AutoHashMapUnmanaged(u64, void),
@@ -50679,7 +50680,7 @@ const RemoteMetadataSource = struct {
         }
 
         fn route(self: *const TableRepairRoutes, group_id: ?u64) antfly.public_api.table_catalog.RepairRoute {
-            return .{ .fence = self.fence, .group_present = if (group_id) |id| self.groups.contains(id) else false };
+            return .{ .table_id = self.table_id, .fence = self.fence, .group_present = if (group_id) |id| self.groups.contains(id) else false };
         }
     };
 
@@ -52737,11 +52738,12 @@ const RemoteMetadataSource = struct {
             present = present or (group_id == group.group_id);
         }
         const fence = digest.final();
-        const route: catalog.RepairRoute = .{ .fence = fence, .group_present = present };
+        const route: catalog.RepairRoute = .{ .table_id = plan.table_id, .fence = fence, .group_present = present };
         if (plan.metadata_group_id == 0 or plan.catalog_revision == 0 or plan.metadata_incarnation == null) return route;
 
         var entry: TableRepairRoutes = .{
             .name = try self.alloc.dupe(u8, table_name),
+            .table_id = plan.table_id,
             .token = .{
                 .metadata_group_id = plan.metadata_group_id,
                 .metadata_incarnation = plan.metadata_incarnation,
@@ -78561,6 +78563,7 @@ fn consumerTests() type {
             const catalog = source.catalogSource();
             const resolve = catalog.vtable.repair_route.?;
             const dispatched = (try resolve(catalog.ptr, "docs", 7001, .{})).?;
+            try std.testing.expectEqual(@as(u64, 7), dispatched.table_id);
             try std.testing.expect(dispatched.group_present);
             stub.split_published = true;
             const verified = (try resolve(catalog.ptr, "docs", null, .{})).?;

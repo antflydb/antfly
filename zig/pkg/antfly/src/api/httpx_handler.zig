@@ -15711,9 +15711,10 @@ pub const AntflyApiHandler = struct {
                 return ctx.text("forbidden");
             },
         };
-        const request = operationContext(ctx, authenticated_identity);
+        const request = tableReadContext(ctx, &authenticated_identity);
         if (try self.checkArtifactSourceRow(ctx, decoded_table_name, decoded_key, authenticated_identity, request)) |denied| return denied;
-        var resp = try public_table_http.handleDocumentArtifactManifest(alloc, decoded_table_name, decoded_key, decoded_artifact_name, opts, self.api_server.tableApi(request));
+        const report = try public_table_http.handleDocumentArtifactManifest(alloc, decoded_table_name, decoded_key, decoded_artifact_name, opts, self.api_server.tableApi(request));
+        var resp = self.api_server.releaseArtifactReport(alloc, request, decoded_table_name, decoded_key, report) catch |err| return dependencyFailure(ctx, err);
         return releaseArtifactRead(ctx, admission, &resp);
     }
 
@@ -15792,9 +15793,10 @@ pub const AntflyApiHandler = struct {
                 return ctx.text("forbidden");
             },
         };
-        const request = operationContext(ctx, authenticated_identity);
+        const request = tableReadContext(ctx, &authenticated_identity);
         if (try self.checkArtifactSourceRow(ctx, decoded_table_name, decoded_key, authenticated_identity, request)) |denied| return denied;
-        var resp = try public_table_http.handleDocumentArtifactManifests(alloc, decoded_table_name, decoded_key, opts, self.api_server.tableApi(request));
+        const report = try public_table_http.handleDocumentArtifactManifests(alloc, decoded_table_name, decoded_key, opts, self.api_server.tableApi(request));
+        var resp = self.api_server.releaseArtifactReport(alloc, request, decoded_table_name, decoded_key, report) catch |err| return dependencyFailure(ctx, err);
         return releaseArtifactRead(ctx, admission, &resp);
     }
 
@@ -15917,8 +15919,11 @@ pub const AntflyApiHandler = struct {
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
         const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
         defer ctx.allocator.free(decoded_table_name);
-        var response = try self.api_server.handlePublicTableRepairJob(decoded_table_name, job_id);
-        return respondOwnedApiResponseWithAllocator(ctx, &response, self.api_server.alloc);
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
+        const request = tableReadContext(ctx, &authenticated_identity);
+        var resp = self.api_server.handlePublicTableRepairJob(ctx.allocator, request, decoded_table_name, job_id) catch |err|
+            return dependencyFailure(ctx, err);
+        return releaseArtifactRead(ctx, admission, &resp);
     }
 
     pub fn advanceTableRepairJob(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, job_id: []const u8) !httpx.Response {
@@ -15989,8 +15994,11 @@ pub const AntflyApiHandler = struct {
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
         const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
         defer ctx.allocator.free(decoded_table_name);
-        var response = try self.api_server.handlePublicDocumentArtifactReprocessJob(decoded_table_name, artifact_name, job_id);
-        return respondOwnedApiResponseWithAllocator(ctx, &response, self.api_server.alloc);
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
+        const request = tableReadContext(ctx, &authenticated_identity);
+        var resp = self.api_server.handlePublicDocumentArtifactReprocessJob(ctx.allocator, request, decoded_table_name, artifact_name, job_id) catch |err|
+            return dependencyFailure(ctx, err);
+        return releaseArtifactRead(ctx, admission, &resp);
     }
 
     pub fn advanceDocumentArtifactReprocessJob(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8, job_id: []const u8) !httpx.Response {

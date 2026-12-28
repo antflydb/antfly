@@ -5593,8 +5593,13 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         for handler, read in (
             ("getDocumentArtifactManifest", "handleDocumentArtifactManifest"),
             ("listDocumentArtifactManifests", "handleDocumentArtifactManifests"),
+            (
+                "getDocumentArtifactReprocessJob",
+                "handlePublicDocumentArtifactReprocessJob",
+            ),
             ("getArtifactDependencies", "handlePublicArtifactDependencies"),
             ("analyzeDependencyImpact", "handlePublicDependencyImpact"),
+            ("getTableRepairJob", "handlePublicTableRepairJob"),
         ):
             flow = function_flow(source, handler)
             start = flow.index(read + "(")
@@ -6282,11 +6287,13 @@ class QueryAuthorizationPolicy(unittest.TestCase):
 
     def test_dependency_reports_confirm_row_visibility_after_polling(self):
         server = (ROOT / "antfly/src/api/http_server.zig").read_text()
-        release = function_flow(server, "releaseDependencyReport")
+        release = function_flow(server, "releaseArtifactReport")
         check = release.index("self.sourceDocumentVisibleToIdentity(")
         self.assertIn("errdeferowned.deinit(alloc);", release[:check])
+        self.assertIn("request.ensureActive()", release[:check])
         self.assertIn(
-            "request.ensureActive()", release[check : release.index("returnowned;")]
+            "request.ensureActive()",
+            release[check : release.index("returnowned;", check)],
         )
         # Freshness timeouts disclose source names just like a successful report.
         for name, count in (
@@ -6295,11 +6302,59 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 flow = function_flow(server, name)
-                self.assertEqual(
-                    flow.count("returnself.releaseDependencyReport("), count
-                )
+                self.assertEqual(flow.count("returnself.releaseArtifactReport("), count)
                 self.assertNotIn("return.{.status=200,", flow)
                 self.assertNotIn("return.{.status=409,", flow)
+
+        http = (ROOT / "antfly/src/api/httpx_handler.zig").read_text()
+        for name in ("getDocumentArtifactManifest", "listDocumentArtifactManifests"):
+            with self.subTest(name=name):
+                flow = function_flow(http, name)
+                read = flow.index("public_table_http.handleDocumentArtifactManifest")
+                self.assertIn(
+                    "tableReadContext(ctx,&authenticated_identity)", flow[:read]
+                )
+                self.assertIn(
+                    "releaseArtifactReport(alloc,request,decoded_table_name,decoded_key,report)",
+                    flow[read : flow.index("returnreleaseArtifactRead(")],
+                )
+
+    def test_manifest_reads_inherit_declared_and_retained_producer_permissions(self):
+        server = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        gate = server.split("const ManifestAdmission = struct", 1)[1]
+        capture = function_flow(gate, "capture")
+        self.assertIn("admission.owner_id=fence.table_id", capture)
+        visibility = function_flow(gate, "visibility")
+        catalog = visibility.index("ProjectionCatalog.capture(")
+        mask = visibility.index(".derivedReadMask(", catalog)
+        self.assertIn("self.table,id)", visibility[catalog:mask])
+        self.assertIn(
+            "self.requireDerivedProjectionReads(",
+            function_flow(server, "derivedReadMask"),
+        )
+        self.assertIn("self.visibility(", function_flow(gate, "filterList"))
+        for name, read, authorize, result in (
+            (
+                "executePublicDocumentArtifactManifest",
+                ".documentArtifactManifestControlled(",
+                "access.visibility(",
+                "manifest",
+            ),
+            (
+                "executePublicDocumentArtifactManifests",
+                ".documentArtifactManifestsControlled(",
+                "access.filterList(",
+                "list",
+            ),
+        ):
+            with self.subTest(name=name):
+                flow = function_flow(server, name)
+                load = flow.index(read, flow.index("ManifestAdmission.capture("))
+                check = flow.index(authorize, load)
+                for control in ("deadline_ns", "deadline_io", "cancellation"):
+                    self.assertIn(f"access.request.{control}", flow[load:check])
+                self.assertIn(f"errdefer{result}.deinit(alloc);", flow[load:check])
+                self.assertLess(check, flow.index(f"return{result};"))
 
     def test_filtered_lookup_requires_owner_acknowledgement(self):
         api = ROOT / "antfly/src/api"

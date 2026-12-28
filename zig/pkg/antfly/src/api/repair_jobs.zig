@@ -75,6 +75,9 @@ pub const JobState = struct {
     job_id: u64,
     attempt_id: u64 = 0,
     table_name: []const u8,
+    /// Captured by the coordinator, never accepted from the public request.
+    /// Older records have no proof of the original table incarnation.
+    owner_table_id: ?u64 = null,
     phase: []const u8,
     repair_status: []const u8,
     target: []const u8,
@@ -382,6 +385,16 @@ pub const Store = struct {
         table_name: []const u8,
         req: StartRequest,
     ) ![]u8 {
+        return self.startJobForTable(alloc, table_name, null, req);
+    }
+
+    pub fn startJobForTable(
+        self: *Store,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        owner_table_id: ?u64,
+        req: StartRequest,
+    ) ![]u8 {
         try validateStartRequest(req);
         const now_ms = nowMillis();
         const reserved = self.reserveJobId();
@@ -390,6 +403,7 @@ pub const Store = struct {
             .job_id = reserved.job_id,
             .attempt_id = 0,
             .table_name = table_name,
+            .owner_table_id = owner_table_id,
             .phase = phaseString(.queued),
             .repair_status = repairStatusForPhase(.queued, false, false),
             .target = req.target,
@@ -452,6 +466,7 @@ pub const Store = struct {
                 .job_id = current.job_id,
                 .attempt_id = current.attempt_id,
                 .table_name = current.table_name,
+                .owner_table_id = current.owner_table_id,
                 .phase = phaseString(.queued),
                 .repair_status = repairStatusForPhase(.queued, true, true),
                 .target = current.target,
@@ -488,6 +503,7 @@ pub const Store = struct {
             .job_id = previous.job_id,
             .attempt_id = previous.attempt_id,
             .table_name = previous.table_name,
+            .owner_table_id = previous.owner_table_id,
             .phase = phaseString(phase),
             .repair_status = repairStatusForPhase(phase, previous.result.has_more, previous.result.debt_remaining),
             .target = previous.target,
@@ -545,6 +561,7 @@ pub const Store = struct {
             .job_id = current.job_id,
             .attempt_id = current.attempt_id,
             .table_name = current.table_name,
+            .owner_table_id = current.owner_table_id,
             .phase = phaseString(phase),
             .repair_status = repairStatusForPhase(phase, true, true),
             .target = current.target,
@@ -730,6 +747,7 @@ pub const Store = struct {
                 .job_id = current.job_id,
                 .attempt_id = current.attempt_id,
                 .table_name = current.table_name,
+                .owner_table_id = current.owner_table_id,
                 .phase = phaseString(.queued),
                 .repair_status = repairStatusForPhase(.queued, true, true),
                 .target = current.target,
@@ -768,6 +786,7 @@ pub const Store = struct {
             .job_id = previous.job_id,
             .attempt_id = previous.attempt_id,
             .table_name = previous.table_name,
+            .owner_table_id = previous.owner_table_id,
             .phase = phaseString(final_phase),
             .repair_status = repairStatusForPhase(final_phase, total.has_more, total.debt_remaining),
             .target = previous.target,
@@ -840,6 +859,7 @@ pub const Store = struct {
             .job_id = current.job_id,
             .attempt_id = current.attempt_id +| 1,
             .table_name = current.table_name,
+            .owner_table_id = current.owner_table_id,
             .phase = phaseString(.running),
             .repair_status = repairStatusForPhase(.running, current.result.has_more, current.result.debt_remaining),
             .target = current.target,
@@ -893,6 +913,7 @@ pub const Store = struct {
             .job_id = current.job_id,
             .attempt_id = current.attempt_id,
             .table_name = current.table_name,
+            .owner_table_id = current.owner_table_id,
             .phase = current.phase,
             .repair_status = current.repair_status,
             .target = current.target,
@@ -947,6 +968,7 @@ pub const Store = struct {
             .job_id = current.job_id,
             .attempt_id = current.attempt_id,
             .table_name = current.table_name,
+            .owner_table_id = current.owner_table_id,
             .phase = phaseString(phase),
             .repair_status = repairStatusForPhase(phase, current.result.has_more, current.result.debt_remaining),
             .target = current.target,
@@ -1013,6 +1035,7 @@ pub const Store = struct {
             .job_id = current.job_id,
             .attempt_id = current.attempt_id,
             .table_name = current.table_name,
+            .owner_table_id = current.owner_table_id,
             .phase = phaseString(phase),
             .repair_status = repairStatusForPhase(phase, total.has_more, total.has_more),
             .target = current.target,
@@ -1420,6 +1443,7 @@ pub const Store = struct {
                     .job_id = parsed.value.job_id,
                     .attempt_id = parsed.value.attempt_id,
                     .table_name = parsed.value.table_name,
+                    .owner_table_id = parsed.value.owner_table_id,
                     .phase = phaseString(recovered_phase),
                     .repair_status = repairStatusForPhase(recovered_phase, parsed.value.result.has_more, parsed.value.result.debt_remaining),
                     .target = parsed.value.target,
@@ -1521,6 +1545,7 @@ pub const Store = struct {
             .job_id = current.job_id,
             .attempt_id = current.attempt_id,
             .table_name = current.table_name,
+            .owner_table_id = current.owner_table_id,
             .phase = phaseString(.cancelled),
             .repair_status = repairStatusForPhase(.cancelled, current.result.has_more, current.result.debt_remaining),
             .target = current.target,
@@ -1567,6 +1592,8 @@ fn retryDelayMs(job_id: u64, attempt_id: u64) u64 {
 
 fn jobStateTransitionTokenMatches(current: JobState, expected: JobState) bool {
     return current.job_id == expected.job_id and
+        current.owner_table_id == expected.owner_table_id and
+        std.mem.eql(u8, current.table_name, expected.table_name) and
         std.mem.eql(u8, current.phase, expected.phase) and
         current.attempt_id == expected.attempt_id;
 }
@@ -1787,10 +1814,15 @@ test "table repair job records bounded pass and continuation" {
     var store = Store.init(alloc, .{});
     defer store.deinit();
 
-    const started = try store.startJob(alloc, "docs", .{ .target = "artifact", .limit = 2 });
+    const started = try store.startJobForTable(alloc, "docs", 17, .{ .target = "artifact", .limit = 2 });
     defer alloc.free(started);
     var parsed_start = try std.json.parseFromSlice(JobState, alloc, started, .{ .ignore_unknown_fields = true });
     defer parsed_start.deinit();
+    var repair_detached = parsed_start.value;
+    repair_detached.owner_table_id = 18;
+    const rejected = try store.beginAdvance(alloc, repair_detached);
+    defer alloc.free(rejected.encoded);
+    try std.testing.expect(!rejected.started);
 
     const begin = try store.beginAdvance(alloc, parsed_start.value);
     defer alloc.free(begin.encoded);
@@ -1805,6 +1837,7 @@ test "table repair job records bounded pass and continuation" {
     var parsed_after_heartbeat = try std.json.parseFromSlice(JobState, alloc, after_heartbeat, .{ .ignore_unknown_fields = true });
     defer parsed_after_heartbeat.deinit();
     try std.testing.expectEqual(parsed_running.value.attempt_id, parsed_after_heartbeat.value.attempt_id);
+    try std.testing.expectEqual(@as(?u64, 17), parsed_after_heartbeat.value.owner_table_id);
 
     var pass: db_mod.types.ArtifactRepairResult = .{
         .scanned = 2,
@@ -1822,6 +1855,7 @@ test "table repair job records bounded pass and continuation" {
     defer parsed_update.deinit();
     try std.testing.expectEqualStrings("queued", parsed_update.value.phase);
     try std.testing.expectEqualStrings("cursor-1", parsed_update.value.cursor.?);
+    try std.testing.expectEqual(@as(?u64, 17), parsed_update.value.owner_table_id);
     try std.testing.expectEqual(@as(u64, 2), parsed_update.value.result.repaired);
 }
 
@@ -2694,7 +2728,7 @@ test "table repair job continues bounded passes across restart" {
         var store = Store.init(a, .{});
         defer store.deinit();
         try attachOpenedTestStore(&store, a, path);
-        const started = try store.startJob(a, "docs", .{ .target = "index", .index = "semantic", .limit = 100 });
+        const started = try store.startJobForTable(a, "docs", 17, .{ .target = "index", .index = "semantic", .limit = 100 });
         defer a.free(started);
         const state = try std.json.parseFromSlice(JobState, a, started, .{});
         defer state.deinit();
@@ -2719,6 +2753,7 @@ test "table repair job continues bounded passes across restart" {
     const state = try std.json.parseFromSlice(JobState, a, pending, .{});
     defer state.deinit();
     try std.testing.expectEqualStrings("1:doc100", state.value.cursor.?);
+    try std.testing.expectEqual(@as(?u64, 17), state.value.owner_table_id);
     const begin = try store.beginAdvance(a, state.value);
     defer a.free(begin.encoded);
     const running = try std.json.parseFromSlice(JobState, a, begin.encoded, .{});
@@ -2729,6 +2764,7 @@ test "table repair job continues bounded passes across restart" {
     defer complete.deinit();
     try std.testing.expectEqualStrings("succeeded", complete.value.phase);
     try std.testing.expectEqual(@as(u64, 121), complete.value.result.repaired);
+    try std.testing.expectEqual(@as(?u64, 17), complete.value.owner_table_id);
     try std.testing.expect((try store.nextPendingMaintenanceAlloc(a)) == null);
 }
 

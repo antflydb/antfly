@@ -2442,6 +2442,9 @@ pub const DocumentArtifactReplayRequest = struct {
 
 pub const DocumentArtifactTableReprocessRequest = struct {
     model_binding: ?ModelRotation.Binding = null,
+    /// The coordinator must select every group from the job's original
+    /// table. Group requests already address the selected physical owner.
+    owner_table_id: ?u64 = null,
     /// Coordinator only. A job can persist unadmitted shards for another pass.
     defer_unassigned: bool = false,
     // Internal owner-wire flag. Both bounds carry the same nonempty ID so
@@ -2462,7 +2465,7 @@ pub const DocumentArtifactTableReprocessRequest = struct {
         // Preserve the legacy initial-request envelope. Only actual resumes
         // add the marker; an empty cursor remains distinct from an open bound.
         inline for (comptime std.meta.fieldNames(@This())) |name| {
-            if (comptime std.mem.eql(u8, name, "defer_unassigned")) continue;
+            if (comptime std.mem.eql(u8, name, "defer_unassigned") or std.mem.eql(u8, name, "owner_table_id")) continue;
             const emit = if (comptime std.mem.eql(u8, name, "model_binding")) self.model_binding != null else if (comptime std.mem.eql(u8, name, "exact")) self.exact else if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else if (comptime std.mem.eql(u8, name, "reasons")) self.reasons.len != 0 else true;
             if (emit) {
                 try writer.objectField(name);
@@ -5725,6 +5728,9 @@ pub const ArtifactRepairListResult = struct {
 };
 
 pub const ArtifactRepairRunRequest = struct {
+    /// Catalog identity captured when the coordinator created this job.
+    /// Forward it even when a remote shard has no cancellation callback.
+    owner_table_id: ?u64 = null,
     target: RepairTarget = .artifact,
     artifact_kind: ?ArtifactRepairKind = null,
     index_name: ?[]const u8 = null,

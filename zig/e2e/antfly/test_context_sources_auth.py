@@ -3196,6 +3196,47 @@ def test_artifact_vector_search_requires_source_access(
         hits = response.json()["responses"][0]["hits"]
         return hits if has_generated_parent(hits) else None
 
+    seed_path = (
+        "/tables/vector_outputs/documents/generated?fields=body,"
+        "_chunks.chunks,_artifacts.dense,_artifacts.terms&artifact_view=seed"
+    )
+
+    def published_ids(seed):
+        chunks = seed.get("_chunks", {}).get("chunks", [])
+        if not chunks:
+            return None
+        chunk_ids = sorted(chunk["_chunk_id"] for chunk in chunks)
+        assert len(chunk_ids) == len(set(chunk_ids)) <= search["limit"]
+        for name in ("dense", "terms"):
+            values = seed.get("_artifacts", {}).get(name, {}).get("value", [])
+            if sorted(value["chunk_id"] for value in values) != chunk_ids:
+                return None
+        parent = _artifact_identity("generated", "chunks")
+        return sorted(f"af1:chunk:{parent}:{chunk_id}" for chunk_id in chunk_ids)
+
+    def complete_ranking():
+        # Index publication can surface the first chunk while the rest of
+        # this document is still being embedded. Establish the expected IDs
+        # independently from the seed before taking an exact count baseline.
+        hits = vector_ready(search)
+        if not hits:
+            return None
+        response = api.request_raw("GET", seed_path)
+        if _setup_unavailable(response):
+            return None
+        assert response.status_code == 200, response.status_code
+        expected = published_ids(response.json())
+        actual = sorted(hit["_id"] for hit in hits["hits"])
+        assert len(set(actual)) == len(actual)
+        if expected:
+            assert set(actual) <= set(expected)
+        if not expected or actual != expected:
+            vector_observations["indexed"] = len(actual)
+            vector_observations["published"] = len(expected or ())
+            return None
+        assert hits["total"] == {"relation": "exact", "value": len(expected)}
+        return hits
+
     def assert_projections(*, allowed):
         # The bound brief has row evidence. Its chunks and vectors have no
         # independent source row commitment, so they require unfiltered reads.
@@ -3209,10 +3250,9 @@ def test_artifact_vector_search_requires_source_access(
             "_embeddings": {"public_dense": combined["_embeddings"]["public_dense"]},
         }
         # Seed export includes the actual per-chunk vectors.
-        seed = api.get(
-            path + "_chunks.chunks,_artifacts.dense,_artifacts.terms&artifact_view=seed"
-        )
+        seed = api.get(seed_path)
         if allowed:
+            assert published_ids(seed)
             assert "Protected vector input" in json.dumps(seed["_chunks"]), seed
             assert seed["_artifacts"]["dense"]["value"][0]["vector"], seed
             terms = seed["_artifacts"]["terms"]["value"][0]
@@ -3309,7 +3349,7 @@ def test_artifact_vector_search_requires_source_access(
 
     def assert_search_allowed():
         vector_observations.clear()
-        vector_hits = _wait_until(lambda: vector_ready(search), timeout=30)
+        vector_hits = _wait_until(complete_ranking, timeout=30)
         assert vector_hits, (
             vector_observations,
             _projection_status(api, "vector_outputs", "semantic"),
@@ -3375,6 +3415,9 @@ def test_artifact_vector_search_requires_source_access(
         count_hits = counted["responses"][0]["hits"]
         current = vector_ready(search)
         assert current, counted
+        assert sorted(hit["_id"] for hit in current["hits"]) == sorted(
+            hit["_id"] for hit in vector_hits["hits"]
+        )
         assert count_hits["total"] == current["total"], (counted, current)
         assert count_hits["total"] == vector_hits["total"], (
             counted,
@@ -6774,15 +6817,85 @@ def test_retrieval_rechecks_grant_before_retry_and_fallback(
             thread.join(timeout=5)
 
 
+def _check_lineage_manifests(ingress, *, moved, statement):
+    """Exercise both manifest views on the listener serving the row policy."""
+    subject = ingress.url + "/tables/people/documents/person"
+    listing = subject + "/artifacts"
+    named = listing + "/brief"
+    artifact_id = "af1:asset:" + _artifact_identity("person", "brief")
+    reader = ("observer", "observer")
+
+    def withheld(response, status):
+        assert response.status_code == status
+        for marker in (
+            artifact_id,
+            '"document_id"',
+            '"artifact_id"',
+            '"artifact_name"',
+            '"artifacts"',
+            '"source_fingerprint"',
+            '"manifest_json"',
+            '"state_json"',
+            statement,
+        ):
+            assert marker not in response.text
+
+    if not moved:
+        # This reader sees the destination but lacks the producer's orgs grant.
+        limited = ("people_only", "people_only")
+        public = requests.get(
+            subject, params={"fields": "body"}, auth=limited, timeout=30
+        )
+        assert public.status_code == 200 and public.json() == {"body": "subject"}
+        withheld(requests.get(named, auth=limited, timeout=30), 404)
+        empty = requests.get(listing, auth=limited, timeout=30)
+        assert empty.status_code == 200
+        assert empty.json() == {"document_id": "person", "artifacts": []}
+
+    for url in (named, listing):
+        summary = requests.get(url, auth=reader, timeout=30)
+        if moved:
+            # The same row now belongs to another tenant. Check that a real
+            # refreshed asset is present, so a storage miss cannot pass.
+            withheld(summary, 404)
+            visible = requests.get(
+                url,
+                params={"detail": "raw"},
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                timeout=30,
+            )
+        else:
+            visible = summary
+            withheld(
+                requests.get(url, params={"detail": "raw"}, auth=reader, timeout=30),
+                403,
+            )
+        assert visible.status_code == 200
+        payload = visible.json()
+        assert payload["document_id"] == "person"
+        if url == listing:
+            (item,) = payload["artifacts"]
+        else:
+            item = payload
+        assert item["document_id"] == "person"
+        assert item["artifact_name"] == "brief"
+        assert item["artifact_id"] == artifact_id
+        if moved:
+            assert statement in json.loads(item["manifest_json"])["statement"]
+        else:
+            assert "manifest_json" not in item and "state_json" not in item
+            assert statement not in visible.text
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
     "derived_artifact_auth_api",
     ["encrypted-raft", "encrypted-volume", "encrypted-quepaxa"],
     indirect=True,
 )
-@pytest.mark.parametrize("withdraw_key", [False, True], ids=["regrant", "withdraw-key"])
+@pytest.mark.parametrize("change", ["regrant", "withdraw-key", "move-row"])
 def test_lineage_wait_loses_admission(
-    withdraw_key,
+    change,
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811
     monkeypatch,
@@ -6796,6 +6909,13 @@ def test_lineage_wait_loses_admission(
         api.create_table(name, {"num_shards": 1})
     ingress = _retrieval_ingress(api)
     _create_user(ingress, "observer", [("people", "read"), ("orgs", "read")])
+    moved = change == "move-row"
+    if moved:
+        _create_user(ingress, "people_only", [("people", "read")])
+        ingress.put(
+            "/auth/v1/users/observer/row-filters/people",
+            {"term": {"tenant": "original"}},
+        )
     source = "org-confidential"
     initial = "Original private organization"
     updated = "Replacement private organization"
@@ -6814,26 +6934,30 @@ def test_lineage_wait_loses_admission(
             },
         ),
     )
+    subject = {"body": "subject", "ref": source, "tenant": "original"}
     api.batch_write(
         "people",
-        {
-            "inserts": {"person": {"body": "subject", "ref": source}},
-            "sync_level": "enrichments",
-        },
+        {"inserts": {"person": subject}, "sync_level": "enrichments"},
     )
     assert _wait_until(
         _statement_containing(api, "people", "person", "brief", initial), timeout=60
     )
     keys = "/auth/v1/users/observer/api-keys"
+    withdraw_key = change == "withdraw-key"
     if withdraw_key:
         token = ingress.post(keys, {"name": "lineage"})
     path = ingress.url + "/tables/people/documents/person/artifacts/brief/dependencies"
 
     def dependencies(wait_ms, *, owner=False):
         bearer = withdraw_key and not owner
+        credentials = (
+            ("admin", AUTH_BOOTSTRAP_PASSWORD)
+            if moved and owner
+            else ("observer", "observer")
+        )
         return requests.get(
             path,
-            auth=None if bearer else ("observer", "observer"),
+            auth=None if bearer else credentials,
             headers={"Authorization": f"Bearer {token['encoded']}"} if bearer else None,
             params={"freshness": "require_current", "wait_timeout_ms": wait_ms},
             timeout=30,
@@ -6841,6 +6965,8 @@ def test_lineage_wait_loses_admission(
 
     fresh = dependencies(5000)
     assert fresh.status_code == 200 and source in fresh.text, fresh.text
+    if moved:
+        _check_lineage_manifests(ingress, moved=False, statement=initial)
     started = threading.Event()
     resume = threading.Event()
     reply = echo_generator.reply
@@ -6864,12 +6990,24 @@ def test_lineage_wait_loses_admission(
             short = pool.submit(dependencies, 3000)
             long = pool.submit(dependencies, 20000)
             # A separate short poll must observe the stale dependency before
-            # changing grants. Keep the generator blocked until the first
+            # changing visibility. Keep the generator blocked until the first
             # in-flight request would have returned a timeout with lineage.
             pending = dependencies(500)
             assert pending.status_code == 409 and source in pending.text, pending.text
             assert not short.done() and not long.done()
-            if withdraw_key:
+            if moved:
+                # The credential and its row policy never change. Only the
+                # destination row changes while both readers wait for it.
+                api.batch_write(
+                    "people",
+                    {
+                        "inserts": {"person": {**subject, "tenant": "other"}},
+                        "sync_level": "write",
+                    },
+                )
+                rejected = dependencies(0)
+                assert rejected.status_code == 404 and source not in rejected.text
+            elif withdraw_key:
                 ingress.delete(f"{keys}/{token['key_id']}")
                 rejected = dependencies(0)
                 assert rejected.status_code == 401 and source not in rejected.text
@@ -6885,14 +7023,21 @@ def test_lineage_wait_loses_admission(
                 )
             assert dependencies(0, owner=True).status_code == 409
             denied = short.result(timeout=10)
-            assert denied.status_code == 403 and source not in denied.text, denied.text
+            expected = 404 if moved else 403
+            assert denied.status_code == expected and source not in denied.text, (
+                denied.text
+            )
             assert not long.done()
         finally:
             resume.set()
         denied = long.result(timeout=25)
-        assert denied.status_code == 403 and source not in denied.text, denied.text
+        assert denied.status_code == expected and source not in denied.text, denied.text
     fresh = dependencies(5000, owner=True)
     assert fresh.status_code == 200 and source in fresh.text, fresh.text
+    if moved:
+        rejected = dependencies(0)
+        assert rejected.status_code == 404 and source not in rejected.text
+        _check_lineage_manifests(ingress, moved=True, statement=updated)
     assert not echo_generator.errors
 
 

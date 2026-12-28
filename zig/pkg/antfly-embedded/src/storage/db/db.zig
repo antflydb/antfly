@@ -24582,6 +24582,9 @@ pub const DB = struct {
         lease_authority: IndexRepairLeaseAuthority,
     ) !types.ArtifactRepairResult {
         try checkArtifactRepairCancelled(options);
+        // A group may have changed owners between route selection and
+        // opening the writer, including on a forwarded or resumed repair.
+        if (req.owner_table_id) |owner| if (owner != self.core.identity_namespace.table_id) return error.NotFound;
         if (req.observe_index_repair) return self.observeIndexRepair(alloc, req, options);
         if (req.target == .index) return try self.repairIndexIssuesWithRequest(
             alloc,
@@ -25062,6 +25065,7 @@ pub const DB = struct {
             if (!admission_waits_for_sources) return result;
         }
         var enrichment = try self.repairArtifactIssuesWithRequestOptionsInternal(alloc, .{
+            .owner_table_id = req.owner_table_id,
             .target = .artifact,
             .index_name = index_name,
             .limit = if (req.limit == 0) @as(u32, 100) else req.limit,
