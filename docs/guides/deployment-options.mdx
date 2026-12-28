@@ -78,6 +78,14 @@ Remove any custom thresholds for that comparison. Setting either
 `glibc.malloc.mmap_threshold` or `glibc.malloc.trim_threshold` in
 `GLIBC_TUNABLES`, leaves both thresholds under operator control.
 
+On glibc 2.33 and newer, check `antfly_process_malloc_available` before
+comparing `antfly_process_malloc_allocated_bytes` (in use) with
+`antfly_process_malloc_zone_bytes` (reserved, including free space).
+Both include direct malloc mappings. Compare these gauges with
+`antfly_process_anonymous_bytes` at similar cache occupancy. Reserved space
+can include nonresident pages, so the gap between the gauges is only a clue
+to heap retention. It does not measure how much RSS can be reclaimed.
+
 ### Reserving disk space for maintenance
 
 The server protects the larger of 1 GiB and 5% of volume capacity, capping
