@@ -13046,6 +13046,23 @@ pub const HBCIndex = struct {
         self.deinitWithBackendDisposition(false);
     }
 
+    /// Drain the optional builder before capturing a final writer extent.
+    /// Called with foreground and worker mutations stopped and no apply or
+    /// backup locks held. Repeated teardown finds no remaining candidate.
+    pub fn finishPostingCheckpointForClose(self: *HBCIndex) void {
+        if (self.joinPostingCheckpointForClose()) {
+            if (self.experimental_posting_write_store) |*posting_store| {
+                _ = self.publishCompletedExperimentalPostingCheckpointBuild(posting_store) catch |err| {
+                    // The committed WAL remains authoritative. Graceful close
+                    // may leave compaction debt, but never converts optional
+                    // cleanup failure into loss of an acknowledged mutation.
+                    std.log.warn("dense posting idle checkpoint publication deferred during close err={s}", .{@errorName(err)});
+                };
+            }
+        }
+        self.discardExperimentalPostingCheckpointBuild();
+    }
+
     /// Test and fault-injection teardown that discards unsynced backend state
     /// instead of performing a graceful close. Production recovery code does
     /// not call this; it exists to exercise the exact interrupted-session
@@ -13066,17 +13083,7 @@ pub const HBCIndex = struct {
             store.deinit();
             self.leann = null;
         }
-        if (!abandon_after_crash and self.joinPostingCheckpointForClose()) {
-            if (self.experimental_posting_write_store) |*posting_store| {
-                _ = self.publishCompletedExperimentalPostingCheckpointBuild(posting_store) catch |err| {
-                    // The committed WAL remains authoritative. Graceful close
-                    // may leave compaction debt, but never converts optional
-                    // cleanup failure into loss of an acknowledged mutation.
-                    std.log.warn("dense posting idle checkpoint publication deferred during close err={s}", .{@errorName(err)});
-                };
-            }
-        }
-        self.discardExperimentalPostingCheckpointBuild();
+        if (abandon_after_crash) self.discardExperimentalPostingCheckpointBuild() else self.finishPostingCheckpointForClose();
         self.clearExperimentalPostingMutationBase();
         self.experimental_posting_reads_enabled.store(false, .release);
         self.clearExperimentalPostingReadGeneration();

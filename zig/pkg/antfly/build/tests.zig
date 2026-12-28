@@ -282,6 +282,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "cold mapped vector blocks validate every shard before admission",
             "enrolled vector WAL protects sealed and active vectors",
             "enrolled HBC posting WAL authenticates sealed extents",
+            "posting vector WAL",
+            "encrypted vector WAL idle publication",
             "vector block rebuild fence survives encrypted",
             "vector block startup recognizes only its own unpublished files",
             "vector generation startup alone discards a crashed builder spool",

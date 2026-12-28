@@ -725,6 +725,203 @@ def test_replica_vector_collection(tmp_path, monkeypatch, backend, nested):
         run(antfly=binary, keyring_profiles=profiles)
 
 
+def _assert_retained_index_dependencies(binary, root, config, primary, copies, capsys):
+    source = root / "inventory.json"
+    source.write_text(json.dumps(dict(version=1, copies=copies)))
+    capsys.readouterr()
+    code = retention.main(
+        [
+            str(source),
+            "--antfly",
+            str(binary),
+            "--keyring-profiles",
+            str(config),
+            "--directory-envelope-root",
+            str(primary),
+            "--retiring-key",
+            "retained",
+            "--require-key-descriptors",
+        ]
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert code == 1, report["directory_envelope_coverage"]
+    required = {
+        row["ref"] for row in report["copies"] if row["status"] == "requires_key"
+    }
+    assert required == {row["ref"] for row in copies if row["owner"] == "retained"}
+    fleet.match_local_inventory(source.read_bytes(), report, inventory_dir=root)
+
+
+def test_native_index_rebuild_retains_the_stopped_source(tmp_path, capsys):
+    """Retain the source in place while a new primary rebuilds the exported cut."""
+    if not os.environ.get("ANTFLY_BIN") or not os.environ.get("ANTFLY_LIBRARY"):
+        pytest.skip("requires packaged CLI and embedded library")
+    import base64
+    import mmap
+
+    import antfly_embedded as af
+    from recovery.encrypted_indexes import (
+        verify_graph_inventory,
+        verify_text_inventory,
+        verify_vector_inventory,
+    )
+
+    root = tmp_path.resolve()
+    binary = Path(os.environ["ANTFLY_BIN"]).resolve()
+    archive = root / "source.afe"
+    old, new = "first" + secrets.token_hex(12), "later" + secrets.token_hex(12)
+    profiles = {}
+    for owner in ("retained", "live", "transport"):
+        ring = root / f"{owner}.json"
+        ring.touch(mode=0o600)
+        ring.write_text(
+            json.dumps(
+                dict(active=owner, keys=[dict(id=owner, key=secrets.token_hex(32))])
+            )
+        )
+        profiles[owner] = dict(keyring=str(ring))
+    transport = Path(profiles.pop("transport")["keyring"])
+    replica = root / "replica"
+    stores = {name: replica / name / "table-db" for name in profiles}
+    for path in stores.values():
+        path.parent.mkdir(parents=True)
+
+    def mount(name, mode=af.OpenMode.WRITER):
+        return af.open(
+            stores[name],
+            storage=af.Storage.DIRECTORY,
+            mode=mode,
+            directory_owner=name,
+            directory_keyring=profiles[name]["keyring"],
+        )
+
+    def edge(target):
+        return dict(
+            index_name="links", source="anchor", target=target, edge_type="cites"
+        )
+
+    def write(db, term):
+        # Change the winners and reverse edges, so stale projections cannot pass.
+        winner, runner = [1, 0, 0], [0, 1, 0]
+        if term == new:
+            winner, runner = runner, winner
+        rows = {
+            "anchor": {"title": term, "_embeddings": {"profiles": winner}},
+            "other": {"title": "control", "_embeddings": {"profiles": runner}},
+            term: {"title": "target", "_embeddings": {"profiles": [0, 0, 1]}},
+        }
+        db.batch_json(
+            dict(
+                inserts=rows,
+                sync_level="full_index",
+                graph_writes=[edge(term)],
+                graph_deletes=[edge(old)] if term == new else [],
+            )
+        )
+        db.run_until_idle()
+
+    def read(db, term):
+        def hits(**query):
+            result = db.search(dict(query, limit=1))
+            return [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
+
+        other = new if term == old else old
+        assert hits(full_text_search=dict(field="title", match=term)) == ["anchor"]
+        assert not hits(full_text_search=dict(field="title", match=other))
+        winner = "anchor" if term == old else "other"
+        assert hits(indexes=["profiles"], embeddings={"profiles": [1, 0, 0]}) == [
+            winner
+        ]
+        outgoing = db.edges("links", "anchor", "cites", af.GraphDirection.OUT)
+        incoming = db.edges("links", term, "cites", af.GraphDirection.IN)
+        assert [base64.b64decode(e["target_b64"]) for e in outgoing] == [term.encode()]
+        assert [base64.b64decode(e["source_b64"]) for e in incoming] == [b"anchor"]
+        assert not db.edges("links", other, "cites", af.GraphDirection.IN)
+
+    def stopped_cut(path):
+        result = {}
+        for file in path.rglob("*"):
+            if not file.is_file():
+                continue
+            result[str(file.relative_to(path))] = collector.file_sha256(file)
+            if file.stat().st_size:
+                with (
+                    file.open("rb") as source,
+                    mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as payload,
+                ):
+                    for marker in (old, new):
+                        assert payload.find(marker.encode()) == -1, file
+        return result
+
+    with mount("retained") as db:
+        db.add_index(
+            dict(
+                name="full_text_index_v0",
+                kind="full_text",
+                config_json='{"field":"title"}',
+            )
+        )
+        db.add_index(dict(name="links", kind="graph", config_json="{}"))
+        db.add_index(
+            dict(
+                name="profiles",
+                kind="dense_vector",
+                config_json=json.dumps(dict(field="embedding", dims=3, external=True)),
+            )
+        )
+        write(db, old)
+        read(db, old)
+        db.backup_to_file(archive, keyring=transport)
+    archive_digest = collector.file_sha256(archive).hex()
+    original = stopped_cut(stores["retained"])
+
+    # Import reconstructs all three indexes in an unpublished directory.
+    # Leave the stopped source in place and withhold its key until the
+    # replacement has recovered independently and served a cold read.
+    old_key = Path(profiles["retained"]["keyring"])
+    offline = old_key.rename(root / "offline-key")
+    try:
+        with mount("live") as db:
+            db.import_encrypted_file(
+                archive,
+                keyring=transport,
+                source_sha256=archive_digest,
+            )
+            db.run_until_idle()
+            read(db, old)
+            write(db, new)
+        archive.unlink()
+        transport.unlink()
+        # Inventory the first clean close. Another writer could recover an
+        # unpublished WAL tail, hiding an incomplete durability boundary.
+        with mount("live", af.OpenMode.READONLY) as db:
+            read(db, new)
+    finally:
+        offline.rename(old_key)
+    with mount("retained", af.OpenMode.READONLY) as db:
+        read(db, old)
+    assert stopped_cut(stores["retained"]) == original
+    assert stopped_cut(stores["live"])["directory.key"] != original["directory.key"]
+
+    def stopped_inventory(name):
+        return collector.collect(
+            binary,
+            stores[name],
+            name,
+            Path(profiles[name]["keyring"]),
+            profile=name,
+            ref_prefix=name + "/",
+        )["copies"]
+
+    copies = stopped_inventory("retained") + stopped_inventory("live")
+    verify_text_inventory(stores.values(), copies)
+    verify_graph_inventory(stores.values(), copies)
+    verify_vector_inventory(stores.values(), copies)
+    config = root / "profiles.json"
+    config.write_text(json.dumps(profiles))
+    _assert_retained_index_dependencies(binary, root, config, replica, copies, capsys)
+
+
 def test_native_frozen_vectors_stay_with_their_own_keyring(tmp_path, capsys):
     if not os.environ.get("ANTFLY_BIN") or not os.environ.get("ANTFLY_LIBRARY"):
         pytest.skip("requires packaged CLI and embedded library")
@@ -863,30 +1060,7 @@ def test_native_frozen_vectors_stay_with_their_own_keyring(tmp_path, capsys):
         assert item["owner"] == parent["owner"]
         assert item["recovery_profile"] == parent["recovery_profile"]
 
-    source = root / "inventory.json"
-    source.write_text(json.dumps(dict(version=1, copies=copies)))
-    capsys.readouterr()
-    code = retention.main(
-        [
-            str(source),
-            "--antfly",
-            str(binary),
-            "--keyring-profiles",
-            str(config),
-            "--directory-envelope-root",
-            str(primary),
-            "--retiring-key",
-            "retained",
-            "--require-key-descriptors",
-        ]
-    )
-    report = json.loads(capsys.readouterr().out)
-    assert code == 1, report["directory_envelope_coverage"]
-    required = {
-        row["ref"] for row in report["copies"] if row["status"] == "requires_key"
-    }
-    assert required == {row["ref"] for row in copies if row["owner"] == "retained"}
-    fleet.match_local_inventory(source.read_bytes(), report, inventory_dir=root)
+    _assert_retained_index_dependencies(binary, root, config, primary, copies, capsys)
 
     # The retained table owns its posting authority even when the live
     # table has an index with the same name and generation.

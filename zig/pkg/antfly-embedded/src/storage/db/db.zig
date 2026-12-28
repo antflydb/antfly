@@ -7649,6 +7649,19 @@ pub const DB = struct {
             };
             if (failure.* != null) return;
         }
+        // Projection checkpoint metadata can append at the same source
+        // sequence during the final drain. Publish its exact authenticated
+        // extent once, before relinquishing the mounted writer. Open failure,
+        // retained readers and simulated rollback must never do this.
+        if (self.closed and self.open_mode == .writer and !self.core.discard_storage_writes) {
+            self.core.index_manager.publishDrainedWalBoundaries(self.core.apply_mutex) catch |err| {
+                if (close_failure) |failure| {
+                    failure.* = err;
+                    return;
+                }
+                std.log.warn("encrypted index WAL publication deferred during close err={s}", .{@errorName(err)});
+            };
+        }
         const core = self.core;
         traceClose(close_id, "core_deinit");
         core.deinitWithProgress(close_id);
@@ -111370,6 +111383,83 @@ test "db directory encryption binds index protection to the mounted primary acro
         try std.testing.expect(actual.vectors().directory == null);
         try std.testing.expectEqual(policy.protectScratch(), actual.vectors().protected_scratch);
     }
+}
+
+test "db encrypted posting vector WAL close publishes the final same-source metadata extent" {
+    try checkEncryptedPostingWalClose(true);
+}
+
+test "db encrypted posting vector WAL close binds the imported LSM sidecar without transferring mutation authority" {
+    try checkEncryptedPostingWalClose(false);
+}
+
+fn checkEncryptedPostingWalClose(authoritative: bool) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const frames = @import("../protected_vector_wal.zig");
+    const posting = @import("../posting_segment_store.zig");
+    var dir = try TestDirectory.init("posting-close");
+    defer dir.cleanup();
+    var keys = try TestDirectory.init("posting-close-ring");
+    defer keys.cleanup();
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = keys.path(), .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = keys.path() };
+    var primary = db_config.primary_lsm_options_default;
+    primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "posting-close", .index_format = .graph };
+    var db = try DB.open(a, dir.path(), .{ .primary_backend = .{ .lsm = primary }, .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.core.index_manager.addAllNoBackfill(db.core.store, &.{.{
+        .name = "profiles",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}",
+    }});
+    const index = db.core.index_manager.denseIndex("profiles").?.index;
+    index.setExperimentalPostingAuthorityTransitionPermitted(authoritative);
+    try index.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = authoritative });
+    try std.testing.expectEqual(authoritative, index.experimentalPostingWalAuthoritative());
+    var projection = index.projectionCheckpointMetadata();
+    projection.generation += 1;
+    try index.saveProjectionCheckpointMetadata(projection);
+    projection.generation += 1;
+    try index.saveProjectionCheckpointMetadata(projection);
+    const store = &index.experimental_posting_write_store.?;
+    var expected = store.checkpoint.?;
+    try std.testing.expectEqual(@as(u64, 0), store.covered_source_sequence);
+    try std.testing.expect(store.wal_committed_bytes > expected.wal_committed_bytes);
+    expected.wal_committed_bytes = store.wal_committed_bytes;
+    const current = try posting.checkpointCurrentPathAlloc(a, store.root_dir);
+    defer a.free(current);
+    var scope = frames.postingControlScope(&store.wal_protection.?);
+    defer scope.deinit();
+    const marker = try std.fs.path.join(a, &.{ store.root_dir, posting.authority_name });
+    defer a.free(marker);
+
+    // A busy publication is a failed close, not permission to release the
+    // writer. Retry on the same drained handle without another source write.
+    {
+        const manager = db.core.index_manager;
+        try std.testing.expect(manager.idle_wal_mu.tryLock());
+        defer if (db.close_workers_drained) manager.idle_wal_mu.unlock();
+        try std.testing.expectError(error.IndexApplyBusy, db.closeFallible());
+        try std.testing.expect(db.closed and db.close_workers_drained);
+        try std.testing.expect(store.checkpoint.?.wal_committed_bytes < expected.wal_committed_bytes);
+    }
+
+    // Inspect the closed generation directly. Reopening a writer here would
+    // recover and publish the old tail, hiding the missing close-time fence.
+    try db.closeFallible();
+    if (authoritative) {
+        try std.Io.Dir.cwd().access(io, marker, .{});
+    } else {
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, marker, .{}));
+    }
+    const wire = try std.Io.Dir.cwd().readFileAlloc(io, current, a, .limited(expected.encode().len + frames.manifest_overhead + 1));
+    defer a.free(wire);
+    defer std.crypto.secureZero(u8, wire);
+    const plain = try frames.openControl(&scope, wire, frames.posting_manifest_magic);
+    try std.testing.expectEqualSlices(u8, &expected.encode(), plain);
 }
 
 test "db directory encryption splits primary data under an independent child key" {

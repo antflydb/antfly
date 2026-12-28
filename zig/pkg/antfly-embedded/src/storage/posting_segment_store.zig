@@ -976,9 +976,17 @@ pub const Store = struct {
     /// One unchanged interval avoids scanning, syncing or rewriting CURRENT
     /// for an index that is still receiving coverage or mutation batches.
     pub fn captureIdleWal(self: *Store) !?frames.IdleWal {
+        return self.captureWalBoundary(.idle);
+    }
+
+    pub const WalBoundary = enum { idle, drained };
+
+    /// Only a drained writer can omit the second observation. It must still
+    /// authenticate and fence the exact active extent before publication.
+    pub fn captureWalBoundary(self: *Store, boundary: WalBoundary) !?frames.IdleWal {
         const tip = self.idleWalTip() orelse return null;
         if (tip.committed > max_wal_bytes) return error.PostingWalTooLarge;
-        if (self.idle_observed_bytes != tip.committed) {
+        if (boundary == .idle and self.idle_observed_bytes != tip.committed) {
             self.idle_observed_bytes = tip.committed;
             return null;
         }
@@ -3594,17 +3602,20 @@ test "enrolled posting vector WAL idle publication coalesces coverage and reject
         var retained = try Store.openScoped(a, storage, root, true, scope);
         defer retained.deinit();
         try std.testing.expect((try retained.captureIdleWal()) == null);
+        try std.testing.expect((try retained.captureWalBoundary(.drained)) == null);
         try std.testing.expectEqual(original.wal_committed_bytes, retained.checkpoint.?.wal_committed_bytes);
     }
     {
         var serving = try Store.openScopedWithSegments(a, storage, root, false, false, scope);
         defer serving.deinit();
         try std.testing.expect((try serving.store.captureIdleWal()) == null);
+        try std.testing.expect((try serving.store.captureWalBoundary(.drained)) == null);
     }
     var pending = (try store.captureIdleWal()).?;
     defer pending.deinit();
     try std.testing.expect(try store.publishIdleWal(&pending, pending.verify(frame_magic)));
     try std.testing.expect((try store.captureIdleWal()) == null);
+    try std.testing.expect((try store.captureWalBoundary(.drained)) == null);
     const pin = try storage.readFileAlloc(a, current, max_control_bytes + frames.manifest_overhead + 1);
     defer a.free(pin);
     {
