@@ -55730,6 +55730,11 @@ test "ordered artifact inventory split bootstrap needs an exact receiver-local v
     }
 }
 
+test "ordered artifact inventory split bootstrap survives receiver work handoff" {
+    try testOrderedDirectProducerCarry(true, 0, true, .exact);
+    try testOrderedDirectProducerCarry(false, 0, true, .exact);
+}
+
 fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced: bool, bootstrap: ?SplitCarryFixture) !void {
     const alloc = std.testing.allocator;
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
@@ -55742,6 +55747,7 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         work_generation: u8 = 1,
         follower: bool = false,
         handoff_on_embed: bool = false,
+        handoff_on_enqueue: bool = false,
         stale_submissions: usize = 0,
         pressure_on_dispatch: ?struct { runtime: *EnrichmentRuntime, manager: *resource_manager_mod.ResourceManager } = null,
         fn enqueue(ptr: *anyopaque, _: publication.Namespace, bytes: []const u8) !void {
@@ -55763,6 +55769,10 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         }
         fn enqueueOwned(ptr: *anyopaque, namespace: *const publication.Namespace, bytes: [*]const u8, len: usize, token: *const publication.WorkToken, receipt: *publication.DispatchReceipt) callconv(.c) @import("kernel_error_identity").Status {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.handoff_on_enqueue) {
+                self.handoff_on_enqueue = false;
+                self.work_generation += 1;
+            }
             if (!std.mem.allEqual(u8, token, self.work_generation)) {
                 self.stale_submissions += 1;
                 return @import("kernel_error_identity").statusFromError(error.NotLeader);
@@ -55905,7 +55915,7 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         try expect.expectError(error.ResourceTemporarilyUnavailable, enqueueProducerArtifact(runtime, &token, output, null));
         try expect.expectEqual(@as(usize, 0), harness.publications);
     }
-    if (fenced) {
+    if (fenced and bootstrap == null) {
         harness.follower = true;
         try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
         try expect.expectEqual(@as(usize, 0), harness.provider_calls);
@@ -55956,6 +55966,25 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
             try db.core.store.put(ranges.split_bootstrap_marker_key, ranges.encodeSplitBootstrapMarker(marker, &buf));
         }
 
+        if (fenced) {
+            // A follower can observe a carried vector but cannot publish it.
+            // On promotion, lose that first assignment between capture and
+            // submission. Neither turn may consume the reserved candidate.
+            harness.follower = true;
+            try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
+            harness.follower = false;
+            harness.handoff_on_enqueue = true;
+            try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
+            try expect.expectEqual(@as(usize, 1), harness.stale_submissions);
+            try expect.expectEqual(@as(usize, 0), harness.provider_calls);
+            try expect.expectEqual(@as(usize, 0), harness.publications);
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            try expect.expectEqualSlices(u8, bytes, try read.get(&candidate));
+            try expect.expectError(error.NotFound, read.get(output));
+            try expect.expectEqual(@as(u64, 0), try publication.historyHead(&read));
+        }
+
         // Even an exact match requires a new ordered publication. A value
         // for a sibling key or a different source/model cannot satisfy it.
         try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
@@ -55983,6 +56012,8 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         }
         index += 1;
         try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = command }, .{ .term = 1, .index = index });
+        // The ordered receipt must also settle replay after stepping down.
+        harness.follower = fenced;
         try Step.run(runtime, dense, request, &cache, &sources, &window);
         try expect.expectEqual(calls, harness.provider_calls);
         try expect.expectEqual(@as(usize, 1), harness.publications);

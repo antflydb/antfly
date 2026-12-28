@@ -75,11 +75,21 @@ pub const Tracker = struct {
         }
         gop.value_ptr.* = now_ns;
     }
-    pub fn recordDebt(
+    pub fn recordDebt(self: *Tracker, alloc: std.mem.Allocator, index_name: []const u8, debt: Debt) !void {
+        return self.upsertDebt(alloc, index_name, debt, debt.range_cut);
+    }
+    // An observed surplus in a narrowed projection can be the first proof
+    // after a generation change. It survives an older target clearing the
+    // worker timer. Repeated observations must preserve the owner's serial.
+    pub fn recordReplayDebt(self: *Tracker, alloc: std.mem.Allocator, index_name: []const u8, debt: Debt) !void {
+        return self.upsertDebt(alloc, index_name, debt, debt.generated_range_surplus);
+    }
+    fn upsertDebt(
         self: *Tracker,
         alloc: std.mem.Allocator,
         index_name: []const u8,
         debt: Debt,
+        retain_cut: bool,
     ) !void {
         self.lock();
         defer self.mutex.unlock();
@@ -98,7 +108,8 @@ pub const Tracker = struct {
             return;
         }
         gop.value_ptr.* = debt;
-        if (debt.range_cut) {
+        if (retain_cut) {
+            gop.value_ptr.range_cut = true;
             self.last_cut +%= 1;
             gop.value_ptr.cut_serial = self.last_cut;
         }
