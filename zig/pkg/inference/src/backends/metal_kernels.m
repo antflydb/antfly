@@ -70272,7 +70272,9 @@ int antfly_metal_decode_runtime_sdpa_grouped_f32_device(
         const size_t score_bytes = num_heads * query_tile * score_stride * sizeof(float);
         const size_t tile_at = score_at + score_bytes;
         const size_t workspace_bytes = tile_at + query_tile * hidden * sizeof(float);
-        if (workspace_bytes > workspace.length || workspace_bytes > 256u * 1024u * 1024u) return -9;
+        // The caller sizes the workspace to its own bound
+        // (`metal_workspace_limit_bytes`, else 256 MiB).
+        if (workspace_bytes > workspace.length) return -9;
         antfly_metal_planned_encoder_range work_access;
         if (antfly_metal_planned_range_make(workspace, 0, workspace_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &work_access, -6) != 0 || antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, &work_access, 1, -6) != 0) return -6;
         BOOL pack_owned = YES;
