@@ -2732,7 +2732,7 @@ def test_distributed_guarded_document_view_survives_cold_majority(
 
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
-    [_quepaxa_backend(catalog_compact_after_entries=1)],
+    [_quepaxa_backend(catalog_compact_after_entries=1, metadata_peer_faults=True)],
     indirect=True,
 )
 @pytest.mark.parametrize("recovery", ["restart", "live"])
@@ -2810,6 +2810,9 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
         receiver_selector = cluster.root / "metadata-3-replicas/quepaxa-voter-wal.v1"
         paused = recovery == "live"
         if paused:
+            # SIGSTOP alone leaves TCP accepting the decision. On resume
+            # that queued entry can close the gap without a snapshot.
+            cluster.metadata_peer_links.partition(3)
             recipient.send_signal(signal.SIGSTOP)
         else:
             recipient.kill()
@@ -2821,17 +2824,44 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
                 int(row["table_id"]) == recent for row in recent_snapshot["tables"]
             )
             recent_index = int(recent_snapshot["status"]["metadata_epoch"])
+            # A compacted voter keeps the command at the checkpoint boundary.
+            # If the only missed commit were that command, the live recipient
+            # could learn it and its suffix without installing any snapshot.
+            # Force a distinct, later cut before reopening the donor.
+            boundary = create_table(f"checkpoint_boundary_{uuid.uuid4().hex[:8]}")
+            boundary_snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+            assert any(
+                int(row["table_id"]) == boundary for row in boundary_snapshot["tables"]
+            )
+            boundary_index = int(boundary_snapshot["status"]["metadata_epoch"])
+            assert boundary_index > recent_index
             assert checkpoint_index(source_selector.read_bytes()) < recent_index
             cluster.metadata_procs[0].kill()
             cluster.metadata_procs[0].wait(timeout=10)
             cluster.restart_crashed_node(metadata=True, index=0, startup_timeout_s=45)
             cold_selection = source_selector.read_bytes()
-            assert checkpoint_index(cold_selection) >= recent_index
+            assert checkpoint_index(cold_selection) >= boundary_index
 
             # The recipient has only the compacted donor to fill its gap.
             cluster.metadata_procs[1].kill()
             cluster.metadata_procs[1].wait(timeout=10)
+            # Simulate a previous transfer interrupted before a valid marker
+            # reached disk. Neither the extra tail nor a torn offset can be
+            # trusted when the same voter resumes or reopens its replica.
+            partial = receiver_selector.with_name("quepaxa-voter-snapshot.partial")
+            progress = partial.with_name(partial.name + ".progress")
+            partial.touch(mode=0o600, exist_ok=False)
+            with partial.open("r+b") as spool:
+                spool.write(b"unverified catalog bytes")
+                spool.truncate(64 * 1024 * 1024)
+            if not paused:
+                progress.touch(mode=0o600, exist_ok=False)
+                progress.write_bytes(b"QPSPOOL1" + bytes(73))
             if paused:
+                # Allow the recipient to fetch the donor's checkpoint before
+                # accepting proposals above that checkpoint. A live voter
+                # must preserve any such promises made during the transfer.
+                cluster.metadata_peer_links.partition(3, inbound_only=True)
                 recipient.send_signal(signal.SIGCONT)
                 paused = False
 
@@ -2843,23 +2873,43 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
                         return False
                     return (
                         selection[:4] == b"QWG2"
-                        and int.from_bytes(selection[60:68], "little") >= recent_index
+                        and int.from_bytes(selection[60:68], "little") >= boundary_index
                     )
 
                 assert wait_until(donor_checkpoint_installed, timeout_s=45), (
                     cluster.debug_logs()
                 )
+                cluster.metadata_peer_links.partition()
                 assert cluster.metadata_procs[2] is recipient
             else:
                 cluster.restart_crashed_node(
                     metadata=True, index=2, startup_timeout_s=45
                 )
-                assert receiver_selector.read_bytes()[:4] == b"QWG2"
+                selection = receiver_selector.read_bytes()
+                assert selection[:4] == b"QWG2"
+                assert int.from_bytes(selection[60:68], "little") >= boundary_index
+            assert not partial.exists()
+            assert not progress.exists()
         finally:
             if paused and recipient.poll() is None:
                 recipient.send_signal(signal.SIGCONT)
-        snapshot = cluster.metadata_snapshot(2, request_timeout_s=10)
-        assert {first, recent} <= {int(row["table_id"]) for row in snapshot["tables"]}
+
+        def recovered_snapshot():
+            # Publication selects the installation for crash recovery. The
+            # voter must still install the projection and learn any tail
+            # committed after the checkpoint before serving a strong read.
+            response = cluster.metadata_snapshot_response(2, request_timeout_s=10)
+            if response.status_code == 503 and response.text.strip() == (
+                "metadata authority unavailable"
+            ):
+                return None
+            assert response.status_code == 200, response.text
+            tables = {int(row["table_id"]) for row in response.json()["tables"]}
+            # A successful linearizable read may never omit any of the commits.
+            assert {first, recent, boundary} <= tables
+            return True
+
+        assert wait_until(recovered_snapshot, timeout_s=30), cluster.debug_logs()
 
         later = create_table(f"recovered_catalog_{uuid.uuid4().hex[:8]}")
         assert any(

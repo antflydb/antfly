@@ -2655,6 +2655,7 @@ class ThreeByThreeBackupCluster:
         shared_bootstrap_admin: bool = False,
         enroll_store_roots: bool = False,
         catalog_compact_after_entries: int | None = None,
+        metadata_peer_stack: ExitStack | None = None,
         repair_placements: bool = False,
         default_shards_per_table: int = 3,
         data_voters: int | None = None,
@@ -2766,6 +2767,13 @@ class ThreeByThreeBackupCluster:
             setup.callback(self.port_reservations.close)
 
             self.metadata_raft_ports = list(self.port_reservations.reserve_many(3))
+            self.metadata_peer_links = None
+            if metadata_peer_stack is not None:
+                from tenant_peer_links import peer_links
+
+                self.metadata_peer_links = metadata_peer_stack.enter_context(
+                    peer_links(self.metadata_raft_ports)
+                )
             self.metadata_admin_ports = list(self.port_reservations.reserve_many(3))
             self.metadata_admin_urls = [
                 f"http://{self.host}:{port}" for port in self.metadata_admin_ports
@@ -2911,10 +2919,18 @@ class ThreeByThreeBackupCluster:
         write_private_fixture(self.config_path, config)
 
     def _metadata_command(self, node_id: int, *, recover=False) -> list[str]:
+        config_path = self.config_path
+        if self.metadata_peer_links is not None:
+            config = json.loads(config_path.read_text())
+            config["metadata"]["raft_urls"].update(
+                self.metadata_peer_links.urls[node_id]
+            )
+            config_path = self.root / f"voter-{node_id}.json"
+            write_private_fixture(config_path, config)
         command = [
             *self.metadata_command_prefix,
             "--config",
-            str(self.config_path),
+            str(config_path),
             "--id",
             str(node_id),
             "--raft-host",
@@ -4677,6 +4693,8 @@ def three_by_three_backup_cluster(
     with ExitStack() as stack:
         if isinstance(options, dict):
             options = options.copy()
+            if options.pop("metadata_peer_faults", False):
+                options["metadata_peer_stack"] = stack
             if fixture := options.pop("inference_config_fixture", None):
                 options["inference_config"] = request.getfixturevalue(fixture)
             if options.pop("shared_document_artifacts", False):
