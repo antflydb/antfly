@@ -408,6 +408,9 @@ pub const TableHost = struct {
         fence: metadata.CatalogRouteFence,
         participant: ?[16]u8,
         evidence: KernelOwner.StatementEvidence = .decision,
+        // The precomputed admission digest, only for a local projection
+        // pass after all participants replied. Never send across an RPC.
+        delivery_target: ?[32]u8 = null,
         deadline_ns: u64,
         cancellation: types.CancellationToken = .none,
     };
@@ -602,6 +605,41 @@ pub const TableHost = struct {
     pub const StatementCut = struct {
         proof: ReadSafetyBarrier.FrozenProof,
         observed: KernelOwner.StatementObservation,
+        delivery: ?DeliveryProof = null,
+    };
+
+    /// Local evidence for one committed participant. Never authorize another
+    /// proposal, a statement read or a remote request with this observation.
+    pub const DeliveryProof = struct {
+        group: u64,
+        root: u128,
+        index: u64,
+        cut: ReadSafetyBarrier.FrozenProof.QuePaxaCut,
+
+        // Peer.readSnapshot holds the replica mutex after application. Bind
+        // the raw split projection to this same checkpoint. A pristine group
+        // can lack a separate range key until split PREPARE. Require positive
+        // evidence from the installed statement route even for such a group.
+        fn atCheckpoint(store: anytype, a: std.mem.Allocator, group: u64, root: u128, proof: ReadSafetyBarrier.FrozenProof, target: [32]u8) ?DeliveryProof {
+            const cut = proof.quepaxa orelse return null;
+            if (group == 0 or root == 0 or proof.applied_index == 0 or cut.configuration == 0) return null;
+            var split = store.observeSplitControl(a, group) catch return null;
+            defer split.deinit(a);
+            if (split.state != null or split.terminal != null or
+                split.acknowledgement != null or split.delta_sequence != 0) return null;
+            const projected = store.observeMergeMembership(a, group) catch return null;
+            const head = projected.statement_head orelse return null;
+            if (projected.applied_index != proof.applied_index or head.position.index != proof.applied_index or
+                head.position.term != cut.configuration or head.seal != null or projected.statement_drain != null or
+                projected.receiver != null or projected.source_scope != null or
+                !std.meta.eql(projected.statement_target orelse return null, target)) return null;
+            return .{ .group = group, .root = root, .index = proof.applied_index, .cut = cut };
+        }
+
+        fn matches(self: @This(), group: u64, root: u128, proof: ReadSafetyBarrier.FrozenProof) bool {
+            return self.group == group and self.root == root and self.index == proof.applied_index and
+                self.cut.mount_generation != 0 and std.meta.eql(self.cut, proof.quepaxa orelse return false);
+        }
     };
 
     pub const SourceStep = struct {
@@ -641,7 +679,36 @@ pub const TableHost = struct {
         const observe = entry.work.observe_statement orelse return error.ReadUnavailable;
         var cut = try observe(entry.work.ptr, &read);
         cut.proof.quepaxa.?.mount_generation = entry.generation;
+        if (cut.delivery) |*delivery| delivery.cut.mount_generation = entry.generation;
         return cut;
+    }
+
+    pub const DeliveryValidation = enum { local_prefix, quorum };
+
+    pub fn validateDeliveredProjection(self: *TableHost, group: u64, proof: ReadSafetyBarrier.FrozenProof, root: u128, evidence: ?DeliveryProof, deadline: u64, cancellation: types.CancellationToken) !DeliveryValidation {
+        return validateDelivery(self.readSafetyBarrier(), group, proof, root, evidence, deadline, cancellation);
+    }
+
+    fn validateDelivery(barrier: ReadSafetyBarrier, group: u64, proof: ReadSafetyBarrier.FrozenProof, root: u128, evidence: ?DeliveryProof, deadline: u64, cancellation: types.CancellationToken) !DeliveryValidation {
+        try cancellation.check();
+        if (@import("antfly_platform").time.monotonicNs() >= deadline) return error.DeadlineExceeded;
+        // The original quorum already observed the irreversible decision.
+        // Only an exact local freeze can preserve its split observation.
+        // Published-prefix validation permits a later suffix and cannot
+        // establish this. Keep full quorum and catalog validation otherwise.
+        if (evidence) |cert| if (cert.matches(group, root, proof)) {
+            if (barrier.vtable.capture_frozen) |capture| {
+                const current: ?ReadSafetyBarrier.FrozenProof = capture(barrier.ptr, group) catch null;
+                if (current) |now| if (std.meta.eql(proof, now)) {
+                    try cancellation.check();
+                    if (@import("antfly_platform").time.monotonicNs() >= deadline) return error.DeadlineExceeded;
+                    return .local_prefix;
+                };
+            }
+        };
+        const validate = barrier.vtable.validate_frozen orelse return error.ReadUnavailable;
+        try validate(barrier.ptr, group, proof, deadline, cancellation);
+        return .quorum;
     }
 
     pub const Barrier = struct {
@@ -2387,6 +2454,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         .configuration = config.epoch,
                         .prefix = prefix.cut.hash,
                     } }, .observed = observed };
+                    const delivery_target = req.delivery_target orelse return;
+                    if (c.captured != null or req.evidence != .projection or
+                        req.participant == null or m.binding.split_binding != null or observed.progress.progress.seal != null) return;
+                    const participant = observed.participant orelse return;
+                    if (participant.phase != .committed or participant.retired != 0) return;
+                    const store = m.apply.topology_apply_store orelse return;
+                    c.cut.delivery = TableHost.DeliveryProof.atCheckpoint(store, m.peer.alloc, config.group, observed.progress.binding.root, c.cut.proof, delivery_target);
                 }
             };
             var capture: Capture = .{ .mount = self, .request = read, .captured = captured };
@@ -5541,6 +5615,102 @@ test "QuePaxa coalesces ordered counter transforms without crossing a same-key b
     blocked.work.req = first.req;
     blocked.work.fence.catalog_revision += 1;
     try std.testing.expect(!batch.tryAppend(&blocked));
+}
+
+test "QuePaxa mounted delivered projection reuses only the unchanged unsplit quorum cut" {
+    const Proof = ReadSafetyBarrier.FrozenProof;
+    const Fixture = struct {
+        const Raw = @import("merge_membership_admission.zig").Observation;
+        projected: Raw = .{
+            .applied_index = 19,
+            .statement_head = .{ .position = .{ .index = 19, .term = 4 }, .seal = null },
+            .statement_target = @as([32]u8, @splat(6)),
+        },
+        split: enum { pristine, busy, active, finalized } = .pristine,
+        current: Proof = .{ .applied_index = 19, .quepaxa = .{
+            .incarnation = @splat(9),
+            .configuration = 4,
+            .mount_generation = 5,
+            .prefix = @splat(12),
+        } },
+        local_checks: u32 = 0,
+        quorum_checks: u32 = 0,
+
+        pub fn observeMergeMembership(self: *@This(), _: std.mem.Allocator, _: u64) !Raw {
+            return self.projected;
+        }
+        pub fn observeSplitControl(self: *@This(), a: std.mem.Allocator, _: u64) !projection_wire.SplitControlObservation {
+            return switch (self.split) {
+                .pristine => .{ .range_missing = true },
+                .busy => error.RaftApplyWriterUnavailable,
+                .active => .{ .delta_sequence = 17 },
+                .finalized => .{ .terminal = .{
+                    .transition_id = 1,
+                    .attempt_epoch = 1,
+                    .destination_group_id = 8,
+                    .split_key = try a.dupe(u8, "m"),
+                    .outcome = .finalized,
+                } },
+            };
+        }
+        fn waitUnused(_: *anyopaque, _: u64, _: []const u8) !void {
+            return error.UnexpectedRead;
+        }
+        fn recapture(ptr: *anyopaque, _: u64) !Proof {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.local_checks += 1;
+            return self.current;
+        }
+        fn full(ptr: *anyopaque, _: u64, _: Proof, _: ?u64, _: types.CancellationToken) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.quorum_checks += 1;
+            return error.TopologyChanged;
+        }
+    };
+    var fixture: Fixture = .{};
+    const barrier: ReadSafetyBarrier = .{ .ptr = &fixture, .vtable = &.{
+        .wait_read_safe = Fixture.waitUnused,
+        .capture_frozen = Fixture.recapture,
+        .validate_frozen = Fixture.full,
+    } };
+    const a = std.testing.allocator;
+    const proof = fixture.current;
+    const deadline = std.math.maxInt(u64);
+    const target: [32]u8 = @splat(6);
+    const cert = TableHost.DeliveryProof.atCheckpoint(&fixture, a, 7, 42, proof, target).?;
+    try std.testing.expectEqual(TableHost.DeliveryValidation.local_prefix, try TableHost.validateDelivery(barrier, 7, proof, 42, cert, deadline, .none));
+    try std.testing.expectEqual(1, fixture.local_checks);
+    try std.testing.expectEqual(0, fixture.quorum_checks);
+    // The original quorum remains valid only for this precise prefix.
+    for (0..4) |change| {
+        fixture.current = proof;
+        switch (change) {
+            0 => fixture.current.applied_index += 1,
+            1 => fixture.current.quepaxa.?.mount_generation += 1,
+            2 => fixture.current.quepaxa.?.configuration += 1,
+            else => fixture.current.quepaxa.?.prefix[0] ^= 1,
+        }
+        try std.testing.expectError(error.TopologyChanged, TableHost.validateDelivery(barrier, 7, proof, 42, cert, deadline, .none));
+    }
+    fixture.current = proof;
+    try std.testing.expectError(error.TopologyChanged, TableHost.validateDelivery(barrier, 7, proof, 43, cert, deadline, .none));
+    inline for (.{ .busy, .active, .finalized }) |state| {
+        fixture.split = state;
+        const absent = TableHost.DeliveryProof.atCheckpoint(&fixture, a, 7, 42, proof, target);
+        try std.testing.expect(absent == null);
+        try std.testing.expectError(error.TopologyChanged, TableHost.validateDelivery(barrier, 7, proof, 42, absent, deadline, .none));
+    }
+    fixture.split = .pristine;
+    try std.testing.expect(TableHost.DeliveryProof.atCheckpoint(&fixture, a, 7, 42, proof, @splat(5)) == null);
+    fixture.projected.applied_index += 1;
+    try std.testing.expect(TableHost.DeliveryProof.atCheckpoint(&fixture, a, 7, 42, proof, target) == null);
+    fixture.projected = .{};
+    try std.testing.expect(TableHost.DeliveryProof.atCheckpoint(&fixture, a, 7, 42, proof, target) == null);
+    var cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, TableHost.validateDelivery(barrier, 7, proof, 42, cert, deadline, .fromAtomic(&cancelled)));
+    try std.testing.expectError(error.DeadlineExceeded, TableHost.validateDelivery(barrier, 7, proof, 42, cert, 0, .none));
+    try std.testing.expectEqual(5, fixture.local_checks);
+    try std.testing.expectEqual(8, fixture.quorum_checks);
 }
 
 test "QuePaxa coalesces passive cancellation and preserves the earliest deadline" {

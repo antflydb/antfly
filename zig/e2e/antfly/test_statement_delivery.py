@@ -36,6 +36,7 @@ _COUNTERS = (
     "antfly_statement_delivered_projection_checks_total",
     "antfly_statement_delivered_projection_bound_total",
     "antfly_statement_visibility_waits_total",
+    "antfly_statement_delivered_projection_local_prefix_total",
 )
 
 
@@ -52,8 +53,8 @@ def _after_receipt(server, before, acknowledged_ns):
             and after["published_earliest_ns"] >= acknowledged_ns
         ):
             delta = tuple(after[key] - before[key] for key in _COUNTERS)
-            checks, bound, waits = delta
-            assert 0 <= bound <= checks and waits >= 0, delta
+            checks, bound, waits, local = delta
+            assert 0 <= local <= bound <= checks and waits >= 0, delta
             return after, delta
         time.sleep(0.25)
     pytest.fail(f"no post-commit metrics from {server.health_url}")
@@ -120,7 +121,9 @@ def test_statement_delivery(three_by_three_backup_cluster):
         # Visit every coordinator so leader and projection-owner placement do
         # not decide whether the run ever exercises local or remote delivery.
         baseline = [debt_sample(server) for server in servers]
-        local_bound = remote_waits = 0
+        for sample in baseline:
+            assert not (missing := set(_COUNTERS).difference(sample)), sorted(missing)
+        local_bound = remote_waits = local_prefixes = 0
         for version, coordinator in enumerate((0, 0, 1, 2)):
             level = "write" if version == 0 else "full_index"
             hour = hours[version]
@@ -160,16 +163,18 @@ def test_statement_delivery(three_by_three_backup_cluster):
                 baseline[i], delta = _after_receipt(
                     server, baseline[i], acknowledged_ns
                 )
-                checks, bound, waits = delta
+                checks, bound, waits, local = delta
                 if level == "write" or i != coordinator:
                     assert checks == bound == 0, (level, coordinator, i, delta)
                 if level == "full_index":
                     total_waits += waits
                     if i == coordinator:
                         local_bound += bound
+                        local_prefixes += local
                     else:
                         remote_waits += waits
             if level == "full_index":
                 assert total_waits >= len(groups), (coordinator, total_waits)
         assert local_bound > 0, "every local projection took the ordinary recovery path"
+        assert local_prefixes > 0, "no successful delivery reused a local prefix"
         assert remote_waits > 0, "no off-coordinator index barrier exercised"

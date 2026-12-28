@@ -10502,6 +10502,7 @@ const StatementStats = struct {
         peer_barrier_ns,
         delivered_projection_checks,
         delivered_projection_bound,
+        delivered_projection_local_prefix,
         delivered_projection_check_ns,
         local_apply_waits,
         local_apply_wait_ns,
@@ -13236,6 +13237,7 @@ pub const DataServer = struct {
         decision: ?@import("statement_entry.zig").DecisionPlan = null,
         participant: ?@import("statement_entry.zig").ParticipantProbe = null,
         replay_sequence: u64 = 0,
+        delivery: ?@import("quepaxa_table.zig").TableHost.DeliveryProof = null,
         before: antfly.raft.ReadSafetyBarrier.FrozenProof,
         probe: @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe,
         digest: [32]u8,
@@ -13332,14 +13334,14 @@ pub const DataServer = struct {
         const close = @import("statement_close.zig");
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
         try cancellation.check();
+        var validation: @import("quepaxa_table.zig").TableHost.DeliveryValidation = .local_prefix;
         const now: close.Admission = if (sample.before.quepaxa != null) mounted: {
             const hosts = self.quepaxa_shards orelse return error.ReadUnavailable;
-            const barrier = switch (hosts.route(group)) {
-                .mounted => |host| host.readSafetyBarrier(),
+            const host = switch (hosts.route(group)) {
+                .mounted => |mounted_host| mounted_host,
                 else => return error.ReadUnavailable,
             };
-            const validate = barrier.vtable.validate_frozen orelse return error.ReadUnavailable;
-            try validate(barrier.ptr, group, sample.before, deadline, cancellation);
+            validation = try host.validateDeliveredProjection(group, sample.before, sample.probe.binding.root, sample.delivery, deadline, cancellation);
             break :mounted try close.Admission.atPrefix(group, timeline, sample.before);
         } else raft: {
             // A short, local comparison only. Do not park with a proposal
@@ -13368,6 +13370,7 @@ pub const DataServer = struct {
         try cancellation.check();
         if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
         if (!try close.admitsProposal(&fence, sample.before, sample.probe.binding, sample.probe.progress, now)) return error.ReadUnavailable;
+        if (validation == .local_prefix) self.statement_stats.add(.delivered_projection_local_prefix, 1);
     }
 
     // No mutation has been submitted while sampling the owner and its peers.
@@ -13516,6 +13519,7 @@ pub const DataServer = struct {
                     .fence = fence.*,
                     .participant = id,
                     .evidence = evidence,
+                    .delivery_target = if (evidence == .projection) route_digest else null,
                     .deadline_ns = deadline,
                     .cancellation = cancellation,
                 });
@@ -13524,7 +13528,7 @@ pub const DataServer = struct {
                     else => return error.ReadUnavailable,
                 }
                 if (platform_time.monotonicNs() >= deadline) return error.Timeout;
-                return .{ .before = cut.proof, .probe = cut.observed.progress, .participant = cut.observed.participant, .replay_sequence = cut.observed.replay_sequence, .digest = digest, .route_digest = route_digest };
+                return .{ .before = cut.proof, .delivery = cut.delivery, .probe = cut.observed.progress, .participant = cut.observed.participant, .replay_sequence = cut.observed.replay_sequence, .digest = digest, .route_digest = route_digest };
             },
             .raft => {},
         };
