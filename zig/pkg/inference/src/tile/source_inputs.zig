@@ -36,6 +36,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/gemm.zig",
     "../../lib/tile/src/gpu.zig",
     "../../lib/tile/src/gpu_model.zig",
+    "../../lib/tile/src/grouped_flash_attention.zig",
     "../../lib/tile/src/grouped_q4_0_projection.zig",
     "../../lib/tile/src/head_norm.zig",
     "../../lib/tile/src/kquant_q8_1_gemv.zig",

@@ -16,6 +16,7 @@
 // Rebuild with CUDA 13.0: nvcc -ptx -arch=compute_80 unmasked_gqa_flash.cu.
 // Preserve the license and refresh the source-sha256 header in the PTX.
 #include <cuda_fp16.h>
+// tile-codegen:begin attention.grouped_flash.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 
 // Grouped-query flash attention for head widths 256 and 512. Unmasked, every
 // query row sees every key (a square segment, or query rows over a longer
@@ -261,6 +262,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) antfly_unmasked_gqa_flash_h
     else flash_hd256<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans);
 }
 
+// tile-codegen:end attention.grouped_flash.0 family
+// tile-codegen:begin attention.grouped_flash.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Width 512: the 64-register query fragment and 256-register accumulator of
 // a whole row do not fit a warp, so a CTA of eight warps takes 32 query rows
 // as two groups of 16, and the four warps of a group split the width into
@@ -460,6 +463,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) antfly_unmasked_gqa_flash_h
     else flash_hd512<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans);
 }
 
+// tile-codegen:end attention.grouped_flash.1 family
+// tile-codegen:begin attention.grouped_flash.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Head-major F32 rows [kv_heads][rows][width] to token-major F16 rows of
 // `kv_heads * width`, starting at token row `first`: one pass where a
 // concatenation, a transpose and a conversion would take three. A thread
@@ -479,3 +484,4 @@ extern "C" __global__ void __launch_bounds__(256) antfly_head_major_f32_to_token
     packed.w = pack_half2(high.z, high.w);
     *reinterpret_cast<uint4*>(dst + ((first + row) * kv_heads + head) * width + column) = packed;
 }
+// tile-codegen:end attention.grouped_flash.2 family

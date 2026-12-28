@@ -60,6 +60,7 @@ pub const bf16_rows_projection = @import("bf16_rows_projection.zig");
 pub const q4_0_tiled_projection = @import("q4_0_tiled_projection.zig");
 pub const sdpa_f32_hd72 = @import("sdpa_f32_hd72.zig");
 pub const sdpa_f32_tensor = @import("sdpa_f32_tensor.zig");
+pub const grouped_flash_attention = @import("grouped_flash_attention.zig");
 pub const patch_transformer_bf16 = @import("patch_transformer_bf16.zig");
 pub const gated_delta_recurrence = @import("gated_delta_recurrence.zig");
 pub const grouped_q4_0_projection = @import("grouped_q4_0_projection.zig");
