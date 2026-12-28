@@ -289,9 +289,10 @@ pub const Result = union(ResultTag) {
         value.owner_mldsa87 = ack.owner_mldsa87;
     }
 
-    /// Signing is post-commit decoration, never another physical effect. The
-    /// caller must preserve the outcome if the local identity is unavailable.
+    /// Only released receipt fixtures may produce a classical result. Live
+    /// signing keeps that intermediate private until countersigning succeeds.
     pub fn signNative(self: *Result, root: local.storage_db_root_signing_identity.State, node_id: u64, store_id: u64, reporter_incarnation: u64) !void {
+        if (!@import("builtin").is_test) @compileError("Use signNativeHybrid for index receipts");
         if (self.nativeAckView()) |view| if (view.ack_pq_key_id != null) return error.IndexOwnerReceiptChanged;
         return self.signClassical(root, node_id, store_id, reporter_incarnation);
     }
@@ -1490,10 +1491,9 @@ pub const ClaimResult = union(ClaimResultTag) {
         self.* = next;
     }
 
-    /// Post-commit decoration of exact delivery, never publication authority.
-    /// Current enrollment/placement and complete source coverage still need
-    /// independent verification before a source batch may be consumed.
+    /// Retained delivery fixtures can predate ML-DSA enrollment.
     pub fn signNative(self: *ClaimResult, root: local.storage_db_root_signing_identity.State, node_id: u64, store_id: u64, reporter_incarnation: u64) !void {
+        if (!@import("builtin").is_test) @compileError("Use signNativeHybrid for index deliveries");
         if (self.nativeAckView()) |view| if (view.ack_pq_key_id != null) return error.IndexOwnerReceiptChanged;
         return self.signClassical(root, node_id, store_id, reporter_incarnation);
     }
@@ -1716,7 +1716,7 @@ fn CancellationCheckpointResult(comptime releasing: bool) type {
         pub fn needsSigning(self: *const @This()) bool {
             return self.outcome.value.receipt != null and !self.outcome.value.replication_pending and self.outcome.value.error_name == null and self.signed_receipt == null and self.signing_failure == null;
         }
-        pub fn signNative(self: *@This(), root: local.storage_db_root_signing_identity.State, node_id: u64, store_id: u64, reporter_incarnation: u64) !void {
+        fn signNative(self: *@This(), root: local.storage_db_root_signing_identity.State, node_id: u64, store_id: u64, reporter_incarnation: u64) !void {
             if (!self.needsSigning()) return error.NativeIndexSigningUnavailable;
             try self.outcome.value.validate();
             try self.signing.validate(self.metadata_incarnation);
@@ -3506,15 +3506,25 @@ test "relational index publication claim receiver binds fresh build permission w
                 const pq: signing.PqIdentity = .{ .seed = @splat(22), .root_incarnation = root.root_incarnation, .key_id = signing.pqKeyId(&public) };
                 closed.closed.view.ack_pq_key_id = pq.key_id;
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, closed.signNative(root, 2, 3, 4));
-                try closed.signNativeHybrid(close_request, root, 2, 3, 4, &pq);
-                const bytes = try std.json.Stringify.valueAlloc(alloc, closed.response(), .{});
+                try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, closed.signNativeHybrid(close_request, root, 2, 3, 4, &pq));
+                try std.testing.expect(closed.closed.proof == null and closed.closed.owned.closure_mldsa87 == null);
+                var target = target_signed;
+                try target.countersign(alloc, &pq);
+                defer target.freeCountersignature(alloc);
+                var hybrid_request = close_request;
+                hybrid_request.closure.?.targets.items = &.{.{ .index = 0, .signed = target }};
+                var complete = try claimStep(alloc, &driver, &driver, plan.before.name, hybrid_request, .{});
+                defer complete.deinit();
+                complete.closed.view.ack_pq_key_id = pq.key_id;
+                try complete.signNativeHybrid(hybrid_request, root, 2, 3, 4, &pq);
+                const bytes = try std.json.Stringify.valueAlloc(alloc, complete.response(), .{});
                 defer alloc.free(bytes);
                 var decoded_close = try std.json.parseFromSlice(ClaimResponse, alloc, bytes, .{});
                 defer decoded_close.deinit();
-                try decoded_close.value.validate(close_request);
-                try closed.closed.owned.signed(closed.closed.proof.?).requireVerifier(&public);
-                closed.signingFailed(.signing_failed);
-                try std.testing.expect(closed.response().closed.closure_mldsa87 == null);
+                try decoded_close.value.validate(hybrid_request);
+                try complete.closed.owned.signed(complete.closed.proof.?).requireVerifier(&public);
+                complete.signingFailed(.signing_failed);
+                try std.testing.expect(complete.response().closed.closure_mldsa87 == null);
                 closed.closed.view.ack_pq_key_id = null;
             }
             try closed.signNative(root, 2, 3, 4);

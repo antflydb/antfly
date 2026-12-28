@@ -15,6 +15,12 @@
 
 """Plan or resume offline rewrap of a stopped Raft or QuePaxa catalog or QuePaxa agent voter."""
 
+from argparse import Namespace
+import os
+from pathlib import Path
+
+from recovery.metadata_auth import AuthMount, default_catalog_auth
+from recovery.generations import current_generations
 from recovery.envelope_rotation import require, rewrap
 from recovery.stopped_rotation import (
     main,
@@ -22,8 +28,15 @@ from recovery.stopped_rotation import (
     rotation_parser,
     run_locked,
     runtime_locks,
+    with_voter_root,
 )
-from recovery.replica_directories import raft_catalog_stores, raft_catalog_mount_digest
+from recovery.replica_directories import (
+    CATALOG_JOBS,
+    add_catalog_jobs,
+    jobs_present,
+    raft_catalog_stores,
+    raft_catalog_mount_digest,
+)
 from recovery.evidence import check_catalog_generation
 from recovery.quepaxa import catalog_targets, metadata_mount_digest
 
@@ -38,10 +51,55 @@ def reconcile(args, root, fd):
     if args.backend == "quepaxa":
         locks.append(root / "quepaxa-replica.lock")
     with runtime_locks(locks, "metadata") as check_locks:
-        return rotate_locked(args, root, fd, check_locks)
+        require(
+            args.auth is None or args.auth_root is not None,
+            "auth keyrings require --auth-root",
+        )
+        selected = args.auth_root or args.independent_auth_root
+        if args.agent_group is not None:
+            require(selected is None, "an agent cannot own metadata auth")
+            return rotate_locked(args, root, fd, check_locks)
+        pins = {}
+        sibling = default_catalog_auth(root, pins)
+        auth = selected.absolute() if selected else sibling
+        if auth is None:
+
+            def check_absent():
+                check_locks()
+                require(current_generations(pins.items()), "catalog auth mount changed")
+
+            return rotate_locked(args, root, fd, check_absent)
+        require(
+            sibling is None or sibling == auth,
+            "catalog auth root differs from mounted store",
+        )
+        independent = args.auth_root is None
+        require(
+            auth.resolve(strict=True) == auth
+            and not auth.is_relative_to(root)
+            and not root.is_relative_to(auth),
+            "expected a separate physical auth root",
+        )
+
+        def with_auth(_, path, handle):
+            mount = AuthMount.capture(
+                path,
+                os.fstat(handle),
+                "auth" if independent or args.auth else "metadata",
+            )
+
+            def check_both():
+                check_locks()
+                mount.check_publication()
+
+            return rotate_locked(
+                args, root, fd, check_both, mount, independent=independent
+            )
+
+        return with_voter_root(Namespace(root=auth), with_auth)
 
 
-def rotate_locked(args, root, fd, check_locks):
+def rotate_locked(args, root, fd, check_locks, auth=None, *, independent=False):
     raft = args.backend == "raft"
     if raft:
         require(
@@ -61,8 +119,15 @@ def rotate_locked(args, root, fd, check_locks):
             )
         }
         spec = dict(agent_group=args.agent_group)
+    if args.agent_group is None and jobs_present(root, CATALOG_JOBS):
+        add_catalog_jobs(targets)
     if args.voter_generation is not None:
         spec["voter_generation"] = args.voter_generation
+
+    if auth is not None:
+        if not independent:
+            targets["auth"] = auth.target()
+        spec["auth"] = auth.document()
 
     def inspect_mount(root, generations, envelopes):
         require(
@@ -86,6 +151,8 @@ def rotate_locked(args, root, fd, check_locks):
         rewrap=rewrap,
         check_locks=check_locks,
         family="metadata",
+        companion=None if independent else auth,
+        independent_auth=auth if independent else None,
     )
 
 
@@ -93,6 +160,24 @@ def run(argv=None):
     parser = rotation_parser(__doc__, "metadata", optional_wal=True)
     parser.add_argument("--backend", choices=("raft", "quepaxa"), default="quepaxa")
     parser.add_argument("--agent-group", type=int)
+    auth = parser.add_mutually_exclusive_group()
+    auth.add_argument(
+        "--independent-auth-root",
+        type=Path,
+        help="Keep this auth store unchanged after excluding both metadata keyrings. Retirement still requires its own audit.",
+    )
+    auth.add_argument(
+        "--auth-root",
+        type=Path,
+        help="Separate metadata/auth directory on this voter. Uses --metadata keys unless --auth is specified.",
+    )
+    parser.add_argument(
+        "--auth",
+        nargs=2,
+        type=Path,
+        metavar=("CURRENT", "SUCCESSOR"),
+        help="Dedicated auth keyrings for --auth-root",
+    )
     parser.add_argument(
         "--voter-generation", help="Expected generation of this rebuilt catalog disk"
     )

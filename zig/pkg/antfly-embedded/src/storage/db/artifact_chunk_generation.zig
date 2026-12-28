@@ -146,6 +146,22 @@ const Clock = struct {
     }
 };
 
+/// Cheap negative check for speculative readers. The clock advances on
+/// the first ordered append. The selected head catches up on publication.
+/// Let the foreground owner reconcile a gap, including after owner restart.
+/// A retired attempt can also leave a gap, so this is never a reuse proof.
+pub fn extractionMayBeStaged(alloc: std.mem.Allocator, txn: anytype, document: []const u8, producer: []const u8) !bool {
+    const key = try scopes.extractionKeyAlloc(alloc, document, producer);
+    defer alloc.free(key);
+    const kind = keys.findComponentTerminator(key, 1).? + 2;
+    key[kind] = keys.extraction_generation_clock_kind;
+    const clock = try Clock.decode(txn.get(key) catch |err| if (err == error.NotFound) return false else return err);
+    key[kind] = keys.extraction_generation_head_kind;
+    const head = try Spec.decode(txn.get(key) catch |err| if (err == error.NotFound) return true else return err);
+    return clock.incarnation != head.incarnation or clock.epoch != head.authority.epoch or
+        !std.mem.eql(u8, &clock.namespace, &head.authority.namespace) or !std.mem.eql(u8, &clock.scope_digest, &head.scope_digest);
+}
+
 /// Read-only proposal in the producer's pinned input snapshot. Begin performs
 /// the reservation atomically; competing proposals must retry on conflict.
 pub fn proposeIncarnation(alloc: std.mem.Allocator, txn: anytype, authority: publication.Authority, scope: []const u8) !u64 {
@@ -421,7 +437,9 @@ pub fn readMember(alloc: std.mem.Allocator, txn: anytype, logical_key: []const u
 /// Override a physical batch lookup with its selected immutable member. The
 /// sorted batch shares one head lookup per contiguous producer scope.
 pub const MemberReader = struct {
+    const Units = @import("artifact_extraction_generation.zig").PublishedUnits;
     arena: std.heap.ArenaAllocator,
+    units: ?*Units = null,
     scope: ?[]const u8 = null,
     prefix: ?[]const u8 = null,
     count: u32 = 0,
@@ -429,11 +447,29 @@ pub const MemberReader = struct {
         return .{ .arena = .init(a) };
     }
     pub fn deinit(self: *MemberReader) void {
+        if (self.units) |units| units.deinit();
         self.arena.deinit();
+    }
+
+    /// Only call for a missing unit immediately after override. A missing
+    /// immutable member cannot be restored from a stale journal value.
+    pub fn unitRetired(self: *const MemberReader, key: []const u8) bool {
+        const units = self.units orelse return false;
+        return units.matches(key) and keys.isDocumentUnitArtifactRecordKey(key) and units.authoritative();
     }
     pub fn override(self: *MemberReader, txn: anytype, logical: []const u8, physical_value: ?[]const u8) !?[]const u8 {
         const a = self.arena.allocator();
-        if (keys.isDocumentUnitArtifactRecordKey(logical)) return readMember(a, txn, logical);
+        if (keys.isDocumentUnitArtifactRecordKey(logical)) {
+            if (comptime @TypeOf(txn.*) != @import("../docstore.zig").DocStore.Txn) return readMember(a, txn, logical);
+            const units = self.units orelse blk: {
+                const fresh = try a.create(Units);
+                fresh.* = .{};
+                self.units = fresh;
+                break :blk fresh;
+            };
+            if (!units.matches(logical)) try units.select(self.arena.child_allocator, txn, logical, true);
+            return units.get(logical, .{ .value = physical_value });
+        }
         if (keys.mediaWindowIndex(logical)) |index| {
             const parent = (try readMember(a, txn, logical)) orelse return null;
             return try @import("../../chunking/chunk.zig").mediaWindowPayloadAlloc(a, parent, index);

@@ -28,6 +28,8 @@ const record = local.common_secret_record;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const A = std.mem.Allocator;
 
+const Published = @import("../../storage/snapshot_files.zig").Published;
+const KeyringPin = checkpoint.KeyringPin;
 const Wrapper = @import("retained_dependency.zig");
 const single = Wrapper.authenticated;
 const stream = Wrapper.stream;
@@ -64,11 +66,11 @@ pub fn verifyRetained(a: A, io: std.Io, input: Input, arena: A) !Snapshot {
 
 fn verifyInto(a: A, io: std.Io, input: Input, comptime output: enum { json, inventory }, arena: A) !if (output == .json) []u8 else Snapshot {
     try local.common_secret_contract.validateName(input.owner);
-    const file = try std.Io.Dir.cwd().openFile(io, input.path, .{ .follow_symlinks = false, .allow_directory = false });
+    const published = try Published.openFile(io, .cwd(), input.path, input.max_bytes, error.InvalidSnapshot);
+    const file = published.file;
     defer file.close(io);
-    const before = try file.stat(io);
-    if (before.kind != .file) return error.InvalidSnapshot;
-    if (before.size > input.max_bytes) return error.SnapshotPayloadTooLarge;
+    const directory_keys = try KeyringPin.capture(io, input.keyring);
+    const transfer_keys = try KeyringPin.capture(io, input.transfer_keyring);
 
     var audit: snapshot.CiphertextAudit = .{};
     var opened = try snapshot.Open.initAudited(a, file, io, input.cut.index, input.cut.term, .{
@@ -97,7 +99,9 @@ fn verifyInto(a: A, io: std.Io, input: Input, comptime output: enum { json, inve
     const primary = try verifyComponent(a, &body.interface, manifest.primary, authority.provider, primary_identity);
     defer primary.deinit(a);
     try body.finish();
-    if (!sameVersion(before, try file.stat(io))) return error.SnapshotPayloadIdentityConflict;
+    try published.requireCurrent(io, .cwd());
+    try directory_keys.check(io);
+    try transfer_keys.check(io);
 
     var verified = Snapshot{
         .sha256 = audit.hasher.finalResult(),
@@ -140,12 +144,14 @@ pub const SelectionInput = struct {
 pub fn verifySelection(a: A, io: std.Io, input: SelectionInput) ![]u8 {
     const artifact = try Artifact.open(io, .cwd(), input.path);
     defer artifact.file.close(io);
-    const encoded = try artifact.read(a, io, @min(input.max_bytes, cohort_selection.max_bytes));
+    const keys = try KeyringPin.capture(io, input.keyring);
+    const encoded = try Artifact.read(artifact, a, io, @min(input.max_bytes, cohort_selection.max_bytes));
     defer a.free(encoded);
     var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = input.keyring };
     const value = try input.binding.open(a, ring.provider(), encoded);
     const envelope = try record.decode(encoded);
-    try artifact.requireSameVersion(io);
+    try artifact.requireCurrent(io, .cwd());
+    try keys.check(io);
 
     return std.json.Stringify.valueAlloc(a, .{
         .format = "raft_cohort_selection",
@@ -184,18 +190,19 @@ pub fn verifyCapture(a: A, io: std.Io, input: CaptureInput) ![]u8 {
     const primary_file = try Artifact.open(io, dir, "primary.afe");
     defer primary_file.file.close(io);
     var remaining = input.max_bytes;
-    for ([_]Artifact{ intent_file, manifest_file, projection_file, primary_file }) |part| {
+    for ([_]Published{ intent_file, manifest_file, projection_file, primary_file }) |part| {
         if (part.before.size > remaining) return error.SnapshotPayloadTooLarge;
         remaining -= part.before.size;
     }
 
-    const intent_bytes = try intent_file.read(a, io, managed_file.max_command_bytes);
+    const keys = try KeyringPin.capture(io, input.keyring);
+    const intent_bytes = try Artifact.read(intent_file, a, io, managed_file.max_command_bytes);
     defer a.free(intent_bytes);
     const parsed = try std.json.parseFromSlice(managed_file.Rotation, a, intent_bytes, .{});
     defer parsed.deinit();
     const intent = parsed.value;
     const manifest_limit = store.max_application_manifest_bytes;
-    const sealed_manifest = try manifest_file.read(a, io, manifest_limit);
+    const sealed_manifest = try Artifact.read(manifest_file, a, io, manifest_limit);
     defer a.free(sealed_manifest);
     const manifest_hash = digest(sealed_manifest);
     try intent.requireLocalCapture(input.sequence, input.cut.term, input.cut.index, manifest_hash);
@@ -218,7 +225,12 @@ pub fn verifyCapture(a: A, io: std.Io, input: CaptureInput) ![]u8 {
     const primary_identity = try authority.cohortPrimaryIdentity(input.cut, &primary_key);
     const primary = try verifyComponent(a, &primary_reader.interface, manifest.primary, authority.provider, primary_identity);
     defer primary.deinit(a);
-    for ([_]Artifact{ intent_file, manifest_file, projection_file, primary_file }) |part| try part.requireSameVersion(io);
+    // The whole capture may have been replaced while every descriptor
+    // in the original directory still points to a valid generation.
+    const selected = try std.Io.Dir.cwd().openDir(io, input.path, .{ .follow_symlinks = false });
+    defer selected.close(io);
+    for ([_]Published{ intent_file, manifest_file, projection_file, primary_file }) |part| try part.requireCurrent(io, selected);
+    try keys.check(io);
 
     var generation = Sha256.init(.{});
     generation.update("antfly/raft/retained-rotation-capture/v1\x00");
@@ -243,27 +255,16 @@ pub fn verifyCapture(a: A, io: std.Io, input: CaptureInput) ![]u8 {
 }
 
 const Artifact = struct {
-    file: std.Io.File,
-    before: std.Io.File.Stat,
-
-    fn open(io: std.Io, dir: std.Io.Dir, path: []const u8) !Artifact {
-        const file = try dir.openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false });
-        errdefer file.close(io);
-        const before = try file.stat(io);
-        if (before.kind != .file) return error.InvalidSnapshot;
-        return .{ .file = file, .before = before };
+    fn open(io: std.Io, dir: std.Io.Dir, path: []const u8) !Published {
+        return Published.openFile(io, dir, path, null, error.InvalidSnapshot);
     }
 
-    fn read(self: Artifact, a: A, io: std.Io, max_bytes: u64) ![]u8 {
+    fn read(self: Published, a: A, io: std.Io, max_bytes: u64) ![]u8 {
         if (self.before.size == 0 or self.before.size > max_bytes) return error.SnapshotPayloadTooLarge;
         const bytes = try a.alloc(u8, @intCast(self.before.size));
         errdefer a.free(bytes);
         if (try self.file.readPositionalAll(io, bytes, 0) != bytes.len) return error.SnapshotPayloadSizeMismatch;
         return bytes;
-    }
-
-    fn requireSameVersion(self: Artifact, io: std.Io) !void {
-        if (!sameVersion(self.before, try self.file.stat(io))) return error.SnapshotPayloadIdentityConflict;
     }
 };
 
@@ -288,11 +289,6 @@ pub fn cipherName(cipher: anytype) []const u8 {
     return switch (cipher) {
         .aes256_gcm => "aes256-gcm",
     };
-}
-
-fn sameVersion(before: std.Io.File.Stat, after: std.Io.File.Stat) bool {
-    return before.inode == after.inode and before.size == after.size and
-        std.meta.eql(before.mtime, after.mtime) and std.meta.eql(before.ctime, after.ctime);
 }
 
 fn expectDependency(part: std.json.ObjectMap, role: []const u8) !void {
@@ -337,6 +333,47 @@ fn checkPackagedSnapshot(input: Input, expected: ?[]const u8) !void {
         try std.testing.expectEqual(0, result.stdout.len);
     }
     std.debug.print("packaged retained cohort {s} verified\n", .{if (expected == null) "rejection" else "inventory"});
+}
+
+test "retained cohort snapshot authenticates the selected generation before reporting" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "old", .default_dir);
+    try tmp.dir.createDir(io, "selected", .default_dir);
+    const old = try tmp.dir.openDir(io, "old", .{});
+    defer old.close(io);
+    const selected = try tmp.dir.openDir(io, "selected", .{});
+    defer selected.close(io);
+    const artifact = "cohort.manifest";
+    const contents = "same contents";
+    try old.writeFile(io, .{ .sub_path = artifact, .data = contents });
+    try selected.writeFile(io, .{ .sub_path = artifact, .data = contents });
+    const published = try Artifact.open(io, old, artifact);
+    defer published.file.close(io);
+    try published.requireCurrent(io, old);
+    // Reopening a replaced directory finds the same bytes under a new
+    // inode. The old file handle alone cannot detect that replacement.
+    try t.expectError(error.SourceFileChanged, published.requireCurrent(io, selected));
+    try t.expectError(error.InvalidSnapshot, Artifact.open(io, tmp.dir, "selected"));
+    try t.expectError(error.SnapshotPayloadTooLarge, Published.openFile(io, old, artifact, contents.len - 1, error.InvalidSnapshot));
+
+    if (@import("builtin").os.tag != .windows) {
+        // Checkpoint names are not aliases. Mounted provider names can be
+        // symlinks, but swapping their destination still invalidates a scan.
+        try tmp.dir.symLink(io, "old/cohort.manifest", "current", .{});
+        try t.expectError(error.InvalidSnapshot, Artifact.open(io, tmp.dir, "current"));
+        const root = try tmp.dir.realPathFileAlloc(io, ".", t.allocator);
+        defer t.allocator.free(root);
+        const path = try std.fs.path.join(t.allocator, &.{ root, "current" });
+        defer t.allocator.free(path);
+        const keys = try KeyringPin.capture(io, path);
+        try keys.check(io);
+        try tmp.dir.symLink(io, "selected/cohort.manifest", "next", .{});
+        try tmp.dir.rename("next", tmp.dir, "current", io);
+        try t.expectError(error.SourceFileChanged, keys.check(io));
+    }
 }
 
 test "retained cohort snapshot authenticates all four wrapping dependencies" {

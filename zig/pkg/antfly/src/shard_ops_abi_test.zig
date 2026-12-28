@@ -33,7 +33,7 @@ test "shard adapter archive boundary replicated batcher translates mutation and 
     const fence: @import("metadata/api.zig").CatalogRouteFence = .{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 7, .topology_epoch = 1, .route = .{ .group_id = 17, .range_id = 19, .identity_namespace = .{ .table_id = 7, .shard_id = 17, .range_id = 19 } } };
     const txn: antfly_sources.selected_db.types.TxnId = @splat(3);
     var distinct = false;
-    inline for (.{ error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced, error.IntegrityTopologyBusy, error.TopologyChanged, error.RaftBatchWriteOutcomeUnknown, error.RetainedEffectsFull, error.VersionConflict, error.IntentConflict, error.MergePageRequired, error.InvalidResponse, error.InvalidEmbeddingDimensions }) |err| {
+    inline for (.{ error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced, error.IntegrityTopologyBusy, error.TopologyChanged, error.ShardWorkChanged, error.RaftBatchWriteOutcomeUnknown, error.RetainedEffectsFull, error.VersionConflict, error.IntentConflict, error.MergePageRequired, error.InvalidResponse, error.InvalidEmbeddingDimensions }) |err| {
         failure = errors.statusFromError(err);
         distinct = distinct or shard_adapter_test_error_ordinal(failure) != @intFromError(err);
         try std.testing.expectError(err, batcher.batchGroup(alloc, 17, "rows", .{}));
@@ -78,7 +78,7 @@ test "shard adapter archive boundary routed writes preserve deterministic errors
     const bounded = try @TypeOf(writer).boundedRequest(.{ .deadline_ns = earlier }, forwarding);
     try std.testing.expectEqual(earlier, bounded.deadline_ns.?);
     var distinct = false;
-    inline for (.{ error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced, error.IntegrityTopologyBusy, error.TopologyChanged, error.RaftBatchWriteOutcomeUnknown, error.RetainedEffectsFull, error.VersionConflict, error.IntentConflict, error.MergePageRequired, error.InvalidResponse, error.InvalidEmbeddingDimensions }) |err| {
+    inline for (.{ error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced, error.IntegrityTopologyBusy, error.TopologyChanged, error.ShardWorkChanged, error.RaftBatchWriteOutcomeUnknown, error.RetainedEffectsFull, error.VersionConflict, error.IntentConflict, error.MergePageRequired, error.InvalidResponse, error.InvalidEmbeddingDimensions }) |err| {
         failure = errors.statusFromError(err);
         distinct = distinct or shard_adapter_test_error_ordinal(failure) != @intFromError(err);
         try std.testing.expectError(err, writer.write(std.testing.allocator, .transaction, 17, "rows", request, forwarding, .{}));
@@ -140,7 +140,7 @@ test "shard adapter archive boundary preserves busy retry and topology read erro
     try std.testing.expectError(error.SqlFeatureNotSupported, adapter.execute(action));
     try std.testing.expectError(error.SqlFeatureNotSupported, retained.execute(action));
     try std.testing.expectError(error.SqlFeatureNotSupported, retained.topologyRead(std.testing.allocator, 17, "rows", request, .none));
-    for ([_]anyerror{ error.TransitionOperationBusy, error.GroupLeaderUnavailable, error.MergeTransitionNotReady, error.MergeReceiverProjectionNotReady, error.MergeSourceProjectionNotReady, error.MergeSourceProjectionAdvanced, error.StorageBusy, error.OnlineSourcePinMissing, error.Canceled, error.RelationalRewriteTypeChange, error.RelationalRewriteColumnDrop, error.RelationalRewriteRequiresRelational, error.RelationalRewriteBudgetExceeded, error.RelationalExpressionOverflow, error.RelationalExpressionDivisionByZero, error.RelationalExpressionBudgetExceeded, error.InvalidRelationalExpressionInput, error.InvalidRelationalGeneratedValue, error.GeneratedColumnRewriteRequired }) |expected| {
+    for ([_]anyerror{ error.TransitionOperationBusy, error.GroupLeaderUnavailable, error.ShardWorkChanged, error.MergeTransitionNotReady, error.MergeReceiverProjectionNotReady, error.MergeSourceProjectionNotReady, error.MergeSourceProjectionAdvanced, error.StorageBusy, error.OnlineSourcePinMissing, error.Canceled, error.RelationalRewriteTypeChange, error.RelationalRewriteColumnDrop, error.RelationalRewriteRequiresRelational, error.RelationalRewriteBudgetExceeded, error.RelationalExpressionOverflow, error.RelationalExpressionDivisionByZero, error.RelationalExpressionBudgetExceeded, error.InvalidRelationalExpressionInput, error.InvalidRelationalGeneratedValue, error.GeneratedColumnRewriteRequired }) |expected| {
         failure = errors.statusFromError(expected);
         different_ordinal = different_ordinal or shard_adapter_test_error_ordinal(failure) != @intFromError(expected);
         try std.testing.expectError(expected, adapter.execute(action));

@@ -265,6 +265,10 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
             return {"status": "unverified", "reason": "source_changed"}
         if time.monotonic() >= deadline:
             return {"status": "unverified", "reason": "verification_timeout"}
+    except (subprocess.TimeoutExpired, TimeoutError):
+        # A timed-out verifier establishes no trust, just like exhausting the
+        # deadline after the last blob. Preserve that distinction for staging.
+        return {"status": "unverified", "reason": "verification_timeout"}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
     verified_sources[copy["ref"]] = sources

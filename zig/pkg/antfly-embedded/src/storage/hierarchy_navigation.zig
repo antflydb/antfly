@@ -23,6 +23,10 @@ const unit_commitment_domain = "antfly-hierarchy-unit-commitment-v1";
 /// selected hierarchy revision. Public serializers and synthetic projections
 /// must remove it even when a caller explicitly requests the field.
 pub const unit_fingerprint_field = "_artifact_unit_fingerprint";
+/// A local repair can promote page windows before it commits the manifest.
+/// The stamp proves that a retried window belongs to the same transition.
+pub const repair_transition_field = "_artifact_repair_transition";
+const unit_storage_fields = [_][]const u8{ unit_fingerprint_field, repair_transition_field };
 /// Private coordinator/shard transport field. It is never persisted and is
 /// removed before a grouped-unit response crosses the public API boundary.
 pub const grouped_unit_revision_envelope_field = "_hierarchy_unit_revision_token";
@@ -67,6 +71,19 @@ pub fn summaryValueAlloc(
     unit_count: u32,
     block_count: u32,
 ) ![]u8 {
+    return summaryWithTextReplayAlloc(alloc, generation, digest, unit_count, block_count, null);
+}
+
+/// Local proof that the same atomic commit queued the selected head for
+/// text replay. Older or reconstructed summaries require a full projection.
+pub fn summaryWithTextReplayAlloc(
+    alloc: std.mem.Allocator,
+    generation: u64,
+    digest: []const u8,
+    unit_count: u32,
+    block_count: u32,
+    text_head: ?[]const u8,
+) ![]u8 {
     if (generation == 0 or !digestIsValid(digest) or block_count != blockCount(unit_count)) {
         return error.InvalidDocumentExtractionState;
     }
@@ -77,7 +94,8 @@ pub fn summaryValueAlloc(
         .unit_count = unit_count,
         .block_count = block_count,
         .block_size = block_size,
-    }, .{});
+        .text_head = text_head,
+    }, .{ .emit_null_optional_fields = false });
 }
 
 pub fn blockValueAlloc(
@@ -174,13 +192,14 @@ fn digestIsValid(digest: []const u8) bool {
 /// expose the artifact-revision fingerprint.
 pub fn stripUnitFingerprintValue(alloc: std.mem.Allocator, value: *std.json.Value) void {
     if (value.* != .object) return;
-    removeOwnedObjectField(alloc, &value.object, unit_fingerprint_field);
+    for (unit_storage_fields) |field| removeOwnedObjectField(alloc, &value.object, field);
 }
 
 /// Removes every hierarchy field reserved for storage or internal transport
 /// before a value crosses the public API boundary. Internal shard encoders
 /// must opt into their stricter revision-envelope serializer instead.
-pub const public_internal_fields = [_][]const u8{ unit_fingerprint_field, grouped_unit_revision_envelope_field, "_resolution_work" };
+pub const hierarchy_internal_fields = unit_storage_fields ++ [_][]const u8{grouped_unit_revision_envelope_field};
+pub const public_internal_fields = hierarchy_internal_fields ++ [_][]const u8{"_resolution_work"};
 pub fn stripPublicInternalFieldsValue(alloc: std.mem.Allocator, value: *std.json.Value) void {
     if (value.* != .object) return;
     for (public_internal_fields) |field| removeOwnedObjectField(alloc, &value.object, field);
@@ -387,12 +406,9 @@ pub fn sanitizedArtifactPayloadAlloc(alloc: std.mem.Allocator, stored: []const u
     };
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidDocumentExtractionState;
-    if (parsed.value.object.get(unit_fingerprint_field) == null and
-        parsed.value.object.get(grouped_unit_revision_envelope_field) == null and
-        parsed.value.object.get("_resolution_work") == null)
-    {
-        return null;
-    }
+    for (public_internal_fields) |field| {
+        if (parsed.value.object.contains(field)) break;
+    } else return null;
     stripPublicInternalFieldsValue(scratch.allocator(), &parsed.value);
     return try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
 }
@@ -416,10 +432,10 @@ fn objectContainsPrivateFieldToken(stored: []const u8) bool {
         // Unicode-escaped. Keep probing at every quote in malformed text.
         if (index == stored.len) break;
         if (stored[index] != '_' and stored[index] != '\\') continue;
-        if (jsonQuotedAsciiEnd(stored, index, unit_fingerprint_field) orelse
-            jsonQuotedAsciiEnd(stored, index, grouped_unit_revision_envelope_field) orelse
-            jsonQuotedAsciiEnd(stored, index, "_resolution_work")) |closing_quote|
-        {
+        const closing = for (public_internal_fields) |field| {
+            if (jsonQuotedAsciiEnd(stored, index, field)) |end| break end;
+        } else null;
+        if (closing) |closing_quote| {
             var after = closing_quote + 1;
             while (after < stored.len and std.ascii.isWhitespace(stored[after])) : (after += 1) {}
             if (after < stored.len and stored[after] == ':') return true;
@@ -549,7 +565,7 @@ test "hierarchy stored-value sanitizer always removes the unit fingerprint" {
     const alloc = std.testing.allocator;
     const sanitized = try stripUnitFingerprintAlloc(
         alloc,
-        "{\"text\":\"alpha\",\"_artifact_unit_fingerprint\":\"secret\"}",
+        "{\"text\":\"alpha\",\"_artifact_unit_fingerprint\":\"secret\",\"_artifact_repair_transition\":\"private\"}",
     );
     defer alloc.free(sanitized);
     try ant_json.testing.expectEqualJsonText(alloc, "{\"text\":\"alpha\"}", sanitized);
@@ -606,6 +622,14 @@ test "public artifact payload sanitizer preserves opaque values and strips every
     );
     defer alloc.free(escaped_private_fields);
     try ant_json.testing.expectEqualJsonText(alloc, "{\"text\":\"alpha\"}", escaped_private_fields);
+
+    const stamp = try publicArtifactPayloadAlloc(alloc,
+        \\{"_artifact_repair_transiti\u006fn":"private","metadata":{"_artifact_repair_transition":"kept"}}
+    );
+    defer alloc.free(stamp);
+    try ant_json.testing.expectEqualJsonText(alloc,
+        \\{"metadata":{"_artifact_repair_transition":"kept"}}
+    , stamp);
 
     const malformed_opaque = "{opaque\\artifact";
     const unchanged_malformed_opaque = try publicArtifactPayloadAlloc(alloc, malformed_opaque);

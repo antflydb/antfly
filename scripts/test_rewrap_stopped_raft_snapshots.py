@@ -15,6 +15,7 @@
 
 import hashlib
 import json
+import os
 import sys
 
 import pytest
@@ -241,6 +242,84 @@ def test_batched_resume_after_atomic_replace(stopped, monkeypatch, interrupt):
     assert sorted(writes) == sorted((root / "snapshots").rglob("*.snap"))
 
 
+@pytest.mark.parametrize("interrupted", [1, 2], ids=("retained", "live"))
+@pytest.mark.parametrize("advance", [False, True], ids=("inspect", "continue"))
+@pytest.mark.parametrize("barrier", ["retained", "snapshots"])
+def test_uncertain_snapshot_rename_needs_durable_retry(
+    stopped, monkeypatch, interrupted, advance, barrier
+):
+    root, args, writes = stopped
+    native = rotation.native_report
+
+    def lost_reply(command, timeout):
+        receipt = native(command, timeout)
+        if receipt["changed"] and len(writes) == interrupted:
+            raise TimeoutError("lost snapshot rename reply")
+        return receipt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rotation, "native_report", lost_reply)
+        with pytest.raises(TimeoutError, match="lost snapshot rename reply"):
+            rotation.run([*args, "--advance", "--batch-size", "2"])
+    assert len(writes) == interrupted
+    snapshots = root / "snapshots"
+    retained = snapshots / "retained"
+    sync = os.fsync
+    barriers = []
+
+    def observe(fd):
+        for directory in (retained, snapshots):
+            if os.path.samestat(os.fstat(fd), directory.stat()):
+                barriers.append(directory.name)
+                if directory.name == barrier:
+                    raise OSError("unconfirmed snapshot publication")
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", observe)
+        with pytest.raises(OSError, match="unconfirmed snapshot publication"):
+            rotation.run([*args, "--advance"] if advance else args)
+        assert len(writes) == interrupted
+        barrier = None
+        barriers.clear()
+        resumed = rotation.run(args)
+        assert barriers == ["retained", "snapshots"]
+        assert len(resumed["pending"]) == 2 - interrupted
+    assert len(writes) == interrupted
+    complete = rotation.run([*args, "--advance"])
+    assert not complete["pending"] and rotation.run(args) == complete
+    assert sorted(writes) == sorted(snapshots.rglob("*.snap"))
+
+
+@pytest.mark.parametrize("fault", ["approval", "generation", "lock"])
+def test_snapshot_retry_rechecks_approval_before_next_name(
+    stopped, tmp_path, monkeypatch, fault
+):
+    root, args, writes = stopped
+    rotation.run([*args, "--advance"])
+    retained = root / "snapshots/retained"
+    sync = os.fsync
+
+    def withdraw(fd):
+        sync(fd)
+        if os.path.samestat(os.fstat(fd), retained.stat()):
+            if fault == "lock":
+                lock = root / "quepaxa-replica.lock"
+                lock.rename(tmp_path / "displaced.lock")
+                lock.touch()
+            else:
+                path = tmp_path / "plan" if fault == "approval" else writes[0]
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(path.read_bytes())
+                replacement.replace(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", withdraw)
+        with pytest.raises(ValueError, match="changed"):
+            rotation.run([*args, "--advance"])
+    assert len(writes) == 1
+
+
 def test_recheck_remaining_snapshot_between_batch_writes(stopped, monkeypatch):
     root, args, writes = stopped
     real = rotation.native_report
@@ -267,6 +346,10 @@ def test_recheck_remaining_snapshot_between_batch_writes(stopped, monkeypatch):
         "wrong_successor",
         "wrong_store",
         "unrotated_wal",
+        "empty_wal",
+        "empty_mount",
+        "empty_source",
+        "empty_retained_keyring",
         "missing_name",
         "changed_frame",
         "changed_cut",
@@ -305,6 +388,16 @@ def test_retirement_replays_approved_snapshot_cut(stopped, tmp_path, fault):
     active = "snapshots/state-27-2.snap"
     if fault == "wrong_successor":
         receipts[0]["wrapping_key_id"] = "old"
+    elif fault == "empty_wal":
+        next(item for item in copies if item["ref"] == wal)["sha256"] = "0" * 64
+    elif fault == "empty_mount":
+        for document in (plan, completion):
+            document["mount_sha256"] = hashlib.sha256(b"").hexdigest()
+    elif fault == "empty_source":
+        plan["snapshots"][active]["sha256"] = hashlib.sha256(b"").hexdigest()
+    elif fault == "empty_retained_keyring":
+        for document in (plan, completion):
+            document["rings"]["current"]["sha256"] = hashlib.sha256(b"").hexdigest()
     elif fault == "missing_name":
         del completion["snapshots"][active]
         del plan["snapshots"][active]
@@ -525,3 +618,49 @@ def test_snapshot_rotation_excludes_native_runtime(stopped):
                 rotation.run(command)
     assert not writes
     assert rotation.run(args)["pending"]
+
+
+@pytest.mark.parametrize("committed", [0, 1, 2])
+def test_snapshot_approval_withdrawn_during_scan(
+    stopped, tmp_path, monkeypatch, committed
+):
+    root, args, writes = stopped
+    plan = tmp_path / "plan"
+    approved = plan.read_bytes()
+    advance = [*args, "--advance", "--batch-size", "2"]
+    scan = rotation.directory_envelope_members
+    native = rotation.native_report
+    sync = rotation.os.fsync
+    inspected = synced = False
+
+    def observe(*args):
+        nonlocal inspected
+        result = native(*args)
+        inspected = True
+        return result
+
+    def after_sync(fd):
+        nonlocal synced
+        sync(fd)
+        synced = True
+
+    def withdraw(*args, **kwargs):
+        members = scan(*args, **kwargs)
+        # After preflight, between two writes, or after the publication sync.
+        if inspected and len(writes) == committed and (committed < 2 or synced):
+            plan.write_bytes(approved + b" ")
+        return members
+
+    with monkeypatch.context() as fault:
+        fault.setattr(rotation, "native_report", observe)
+        fault.setattr(rotation.os, "fsync", after_sync)
+        fault.setattr(rotation, "directory_envelope_members", withdraw)
+        with pytest.raises(ValueError, match="rotation inputs changed"):
+            rotation.run(advance)
+    assert len(writes) == committed
+    with pytest.raises(ValueError, match="unapproved"):
+        rotation.run(advance)
+    plan.write_bytes(approved)
+    assert len(rotation.run(args)["pending"]) == 2 - committed
+    assert rotation.run(advance)["pending"] == []
+    assert sorted(writes) == sorted((root / "snapshots").rglob("*.snap"))

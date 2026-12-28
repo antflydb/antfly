@@ -19,6 +19,7 @@
 
 const http_server = @import("api/http_server.zig");
 test {
+    _ = @import("storage/auth_directory.zig");
     _ = @import("system_catalog/sql_notifications.zig");
     _ = @import("api/sql/notifications/hub.zig");
     _ = @import("api/sql/notifications/maintenance.zig");
@@ -183,6 +184,8 @@ test "api HTTP runtime discovery" {
     _ = httpx_handler;
     _ = @import("api/artifact_history_operations.zig");
     _ = @import("api/backup_cohort_driver.zig");
+    _ = @import("metadata/catalog_readiness.zig");
+    _ = @import("metadata/catalog_convergence.zig");
 }
 
 test "httpx inference gateway source discovery" {

@@ -414,6 +414,7 @@ pub fn transitionMutatesRelationSource(command: anytype) bool {
         .apply_fk_initial_create,
         .reserve_managed_table,
         .publish_managed_table,
+        .apply_managed_checkpoint_successor,
         .upsert_table,
         .compare_and_replace_table,
         .remove_table,
@@ -445,6 +446,23 @@ const feed = @import("../changefeed_control.zig");
 /// independently compiled owner boundary without transporting Zig errors.
 pub const TableIndexMutationValidation = @import("index_mutation_validation.zig").Result;
 
+/// Process-local request only. Never place the keyring locator in the seed
+/// topology, the exported logical catalog or any replication message.
+pub const ProtectedCheckpointTarget = struct {
+    path: []const u8,
+    generation: []const u8,
+    keyring_path: []const u8,
+
+    pub fn valid(self: @This()) bool {
+        return validPath(self.path) and validPath(self.keyring_path) and
+            @import("../../storage/hot_standby/validation.zig").isIdentifier(self.generation);
+    }
+
+    fn validPath(path: []const u8) bool {
+        return path.len > 0 and path.len <= 4096 and std.mem.indexOfScalar(u8, path, 0) == null;
+    }
+};
+
 pub const CatalogProjectionRequest = union(enum) {
     // Closed extension-family projections use the existing owned JSON CABI.
     // Preflight is read-only; the accepted mutation retains its decoder floor.
@@ -465,6 +483,8 @@ pub const CatalogProjectionRequest = union(enum) {
     catalog_policy_definition: system_catalog.PolicyRead,
     catalog_export: void,
     catalog_checkpoint: []const u8,
+    protected_catalog_checkpoint: ProtectedCheckpointTarget,
+    export_protected_ha_checkpoint: ProtectedCheckpointTarget,
     catalog_checkpoint_projection: @import("../../system_catalog/projection.zig").Export.NativeCheckpoint,
     catalog_export_standalone_portable: void,
     sql_population_lineage: @import("../../system_catalog/server_call.zig").SqlPopulationLineageRequest,
@@ -523,6 +543,7 @@ pub const CatalogProjectionRequest = union(enum) {
     relation_reconciliation_work: void,
     topology_activation: void,
     report_cursor: u64,
+    planning_tables: void,
     read_control_stores: []const u64,
     owner_readiness: @import("../api.zig").OwnerReadinessRequest,
     decision_admission: @import("../api.zig").DecisionAdmissionRequest,
@@ -704,33 +725,7 @@ pub const CatalogProjectionRequest = union(enum) {
     managed_raft_bootstrap_ticket: @import("../managed_table_file.zig").TicketRequest,
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        if (try source.next() != .object_begin) return error.UnexpectedToken;
-        const tag = selected: {
-            const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
-            const name = switch (token) {
-                inline .string, .allocated_string => |name| name,
-                else => return error.UnexpectedToken,
-            };
-            defer if (token == .allocated_string) allocator.free(name);
-            break :selected std.meta.stringToEnum(std.meta.Tag(@This()), name) orelse return error.UnknownField;
-        };
-        var result: @This() = undefined;
-        switch (tag) {
-            inline else => |selected| try parseProjectionPayload(&result, selected, allocator, source, options),
-        }
-        if (try source.next() != .object_end) return error.UnexpectedToken;
-        return result;
-    }
-
-    // Debug codegen otherwise reserves independent parser temporaries for
-    // every payload in one frame, even though a request selects only one.
-    noinline fn parseProjectionPayload(out: *@This(), comptime tag: std.meta.Tag(@This()), allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !void {
-        const Payload = @FieldType(@This(), @tagName(tag));
-        const value: Payload = if (Payload == void) empty: {
-            if (try source.next() != .object_begin or try source.next() != .object_end) return error.UnexpectedToken;
-            break :empty {};
-        } else try std.json.innerParse(Payload, allocator, source, options);
-        out.* = @unionInit(@This(), @tagName(tag), value);
+        return @import("../../system_catalog/tagged_request.zig").parse(@This(), allocator, source, options);
     }
 };
 

@@ -298,7 +298,20 @@ def test_backup_cli_explicit_deadline_extends_response_wait():
     assert calls == [("/db/v1/tables/docs/backup", "40000")]
 
 
-@pytest.mark.parametrize("mismatch", ["admission", "completion", "none"])
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        "admission",
+        "completion",
+        "missing-signer",
+        "zero-generation",
+        "intermediate",
+        "manifest",
+        "repository",
+        "signer",
+        "none",
+    ],
+)
 def test_restore_cli_checks_encrypted_policy_through_completion(mismatch):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     policy = "a" * 32
@@ -316,6 +329,11 @@ def test_restore_cli_checks_encrypted_policy_through_completion(mismatch):
                 "destination_primary_key_policy_id": "b" * 32
                 if step == mismatch
                 else policy,
+                "native_manifest_sha256": "1" * 64,
+                "manifest_repository_id": "2" * 64,
+                "manifest_policy_generation": 7,
+                "manifest_mldsa_key_sha256": "3" * 64,
+                "manifest_slhdsa_key_sha256": "4" * 64,
                 "cancel_requested": False,
                 "durability_pending_table_count": 0,
                 "published_table_count": int(phase == "succeeded"),
@@ -323,6 +341,20 @@ def test_restore_cli_checks_encrypted_policy_through_completion(mismatch):
                 "created_at_ms": 1,
                 "updated_at_ms": 2,
             }
+            if step == "admission":
+                if mismatch == "missing-signer":
+                    del job["manifest_slhdsa_key_sha256"]
+                elif mismatch == "zero-generation":
+                    job["manifest_policy_generation"] = 0
+            elif step == "poll":
+                job["manifest_policy_generation"] += 1
+            elif mismatch in {"manifest", "repository", "signer"}:
+                field = {
+                    "manifest": "native_manifest_sha256",
+                    "repository": "manifest_repository_id",
+                    "signer": "manifest_mldsa_key_sha256",
+                }[mismatch]
+                job[field] = "5" * 64
             body = json.dumps(job).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -337,6 +369,9 @@ def test_restore_cli_checks_encrypted_policy_through_completion(mismatch):
 
         def do_GET(self):
             calls.append((self.path, None))
+            if mismatch == "intermediate" and len(calls) == 2:
+                self.send_job("poll", 200, "running")
+                return
             self.send_job("completion", 200, "succeeded")
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -373,7 +408,7 @@ def test_restore_cli_checks_encrypted_policy_through_completion(mismatch):
             server.shutdown()
             worker.join(timeout=5)
     expected = [("/db/v1/tables/docs/restore", policy)]
-    if mismatch != "admission":
+    if mismatch not in {"admission", "missing-signer", "zero-generation"}:
         expected.append(("/db/v1/restore/jobs/123", None))
     assert calls == expected, result.stderr
     if mismatch == "none":
@@ -381,7 +416,12 @@ def test_restore_cli_checks_encrypted_policy_through_completion(mismatch):
         assert parse_json(result.stdout)["phase"] == "succeeded"
     else:
         assert result.returncode != 0
-        assert "RestoreDestinationKeyPolicyMismatch" in result.stderr
+        error = (
+            "RestoreDestinationKeyPolicyMismatch"
+            if mismatch in {"admission", "completion"}
+            else "RestoreManifestPolicyMismatch"
+        )
+        assert error in result.stderr
         assert "succeeded" not in result.stdout
 
 

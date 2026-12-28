@@ -271,6 +271,18 @@ keeps its redirect policy.
 See `examples/quickstart` for tables, indexes, hybrid search, reranking, and
 a retrieval agent end to end.
 
+## Replacing an artifact model
+
+Use `ReplaceArtifactModel` to change an installed binding. A successful
+call returns a queued reprocess job or `nil` if no job was created. Save the
+job ID before advancing the job. Repeating a change after losing its response
+can return `nil` even if the original PATCH created a job.
+
+Supply a standard `*http.Client` to reuse its pool with redirects disabled
+for this operation. Custom HTTP doers must implement
+`ArtifactModelNoReplayDoer` (`DoArtifactModelNoReplay`) and avoid redirects
+and retries after possible delivery.
+
 ## Graph catalog mutation outcomes
 
 `CreateGraph` and `UpdateGraph` return `GraphCatalogMutationResult`. Inspect

@@ -37,6 +37,24 @@ pub const Preparation = union(enum) {
 pub const round_interval_ns = 250 * std.time.ns_per_ms;
 pub const publication_snapshot_lifetime_ns = 60 * std.time.ns_per_s;
 
+fn readyForProof(work: r.Work) ?r.State {
+    const state = work.current orelse return null;
+    if (!state.epoch.eql(work.epoch orelse return null) or state.phase != .ready or state.failure != .none) return null;
+    return state;
+}
+
+/// Decide against exactly one applied observation. Decoder activation and
+/// publication authority are supplied by the host after this selection.
+pub const PublicationAction = union(enum) { migrate, idle, published, prepare: r.State };
+
+pub fn publicationAction(work: r.Work) PublicationAction {
+    if (protocol.current_version >= protocol.constraint_occupancy_version and
+        (work.epoch == null or work.current == null or work.current.?.coverage != .constraint_names)) return .migrate;
+    const state = readyForProof(work) orelse return .idle;
+    if (work.root) |root| if (root.eql(r.Generation.of(&state))) return .published;
+    return .{ .prepare = state };
+}
+
 /// One owned bounded scan, serialized by its owner's lane. Evidence is local,
 /// never publication authority: the eventual write must recheck its proof.
 /// Scan is injected so resource ownership and scheduling are fault-testable.
@@ -86,14 +104,10 @@ pub fn PublicationPreparation(comptime Scan: type, comptime Proof: type) type {
         /// input domain or strict applied-position fallback. Both also bind
         /// the exact source/root; final publication authority stays separate.
         pub fn stepAtFence(self: *@This(), host: anytype, work: r.Work, fence: Fence, now_ns: u64) !bool {
-            const state = work.current orelse {
+            const state = readyForProof(work) orelse {
                 self.cancel();
                 return false;
             };
-            if (work.epoch == null or !state.epoch.eql(work.epoch.?) or state.phase != .ready or state.failure != .none) {
-                self.cancel();
-                return false;
-            }
             const next: Cut = .{ .state = state, .root = work.root, .fence = fence };
             if (!std.meta.eql(self.cut, @as(?Cut, next))) {
                 self.cancel();
@@ -188,8 +202,7 @@ pub fn PublicationProofPool(comptime Scan: type, comptime Proof: type, comptime 
             if (!self.lane.tryLock()) return error.ResourceTemporarilyUnavailable;
             defer self.lane.unlock(io);
             if (self.closed) return error.CatalogPublicationScanClosed;
-            const state = work.current orelse return error.CatalogGenerationChanged;
-            if (work.epoch == null or !state.epoch.eql(work.epoch.?) or state.phase != .ready or state.failure != .none) return error.CatalogGenerationChanged;
+            const state = readyForProof(work) orelse return error.CatalogGenerationChanged;
             if (work.root) |root| if (root.group_id != state.group_id) return error.InvalidCatalogRecord;
             self.expireIdle(now_ns);
             var selected: ?usize = null;
@@ -277,6 +290,8 @@ pub fn coverageMigration(work: r.Work, group: u64, activation: protocol.Activati
     return nextIntentWithCoverage(work, group, false, .constraint_names);
 }
 
+pub const Progress = enum { idle, scanning, advanced };
+
 pub const Plan = union(enum) { idle, scanning, command: control.Command };
 
 /// Select one bounded intent for a host with durable decoder activation.
@@ -287,17 +302,12 @@ pub fn plan(store: anytype, work: r.Work, group: u64, activation: protocol.Activ
         try store.cancelRelationPublicationProof(group);
         return .{ .command = migration };
     }
-    if (!(prefer_gc and work.garbage != null)) {
-        if (work.current) |state| {
-            if (state.epoch.eql(work.epoch.?) and state.phase == .ready and state.failure == .none and
-                (work.root == null or !work.root.?.eql(r.Generation.of(&state))))
-            {
-                const proof = (try store.stepRelationPublicationProof(state, now_ns)) orelse return .scanning;
-                var publication = activation;
-                publication.version = control.publicationVersion(proof.state.coverage);
-                return .{ .command = .{ .publish = .{ .state = proof.state, .prior = proof.root, .activation = publication } } };
-            }
-        }
+    const action = publicationAction(work);
+    if (action == .prepare and !(prefer_gc and work.garbage != null)) {
+        const proof = (try store.stepRelationPublicationProof(action.prepare, now_ns)) orelse return .scanning;
+        var publication = activation;
+        publication.version = control.publicationVersion(proof.state.coverage);
+        return .{ .command = .{ .publish = .{ .state = proof.state, .prior = proof.root, .activation = publication } } };
     }
     try store.cancelRelationPublicationProof(group);
     return if (try nextIntent(work, group, prefer_gc)) |command| .{ .command = command } else .idle;
@@ -547,6 +557,21 @@ fn publicationWorkForTest() !r.Work {
     var ready = try r.State.init(41, try r.nextJobId(null), epoch);
     ready.phase = .ready;
     return .{ .epoch = epoch, .current = ready, .root = null };
+}
+
+test "relation reconciliation worker selects only sealed current generations for publication on every host" {
+    var work = try publicationWorkForTest();
+    try std.testing.expect(publicationAction(work) == .migrate);
+    work.current = try r.State.initWithCoverage(41, try r.nextJobId(null), epoch, .constraint_names);
+    try std.testing.expect(publicationAction(work) == .idle);
+    work.current.?.phase = .ready;
+    try std.testing.expectEqualDeep(work.current.?, publicationAction(work).prepare);
+    work.root = r.Generation.of(&work.current.?);
+    try std.testing.expect(publicationAction(work) == .published);
+    work.epoch.?.revision += 1;
+    try std.testing.expect(publicationAction(work) == .idle);
+    work.epoch = null;
+    try std.testing.expect(publicationAction(work) == .migrate);
 }
 
 test "relation reconciliation worker publication preparation yields closes and retains only completed evidence" {

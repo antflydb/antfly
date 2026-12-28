@@ -28,6 +28,7 @@ from recovery.compute_inventory import (
     NAME,
     RESOURCE,
     inventory_copies,
+    snapshot_coverage_complete,
 )
 from recovery.snapshots import GCP_DISK as AUDIT
 from recovery.retirement_targets import (
@@ -107,7 +108,7 @@ def check_resource(item, path):
         raise ValueError("unexpected Compute Engine resource identity")
 
 
-def list_resources(get, base, collection, snapshot_scopes):
+def list_resources(get, base, collection, snapshot_scopes, regional_groups):
     if collection == "snapshots":
         regions = set()
         for page in pages(get, base + "/regions"):
@@ -134,6 +135,8 @@ def list_resources(get, base, collection, snapshot_scopes):
                     or not isinstance(group.get(collection, []), list)
                 ):
                     raise ValueError("invalid Compute Engine scope")
+                if scope.startswith(("regions/", "zones/")):
+                    regional_groups.add(scope)
                 for item in group.get(collection, []):
                     yield scope, item
 
@@ -178,8 +181,8 @@ def verified_key(item, detail, field):
     return name, observed
 
 
-def checked_resources(get, base, collection, scopes):
-    for scope, item in list_resources(get, base, collection, scopes):
+def checked_resources(get, base, collection, scopes, regional_groups):
+    for scope, item in list_resources(get, base, collection, scopes, regional_groups):
         if not isinstance(item, dict) or not re.fullmatch(NAME, item["name"]):
             raise ValueError("invalid Compute Engine resource name")
         resource = scope + "/" + collection + "/" + item["name"]
@@ -199,9 +202,10 @@ def read_key(get, path, item, field):
 def confirm_inventory(get, base, expected, copies, scopes):
     """Repeat every listing and detail read within the original audit budget."""
     confirmed_scopes = []
+    regional_groups = set()
     for collection in COLLECTIONS:
         for resource, item in checked_resources(
-            get, base, collection, confirmed_scopes
+            get, base, collection, confirmed_scopes, regional_groups
         ):
             # Consume the approved IDs to detect duplicates and omissions
             # without retaining another per-resource metadata inventory.
@@ -213,7 +217,13 @@ def confirm_inventory(get, base, expected, copies, scopes):
             key, _ = read_key(get, base + "/" + resource, item, KEY_FIELDS[collection])
             if key != copies[resource]["kms_key_name"]:
                 return False
-    return not expected and confirmed_scopes == scopes
+    return (
+        not expected
+        and confirmed_scopes == scopes
+        and snapshot_coverage_complete(
+            copies, confirmed_scopes, regional_groups=regional_groups
+        )
+    )
 
 
 def audit(
@@ -225,10 +235,15 @@ def audit(
     problems = report["incomplete_reasons"]
     copies = {}
     report["completed_snapshot_scopes"] = []
+    regional_groups = set()
     for collection in COLLECTIONS:
         try:
             for resource, item in checked_resources(
-                get, base, collection, report["completed_snapshot_scopes"]
+                get,
+                base,
+                collection,
+                report["completed_snapshot_scopes"],
+                regional_groups,
             ):
                 if resource in copies:
                     raise ValueError("duplicate Compute Engine resource")
@@ -272,6 +287,10 @@ def audit(
         copies[name]["id"] != resource_id for name, resource_id in expected.items()
     ):
         problems.append("resources_differ_from_inventory")
+    if not problems and not snapshot_coverage_complete(
+        copies, report["completed_snapshot_scopes"], regional_groups=regional_groups
+    ):
+        problems.append("missing_regional_snapshot_scope")
     if not problems:
         try:
             if not confirm_inventory(

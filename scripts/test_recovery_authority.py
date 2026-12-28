@@ -67,6 +67,65 @@ def test_managed_directory_requires_separate_root_audit(tmp_path):
         _verified_generation(tmp_path, approved)
 
 
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "writer.lock",
+        "embedded/tables/5/wal.lock",
+        "embedded/tables/3.aflite",
+        "embedded/tables/3.aflite.lock",
+        "embedded/tables/3.aflite.aflite-lock",
+        "embedded/tables/.aflite-lease-publication.lock",
+        "embedded/tables/.aflite-maintenance-" + "1e" * 32 + ".lock",
+    ],
+)
+def test_managed_directory_rechecks_busy_owner_even_without_file_changes(
+    tmp_path, relative
+):
+    from recovery.generations import current_generations, root_generation
+    from recovery.managed import _verified_generation
+
+    fcntl = pytest.importorskip("fcntl")
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"nonempty lock region or Lite data")
+    pin = _verified_generation(tmp_path, {})
+    ordinary = root_generation(tmp_path, 4096)
+    with path.open("rb") as held:
+        fcntl.flock(held, fcntl.LOCK_SH)
+        with pytest.raises(ValueError, match="managed_generation_in_use"):
+            _verified_generation(tmp_path, {})
+        assert not current_generations([(tmp_path, pin)])
+        assert current_generations([(tmp_path, ordinary)])
+    assert current_generations([(tmp_path, pin)])
+
+
+@pytest.mark.parametrize("member", [None, "table.aflite", "nested/spool"])
+def test_managed_directory_refuses_unpublished_private_generation(tmp_path, member):
+    from recovery import managed
+
+    stage = tmp_path / "embedded/tables" / (".antfly-protected-" + "ab" * 16)
+    stage.mkdir(parents=True)
+    if member:
+        path = stage / member
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"sealed generation")
+    with pytest.raises(ValueError, match="managed_generation_staging_incomplete"):
+        managed._verified_generation(tmp_path, {})
+    with pytest.raises(ValueError, match="managed_generation_staging_incomplete"):
+        managed.inspect(tmp_path, {}, bytes(32))
+
+
+def test_managed_inspection_refuses_nested_lite_copies_before_open(tmp_path):
+    from recovery import managed
+
+    archive = tmp_path / "embedded/tables/retained"
+    archive.mkdir(parents=True)
+    (archive / "2.aflite").write_bytes(b"retained predecessor")
+    with pytest.raises(ValueError, match="untracked_managed_generation"):
+        managed.inspect(tmp_path, {}, bytes(32))
+
+
 @pytest.mark.parametrize("fault", ["short", "link", "symlink"])
 def test_provider_download_requires_exact_private_file(tmp_path, fault):
     archive = tmp_path / "retained.afe"
@@ -267,6 +326,7 @@ def test_expired_recovery_stops_before_provider_identity(provider, monkeypatch):
         generation="1746201600000000",
         kms_key="projects/backup/locations/global/keyRings/recovery/cryptoKeys/storage",
         checks=None,
+        object="tenant/backup.afe",
         object_key="tenant/backup.afe",
         version_id="v1",
     )
@@ -923,3 +983,320 @@ def test_verified_document_checks_digest_before_decode(tmp_path):
         authority.read_verified_document(
             authority.pin_file(path), "aa" * 32, "wrong digest"
         )
+
+
+@pytest.mark.parametrize("provider", ["gcs", "s3"])
+@pytest.mark.parametrize("swap", [False, True])
+def test_retained_restore_rejects_conflicting_grants_before_provider_io(
+    tmp_path, monkeypatch, provider, swap
+):
+    import verify_aws_storage_encryption as aws
+    import verify_gcs_backup_recovery as gcs
+
+    grants = [(b"shared", b"reader"), (b"doctor", b"shared")]
+    checks = managed_checks(tmp_path, 2, grants[::-1] if swap else grants)
+    for name in ("archive", "directory", "authority", "file", "field", "antfly"):
+        (tmp_path / name).write_bytes(b"fixture")
+    config = tmp_path / "options"
+    config.write_text(json.dumps(dict(file_keyring="file", field_keyring="field")))
+    args = SimpleNamespace(
+        antfly=tmp_path / "antfly",
+        archive_size=1,
+        timeout_seconds=5,
+        archive_sha256="01" * 32,
+        archive_keyring=tmp_path / "archive",
+        directory_keyring=tmp_path / "directory",
+        managed_options=config,
+        managed_operator_secret=tmp_path / "authority",
+        checks=checks,
+        bucket="backups",
+        object="vault/mixed.afe",
+        object_key="vault/mixed.afe",
+        version_id="historical+1",
+        project_number="123",
+        generation="42",
+        kms_key="projects/backup/locations/global/keyRings/recovery/cryptoKeys/storage",
+        recovery_role_id="recovery",
+    )
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("conflicting grants reached provider credentials")
+
+    monkeypatch.setattr(gcs, "GoogleReader", unexpected)
+    with pytest.raises(
+        drills.VerificationError, match="conflicting managed recovery grant roles"
+    ):
+        if provider == "gcs":
+            gcs.verify(args)
+        else:
+            aws.verify_s3_managed_restore(unexpected, unexpected, args)
+
+
+@pytest.mark.parametrize("columns", [True, False], ids=["columns", "document"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "projected",
+        "projected_v1",
+        "projected_v2",
+        "changed",
+        "other_error",
+        "public_cache",
+        "reader_cache",
+    ],
+)
+def test_managed_cold_read_verifies_denial_and_projection_after_decrypt(
+    tmp_path, monkeypatch, columns, fault
+):
+    import hashlib
+    import sys
+    import managed_restore_worker as worker
+
+    class InvalidArgumentError(Exception):
+        def __init__(self, message):
+            self.message = message
+
+    monkeypatch.setitem(
+        sys.modules,
+        "antfly_embedded.errors",
+        SimpleNamespace(InvalidArgumentError=InvalidArgumentError),
+    )
+    path = managed_checks(
+        tmp_path, 1 if fault == "projected_v1" else 2, [(b"doctor", b"reader")]
+    )
+    if fault in ("projected", "changed"):
+        spec = json.loads(path.read_bytes())
+        spec["probes"][0]["projected_decrypt"] = True
+        path.write_text(json.dumps(spec))
+    checks, _ = drills.load_managed_recovery_checks(path, [])
+    probe = checks["probes"][0]
+    public = {"visits": 2}
+    decrypted = public if columns else {**public, "notes": "test"}
+    private = {"notes": b"test"} if columns else None
+    probe["public_sha256"] = worker.recovery_json_sha256(public)
+    probe["decrypted_json_sha256"] = worker.recovery_json_sha256(decrypted)
+    if columns:
+        probe["private_columns_sha256"] = {"notes": hashlib.sha256(b"test").hexdigest()}
+    revealed = False
+    after = []
+
+    def read(proof, key, *, decrypt=False):
+        nonlocal revealed
+        assert key == "row"
+        if decrypt and proof == b"reader":
+            raise InvalidArgumentError(
+                "protected table wrapping key unavailable"
+                if fault == "other_error"
+                else "Forbidden"
+            )
+        if decrypt:
+            revealed = True
+            return decrypted, private
+        if proof == b"doctor" and (
+            fault in ("projected", "projected_v1", "projected_v2")
+            or (fault == "changed" and not revealed)
+        ):
+            raise InvalidArgumentError("Forbidden")
+        if revealed:
+            after.append(proof)
+            if (proof == b"doctor" and fault == "public_cache") or (
+                proof == b"reader" and fault == "reader_cache"
+            ):
+                return decrypted, private
+        return public, None
+
+    table = SimpleNamespace(get_columns=read) if columns else SimpleNamespace(get=read)
+    db = SimpleNamespace(protected_table=lambda _: table)
+    if fault in (None, "projected"):
+        worker.check_managed_recovery_rows(db, [probe])
+        assert after == ([b"reader"] if fault else [b"doctor", b"reader"])
+    elif fault in ("projected_v1", "projected_v2"):
+        with pytest.raises(InvalidArgumentError):
+            worker.check_managed_recovery_rows(db, [probe])
+        assert not revealed
+    elif fault == "changed":
+        with pytest.raises(ValueError, match="projected grant allowed"):
+            worker.check_managed_recovery_rows(db, [probe])
+    else:
+        with pytest.raises(
+            ValueError,
+            match="unexpected public grant rejection"
+            if fault == "other_error"
+            else "public projection",
+        ):
+            worker.check_managed_recovery_rows(db, [probe])
+        assert revealed == (fault != "other_error")
+
+
+@pytest.mark.parametrize("relational", [True, False], ids=["columns", "document"])
+def test_managed_projected_grant_cold_reopen(tmp_path, monkeypatch, relational):
+    import hashlib
+    import os
+    from pathlib import Path
+
+    if not os.environ.get("ANTFLY_LIBRARY"):
+        pytest.skip("requires configured embedded library")
+    import antfly_embedded as af
+    import managed_restore_worker as worker
+
+    monkeypatch.syspath_prepend(
+        Path(__file__).resolve().parents[1] / "py/packages/embedded/tests"
+    )
+    from test_protected_tables import _migration_config, _proof, _signed_table_schema
+
+    secret, options, _ = _migration_config(tmp_path)
+    roles, schema = _signed_table_schema(relational)
+    path = tmp_path / "db"
+    public = {"visits": 1}
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.create_table("reports", schema)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        reader = _proof(secret, policy, roles[:1], "read", relational=relational)
+        doctor = _proof(
+            secret,
+            policy,
+            [roles[0], roles[2]],
+            "read",
+            relational=relational,
+            sql_projection=1 if relational else None,
+            document_projection=None if relational else ["notes"],
+        )
+        author = _proof(secret, policy, roles[1:2], "write", relational=relational)
+        if relational:
+            table.put(author, "key", public, private_bytes=b"private")
+        else:
+            table.put(author, "key", {**public, "notes": "private"})
+    checks = managed_checks(tmp_path, 2, [(doctor, reader)])
+    spec = json.loads(checks.read_bytes())
+    spec["tables"] = ["reports"]
+    spec["probes"][0].update(
+        projected_decrypt=True,
+        table="reports",
+        key="key",
+        public_sha256=worker.recovery_json_sha256(public),
+        decrypted_json_sha256=worker.recovery_json_sha256(
+            public if relational else {**public, "notes": "private"}
+        ),
+        private_columns_sha256={"notes": hashlib.sha256(b"private").hexdigest()}
+        if relational
+        else None,
+    )
+    checks.write_text(json.dumps(spec))
+    config, _ = drills.load_managed_recovery_checks(checks, [])
+    with af.open(path, mode=af.OpenMode.READONLY, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        worker.check_managed_recovery_rows(db, config["probes"])
+
+
+@pytest.mark.parametrize("version, flag", [(1, True), (2, False), (2, 1), (2, None)])
+def test_projected_grants_require_explicit_v2_opt_in(tmp_path, version, flag):
+    path = managed_checks(tmp_path, version, [(b"doctor", b"reader")])
+    spec = json.loads(path.read_bytes())
+    spec["probes"][0]["projected_decrypt"] = flag
+    path.write_text(json.dumps(spec))
+    with pytest.raises(
+        drills.VerificationError, match="invalid managed recovery probe"
+    ):
+        drills.load_managed_recovery_checks(path, [])
+
+
+def test_supplemental_public_only_projection_needs_a_private_read(tmp_path):
+    path = managed_checks(
+        tmp_path, 2, [(b"projected", b"reader"), (b"doctor", b"reader")]
+    )
+    spec = json.loads(path.read_bytes())
+    first = spec["probes"][0]
+    first.update(projected_decrypt=True, decrypted_json_sha256=first["public_sha256"])
+    path.write_text(json.dumps({**spec, "probes": [first]}))
+    with pytest.raises(drills.VerificationError, match="private read"):
+        drills.load_managed_recovery_checks(path, [])
+    path.write_text(json.dumps(spec))
+    assert len(drills.load_managed_recovery_checks(path, [])[0]["probes"]) == 2
+
+
+@pytest.mark.parametrize(
+    "boundary", ["download", "confirm", "worker", "cleanup", "final"]
+)
+def test_archive_retry_discards_only_private_observations(
+    tmp_path, monkeypatch, boundary
+):
+    from contextlib import contextmanager
+
+    for name in ("source", "destination", "antfly", "grant"):
+        (tmp_path / name).touch()
+    recovery = drills.ArchiveRecovery(
+        SimpleNamespace(
+            antfly=tmp_path / "antfly",
+            archive_size=1,
+            timeout_seconds=30,
+            archive_sha256="01" * 32,
+            document_sha256="02" * 32,
+            archive_keyring=tmp_path / "source",
+            file_keyring=tmp_path / "destination",
+            scratch_dir=tmp_path,
+        ),
+        managed=False,
+    )
+    deadline = recovery.args.deadline
+    original = list(recovery.observed)
+    grant = drills.recovery_generation(tmp_path / "grant")
+    attempted = []
+    temporary = drills.tempfile.TemporaryDirectory
+
+    def interrupt(where):
+        if boundary == where and len(attempted) == 1:
+            raise InterruptedError(where)
+
+    @contextmanager
+    def cleanup(**kwargs):
+        with temporary(**kwargs) as directory:
+            yield directory
+        interrupt("cleanup")
+
+    def fetch(path):
+        attempted.append(path)
+        assert not path.exists()
+        path.write_bytes(b"x")
+        interrupt("download")
+        return {"generation": "17"}
+
+    def confirm(report):
+        assert report == {"generation": "17"}
+        interrupt("confirm" if attempted[-1].exists() else "final")
+
+    def restore(args, work, archive, source, target, observed):
+        observed.append(drills.recovery_generation(archive))
+        target = work / "recovered.aflite"
+        target.write_bytes(b"cold")
+        observed.extend((drills.recovery_generation(target), grant))
+        interrupt("worker")
+        return {"verified": True}
+
+    def run():
+        return recovery.restore_download(
+            "retry-", fetch, recovery.provider_request(confirm)
+        )
+
+    monkeypatch.setattr(drills.tempfile, "TemporaryDirectory", cleanup)
+    monkeypatch.setattr(drills, "restore_lite_archive", restore)
+    with pytest.raises(InterruptedError, match=boundary):
+        run()
+    assert not list(tmp_path.glob("retry-*"))
+    assert recovery.observed == (
+        original if boundary in ("download", "confirm") else [*original, grant]
+    )
+    for _ in range(2):
+        assert run() == {"generation": "17", "verified": True}
+        assert recovery.args.deadline == deadline
+        assert recovery.observed == [*original, grant]
+        assert not list(tmp_path.glob("retry-*"))
+    assert len(set(attempted)) == 3
+    (tmp_path / "grant").write_bytes(b"changed")
+    with pytest.raises(
+        drills.VerificationError, match="changed during archive acquisition"
+    ):
+        run()
+    assert len(attempted) == 3

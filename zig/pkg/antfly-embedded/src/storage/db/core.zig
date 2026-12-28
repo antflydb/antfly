@@ -213,6 +213,7 @@ pub const PendingWorkStats = struct {
     promotion_worker_started: bool = false,
     text_merge: types.TextMergeStats = .{},
     repair_metadata_rebuild_pending: bool = false,
+    generated_range_surplus_pending: bool = false,
     graph_metric: index_manager_mod.IndexManager.GraphMetricPlannedWorkStats = .{},
 };
 
@@ -909,8 +910,9 @@ pub const DBCore = struct {
         self: *DBCore,
         cfg: types.IndexConfig,
         admission: ?index_manager_mod.IndexManager.AtomicCatalogMutation,
+        backfill: index_manager_mod.IndexManager.CatalogBackfill,
     ) !u64 {
-        try self.index_manager.addWithAtomicMutation(self.store, cfg, admission);
+        try self.index_manager.addWithAtomicMutation(self.store, cfg, admission, backfill);
         const applied = if (try self.index_manager.requiresEnrichmentReplay(cfg.name))
             0
         else
@@ -1143,7 +1145,35 @@ pub const DBCore = struct {
     }
 
     pub fn loadProjectionCheckpoint(self: *DBCore, alloc: Allocator, index_name: []const u8) !apply_state.ProjectionCheckpoint {
-        if (self.index_manager.denseProjectionCheckpointMetadata(index_name)) |dense_checkpoint| {
+        const dense = self.index_manager.denseProjectionCheckpointMetadata(index_name);
+        return (try self.resolveProjectionCheckpoint(alloc, index_name, dense)).checkpoint;
+    }
+
+    const CheckpointRead = struct {
+        checkpoint: apply_state.ProjectionCheckpoint,
+        // The progress mirror is supplementary when HBC owns the generation.
+        progress: ?apply_state.ProjectionCheckpoint = null,
+    };
+
+    /// Open owns the catalog and can use its pinned entry directly. Retain
+    /// the progress record from this same read for the empty-generation
+    /// check. An absent count otherwise causes a second primary-store probe.
+    pub fn loadOpenedDenseProjectionCheckpoint(
+        self: *DBCore,
+        alloc: Allocator,
+        entry: *const index_manager_mod.IndexManager.DenseIndex,
+    ) !CheckpointRead {
+        const dense = index_manager_mod.IndexManager.denseProjectionCheckpointMetadataForEntry(entry);
+        return self.resolveProjectionCheckpoint(alloc, entry.config.name, dense);
+    }
+
+    fn resolveProjectionCheckpoint(
+        self: *DBCore,
+        alloc: Allocator,
+        index_name: []const u8,
+        dense: ?apply_state.ProjectionCheckpoint,
+    ) !CheckpointRead {
+        if (dense) |dense_checkpoint| {
             if (dense_checkpoint.config_hash != 0) {
                 // HBC metadata is the authority for the physical generation.
                 // Progress v2 can additionally carry a publication
@@ -1165,10 +1195,10 @@ pub const DBCore = struct {
                         checkpoint.published_count = candidate.published_count;
                     }
                 }
-                return checkpoint;
+                return .{ .checkpoint = checkpoint, .progress = progress };
             }
         }
-        return apply_state.loadProjectionCheckpoint(
+        const fallback: apply_state.ProjectionCheckpoint = apply_state.loadProjectionCheckpoint(
             alloc,
             self.store,
             index_name,
@@ -1179,6 +1209,7 @@ pub const DBCore = struct {
             },
             else => return err,
         };
+        return .{ .checkpoint = fallback };
     }
 
     pub fn indexRequiresEnrichmentReplay(self: *DBCore, index_name: []const u8) !bool {
@@ -1230,6 +1261,11 @@ pub const DBCore = struct {
                 .sequence = sequence,
                 .config_hash = config_hash,
             });
+            if (value.kind == .dense_vector) try self.index_manager.publishLeannReplaySeal(.{
+                .index_name = index_name,
+                .sequence = sequence,
+                .config_hash = config_hash,
+            });
         }
         try apply_state.saveAppliedSequenceUpdate(self.store, .{
             .index_name = index_name,
@@ -1262,6 +1298,14 @@ pub const DBCore = struct {
                 .kind = .dense_vector,
             });
             try self.index_manager.saveDenseProjectionCheckpointMetadata(index_name, checkpoint_with_identity);
+        } else if (checkpoint_with_identity.status == .clean) {
+            if (self.index_manager.denseIndex(index_name)) |entry| {
+                if (entry.index.leann != null) try self.index_manager.publishLeannReplaySeal(.{
+                    .index_name = index_name,
+                    .sequence = checkpoint_with_identity.applied_sequence,
+                    .config_hash = checkpoint_with_identity.config_hash,
+                });
+            }
         }
         try apply_state.saveProjectionCheckpoint(self.store, index_name, checkpoint_with_identity);
     }

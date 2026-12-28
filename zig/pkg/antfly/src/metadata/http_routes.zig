@@ -24,6 +24,7 @@ pub const ForwardedTableMutation = struct {
     protocol_version: u16 = Routes.table_mutation_protocol_version,
     kind: TableMutationKind,
     table_name: []const u8,
+    expected_table_id: ?u64 = null,
     definition_json: ?[]const u8 = null,
 };
 
@@ -89,10 +90,26 @@ pub const Routes = struct {
     pub const internal_extension_disable_suffix = "/disable";
     pub const internal_extension_config_suffix = "/config";
     pub const table_mutation_protocol_version: u16 = 3;
+    pub const bound_drop_protocol_version: u16 = 4;
+    pub const table_mutation_error_binding_changed = "table-generation-changed-v1";
+    pub const catalog_mutation_stamp_header = "X-Antfly-Catalog-Mutation-Stamp";
     pub const raft_mutation_remaining_ms_header = "X-Antfly-Raft-Mutation-Remaining-Ms";
     pub const raft_mutation_forwards_remaining_header = "X-Antfly-Raft-Mutation-Forwards-Remaining";
     pub const raft_mutation_campaign_allowed_header = "X-Antfly-Raft-Mutation-Campaign-Allowed";
     pub const raft_mutation_outcome_header = "X-Antfly-Raft-Mutation-Outcome";
+    pub const checkpoint_replacement = "/db/v1/raft/checkpoint-policy/replacement";
+    pub const checkpoint_owner = checkpoint_replacement ++ "/owner";
+    pub const checkpoint_owner_max_bytes = 4 * 1024 * 1024;
+
+    /// Preserve the exact JSON for the owner's typed decoder, without
+    /// allocating an intermediate tree for byte arrays and signed data.
+    pub fn checkpointOwnerObject(a: std.mem.Allocator, body: []const u8) bool {
+        if (body.len > checkpoint_owner_max_bytes) return false;
+        const raw = std.mem.trimStart(u8, body, " \t\r\n");
+        if (raw.len == 0 or raw[0] != '{') return false;
+        return std.json.validate(a, raw) catch false;
+    }
+
     pub const raft_mutation_outcome_not_proposed = "not-proposed-v1";
     pub const raft_mutation_outcome_not_applied = "not-applied-v1";
     pub const raft_mutation_outcome_unknown = "unknown-v1";

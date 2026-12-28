@@ -4,6 +4,105 @@
 
 The choice depends on who may read the data. Volume encryption protects an offline disk. Portable backup encryption protects an archive after someone copies it out of the backup account. Table encryption lets an authorized engine query the data normally. Field encryption can give a role permission to read the rest of a row while withholding a sensitive value. An administrator who controls a running process can observe plaintext that process decrypts. Applications that must exclude the database operator need to encrypt those values before sending them to Antfly.
 
+## Encryption review and qualification
+
+[PR #2011](https://github.com/antflydb/antfly/pull/2011) established the
+baseline. [PR #2274](https://github.com/antflydb/antfly/pull/2274) tracks
+the follow-up. See the [qualification record](../docs/plans/encryption-follow-up.md)
+for the revision, build and environment behind each result. Local runs cover
+specific fixtures. Hosted recovery and deployed TLS require separate evidence.
+
+### Who can read maintenance jobs
+
+Repair and artifact reprocessing reports can include document keys, failure
+details and cursors from multiple shards. On an authenticated server, access
+to a single document does not grant access to the job. The
+[job handlers](pkg/antfly/src/api/http_server.zig) check the destination and
+its source grants. A reprocessing job checks the requested artifact. A repair
+job checks the table's artifact projections.
+
+Jobs retain the original table ID internally. Dropping a table and reusing
+its name does not transfer the job to the replacement. Authenticated status
+requests return HTTP 404 when the job has no recorded owner, the owner has
+changed or the required grants are missing. The server rechecks ownership
+after resolving live failure information and before returning the report.
+
+### Local verification
+
+On December 28, the stripped Debug CLI `160a45cb71dd` passed all 16
+[pgcrypto wire tests](e2e/antfly/test_pgcrypto.py), including LATIN9
+conversion. The [row-move tests](e2e/antfly/test_context_sources_auth.py)
+also passed on Raft and mounted storage. These runs predate the shared job
+status handler. See the [SQL reference](../docs/reference/sql-cryptography.md)
+for the supported PostgreSQL functions and encodings.
+
+### Implemented behavior and known limits
+
+| Area | What the branch enforces | Limit of the evidence |
+| --- | --- | --- |
+| Storage | [Architecture tests](../scripts/ci/test_zig_scratch_policy.py) check mounted index inheritance, scratch adapters and authenticated spools. The [Raft apply store](pkg/antfly/src/data/storage/shard_state_store.zig) accepts negotiated snapshot barriers in mixed batches while keeping ordinary batch requirements bounded. | The barrier fix in `e9f060c9c5` does not establish why the replacement drill reported an unknown SQL commit outcome. A passing graph restart exercises a different path. |
+| Authorization | [Source grant tests](e2e/antfly/test_context_sources_auth.py) require unfiltered access to each ranked corpus before exposing a ranked descendant. A visible hit cannot prove membership of the whole corpus. | A row-filtered reader can be denied a derived artifact even when all returned hits are visible. Serving more cases requires evidence for every contributing input, including generated ranking indexes and intermediate graph nodes. Preserve denial when evidence is incomplete. |
+| Key retirement | The [fleet verifier](../scripts/verify_key_retirement_evidence.py) reconciles independently pinned scopes. Rolling checkpoints and final manifests include the same voter key index. QuePaxa snapshot keys and pinned Raft snapshot scopes survive WAL rewrap. | A local voter drill establishes recovery for the listed disks. The operator must also account for detached disks, backup versions, snapshots and standby archives. |
+| Durable proofs | The [proof registry](pkg/antfly/src/metadata/store_root_attestation.zig) binds store-root families to activation policies. [CI](../scripts/ci/proof_domains.json) pins signing domains. Released classical verification is separate from permission to sign new records. | This review identified no specific new durable writer that signs only with Ed25519. A direct signature reference alone cannot distinguish a new writer from historical verification. |
+| Transport | The [transport verifier](../scripts/recovery/transport.py) checks per-hop policy, session evidence and issuer transitions against an approved route inventory. | Offline validation cannot discover omitted hops or establish what a deployed client negotiated. |
+
+### Regression scenarios
+
+These are reproducible checks for the branch. Record the build, backend,
+fixture and outcome for each. Where a test already exists, rerun it or
+extend its assertions before adding another fixture.
+
+1. **Reproduce Raft replacement.** Run
+   `test_raft_encrypted_frozen_checkpoint_installs_on_replacement` in the
+   [cluster suite](e2e/antfly/test_backup_restore.py) on the merged CLI.
+   If COMMIT returns an unknown outcome, resolve the original transaction
+   ID against a durable receipt without replaying the write. Require the
+   new voter to install the checkpoint and serve the expected rows after
+   cold reopen. Record any unresolved receipt separately from install errors.
+2. **Check retained files and staging.** Exercise a rebuild with the prior
+   generation retained for text, vector and graph indexes. Compare the
+   stopped file inventory with the [index verifiers](../scripts/recovery/encrypted_indexes.py).
+   Interrupt native restore before publication and reopen the destination.
+   Check that incomplete output stays unpublished, account for every
+   staging file and scan for known plaintext markers. Include a released
+   plaintext source. Intermediate encrypted PR formats are excluded.
+3. **Test derivative revocation.** Extend
+   `test_generated_graph_and_ranked_index_recheck_source_grants` with a
+   generated ranking input and a traversal through a separately protected
+   intermediate node. Revoke each source independently while the destination
+   stays readable. Check the artifact, alias search, highlights and dependency
+   report before and after standby promotion. Public destination fields
+   must remain readable. Keep the existing top-k denial regression.
+4. **Test a complete retirement decision.** Combine a voter handoff with a
+   frozen copy, a selected snapshot, a retained backup and a standby pair in
+   one version 9 plan. Omit one audited copy at a time, change a snapshot
+   pin and remove the last voter's required transfer key before the first
+   restart. Each case must block clearance. Restore the evidence and verify
+   the final voter key index against the original rolling checkpoint.
+5. **Check proof issuance and recovery separately.** Trace each signing
+   entry point to its activation policy. For new protected records, test
+   rejection without the enrolled ML-DSA-87 signature. For released records,
+   restore original signed entries with their original enrollment, rotate
+   the live signer and verify both historical reads and successor writes.
+   Reject a substituted enrollment. The [release vectors](pkg/antfly/src/metadata/testdata/v0.3.12/README.md)
+   exercise individual signatures, not a complete archive restore.
+6. **Check both sides of a TLS proxy.** Use a local cluster and a terminating
+   proxy. Record separate client-to-proxy and proxy-to-server sessions.
+   Require rejection of classical-only key exchange on each PQ-required hop.
+   Test rejection of ML-KEM-768 or a classical certificate only where the
+   selected policy excludes it. Remove one leg from the evidence and require
+   the [route checks](../scripts/test_transport.py) to reject the report.
+
+### Deployment evidence
+
+Colony supplies the approved hosted route and retained-copy inventories.
+For GCP, capture the actual client, proxy, peer, GCS and Cloud KMS connections
+and restore a retained backup with the recovery identity. Verify cold reads
+with successor keys before approving retirement. Keep AWS S3, EBS and KMS
+verification tooling in this PR. AWS deployment in Colony is deferred.
+A local or kind run cannot establish provider identity, cloud inventory
+completeness or hosted recovery.
+
 ## Format and release policy
 
 New protected storage and portable backups use AES-256-GCM. An explicit
@@ -44,19 +143,16 @@ root incarnation. A split checks that a majority on each side can load
 its enrolled signing keys before finalizing the source. Regenerate
 classical-only development receipts before attempting a cutover.
 
-The target for new durable proofs is a mandatory ML-DSA-87 signature,
-including the post-quantum component of every hybrid proof. Classical-only
-issuance must be removed before claiming that guarantee across all proof
-families. Where asymmetric key wrapping is needed, target ML-KEM-1024.
-Local symmetric key wrapping and provider-managed KMS operations have
-separate policies.
+New durable proof formats require an ML-DSA-87 signature, including
+the post-quantum component of every hybrid proof. Encrypted native
+primary backup manifests also require SLH-DSA-SHA2-256s. Retain the
+original enrollment for historical proof verification. Where asymmetric
+key wrapping is needed, use ML-KEM-1024. Local symmetric key wrapping
+and provider-managed KMS operations have separate policies.
 
 The [native client default](lib/httpx/src/tls/client_compat.zig),
 `hybrid_on_tls`, requires TLS 1.3 and a hybrid group on TLS connections.
-It accepts X25519MLKEM768 or SecP384r1MLKEM1024. Azure Blob Storage,
-Microsoft Entra ID and S3-compatible stores outside Amazon default to
-`prefer_hybrid`, which also accepts classical TLS 1.3 groups, because many of
-them offer no hybrid one. Explicit HTTP endpoints
+It accepts X25519MLKEM768 or SecP384r1MLKEM1024. Explicit HTTP endpoints
 can still use plaintext. Use HTTPS and `require_hybrid` to require TLS,
 or `require_mlkem1024_mldsa87` for the strict group and certificate profile.
 Qualify each proxy leg, SDK and provider connection independently.
@@ -3294,13 +3390,13 @@ The stripped Debug CLI `8e15385819ce` passed all five cases locally with
 OpenSSL 3.5.9. Both coordinators completed the dual-signature drill. The
 metadata case reconciled both retained generations with local recovery
 receipts and confirmed that only the original generation still depended
-on the retiring key. The native lifecycle cases covered unsigned recovery
-and signed recovery with a cold worker. Provider checks used local fixtures.
+on the retiring key. That earlier package predates mandatory signing for
+encrypted native primary backups. Provider checks used local fixtures.
 
 Run these checks from `zig/` with the packaged CLI, OpenSSL 3.5 or later
 and its matching shared library. Set `ANTFLY_PQ_OPENSSL` to the executable
 and `ANTFLY_PQ_OPENSSL_LIBRARY` to the absolute libcrypto path. Require
-all five cases to pass without skips.
+all seven cases to pass without skips.
 
 ```sh
 ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly --extra lake \
@@ -3436,9 +3532,10 @@ pre-compromise inventory. Keep archives with no surviving evidence
 outside the automatic recovery path. Test that a forged historical
 manifest cannot become trusted by being signed under a successor key.
 
-The repository implementation can enforce a locally supplied manifest
-policy on ref publication, snapshot resolution and incremental-base
-reuse. The detached v1 signature set contains one ML-DSA-87 signature
+An encrypted native primary publisher requires a locally supplied
+manifest policy before it captures a shard. Recovery checks an independently
+enrolled policy before admitting the job. Ordinary repository readers
+retain the policy specified for their artifact family. The detached v1 signature set contains one ML-DSA-87 signature
 and one SLH-DSA-SHA2-256s signature. Both sign the same fixed statement
 with the context `antfly-backup-manifest-v1`. The ML-DSA verifier shares
 key and signature decoding with store-root proofs. It takes the key from
@@ -3467,19 +3564,17 @@ This host configuration is supplied independently of the repository.
 It selects the verifier policy and a separate endpoint and bearer
 credential file for each signer.
 
-Set `ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING=1` in the trusted
-launch policy on every metadata and data backup coordinator. Keep this
-setting separate from the signer configuration. If the signer configuration
-is omitted at startup, the server can still serve other requests, but a
-native backup returns `503` before collecting shard data or publishing
-a ref. Use the same launch policy when replacing a coordinator.
+Provision both signer endpoints on every metadata and data coordinator
+that can publish an encrypted native primary backup. If the configuration
+is absent, the server continues serving other requests. A native primary
+backup returns `503` before collecting shard data or publishing a ref.
+There is no switch to publish this format without signatures.
 
 To fence a restored signer configuration during rotation, set
 `ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY` to the absolute path to
 the [version 2 publication policy](#canonical-encrypted-formats) on each
 coordinator. Provision this file
-independently of the signer configuration. The setting requires signing
-and binds fresh native backups to the exact repository ID, policy
+independently of the signer configuration. The setting binds fresh native backups to the exact repository ID, policy
 generation and both verifier fingerprints. A coordinator with a stale
 configuration serves ordinary reads and rejects a new backup before
 contacting shard owners or either signer. During rotation, qualify the
@@ -3527,23 +3622,23 @@ For hosted recovery, set
 `ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY` and
 `ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY` to absolute paths on
 each process eligible to admit or resume native restore work. Enrollment
-checks the verifier and keys at startup. Once metadata activates
-decoder 354, signed restore jobs persist the exact recovery policy
-generation and both key fingerprints with the manifest digest. The
-worker pauses while the matching policy is unavailable and can resume
-from its retained manifest after the mutable repository ref is removed.
-Keep the matching policy available until its admitted jobs finish.
-Starting with decoder 356, the first new signed restore admission
-records a group-wide signature requirement in the same Raft transaction.
-Fresh native restore jobs require manifest verification after that commit,
-including after the verifier configuration is removed. Raft snapshots carry
-the requirement, and voters that have recorded it reject snapshots that omit
-it. Previously admitted restores continue under their original policy.
-After upgrading a group that already used signed restores, admit a signed
-restore on the new decoder before relying on the durable requirement. A
-new recovery cluster seeded from metadata that predates that admission
-cannot infer the later policy. Provision its trusted active verifier policy
-independently before allowing restore traffic.
+checks the verifier and keys at startup. A fresh admission requires this
+policy even on a new cluster with no previous restores. Without it the
+coordinator returns `503` before acquiring a repository lease.
+
+Upgrade metadata voters to decoder 356 or newer. The first admission
+persists the group signature requirement in the same Raft transaction
+as the job. Each job records the manifest digest, repository ID, policy
+generation and fingerprints of both verifier keys. Standby replay and
+snapshot recovery require that binding. Progress cannot create a job
+or reverse completion. An idempotent retry can still observe its durable
+result after the mutable repository ref is gone.
+
+Keep the matching verifier policy until all jobs admitted under it finish.
+A worker pauses if its pinned policy is unavailable. During rotation,
+provision the successor as active and keep the predecessor in the retained
+policy list for those jobs. A newly seeded recovery cluster also requires
+an independently supplied active verifier.
 
 The macOS arm64 package with SHA-256 prefix `b68bd3438052` passed both
 the hosted metadata restart and signed cold-worker drills. After the
@@ -4546,9 +4641,8 @@ minimum. Seed import checks that the declared policies match the records.
 The signed native manifest requirement adds a fifth policy bit.
 Effects carrying this requirement use `AFR0` through `AFR9` and `AFRa`
 through `AFRf`. Checkpoints use `AFMCHK17` through `AFMCHK32`. Upgrade
-standby readers before activating it. Standby replay preserves progress
-for previously admitted unsigned jobs and enforces the new requirement
-on fresh jobs. Native restore records must match the admitted voter
+standby readers before activating it. Standby replay requires a pinned
+manifest policy from the first encrypted native restore admission. Native restore records must match the admitted voter
 enrollment and archive binding during snapshot recovery, seed import
 and replay. Historical snapshots retain verifier and plan digests.
 Recovery can cross-check those references but cannot verify discarded
@@ -4653,8 +4747,9 @@ activation and lets the owner publish the recovered generation.
 
 For logical replication, upgrade all metadata voters and the data owners that
 can sign subscription bootstrap proofs and transaction receipts. Enroll
-each eligible physical root’s Ed25519 key before enrolling its ML-DSA-87
-verifier.
+each new physical root’s Ed25519 and ML-DSA-87 verifiers together in
+one administrator-authorized request. A physical root already enrolled
+by a released version can add its first ML-DSA-87 verifier once.
 Every coordinator requires hybrid proofs for subscription bootstrap and
 routed snapshot pages. Enroll replacement roots before routing work to
 them. Keep the verifier enrollments referenced by retained metadata and
@@ -4793,7 +4888,9 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus managed-encrypted-checkpoints --binary zig/zig-out/bin/antfly
 ```
 
-This scope mounts disposable encrypted APFS or LUKS2 images. Each case
+Both checkpoint scopes run each workload with the Raft and QuePaxa
+catalogs over the same managed Raft data voters. The encrypted scope
+mounts disposable encrypted APFS or LUKS2 images. Each case
 checks that the cluster root, data voters and primary and snapshot keyrings
 reside on the mounted device. Missing volume evidence or a skipped test
 fails qualification. The report records the exact cases and executable
@@ -5039,7 +5136,7 @@ The committed enrollment includes the suite in its policy digest, which
 binds the authorized file and replica checkpoint identities. Each data
 owner creates and opens the Lite primary with the enrolled suite.
 Checkpoint recovery writes the recipient's primary with the same suite
-and fresh keys. Metadata requires decoder protocol 321 for the reservation.
+and fresh keys. Metadata requires decoder protocol 337 for the reservation.
 
 The packaged document test rejected enrollment with a protocol-286 metadata
 voter and succeeded after that voter upgraded. The relational test recovered
@@ -6619,7 +6716,8 @@ so that identical rendered bytes cannot carry forward a stronger grant.
 The verifier rejects repeated keys, changed limits and historical ordered
 manifests that lack this evidence. Truncated results still require
 unfiltered source access. This rule applies to ordered primary fields.
-Full-text and vector rankings still need corpus-wide authorization.
+Ranked descendants require unfiltered access to every contributing corpus.
+The visible top-k rows alone cannot establish that access.
 
 Stripped Debug CLI `d5628810e226` passed ten local cases. A two-row
 ordered filter propagated grants to its descendant across restart in a
@@ -7301,7 +7399,7 @@ Embedded context-asset publications bind the exact stored bytes to their
 lineage manifest with a SHA-256 digest in the same commit. The storage
 owner can read the payload and its verified manifest from one snapshot.
 Replicated context-asset publications write the same binding after their
-data Raft group activates batch protocol 105. The activation checks every
+data Raft group activates batch protocol 106. The activation checks every
 applying member. The publication entry carries the selected semantics, so
 older log entries replay with their original manifest format. The
 standby mutation format also carries the selection. Upgrade standby
@@ -7368,9 +7466,9 @@ audiences, legacy manifests without row commitments, unqualified query
 membership, or conflicting versions of a source row.
 Manifest format 4 can retain a complete set of inherited rows and bind it
 to the published output. Public reports omit those row keys and digests.
-Format 4 intents require data Raft protocol 120. Standby formats 54 and 55
+Format 4 intents require data Raft protocol 121. Standby formats 54 and 55
 carry committed effects and intent batches, respectively. The replicated
-producer uses the row evidence only after the owner activates protocol 120
+producer uses inherited rows only after the owner activates protocol 121
 and its attached standby readers support format 55. Older source owners
 can still supply the table audience. Changes to inherited row images change
 the downstream execution fingerprint even when the upstream artifact bytes
@@ -7405,11 +7503,11 @@ from an earlier archive cannot satisfy the current archive’s requirements.
 
 After artifact, audience and primary row import, managed restore processes
 eligible records in bounded pages to rebuild lineage. This requires data
-Raft protocol 121 and standby journal reader 57.
+Raft protocol 122 and standby journal reader 57.
 The ordered journal retains the Raft receipt for both the audience and
 lineage pages.
 The verified cohort plan rebinds eligible stored source declarations by
-table identity. Metadata protocol 322 permits a verified portable cohort
+table identity. Metadata protocol 338 permits a verified portable cohort
 restore to bind a single selected table with eligible lineage.
 Each restored manifest needs an injective common-cut mapping, matching
 producer declarations, the exact archived output, and recorded destination
@@ -7418,7 +7516,7 @@ fresh execution to establish subscriptions and freshness. For an exhaustive
 live filter query, the owner also checks the archived member count and
 membership digest, then matches the archived predicate identity against
 the restored dependent row and derives the destination predicate identity.
-The query lineage page requires data Raft protocol 122 and standby journal
+The query lineage page requires data Raft protocol 123 and standby journal
 reader 59. Unmapped records and independent restores retain the existing
 audience checks. The sealed-cohort owner test restored both members
 of a bound query and replayed each ordered journal page twice on a
@@ -7441,7 +7539,7 @@ Query completeness, ranking and graph membership have separate
 authorization requirements.
 
 Replicated source-row capture requires durable data Raft protocol
-113 on the publication owner and standby journal reader 53 on its
+120 on the publication owner and standby journal reader 53 on its
 attached slots. A publication intent binds the row digest to the
 rendered execution identity and the output digest. The accepted
 publication consumes that intent in the same transaction as the
@@ -7481,31 +7579,33 @@ counts require an unrestricted source audience until search can authorize
 the lineage of individual candidates before scoring. Selected physical
 index incarnations are checked by the executor where they are recorded.
 
-Embedded publications and replicated publications after data Raft
-protocol 106 retain one historical audience entry per context artifact
-and source table. The owner writes the entry with the accepted output
+Embedded publications and replicated publications at data Raft
+protocol 107 or later retain one historical audience entry per context
+artifact and source table. The owner writes the entry with the accepted output
 and its lineage. The entries include sources that returned no rows and
 survive manifest pruning. A range split carries the source audience to
 each child because an index can retain effects of earlier publications.
 Older Raft entries replay without adding audience entries. Upgrade
-standby readers before enabling protocol 106 on writers.
+standby readers before enabling protocol 107 on writers.
 
 A certified online merge copy also carries the donor's recorded audience
 at the pinned snapshot. This private AFB2 stream stays within the same
-table and requires reader version 11 when it contains audience records.
+table and requires reader version 13 when it contains audience records.
 The receiver adds those memberships through ordered merge pages after
-its data Raft group activates protocol 107. Standby readers need mutation
+its data Raft group activates protocol 108. Standby readers need mutation
 format 30 to replay those pages. The receiving shard retains imported
 memberships conservatively if the merge rolls back. New merge admissions
 and pages carrying audience records from the retained tail require data
-Raft protocol 108 and standby mutation format 31. The donor records new
+Raft protocol 109 and standby mutation format 31. The donor records new
 memberships in the same transaction as publication. Repeated publications
 with the same artifact and source table require no additional audience
 record. Upgrades preserve the negotiated format of merges already in
 progress.
+
 Ordinary AFB2 backups that contain recorded audiences require reader
-version 11. Restore preserves each recorded source under the archive
-manifest's SHA-256 digest. Staged cluster restore copies those
+version 14. Cohorts with those records and row policies require reader
+16. Restore preserves each recorded source under the archive manifest's
+SHA-256 digest. Staged cluster restore copies those
 memberships into the destination in bounded pages before importing
 primary rows. A native snapshot with unscoped memberships uses the
 verified source artifact digest. Re-export preserves an earlier archive
@@ -7525,7 +7625,7 @@ for each distinct name on the page and commits missing-access markers
 with the page cursor before row replay. Recorded memberships still use
 the normal archive and destination identity checks. The unresolved
 entry survives later publications. Coordinate metadata
-protocol 333, data Raft protocol 111 and standby mutation format 35
+protocol 333, data Raft protocol 112 and standby mutation format 35
 before starting these restores. Rebuilding and qualifying derived data
 from older archives remains open when both catalogs, retained dependency
 records and archived lineage omit a producer, or when evidence for an
@@ -7662,7 +7762,7 @@ version 2 manifest bound to the output and writes the corresponding
 audience entries in the same transaction. It verifies the entries before
 serving that manifest and withholds it if restore left an unresolved
 identity. Distributed writers negotiate this format through data Raft
-protocol 112 and the standby reader check described below.
+protocol 113 and the standby reader check described below.
 The storage owner exposes a private read for that capture. It returns
 the generated values and source identities from one read transaction.
 The response marks the capture incomplete when publication evidence
@@ -7678,7 +7778,7 @@ the pending intent whenever it carries an inherited audience. If a
 capture cannot prove its audience, the publication records an unresolved
 identity. Older readers keep their existing fingerprint and manifest
 format until the new capture is enabled.
-Inherited-audience intents require data Raft protocol 112. Standby
+Inherited-audience intents require data Raft protocol 113. Standby
 mutation format 36 identifies the intent command. The primary journals
 the selected effects of a Raft plan carrying an inherited audience as
 standby format 37, in the transaction that commits the plan and its Raft
@@ -7687,7 +7787,7 @@ receipt, then advances its replay cursor in the same transaction.
 Formats 38 and 39 identify a successful publication or upload
 finalization that consumed an inherited intent. A standby receiving
 one of these records requires the matching intent and publication
-inputs before advancing its replay cursor. Data Raft protocol 113 and
+inputs before advancing its replay cursor. Data Raft protocol 114 and
 standby format 40 support journaled uploads. The begin record binds
 that choice into the manifest root, and recovery retains the choice
 when it submits finalization or abandonment. A standby refuses a
@@ -7737,14 +7837,14 @@ Format 46 records an abort before the source seals its upload. It binds
 the upload incarnation to the external decision owner and decision
 version. The standby resolves the transaction, removes the unclaimed
 upload, and advances the Raft receipt and replay cursor in one batch,
-including when its seed predates BEGIN. Data Raft protocol 114 carries
+including when its seed predates BEGIN. Data Raft protocol 115 carries
 this scoped abort command. Metadata protocol 334 binds the journal
 choice into the prepared transaction manifest so coordinator recovery
 uses the same policy. Format 47 records an authority prepare vote with
 its routed namespace and exact transaction identity. A separately routed
 standby can recreate the authority’s BEGIN from the journal. A co-located
 authority checks the upload and binding from the source seal. The vote
-and replay cursor commit together. Data Raft protocol 115 carries the
+and replay cursor commit together. Data Raft protocol 116 carries the
 prepare command. Format 48 binds commit activation to a digest of the
 prepared authority vote and, for a co-located source, to its seal. On
 replay the standby checks these bindings before installing the read
@@ -7753,17 +7853,17 @@ for separately routed authorities. Commit retains the accepted vote
 for source verification and releases the read barrier in the writer
 that advances the standby cursor. An abort before the vote can recreate
 the terminal fence on a standby seeded before BEGIN. Data Raft protocol
-116 carries the scoped authority resolution command. Format 50 binds
+117 carries the scoped authority resolution command. Format 50 binds
 receipt release to the retained authority vote or the exact source
 upload. The standby can collect that transaction metadata after the
-coordinator acknowledges it. Data Raft protocol 117 carries the release
-command. Journal format 51 and Data Raft protocol 118 bind the graph
+coordinator acknowledges it. Data Raft protocol 118 carries the release
+command. Journal format 51 and Data Raft protocol 119 bind the graph
 format into the upload manifest when it is created. Recovery can
 identify a staged graph from the manifest before replaying its
 coordinator. With `ANTFLY_ARTIFACT_UPLOAD_JOURNAL=1`, a fresh graph upload
 checks the source and bound authority groups before it chooses this format.
-The source requires Data Raft protocol 118 and standby reader 51. A separate
-authority requires Data Raft protocol 117 and standby reader 50. A shared
+The source requires Data Raft protocol 119 and standby reader 51. A separate
+authority requires Data Raft protocol 118 and standby reader 50. A shared
 group uses the source requirement. The metadata leader must report durable
 protocol 334 or later for the metadata group and incarnation in the route.
 The ordered writes enforce their protocol floors again. An older decoder
@@ -7797,11 +7897,11 @@ storage regression exercises recovery after a failed delivery and
 repeat delivery of the same record.
 [Graph standby tests](pkg/antfly/src/storage/hot_standby/graph_endpoint_cleanup_test.zig)
 
-Once data Raft protocol 112 is durable on the publication owner, the
+Once data Raft protocol 113 is durable on the publication owner, the
 resolver selects the qualified input reader once per resolution. It
 uses that reader for every generated input in the resolution. An
 unavailable capability check or qualified read fails the attempt. The
-write path can negotiate protocol 112 from protocol 106 when every Data
+write path can negotiate protocol 113 from protocol 107 when every Data
 Raft member and attached standby supports it. Inherited-audience
 intents still check standby support at proposal time.
 The packaged cluster test verifies that a second producer records the
@@ -8648,6 +8748,16 @@ release. A bare column name in a join requires grants for every matching
 protected input before SQL resolves ambiguity. Qualify the column to
 select a specific input. Protected joins exclude held cursors and
 arbitrary expressions.
+
+For a direct equality join such as `n.id = r._id`, an explicit public
+text predicate `n.id = $1` can also limit a managed scan of `r` to one
+key. The planner uses the current statement's input. It keeps the join
+condition and checks the decrypt grants for each alias even when the
+lookup finds no row. A left join can pass a key from the left input to
+the right one. A right join reverses that direction. Full joins, private
+or computed operands, row-filtered scans and security barriers do not
+use this optimization. The SQL engine still evaluates the full predicate.
+
 Direct reads and joins support ordering by output position, output alias
 or a direct column. Sorting on a protected
 column requires its decrypt grant even if the result omits it. An output
@@ -9184,6 +9294,15 @@ before and after grant changes.
 The [pgwire interoperability test](e2e/antfly/test_pgcrypto.py) also
 passed with that binary, including signed SHA-crypt round counts,
 numeric option whitespace and rejection of integrity downgrades.
+
+Managed expressions support the PostgreSQL binary functions
+`sha224(bytea)`, `sha256(bytea)`, `sha384(bytea)` and `sha512(bytea)`.
+They return raw digest bytes. `get_byte(data, position)` reads a byte as
+an integer from 0 to 255. `set_byte(data, position, value)` returns a new
+`bytea` with the low eight bits of the integer at that position. Both
+use zero-based positions, propagate SQL NULL and report SQLSTATE
+`2202E` for an invalid position. Reading any private operand, including
+the position or replacement value, requires the corresponding grant.
 
 Managed expressions also support `length`, `octet_length` and `bit_length`.
 For text, `length` counts characters. For `bytea` it counts raw bytes,
@@ -11125,6 +11244,13 @@ and native library before enabling the pin.
 
 PostgreSQL exposes value-level encryption through functions such as `pgp_sym_encrypt(text, password)`, which returns `bytea`, and `pgp_sym_decrypt(bytea, password)`, which returns text. The caller supplies the passphrase and chooses when to decrypt. Both the passphrase and plaintext reach the server. PostgreSQL also documents filesystem and block-device encryption for data partitions. [PostgreSQL pgcrypto](https://www.postgresql.org/docs/current/pgcrypto.html) · [PostgreSQL encryption options](https://www.postgresql.org/docs/current/encryption-options.html)
 
+The binder distinguishes core binary functions from extension functions.
+For example, `pg_catalog.get_byte` is valid. Use `armor(data)`,
+`armor(data, headers, values)`, `dearmor(text)` and `pgp_key_id(data)`
+without the `pg_catalog` prefix. The [wire tests](e2e/antfly/test_pgcrypto.py)
+compare overload selection, SQLSTATEs and binary results with PostgreSQL.
+These functions operate on SQL arguments and do not expose storage keys.
+
 Antfly decrypts full AES-CFB blocks in groups using the platform AES
 implementation. A macOS arm64 optimized codec benchmark decrypted and
 checked 96 values of 256 KiB in 33.3 ms median, down from 46.3 ms. For
@@ -11753,7 +11879,7 @@ does not cover metadata logs or support Raft return bindings.
 Use the primary, data, snapshot keyring and snapshot scope settings for
 checkpoint transfer. Local wrapping keys may
 differ between voters. All voters must share the transfer scope and have
-access to the corresponding transfer keys. Protocol 120 requires all
+access to the corresponding transfer keys. Protocol 125 requires all
 applying peers to advertise support before activation. Retain historical
 transfer keys while checkpoints depend on them. The primary keyring
 alone protects local directories and does not enable checkpoint transfer.
@@ -11768,7 +11894,7 @@ restores the historical verifier set for each side of the promotion using
 the approved checkpoint digest, even when the classical root is unchanged.
 
 The leader can compact the log for a stable multi-voter group once
-its local projection has applied protocol 124 and each voter advertises
+its local projection has applied protocol 125 and each voter advertises
 support for chunked transfer. Enroll each physical store root with
 `internal store-root proof` and submit its output once with
 `internal store-root enroll --file`. The proof command prepares a private
@@ -11817,7 +11943,7 @@ into fresh keyed Raft document and relational tables on encrypted APFS.
 Both cases passed cold reads after remounting the volume.
 
 A leader can compact a multi-voter log after its local projection has
-applied protocol 124 and all members of the stable voter set advertise
+applied protocol 125 and all members of the stable voter set advertise
 chunked transfer support. A term or configuration change invalidates
 that approval. A lagging voter may have missed the activation entry.
 The transfer binds the two enrolled roots, membership, table namespace
@@ -12736,7 +12862,7 @@ applied index after committing the snapshot protocol barrier. An unavailable
 decoder returns HTTP 426. The snapshot package carries an encrypted
 application image and its encrypted witness. The consensus proof binds the
 package to the sealed history, and the recipient's transfer key verifies
-the image and witness independently of that proof. Protocol 119 enables a
+the image and witness independently of that proof. Protocol 124 enables a
 protected donor to stream the pinned primary and frozen history under fresh
 data keys wrapped by the shared transfer authority. Each envelope is scoped
 to its group, applied index, and checkpoint role. The donor reads its
@@ -14113,9 +14239,9 @@ commit to the generation proof across voter changes. Metadata checks the
 published job and current range before reserving a replacement. Ordinary
 routed plans omit the optional fields and retain their existing digest.
 Generation replacement requires catalog decoder 389 and a retained
-majority advertising data capability 123 before the first seal. Capability
-123 requires protected snapshot transfer and does not change the stored
-batch version.
+majority advertising data capability 126 before the first seal. This
+capability requires protected snapshot transfer and does not change the
+stored batch version.
 
 The [pgwire replacement test](e2e/antfly/test_backup_restore.py)
 `test_quepaxa_encrypted_frozen_replacement` exercises a full-history donor
@@ -14162,7 +14288,7 @@ step at the same log position. This lets a voter export the archived
 rows through a read-only open even if another voter handled the original
 capture. Read-only export still rejects unflushed mutations. A protected
 compaction checks the durable protocol floor before pinning its checkpoint.
-If the floor is below 119, it requires every predecessor to advertise
+If the floor is below 124, it requires every predecessor to advertise
 support and commits the barrier before proceeding.
 
 The first test opens two serializable transactions before the import.
@@ -17966,7 +18092,10 @@ envelopes for live voters and retained directories across local scopes,
 including directory bindings present only in artifact inventories.
 A matching envelope blocks clearance even if the destination path differs.
 
-### Remaining Antfly work
+### Engine qualification results and limitations
+
+See the [encryption review](#encryption-review-and-qualification) for specific
+follow-up checks. The results below apply to the builds named in each run.
 
 The combined Raft and QuePaxa branch has packaged evidence for encrypted
 portable recovery in both directions and a cold reopen of all five QuePaxa
@@ -17975,9 +18104,9 @@ replacement voters, an online split, and a data-key replacement using a
 native backup. The stripped ReleaseFast package `8f292bb2cca3` passed
 encrypted relational split and merge, indexed document and relational
 cold reopen, restore after voter failure, data-key replacement for both
-table types, and cold reopen after an index change. The remaining engine
-qualification covers the full set of secondary indexes, derived artifacts,
-checkpoint staging, and membership changes on the combined build. Use
+table types, and cold reopen after an index change. Those runs did not exercise every index
+implementation, retained generation or interruption point during staging
+and membership changes. Use
 portable restore to move tables between the two consensus backends. The
 same ReleaseFast package passed six document and relational recovery cases
 covering encrypted archives in both consensus directions and migration
@@ -18138,8 +18267,10 @@ deadline without changing the snapshot fence, pin or checkpoint revision.
 The [cohort driver test](pkg/antfly/src/api/backup_cohort_driver.zig)
 also checks that an unrelated repository error still stops preparation.
 
-Antfly also owns general SQL over protected values and verification of
-inherited authorization across the remaining query and derivative paths.
+Managed SQL already supports protected joins and mixed-storage reads.
+The exact-ID write tests do not establish arbitrary protected expressions
+or multi-row transactional writes. The [authorization checks](#regression-scenarios)
+describe how to test derived reads independently.
 Engine acceptance also requires release-build measurements for large backups and
 indexes, released SDK and filesystem qualification, and rolling compatibility
 tests. The stripped ReleaseFast package `8f292bb2cca3` passed the
@@ -18148,12 +18279,13 @@ QuePaxa restores across engine-encrypted and volume-only clusters. Each
 restore verified all 2,304 replica reads after cold restart. Repeat
 qualification in other deployment environments remains open.
 [Clustered backup benchmark](BACKUPS.md#clustered-portable-archive-benchmark)
-Antfly owns the remaining Ed25519 proof migrations and must verify that
-retained archives still recover under their enrolled historical verification
-policy.
+
+A proof migration finding should identify the writer, record type and
+activation policy that permits a new classical-only signature. Historical
+verification requires separate evidence from retained archives.
 
 The [proof domain fixture](../scripts/ci/proof_domains.json) pins the
-65 ML-DSA-87 contexts and both domain strings for each of the 18 store-root
+70 ML-DSA-87 contexts and both domain strings for each of the 18 store-root
 families. CI checks these independently of signing and verification round
 trips. The [v0.3.12 vectors](pkg/antfly/src/metadata/testdata/v0.3.12/README.md)
 capture initial-child and initial-FK signatures and store-root enrollments
@@ -18167,8 +18299,10 @@ for both roots and rejects swapped keys. A second test replays the FK
 enrollment and ACK with a cold reopen between batches. It verifies the
 historical signature and checks that a missing cancellation leaves both
 retirement indexes empty. These tests use v0.3.12 encoders with released
-test inputs and current catalogs. Historical archive qualification still
-needs a retained log and its original catalog and activation policy.
+test inputs and current catalogs. A separate fixture includes the released
+pending and completed cancellation snapshots, the committed acknowledgment
+and a cold reopen. Production archive qualification still needs a retained
+log and its original catalog and activation policy.
 
 Hosted initial-child receipts and managed-table rotation cutover,
 selection and cancellation use one [owner signer](pkg/antfly/src/metadata/owner_root_attestation.zig).
@@ -19141,7 +19275,7 @@ verification. It does not rotate the WAL key. Signed SQL group reports
 and ordinary Raft inventory updates share one publication cursor. A
 directly consecutive signed update for a separate group can preserve the
 previous inventory base. QuePaxa can use complete WAL history before
-protocol 123 enables protected native snapshots. A mandatory snapshot
+protocol 124 enables protected native snapshots. A mandatory snapshot
 still requires an available protected image. This drill keeps metadata
 membership and software versions fixed.
 
@@ -20433,9 +20567,9 @@ finalization acknowledgments, cancellation, and destination apply results.
 Protocols 83–86 add OCR recovery, visual descriptions, caption selection
 and content-aware OCR. Protocols 87–102 cover five-voter merges,
 graph and history operations, and grouped source cuts. Protocol 103 carries
-ordered seed effects and 104 preserves literal OCR. Context and artifact
-gates begin at protocol 105. Draft encryption
-protocols are unsupported as migration sources.
+ordered seed effects. Protocol 104 preserves literal OCR, and 105 supports
+multiple comparison sources. Context and artifact gates begin at protocol
+106. Draft encryption protocols are unsupported as migration sources.
 
 1. **Deployment baseline.** Verify volume and bucket policies on a fresh installation and a replacement node. Restore a retained backup using the recovery identity after key rotation.
 2. **Portable backups.** Copy an encrypted backup outside its original storage account. Restore it with the authorized recovery key. Repeat with a missing key, a wrong key, modified chunks and a truncated archive. Each failure must leave the target unpublished.

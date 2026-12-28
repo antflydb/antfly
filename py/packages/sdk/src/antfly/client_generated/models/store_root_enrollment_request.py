@@ -8,7 +8,7 @@ from attrs import define as _attrs_define
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
-    from ..models.store_root_enrollment_identity import StoreRootEnrollmentIdentity
+    from ..models.store_root_enrollment_request_identity import StoreRootEnrollmentRequestIdentity
     from ..models.store_root_mldsa_87_binding import StoreRootMldsa87Binding
 
 
@@ -19,14 +19,14 @@ T = TypeVar("T", bound="StoreRootEnrollmentRequest")
 class StoreRootEnrollmentRequest:
     """
     Attributes:
-        identity (StoreRootEnrollmentIdentity):
+        identity (StoreRootEnrollmentRequestIdentity):
         signature (str): Ed25519 proof-of-possession signature in lowercase hex.
         mldsa87 (StoreRootMldsa87Binding):
         replaces_root (str | Unset): Decimal u128 incarnation of the former root to fence. The replacement proof binds
             this incarnation to the new root.
     """
 
-    identity: StoreRootEnrollmentIdentity
+    identity: StoreRootEnrollmentRequestIdentity
     signature: str
     mldsa87: StoreRootMldsa87Binding
     replaces_root: str | Unset = UNSET
@@ -37,6 +37,7 @@ class StoreRootEnrollmentRequest:
         signature = self.signature
 
         mldsa87 = self.mldsa87.to_dict()
+
         replaces_root = self.replaces_root
 
         field_dict: dict[str, Any] = {}
@@ -55,15 +56,16 @@ class StoreRootEnrollmentRequest:
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
-        from ..models.store_root_enrollment_identity import StoreRootEnrollmentIdentity
+        from ..models.store_root_enrollment_request_identity import StoreRootEnrollmentRequestIdentity
         from ..models.store_root_mldsa_87_binding import StoreRootMldsa87Binding
 
         d = dict(src_dict)
-        identity = StoreRootEnrollmentIdentity.from_dict(d.pop("identity"))
+        identity = StoreRootEnrollmentRequestIdentity.from_dict(d.pop("identity"))
 
         signature = d.pop("signature")
 
         mldsa87 = StoreRootMldsa87Binding.from_dict(d.pop("mldsa87"))
+
         replaces_root = d.pop("replaces_root", UNSET)
 
         store_root_enrollment_request = cls(

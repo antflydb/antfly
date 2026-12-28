@@ -300,8 +300,8 @@ pub const Primitives = struct {
     artifact_inputs_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
     row_evidence_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
     inherited_rows_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
-    begin_work_fn: ?*const fn (*anyopaque, Allocator, u64) anyerror![]u8 = null,
-    propose_work_fn: ?*const fn (*anyopaque, Allocator, u64, []const u8, []const u8, command_mod.Command) anyerror!void = null,
+    begin_work_fn: ?*const fn (*anyopaque, Allocator, u64, db_types.CancellationToken) anyerror![]u8 = null,
+    propose_work_fn: ?*const fn (*anyopaque, Allocator, u64, []const u8, []const u8, command_mod.Command, db_types.CancellationToken) anyerror!void = null,
     /// Every group of a table.
     groups_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8) anyerror![]const u64,
     /// The group owning `key` in `table_name`.
@@ -314,10 +314,8 @@ pub const Primitives = struct {
     query_table_fn: ?*const fn (*anyopaque, Allocator, u64, bool) anyerror!TableInfo = null,
     /// Parses a public QueryRequest body for routed execution.
     parse_query_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8, body: []const u8) anyerror!db_types.SearchRequest,
-    /// Runs a bound Cypher or SQL context request for the dependent table
-    /// `owner_table_id` as its sealed principal; returns the graph query or
-    /// `/sql` result JSON.
-    statement_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, owner_table_id: u64, request: []const u8) anyerror![]u8 = null,
+    /// Resolve only membership keys, at the authority that sealed the read.
+    statement_fn: ?*const fn (*anyopaque, Allocator, @import("context_statement_transport.zig").Request, db_types.CancellationToken) anyerror![]const []const u8 = null,
 };
 
 pub const max_scan_rows: u32 = 100_000;
@@ -327,6 +325,33 @@ const max_inbox_notices = command_mod.max_inbox_notices;
 pub const Host = struct {
     primitives: Primitives,
     cache: DeclarationCache = .{},
+
+    /// Own-table readers still need maintenance even with no inbound routes.
+    /// Deduplicate before testing density so catalog order, multiple readers
+    /// and overlapping source/target roles cannot introduce false positives.
+    const Participants = struct {
+        const Ids = std.AutoHashMapUnmanaged(u64, void);
+        first: u64 = 1,
+        last: u64 = 0,
+        sparse: Ids = .empty,
+
+        fn retain(alloc: Allocator, ids: *const Ids) !Participants {
+            if (ids.count() == 0) return .{};
+            var it = ids.keyIterator();
+            var first = it.next().?.*;
+            var last = first;
+            while (it.next()) |id| {
+                first = @min(first, id.*);
+                last = @max(last, id.*);
+            }
+            if (last - first == ids.count() - 1) return .{ .first = first, .last = last };
+            return .{ .sparse = try ids.clone(alloc) };
+        }
+
+        fn contains(self: *const Participants, id: u64) bool {
+            return (id >= self.first and id <= self.last) or self.sparse.contains(id);
+        }
+    };
 
     /// Every table's enrichment declarations, recomputed only when some
     /// table's identity or index definitions change (keyed by a digest of
@@ -338,7 +363,7 @@ pub const Host = struct {
         arena: ?std.heap.ArenaAllocator = null,
         inbound: ctx.InboundIndex = .{},
         any_context_sources: bool = false,
-        participants: std.AutoHashMapUnmanaged(u64, void) = .empty,
+        participants: Participants = .{},
         checked_at_ns: u64 = 0,
         generation: u64 = 0,
 
@@ -376,15 +401,18 @@ pub const Host = struct {
                 if (d.context_sources_json.len != 0) break true;
             } else false;
             const inbound = try ctx.InboundIndex.build(arena.allocator(), alloc, live, .copy);
-            var participants: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            // Keep hash table growth in scratch. Only a sparse set needs a
+            // long-lived map, allocated once at its final capacity.
+            var participant_ids: Participants.Ids = .empty;
             for (live) |d| {
                 if (d.context_sources_json.len == 0) continue;
-                if (parseIdentity(d.table_id)) |id| try participants.put(arena.allocator(), id, {});
+                if (parseIdentity(d.table_id)) |id| try participant_ids.put(a, id, {});
             }
             var ids = inbound.by_table.keyIterator();
             while (ids.next()) |key| {
-                if (parseIdentity(key.*)) |id| try participants.put(arena.allocator(), id, {});
+                if (parseIdentity(key.*)) |id| try participant_ids.put(a, id, {});
             }
+            const participants = try Participants.retain(arena.allocator(), &participant_ids);
             if (self.arena) |*old| old.deinit();
             self.participants = participants;
             self.arena = arena;
@@ -401,7 +429,7 @@ pub const Host = struct {
         if (self.cache.arena) |*arena| arena.deinit();
         self.cache.arena = null;
         self.cache.inbound = .{};
-        self.cache.participants = .empty;
+        self.cache.participants = .{};
         self.cache.valid = false;
         self.cache.mutex.unlock();
     }
@@ -475,12 +503,17 @@ pub const Host = struct {
             },
             .begin_work => {
                 const begin = p.begin_work_fn orelse return error.ContextDependencyNotOwner;
-                return begin(p.ptr, alloc, group_id);
+                try cancellation.check();
+                const scope = try begin(p.ptr, alloc, group_id, cancellation);
+                errdefer alloc.free(scope);
+                try cancellation.check();
+                return scope;
             },
             .propose_work => {
                 const submit = p.propose_work_fn orelse return error.ContextDependencyNotOwner;
                 const body = try std.json.parseFromSliceLeaky(struct { scope: []const u8, command: command_mod.Command }, a, request, .{ .allocate = .alloc_always });
-                try submit(p.ptr, alloc, group_id, table_name, body.scope, body.command);
+                try cancellation.check();
+                try submit(p.ptr, alloc, group_id, table_name, body.scope, body.command, cancellation);
                 return alloc.dupe(u8, "");
             },
             .deliver => {
@@ -565,8 +598,14 @@ pub const Host = struct {
                 if (cypher or ctx.sqlRequestValue(shape.object)) {
                     const statement_fn = p.statement_fn orelse return error.ContextSearchUnavailable;
                     const owner = findByName(try p.tables_fn(p.ptr, a), table_name) orelse return error.ContextSourceTableUnavailable;
-                    const result = try statement_fn(p.ptr, a, owner.table_id, body.request);
-                    const keys = if (cypher) try ctx.cypherResultKeysAlloc(a, result, name, body.k) else try ctx.sqlResultKeysAlloc(a, result, body.k);
+                    try cancellation.check();
+                    const keys = try statement_fn(p.ptr, a, .{
+                        .owner_table_id = owner.table_id,
+                        .source_table = name,
+                        .limit = body.k,
+                        .statement = body.request,
+                    }, cancellation);
+                    try cancellation.check();
                     const rows = try hydrateRows(p, alloc, a, name, keys);
                     return host_json.encodePageAlloc(alloc, rows, true);
                 }
@@ -1027,6 +1066,37 @@ test "context host admission resolves names, rejects cycles, and computes inboun
     try std.testing.expect(std.mem.indexOf(u8, own, "\"inbound\":[]") != null);
 }
 
+test "context host cancels scoped planning and submission on owner close" {
+    const Capture = struct {
+        fn begin(ptr: *anyopaque, alloc: Allocator, _: u64, cancellation: db_types.CancellationToken) ![]u8 {
+            const closing: *std.atomic.Value(bool) = @ptrCast(@alignCast(ptr));
+            closing.store(true, .release);
+            try std.testing.expect(cancellation.isCancelled());
+            return alloc.dupe(u8, "late scope");
+        }
+        fn submit(ptr: *anyopaque, _: Allocator, _: u64, _: []const u8, _: []const u8, _: command_mod.Command, cancellation: db_types.CancellationToken) !void {
+            const closing: *std.atomic.Value(bool) = @ptrCast(@alignCast(ptr));
+            closing.store(true, .release);
+            try cancellation.check();
+            return error.UnexpectedSubmission;
+        }
+    };
+    var closing = std.atomic.Value(bool).init(false);
+    var host = Host{ .primitives = undefined };
+    host.primitives.ptr = &closing;
+    host.primitives.begin_work_fn = Capture.begin;
+    host.primitives.propose_work_fn = Capture.submit;
+    const token = db_types.CancellationToken.fromAtomic(&closing);
+    try std.testing.expectError(error.Canceled, host.callWithCancellation(std.testing.allocator, @backingInt(host_json.Op.begin_work), 7, "docs", "", token));
+    try std.testing.expect(closing.load(.acquire));
+    closing.store(false, .release);
+    const request =
+        \\{"scope":"scope","command":{}}
+    ;
+    try std.testing.expectError(error.Canceled, host.callWithCancellation(std.testing.allocator, @backingInt(host_json.Op.propose_work), 7, "docs", request, token));
+    try std.testing.expect(closing.load(.acquire));
+}
+
 test "context host delivers notices to every group of the dependent table" {
     const alloc = std.testing.allocator;
     const Fake = struct {
@@ -1106,10 +1176,28 @@ test "context host does not retain declarations without cross-table readers" {
     defer alloc.free(indexes);
     var tables: [256]TableInfo = undefined;
     for (&tables, 0..) |*table, i| table.* = .{ .table_id = i + 1, .name = "docs", .indexes_json = indexes };
+    try std.testing.expect(!cache.participants.contains(1));
+    std.mem.swap(TableInfo, &tables[0], &tables[127]);
     try cache.refreshLocked(alloc, &tables, .{ .collect_fn = testCollect });
     try std.testing.expect(cache.any_context_sources);
     try std.testing.expectEqual(@as(usize, 0), cache.inbound.by_table.count());
     try std.testing.expectEqual(@as(usize, 0), cache.arena.?.queryCapacity());
+    for (tables) |table| try std.testing.expect(cache.participants.contains(table.table_id));
+    try std.testing.expect(!cache.participants.contains(0));
+    try std.testing.expect(!cache.participants.contains(tables.len + 1));
+
+    // A sparse refresh must retain only actual participants, including
+    // own-table readers on either side of an unrelated group.
+    tables[1].indexes_json = "{}";
+    tables[3].indexes_json = "{}";
+    try cache.refreshLocked(alloc, tables[0..4], .{ .collect_fn = testCollect });
+    try std.testing.expect(cache.participants.contains(128));
+    try std.testing.expect(cache.participants.contains(3));
+    try std.testing.expect(!cache.participants.contains(4));
+    try std.testing.expect(!cache.participants.contains(2));
+    try cache.refreshLocked(alloc, &.{}, .{ .collect_fn = testCollect });
+    try std.testing.expect(!cache.participants.contains(3));
+    try std.testing.expect(!cache.participants.contains(128));
 }
 
 test "context host retains inbound routes on a failed filter refresh and retries the same catalog" {

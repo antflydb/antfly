@@ -17,8 +17,13 @@
 
 from pathlib import Path
 
-from .envelope_rotation import DIGEST, keyring_ids, require
-from .key_dependency import EnvelopeDependency, transfer_descriptors, validate_wal_owner
+from .envelope_rotation import keyring_ids, require
+from .key_dependency import (
+    EnvelopeDependency,
+    transfer_descriptors,
+    valid_nonempty_pin,
+    validate_wal_owner,
+)
 from .replica_roster import planned_node
 from .retained_bindings import match_raft_snapshot
 
@@ -33,7 +38,7 @@ def _receipt(row, item, keys, transfers):
     require(
         row["changed"] is False
         and row["format"] == "raft_snapshot"
-        and DIGEST.fullmatch(row["sha256"])
+        and valid_nonempty_pin(row["sha256"])
         and row["wrapping_key_id"] in keys
         and set(match_raft_snapshot(item, row)) <= transfers
         and transfer_descriptors(row, required=True),
@@ -77,7 +82,7 @@ def reconcile(entry, copies, report, document, fingerprints):
             and before.keys() == after.keys()
             and type(plan["version"]) is int
             and plan["version"] == 1
-            and DIGEST.fullmatch(plan["mount_sha256"])
+            and valid_nonempty_pin(plan["mount_sha256"])
             and all(type(plan[k]) is int and plan[k] >= 0 for k in ("device", "inode"))
             and plan["root"] == str(root)
             and plan["pending"] == sorted(before)
@@ -115,6 +120,7 @@ def reconcile(entry, copies, report, document, fingerprints):
         require(
             owner
             and prior.key_reference in old
+            and valid_nonempty_pin(wal["sha256"])
             and source["sha256"] != wal["sha256"]
             and source["store_id"] == receipts[wal["ref"]]["object_id"]
             and root.parts[-2:] == (f"group-{owner[2]}", f"node-{owner[3]}")

@@ -1110,7 +1110,11 @@ pub fn Adapter(comptime native: type) type {
                 var selected_adapter = try self.selected(request.table.physical_name);
                 if (selected_adapter.db.core.identity_namespace.table_id != request.table.id) return error.PreparedGenerationChanged;
                 out.* = try selected_adapter.prepareSearch(search_arena.allocator(), search, request.table, request.request.fields, request.request.conditions);
-                try selected_adapter.db.waitForCurrentSyncLevel(.full_index);
+                // A read-only reopen has no executor to replay missing work.
+                // Check its selected publications below, before taking any
+                // statement fences. Writer maintenance may mutate the store.
+                if (selected_adapter.db.open_mode != .query_readonly)
+                    try selected_adapter.db.waitForCurrentSyncLevel(.full_index);
             };
             var owners: [64]*DB = undefined;
             var owner_count: usize = 0;

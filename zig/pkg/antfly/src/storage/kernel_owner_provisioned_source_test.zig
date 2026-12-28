@@ -1056,20 +1056,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
     }
 }
 
-fn applyCommittedSnapshotFixtureEntry(owner: *@import("kernel_owner_client.zig").Owner, table: []const u8, body: []const u8, term: u64, index: u64) !@import("kernel_owner_client.zig").Response {
-    const clock = @import("antfly_platform").time;
-    const deadline = clock.monotonicNs() +| 2 * std.time.ns_per_s;
-    while (true) {
-        return owner.replicatedBatchAtRaftEntryJson(table, body, term, index) catch |err| switch (err) {
-            error.RaftApplyWriterUnavailable => {
-                if (clock.monotonicNs() >= deadline) return err;
-                try std.testing.io.sleep(.fromMilliseconds(2), .awake);
-                continue;
-            },
-            else => return err,
-        };
-    }
-}
+const applyCommittedSnapshotFixtureEntry = @import("committed_entry_fixture.zig").apply;
 
 /// Actual native snapshot materialization/installation followed by retained
 /// control replay. Committed entries are fixture inputs, not quorum evidence;
@@ -2360,10 +2347,16 @@ test "cold warmup reopens transient owners without disturbing resident siblings"
         .copy_attempt = .{},
     }, .operation = .{ .admission = .donor } };
     const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() + 2 * std.time.ns_per_s };
-    // New admission requires a serving route. An identity-scoped
-    // inventory read still works on a prepared, empty donor before any
-    // retained history has been enrolled.
-    try std.testing.expectError(error.CatalogRoutingUnavailable, owners.onlineMergeIo(alloc, 7501, "warmup_probe", request, context));
+    // This fixture supplies a serving route until cutover. A prepared
+    // owner still has to establish its current catalog for admission.
+    const admission = try owners.onlineMergeIo(alloc, 7501, "warmup_probe", request, context);
+    defer alloc.free(admission);
+    var donor = try std.json.parseFromSlice(wire.AdmissionFacts, alloc, admission, .{});
+    defer donor.deinit();
+    try std.testing.expect(donor.value.eligible);
+    try std.testing.expectEqual(request.scope.fence.namespace, donor.value.namespace);
+
+    // Inventory reads use physical identity even before history enrollment.
     request.operation = .{ .artifact_catalog = .donor };
     const Inventory = struct { namespace: [24]u8 };
     const facts = try owners.onlineMergeIo(alloc, 7501, "warmup_probe", request, context);
@@ -2389,6 +2382,7 @@ test "cold warmup reopens transient owners without disturbing resident siblings"
     // Lifecycle reads can still inspect the prepared donor's artifacts, but
     // the physical owner must continue to reject a foreign namespace.
     catalog.route_removed = true;
+    request.operation = .{ .admission = .donor };
     try std.testing.expectError(error.CatalogRoutingUnavailable, owners.onlineMergeIo(alloc, 7502, "warmup_probe", request, context));
     request.operation = .{ .artifact_catalog = .donor };
     const inventory = try owners.onlineMergeIo(alloc, 7502, "warmup_probe", request, context);

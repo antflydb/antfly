@@ -16,7 +16,7 @@ import {
  * Provides a high-level interface for interacting with the Antfly API
  */
 
-import createClient, { type Client } from "openapi-fetch";
+import createClient, { type Client, type Middleware } from "openapi-fetch";
 import { validateGraphQueryIdentifiers } from "./graph-identifiers.js";
 import { validateGraphQueryResponses } from "./graph-results.js";
 import { validateCreateIndexRequestRelationships } from "./index-config.js";
@@ -51,6 +51,7 @@ import { parseSSEFrames } from "./sse.js";
 import type {
   AntflyAuth,
   AntflyConfig,
+  ArtifactModelReplacement,
   BackupRequest,
   BatchRequest,
   BatchResult,
@@ -149,6 +150,55 @@ import type {
 export interface RestoreOptions {
   /** Stable key used to safely retry creation of the same restore job. */
   idempotencyKey?: string;
+}
+
+function uncertainNativeRestore(reason: string): AntflyResponseError {
+  return new AntflyResponseError(
+    `Native restore admission is uncertain (${reason}). Reconcile the restore using the original idempotency key.`
+  );
+}
+
+function verifyNativeRestore(
+  job: RestoreJob | undefined,
+  policy: string,
+  backupId: string,
+  key?: string
+): void {
+  if (job?.destination_primary_key_policy_id !== policy) {
+    throw uncertainNativeRestore("destination key policy mismatch");
+  }
+  // The API returns a catalog display name, which can differ from the request path.
+  if (
+    job.scope !== "table" ||
+    job.backup_id !== backupId ||
+    typeof job.job_id !== "string" ||
+    !job.job_id.trim() ||
+    typeof job.table_name !== "string" ||
+    !job.table_name.trim() ||
+    (key !== undefined && job.idempotency_key !== key)
+  ) {
+    throw uncertainNativeRestore("restore job identity mismatch");
+  }
+
+  const validPin = (value: unknown) =>
+    typeof value === "string" && /^[0-9a-f]{64}$/.test(value) && value !== "0".repeat(64);
+  // JSON decodes the uint64 generation as a number. Rounded values cannot identify a policy.
+  const generation = job.manifest_policy_generation;
+  const digests = [
+    job.native_manifest_sha256,
+    job.manifest_mldsa_key_sha256,
+    job.manifest_slhdsa_key_sha256,
+  ];
+  const emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  if (
+    typeof generation !== "number" ||
+    !Number.isSafeInteger(generation) ||
+    generation < 1 ||
+    !validPin(job.manifest_repository_id) ||
+    digests.some((digest) => !validPin(digest) || digest === emptySha256)
+  ) {
+    throw uncertainNativeRestore("invalid signed manifest identity");
+  }
 }
 
 function validSQLCatalogReceipt(value: unknown): value is SQLCatalogOperationReceipt {
@@ -395,6 +445,8 @@ const MAX_PRIVACY_FINDINGS_RESPONSE_BYTES =
 
 export const DEFAULT_WRITE_MAX_RESPONSE_BYTES = 1 << 20;
 const MAX_ERROR_RESPONSE_BYTES = 1 << 20;
+const MODEL_REPLACEMENT_PATH = "/db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment";
+const MODEL_REPLACEMENT_MAX_BYTES = 1 << 20;
 
 export function authorizationHeader(auth: AntflyAuth | undefined): string | undefined {
   if (!auth) return undefined;
@@ -600,54 +652,52 @@ export async function readLimitedResponseBytes(
   }
 
   const reader = response.body.getReader();
-  const onAbort = () => {
+  const cancel = () => {
     void reader.cancel().catch(() => {});
   };
-  signal?.addEventListener("abort", onAbort, { once: true });
-  if (signal?.aborted) onAbort();
-  const chunks: Uint8Array[] = [];
+  signal?.addEventListener("abort", cancel, { once: true });
+  if (signal?.aborted) cancel();
+  // Store bytes as they arrive. Small views can pin large transport buffers,
+  // and a streaming adapter may reuse a buffer on its next pull.
+  let bytes = new Uint8Array(0);
+  const limit = Math.floor(maxBytes) || 0;
   let total = 0;
-  let truncated = false;
+  let finished = false;
 
   try {
     while (true) {
       signal?.throwIfAborted();
       const { done, value } = await reader.read();
       signal?.throwIfAborted();
-      if (done) break;
-      const remaining = maxBytes - total;
-      if (remaining <= 0) {
-        truncated = true;
+      if (done) {
+        finished = true;
         break;
       }
-      if (value.byteLength > remaining) {
-        chunks.push(value.slice(0, remaining));
-        total += remaining;
-        truncated = true;
-        break;
+      if (value.byteLength === 0) continue;
+      const take = Math.min(value.byteLength, limit - total);
+      if (take <= 0) break;
+      const required = total + take;
+      if (required > bytes.byteLength) {
+        const grown = new Uint8Array(Math.min(limit, Math.max(required, bytes.byteLength * 2)));
+        grown.set(bytes);
+        bytes = grown;
       }
-      chunks.push(value);
-      total += value.byteLength;
+      bytes.set(take === value.byteLength ? value : value.subarray(0, take), total);
+      total = required;
+      if (take < value.byteLength) break;
     }
   } finally {
-    signal?.removeEventListener("abort", onAbort);
-    if (truncated) {
-      try {
-        await reader.cancel();
-      } catch {
-        // Preserve the response limit result when cancellation itself fails.
-      }
-    }
+    signal?.removeEventListener("abort", cancel);
+    // A tee's cancellation can wait for another consumer indefinitely.
+    // Start cleanup here and let the transport hold any lease until it settles.
+    if (!finished && !signal?.aborted) cancel();
     reader.releaseLock();
   }
 
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { bytes, truncated };
+  return {
+    bytes: total === bytes.byteLength ? bytes : bytes.subarray(0, total),
+    truncated: !finished,
+  };
 }
 
 export async function readLimitedResponseText(
@@ -657,6 +707,106 @@ export async function readLimitedResponseText(
 ): Promise<{ text: string; truncated: boolean }> {
   const { bytes, truncated } = await readLimitedResponseBytes(response, maxBytes, signal);
   return { text: new TextDecoder().decode(bytes), truncated };
+}
+
+// openapi-fetch buffers refusals even in stream mode. Bound them and
+// explicit non-stream formats before automatic parsing. Install this only
+// for replacement calls so ordinary reads pay no extra middleware cost.
+const modelResponseLimit: Middleware = {
+  async onResponse({ request, response, options }) {
+    if (!response.body || (response.ok && options.parseAs === "stream")) return;
+    const { bytes, truncated } = await readLimitedResponseBytes(
+      response,
+      MODEL_REPLACEMENT_MAX_BYTES,
+      request.signal
+    );
+    if (truncated) {
+      const message = "Artifact replacement response exceeded 1 MiB";
+      if (response.ok) throw new AntflyResponseError(message);
+      throw new AntflyHTTPError(message, response.status, undefined, response.headers);
+    }
+    const bounded = new Response(bytes, response);
+    Object.defineProperties(bounded, {
+      url: { value: response.url },
+      redirected: { value: response.redirected },
+      type: { value: response.type },
+    });
+    return bounded;
+  },
+};
+
+// Preserve openapi-fetch's public path-dependent types. Both JSON entry
+// points consume the body exactly once, before returning typed success.
+function installArtifactModelTransport(client: Client<paths>): void {
+  type Options = {
+    parseAs?: string;
+    signal?: AbortSignal;
+    middleware?: Middleware[];
+    [key: string]: unknown;
+  };
+  type Result = { data?: unknown; error?: unknown; response: Response };
+  type Send = (options: Options) => Promise<Result>;
+  const send = async (invoke: Send, options?: Options): Promise<Result> => {
+    const json = options?.parseAs === undefined || options.parseAs === "json";
+    const result = await invoke({
+      ...options,
+      redirect: "error",
+      ...(json ? { parseAs: "stream" } : {}),
+      middleware: [...(options?.middleware ?? []), modelResponseLimit],
+    });
+    const { response } = result;
+    if (!json || !response.ok) return result;
+    const { text, truncated } = await readLimitedResponseText(
+      response,
+      MODEL_REPLACEMENT_MAX_BYTES,
+      options?.signal
+    );
+    if (truncated) throw new AntflyResponseError("Artifact replacement response exceeded 1 MiB");
+    let data: unknown;
+    try {
+      data = parseJSON<unknown>(text);
+    } catch {
+      throw new AntflyResponseError("Expected a JSON artifact replacement response");
+    }
+    if (response.status === 200) {
+      if (
+        !data ||
+        typeof data !== "object" ||
+        Array.isArray(data) ||
+        Object.keys(data).length !== 0
+      )
+        throw new AntflyResponseError("Expected an empty artifact replacement object");
+    } else if (
+      response.status !== 202 ||
+      !data ||
+      typeof data !== "object" ||
+      !("job_id" in data) ||
+      typeof data.job_id !== "number" ||
+      !Number.isSafeInteger(data.job_id) ||
+      data.job_id <= 0
+    ) {
+      throw new AntflyResponseError("Expected an artifact reprocess job with a valid ID");
+    }
+    return { ...result, data };
+  };
+  const patch = client.PATCH as unknown as (path: string, options?: Options) => Promise<Result>;
+  const request = client.request as unknown as (
+    method: string,
+    path: string,
+    options?: Options
+  ) => Promise<Result>;
+  Object.assign(client, {
+    PATCH(path: string, options?: Options) {
+      return path === MODEL_REPLACEMENT_PATH
+        ? send((init) => patch(path, init), options)
+        : patch(path, options);
+    },
+    request(method: string, path: string, options?: Options) {
+      return path === MODEL_REPLACEMENT_PATH && method.toUpperCase() === "PATCH"
+        ? send((init) => request(method, path, init), options)
+        : request(method, path, options);
+    },
+  });
 }
 
 function parseJSON<T>(text: string): T {
@@ -980,6 +1130,7 @@ export class AntflyClient {
           return new Request(request, { redirect: "error" });
       },
     });
+    installArtifactModelTransport(client);
     return this.admission.wrapClient(client);
   }
 
@@ -3480,24 +3631,27 @@ export class AntflyClient {
       ) {
         throw new TypeError("Invalid destination primary key policy ID");
       }
-      const { data, error, response } = await this.client.POST(
-        "/db/v1/tables/{tableName}/restore",
-        {
+      const backupId = request.backup_id;
+      const key = options?.idempotencyKey;
+      const { data, error, response } = await this.client
+        .POST("/db/v1/tables/{tableName}/restore", {
           params: { path: { tableName } },
-          ...(options?.idempotencyKey
-            ? { headers: { "Idempotency-Key": options.idempotencyKey } }
-            : {}),
+          ...(key ? { headers: { "Idempotency-Key": key } } : {}),
           body: request,
-        }
-      );
+        })
+        .catch((cause: unknown) => {
+          if (policy !== undefined && cause instanceof SyntaxError) {
+            throw uncertainNativeRestore("invalid restore job response");
+          }
+          throw cause;
+        });
       const refused = refusal("Restore failed", error, response);
       if (refused) throw refused;
-      if (!data) throw new Error("Restore failed: unexpected empty response");
-      if (policy !== undefined && data.destination_primary_key_policy_id !== policy) {
-        throw new AntflyResponseError(
-          "Restore job destination key policy mismatch. Reconcile the original restore before retrying."
-        );
+      if (policy !== undefined) {
+        if (response.status !== 202) throw uncertainNativeRestore("unexpected restore status");
+        verifyNativeRestore(data, policy, backupId, key);
       }
+      if (!data) throw new Error("Restore failed: unexpected empty response");
       return data;
     },
 
@@ -3695,6 +3849,21 @@ export class AntflyClient {
         const refused = refusal("Failed to reprocess table artifact range", error, response);
         if (refused) throw refused;
         return data;
+      },
+
+      /** Replace an artifact model binding. A requested reprocess job starts queued. */
+      replaceModel: async (
+        tableName: string,
+        artifactName: string,
+        request: ArtifactModelReplacement
+      ): Promise<DocumentArtifactReprocessJob | undefined> => {
+        const { data, error, response } = await this.client.PATCH(MODEL_REPLACEMENT_PATH, {
+          params: { path: { tableName, artifactName } },
+          body: request,
+        });
+        const refused = refusal("Failed to replace artifact model", error, response);
+        if (refused) throw refused;
+        return response.status === 202 ? (data as DocumentArtifactReprocessJob) : undefined;
       },
 
       /**

@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const snapshot_files = @import("../../storage/snapshot_files.zig");
+const Published = snapshot_files.Published;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -27,6 +29,7 @@ const manifest_header_len: usize = 112;
 pub const max_application_manifest_bytes = @import("raft_engine").runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes;
 const digest_domain = "antfly-raft-snapshot-payload-v1\x00";
 const copy_buffer_len = 64 * 1024;
+const payload_path_format = "{s}/state-{d}-{d}.snap";
 pub const max_payload_bytes: u64 = 1 << 30;
 
 fn temporaryId(io: std.Io) !u64 {
@@ -62,6 +65,39 @@ pub const PayloadReceipt = struct {
         hash.update(manifest);
         hash.update(data);
         return std.mem.eql(u8, &hash.finalResult(), &self.digest);
+    }
+};
+
+/// Borrow the replica's directory and resolved wrapping policy as one unit.
+/// The owner constructs this view after opening its journal. Callers cannot
+/// vary protection between publishing, replaying and retaining the same cut.
+pub const Directory = struct {
+    io: std.Io,
+    path: []const u8,
+    keyring: ?Keyring,
+
+    pub fn publish(self: Directory, alloc: std.mem.Allocator, id: SnapshotIdentity, source: anytype) !PayloadReceipt {
+        return writeArtifact(alloc, self.io, self.path, id.index, id.term, source, self.keyring);
+    }
+
+    pub fn publishBytes(self: Directory, alloc: std.mem.Allocator, id: SnapshotIdentity, bytes: []const u8) !PayloadReceipt {
+        return self.publish(alloc, id, SliceSource{ .bytes = bytes });
+    }
+
+    pub fn read(self: Directory, alloc: std.mem.Allocator, id: SnapshotIdentity) ![]u8 {
+        return readPayload(alloc, self.io, self.path, id.index, id.term, self.keyring);
+    }
+
+    pub fn verify(self: Directory, alloc: std.mem.Allocator, id: SnapshotIdentity, digest: ?*ManagedPayloadDigest) !PayloadReceipt {
+        return validateReceiptWithManagedDigest(alloc, self.io, self.path, id.index, id.term, self.keyring, digest);
+    }
+
+    pub fn retain(self: Directory, alloc: std.mem.Allocator, receipt: PayloadReceipt, reference: [32]u8) !RetainedSnapshot {
+        return retainPublishedWithKeyring(alloc, self.io, self.path, receipt, reference, self.keyring);
+    }
+
+    pub fn pin(self: Directory, target: *RetentionTarget, receipt: PayloadReceipt) !void {
+        try target.pinWithKeyring(self.path, receipt, .automatic, self.keyring);
     }
 };
 
@@ -112,11 +148,12 @@ pub const RetentionTarget = struct {
     pub fn pinWithKeyring(self: *@This(), source: []const u8, receipt: PayloadReceipt, mode: Mode, config: ?Keyring) !void {
         if (self.file != null or receipt.identity.index == 0 or receipt.identity.term == 0) return error.InvalidSnapshotRetention;
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const path = try std.fmt.bufPrint(&buffer, "{s}/state-{d}-{d}.snap", .{ source, receipt.identity.index, receipt.identity.term });
-        var file = try std.Io.Dir.cwd().openFile(self.io, path, .{});
+        const path = try std.fmt.bufPrint(&buffer, payload_path_format, .{ source, receipt.identity.index, receipt.identity.term });
+        const published = try Published.openFile(self.io, .cwd(), path, null, error.InvalidSnapshotRetention);
+        var file = published.file;
         errdefer file.close(self.io);
         try checkPinnedShape(file, self.io, receipt, config != null);
-        var copy = mode == .copy;
+        var copy = mode == .copy or !snapshot_files.canLink(published.before);
         if (!copy) std.Io.Dir.hardLink(.cwd(), path, .cwd(), self.path, self.io, .{}) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             // Multiple local disks and filesystems without hard links use one
@@ -125,7 +162,7 @@ pub const RetentionTarget = struct {
             else => return err,
         };
         if (!copy) {
-            const retained = try std.Io.Dir.cwd().openFile(self.io, self.path, .{});
+            const retained = (try Published.openFile(self.io, .cwd(), self.path, null, error.InvalidSnapshotRetention)).file;
             errdefer retained.close(self.io);
             try checkPinnedShape(retained, self.io, receipt, config != null);
             file.close(self.io);
@@ -171,9 +208,10 @@ pub const RetentionTarget = struct {
         // name. It is never a published retention reference or source receipt.
         const temporary = try std.fmt.allocPrint(self.alloc, "{s}/state-{d}-{d}.snap.tmp-{d}", .{ base, expected.identity.index, expected.identity.term, try temporaryId(self.io) });
         defer self.alloc.free(temporary);
-        var copied = try std.Io.Dir.cwd().createFile(self.io, temporary, .{ .exclusive = true });
+        var copied = try snapshot_files.create(self.io, std.Io.Dir.cwd(), temporary, .exclusive);
         var copied_open = true;
-        defer std.Io.Dir.cwd().deleteFile(self.io, temporary) catch {};
+        var temporary_owned = true;
+        defer if (temporary_owned) snapshot_files.discardFile(self.io, .cwd(), temporary);
         defer if (copied_open) copied.close(self.io);
         const length = switch (envelope) {
             .clear => |e| e.payloadOffset() + e.payload_len,
@@ -213,11 +251,13 @@ pub const RetentionTarget = struct {
         // rename an open writer. All failure exits close before cleanup too.
         copied.close(self.io);
         copied_open = false;
-        std.Io.Dir.renamePreserve(.cwd(), temporary, .cwd(), self.path, self.io) catch |err| switch (err) {
+        if (std.Io.Dir.renamePreserve(.cwd(), temporary, .cwd(), self.path, self.io)) |_| {
+            temporary_owned = false;
+        } else |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,
-        };
-        const installed = try std.Io.Dir.cwd().openFile(self.io, self.path, .{});
+        }
+        const installed = (try Published.openFile(self.io, .cwd(), self.path, null, error.InvalidSnapshotRetention)).file;
         errdefer installed.close(self.io);
         try checkPinnedShape(installed, self.io, expected, self.keyring != null);
         source.close(self.io);
@@ -358,7 +398,7 @@ pub fn openRetainedWithKeyring(alloc: std.mem.Allocator, io: std.Io, snapshot_di
     if (identity.index == 0 or identity.term == 0 or std.mem.allEqual(u8, &reference, 0)) return error.InvalidSnapshotRetention;
     const path = try retainedPathAlloc(alloc, snapshot_dir, reference);
     defer alloc.free(path);
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
+    const file = (try Published.openFile(io, .cwd(), path, null, error.InvalidSnapshotRetention)).file;
     errdefer file.close(io);
     return .{ .file = file, .io = io, .reference = reference, .identity = identity, .owned_keyring = if (config) |keys| .{ .config = try keys.clone(alloc), .alloc = alloc } else null };
 }
@@ -384,13 +424,15 @@ pub fn releaseReferenceWithKeyring(alloc: std.mem.Allocator, io: std.Io, snapsho
     defer alloc.free(path);
     const retained_dir = try retainedDirAlloc(alloc, snapshot_dir);
     defer alloc.free(retained_dir);
-    if (std.Io.Dir.cwd().openFile(io, path, .{})) |file| {
+    if (Published.openFile(io, .cwd(), path, null, error.InvalidSnapshotRetention)) |published| {
+        const file = published.file;
         defer file.close(io);
         var opened = try OpenEnvelope.init(alloc, file, io, identity, config);
         defer opened.deinit();
         const r = opened.receipt();
         if (expected) |capture| if (r.payload_len != capture.payload_len or !std.crypto.timing_safe.eql([32]u8, r.digest, capture.digest))
             return error.SnapshotPayloadIdentityConflict;
+        try published.requireCurrent(io, .cwd());
         try std.Io.Dir.cwd().deleteFile(io, path);
     } else |err| switch (err) {
         error.FileNotFound => {},
@@ -483,6 +525,31 @@ pub fn writeArtifact(
     source: anytype,
     keyring: ?Keyring,
 ) !PayloadReceipt {
+    return (try stageArtifact(alloc, io, snapshot_dir, index, term, source, keyring)).receipt;
+}
+
+/// A matching payload can already be owned by a durable snapshot. A failed
+/// staging attempt may only roll back a file it installed. The caller holds
+/// its publication reservation until WAL admission or rollback.
+pub const StagedArtifact = struct {
+    receipt: PayloadReceipt,
+    installed: bool,
+
+    pub fn discard(self: @This(), alloc: std.mem.Allocator, io: std.Io, snapshot_dir: []const u8) void {
+        if (!self.installed) return;
+        delete(alloc, io, snapshot_dir, self.receipt.identity.index, self.receipt.identity.term);
+    }
+};
+
+pub fn stageArtifact(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    snapshot_dir: []const u8,
+    index: u64,
+    term: u64,
+    source: anytype,
+    keyring: ?Keyring,
+) !StagedArtifact {
     try fs_paths.createDirPathPortable(io, snapshot_dir);
     const final_path = try pathAlloc(alloc, snapshot_dir, index, term);
     defer alloc.free(final_path);
@@ -492,7 +559,7 @@ pub fn writeArtifact(
     });
     defer alloc.free(tmp_path);
     var tmp_owned = false;
-    errdefer if (tmp_owned) std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+    errdefer if (tmp_owned) snapshot_files.discardFile(io, .cwd(), tmp_path);
 
     const payload_len = source.len();
     if (payload_len > max_payload_bytes) return error.SnapshotPayloadTooLarge;
@@ -503,7 +570,7 @@ pub fn writeArtifact(
     const manifest = if (comptime @hasDecl(Source, "applicationManifest")) source.applicationManifest() else "";
     if (manifest.len > max_application_manifest_bytes) return error.SnapshotPayloadTooLarge;
     const published = blk: {
-        const file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .exclusive = true });
+        const file = try snapshot_files.create(io, std.Io.Dir.cwd(), tmp_path, .exclusive);
         defer file.close(io);
         tmp_owned = true;
         const receipt = if (keyring) |config|
@@ -513,8 +580,10 @@ pub fn writeArtifact(
         try file.sync(io);
         break :blk receipt;
     };
+    var installed = true;
     std.Io.Dir.renamePreserve(.cwd(), tmp_path, .cwd(), final_path, io) catch |err| switch (err) {
         error.PathAlreadyExists => {
+            installed = false;
             const existing = try validateReceipt(alloc, io, snapshot_dir, index, term, keyring);
             if (!std.meta.eql(existing, published)) return error.SnapshotPayloadIdentityConflict;
             try std.Io.Dir.cwd().deleteFile(io, tmp_path);
@@ -523,7 +592,7 @@ pub fn writeArtifact(
     };
     tmp_owned = false;
     try fs_paths.syncDirPortable(io, snapshot_dir);
-    return published;
+    return .{ .receipt = published, .installed = installed };
 }
 
 fn writeClearFile(file: std.Io.File, io: std.Io, index: u64, term: u64, source: anytype, manifest: []const u8) !PayloadReceipt {
@@ -584,7 +653,7 @@ pub const PublishedCheckpoint = struct {
         if (receipt.identity.index == 0 or receipt.identity.index != metadata.index or receipt.identity.term != metadata.term) return error.SnapshotPayloadIdentityMismatch;
         const path = try pathAlloc(a, dir, metadata.index, metadata.term);
         defer a.free(path);
-        var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        var file = (try Published.openFile(io, .cwd(), path, null, error.InvalidSnapshot)).file;
         errdefer file.close(io);
         const keys = try keyring.clone(a);
         errdefer keys.free(a);
@@ -606,7 +675,7 @@ pub const PublishedCheckpoint = struct {
 pub fn readPayload(alloc: std.mem.Allocator, io: std.Io, snapshot_dir: []const u8, index: u64, term: u64, config: ?Keyring) ![]u8 {
     const path = try pathAlloc(alloc, snapshot_dir, index, term);
     defer alloc.free(path);
-    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    var file = (try Published.openFile(io, .cwd(), path, null, error.InvalidSnapshot)).file;
     defer file.close(io);
     if (config) |keys| {
         var opened = try protected.Open.init(alloc, file, io, index, term, keys);
@@ -694,7 +763,7 @@ test "managed checkpoint snapshot retention rejects inconsistent protection on l
 pub fn validateReceiptWithManagedDigest(alloc: std.mem.Allocator, io: std.Io, snapshot_dir: []const u8, index: u64, term: u64, config: ?Keyring, digest: ?*ManagedPayloadDigest) !PayloadReceipt {
     const path = try pathAlloc(alloc, snapshot_dir, index, term);
     defer alloc.free(path);
-    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    var file = (try Published.openFile(io, .cwd(), path, null, error.InvalidSnapshot)).file;
     defer file.close(io);
     if (config) |keys| {
         var opened = try protected.Open.init(alloc, file, io, index, term, keys);
@@ -720,7 +789,7 @@ pub fn readApplicationManifest(alloc: std.mem.Allocator, io: std.Io, snapshot_di
 pub fn readApplicationManifestWithKeyring(alloc: std.mem.Allocator, io: std.Io, snapshot_dir: []const u8, index: u64, term: u64, config: ?Keyring) ![]u8 {
     const path = try pathAlloc(alloc, snapshot_dir, index, term);
     defer alloc.free(path);
-    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    var file = (try Published.openFile(io, .cwd(), path, null, error.InvalidSnapshot)).file;
     defer file.close(io);
     var envelope = try OpenEnvelope.init(alloc, file, io, .{ .index = index, .term = term }, config);
     defer envelope.deinit();
@@ -732,7 +801,7 @@ pub fn readApplicationManifestWithKeyring(alloc: std.mem.Allocator, io: std.Io, 
 pub fn readBoundApplicationManifest(alloc: std.mem.Allocator, io: std.Io, snapshot_dir: []const u8, expected: PayloadReceipt, keys: Keyring) ![]u8 {
     const path = try pathAlloc(alloc, snapshot_dir, expected.identity.index, expected.identity.term);
     defer alloc.free(path);
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false });
+    const file = (try Published.openFile(io, .cwd(), path, null, error.InvalidSnapshot)).file;
     defer file.close(io);
     var envelope = try OpenEnvelope.init(alloc, file, io, expected.identity, keys);
     defer envelope.deinit();
@@ -878,19 +947,18 @@ fn verifyDigest(envelope: Envelope, manifest: []const u8, payload: []const u8) !
 }
 
 pub fn delete(
-    alloc: std.mem.Allocator,
+    _: std.mem.Allocator,
     io: std.Io,
     snapshot_dir: []const u8,
     index: u64,
     term: u64,
 ) void {
     if (index == 0) return;
-    const path = pathAlloc(alloc, snapshot_dir, index, term) catch return;
-    defer alloc.free(path);
-    std.Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => std.log.warn("raft snapshot payload cleanup failed path={s} error={s}", .{ path, @errorName(err) }),
-    };
+    // Admission can fail for lack of memory after staging succeeded.
+    // Rollback must not need another allocation to name the owned file.
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrint(&buffer, payload_path_format, .{ snapshot_dir, index, term }) catch return;
+    snapshot_files.discardFile(io, .cwd(), path);
 }
 
 /// First enrollment must start with an empty external payload directory.
@@ -907,16 +975,16 @@ pub fn requireManagedDirectory(io: std.Io, directory: []const u8, enrolled: bool
             defer retained.close(io);
             var refs = retained.iterate();
             while (try refs.next(io)) |ref| {
-                if (ref.kind != .file or ref.name.len != 69 or !std.mem.endsWith(u8, ref.name, ".snap")) return error.UnsupportedSnapshotFormat;
-                for (ref.name[0..64]) |byte| if (!std.ascii.isHex(byte)) return error.UnsupportedSnapshotFormat;
+                if (ref.kind != .file or !isRetainedPayloadName(ref.name)) return error.UnsupportedSnapshotFormat;
                 try requireManagedFile(io, retained, ref.name);
             }
             continue;
         }
-        if (entry.kind != .file or !isManagedPayloadName(entry.name)) return error.UnsupportedSnapshotFormat;
+        if (entry.kind != .file) return error.UnsupportedSnapshotFormat;
+        const kind = payloadKind(entry.name) orelse return error.UnsupportedSnapshotFormat;
         // An interrupted encrypted publication may have an incomplete header.
         // The ordinary orphan collector discards these unpublished temporaries.
-        if (std.mem.indexOf(u8, entry.name, ".snap.tmp-") == null) try requireManagedFile(io, dir, entry.name);
+        if (kind == .published) try requireManagedFile(io, dir, entry.name);
     }
 }
 
@@ -949,7 +1017,7 @@ pub fn cleanupOrphans(
 
     var iter = dir.iterateAssumeFirstIteration();
     while (try iter.next(io)) |entry| {
-        if (entry.kind != .file or !isManagedPayloadName(entry.name)) continue;
+        if (entry.kind != .file or payloadKind(entry.name) == null) continue;
         if (keep_name) |name| if (std.mem.eql(u8, entry.name, name)) continue;
         dir.deleteFile(io, entry.name) catch |err| switch (err) {
             error.FileNotFound => {},
@@ -962,24 +1030,36 @@ pub fn cleanupOrphans(
     }
 }
 
-fn isManagedPayloadName(name: []const u8) bool {
-    if (!std.mem.startsWith(u8, name, "state-")) return false;
-    const snapshot_suffix = std.mem.indexOf(u8, name, ".snap") orelse return false;
+/// RetentionTarget publishes the lowercase encoding of a nonzero reference.
+pub fn isRetainedPayloadName(name: []const u8) bool {
+    if (name.len != 69 or !std.mem.endsWith(u8, name, ".snap")) return false;
+    const reference = name[0..64];
+    for (reference) |byte| if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return false;
+    return !std.mem.allEqual(u8, reference, '0');
+}
+
+const PayloadKind = enum { published, staging };
+
+/// Only names our writers emit can be discarded or admitted without a
+/// complete header. Use the same decimal grammar as generation cleanup.
+fn payloadKind(name: []const u8) ?PayloadKind {
+    const fileNumber = @import("antfly_local_sources").storage_generation_publication.fileNumber;
+    if (!std.mem.startsWith(u8, name, "state-")) return null;
+    const snapshot_suffix = std.mem.indexOf(u8, name, ".snap") orelse return null;
     const identity = name["state-".len..snapshot_suffix];
-    const separator = std.mem.indexOfScalar(u8, identity, '-') orelse return false;
-    if (separator == 0 or separator + 1 == identity.len) return false;
-    _ = std.fmt.parseInt(u64, identity[0..separator], 10) catch return false;
-    _ = std.fmt.parseInt(u64, identity[separator + 1 ..], 10) catch return false;
+    const separator = std.mem.indexOfScalar(u8, identity, '-') orelse return null;
+    _ = fileNumber(u64, identity[0..separator], 0) orelse return null;
+    _ = fileNumber(u64, identity[separator + 1 ..], 0) orelse return null;
 
     const remainder = name[snapshot_suffix + ".snap".len ..];
-    if (remainder.len == 0) return true;
-    if (!std.mem.startsWith(u8, remainder, ".tmp-") or remainder.len == ".tmp-".len) return false;
-    _ = std.fmt.parseInt(u64, remainder[".tmp-".len..], 10) catch return false;
-    return true;
+    if (remainder.len == 0) return .published;
+    if (!std.mem.startsWith(u8, remainder, ".tmp-")) return null;
+    _ = fileNumber(u64, remainder[".tmp-".len..], 0) orelse return null;
+    return .staging;
 }
 
 pub fn pathAlloc(alloc: std.mem.Allocator, snapshot_dir: []const u8, index: u64, term: u64) ![]u8 {
-    return try std.fmt.allocPrint(alloc, "{s}/state-{d}-{d}.snap", .{ snapshot_dir, index, term });
+    return try std.fmt.allocPrint(alloc, payload_path_format, .{ snapshot_dir, index, term });
 }
 
 test "raft snapshot retention binds the qualified receipt and preserves application provenance" {
@@ -1103,6 +1183,36 @@ test "raft node retention finishes after replica deletion and publishes bounded 
         try releaseRetained(a, io, destination, retained);
         try std.Io.Dir.cwd().deleteTree(io, source);
     }
+}
+
+test "raft node retention privately copies a permissive donor without changing the source" {
+    if (@import("builtin").os.tag == .windows) return;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const source = try std.fs.path.join(a, &.{ root, "group-7" });
+    defer a.free(source);
+    const destination = try std.fs.path.join(a, &.{ root, "node-retention" });
+    defer a.free(destination);
+    const receipt = try writeWithReceipt(a, io, source, 5, 2, "earlier snapshot");
+    const path = try pathAlloc(a, source, 5, 2);
+    defer a.free(path);
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    try std.testing.expect(snapshot_files.canLink(try file.stat(io)));
+    try file.setPermissions(io, .fromMode(0o644));
+    var target = try RetentionTarget.init(a, io, destination, @splat(7));
+    defer target.deinit();
+    try target.pin(source, receipt, .automatic);
+    try std.testing.expect(target.copy_required);
+    var retained = try target.finish(a);
+    defer retained.deinit(a);
+    try std.testing.expectEqual(receipt.digest, retained.digest);
+    try std.testing.expect(snapshot_files.canLink(try target.file.?.stat(io)));
+    try std.testing.expect(!snapshot_files.canLink(try file.stat(io)));
 }
 
 test "raft copied retention rejects corrupt source bytes and leaves no published partial image" {
@@ -1387,6 +1497,41 @@ test "raft snapshot payload cleanup retains only the durable identity" {
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, stale_tmp, .{}));
 }
 
+test "raft snapshot admission and cleanup claim only canonical staging and publication names" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    const partial = "state-10-4.snap.tmp-0";
+    try tmp.dir.writeFile(io, .{ .sub_path = partial, .data = "partial" });
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, requireManagedDirectory(io, root, false));
+    try requireManagedDirectory(io, root, true);
+    try cleanupOrphans(a, io, root, 0, 0);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, partial, .{}));
+
+    for ([_][]const u8{
+        "state-010-4.snap.tmp-1",
+        "state-10-04.snap.tmp-1",
+        "state-10-4.snap.tmp-01",
+        "state-10-4.snap.tmp-1_2",
+        "state-10-4.snap.tmp-+1",
+        "state-10-4.snap.tmp-18446744073709551616",
+        "state-10-4.snap.tmp-",
+        "state-10-4.snap.tmp-1.copy",
+        "state-010-4.snap",
+        "state-1_0-4.snap",
+    }) |alias| {
+        try tmp.dir.writeFile(io, .{ .sub_path = alias, .data = "unknown" });
+        try std.testing.expectError(error.UnsupportedSnapshotFormat, requireManagedDirectory(io, root, true));
+        try cleanupOrphans(a, io, root, 0, 0);
+        try tmp.dir.access(io, alias, .{});
+        try tmp.dir.deleteFile(io, alias);
+    }
+}
+
 test "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -1440,7 +1585,45 @@ test "managed consensus snapshot preserves logical receipts and authenticates re
     try std.testing.expect(std.mem.indexOf(u8, raw, source.applicationManifest()) == null);
     try std.testing.expect(std.mem.indexOf(u8, raw, &receipt.manifest_digest) == null);
     try std.testing.expect(std.mem.indexOf(u8, raw, &receipt.digest) == null);
-    try std.testing.expectEqualDeep(receipt, try writeArtifact(a, io, managed, 21, 4, source, keys));
+    // Losing authority on a retry cannot erase an earlier durable image.
+    const retry = try stageArtifact(a, io, managed, 21, 4, source, keys);
+    try std.testing.expect(!retry.installed);
+    try std.testing.expectEqualDeep(receipt, retry.receipt);
+    const pending = try stageArtifact(a, io, managed, 22, 4, source, keys);
+    try std.testing.expect(pending.installed);
+    // Model a canceled storage lane even on platforms whose unlink runs
+    // synchronously. Rollback must preserve cancellation for its caller.
+    const Canceled = struct {
+        threadlocal var protection: std.Io.CancelProtection = .unblocked;
+        fn swap(_: ?*anyopaque, next: std.Io.CancelProtection) std.Io.CancelProtection {
+            const prior = protection;
+            protection = next;
+            return prior;
+        }
+        fn unlink(userdata: ?*anyopaque, dir: std.Io.Dir, name: []const u8) std.Io.Dir.DeleteFileError!void {
+            if (protection == .unblocked) return error.Canceled;
+            return std.testing.io.vtable.dirDeleteFile(userdata, dir, name);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.swapCancelProtection = Canceled.swap;
+    vtable.dirDeleteFile = Canceled.unlink;
+    const canceled: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    retry.discard(failing.allocator(), canceled, managed);
+    pending.discard(failing.allocator(), canceled, managed);
+    try std.testing.expectEqual(std.Io.CancelProtection.unblocked, Canceled.protection);
+    const scratch = try std.fs.path.join(a, &.{ root, "transfer" });
+    defer a.free(scratch);
+    try tmp.dir.createDir(io, "transfer", .fromMode(0o700));
+    try tmp.dir.writeFile(io, .{ .sub_path = "transfer/primary.afe", .data = raw });
+    snapshot_files.discardScratch(canceled, scratch);
+    try std.testing.expectEqual(std.Io.CancelProtection.unblocked, Canceled.protection);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "transfer", .{}));
+    try std.testing.expectEqualDeep(receipt, try validateReceipt(a, io, managed, 21, 4, keys));
+    const canceled_path = try pathAlloc(a, managed, 22, 4);
+    defer a.free(canceled_path);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, canceled_path, .{}));
     try std.testing.expectError(error.SnapshotPayloadIdentityConflict, writeBytes(a, io, managed, 21, 4, "different-cut", keys));
     try std.testing.expectError(error.UnsupportedSnapshotPayloadVersion, readPayload(a, io, managed, 21, 4, null));
     try std.testing.expectError(error.CorruptInput, validateReceipt(a, io, managed, 21, 4, wrong_owner));
@@ -1454,9 +1637,19 @@ test "managed consensus snapshot preserves logical receipts and authenticates re
     const empty = try writeBytes(a, io, managed, 22, 4, "", keys);
     try std.testing.expectEqualDeep(empty, try validateReceipt(a, io, managed, 22, 4, keys));
 
-    const ref: [32]u8 = @splat(17);
+    const ref: [32]u8 = @splat(0xab);
     var target = try RetentionTarget.init(a, io, retained, ref);
     defer target.deinit();
+    if (@import("builtin").os.tag != .windows) {
+        // Even a valid protected body may not stand in for a retained name.
+        // A failed release must leave the reference and donor unchanged.
+        try std.Io.Dir.cwd().symLink(io, file_path, target.path, .{});
+        try std.testing.expectError(error.InvalidSnapshotRetention, openRetainedWithKeyring(a, io, retained, ref, receipt.identity, keys));
+        try std.testing.expectError(error.InvalidSnapshotRetention, releaseReferenceWithKeyring(a, io, retained, ref, receipt.identity, null, keys));
+        try std.testing.expectError(error.InvalidSnapshotRetention, target.pinWithKeyring(managed, receipt, .automatic, keys));
+        try std.Io.Dir.cwd().deleteFile(io, target.path);
+        try std.testing.expectEqualDeep(receipt, try validateReceipt(a, io, managed, 21, 4, keys));
+    }
     try target.pinWithKeyring(managed, receipt, .copy, keys);
     const file = try std.Io.Dir.cwd().openFile(io, file_path, .{ .mode = .read_write });
     defer file.close(io);
@@ -1475,6 +1668,16 @@ test "managed consensus snapshot preserves logical receipts and authenticates re
     const retained_raw = try std.Io.Dir.cwd().readFileAlloc(io, target.path, a, .limited(1 << 20));
     defer a.free(retained_raw);
     try std.testing.expectEqualSlices(u8, raw, retained_raw);
+    try requireManagedDirectory(io, retained, true);
+    // Valid encrypted bytes cannot turn an unowned name into a retained reference.
+    for ([_]u8{ 'A', '0' }) |digit| {
+        const digits: [64]u8 = @splat(digit);
+        const alias = try std.fmt.allocPrint(a, "{s}/{s}.snap", .{ target.directory, &digits });
+        defer a.free(alias);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = alias, .data = raw });
+        try std.testing.expectError(error.UnsupportedSnapshotFormat, requireManagedDirectory(io, retained, true));
+        try std.Io.Dir.cwd().deleteFile(io, alias);
+    }
     const expected: CapturedPayload = .{ .payload_len = receipt.payload_len, .digest = receipt.digest };
     var reader = try openRetainedWithKeyring(a, io, retained, ref, receipt.identity, keys);
     defer reader.deinit();

@@ -51,7 +51,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Literal
@@ -427,7 +427,7 @@ def wait_for_listener(url: str, timeout: float = 5.0) -> bool:
 
 
 def _start_stateful_server_with_retry(
-    binary: str, port: int
+    binary: str, port: int, *, raft_data_config: dict | None = None
 ) -> PublicAntflyServer | StandaloneAntflyServer | StatefulAntflyServer:
     if Path(binary).name != "antfly":
         return PublicAntflyServer(binary, "127.0.0.1", port)
@@ -435,8 +435,13 @@ def _start_stateful_server_with_retry(
     last_error: RuntimeError | None = None
     for _ in range(3):
         try:
-            if os.environ.get("ANTFLY_E2E_STATEFUL_RAFT") == "1":
-                return StatefulAntflyServer(binary, "127.0.0.1", port)
+            if (
+                raft_data_config is not None
+                or os.environ.get("ANTFLY_E2E_STATEFUL_RAFT") == "1"
+            ):
+                return StatefulAntflyServer(
+                    binary, "127.0.0.1", port, data_config=raft_data_config
+                )
             return StandaloneAntflyServer(binary, "127.0.0.1", port)
         except RuntimeError as exc:
             last_error = exc
@@ -1947,6 +1952,10 @@ class PdfOcrE2EServer:
         ).read_bytes()
         self.truncate_reads = False
         self.read_failures: list[tuple[int, dict] | None] = []
+        self.reader_release = threading.Event()
+        self.generator_release = threading.Event()
+        self.reader_release.set()
+        self.generator_release.set()
         self.composed_reader_envelope = False
         self._lock = threading.Lock()
         self._png_page_by_hash: dict[str, int] = {}
@@ -1957,6 +1966,7 @@ class PdfOcrE2EServer:
         self.generator_text = "FOOTER"
         self.generator_finish_reason = "stop"
         self.whole_page_text: str | None = None
+        self.reported_reader_model: str | None = None
         self.recovery_crop_text: str | None = None
         self.truncating_widths: set[int] = set()
         self._requests: list[dict[str, Any]] = []
@@ -2043,6 +2053,20 @@ class PdfOcrE2EServer:
                 self.end_headers()
                 self.wfile.write(pdf)
 
+            def _send_generation(self, reply: bytes) -> None:
+                if not outer.generator_release.wait(60):
+                    self.send_error(504)
+                    return
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(reply)))
+                    self.end_headers()
+                    self.wfile.write(reply)
+                except (BrokenPipeError, ConnectionResetError):
+                    # A crash or model change can close a blocked request.
+                    return
+
             def do_POST(self) -> None:
                 if self.path == "/v1/chat/completions":
                     payload = json.loads(
@@ -2063,11 +2087,7 @@ class PdfOcrE2EServer:
                             ]
                         }
                     ).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._send_generation(body)
                     return
                 if self.path == f"{INFERENCE_PUBLIC_API_ROOT}/generate/batch":
                     payload = json.loads(
@@ -2099,11 +2119,7 @@ class PdfOcrE2EServer:
                             }
                         )
                     reply = json.dumps({"data": results}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(reply)))
-                    self.end_headers()
-                    self.wfile.write(reply)
+                    self._send_generation(reply)
                     return
                 if self.path != f"{INFERENCE_PUBLIC_API_ROOT}/read":
                     self.send_error(404)
@@ -2228,6 +2244,9 @@ class PdfOcrE2EServer:
                     failure = (
                         outer.read_failures.pop(0) if outer.read_failures else None
                     )
+                if not outer.reader_release.wait(60):
+                    self.send_error(504)
+                    return
                 if failure is not None:
                     code, envelope = failure
                     raw = json.dumps(envelope).encode()
@@ -2252,7 +2271,8 @@ class PdfOcrE2EServer:
                         "object": "list",
                         "data": data,
                         **document,
-                        "model": payload.get("model", "e2e-reader"),
+                        "model": outer.reported_reader_model
+                        or payload.get("model", "e2e-reader"),
                         "usage": {
                             "prompt_tokens": 1,
                             "completion_tokens": max(1, len(data)),
@@ -2296,6 +2316,8 @@ class PdfOcrE2EServer:
             }
 
     def stop(self) -> None:
+        self.reader_release.set()
+        self.generator_release.set()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=5)
@@ -3024,18 +3046,80 @@ def _env_truthy(name: str) -> bool:
     return os.environ.get(name, "").lower() in {"1", "true", "yes", "on"}
 
 
+def _isolate_owner_workspace(monkeypatch, root):
+    # Keep Python and subprocess scratch alongside the cluster data.
+    monkeypatch.setenv("TMPDIR", str(root))
+    monkeypatch.setattr(tempfile, "tempdir", str(root))
+    for backend in ("RAFT", "QUEPAXA"):
+        for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT", "METADATA"):
+            monkeypatch.delenv(f"ANTFLY_{backend}_{role}_KEYRING", raising=False)
+
+
 @pytest.fixture
 def encrypted_owner_workspace(monkeypatch):
     from encrypted_volumes import encrypted_image
 
     with encrypted_image("cluster-owner", size_gib=8) as root:
-        # Ensure subprocess and Python temporary state share the cluster disk.
-        monkeypatch.setenv("TMPDIR", str(root))
-        monkeypatch.setattr(tempfile, "tempdir", str(root))
-        for backend in ("RAFT", "QUEPAXA"):
-            for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT", "METADATA"):
-                monkeypatch.delenv(f"ANTFLY_{backend}_{role}_KEYRING", raising=False)
+        _isolate_owner_workspace(monkeypatch, root)
         yield root
+
+
+@pytest.fixture
+def protected_index_cluster(request, monkeypatch):
+    """Use one storage policy for splits, merges, and interrupted rejoin."""
+    import test_backup_restore as backups
+    from encrypted_volumes import record_volume_evidence
+
+    engine_only = _env_truthy("ANTFLY_E2E_INDEX_STORAGE_ONLY")
+    if engine_only:
+        if _env_truthy("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"):
+            pytest.fail("storage-only index tests cannot qualify encrypted volumes")
+        root = (
+            request.getfixturevalue("tmp_path").resolve(strict=True) / "protected-index"
+        )
+        root.mkdir(mode=0o700)
+        _isolate_owner_workspace(monkeypatch, root)
+    else:
+        root = request.getfixturevalue("encrypted_owner_workspace")
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+
+    @contextmanager
+    def start(backend, **options):
+        if backend not in ("raft", "quepaxa"):
+            raise ValueError("unknown index recovery backend")
+        cluster = backups.ThreeByThreeBackupCluster(
+            binary,
+            backend=backend,
+            root_parent=root,
+            protect_primary=True,
+            enroll_store_roots=backend == "quepaxa",
+            protect_raft_wal=backend == "raft",
+            protect_raft_transfer=backend == "raft",
+            protect_quepaxa_replica=backend == "quepaxa",
+            **options,
+        )
+        try:
+            if engine_only:
+                # Only this fixture can opt out of the host mount check. Never
+                # infer an exception for unrelated drills from the environment.
+                cluster.index_storage_workspace = root
+                backups._assert_workspace_paths(root, *backups._owner_paths(cluster))
+            else:
+                backups._assert_owner_device(root, cluster)
+            yield cluster
+        finally:
+            cluster.stop()
+        if engine_only:
+            request.node.user_properties.append(("index_storage_only", backend))
+        else:
+            record_volume_evidence(request)
+        if recovery := getattr(cluster, "mixed_index_recovery", None):
+            evidence = dict(recovery, backend=cluster.backend, case=request.node.name)
+            request.node.user_properties.append(
+                ("mixed_index_recovery", json.dumps(evidence, sort_keys=True))
+            )
+
+    return start
 
 
 @pytest.fixture(scope="session")
@@ -3463,7 +3547,14 @@ def stateful_api(request: pytest.FixtureRequest):
             )
             if not Path(binary).exists():
                 pytest.skip(f"Public API binary not found: {binary}")
-            server = _start_stateful_server_with_retry(binary, find_free_port())
+            fresh = request.node.get_closest_marker("fresh_antfly_process")
+            server = _start_stateful_server_with_retry(
+                binary,
+                find_free_port(),
+                raft_data_config=fresh.kwargs.get("raft_data_config")
+                if fresh
+                else None,
+            )
         base_url = server.url
         if default_root is None and Path(binary).name == "antfly":
             default_root = ANTFLY_PUBLIC_API_ROOT
@@ -3532,6 +3623,10 @@ def stateful_api(request: pytest.FixtureRequest):
             if not response.content:
                 return {}
             return response.json()
+
+        @property
+        def uses_stateful_raft(self) -> bool:
+            return isinstance(self._server, StatefulAntflyServer)
 
         @property
         def supports_restart(self) -> bool:

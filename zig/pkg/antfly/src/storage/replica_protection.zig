@@ -110,6 +110,12 @@ const LivePlan = struct {
     pub fn raftTransfer(self: LivePlan) bool {
         return self.raftPrimary() and self.data != null;
     }
+
+    /// The offline return rewrites a clear native image and stages an
+    /// unprotected WAL. Check the destination before creating either root.
+    pub fn requireRaftReturnStaging(self: LivePlan) !void {
+        if (self.primary != null or self.data != null) return error.UnsupportedRaftReturnHost;
+    }
 };
 
 /// Recovery discovery, key binding and enrollment must agree on the physical
@@ -363,16 +369,21 @@ pub const Journal = union(enum) {
         return try enrollment(io, dir, access) != null;
     }
 
-    /// Before opening a writer without a keyring, reject both complete and
-    /// interrupted enrollment. Only a new or released plaintext WAL can use
-    /// that path. The storage engine still checks the contents under its lock.
-    pub fn requirePlaintext(io: std.Io, path: []const u8) !void {
-        const dir = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => return,
+    /// Inspect both writer paths before WAL.open. A new QuePaxa journal
+    /// may not have a directory yet. Never treat a missing recovery root
+    /// or a half-published envelope as a request to provision a writer.
+    /// A false result describes the files only, not permission to remove
+    /// the binding. LSM still authenticates the manifest under its lease.
+    pub fn inspectWriter(io: std.Io, path: []const u8, options: anytype) !bool {
+        const keys = options.directory_keyring;
+        if (keys == null) try rejectIndependentKeys(options);
+        const provision = if (keys) |binding| binding.create_if_missing else false;
+        const enrolled = isEnrolled(io, path, if (provision) .provision else .recover) catch |err| switch (err) {
+            error.FileNotFound => if (keys == null or provision) return false else return err,
             else => return err,
         };
-        defer dir.close(io);
-        if (try enrollment(io, dir, .recover) != null) return error.LsmDirectoryKeyRequired;
+        if (keys == null and enrolled) return error.LsmDirectoryKeyRequired;
+        return enrolled;
     }
 
     pub fn forQuePaxa(config: anytype, comptime role: QuePaxa.Role) !Journal {
@@ -410,6 +421,12 @@ pub const Journal = union(enum) {
     fn validateOptions(options: anytype, keyring: []const u8, access: Access) !void {
         if (keyring.len == 0 or options.no_sync or options.resolvedBackend() != .lsm or
             (options.read_only and access != .retained)) return error.InvalidConfiguration;
+        try rejectIndependentKeys(options);
+    }
+
+    /// A physical LSM key alone cannot authenticate the replica's external
+    /// checkpoint files. Only the journal binding covers both storage paths.
+    fn rejectIndependentKeys(options: anytype) !void {
         if (@hasField(@TypeOf(options.*), "lsm_options") and
             (options.lsm_options.directory_key != null or options.lsm_options.wal_protection != null))
             return error.InvalidConfiguration;
@@ -437,6 +454,12 @@ pub const Journal = union(enum) {
         options.directory_keyring.?.wrapping_key_id = wrapping_key_id;
     }
 
+    pub fn bindCatalog(options: anytype, buffer: *RaftCatalog.Owner, catalog: RaftCatalog, keyring: []const u8, provision: bool) !void {
+        const access: Access = if (provision) .provision else .recover;
+        try validateUnbound(options, keyring, access);
+        install(options, try catalog.encode(buffer, .wal), keyring, access);
+    }
+
     fn validateUnbound(options: anytype, keyring: []const u8, access: Access) !void {
         if (options.directory_keyring != null) return error.InvalidConfiguration;
         try validateOptions(options, keyring, access);
@@ -461,6 +484,84 @@ pub const Journal = union(enum) {
     }
 };
 
+/// Catalog and agent projections have distinct directory owners. Raft shares
+/// the catalog journal's wrapping policy. QuePaxa selects its own metadata
+/// keyring independently of its journal. The caller owns the buffer until open.
+pub const MetadataProjection = union(Backend) {
+    raft: RaftCatalog,
+    quepaxa: QuePaxa,
+
+    pub fn inheritCatalog(options: anytype, buffer: *OwnerBuffer, wal: anytype) !void {
+        const keys = wal.directory_keyring orelse return;
+        const catalog = try RaftCatalog.parseJournal(keys.owner) orelse return;
+        // The host may open the projection before its first journal.
+        try Journal.validateBoundWriter(wal);
+        const projection: MetadataProjection = .{ .raft = catalog };
+        try projection.bindProjection(options, buffer, keys.keyring_path, keys.create_if_missing, keys.wrapping_key_id);
+    }
+
+    pub fn bindProjection(self: MetadataProjection, options: anytype, buffer: *OwnerBuffer, keyring: []const u8, provision: bool, wrapping_key_id: ?[]const u8) !void {
+        if (options.directory_keyring != null or options.borrowed_store != null or options.no_sync or
+            keyring.len == 0 or (options.read_only and provision)) return error.InvalidConfiguration;
+        const owner = switch (self) {
+            .raft => |catalog| try catalog.encode(buffer, .apply),
+            .quepaxa => |replica| try replica.encode(buffer, .metadata),
+        };
+        options.directory_keyring = .{ .owner = owner, .keyring_path = keyring, .create_if_missing = provision, .wrapping_key_id = wrapping_key_id };
+    }
+};
+
+test "replica protection admits catalog and agent projections before opening storage" {
+    const Options = struct {
+        directory_keyring: ?struct { owner: []const u8, keyring_path: []const u8, create_if_missing: bool, wrapping_key_id: ?[]const u8 = null } = null,
+        borrowed_store: ?u8 = null,
+        no_sync: bool = false,
+        read_only: bool = false,
+        fn resolvedBackend(_: @This()) enum { lsm } {
+            return .lsm;
+        }
+    };
+    const catalog: RaftCatalog = .{ .group = 42, .node = 3 };
+    const agent: MetadataProjection = .{ .quepaxa = .{ .incarnation = @splat(0xab), .group = 42, .node = 3, .epoch = 1, .application = 8 } };
+    var buffer: OwnerBuffer = undefined;
+    var owner: RaftCatalog.Owner = undefined;
+    for ([_]Access{ .provision, .recover, .retained }) |mode| {
+        var wal = Options{};
+        try Journal.bindCatalog(&wal, &owner, catalog, "catalog-keys", mode == .provision);
+        wal.directory_keyring.?.wrapping_key_id = "catalog-pin";
+        var options = Options{ .read_only = mode == .retained };
+        try MetadataProjection.inheritCatalog(&options, &buffer, &wal);
+        try std.testing.expectEqualStrings("antfly/metadata-raft/apply/v1/42/3", options.directory_keyring.?.owner);
+        try std.testing.expectEqualStrings("catalog-keys", options.directory_keyring.?.keyring_path);
+        try std.testing.expectEqual(mode == .provision, options.directory_keyring.?.create_if_missing);
+        try std.testing.expectError(error.InvalidConfiguration, agent.bindProjection(&options, &buffer, "agent-keys", false, null));
+        try std.testing.expectEqualStrings("catalog-pin", options.directory_keyring.?.wrapping_key_id.?);
+        try std.testing.expectEqualStrings("antfly/metadata-raft/apply/v1/42/3", options.directory_keyring.?.owner);
+        options.directory_keyring = null;
+        try agent.bindProjection(&options, &buffer, "agent-keys", mode == .provision, null);
+        try std.testing.expect(options.directory_keyring.?.wrapping_key_id == null);
+        try std.testing.expectEqualStrings("quepaxa-metadata/abababababababababababababababababababababababababababababababab/8/42/1/3", options.directory_keyring.?.owner);
+        try std.testing.expectEqualStrings("agent-keys", options.directory_keyring.?.keyring_path);
+        try std.testing.expectEqual(mode == .provision, options.directory_keyring.?.create_if_missing);
+        try std.testing.expectEqual(mode == .retained, options.read_only);
+        try std.testing.expectError(error.InvalidConfiguration, MetadataProjection.inheritCatalog(&options, &buffer, &wal));
+    }
+    var wal = Options{};
+    try Journal.bindCatalog(&wal, &owner, catalog, "catalog-keys", true);
+    for ([_]Options{ .{ .no_sync = true }, .{ .borrowed_store = 1 }, .{ .read_only = true } }) |invalid| {
+        var options = invalid;
+        try std.testing.expectError(error.InvalidConfiguration, MetadataProjection.inheritCatalog(&options, &buffer, &wal));
+        try std.testing.expectError(error.InvalidConfiguration, agent.bindProjection(&options, &buffer, "agent-keys", true, null));
+        try std.testing.expect(options.directory_keyring == null);
+    }
+    var options = Options{};
+    wal.no_sync = true;
+    try std.testing.expectError(error.InvalidConfiguration, MetadataProjection.inheritCatalog(&options, &buffer, &wal));
+    wal.directory_keyring.?.owner = "opaque-policy";
+    try MetadataProjection.inheritCatalog(&options, &buffer, &wal);
+    try std.testing.expect(options.directory_keyring == null);
+}
+
 test "replica protection distinguishes interrupted enrollment from immutable plaintext history" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -469,15 +570,16 @@ test "replica protection distinguishes interrupted enrollment from immutable pla
     defer std.testing.allocator.free(path);
     const modes = [_]Access{ .provision, .recover, .retained };
     for (modes) |mode| try std.testing.expect(!try Journal.isEnrolled(io, path, mode));
-    try Journal.requirePlaintext(io, path);
+    const plaintext = .{ .directory_keyring = @as(?struct { create_if_missing: bool }, null) };
+    try std.testing.expect(!try Journal.inspectWriter(io, path, &plaintext));
 
     try tmp.dir.writeFile(io, .{ .sub_path = "directory.key", .data = "envelope" });
-    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.requirePlaintext(io, path));
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.inspectWriter(io, path, &plaintext));
     try std.testing.expect(try Journal.enrollment(io, tmp.dir, .provision) == null);
     try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, .recover));
     try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, .retained));
     try tmp.dir.writeFile(io, .{ .sub_path = "wal.protection", .data = "tag" });
-    try std.testing.expectError(error.LsmDirectoryKeyRequired, Journal.requirePlaintext(io, path));
+    try std.testing.expectError(error.LsmDirectoryKeyRequired, Journal.inspectWriter(io, path, &plaintext));
     for (modes) |mode| {
         try std.testing.expect(try Journal.isEnrolled(io, path, mode));
         const files = (try Journal.enrollment(io, tmp.dir, mode)).?;
@@ -485,10 +587,39 @@ test "replica protection distinguishes interrupted enrollment from immutable pla
         try std.testing.expectEqual(3, files.marker.size);
     }
     try tmp.dir.deleteFile(io, "directory.key");
-    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.requirePlaintext(io, path));
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.inspectWriter(io, path, &plaintext));
     for (modes) |mode| try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, mode));
     try tmp.dir.createDir(io, "directory.key", .default_dir);
     try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, .provision));
+}
+
+test "replica protection shares writer enrollment across provisioning and rejoin" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "journal" });
+    defer alloc.free(path);
+    const Options = struct { directory_keyring: ?struct { create_if_missing: bool } = null };
+    const provision = Options{ .directory_keyring = .{ .create_if_missing = true } };
+    const recover = Options{ .directory_keyring = .{ .create_if_missing = false } };
+
+    try std.testing.expect(!try Journal.inspectWriter(io, path, &provision));
+    try std.testing.expectError(error.FileNotFound, Journal.inspectWriter(io, path, &recover));
+    try tmp.dir.createDir(io, "journal", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "journal/directory.key", .data = "envelope" });
+    try std.testing.expect(!try Journal.inspectWriter(io, path, &provision));
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.inspectWriter(io, path, &recover));
+    try tmp.dir.createDir(io, "journal/wal.protection", .default_dir);
+    for ([_]Options{ provision, recover }) |options| {
+        try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.inspectWriter(io, path, &options));
+    }
+    try tmp.dir.deleteDir(io, "journal/wal.protection");
+    try tmp.dir.writeFile(io, .{ .sub_path = "journal/wal.protection", .data = "tag" });
+    try std.testing.expect(try Journal.inspectWriter(io, path, &recover));
+    try std.testing.expect(try Journal.inspectWriter(io, path, &provision));
 }
 
 test "replica protection rejects dangling and redirected enrollment files" {
@@ -552,8 +683,10 @@ test "replica protection shared WAL admission distinguishes recovery and retaine
         };
         var native = NativeOptions{};
         native.lsm_options.directory_key = 1;
+        try std.testing.expectError(error.InvalidConfiguration, Journal.inspectWriter(std.testing.io, "unused", &native));
         try std.testing.expectError(error.InvalidConfiguration, journal.bind(&native, &buffer, "keys", .retained));
         native.lsm_options = .{ .wal_protection = 1 };
+        try std.testing.expectError(error.InvalidConfiguration, Journal.inspectWriter(std.testing.io, "unused", &native));
         try std.testing.expectError(error.InvalidConfiguration, journal.bind(&native, &buffer, "keys", .retained));
         try std.testing.expect(native.directory_keyring == null and !native.read_only);
         native.lsm_options = .{};
@@ -844,11 +977,19 @@ test "replica protection validates the live plan before session recovery" {
     };
     const raft = try Backend.raft.live(Env.valid);
     try std.testing.expect(raft.raftTransfer());
+    try std.testing.expectError(error.UnsupportedRaftReturnHost, raft.requireRaftReturnStaging());
+    inline for (std.meta.tags(Backend)) |backend| {
+        var plan: LivePlan = .{ .backend = backend, .primary = null, .data = null };
+        try plan.requireRaftReturnStaging();
+        plan.primary = "primary";
+        try std.testing.expectError(error.UnsupportedRaftReturnHost, plan.requireRaftReturnStaging());
+    }
     try std.testing.expectEqual(@as(u64, 12), raft.checkpoint_entries.?);
     try std.testing.expectError(error.InvalidConfiguration, Backend.raft.live(Env.partial));
     const donor = try Backend.quepaxa.live(Env.quepaxa);
     try std.testing.expectEqualStrings("primary", donor.primary.?);
     try std.testing.expect(!donor.raftPrimary());
     try std.testing.expect(!donor.raftTransfer());
+    try std.testing.expectError(error.UnsupportedRaftReturnHost, donor.requireRaftReturnStaging());
     try std.testing.expectError(error.InvalidConfiguration, Backend.quepaxa.live(Env.wrongCheckpoint));
 }

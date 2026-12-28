@@ -323,6 +323,9 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     lsm_backend_bench_compare_step.dependOn(&b.addInstallArtifact(lsm_backend_bench_compare, .{}).step);
 
     const wal_bench_wal_mod = makeStorageBenchModule(b, wal_bench_root, optimize, native_bench_options, antfly_imports);
+    // Server fixtures also reach voter_wal through the storage test root.
+    // Keep that file and its types in a single module.
+    wal_bench_wal_mod.addImport("quepaxa", quepaxa_mod);
     const quepaxa_wal_test = b.createModule(.{
         .root_source_file = b.path("bench/consensus/wal_recovery_test.zig"),
         .target = target,
@@ -331,14 +334,6 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     });
     quepaxa_wal_test.addImport("wal", wal_bench_wal_mod);
     quepaxa_wal_test.addImport("quepaxa", quepaxa_mod);
-    const voter_wal_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/quepaxa/voter_wal.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    voter_wal_mod.addImport("antfly_runtime_fs", antfly_imports.runtime_fs);
-    voter_wal_mod.addImport("quepaxa", quepaxa_mod);
-    quepaxa_wal_test.addImport("quepaxa_voter_wal", voter_wal_mod);
     const run_quepaxa_wal_test = b.addRunArtifact(b.addTest(.{
         .root_module = quepaxa_wal_test,
         .filters = &.{"QuePaxa "},
@@ -360,7 +355,13 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         module.addImport("raft_engine", raft_engine_mod);
         module.addImport("quepaxa", quepaxa_mod);
         if (comptime std.mem.eql(u8, suite[1], "metadata_replication_test.zig")) module.addImport("httpx", httpx_mod);
-        const run = b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = &.{"QuePaxa HTTP"} }));
+        const http_tests = b.addTest(.{ .root_module = module, .filters = &.{"QuePaxa HTTP"} });
+        // The Debug catalog fixtures keep a quorum and hybrid proof
+        // payloads on the test thread while replaying retained snapshots.
+        if (comptime std.mem.eql(u8, suite[1], "metadata_replication_test.zig")) {
+            if (optimize == .debug) http_tests.stack_size = 32 * 1024 * 1024;
+        }
+        const run = b.addRunArtifact(http_tests);
         b.step(suite[0], suite[2]).dependOn(&run.step);
         quepaxa_http.dependOn(&run.step);
     }
@@ -395,6 +396,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .root_source_file = b.path("bench/consensus/raft_replica_process.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = options.strip,
     });
     raft_replica_module.addImport("antfly", antfly_mod);
     raft_replica_module.addImport("raft_engine", raft_engine_mod);
@@ -422,7 +424,9 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .root_source_file = b.path("pkg/antfly/src/replication/handoff.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = options.strip,
     });
+    receipt_module.addImport("replication_checkpoint", antfly_imports.replication_checkpoint);
     receipt_module.addImport("quepaxa", quepaxa_mod);
     receipt_module.addImport("raft_engine", raft_engine_mod);
     const receipt_tests = b.addTest(.{ .root_module = receipt_module });
@@ -431,6 +435,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .root_source_file = b.path("bench/consensus/handoff_fixture.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = options.strip,
     });
     source_tests.addImport("antfly", antfly_mod);
     source_tests.addImport("quepaxa", quepaxa_mod);

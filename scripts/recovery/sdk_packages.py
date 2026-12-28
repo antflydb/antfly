@@ -170,7 +170,7 @@ def verify_replays(report):
 def qualify(binary, library):
     tools = {
         "antfly": binary.resolve(strict=True),
-        "libcrypto": library.resolve(strict=True),
+        "libcrypto": local.manifest_library(library),
     }
     env = local.local_environment(
         tools, (("openssl", "ANTFLY_PQ_OPENSSL"), ("node", None))

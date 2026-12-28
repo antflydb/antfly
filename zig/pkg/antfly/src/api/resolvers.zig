@@ -363,7 +363,7 @@ pub fn validateNamespaces(server: anytype, allocator: std.mem.Allocator, table_n
     defer arena.deinit();
     const a = arena.allocator();
     const desired = try configs(a, indexes);
-    if (desired.len == 0 or !server.source.vtable.supports_resolver_catalog_read) return;
+    if (desired.len == 0 or !server.source.supports(.resolver_catalog_read)) return;
     // Native authority can retain retired identities outside indexes_json.
     const page = try readResolverCatalog(server, a, .{ .table_name = table_name, .projection_names = &.{}, .query_execution = false }, request);
     const prior = page.configs orelse try configs(a, page.executionIndexes());
@@ -490,8 +490,8 @@ fn execute(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name:
     const entity_mutation = op == .proposal_create or op == .proposal_accept or op == .proposal_reject or op == .entity_merge or op == .entity_unmerge or op == .entity_suppress or op == .entity_unsuppress or op == .entity_distinct;
     // All resolver resources use the same scoped source cut. Full snapshots
     // remain only for sources without the private catalog-read capability.
-    const page: ?catalog_read.Page = if (server.source.vtable.supports_resolver_catalog_read)
-        try readResolverCatalog(server, a, .{ .table_name = table_name, .projection_names = if (op == .list) null else if (resolver_name.len > 0) &.{resolver_name} else &.{}, .routing_siblings = op == .render or op == .resolve, .query_execution = op == .resolve, .compact_query = server.source.vtable.supports_resolver_authority and (op == .render or op == .resolve), .policy_descriptors = server.source.vtable.supports_resolver_authority and (op == .render or op == .resolve), .authority_admission = server.source.vtable.supports_resolver_authority and (entity_mutation or op == .entity_redirects or op == .entity_progress or op == .proposals or op == .proposal) }, request)
+    const page: ?catalog_read.Page = if (server.source.supports(.resolver_catalog_read))
+        try readResolverCatalog(server, a, .{ .table_name = table_name, .projection_names = if (op == .list) null else if (resolver_name.len > 0) &.{resolver_name} else &.{}, .routing_siblings = op == .render or op == .resolve, .query_execution = op == .resolve, .compact_query = server.source.supports(.resolver_authority) and (op == .render or op == .resolve), .policy_descriptors = server.source.supports(.resolver_authority) and (op == .render or op == .resolve), .authority_admission = server.source.supports(.resolver_authority) and (entity_mutation or op == .entity_redirects or op == .entity_progress or op == .proposals or op == .proposal) }, request)
     else
         null;
     const adoption_revision = if (page) |value| @as(?u64, value.revision) else if (entity_mutation and server.source.vtable.linearizable_routing_snapshot != null) blk: {
@@ -521,7 +521,7 @@ fn execute(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name:
         const stamp = if (plan.changed) try server.source.replaceTableDefinitionStamped(table.*, replacement) else null;
         return response(alloc, 202, .{ .resolver = resolver_name, .changed = plan.changed, .revision = plan.revision, .replay_sequence = plan.revision, .replay_sequence_kind = "resolver_revision", .metadata_commit = stamp, .applied = false });
     }
-    var query_fence: ?QueryFence = if (server.source.vtable.supports_resolver_authority and (op == .render or op == .resolve)) try QueryFence.init(a, page orelse return error.UnsupportedOperation, resolver_name, if (op == .render) .render else .resolve) else null;
+    var query_fence: ?QueryFence = if (server.source.supports(.resolver_authority) and (op == .render or op == .resolve)) try QueryFence.init(a, page orelse return error.UnsupportedOperation, resolver_name, if (op == .render) .render else .resolve) else null;
     const cfg = try findConfig(all, resolver_name);
     // No primary record backs an ad-hoc mention. Never render a marker
     // literally or allow a request body to choose a candidate domain.
@@ -552,7 +552,7 @@ fn execute(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name:
             const projected = try queryConfig(server, alloc, a, cfg, &.{minted}, &.{mention.text}, false, request, if (query_fence) |*fence| fence else null);
             const current = projected.config;
             const identity = if (query_fence) |fence| if (fence.profiles.get(cfg.name)) |profile| profile.id else null else null;
-            if (server.source.vtable.supports_resolver_authority and cfg.namespace_curation_table_id != 0) {
+            if (server.source.supports(.resolver_authority) and cfg.namespace_curation_table_id != 0) {
                 if (projected.complete_aliases) try parsed.installQueryProjection(a, if (projected.complete_suppression) null else identity, current.suppress_json, current.merges, current.curation_json, &.{minted}) else try parsed.installQueryPolicy(a, identity, cfg.aliases, cfg.suppress_json, current.merges, current.curation_json, &.{minted});
             } else try parsed.installCachedPolicy(current.aliases, current.merges, current.suppress_json, current.curation_json);
             const index = parsed.alias_index.?;
@@ -792,7 +792,7 @@ fn scanEntityConsumers(server: anytype, owner: std.mem.Allocator, snapshot: anyt
         for (stored.namespaces) |namespace| try adopted_storage.put(owner, namespace.key_template, {});
         break :blk &adopted_storage;
     };
-    if (server.source.vtable.supports_resolver_catalog_read) {
+    if (server.source.supports(.resolver_catalog_read)) {
         var cursor: ?[]const u8 = null;
         defer if (cursor) |value| owner.free(value);
         var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -805,7 +805,7 @@ fn scanEntityConsumers(server: anytype, owner: std.mem.Allocator, snapshot: anyt
             var arena = std.heap.ArenaAllocator.init(owner);
             defer arena.deinit();
             const scratch = arena.allocator();
-            const page = try readResolverCatalog(server, scratch, .{ .table_name = entity_table.name, .mode = .consumers, .key = key, .expected_revision = adoption_revision, .cursor = cursor, .compact_consumers = server.source.vtable.supports_resolver_authority, .cold_only = if (@TypeOf(context) == *EntityDiscovery) context.cold_only else false }, request);
+            const page = try readResolverCatalog(server, scratch, .{ .table_name = entity_table.name, .mode = .consumers, .key = key, .expected_revision = adoption_revision, .cursor = cursor, .compact_consumers = server.source.supports(.resolver_authority), .cold_only = if (@TypeOf(context) == *EntityDiscovery) context.cold_only else false }, request);
             var pending: std.ArrayList(ConsumerConfig) = .empty;
             var source_reads: std.ArrayList([]const u8) = .empty;
             var cold_profiles: std.StringHashMapUnmanaged(native_authority.AliasProfile) = .empty;
@@ -899,7 +899,7 @@ const proposals_key = curation.proposals_key;
 const ProposalEdit = struct { id: []const u8, decision: resolver.curation.ProposalDecision };
 const native_authority = @import("../metadata/resolver_authority.zig");
 fn readNativeAuthority(server: anytype, a: std.mem.Allocator, table: anytype, input: native_authority.Read, request: operation.RequestContext, cut: ?u64) !?native_authority.View {
-    if (!server.source.vtable.supports_resolver_authority) return null;
+    if (!server.source.supports(.resolver_authority)) return null;
     const root = try std.json.parseFromSliceLeaky(std.json.Value, a, if (table.indexes_json.len == 0) "{}" else table.indexes_json, .{});
     if (!native_authority.isNative(root)) return null;
     const bytes = try server.source.systemCatalog(a, request, .{ .resolver_catalog_read = .{ .table_name = table.name, .table_id = table.table_id, .mode = .authority, .authority = input, .expected_revision = cut } });
@@ -915,7 +915,7 @@ fn withNativeAuthority(a: std.mem.Allocator, root: *std.json.Value, view: native
 }
 fn publishAuthority(server: anytype, a: std.mem.Allocator, table: anytype, root: std.json.Value, view: ?native_authority.View, owned: []const []const u8, cut: ?u64, request: operation.RequestContext, admission: ?native_authority.Admission) !?@import("../metadata/api.zig").CatalogMutationStamp {
     var replacement = table.*;
-    if (!server.source.vtable.supports_resolver_authority) {
+    if (!server.source.supports(.resolver_authority)) {
         replacement.indexes_json = try std.json.Stringify.valueAlloc(a, root, .{});
         return server.source.replaceTableDefinitionStamped(table.*, replacement);
     }
@@ -992,7 +992,7 @@ fn observeProposalDecision(server: anytype, alloc: std.mem.Allocator, a: std.mem
     // Plain rejections have no policy publication to wait for. Rejections
     // that pinned a pair carry a nonzero namespace revision like acceptances.
     const has_policy = proposal.state == .accepted or (proposal.decided != null and proposal.decided.?.revision > 0);
-    const native_progress = server.source.vtable.supports_resolver_authority;
+    const native_progress = server.source.supports(.resolver_authority);
     const progress_url = try std.fmt.allocPrint(a, "../../entities/{s}/progress", .{try @import("http_client.zig").percentEncodePathComponent(a, proposal.key)});
     if (native_progress and has_policy and wait == null) return response(alloc, 202, .{ .proposal = proposal, .changed = false, .complete = true, .atomicity = "namespace", .applied = false, .results = std.json.Value{ .array = std.json.Array.init(a) }, .progress_url = progress_url });
     var results = std.json.Array.init(a);
@@ -1026,7 +1026,7 @@ fn proposalOperation(server: anytype, alloc: std.mem.Allocator, a: std.mem.Alloc
     var root = try std.json.parseFromSliceLeaky(std.json.Value, a, if (table.indexes_json.len == 0) "{}" else table.indexes_json, .{});
     var native: ?native_authority.View = null;
     var owned_templates: std.ArrayList([]const u8) = .empty;
-    if (server.source.vtable.supports_resolver_authority) {
+    if (server.source.supports(.resolver_authority)) {
         var input: native_authority.Read = .{ .mode = .proposal, .id = id };
         if (op == .proposal_create) {
             const proposed = try std.json.parseFromSliceLeaky(resolver.curation.ProposalRequest, a, body, .{});
@@ -1105,7 +1105,7 @@ fn proposalOperation(server: anytype, alloc: std.mem.Allocator, a: std.mem.Alloc
     try root.object.put(a, proposals_key, try json(a, state));
     var replacement = table.*;
     replacement.indexes_json = try std.json.Stringify.valueAlloc(a, root, .{});
-    if (op == .proposal_create and !server.source.vtable.supports_resolver_authority) try validateProposalPublicationCapacity(alloc, replacement, state);
+    if (op == .proposal_create and !server.source.supports(.resolver_authority)) try validateProposalPublicationCapacity(alloc, replacement, state);
     try request.ensureActive();
     _ = try publishAuthority(server, a, table, root, native, owned_templates.items, adoption_revision, request, admission);
     if (op == .proposal_create) return response(alloc, 200, try findProposal(state, try resolver.curation.proposalId(a, try std.json.parseFromSliceLeaky(resolver.curation.ProposalRequest, a, body, .{}))));
@@ -1131,7 +1131,7 @@ fn entityOperation(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocat
     var discovery: EntityDiscovery = .{ .a = a, .owner = alloc, .namespaces = &namespaces, .stored = stored, .adoption_revision = adoption_revision, .standalone = server.cfg.deployment_mode == .standalone, .key = key, .observations = op != .entity_redirects, .aliases = op == .entity_merge or op == .entity_unmerge, .authority_table_id = if (native != null) entity_table.table_id else 0 };
     defer discovery.deinit();
     try discovery.bindProfiles(native);
-    discovery.retain_consumers = input.wait != null or !server.source.vtable.supports_resolver_authority;
+    discovery.retain_consumers = input.wait != null or !server.source.supports(.resolver_authority);
     discovery.cold_only = input.wait == null and native != null and native.?.profiles_indexed and native.?.has_consumers != null;
     // An adopted namespace is self-contained. Inspection does not depend on
     // source consumers or copy their static/projected policy into the request.
@@ -1231,7 +1231,7 @@ fn entityOperation(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocat
     const stamp = if (changed) try publishAuthority(server, a, entity_table, root, native, namespaces.keys(), adoption_revision, request, admission) else null;
     var outcomes = std.json.Array.init(a);
     for (namespaces.values()) |namespace| try outcomes.append(try json(a, .{ .key_template = namespace.key_template, .revision = namespace.revision, .changed = changed, .absorbed = absorbed_results.get(namespace.key_template) orelse &.{} }));
-    if (!server.source.vtable.supports_resolver_authority) {
+    if (!server.source.supports(.resolver_authority)) {
         var results = std.json.Array.init(a);
         var applied = true;
         for (discovery.consumers.items, try observeConsumers(server, a, discovery.consumers.items, namespaces, input.wait, request)) |consumer, progress| {
@@ -1281,7 +1281,7 @@ fn progressHeadsDigest(a: std.mem.Allocator, view: native_authority.View) ![32]u
 }
 fn entityProgress(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator, table: anytype, key: []const u8, query: []const u8, request: operation.RequestContext, cut: ?u64) !@import("public_table_http.zig").OwnedResponse {
     try server.authorizeTableReads(a, request, &.{table.name});
-    if (!server.source.vtable.supports_resolver_authority) return error.UnsupportedOperation;
+    if (!server.source.supports(.resolver_authority)) return error.UnsupportedOperation;
     const input = try entityProgressQuery(a, query);
     const cursor: ?EntityProgressCursor = if (input.cursor) |value| curation.decodeToken(EntityProgressCursor, a, value) catch |err| return if (err == error.OutOfMemory) err else error.InvalidResolverCurationRequest else null;
     if (cursor) |value| if (value.table_id != table.table_id or value.revision != (cut orelse 0) or !std.mem.eql(u8, &value.key_digest, &catalog_read.keyDigest(key))) return error.CatalogGenerationChanged;
@@ -1439,7 +1439,7 @@ fn observeReplayTargetsMode(server: anytype, a: std.mem.Allocator, table_name: [
         const scratch = iteration.allocator();
         var observation_request = try request.platformDeadline();
         if (wait != null) observation_request.deadline_ns = @min(observation_request.deadline_ns orelse std.math.maxInt(u64), deadline);
-        const scoped = server.source.vtable.supports_resolver_catalog_read;
+        const scoped = server.source.supports(.resolver_catalog_read);
         const page: ?catalog_read.Page = if (scoped) readResolverCatalog(server, scratch, .{ .table_name = table_name, .projection_names = &.{}, .identity_only = true }, observation_request) catch |err| {
             try request.ensureActive();
             if (err == error.DeadlineExceeded and clock.monotonicNs() >= deadline) return pendingProgress(a, targets.len, @errorName(err));
@@ -1596,7 +1596,7 @@ const QueryFence = struct {
 /// before returning. Legacy source-owned configs already carry their policy.
 const QueryConfig = struct { config: Config, complete_aliases: bool = false, complete_suppression: bool = false };
 fn queryConfig(server: anytype, owner: std.mem.Allocator, a: std.mem.Allocator, cfg: Config, seeds: []const []const u8, texts: []const []const u8, distinct: bool, request: operation.RequestContext, fence: ?*const QueryFence) !QueryConfig {
-    if (!server.source.vtable.supports_resolver_authority or cfg.namespace_curation_table_id == 0) return .{ .config = cfg };
+    if (!server.source.supports(.resolver_authority) or cfg.namespace_curation_table_id == 0) return .{ .config = cfg };
     var joined: native_authority.records.QueryPolicyUnion = .{};
     var seed_offset: usize = 0;
     var text_offset: usize = 0;
@@ -1716,7 +1716,7 @@ fn resolveQuery(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator,
             try confirm(ptr);
             const current = projected.config;
             const identity = if (self.fence) |captured| if (captured.profiles.get(policy_cfg.name)) |profile| profile.id else null else null;
-            if (self.server.source.vtable.supports_resolver_authority and policy_cfg.namespace_curation_table_id != 0) {
+            if (self.server.source.supports(.resolver_authority) and policy_cfg.namespace_curation_table_id != 0) {
                 if (projected.complete_aliases) try target.installQueryProjection(allocator, if (projected.complete_suppression) null else identity, current.suppress_json, current.merges, current.curation_json, seeds.keys()) else try target.installQueryPolicy(allocator, identity, policy_cfg.aliases, policy_cfg.suppress_json, current.merges, current.curation_json, seeds.keys());
             } else try target.installCachedPolicy(current.aliases, current.merges, current.suppress_json, current.curation_json);
         }
@@ -1834,7 +1834,7 @@ fn resolveQuery(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator,
     for (all) |item| if (!item.retired) try active.append(a, item);
     try Bridge.confirm(&bridge);
     var guarded: ?QueryEmbeddings = if (embedding) |*value| .{ .provider = value.denseInterface(), .admission = admission } else null;
-    const result = try local.storage_db_resolution_runtime.resolveQueryExtractionWithPolicyAlloc(a, active.items, &cfg, extraction, candidates.candidateSource(), if (guarded) |*value| value.interface() else null, if (server.source.vtable.supports_resolver_authority) .{ .ptr = &bridge, .prepare = Bridge.prepare, .replaces_configured_policy = true } else null);
+    const result = try local.storage_db_resolution_runtime.resolveQueryExtractionWithPolicyAlloc(a, active.items, &cfg, extraction, candidates.candidateSource(), if (guarded) |*value| value.interface() else null, if (server.source.supports(.resolver_authority)) .{ .ptr = &bridge, .prepare = Bridge.prepare, .replaces_configured_policy = true } else null);
     _ = try Bridge.bind(&bridge, a, bridge.bindings.keys());
     if (fence) |pinned| try pinned.verify(server, a, request) else {
         if (!std.mem.eql(u8, try readResolverIndexes(server, a, table.name, request), table.indexes_json)) return error.Busy;
@@ -1846,7 +1846,7 @@ fn resolveQuery(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator,
 /// Query-time embedding configuration and final source validation share the
 /// scoped definition path, including nested reads after candidate execution.
 fn readResolverIndexes(server: anytype, a: std.mem.Allocator, name: []const u8, request: operation.RequestContext) ![]const u8 {
-    if (server.source.vtable.supports_resolver_catalog_read) return (try readResolverCatalog(server, a, .{ .table_name = name, .projection_names = &.{} }, request)).table.indexes_json;
+    if (server.source.supports(.resolver_catalog_read)) return (try readResolverCatalog(server, a, .{ .table_name = name, .projection_names = &.{} }, request)).table.indexes_json;
     var snapshot = (try server.source.linearizableSnapshot(request)) orelse return error.TableNotFound;
     defer server.source.freeAdminSnapshot(&snapshot);
     return a.dupe(u8, (try tableByName(&snapshot, name)).indexes_json);

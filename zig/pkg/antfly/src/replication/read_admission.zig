@@ -45,6 +45,45 @@ pub const HotStandbyReadGate = union(enum) {
     }
 };
 
+/// Multiple catalog lookups can precede one submission. Use a single
+/// absolute cutoff across the reads. Only the admission path can report an
+/// internal timeout as unavailable before calling the destination.
+pub const LookupBudget = struct {
+    const Context = @import("antfly_local_sources").api_operation.RequestContext;
+    pub const catalog_timeout_ms: u32 = 5000;
+    cutoff: ?u64 = null,
+
+    pub fn start(milliseconds: u32) LookupBudget {
+        return .{ .cutoff = @import("antfly_platform").time.monotonicNs() +| @as(u64, milliseconds) * std.time.ns_per_ms };
+    }
+
+    pub fn bind(self: LookupBudget, request: Context) !Context {
+        const cutoff = self.cutoff orelse return request;
+        var local = try request.platformDeadline();
+        local.deadline_ns = earliestDeadline(local.deadline_ns, cutoff);
+        return local;
+    }
+
+    pub fn failure(self: LookupBudget, request: Context, err: anyerror) anyerror {
+        if (self.cutoff == null or (err != error.Timeout and err != error.DeadlineExceeded)) return err;
+        request.ensureActive() catch |caller_error| return caller_error;
+        return error.ReadUnavailable;
+    }
+};
+
+test "managed point route admission preserves one lookup budget and distinguishes the caller deadline" {
+    const budget = LookupBudget.start(LookupBudget.catalog_timeout_ms);
+    const first = try budget.bind(.{});
+    const next = try budget.bind(.{ .setting_admin = true });
+    try std.testing.expectEqual(first.deadline_ns, next.deadline_ns);
+    try std.testing.expect(next.setting_admin);
+    const cutoff = first.deadline_ns.? - std.time.ns_per_ms;
+    try std.testing.expectEqual(cutoff, (try budget.bind(.{ .deadline_ns = cutoff })).deadline_ns.?);
+    try std.testing.expectEqual(@as(anyerror, error.ReadUnavailable), budget.failure(.{}, error.DeadlineExceeded));
+    try std.testing.expectEqual(@as(anyerror, error.DeadlineExceeded), budget.failure(.{ .deadline_ns = 1 }, error.Timeout));
+    try std.testing.expectEqual(@as(anyerror, error.MetadataMutationOutcomeUnknown), budget.failure(.{}, error.MetadataMutationOutcomeUnknown));
+}
+
 pub fn earliestDeadline(a: ?u64, b: ?u64) ?u64 {
     if (a) |left| return if (b) |right| @min(left, right) else left;
     return b;

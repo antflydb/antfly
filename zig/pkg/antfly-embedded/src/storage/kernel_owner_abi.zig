@@ -96,7 +96,10 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 154 combines the source work authority and initial child retirement inspection with encrypted native progress.
 // Version 155 adds cache occupancy, serving WAL ownership, per-slice
 // demand, pressure and allocation origins to storage memory telemetry.
-pub const abi_version: u32 = 155;
+// Version 156 carries model selection and ordered replay observations through the artifact owner.
+// Version 157 prevents older snapshot receivers from silently ignoring the
+// recipient's choice of replicated LEANN storage.
+pub const abi_version: u32 = 157;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -134,7 +137,8 @@ pub const WalOpenRequest = extern struct {
     /// 0 plain, 1 managed enrollment or reopen, 2 managed existing only.
     /// Previous owners reject values greater than one before opening a WAL.
     has_directory_keyring: u8 = 0,
-    _reserved0: [4]u8 = @splat(0),
+    disable_compression: u8 = 0,
+    _reserved0: [3]u8 = @splat(0),
     directory_owner: BorrowedBytes = .{},
     keyring_path: BorrowedBytes = .{},
     wrapping_key_id: BorrowedBytes = .{},
@@ -705,6 +709,16 @@ pub const ManagedFileStageCheckpointRequest = extern struct {
     receipt_proof: ManagedFileApplyResult = .{},
 };
 
+/// Internal to the controlled learner handoff. No mounted primary or
+/// caller-supplied file key material crosses this boundary.
+pub const ManagedFileIncomingRequest = extern struct {
+    authorization: BorrowedBytes,
+    snapshot_registry: BorrowedBytes,
+    root: BorrowedBytes,
+    sealed_manifest: BorrowedBytes,
+    primary_path: BorrowedBytes,
+};
+
 pub const ManagedFileStageRotationRequest = extern struct {
     checkpoint: ManagedFileCheckpointRequest,
     sequence: u64,
@@ -740,7 +754,9 @@ pub const MetadataApplyOpenRequest = extern struct {
     version: u32 = abi_version,
     no_sync: u8 = 0,
     read_only: u8 = 0,
-    _reserved0: u16 = 0,
+    /// The native owner must check the backing file before using a borrowed
+    /// system store. The control-side store is only an opaque proxy.
+    require_protected_borrowed_store: u16 = 0,
     context: ?*anyopaque = null,
     root_dir: BorrowedBytes = .{},
     /// Existing process-owned durable system keyspace. Retained by the callee.
@@ -1513,6 +1529,9 @@ pub const ArtifactWorkHooks = extern struct {
 };
 
 pub const RuntimeHooksConfig = extern struct {
+    /// Borrowed until close joins the owner's workers. Only the registry
+    /// advances this word, and only for this exact installed descriptor.
+    artifact_catalog_revision: ?*const u64 = null,
     artifact_publication_ctx: ?*anyopaque = null,
     /// Zero means queue admission only. Native producers must observe their
     /// durable receipt before reporting output or coverage as complete.
@@ -2351,6 +2370,9 @@ pub const SyncLevel = enum(u32) {
     full_text = 2,
     enrichments = 3,
     full_index = 4,
+    /// Internal read barrier after an applied quorum ReadState. Requires
+    /// a target. This is never an acknowledgement level for mutations.
+    quorum_read = 5,
 };
 
 /// Fixed visibility target, borrowed across bounded waits. A later slice
@@ -2449,7 +2471,8 @@ pub const NativePrimaryBackupArtifact = extern struct {
 
 pub const SnapshotPrepareRequest = extern struct {
     version: u32 = abi_version,
-    _reserved0: u32 = 0,
+    /// Formerly reserved. Zero retains the local Raft projection layout.
+    replicated_leann: u32 = 0,
     path: BorrowedBytes = .{},
     table_name: BorrowedBytes = .{},
     group_id: u64 = 0,
@@ -2903,6 +2926,11 @@ pub extern fn antfly_managed_file_stage_inherited_checkpoint(
     owner: ?*anyopaque,
     request: *const ManagedFileStageCheckpointRequest,
     wrapping_digest: *const [32]u8,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_import_learner(
+    request: *const ManagedFilePrepareRequest,
+    incoming: *const ManagedFileIncomingRequest,
 ) callconv(.c) Status;
 
 pub extern fn antfly_managed_file_stage_rotation(

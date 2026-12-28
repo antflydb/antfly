@@ -44,7 +44,7 @@ test "boundary dispatcher preserves readiness and storage contention across runt
             return TestBoundary.local_dispatch(contract, callback, args, output);
         }
     };
-    for ([_]anyerror{ error.MetricNotReady, error.MetricStale, error.FileBusy, error.WouldBlock, error.RelationalCheckViolation, error.SqlStatementReadUnavailable, error.TransactionPrepareAbortedUnavailable, error.PreDispatchDecisionAdmissionUnavailable }) |err| {
+    for ([_]anyerror{ error.MetricNotReady, error.MetricStale, error.FileBusy, error.WouldBlock, error.RelationalCheckViolation, error.SqlStatementReadUnavailable, error.TransactionPrepareAbortedUnavailable, error.PreDispatchDecisionAdmissionUnavailable, error.ShardWorkChanged, error.MissingAgentPlacement, error.StreamWriteFailed }) |err| {
         try std.testing.expectError(err, TestBoundary.call("query", &Callbacks.foreignDispatch, &Callbacks.query, .{&err}));
         try std.testing.expectError(err, TestBoundary.callRemote("query", &Callbacks.foreignDispatch, &Callbacks.query, .{&err}));
     }
@@ -368,6 +368,10 @@ test "boundary dispatcher preserves local calls and maps cross-unit calls" {
             return error.DistributedQueryUnavailable;
         }
 
+        fn localJoinWorker(_: *u32) anyerror!void {
+            return error.JoinWorkerOwnedLocally;
+        }
+
         fn malformedGeneratedToolArguments(_: *u32) anyerror!void {
             return error.InvalidGeneratedToolArguments;
         }
@@ -438,6 +442,10 @@ test "boundary dispatcher preserves local calls and maps cross-unit calls" {
     try std.testing.expectError(
         error.ProposalDropped,
         TestBoundary.call("retryable_fail", &callbacks.foreignDispatch, &callbacks.retryableFail, .{&base}),
+    );
+    try std.testing.expectError(
+        error.JoinWorkerOwnedLocally,
+        TestBoundary.call("retryable_fail", &callbacks.foreignDispatch, &callbacks.localJoinWorker, .{&base}),
     );
     try std.testing.expectError(
         error.ReadIndexTimeout,

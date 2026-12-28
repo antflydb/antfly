@@ -72,6 +72,7 @@ const public_table_http = @import("public_table_http.zig");
 const query_request_diagnostics = @import("query_request_diagnostics.zig");
 const stored_destination_authorization = @import("antfly_local_sources").api_stored_destination_authorization;
 const tables_api = @import("tables.zig");
+const catalog_create = @import("catalog_create.zig");
 const table_contract = @import("table_contract.zig");
 const table_index_config = @import("antfly_local_sources").api_table_index_config;
 const table_reads = if (builtin.is_test) @import("antfly_source_root").antfly_sources.table_reads else @import("antfly_local_sources").api_table_read_source;
@@ -265,10 +266,10 @@ test "initial foreign-key create distinguishes unknown admission from accepted w
         .child_table_id = 2,
         .state = .pending,
     };
-    try std.testing.expectEqual(@as(u16, 202), AntflyApiHandler.fkInitialCreateHttpStatus(base));
+    try std.testing.expectEqual(@as(u16, 202), catalog_create.publicationStatus(base));
     var uncertain = base;
     uncertain.state = .admission_unknown;
-    try std.testing.expectEqual(@as(u16, 409), AntflyApiHandler.fkInitialCreateHttpStatus(uncertain));
+    try std.testing.expectEqual(@as(u16, 409), catalog_create.publicationStatus(uncertain));
 }
 
 test "gzip request bodies are decoded with an expanded-size limit" {
@@ -636,7 +637,7 @@ test "internal capabilities advertise only the serving history apply profile" {
     var handler: AntflyApiHandler = undefined;
     var response = try handler.internalCapabilities(&context);
     defer response.deinit();
-    const Parsed = struct { data_raft_batch_protocol_version: u16, catalog_route_fence_protocol_version: u16 };
+    const Parsed = struct { data_raft_batch_protocol_version: u16, artifact_effect_protocol: u16, catalog_route_fence_protocol_version: u16 };
     var parsed = try std.json.parseFromSlice(Parsed, a, response.body.?, .{});
     defer parsed.deinit();
     const protocol = @import("../common/data_raft_protocol.zig");
@@ -644,6 +645,7 @@ test "internal capabilities advertise only the serving history apply profile" {
     try std.testing.expect(protocol.maximumForHistoryApply(false) < protocol.batch_history_control_protocol_version);
     const expected = if (@import("storage_source_options").control_only) protocol.batch_protocol_version else protocol.batch_history_control_protocol_version - 1;
     try std.testing.expectEqual(expected, parsed.value.data_raft_batch_protocol_version);
+    try std.testing.expectEqual(if (@import("storage_source_options").control_only) protocol.artifact_effect_protocol else @as(u16, 0), parsed.value.artifact_effect_protocol);
     try std.testing.expectEqual(metadata_api.catalog_route_fence_protocol_current, parsed.value.catalog_route_fence_protocol_version);
 }
 
@@ -698,7 +700,7 @@ fn witnessDDLError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
     };
 }
 
-const fk_publication_upgrade_message = "coordinated foreign-key publication requires a metadata cluster upgrade; no schema change was admitted";
+const fk_publication_upgrade_message = catalog_create.upgrade_message;
 
 fn fkPublicationUpgradeRequired(err: anyerror) bool {
     // Only the exact all-member decoder rejection proves the DDL was not
@@ -707,13 +709,12 @@ fn fkPublicationUpgradeRequired(err: anyerror) bool {
     return err == error.TableTopologyProtocolUpgradeRequired;
 }
 
-fn initialFkPublicationError(ctx: *httpx.Context, stage: enum { prepare, begin }, err: anyerror) !httpx.Response {
-    if (fkPublicationUpgradeRequired(err))
-        return AntflyApiHandler.metadataMutationNotAdmittedTextResponse(ctx, fk_publication_upgrade_message);
-    if (err == error.MetadataMutationNotApplied)
-        return AntflyApiHandler.metadataMutationNotAppliedResponse(ctx, "Initial foreign key publication was superseded before application.");
-    if (stage == .prepare and @import("fk_initial_create_plan_builder.zig").transientPreparationRead(err))
-        return AntflyApiHandler.metadataMutationNotAdmittedTextResponse(ctx, "Initial foreign key preparation is temporarily unavailable. No child CREATE was admitted.");
+fn initialFkPublicationError(ctx: *httpx.Context, stage: catalog_create.Stage, err: anyerror) !httpx.Response {
+    if (catalog_create.problem(stage, err)) |failure| return switch (failure.kind) {
+        .json => AntflyApiHandler.jsonErrorResponse(ctx, failure.status, failure.message),
+        .not_admitted => AntflyApiHandler.metadataMutationNotAdmittedTextResponse(ctx, failure.message),
+        .not_applied => AntflyApiHandler.metadataMutationNotAppliedResponse(ctx, failure.message),
+    };
     return witnessDDLError(ctx, err) catch |unexpected| {
         std.log.warn("initial foreign key publication failed stage={s} err={s}", .{ @tagName(stage), @errorName(unexpected) });
         return unexpected;
@@ -883,6 +884,8 @@ const CachedAuthenticatedIdentity = struct {
 /// event. Synchronous writes provide bounded transport backpressure while
 /// the handler retains its request, identity, and query-admission lifetimes.
 const RetrievalSseSink = struct {
+    const denied_event = "{\"error\":\"Forbidden\"}";
+
     admission: ?ApiHttpServer.ManagedReadFence = null,
     context: *httpx.Context,
     writer: ?httpx.Context.StreamWriter = null,
@@ -896,7 +899,7 @@ const RetrievalSseSink = struct {
             // Headers may already be committed. Never forward an upstream
             // diagnostic or leave a client waiting for the final chunk.
             if (self.writer) |*writer| {
-                try writer.writeEvent("error", "{\"error\":\"Forbidden\"}");
+                try writer.writeEvent("error", denied_event);
                 try self.close();
                 self.revoked = true;
             }
@@ -921,6 +924,11 @@ const RetrievalSseSink = struct {
     }
 
     fn emitError(self: *@This(), err: anyerror) !void {
+        // A source grant can be withdrawn while the request credential is
+        // still valid. Once headers are committed, terminate the stream with
+        // the same public denial as a revoked credential.
+        if (retrieval_agent.isReadPolicyError(err))
+            return emitJson(self, self.context.allocator, "error", denied_event);
         if (@import("agent_context.zig").failure(err)) |detail| {
             const json = try std.json.Stringify.valueAlloc(self.context.allocator, detail.payload(err), .{});
             defer self.context.allocator.free(json);
@@ -1062,8 +1070,9 @@ const AgentQueryRunner = struct {
     authenticated_identity: ?AuthenticatedIdentity,
     request_context: managed_embedder.RequestContext,
 
-    fn iface(runner: *@This()) retrieval_agent.QueryRunner {
+    fn iface(runner: *@This(), admission: *const ?ApiHttpServer.ManagedReadFence) retrieval_agent.QueryRunner {
         return .{
+            .authorization = ApiHttpServer.ManagedReadFence.generationControl(admission),
             .ptr = runner,
             .vtable = &.{
                 .build_query = buildQuery,
@@ -1184,18 +1193,17 @@ const AgentQueryRunner = struct {
             .cancellation = runner.request_context.cancellation orelse .none,
         }, logical_name, &catalog_identity);
         defer a.free(table_name);
-        if (catalog_identity) |identity| {
-            if (!http_server_mod.permissionsAllow(identity.permissions, .table, table_name, .read))
-                return error.Forbidden;
-            if (http_server_mod.hasEffectiveRowFilter(identity, table_name))
-                return error.Forbidden;
-        }
         return try runner.server.probeRetrievalIncomingEdges(
             a,
             runner.source,
             table_name,
             index_name,
             keys,
+            catalog_identity,
+            .{
+                .deadline_ns = runner.request_context.deadline_ns,
+                .cancellation = runner.request_context.cancellation orelse .none,
+            },
         );
     }
 };
@@ -1326,6 +1334,14 @@ pub const AntflyApiHandler = struct {
         try self.registerRoutesWithOptions(server, false, true);
         if (agent_mcp) try self.registerMcpRoutes(server, routes.mcp_v1);
         try self.registerRaftAdminRoutes(server);
+    }
+
+    /// A hosted catalog with its own readiness and health checks uses the
+    /// same generated API, without the probes or Raft administration routes.
+    pub fn registerGeneratedRoutesWithoutProbes(self: *AntflyApiHandler, server: *httpx.Server, agent_mcp: bool) !void {
+        try self.installMiddleware(server);
+        try self.registerRoutesWithOptions(server, false, false);
+        if (agent_mcp) try self.registerMcpRoutes(server, routes.mcp_v1);
     }
 
     fn installMiddleware(self: *AntflyApiHandler, server: *httpx.Server) !void {
@@ -1597,6 +1613,27 @@ pub const AntflyApiHandler = struct {
         @import("../request_deadline.zig").tighten(ctx, budget_ms);
     }
 
+    // Keep route registration and budget enforcement inseparable.
+    const publication_routes = blk: {
+        const wire = @import("logical_replication_capture_worker.zig");
+        break :blk .{
+            .{ wire.suffix, internalGroupPublicationCapture },
+            .{ wire.capacity_suffix, internalGroupPublicationCapacity },
+            .{ wire.outbox_suffix, internalGroupPublicationOutbox },
+            .{ wire.terminal_suffix, internalGroupPublicationTerminal },
+            .{ wire.collection_suffix, internalGroupPublicationCollection },
+            .{ wire.outbox_page_suffix, internalGroupPublicationOutboxPage },
+        };
+    };
+
+    fn publicationControlPath(path: []const u8) bool {
+        if (!std.mem.startsWith(u8, path, routes.internal_groups_prefix)) return false;
+        inline for (publication_routes) |route| {
+            if (std.mem.endsWith(u8, path, route[0])) return true;
+        }
+        return std.mem.endsWith(u8, path, @import("replication_source_apply_attestation.zig").route_suffix);
+    }
+
     fn establishInternalPublicationCaptureDeadline(ctx: *httpx.Context) void {
         if (ctx.application_deadline_invalid) return;
         const wire = @import("logical_replication_capture_worker.zig");
@@ -1604,8 +1641,7 @@ pub const AntflyApiHandler = struct {
         const snapshot_route = @import("../metadata/replication_initialization_attestation.zig").route;
         const credential_route = @import("replication_subscription_capture.zig").Credential.route;
         if (!std.mem.eql(u8, path, snapshot_route) and !std.mem.eql(u8, path, credential_route) and
-            (!std.mem.startsWith(u8, path, routes.internal_groups_prefix) or
-                !(std.mem.endsWith(u8, path, wire.suffix) or std.mem.endsWith(u8, path, @import("replication_source_apply_attestation.zig").route_suffix)))) return;
+            !publicationControlPath(path)) return;
         const raw = ctx.header(wire.budget_header) orelse {
             ctx.application_deadline_invalid = true;
             return;
@@ -1932,6 +1968,13 @@ pub const AntflyApiHandler = struct {
                 mutation,
             )) return null;
         }
+        if (mutation.surface == .auth_api_key and ctx.request.method == .DELETE and
+            routes.matchUserApiKey(path) != null and policy.catalog_create_enabled and policy.remote_apply_mutations_enabled)
+        {
+            if (self.api_server.cfg.user_manager) |manager| {
+                if (manager.auth_mutations == .replicated_keys) return null;
+            }
+        }
         if (mutation.disposition != .reject and
             (mutation.disposition != .remote_apply or policy.remote_apply_mutations_enabled))
         {
@@ -2002,6 +2045,16 @@ pub const AntflyApiHandler = struct {
         );
         try ctx.setHeader("Retry-After", "1");
         return textResponse(ctx, 503, message);
+    }
+
+    fn managedBatchOutcomeUnknown(ctx: *httpx.Context) !httpx.Response {
+        const wire = metadata_http_routes.Routes;
+        try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_unknown);
+        return ctx.status(409).json(.{
+            .code = "managed_batch_outcome_unknown",
+            .retryable = false,
+            .@"error" = "managed batch outcome unknown; reconcile before replay",
+        });
     }
 
     fn metadataMutationOutcomeUnknownResponse(ctx: *httpx.Context) !httpx.Response {
@@ -2130,6 +2183,10 @@ pub const AntflyApiHandler = struct {
         }
 
         try server.post("/db/v1/raft/checkpoint-policy/activate", httpx.Handler.bind(self, startManagedCheckpointPolicy));
+        try server.post(metadata_http_routes.Routes.checkpoint_replacement, httpx.Handler.bind(self, changeManagedCheckpoint));
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit")) {
+            try server.postWithBodyLimit(metadata_http_routes.Routes.checkpoint_owner, metadata_http_routes.Routes.checkpoint_owner_max_bytes, httpx.Handler.bind(self, managedCheckpointOwner));
+        } else try server.post(metadata_http_routes.Routes.checkpoint_owner, httpx.Handler.bind(self, managedCheckpointOwner));
         try server.post("/db/v1/changefeeds", httpx.Handler.bind(self, createChangefeed));
         try server.get("/db/v1/changefeeds/:feed_id", httpx.Handler.bind(self, inspectChangefeed));
         try server.delete("/db/v1/changefeeds/:feed_id", httpx.Handler.bind(self, closeChangefeed));
@@ -2314,6 +2371,11 @@ pub const AntflyApiHandler = struct {
             try server.postWithBodyLimit(internal_routes.managed_cohort_attest, attestation_limit, httpx.Handler.bind(self, internalManagedCohortAttest))
         else
             try server.post(internal_routes.managed_cohort_attest, httpx.Handler.bind(self, internalManagedCohortAttest));
+        const statement = @import("context_statement_transport.zig");
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(statement.path, statement.max_request_bytes, httpx.Handler.bind(self, internalContextStatement))
+        else
+            try server.post(statement.path, httpx.Handler.bind(self, internalContextStatement));
         const point_read = @import("managed_point_operations.zig");
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(point_read.confirm_path, 2048, httpx.Handler.bind(self, internalManagedConfirmation))
@@ -2429,12 +2491,9 @@ pub const AntflyApiHandler = struct {
             try server.postWithBodyLimit(table_prefix ++ merge_write.suffix, merge_write.max_body_bytes, httpx.Handler.bind(self, internalGroupOnlineMergeWrite))
         else
             try server.post(table_prefix ++ merge_write.suffix, httpx.Handler.bind(self, internalGroupOnlineMergeWrite));
-        try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").suffix, httpx.Handler.bind(self, internalGroupPublicationCapture));
-        try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").capacity_suffix, httpx.Handler.bind(self, internalGroupPublicationCapacity));
-        try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").outbox_suffix, httpx.Handler.bind(self, internalGroupPublicationOutbox));
-        try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").terminal_suffix, httpx.Handler.bind(self, internalGroupPublicationTerminal));
-        try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").collection_suffix, httpx.Handler.bind(self, internalGroupPublicationCollection));
-        try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").outbox_page_suffix, httpx.Handler.bind(self, internalGroupPublicationOutboxPage));
+        inline for (publication_routes) |route| {
+            try server.post(table_prefix ++ route[0], httpx.Handler.bind(self, route[1]));
+        }
         try server.post(@import("../metadata/replication_initialization_attestation.zig").route, httpx.Handler.bind(self, internalReplicationSnapshotAttestation));
         const credential = @import("replication_subscription_capture.zig").Credential;
         try server.post(credential.route, httpx.Handler.bind(self, internalSubscriptionCredential));
@@ -2495,6 +2554,11 @@ pub const AntflyApiHandler = struct {
     }
 
     fn respondOwnedApiResponseWithAllocator(ctx: *httpx.Context, resp: anytype, alloc: std.mem.Allocator) !httpx.Response {
+        try setOwnedApiResponse(ctx, resp, alloc);
+        return ctx.response.build();
+    }
+
+    fn setOwnedApiResponse(ctx: *httpx.Context, resp: anytype, alloc: std.mem.Allocator) !void {
         defer resp.deinit(alloc);
         const Response = @TypeOf(resp.*);
         _ = ctx.status(resp.status);
@@ -2529,8 +2593,10 @@ pub const AntflyApiHandler = struct {
                 );
             }
         }
-        _ = ctx.response.body(resp.body);
-        return ctx.response.build();
+        // The caller can build the HTTP response after this helper returns.
+        // Keep its body valid even if the producer releases its allocator.
+        const body = try ctx.allocator.dupe(u8, resp.body);
+        _ = ctx.response.bodyOwned(ctx.allocator, body);
     }
 
     fn respondOwnedContextualResponse(
@@ -2546,6 +2612,26 @@ pub const AntflyApiHandler = struct {
         _ = ctx.response.bodyOwned(alloc, resp.body);
         resp.body = &.{};
         return ctx.response.build();
+    }
+
+    // A buffered reply can cross a worker or query boundary after its
+    // producer has finished checking permissions. Fence the original
+    // admission before adopting any headers, status or body, including errors.
+    fn releaseBufferedRead(
+        ctx: *httpx.Context,
+        admission: ?ApiHttpServer.ManagedReadFence,
+        resp: *contextual_operations.OwnedResponse,
+        alloc: std.mem.Allocator,
+        kind: enum { query, agent_job },
+    ) !httpx.Response {
+        if (admission) |live| live.checkAgent() catch {
+            resp.deinit(alloc);
+            return switch (kind) {
+                .query => jsonErrorResponse(ctx, 403, "forbidden"),
+                .agent_job => jsonErrorResponse(ctx, 404, "not found"),
+            };
+        };
+        return respondOwnedContextualResponse(ctx, resp, alloc);
     }
 
     fn respondApiResponseBody(ctx: *httpx.Context, status: u16, body: []const u8) !httpx.Response {
@@ -2569,7 +2655,13 @@ pub const AntflyApiHandler = struct {
         return ctx.response.build();
     }
 
+    fn respondAgentReadConflict(ctx: *httpx.Context, err: anyerror) !?httpx.Response {
+        if (!retrieval_agent.isReadSourceChange(err)) return null;
+        return try jsonErrorResponse(ctx, 409, "The query source changed. Refresh the request and retry.");
+    }
+
     fn respondRetrievalReadError(ctx: *httpx.Context, err: anyerror) !?httpx.Response {
+        if (try respondAgentReadConflict(ctx, err)) |response| return response;
         const payload = retrieval_agent.retryableReadFailure(err) orelse return null;
         try ctx.setHeader("Retry-After", "1");
         return try ctx.status(if (err == error.StorageReadTemporarilyUnavailable or err == error.IndexRebuilding) 503 else 409).json(payload);
@@ -3038,7 +3130,7 @@ pub const AntflyApiHandler = struct {
         };
         const path = ctx.request.uri.path;
         const body = (try ctx.body()) orelse "";
-        var response = self.api_server.executeExtensionRoute(method, path, body) catch |err| {
+        var response = self.api_server.executeExtensionRoute(method, path, body, operationContext(ctx, authenticated_identity)) catch |err| {
             if (metadata_authority.isRetryableError(err) and
                 ApiHttpServer.extensionRouteMutatesMetadata(method, path))
             {
@@ -3046,11 +3138,7 @@ pub const AntflyApiHandler = struct {
             }
             return err;
         } orelse return jsonResponse(ctx, 404, "{\"error\":\"not found\"}");
-        defer response.deinit(self.api_server.alloc);
-        _ = ctx.status(response.status);
-        try ctx.setHeader("content-type", response.content_type);
-        _ = ctx.response.body(response.body);
-        return ctx.response.build();
+        return respondOwnedContextualResponse(ctx, &response, self.api_server.alloc);
     }
 
     fn ardRoute(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -3132,6 +3220,8 @@ pub const AntflyApiHandler = struct {
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |response| return response;
         const body = (try ctx.body()) orelse "";
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
+        if (admission) |live| live.checkAgent() catch return jsonErrorResponse(ctx, 403, "forbidden");
         var response = try protocol_adapters.executeA2aRequest(
             self.api_server,
             ctx.header("authorization"),
@@ -3140,6 +3230,9 @@ pub const AntflyApiHandler = struct {
             authenticated_identity,
         );
         defer response.deinit(self.api_server.alloc);
+        // Even message/stream is buffered here. A policy change while a
+        // later model was running invalidates the earlier queued artifacts.
+        if (admission) |live| live.checkAgent() catch return jsonErrorResponse(ctx, 403, "forbidden");
         _ = ctx.status(response.status);
         try ctx.setHeader("content-type", response.content_type);
         _ = ctx.response.body(response.body);
@@ -3150,6 +3243,7 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |response| return response;
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         const method: contextual_operations.Method = switch (ctx.request.method) {
             .GET => .get,
             .POST => .post,
@@ -3174,9 +3268,11 @@ pub const AntflyApiHandler = struct {
             method == .post and std.mem.eql(u8, ctx.header(mcp.protocol_version_header) orelse "", mcp.modern_protocol_version) and
             try isMcpAgentWorkerMutation(ctx.allocator, body, ctx.header(mcp.method_header)))
         {
-            if (try self.forwardAgentJobRequest(ctx, body)) |response| return response;
+            if (try self.forwardAgentJobRequest(ctx, admission, body)) |response| return response;
         }
+        var read_reply = false;
         const request = protocol_adapters.McpRequest{
+            .read_reply = &read_reply,
             .context = operationContext(ctx, authenticated_identity),
             .method = method,
             .endpoint_path = endpoint_path,
@@ -3195,6 +3291,7 @@ pub const AntflyApiHandler = struct {
             try protocol_adapters.executeExtensionMcpRequest(self.api_server, request, authenticated_identity, name)
         else
             try protocol_adapters.executeMcpRequest(self.api_server, request, authenticated_identity);
+        if (read_reply) return releaseBufferedRead(ctx, admission, &response, self.api_server.alloc, .query);
         defer response.deinit(self.api_server.alloc);
         _ = ctx.status(response.status);
         try ctx.setHeader("content-type", response.content_type);
@@ -3932,7 +4029,7 @@ pub const AntflyApiHandler = struct {
         const driver = self.api_server.cfg.replication_snapshot_signer orelse return textResponse(ctx, 503, "snapshot attestation unavailable");
         var context = operationContext(ctx, null);
         context.setting_admin = true;
-        const proof = driver.sign(driver.ptr, ctx.allocator, parsed.value, context) catch |err| return switch (err) {
+        const proof = driver.proof(ctx.allocator, parsed.value, context) catch |err| return switch (err) {
             error.Forbidden => textResponse(ctx, 403, "snapshot attestation authority refused"),
             error.CatalogGenerationChanged => textResponse(ctx, 409, "snapshot attestation realm changed"),
             error.Canceled, error.Cancelled => textResponse(ctx, 408, "snapshot attestation canceled"),
@@ -3960,7 +4057,7 @@ pub const AntflyApiHandler = struct {
         const driver = self.api_server.cfg.replication_receipt_driver orelse return textResponse(ctx, 503, "replication owner unavailable");
         var context = operationContext(ctx, null);
         context.setting_admin = true;
-        const result = driver.observe(driver.ptr, ctx.allocator, params.table_name, request, context) catch |err| return switch (err) {
+        const result = driver.observation(ctx.allocator, params.table_name, request, context) catch |err| return switch (err) {
             error.Forbidden => textResponse(ctx, 403, "replication receipt authority refused"),
             error.InvalidReplicationCutoverIntent => textResponse(ctx, 400, "invalid replication receipt request"),
             error.ReplicationCutoverAuthorityLost, error.IdentityNamespaceMismatch => textResponse(ctx, 409, "replication owner changed"),
@@ -3983,12 +4080,13 @@ pub const AntflyApiHandler = struct {
         return self.internalGroupPublicationReceipt(ctx, .terminal);
     }
 
-    fn internalGroupPublicationReceipt(self: *AntflyApiHandler, ctx: *httpx.Context, comptime kind: enum { capacity, outbox, terminal }) !httpx.Response {
+    fn internalGroupPublicationReceipt(self: *AntflyApiHandler, ctx: *httpx.Context, comptime kind: @import("logical_replication_capture_worker.zig").ReceiptKind) !httpx.Response {
         const capacity = kind == .capacity;
         const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
         var service = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
         defer service.deinit(self.api_server.alloc);
         if (!service.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        if (ctx.application_deadline_invalid or ctx.application_deadline_ns == null) return textResponse(ctx, 400, "invalid publication budget");
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const wire = @import("logical_replication_capture_worker.zig");
@@ -4000,14 +4098,9 @@ pub const AntflyApiHandler = struct {
         const demand = if (capacity) parsed.value.demand else parsed.value;
         if (demand.owner_group_id != params.group_id) return textResponse(ctx, 409, "publication capture owner changed");
         const driver = self.api_server.cfg.publication_capture_driver orelse return textResponse(ctx, 503, "publication owner unavailable");
-        const observe = (switch (kind) {
-            .capacity => driver.observe_capacity,
-            .outbox => driver.observe_outbox,
-            .terminal => driver.observe_terminal,
-        }) orelse return textResponse(ctx, 503, "publication receipt unavailable");
         var context = operationContext(ctx, null);
         context.setting_admin = true;
-        const receipt = observe(driver.ptr, ctx.allocator, params.table_name, parsed.value, context) catch |err| return switch (err) {
+        const receipt = driver.observe(kind, ctx.allocator, params.table_name, parsed.value, context) catch |err| return switch (err) {
             error.Forbidden => textResponse(ctx, 403, "publication capture authority refused"),
             error.InvalidLogicalCaptureControl => textResponse(ctx, 400, "invalid publication capacity request"),
             error.LogicalCaptureControlChanged, error.IdentityNamespaceMismatch => textResponse(ctx, 409, "publication capture owner changed"),
@@ -4031,6 +4124,7 @@ pub const AntflyApiHandler = struct {
         var service = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
         defer service.deinit(self.api_server.alloc);
         if (!service.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        if (ctx.application_deadline_invalid or ctx.application_deadline_ns == null) return textResponse(ctx, 400, "invalid publication budget");
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const wire = @import("logical_replication_capture_worker.zig");
@@ -4040,10 +4134,9 @@ pub const AntflyApiHandler = struct {
         defer parsed.deinit();
         if (parsed.value.access.reference.group_id != params.group_id) return textResponse(ctx, 409, "publication owner changed");
         const driver = self.api_server.cfg.publication_capture_driver orelse return textResponse(ctx, 503, "publication owner unavailable");
-        const read = driver.read_page orelse return textResponse(ctx, 503, "publication outbox unavailable");
         var context = operationContext(ctx, null);
         context.setting_admin = true;
-        const bytes = read(driver.ptr, ctx.allocator, params.table_name, parsed.value, context) catch |err| return switch (err) {
+        const bytes = driver.control(.outbox_page, ctx.allocator, params.table_name, parsed.value, context) catch |err| return switch (err) {
             error.Forbidden, error.ReplicationSlotNotFound, error.ReplicationSlotLeaseChanged => textResponse(ctx, 403, "outbox page authority refused"),
             error.InvalidLogicalPublisher, error.InvalidLogicalOutbox => textResponse(ctx, 400, "invalid outbox page request"),
             error.IdentityNamespaceMismatch => textResponse(ctx, 409, "publication owner changed"),
@@ -4062,6 +4155,7 @@ pub const AntflyApiHandler = struct {
         var service = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
         defer service.deinit(self.api_server.alloc);
         if (!service.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        if (ctx.application_deadline_invalid or ctx.application_deadline_ns == null) return textResponse(ctx, 400, "invalid publication budget");
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const wire = @import("logical_replication_capture_worker.zig");
@@ -4075,8 +4169,7 @@ pub const AntflyApiHandler = struct {
         const driver = self.api_server.cfg.publication_capture_driver orelse return textResponse(ctx, 503, "publication owner unavailable");
         var context = operationContext(ctx, null);
         context.setting_admin = true;
-        const execute = if (collection) driver.collect orelse return textResponse(ctx, 503, "publication collection unavailable") else driver.execute;
-        const result = execute(driver.ptr, ctx.allocator, params.table_name, parsed.value, context) catch |err| return switch (err) {
+        const result = driver.control(if (collection) .collection else .capture, ctx.allocator, params.table_name, parsed.value, context) catch |err| return switch (err) {
             error.Forbidden => textResponse(ctx, 403, "publication capture authority refused"),
             error.InvalidLogicalCaptureControl => textResponse(ctx, 400, "invalid publication capture request"),
             error.LogicalCaptureControlChanged, error.IdentityNamespaceMismatch => textResponse(ctx, 409, "publication capture owner changed"),
@@ -5360,10 +5453,11 @@ pub const AntflyApiHandler = struct {
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
 
-        const forwarding = internal_batch_forwarding.parseValues(
+        const forwarding = internal_batch_forwarding.parseHop(
             ctx.header(internal_batch_forwarding.remaining_ms_header),
             ctx.header(internal_batch_forwarding.forwards_remaining_header),
             ctx.header(internal_batch_forwarding.campaign_allowed_header),
+            ctx.header(internal_batch_forwarding.previous_node_header),
         ) catch return textResponse(ctx, 400, "invalid raft batch forwarding headers");
         if (forwarding != null)
             return textResponse(ctx, 400, "raft batch forwarding headers require routed endpoint");
@@ -6028,7 +6122,7 @@ pub const AntflyApiHandler = struct {
         if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
         try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
         const port = self.api_server.cfg.native_point_write orelse return textResponse(ctx, 503, "native point write unavailable");
-        @import("../request_deadline.zig").tighten(ctx, point.timeout_ms);
+        @import("../request_deadline.zig").tighten(ctx, point.write_timeout_ms);
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native point write request required");
         if (body.len > point.max_write_request_bytes) return textResponse(ctx, 413, "native point write request exceeds byte limit");
@@ -6043,7 +6137,7 @@ pub const AntflyApiHandler = struct {
             try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
             return switch (err) {
                 error.UnsupportedOperation => textResponse(ctx, 409, @errorName(err)),
-                error.StorageOwnerAdmissionPending, error.MetadataUnavailable, error.CatalogNotFound => textResponse(ctx, 503, @errorName(err)),
+                error.StorageOwnerAdmissionPending, error.MetadataUnavailable, error.CatalogNotFound, error.MetadataSnapshotHeadMismatch, error.CatalogRoutingSnapshotTimeout, error.MetadataLinearizableReadTimeout, error.MetadataSnapshotUnavailable => textResponse(ctx, 503, @errorName(err)),
                 else => managedPointFailure(ctx, err),
             };
         };
@@ -6051,6 +6145,25 @@ pub const AntflyApiHandler = struct {
         errdefer reply.deinit();
         try reply.headers.set(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_committed);
         return reply;
+    }
+
+    fn internalContextStatement(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const transport = @import("context_statement_transport.zig");
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return unauthorizedResponse(ctx);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "statement required");
+        if (body.len > transport.max_request_bytes) return textResponse(ctx, 413, "statement too large");
+        const result = transport.serve(ctx.allocator, self.api_server, body) catch |err| switch (err) {
+            error.Forbidden, error.StoredDestinationAuthorizationMissing, error.StoredDestinationAuthorizationInvalid, error.StoredDestinationAuthorizationRevoked, error.UserNotFound, error.ApiKeyNotFound, error.ApiKeyExpired => return textResponse(ctx, 403, "forbidden"),
+            error.InvalidContextSourcesConfig => return textResponse(ctx, 400, "invalid statement"),
+            else => return textResponse(ctx, 503, "statement unavailable"),
+        };
+        _ = ctx.response.bodyOwned(ctx.allocator, result);
+        try ctx.setHeader("content-type", "application/octet-stream");
+        return ctx.response.build();
     }
 
     fn internalManagedConfirmation(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -6086,7 +6199,13 @@ pub const AntflyApiHandler = struct {
         var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
         defer identity.deinit(self.api_server.alloc);
         if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
-        @import("../request_deadline.zig").tighten(ctx, 1000);
+        const start_ns = platform_time.monotonicNs();
+        const budget = if (write) operations.IngressBudget.parse(ctx.header(operations.write_remaining_ms_header), ctx.header(operations.write_observation_ms_header)) catch {
+            const wire = metadata_http_routes.Routes;
+            try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+            return textResponse(ctx, 400, "invalid managed write budget");
+        } else {};
+        @import("../request_deadline.zig").tighten(ctx, if (write) budget.observation_ms else operations.read_timeout_ms);
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "managed point request required");
         const limit = if (write) operations.max_write_request_bytes else operations.max_request_bytes;
@@ -6095,7 +6214,11 @@ pub const AntflyApiHandler = struct {
         if (write) {
             const wire = metadata_http_routes.Routes;
             try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_unknown);
-            const receipt = operations.executeWrite(self.api_server.cfg.managed_point_write, ctx.allocator, body, context) catch |err| {
+            const control = operations.WriteControl.fromIngress(context, start_ns, budget) catch |err| {
+                try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+                return managedPointFailure(ctx, err);
+            };
+            const receipt = operations.executeWrite(self.api_server.cfg.managed_point_write, ctx.allocator, body, control) catch |err| {
                 const outcome = switch (err) {
                     error.VersionConflict, error.UniqueConstraintViolation, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired, error.ManagedPrivateValueTooLarge => wire.raft_mutation_outcome_committed,
                     error.ManagedWriteOutcomeUnknown, error.RuntimeBoundaryFailure => wire.raft_mutation_outcome_unknown,
@@ -6401,6 +6524,7 @@ pub const AntflyApiHandler = struct {
     fn internalCapabilities(_: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return ctx.json(.{
             .data_raft_batch_protocol_version = @import("../common/data_raft_protocol.zig").maximumForHistoryApply(@import("storage_source_options").control_only),
+            .artifact_effect_protocol = if (@import("storage_source_options").control_only) @import("../common/data_raft_protocol.zig").artifact_effect_protocol else @as(u16, 0),
             .catalog_route_fence_protocol_version = metadata_api.catalog_route_fence_protocol_current,
         });
     }
@@ -6717,6 +6841,10 @@ pub const AntflyApiHandler = struct {
             }
         };
         var stream = HttpScanSink{ .ctx = ctx, .privacy_version = input.opts.privacy_policy_version };
+        // A protected owner can reject the scan after its stream starts.
+        // Delay HTTP success until the entire bounded page is authorized.
+        var page = table_reads.ScanResponseCapture.init(ctx.allocator, input.opts);
+        defer page.deinit();
         const found = self.internalGroupOperations().scanStream(
             ctx.allocator,
             request,
@@ -6725,12 +6853,13 @@ pub const AntflyApiHandler = struct {
             input.from,
             input.to,
             input.opts,
-            stream.sink(),
+            if (protected) page.sink() else stream.sink(),
         ) catch |err| {
             if (stream.writer != null) return err;
             return internalGroupErrorResponse(ctx, err);
         };
         if (!found) return internalGroupErrorResponse(ctx, error.NotFound);
+        if (protected) try page.publish(stream.sink());
         try stream.writer.?.close();
         return ctx.response.build();
     }
@@ -6978,10 +7107,11 @@ pub const AntflyApiHandler = struct {
         const windowed_scope = if (write_identity) |key| key.windowed_scope else null;
         if (windowed_scope) |scope| if (scope.group != params.group_id)
             return textResponse(ctx, 409, "WrongRequestScope");
-        const forwarding = internal_batch_forwarding.parseValues(
+        const forwarding = internal_batch_forwarding.parseHop(
             ctx.header(internal_batch_forwarding.remaining_ms_header),
             ctx.header(internal_batch_forwarding.forwards_remaining_header),
             ctx.header(internal_batch_forwarding.campaign_allowed_header),
+            ctx.header(internal_batch_forwarding.previous_node_header),
         ) catch return textResponse(ctx, 400, "invalid raft batch forwarding headers");
         const forwarding_context = forwarding orelse return textResponse(ctx, 400, "missing raft batch forwarding headers");
         const body = (try ctx.body()) orelse "";
@@ -7073,6 +7203,10 @@ pub const AntflyApiHandler = struct {
             error.GroupLeaderUnavailable => blk: {
                 try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_not_proposed_v1);
                 break :blk textResponse(ctx, 503, "group leader unavailable");
+            },
+            error.BackupDecoderUnavailable => blk: {
+                try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_not_proposed_v1);
+                break :blk textResponse(ctx, 503, internal_batch_forwarding.backup_decoder_unavailable_body);
             },
             error.Unavailable => blk: {
                 try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_not_proposed_v1);
@@ -7462,23 +7596,11 @@ pub const AntflyApiHandler = struct {
         return ctx.response.build();
     }
 
-    const CommittedMutationOutcome = enum { visibility_pending, superseded, repair_required, repair_unavailable };
-
-    fn committedMutationOutcomeResponse(ctx: *httpx.Context, outcome: CommittedMutationOutcome) !httpx.Response {
-        const header_value = switch (outcome) {
-            .visibility_pending => metadata_http_routes.Routes.raft_mutation_outcome_committed_visibility_pending,
-            .superseded => metadata_http_routes.Routes.raft_mutation_outcome_committed_superseded,
-            .repair_required, .repair_unavailable => metadata_http_routes.Routes.raft_mutation_outcome_committed_repair_required,
-        };
-        try ctx.setHeader(metadata_http_routes.Routes.raft_mutation_outcome_header, header_value);
+    fn committedMutationOutcomeResponse(ctx: *httpx.Context, outcome: http_server_mod.CommittedMutationOutcome) !httpx.Response {
+        try ctx.setHeader(metadata_http_routes.Routes.raft_mutation_outcome_header, outcome.headerValue());
         if (outcome == .visibility_pending) try ctx.setHeader("Retry-After", "1");
         _ = ctx.status(202);
-        return ctx.json(.{ .status = switch (outcome) {
-            .visibility_pending => "committed_visibility_pending",
-            .superseded => "committed_superseded",
-            .repair_required => "committed_repair_required",
-            .repair_unavailable => "committed_repair_unavailable",
-        } });
+        return ctx.json(.{ .status = outcome.status() });
     }
 
     fn queryOverloadedResponse(ctx: *httpx.Context) !httpx.Response {
@@ -7922,6 +8044,18 @@ pub const AntflyApiHandler = struct {
         ctx: *httpx.Context,
         identity: ?AuthenticatedIdentity,
         fetch_memory: inference_gateway.source_media.FetchScope = .{},
+        // Keep the first table admission across all batch items, even when
+        // their fetched media have been released. URL-only inputs need none.
+        admission: ?ApiHttpServer.ManagedReadFence = null,
+
+        fn admitTable(self: *@This()) !void {
+            if (self.admission == null) self.admission = ApiHttpServer.ManagedReadFence.agent(self.identity);
+            try checkTable(self);
+        }
+        fn checkTable(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            if (self.admission) |live| try live.checkAgent();
+        }
         fn release(self: *@This()) void {
             self.fetch_memory.deinit();
         }
@@ -7930,7 +8064,7 @@ pub const AntflyApiHandler = struct {
             self.release();
         }
         fn port(self: *@This()) inference_gateway.source_media.Port {
-            return .{ .ptr = self, .lookup = lookup, .lookup_many = lookupMany, .fetch = fetch, .reset = reset };
+            return .{ .ptr = self, .lookup = lookup, .lookup_many = lookupMany, .fetch = fetch, .reset = reset, .authorization = .{ .context = self, .check_fn = checkTable } };
         }
         fn fetch(raw: *anyopaque, a: std.mem.Allocator, resource: inference_gateway.source_media.Resource) ![]const u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -7965,6 +8099,7 @@ pub const AntflyApiHandler = struct {
         }
         fn lookupMany(raw: *anyopaque, a: std.mem.Allocator, references: []const inference_gateway.source_media.Reference) ![]const []const u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.admitTable();
             const now = @import("antfly_platform").time.monotonicNs();
             // One shared deadline for the whole materialization, not per image.
             const deadline = self.ctx.application_deadline_ns orelse (now + 120 * std.time.ns_per_s);
@@ -8659,6 +8794,17 @@ pub const AntflyApiHandler = struct {
             error.ChangefeedCapabilityUnsupported => return textResponse(ctx, 503, "transaction capability unavailable"),
             error.TransactionTooLarge => return textResponse(ctx, 413, "transaction exceeds preparation capacity; reduce the write set or split it into smaller transactions"),
             error.InvalidBatchRequest,
+            // A coordinated participant can reject the same artifact seeds as
+            // the single-group fast path. An uncertain abort is reported
+            // separately by the coordinator.
+            error.InvalidArtifactSeed,
+            error.UnknownArtifactSeed,
+            error.ArtifactSeedNotAccepted,
+            error.ArtifactSeedDocumentNotFound,
+            error.ArtifactSeedSourceBindingRequired,
+            error.ArtifactSeedConflict,
+            error.ArtifactSeedMissing,
+            error.ArtifactSeedSourceMismatch,
             error.InvalidArgument,
             error.InvalidGraphEdges,
             error.UnsupportedTransformOperation,
@@ -11020,7 +11166,7 @@ pub const AntflyApiHandler = struct {
             if (native_controller) |controller| controller.retire(ctx.allocator) catch {};
             _ = @import("sql/session/connections.zig").mutate(store, .{ .close = connection_id }, principal, owner_node_id, now_ms) catch {};
         }
-        if (self.api_server.source.vtable.supports_sql_command_ownership) {
+        if (self.api_server.source.supports(.sql_command_ownership)) {
             native_controller = try native.controller(connection_id, identity);
             try self.api_server.ensureSqlCommandUpkeep();
             try native.enroll(ctx.allocator, native_controller.?, parsed.value.database);
@@ -11064,22 +11210,18 @@ pub const AntflyApiHandler = struct {
         return ctx.status(200).json(struct {}{});
     }
 
-    fn checkLocalSQLConnectionClose(server: *ApiHttpServer, store: *transactions_api.DurableSessionStore, connection_id: [32]u8, principal: []const u8, identity: ?AuthenticatedIdentity, control: operation_contract.RequestContext) !bool {
+    fn closeLocalSQLConnection(server: *ApiHttpServer, store: *transactions_api.DurableSessionStore, connection_id: [32]u8, principal: []const u8, identity: ?AuthenticatedIdentity, control: operation_contract.RequestContext) !void {
         try control.ensureActive();
         const connections = @import("sql/session/connections.zig");
-        const now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
-        var connection = try connections.loadReconciledWithAdmission(store, &server.txn_sessions, server.alloc, connection_id, principal, server.localSessionNodeId(), now_ms, &server.query_admission, .reconcile);
+        const admission_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
+        var connection = try connections.loadReconciledWithAdmission(store, &server.txn_sessions, server.alloc, connection_id, principal, server.localSessionNodeId(), admission_ms, &server.query_admission, .reconcile);
         defer connection.deinit();
         try http_server_mod.requireSqlPrincipalInstance(server, identity, connection.value.principal_instance);
-        var enrolled = try @import("sql/session/command_producer.zig").load(store, server.alloc, connection_id);
+        var enrolled = try @import("sql/session/command_producer.zig").loadControlled(store, server.alloc, connection_id, control);
         defer if (enrolled) |*value| value.deinit();
-        return enrolled != null;
-    }
-
-    fn closeLocalSQLConnection(server: *ApiHttpServer, store: *transactions_api.DurableSessionStore, connection_id: [32]u8, principal: []const u8, identity: ?AuthenticatedIdentity, control: operation_contract.RequestContext) !void {
-        if (try checkLocalSQLConnectionClose(server, store, connection_id, principal, identity, control)) {
+        if (enrolled) |value| {
             var native: @import("sql/session/command_execution.zig").Native = .{ .server = server, .context = control };
-            const controller = try native.controller(connection_id, identity);
+            const controller = try native.controllerForRegistration(connection_id, identity, value.value.registration.standalone);
             try native.awaitRetirement(server.alloc, controller);
         }
         try control.ensureActive();
@@ -11828,14 +11970,11 @@ pub const AntflyApiHandler = struct {
         };
     }
 
-    fn fkInitialCreateHttpStatus(accepted: http_server_mod.ApiHttpServer.FkInitialCreateBegin) u16 {
-        return if (accepted.state == .admission_unknown) 409 else 202;
-    }
-
     pub fn globalQuery(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         const body_data = body: {
             const needs_h2_body_slot = ctx.hasStreamingRequestBody();
             if (needs_h2_body_slot and !self.query_body_admission.tryAcquire())
@@ -11858,7 +11997,7 @@ pub const AntflyApiHandler = struct {
                 &cancellation,
                 ctx.header("x-request-id") orelse "",
             );
-            return respondOwnedContextualResponse(ctx, &resp, self.api_server.alloc);
+            return releaseBufferedRead(ctx, admission, &resp, self.api_server.alloc, .query);
         }
         var parsed_table = parseGlobalQueryTable(ctx.allocator, body_data) catch |err| {
             if (try query_request_diagnostics.globalEnvelopeErrorBody(ctx.allocator, body_data, err)) |detail| {
@@ -11885,7 +12024,7 @@ pub const AntflyApiHandler = struct {
             try writer.close();
             return ctx.response.build();
         }
-        return respondOwnedContextualResponse(ctx, &resp, self.api_server.alloc);
+        return releaseBufferedRead(ctx, admission, &resp, self.api_server.alloc, .query);
     }
 
     pub fn evaluate(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -11998,7 +12137,7 @@ pub const AntflyApiHandler = struct {
             .request_context = generation_runner.request_context,
         };
         var sink = RetrievalSseSink{ .context = ctx, .admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity) };
-        const retrieval_resp = retrieval_agent.executeWithEventSink(alloc, query_runner.iface(), generation_runner.iface(), body_data, sink.iface()) catch |err| {
+        const retrieval_resp = retrieval_agent.executeWithEventSink(alloc, query_runner.iface(&generation_runner.admission), generation_runner.iface(), body_data, sink.iface()) catch |err| {
             if (sink.writer != null) {
                 // Headers are committed. Report application errors in-band;
                 // transport/cancellation failures must close the connection,
@@ -12017,6 +12156,7 @@ pub const AntflyApiHandler = struct {
                 try sink.close();
                 return ctx.response.build();
             }
+            sink.revalidate() catch return jsonErrorResponse(ctx, 403, "forbidden");
             if (std.mem.startsWith(u8, @errorName(err), "ChatGPT")) return ctx.status(chatGPTStatus(err)).json(.{ .error_code = @errorName(err), .upstream = generation_runner.chatgpt_failure.summary() });
             if (try respondRetrievalReadError(ctx, err)) |response| return response;
             if (try respondGenerationOutputError(ctx, err)) |response| return response;
@@ -12097,7 +12237,9 @@ pub const AntflyApiHandler = struct {
         const response = try std.json.parseFromSliceLeaky(metadata_openapi.RetrievalAgentResult, arena_impl.allocator(), retrieval_resp.body, .{
             .allocate = .alloc_always,
         });
-        return ctx.openApiJson(response);
+        _ = try ctx.response.openApiJson(response);
+        sink.revalidate() catch return jsonErrorResponse(ctx, 403, "forbidden");
+        return ctx.response.build();
     }
 
     const AgentRunners = struct {
@@ -12142,6 +12284,7 @@ pub const AntflyApiHandler = struct {
     }
 
     fn researchErrorResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        if (try respondAgentReadConflict(ctx, err)) |response| return response;
         if (try respondGenerationOutputError(ctx, err)) |response| return response;
         return switch (err) {
             error.InvalidResearchAgentRequest, error.InvalidRetrievalAgentRequest, error.UnsupportedRetrievalAgentRequest => jsonErrorResponse(ctx, 400, "invalid research agent request"),
@@ -12174,18 +12317,14 @@ pub const AntflyApiHandler = struct {
         return if (identity) |value| value.username else "";
     }
 
-    fn researchAttribution(a: std.mem.Allocator, scope: ApiHttpServer.QueryEmbeddingSecurityScope) !?research_jobs.Attribution {
-        const principal = scope.attribution_principal orelse return null;
-        const attribution = try @import("antfly_local_sources").common_config.inferenceScopeFromAuthenticatedMetadata(a, scope.attribution_metadata_json);
-        return .{
-            .principal = principal,
-            .tenant = if (attribution) |value| value.tenant else null,
-            .project = if (attribution) |value| value.project else null,
-        };
+    fn researchJobErrorResponse(ctx: *httpx.Context, admission: ?ApiHttpServer.ManagedReadFence, err: anyerror) !httpx.Response {
+        if (admission) |live| live.checkAgent() catch return jsonErrorResponse(ctx, 404, "not found");
+        return researchErrorResponse(ctx, err);
     }
 
-    fn researchJobResponse(ctx: *httpx.Context, arena: std.mem.Allocator, status: u16, record: research_jobs.Record) !httpx.Response {
+    fn researchJobResponse(ctx: *httpx.Context, arena: std.mem.Allocator, admission: ?ApiHttpServer.ManagedReadFence, status: u16, record: research_jobs.Record) !httpx.Response {
         const encoded = try research_jobs.jobJson(arena, record);
+        if (admission) |live| live.checkAgent() catch return jsonErrorResponse(ctx, 404, "not found");
         if (status == 202) {
             try ctx.setHeader("Location", try std.fmt.allocPrint(arena, "/db/v1/agents/research/jobs/{s}", .{record.job_id}));
             try ctx.setHeader("Retry-After", "1");
@@ -12213,9 +12352,9 @@ pub const AntflyApiHandler = struct {
 
         var runners = self.agentRunners(ctx, source, authenticated_identity, research_agent.deadlineMs(alloc, body_data));
         var sink = RetrievalSseSink{ .context = ctx, .admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity) };
-        const response = research_agent.execute(alloc, runners.query.iface(), runners.generation.iface(), body_data, sink.iface(), .{
+        const response = research_agent.execute(alloc, runners.query.iface(&runners.generation.admission), runners.generation.iface(), body_data, sink.iface(), .{
             .deadline_ns = runners.generation.request_context.deadline_ns,
-            .state_key = try self.api_server.researchStateKey(ctx.io),
+            .state_key = try self.api_server.researchStateKey(ctx.io, authenticated_identity),
         }) catch |err| {
             if (sink.writer != null) {
                 if (sink.revoked) return ctx.response.build();
@@ -12232,6 +12371,7 @@ pub const AntflyApiHandler = struct {
                 try sink.close();
                 return ctx.response.build();
             }
+            sink.revalidate() catch return jsonErrorResponse(ctx, 403, "forbidden");
             return researchErrorResponse(ctx, err);
         };
         defer alloc.free(response.body);
@@ -12247,8 +12387,9 @@ pub const AntflyApiHandler = struct {
         return ctx.response.build();
     }
 
-    fn forwardAgentJobRequest(self: *AntflyApiHandler, ctx: *httpx.Context, body: []const u8) !?httpx.Response {
+    fn forwardAgentJobRequest(self: *AntflyApiHandler, ctx: *httpx.Context, admission: ?ApiHttpServer.ManagedReadFence, body: []const u8) !?httpx.Response {
         if (self.api_server.dedicated_agent_group == null) return null;
+        if (admission) |live| live.checkAgent() catch return try jsonErrorResponse(ctx, 404, "not found");
         const target = try ctx.request.uri.requestPath(ctx.allocator);
         defer ctx.allocator.free(target);
         const cancellation = requestCancellation(ctx);
@@ -12273,18 +12414,19 @@ pub const AntflyApiHandler = struct {
             .content_type = ctx.header("content-type"),
             .body = body,
             .cancellation = &cancellation,
-        }, operationContext(ctx, null)) catch |err| return try researchErrorResponse(ctx, err)) orelse return null;
-        return try respondOwnedContextualResponse(ctx, &response, self.api_server.alloc);
+        }, operationContext(ctx, null)) catch |err| return try researchJobErrorResponse(ctx, admission, err)) orelse return null;
+        return try releaseBufferedRead(ctx, admission, &response, self.api_server.alloc, .agent_job);
     }
 
     pub fn startResearchJob(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         const alloc = ctx.allocator;
         const source = self.api_server.table_reads orelse return jsonErrorResponse(ctx, 404, "not found");
         const body_data = (try ctx.body()) orelse return jsonErrorResponse(ctx, 400, "invalid research job request");
-        if (try self.forwardAgentJobRequest(ctx, body_data)) |response| return response;
+        if (try self.forwardAgentJobRequest(ctx, admission, body_data)) |response| return response;
         if (try self.acquirePublicOperation(ctx, "startResearchJob")) |response| return response;
         defer self.releasePublicOperation("startResearchJob");
 
@@ -12296,18 +12438,18 @@ pub const AntflyApiHandler = struct {
         const raw = std.json.parseFromSliceLeaky(std.json.Value, arena, body_data, .{ .allocate = .alloc_always }) catch
             return jsonErrorResponse(ctx, 400, "invalid research job request");
         const raw_request = raw.object.get("request") orelse return jsonErrorResponse(ctx, 400, "invalid research job request");
-        research_jobs.validateRequest(arena, raw_request) catch |err| return researchErrorResponse(ctx, err);
+        research_jobs.validateRequest(arena, raw_request) catch |err| return researchJobErrorResponse(ctx, admission, err);
         const request_json = try research_jobs.normalizeRequest(arena, raw_request);
         // Validate and authorize now so a bad job fails at creation.
-        const parsed = research_agent.parseRequest(arena, request_json) catch |err| return researchErrorResponse(ctx, err);
-        _ = research_agent.Budget.fromRequest(parsed.request.budget) catch |err| return researchErrorResponse(ctx, err);
+        const parsed = research_agent.parseRequest(arena, request_json) catch |err| return researchJobErrorResponse(ctx, admission, err);
+        _ = research_agent.Budget.fromRequest(parsed.request.budget) catch |err| return researchJobErrorResponse(ctx, admission, err);
         // A job's stored state is trusted from here on, so a client-carried
         // checkpoint must verify before it is stored.
-        research_agent.verifyRequestState(arena, parsed, try self.api_server.researchStateKey(ctx.io)) catch |err| return researchErrorResponse(ctx, err);
+        if (parsed.request.research_state != null) research_agent.verifyRequestState(arena, parsed, try self.api_server.researchStateKey(ctx.io, authenticated_identity)) catch |err| return researchJobErrorResponse(ctx, admission, err);
         var runners = self.agentRunners(ctx, source, authenticated_identity, research_agent.deadlineMs(arena, request_json));
         for (parsed.request.queries) |query| {
             const table = query.table orelse return jsonErrorResponse(ctx, 400, "invalid research job request");
-            runners.query.iface().authorizeQuery(table, false) catch |err| return researchErrorResponse(ctx, err);
+            runners.query.iface(&runners.generation.admission).authorizeQuery(table, false) catch |err| return researchJobErrorResponse(ctx, admission, err);
         }
 
         var entropy: [16]u8 = undefined;
@@ -12315,15 +12457,15 @@ pub const AntflyApiHandler = struct {
         var id_buf: [36]u8 = undefined;
         const job_id = research_jobs.formatJobId(&id_buf, entropy);
         const owner = researchOwner(authenticated_identity);
-        const attribution = try researchAttribution(arena, runners.query.query_embedding_security_scope);
-        const created = self.api_server.research_job_store.createWithAttribution(alloc, job_id, owner, start.request.query, request_json, attribution) catch |err| return researchErrorResponse(ctx, err);
+        const attribution = try ApiHttpServer.agentJobAttribution(arena, authenticated_identity);
+        const created = self.api_server.research_job_store.createWithAttribution(alloc, job_id, owner, start.request.query, request_json, attribution) catch |err| return researchJobErrorResponse(ctx, admission, err);
         alloc.free(created);
         const phases: usize = @intCast(std.math.clamp(start.advance orelse 0, 0, 10));
         const record = if (phases > 0)
-            self.advanceStoredResearchJob(ctx, arena, &runners, job_id, owner, phases) catch |err| return researchErrorResponse(ctx, err)
+            self.advanceStoredResearchJob(ctx, arena, &runners, job_id, owner, phases) catch |err| return researchJobErrorResponse(ctx, admission, err)
         else
-            (self.api_server.research_job_store.load(arena, job_id, owner) catch |err| return researchErrorResponse(ctx, err)) orelse return jsonErrorResponse(ctx, 404, "not found");
-        return researchJobResponse(ctx, arena, 202, record);
+            (self.api_server.research_job_store.load(arena, job_id, owner) catch |err| return researchJobErrorResponse(ctx, admission, err)) orelse return jsonErrorResponse(ctx, 404, "not found");
+        return researchJobResponse(ctx, arena, admission, 202, record);
     }
 
     /// Claim, run and checkpoint up to `phases` phases. The lease covers the
@@ -12332,10 +12474,7 @@ pub const AntflyApiHandler = struct {
     fn advanceStoredResearchJob(self: *AntflyApiHandler, ctx: *httpx.Context, arena: std.mem.Allocator, runners: *AgentRunners, job_id: []const u8, owner: []const u8, phases: usize) !research_jobs.Record {
         const store = &self.api_server.research_job_store;
         const stored = (try store.load(arena, job_id, owner)) orelse return error.NotFound;
-        if (stored.attribution) |expected| {
-            const current = (try researchAttribution(arena, runners.query.query_embedding_security_scope)) orelse return error.InferenceAttributionDenied;
-            if (!expected.matches(current)) return error.InferenceAttributionDenied;
-        }
+        if (!try self.api_server.agentJobReadable(arena, stored, runners.query.authenticated_identity)) return error.InferenceAttributionDenied;
         const lease_ms = research_agent.max_deadline_ms + 60_000;
         const claim = (try store.begin(arena, job_id, owner, lease_ms)) orelse return error.NotFound;
         const claimed = switch (claim) {
@@ -12344,32 +12483,34 @@ pub const AntflyApiHandler = struct {
         };
         const deadline_ms = research_agent.deadlineMs(arena, claimed.request);
         runners.setContext(self.agentRequestContextWithTimeout(ctx, deadline_ms));
-        return research_jobs.advanceClaimed(store, arena, runners.query.iface(), runners.generation.iface(), claimed, phases, runners.query.request_context.deadline_ns, lease_ms);
+        return research_jobs.advanceClaimed(store, arena, runners.query.iface(&runners.generation.admission), runners.generation.iface(), claimed, phases, runners.query.request_context.deadline_ns, lease_ms);
     }
 
     pub fn getResearchJob(self: *AntflyApiHandler, ctx: *httpx.Context, job_id: []const u8) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         if (!research_jobs.validJobId(job_id)) return jsonErrorResponse(ctx, 404, "not found");
         var arena_impl = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena_impl.deinit();
-        const record = (self.api_server.loadAgentJob(.research, arena_impl.allocator(), job_id, authenticated_identity) catch |err| return researchErrorResponse(ctx, err)) orelse
+        const record = (self.api_server.loadAgentJob(.research, arena_impl.allocator(), job_id, authenticated_identity) catch |err| return researchJobErrorResponse(ctx, admission, err)) orelse
             return jsonErrorResponse(ctx, 404, "not found");
-        return researchJobResponse(ctx, arena_impl.allocator(), 200, record);
+        return researchJobResponse(ctx, arena_impl.allocator(), admission, 200, record);
     }
 
     pub fn advanceResearchJob(self: *AntflyApiHandler, ctx: *httpx.Context, job_id: []const u8) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         if (!research_jobs.validJobId(job_id)) return jsonErrorResponse(ctx, 404, "not found");
         const source = self.api_server.table_reads orelse return jsonErrorResponse(ctx, 404, "not found");
         var arena_impl = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
         const request_body = try ctx.body();
-        if (try self.forwardAgentJobRequest(ctx, request_body orelse "")) |response| return response;
+        if (try self.forwardAgentJobRequest(ctx, admission, request_body orelse "")) |response| return response;
         var phases: usize = 1;
         if (request_body) |body| if (std.mem.trim(u8, body, " \t\r\n").len > 0) {
             const parsed = std.json.parseFromSliceLeaky(metadata_openapi.ResearchJobAdvanceRequest, arena, body, .{ .ignore_unknown_fields = true }) catch
@@ -12380,40 +12521,41 @@ pub const AntflyApiHandler = struct {
             }
         };
         const owner = researchOwner(authenticated_identity);
-        const existing = (self.api_server.loadAgentJob(.research, arena, job_id, authenticated_identity) catch |err| return researchErrorResponse(ctx, err)) orelse return jsonErrorResponse(ctx, 404, "not found");
-        if (existing.terminal()) return researchJobResponse(ctx, arena, 200, existing);
-        if (self.api_server.research_job_store.hasActiveLease(existing, research_jobs.nowMillis()) catch |err| return researchErrorResponse(ctx, err)) return researchJobResponse(ctx, arena, 409, existing);
+        const existing = (self.api_server.loadAgentJob(.research, arena, job_id, authenticated_identity) catch |err| return researchJobErrorResponse(ctx, admission, err)) orelse return jsonErrorResponse(ctx, 404, "not found");
+        if (existing.terminal()) return researchJobResponse(ctx, arena, admission, 200, existing);
+        if (self.api_server.research_job_store.hasActiveLease(existing, research_jobs.nowMillis()) catch |err| return researchJobErrorResponse(ctx, admission, err)) return researchJobResponse(ctx, arena, admission, 409, existing);
         if (existing.delegation != null) {
             // MCP and REST address the same job. Every delegated advance must
             // reconstitute its stored credential and admitted table scope.
-            self.api_server.runAgentJobPass(.research, job_id, authenticated_identity, phases) catch |err| return researchErrorResponse(ctx, err);
+            self.api_server.runAgentJobPass(.research, job_id, authenticated_identity, phases) catch |err| return researchJobErrorResponse(ctx, admission, err);
             const current = (try self.api_server.research_job_store.load(arena, job_id, owner)) orelse return jsonErrorResponse(ctx, 404, "not found");
-            return researchJobResponse(ctx, arena, if (current.terminal()) 200 else if (current.state == .running) 409 else 202, current);
+            return researchJobResponse(ctx, arena, admission, if (current.terminal()) 200 else if (current.state == .running) 409 else 202, current);
         }
         if (try self.acquirePublicOperation(ctx, "advanceResearchJob")) |response| return response;
         defer self.releasePublicOperation("advanceResearchJob");
         var runners = self.agentRunners(ctx, source, authenticated_identity, null);
         const record = self.advanceStoredResearchJob(ctx, arena, &runners, job_id, owner, phases) catch |err| switch (err) {
             error.NotFound => return jsonErrorResponse(ctx, 404, "not found"),
-            error.InferenceAttributionDenied, error.NotLeader => return researchErrorResponse(ctx, err),
+            error.InferenceAttributionDenied, error.NotLeader => return researchJobErrorResponse(ctx, admission, err),
             else => return err,
         };
         // Lost a race with another advance that holds the lease.
-        if (record.state == .running) return researchJobResponse(ctx, arena, 409, record);
-        return researchJobResponse(ctx, arena, if (record.terminal()) 200 else 202, record);
+        if (record.state == .running) return researchJobResponse(ctx, arena, admission, 409, record);
+        return researchJobResponse(ctx, arena, admission, if (record.terminal()) 200 else 202, record);
     }
 
     pub fn cancelResearchJob(self: *AntflyApiHandler, ctx: *httpx.Context, job_id: []const u8) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         if (!research_jobs.validJobId(job_id)) return jsonErrorResponse(ctx, 404, "not found");
-        if (try self.forwardAgentJobRequest(ctx, "")) |response| return response;
+        if (try self.forwardAgentJobRequest(ctx, admission, "")) |response| return response;
         var arena_impl = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena_impl.deinit();
-        const record = (self.api_server.cancelAgentJob(.research, arena_impl.allocator(), job_id, authenticated_identity) catch |err| return researchErrorResponse(ctx, err)) orelse
+        const record = (self.api_server.cancelAgentJob(.research, arena_impl.allocator(), job_id, authenticated_identity) catch |err| return researchJobErrorResponse(ctx, admission, err)) orelse
             return jsonErrorResponse(ctx, 404, "not found");
-        return researchJobResponse(ctx, arena_impl.allocator(), 200, record);
+        return researchJobResponse(ctx, arena_impl.allocator(), admission, 200, record);
     }
 
     fn catalogResource(self: *AntflyApiHandler, ctx: *httpx.Context, action: ?system_catalog.Action) !httpx.Response {
@@ -12553,6 +12695,71 @@ pub const AntflyApiHandler = struct {
         return jsonResponse(ctx, if (observed.value == .active) 200 else 202, result);
     }
 
+    /// Execute once on this serving data owner. There is no metadata
+    /// forwarding, mutation retry, or fallback to an anonymous credential.
+    fn managedCheckpointOwner(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = metadata_http_routes.Routes;
+        try ctx.setHeader("Cache-Control", "no-store");
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*value| value.deinit(self.api_server.alloc);
+        if (try self.authorizeRequest(ctx, &identity)) |response| return response;
+        const admitted = identity orelse return jsonErrorResponse(ctx, 403, "forbidden");
+        if (!http_server_mod.permissionsAllow(admitted.permissions, .@"*", "*", .admin))
+            return jsonErrorResponse(ctx, 403, "forbidden");
+        const owner = self.api_server.cfg.managed_checkpoint_owner orelse
+            return jsonErrorResponse(ctx, 503, "checkpoint owner unavailable");
+        const body = (try ctx.body()) orelse return jsonErrorResponse(ctx, 400, "missing checkpoint owner request");
+        if (body.len > wire.checkpoint_owner_max_bytes) return jsonErrorResponse(ctx, 413, "checkpoint owner request too large");
+        if (!wire.checkpointOwnerObject(ctx.allocator, body)) return jsonErrorResponse(ctx, 400, "invalid checkpoint owner request");
+        var context = operationContext(ctx, identity);
+        context.setting_admin = true;
+        const bytes = switch (owner.call_fn(owner.ptr, ctx.allocator, body, context)) {
+            .success => |value| value,
+            .failure => |err| return jsonErrorResponse(ctx, err.status, err.name),
+        };
+        if (!wire.checkpointOwnerObject(ctx.allocator, bytes)) {
+            ctx.allocator.free(bytes);
+            return jsonErrorResponse(ctx, 503, "invalid checkpoint owner result");
+        }
+        _ = ctx.status(200);
+        _ = ctx.response.bodyOwned(ctx.allocator, bytes);
+        try ctx.setHeader("Content-Type", "application/json");
+        return ctx.response.build();
+    }
+
+    /// One canonical operator command. An uncertain publication must be
+    /// resolved using the same pinned command or a verified archive.
+    pub fn changeManagedCheckpoint(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = metadata_http_routes.Routes;
+        const change = @import("../metadata/managed_checkpoint_change.zig");
+        const control = @import("../metadata/managed_checkpoint_client.zig");
+        try ctx.setHeader("Cache-Control", "no-store");
+        try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*value| value.deinit(self.api_server.alloc);
+        if (try self.authorizeRequest(ctx, &identity)) |response| return response;
+        const admitted = identity orelse return jsonErrorResponse(ctx, 403, "forbidden");
+        if (!http_server_mod.permissionsAllow(admitted.permissions, .@"*", "*", .admin))
+            return jsonErrorResponse(ctx, 403, "forbidden");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing replacement command");
+        if (body.len > change.max_command_bytes) return textResponse(ctx, 413, "replacement command too large");
+        var context = operationContext(ctx, identity);
+        context.setting_admin = true;
+        try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_unknown);
+        var dispatched = false;
+        const result = control.submitOperator(self.api_server.source, ctx.allocator, context, body, &dispatched) catch |err| {
+            const code = system_catalog.httpStatus(err);
+            if (!dispatched or code == 400 or code == 403 or code == 409)
+                try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+            return textResponse(ctx, code, @errorName(err));
+        };
+        const encoded = try std.json.Stringify.valueAlloc(ctx.allocator, result, .{});
+        defer ctx.allocator.free(encoded);
+        if (encoded.len > change.Progress.max_wire_bytes) return textResponse(ctx, 503, "invalid replacement result");
+        try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_committed);
+        return jsonResponse(ctx, 200, encoded);
+    }
+
     /// Enrollment is an explicit cluster-admin approval of a root-local
     /// possession proof. The internal service credential used for store
     /// registration cannot mint this grant.
@@ -12661,11 +12868,12 @@ pub const AntflyApiHandler = struct {
     const managed_birth = @import("../metadata/managed_table_birth.zig");
     const native_birth = @import("../metadata/native_primary_birth.zig");
 
+    const LookupBudget = @import("../replication/read_admission.zig").LookupBudget;
     const PublicTableOperation = union(enum) { ordinary, lookup: []const u8, batch, drop, backup };
 
     const PublicTableSelection = union(enum) {
         ordinary: PublicTableBinding,
-        encrypted_batch: []u8,
+        encrypted_batch: struct { logical: []u8, routing: LookupBudget },
         native_drop: []u8,
         native: struct {
             routing: std.json.Parsed(?native_birth.PointRoute),
@@ -12707,7 +12915,20 @@ pub const AntflyApiHandler = struct {
             _ = try ctx.response.status(400).text("invalid path parameter");
             return null;
         };
-        const bytes = self.api_server.source.systemCatalog(alloc, operationContext(ctx, identity.*), .{ .resolve = target }) catch |err| {
+        // A batch may need ordinary, native and managed lookups. Bound
+        // the whole routing pass to one catalog RPC allowance. Never
+        // carry a lookup timeout classification across a write.
+        const routing = if (operation == .batch and (self.api_server.cfg.managed_grant_secret != null or self.nativePointRoutingEnabled())) LookupBudget.start(LookupBudget.catalog_timeout_ms) else LookupBudget{};
+        const caller = operationContext(ctx, identity.*);
+        const bytes = self.api_server.source.systemCatalog(alloc, try routing.bind(caller), .{ .resolve = target }) catch |failure| {
+            const err = routing.failure(caller, failure);
+            if (operation == .batch and (err == error.ReadUnavailable or err == error.CatalogRoutingUnavailable or err == error.CatalogProjectionRefreshRequired)) {
+                // The table binding is still unknown. No object, native,
+                // managed or ordinary writer has seen the request.
+                var failure_response = try public_table_http.precommitReadUnavailable(alloc, .routing);
+                try setOwnedApiResponse(ctx, &failure_response, alloc);
+                return null;
+            }
             if (route == null and err == error.UnsupportedOperation) {
                 name_owned = false;
                 return .{ .ordinary = .{ .physical = name } };
@@ -12725,7 +12946,7 @@ pub const AntflyApiHandler = struct {
                 return .{ .ordinary = .{ .physical = try alloc.dupe(u8, target.table), .native_primary_backup = true } };
             if (operation == .batch and (self.api_server.cfg.managed_grant_secret != null or
                 (target.isDefault() and self.nativePointRoutingEnabled())))
-                return .{ .encrypted_batch = try target.resourceNameAlloc(alloc) };
+                return .{ .encrypted_batch = .{ .logical = try target.resourceNameAlloc(alloc), .routing = routing } };
             if (self.api_server.cfg.managed_grant_secret != null) switch (operation) {
                 .ordinary, .batch, .drop, .backup => {},
                 .lookup => |key| {
@@ -12850,32 +13071,6 @@ pub const AntflyApiHandler = struct {
         return try self.api_server.resolveCatalogRestoreNameAlloc(alloc, operationContext(ctx, identity.*), logical, identity, ctx.header("idempotency-key"));
     }
 
-    fn createCatalogTable(self: *AntflyApiHandler, ctx: *httpx.Context, physical_name: []const u8, logical_name: []const u8, req: tables_api.CreateTableRequest, identity: ?AuthenticatedIdentity) !void {
-        const alloc = ctx.allocator;
-        const route = try system_catalog_routes.parseAlloc(alloc, http_server_mod.stripApiPrefix(ctx.request.uri.path));
-        defer if (route) |value| value.deinit(alloc);
-        if (route == null and self.api_server.source.vtable.system_catalog == null) {
-            // The local no-catalog backend cannot publish an initial child FK
-            // generation with its parent owners. Reject before persisting an
-            // inert or unenforced table through this fallback.
-            if (try @import("../metadata/fk_generation_publication.zig").schemaHasForeignKeys(alloc, tables_api.effectiveSchemaJson(req.schema_json)))
-                return error.ForeignKeyGenerationPublicationRequired;
-            return self.api_server.source.createTable(alloc, physical_name, req);
-        }
-        const target: system_catalog.Target = if (route) |value| try value.target() else try system_catalog.Target.literal(logical_name);
-        if (req.tablespace_name) |tablespace| if (identity) |value| {
-            if (!http_server_mod.permissionsAllow(value.permissions, .tablespace, tablespace, .read)) return error.Forbidden;
-        };
-        const definition = try tables_api.encodeStoredCreateTableRequestAlloc(alloc, req);
-        defer alloc.free(definition);
-        const result = try self.api_server.source.systemCatalog(alloc, operationContext(ctx, null), .{ .mutate = .{
-            .mutation = .{ .action = .create, .kind = .table, .database = target.database, .namespace = target.namespace, .name = target.table, .tablespace = req.tablespace_name },
-            .create_table_json = definition,
-            .physical_name = physical_name,
-        } });
-        alloc.free(result);
-    }
-
     pub fn listQuerySources(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return self.catalogResource(ctx, null);
     }
@@ -12899,6 +13094,45 @@ pub const AntflyApiHandler = struct {
         _ = graph_name;
         return self.catalogResource(ctx, .drop);
     }
+    const GraphReply = struct {
+        diagnostic: @import("cypher").compiler.Diagnostic = .{},
+        write_outcome: @import("graph_execution.zig").WriteOutcome = .not_started,
+        result: ?@import("graph_execution.zig").Delivery = null,
+        failure: ?anyerror = null,
+
+        fn release(self: *@This(), ctx: *httpx.Context, admission: ?ApiHttpServer.ManagedReadFence, alloc: std.mem.Allocator) !httpx.Response {
+            const graph = @import("graph_execution.zig");
+            defer if (self.result) |result| alloc.free(result.body);
+            if (admission) |live| live.checkAgent() catch {
+                // A durable write may have returned protected rows. Only
+                // release its receipt, never its rows, plan or diagnostics.
+                if (self.result) |result| if (result.receipt) |receipt| {
+                    var incarnation: [32]u8 = undefined;
+                    var revision: [32]u8 = undefined;
+                    const empty: []const []const u8 = &.{};
+                    return ctx.status(200).json(.{
+                        .wire_version = @import("cypher").wire.version,
+                        .columns = empty,
+                        .rows = empty,
+                        .plan = empty,
+                        .stats = @import("cypher").runtime.Stats{},
+                        .read_only = false,
+                        .complete = false,
+                        .graph_incarnation = try std.fmt.bufPrint(&incarnation, "{d}", .{receipt.graph_incarnation}),
+                        .graph_revision = try std.fmt.bufPrint(&revision, "{d}", .{receipt.graph_revision}),
+                        .commit = .{ .transaction_id = &receipt.transaction_id, .status = receipt.status },
+                    });
+                };
+                return ctx.status(403).json(.{ .@"error" = "Forbidden", .code = "Forbidden", .message = graph.errorMessage(error.Forbidden, self.write_outcome), .write_outcome = self.write_outcome });
+            };
+            if (self.failure) |err| return ctx.status(graph.httpStatus(err)).json(.{ .@"error" = @errorName(err), .code = @errorName(err), .message = if (self.diagnostic.message.len != 0) self.diagnostic.message else graph.errorMessage(err, self.write_outcome), .span = self.diagnostic.span, .write_outcome = self.write_outcome });
+            const result = if (self.result) |*delivery| delivery else return jsonErrorResponse(ctx, 500, "missing graph result");
+            try ctx.setHeader("content-type", "application/json");
+            _ = ctx.response.bodyOwned(alloc, result.body);
+            result.body = &.{};
+            return ctx.response.build();
+        }
+    };
     const GraphJob = struct {
         server: *http_server_mod.ApiHttpServer,
         identity: *?AuthenticatedIdentity,
@@ -12907,15 +13141,13 @@ pub const AntflyApiHandler = struct {
         body: []const u8,
         completion_io: std.Io,
         done: std.Io.Event = .unset,
-        diagnostic: @import("cypher").compiler.Diagnostic = .{},
-        write_outcome: @import("graph_execution.zig").WriteOutcome = .not_started,
-        result: ?[]u8 = null,
-        failure: ?anyerror = null,
+        reply: GraphReply = .{},
         fn run(self: *@This()) void {
             defer self.done.set(self.completion_io);
-            self.result = @import("graph_execution.zig").execute(std.heap.page_allocator, self.server, self.identity, self.context, self.name, self.body, &self.diagnostic, &self.write_outcome) catch |err| {
-                self.failure = err;
-                if (err == error.CypherWriteRequestAlreadyUsed) self.write_outcome = .unknown;
+            const reply = &self.reply;
+            reply.result = @import("graph_execution.zig").executeForDelivery(std.heap.page_allocator, self.server, self.identity, self.context, self.name, self.body, &reply.diagnostic, &reply.write_outcome) catch |err| {
+                reply.failure = err;
+                if (err == error.CypherWriteRequestAlreadyUsed) reply.write_outcome = .unknown;
                 return;
             };
         }
@@ -12925,6 +13157,7 @@ pub const AntflyApiHandler = struct {
         var identity: ?AuthenticatedIdentity = null;
         defer if (identity) |*value| value.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &identity)) |response| return response;
+        const admission = ApiHttpServer.ManagedReadFence.agent(identity);
         const route = (try system_catalog_routes.parseAlloc(ctx.allocator, http_server_mod.stripApiPrefix(ctx.request.uri.path))) orelse return jsonErrorResponse(ctx, 400, "invalid graph target");
         defer route.deinit(ctx.allocator);
         const name = route.name orelse return jsonErrorResponse(ctx, 400, "invalid graph target");
@@ -12935,10 +13168,7 @@ pub const AntflyApiHandler = struct {
         var future = runtime_io.concurrent(GraphJob.run, .{&job}) catch return jsonErrorResponse(ctx, 503, "graph execution capacity unavailable");
         job.done.waitUncancelable(ctx.io);
         @import("protected_future.zig").wait(runtime_io, &future);
-        if (job.failure) |err| return ctx.status(@import("graph_execution.zig").httpStatus(err)).json(.{ .@"error" = @errorName(err), .code = @errorName(err), .message = if (job.diagnostic.message.len != 0) job.diagnostic.message else @import("graph_execution.zig").errorMessage(err, job.write_outcome), .span = job.diagnostic.span, .write_outcome = job.write_outcome });
-        const result = job.result orelse return jsonErrorResponse(ctx, 500, "missing graph result");
-        defer std.heap.page_allocator.free(result);
-        return jsonResponse(ctx, 200, result);
+        return job.reply.release(ctx, admission, std.heap.page_allocator);
     }
     pub fn getQuerySource(self: *AntflyApiHandler, ctx: *httpx.Context, source_name: []const u8) !httpx.Response {
         _ = source_name;
@@ -13610,84 +13840,26 @@ pub const AntflyApiHandler = struct {
         };
         if (create_req.indexes_json) |old| alloc.free(old);
         create_req.indexes_json = sealed_indexes_json;
-        @import("relational_witness_ddl.zig").validateArtifactNames(alloc, sealed_indexes_json) catch |err| return witnessDDLError(ctx, err);
-        const fk_schema = tables_api.effectiveSchemaJson(create_req.schema_json);
-        const has_initial_fk = try @import("../metadata/fk_generation_publication.zig").schemaHasForeignKeys(alloc, fk_schema);
-        // Initial FK-bearing CREATE computes support in its immutable plan.
-        // Parent schema changes and hidden child reservation are owned by one
-        // metadata begin transaction; ingress must not publish parent CASes.
-        const supported_schema = if (has_initial_fk)
-            try alloc.dupe(u8, fk_schema)
-        else
-            self.api_server.preparePartialWitnessSchema(alloc, decoded_table_name, fk_schema, "", operationContext(ctx, authenticated_identity)) catch |err| return witnessDDLError(ctx, err);
-        if (create_req.schema_json) |old| alloc.free(old);
-        create_req.schema_json = supported_schema;
-        const derived_indexes_json = tables_api.expandSchemaDerivedAlgebraicIndexesAlloc(alloc, decoded_table_name, create_req.indexes_json orelse tables_api.default_indexes_json, supported_schema) catch return jsonErrorResponse(ctx, 400, "invalid schema-derived index configuration");
-        if (create_req.indexes_json) |old| alloc.free(old);
-        create_req.indexes_json = derived_indexes_json;
-        @import("antfly_local_sources").api_local_tables.validateLakeIndexCapacity(alloc, supported_schema, derived_indexes_json) catch return jsonErrorResponse(ctx, 400, "lake index declaration limit exceeded");
-        if (has_initial_fk) {
-            const request_context = operationContext(ctx, authenticated_identity);
-            var plan_arena = std.heap.ArenaAllocator.init(alloc);
-            defer plan_arena.deinit();
-            const plan_alloc = plan_arena.allocator();
-            const plan = @import("fk_initial_create_plan_builder.zig").build(self.api_server, plan_alloc, request_context, authenticated_identity, create_scope, create_req) catch |err| switch (err) {
-                error.Forbidden => return jsonErrorResponse(ctx, 403, "initial foreign key publication requires admin permission on every affected parent"),
-                error.CatalogAlreadyExists,
-                error.TableAlreadyExists,
-                error.GenerationPublicationChanged,
-                error.CatalogGenerationChanged,
-                error.TableGenerationChanged,
-                => return jsonErrorResponse(ctx, 409, "table name or owner generation changed; refresh and retry"),
-                error.ForeignKeyParentSchemaPending => return jsonErrorResponse(ctx, 503, "parent support-index schema migration is still settling; no child CREATE was admitted, retry after parent maintenance completes"),
-                error.DeadlineExceeded => return jsonErrorResponse(ctx, 503, "initial foreign-key preparation timed out; no child CREATE was admitted, retry after parent maintenance completes"),
-                error.MetadataCapabilityUnavailable, error.UnsupportedOperation => return jsonErrorResponse(ctx, 409, "coordinated initial foreign key publication is unavailable on this deployment"),
-                else => return initialFkPublicationError(ctx, .prepare, err),
-            };
-            // Build both responses before the durable begin. An allocator
-            // failure after commit must not erase the caller's recovery handle.
-            const id_hex = std.fmt.bytesToHex(plan.id, .lower);
-            const catalog_id_text = try std.fmt.allocPrint(alloc, "{d}", .{plan.catalog_id});
-            defer alloc.free(catalog_id_text);
-            const table_id_text = try std.fmt.allocPrint(alloc, "{d}", .{plan.child.table_id});
-            defer alloc.free(table_id_text);
-            const pending_response = try std.json.Stringify.valueAlloc(alloc, .{
-                .code = "fk_initial_create_publication",
-                .publication_id = id_hex[0..],
-                .catalog_id = catalog_id_text,
-                .table_id = table_id_text,
-                .state = "pending",
-                .message = "Initial foreign key table publication is running. Poll for the table; do not replay an uncertain submission.",
-            }, .{});
-            defer alloc.free(pending_response);
-            const unknown_response = try std.json.Stringify.valueAlloc(alloc, .{
-                .code = "fk_initial_create_publication",
-                .publication_id = id_hex[0..],
-                .catalog_id = catalog_id_text,
-                .table_id = table_id_text,
-                .state = "admission_unknown",
-                .message = "Initial foreign key table admission is unresolved. Retain this publication ID, refresh table status, and do not replay CREATE.",
-            }, .{});
-            defer alloc.free(unknown_response);
-            const accepted = self.api_server.submitFkInitialCreatePlan(plan_alloc, request_context, plan) catch |err| switch (err) {
-                error.Forbidden => return jsonErrorResponse(ctx, 403, "initial foreign key publication requires admin permission on every affected parent"),
-                error.CatalogAlreadyExists,
-                error.TableAlreadyExists,
-                error.GenerationPublicationChanged,
-                error.CatalogGenerationChanged,
-                error.TableGenerationChanged,
-                => return jsonErrorResponse(ctx, 409, "table name or owner generation changed; refresh and retry"),
-                error.MetadataCapabilityUnavailable, error.UnsupportedOperation => return jsonErrorResponse(ctx, 409, "coordinated initial foreign key publication is unavailable on this deployment"),
-                else => return initialFkPublicationError(ctx, .begin, err),
-            };
-            return jsonResponse(ctx, fkInitialCreateHttpStatus(accepted), if (accepted.state == .admission_unknown) unknown_response else pending_response);
+        const context = operationContext(ctx, authenticated_identity);
+        const kind = catalog_create.prepare(self.api_server, alloc, decoded_table_name, &create_req, context) catch |err| switch (err) {
+            error.InvalidDerivedIndexes => return jsonErrorResponse(ctx, 400, "invalid schema-derived index configuration"),
+            error.LakeIndexCapacityExceeded => return jsonErrorResponse(ctx, 400, "lake index declaration limit exceeded"),
+            else => return witnessDDLError(ctx, err),
+        };
+        if (kind == .initial_fk) {
+            var stage: catalog_create.Stage = .prepare;
+            var receipt = catalog_create.beginInitial(self.api_server, alloc, context, authenticated_identity, create_scope, create_req, &stage) catch |err|
+                return initialFkPublicationError(ctx, stage, err);
+            defer receipt.deinit(alloc);
+            return jsonResponse(ctx, receipt.status, receipt.body);
         }
+        const target = if (create_route == null and self.api_server.source.vtable.system_catalog == null) null else create_scope;
         std.log.info("public create table begin table={s}", .{decoded_table_name});
         const metadata_create_start_ns = platform_time.monotonicNs();
         var metadata_create_attempts: usize = 0;
         while (true) {
             metadata_create_attempts += 1;
-            self.createCatalogTable(ctx, decoded_table_name, logical_table_name, create_req, authenticated_identity) catch |err| switch (err) {
+            catalog_create.submit(self.api_server, alloc, target, decoded_table_name, create_req, authenticated_identity, operationContext(ctx, null)) catch |err| switch (err) {
                 error.ResolverCurationConflict => return jsonErrorResponse(ctx, system_catalog.httpStatus(err), "resolver configuration conflicts with the destination namespace"),
                 error.ForeignKeyPartialSupportIndexRequired, error.ForeignKeyPartialSupportIndexConflict => return witnessDDLError(ctx, err),
                 error.TableAlreadyExists, error.CatalogAlreadyExists, error.CatalogGenerationChanged => {
@@ -13774,50 +13946,8 @@ pub const AntflyApiHandler = struct {
             break;
         }
         std.log.info("public create table metadata done table={s}", .{decoded_table_name});
-        const local_outcome = self.api_server.materializeCommittedTableCreate(alloc, decoded_table_name, create_req);
-        switch (local_outcome) {
-            .repair_required => return committedMutationOutcomeResponse(ctx, .repair_required),
-            .repair_unavailable => return committedMutationOutcomeResponse(ctx, .repair_unavailable),
-            .applied, .delegated => {},
-        }
-        const local_create_handled = local_outcome == .applied;
-        if (local_create_handled) {
-            std.log.info("public create table wait projected presence table={s}", .{decoded_table_name});
-            self.api_server.waitForProjectedTablePresence(decoded_table_name) catch |err| switch (err) {
-                error.TableVisibilityTimeout => {
-                    std.log.warn("public create table committed before metadata visibility converged table={s}", .{decoded_table_name});
-                    return committedMutationOutcomeResponse(ctx, .visibility_pending);
-                },
-                else => {
-                    std.log.warn("public create table committed with metadata visibility observation failure table={s} err={s}", .{ decoded_table_name, @errorName(err) });
-                    return committedMutationOutcomeResponse(ctx, .visibility_pending);
-                },
-            };
-        } else {
-            const metadata_wait_handled = self.api_server.source.waitTableLifecycle(decoded_table_name, .present) catch |err| switch (err) {
-                error.TableVisibilityTimeout => {
-                    std.log.warn("public create table committed before metadata lifecycle converged table={s}", .{decoded_table_name});
-                    return committedMutationOutcomeResponse(ctx, .visibility_pending);
-                },
-                else => {
-                    std.log.warn("public create table committed with metadata lifecycle observation failure table={s} err={s}", .{ decoded_table_name, @errorName(err) });
-                    return committedMutationOutcomeResponse(ctx, .visibility_pending);
-                },
-            };
-            if (!metadata_wait_handled) {
-                std.log.info("public create table wait metadata visibility table={s}", .{decoded_table_name});
-                self.api_server.waitForTableVisibility(decoded_table_name, .present) catch |err| switch (err) {
-                    error.TableVisibilityTimeout => {
-                        std.log.warn("public create table committed before metadata visibility converged table={s}", .{decoded_table_name});
-                        return committedMutationOutcomeResponse(ctx, .visibility_pending);
-                    },
-                    else => {
-                        std.log.warn("public create table committed with metadata visibility observation failure table={s} err={s}", .{ decoded_table_name, @errorName(err) });
-                        return committedMutationOutcomeResponse(ctx, .visibility_pending);
-                    },
-                };
-            }
-        }
+        if (self.api_server.finishCommittedTableCreate(alloc, decoded_table_name, create_req, .projection, operationContext(ctx, authenticated_identity))) |outcome|
+            return committedMutationOutcomeResponse(ctx, outcome);
         std.log.info("public create table visible table={s}", .{decoded_table_name});
 
         const body = (try self.api_server.encodeProjectedTableStatus(operationContext(ctx, authenticated_identity), decoded_table_name, logical_table_name, false)) orelse {
@@ -13849,7 +13979,7 @@ pub const AntflyApiHandler = struct {
         var drop_result: metadata_table_topology_mutations.DropResult = undefined;
         while (true) {
             metadata_drop_attempts += 1;
-            drop_result = self.api_server.source.dropTableExact(alloc, decoded_table_name) catch |err| switch (err) {
+            drop_result = self.api_server.source.dropTableBound(alloc, .{ .name = decoded_table_name, .expected_table_id = binding.table_id }) catch |err| switch (err) {
                 error.VectorMigrationActive => return textResponse(ctx, 409, "table storage migration is active"),
                 error.TableNotFound => {
                     _ = ctx.status(404);
@@ -13866,6 +13996,10 @@ pub const AntflyApiHandler = struct {
                 error.MetadataTopologyCommandTooLarge => {
                     _ = ctx.status(413);
                     return ctx.text("table topology exceeds the 3 MiB metadata command limit; reduce the initial shard count or table definition size");
+                },
+                error.TableDropBindingChanged => {
+                    try ctx.setHeader(metadata_http_routes.Routes.raft_mutation_outcome_header, metadata_http_routes.Routes.raft_mutation_outcome_not_proposed);
+                    return textResponse(ctx, 409, "the original table identity is no longer current");
                 },
                 error.TableTransitionActive, error.TableGenerationChanged, error.ExtensionOwnedObject => {
                     _ = ctx.status(409);
@@ -13903,42 +14037,8 @@ pub const AntflyApiHandler = struct {
             break;
         }
         defer drop_result.deinit(alloc);
-        var repair_required = false;
-        // A forwarded metadata commit can return before this API node applies
-        // the absence locally. Observe it before destructive ownership checks
-        // so a healthy drop does not manufacture repair debt from a stale
-        // follower projection. Metadata is already committed, so every wait
-        // failure is reported as convergence debt rather than a replayable DDL
-        // failure.
-        self.api_server.waitForTableVisibility(decoded_table_name, .absent) catch |err| {
-            repair_required = true;
-            std.log.warn(
-                "public drop table committed before local absence became observable table={s} err={s}",
-                .{ decoded_table_name, @errorName(err) },
-            );
-        };
-        if (self.api_server.table_writes) |write_source| {
-            _ = write_source.dropTable(alloc, decoded_table_name, drop_result.cleanupContract()) catch |err| switch (err) {
-                error.TableNotFound => null,
-                error.DropCleanupIntentNotDurable => {
-                    std.log.err("public drop table committed but cleanup intent was not durable table={s}", .{decoded_table_name});
-                    // The metadata drop committed, so never invite an
-                    // automatic DDL replay with a generic failure status.
-                    return committedMutationOutcomeResponse(ctx, .repair_unavailable);
-                },
-                else => {
-                    // Metadata is already committed and dropTable persisted
-                    // the exact cleanup contract before local mutation. The
-                    // recovery worker owns idempotent completion, so surface
-                    // repair debt without inviting a replay of the DDL.
-                    repair_required = true;
-                    std.log.warn("public drop table committed with local cleanup repair required table={s} err={s}", .{ decoded_table_name, @errorName(err) });
-                },
-            };
-        }
-        if (repair_required) {
-            return committedMutationOutcomeResponse(ctx, .repair_required);
-        }
+        if (@import("catalog_observation.zig").afterDrop(self.api_server, alloc, decoded_table_name, drop_result.cleanupContract(), operationContext(ctx, authenticated_identity))) |outcome|
+            return committedMutationOutcomeResponse(ctx, outcome);
         _ = ctx.status(204);
         return ctx.text("");
     }
@@ -13969,6 +14069,7 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         const body_data = body: {
             const needs_h2_body_slot = ctx.hasStreamingRequestBody();
             if (needs_h2_body_slot and !self.query_body_admission.tryAcquire())
@@ -14000,7 +14101,7 @@ pub const AntflyApiHandler = struct {
             try writer.close();
             return ctx.response.build();
         }
-        return respondOwnedContextualResponse(ctx, &resp, self.api_server.alloc);
+        return releaseBufferedRead(ctx, admission, &resp, self.api_server.alloc, .query);
     }
 
     fn batchPrincipal(identity: ?AuthenticatedIdentity) ?[]const u8 {
@@ -14090,7 +14191,7 @@ pub const AntflyApiHandler = struct {
         const a = ctx.allocator;
         defer switch (selection) {
             .ordinary => |binding| binding.deinit(a),
-            .encrypted_batch => |logical| a.free(logical),
+            .encrypted_batch => |batch| a.free(batch.logical),
             .managed, .native, .native_drop => unreachable,
         };
         const body_data = (try ctx.body()) orelse {
@@ -14101,8 +14202,8 @@ pub const AntflyApiHandler = struct {
         defer self.releasePublicOperation("batchWrite");
         const decoded_table_name = switch (selection) {
             .ordinary => |binding| binding.physical,
-            .encrypted_batch => |logical| {
-                return self.batchEncryptedDocuments(ctx, logical, &authenticated_identity, body_data);
+            .encrypted_batch => |batch| {
+                return self.batchEncryptedDocuments(ctx, batch.logical, batch.routing, &authenticated_identity, body_data);
             },
             .managed, .native, .native_drop => unreachable,
         };
@@ -14164,6 +14265,7 @@ pub const AntflyApiHandler = struct {
         self: *AntflyApiHandler,
         ctx: *httpx.Context,
         logical: []const u8,
+        route_budget: LookupBudget,
         identity: *const ?AuthenticatedIdentity,
         body: []const u8,
     ) !httpx.Response {
@@ -14240,8 +14342,12 @@ pub const AntflyApiHandler = struct {
             defer a.free(key_hex);
             const lookup: native_birth.PointRouteRequest = .{ .table = target.table, .key_hex = key_hex };
             const context = tableMutationContext(ctx, identity);
-            if (self.resolveNativePointRoute(a, lookup, context) catch |err| switch (err) {
-                error.CatalogRoutingUnavailable, error.InvalidCatalogRecord => return jsonErrorResponse(ctx, 503, "native document routing unavailable"),
+            if (self.resolveNativePointRoute(a, lookup, try route_budget.bind(context)) catch |err| switch (route_budget.failure(context, err)) {
+                error.ReadUnavailable, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired => {
+                    var response = try public_table_http.precommitReadUnavailable(a, .routing);
+                    return respondOwnedApiResponse(ctx, &response);
+                },
+                error.InvalidCatalogRecord => return jsonErrorResponse(ctx, 503, "native document routing unavailable"),
                 error.Timeout, error.DeadlineExceeded => return jsonErrorResponse(ctx, 504, "request deadline exceeded"),
                 error.Canceled, error.Cancelled => return jsonErrorResponse(ctx, 408, "request canceled"),
                 else => return err,
@@ -14255,9 +14361,9 @@ pub const AntflyApiHandler = struct {
         if (self.api_server.cfg.managed_grant_secret == null) return jsonErrorResponse(ctx, 404, "not found");
         const principal = if (identity.*) |*user| user else return jsonErrorResponse(ctx, 403, "managed document authentication required");
         if (body.len > ops.max_write_request_bytes) return jsonErrorResponse(ctx, 413, "managed document batch exceeds byte limit");
-        const committed = self.api_server.writeManagedDocumentBatch(a, principal, target, rows[0..next], operationContext(ctx, identity.*)) catch |err| switch (err) {
+        const committed = self.api_server.writeManagedDocumentBatch(a, principal, target, rows[0..next], operationContext(ctx, identity.*), route_budget) catch |err| switch (err) {
             error.Forbidden, error.RowPolicyAuthenticationRequired, error.ApiKeyExpired, error.ApiKeyNotFound, error.UserNotFound => return jsonErrorResponse(ctx, 403, "managed document write denied"),
-            error.ManagedWriteOutcomeUnknown => return jsonErrorResponse(ctx, 409, "managed batch outcome unknown; reconcile before replay"),
+            error.ManagedWriteOutcomeUnknown => return managedBatchOutcomeUnknown(ctx),
             error.CatalogGenerationChanged, error.RowPolicyCatalogChanged => return jsonErrorResponse(ctx, 409, "managed document routing changed"),
             error.InvalidCatalogMutation => return jsonErrorResponse(ctx, 400, "invalid managed document batch"),
             error.ManagedBatchCrossesRanges => return jsonErrorResponse(ctx, 400, "managed document batch must address one range"),
@@ -14579,7 +14685,7 @@ pub const AntflyApiHandler = struct {
             // for REST schema admission, not a potentially older projection.
             var definition_owner: ?std.json.Parsed(?system_catalog.QueryDefinition) = null;
             defer if (definition_owner) |*owner| owner.deinit();
-            if (self.api_server.source.vtable.supports_query_definitions) {
+            if (self.api_server.source.supports(.query_definitions)) {
                 const bytes = self.api_server.source.systemCatalog(alloc, operationContext(ctx, authenticated_identity), .{ .query_definition = decoded_table_name }) catch |err| return witnessDDLError(ctx, err);
                 defer alloc.free(bytes);
                 definition_owner = try std.json.parseFromSlice(?system_catalog.QueryDefinition, alloc, bytes, .{ .allocate = .alloc_always });
@@ -14763,11 +14869,12 @@ pub const AntflyApiHandler = struct {
         defer mutation.deinit(alloc);
         const committed_version: ?u32 = if (local_schema_applied) null else mutation.version;
         var expectation = http_server_mod.ApiHttpServer.SchemaProjectionExpectation{
+            .table_id = expected_table_id,
             .schema_json = try alloc.dupe(u8, mutation.schema_json),
         };
         defer expectation.deinit(alloc);
         if (!local_schema_applied) {
-            self.api_server.waitForSchemaUpdateProjection(decoded_table_name, expectation, committed_version) catch |err| switch (err) {
+            self.api_server.waitForSchemaUpdateProjection(decoded_table_name, expectation, committed_version, operationContext(ctx, authenticated_identity)) catch |err| switch (err) {
                 error.TableGenerationChanged => {
                     std.log.info(
                         "public schema update committed and was superseded before projection observation table={s} version={?d}",
@@ -14897,6 +15004,7 @@ pub const AntflyApiHandler = struct {
         const alloc = ctx.allocator;
         const binding = (try self.resolvePublicTableBinding(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
         defer binding.deinit(alloc);
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         const decoded_table_name = binding.physical;
         // The OpenAPI request body is optional; an absent body is the default
         // unbounded-range scan, just like an explicitly empty legacy request.
@@ -14922,7 +15030,7 @@ pub const AntflyApiHandler = struct {
                 std.log.warn("external lake rows read failed table={s} err={s}", .{ decoded_table_name, @errorName(err) });
                 return switch (err) {
                     error.Forbidden => jsonErrorResponse(ctx, 403, "forbidden"),
-                    error.TableNotFound => jsonErrorResponse(ctx, 404, "not found"),
+                    error.TableNotFound => releaseScanPage(ctx, admission, null, relational),
                     error.ExternalLakeRowIndexNotFound => jsonErrorResponse(ctx, 404, "relational index not found"),
                     error.ExternalLakePartialIndexNotImplied => jsonErrorResponse(ctx, 400, "query conditions must imply the partial index predicate"),
                     error.ExternalLakeIndexNotPublished, error.ExternalLakeRowIndexNotPublished => jsonErrorResponse(ctx, 503, "relational index publication is not ready"),
@@ -14935,10 +15043,7 @@ pub const AntflyApiHandler = struct {
             };
             if (lake_result) |ndjson| {
                 defer alloc.free(ndjson);
-                var writer = try ctx.streamResponseWithContentType(200, "application/x-ndjson");
-                try writer.write(ndjson);
-                try writer.close();
-                return ctx.response.build();
+                return releaseScanPage(ctx, admission, ndjson, relational);
             }
         };
         scan_req.opts.execution_deadline_ns = request.deadline_ns;
@@ -14971,11 +15076,7 @@ pub const AntflyApiHandler = struct {
         defer if (row_filter_json) |value| alloc.free(value);
         if (row_filter_json) |value| try http_server_mod.injectRowFilterIntoScanRequest(alloc, &scan_req, value);
 
-        const source = self.api_server.table_reads orelse {
-            if (relational) return jsonErrorResponse(ctx, 404, "not found");
-            _ = ctx.status(404);
-            return ctx.text("not found");
-        };
+        const source = self.api_server.table_reads orelse return releaseScanPage(ctx, admission, null, relational);
 
         // A bounded relational page is published only after every selected
         // owner accepts its schema fence. This keeps late shard failures from
@@ -14990,7 +15091,7 @@ pub const AntflyApiHandler = struct {
                     error.RowPolicyCatalogChanged, error.RowPolicyReadersActive => jsonErrorResponse(ctx, 409, "row policy publication changed"),
                     error.RowPolicyUnsupported => jsonErrorResponse(ctx, 409, "row policy does not support this read"),
                     error.RowPolicyAuthorityUnavailable => jsonErrorResponse(ctx, 503, "row policy authority unavailable"),
-                    error.TableNotFound => jsonErrorResponse(ctx, 404, "not found"),
+                    error.TableNotFound => releaseScanPage(ctx, admission, null, relational),
                     error.TopologyChanged, error.IdentityReadGenerationChanged, error.DocIdentityNamespaceMismatch => jsonErrorResponse(ctx, 409, "read topology changed"),
                     error.Canceled, error.Cancelled => error.Canceled,
                     error.Timeout, error.DeadlineExceeded => jsonErrorResponse(ctx, 504, "request deadline exceeded"),
@@ -15000,19 +15101,20 @@ pub const AntflyApiHandler = struct {
                         break :blk jsonErrorResponse(ctx, 503, "relational read unavailable");
                     },
                 };
-            }) orelse {
-                return jsonErrorResponse(ctx, 404, "not found");
-            };
+            }) orelse return releaseScanPage(ctx, admission, null, relational);
             defer result.deinit(alloc);
-            var writer = try ctx.streamResponseWithContentType(200, "application/x-ndjson");
-            try writer.write(result.ndjson);
-            try writer.close();
-            return ctx.response.build();
+            return releaseScanPage(ctx, admission, result.ndjson, relational);
         }
 
         const HttpScanSink = struct {
             ctx: *httpx.Context,
             writer: ?httpx.Context.StreamWriter = null,
+            // A later shard can refuse ReadIndex after an earlier shard has
+            // emitted rows. Defer the HTTP status for small, limited pages.
+            // Unbounded scans stream immediately. Larger pages switch once
+            // to the transport and retain its backpressure from then on.
+            prefix_limit: usize,
+            prefix: std.ArrayListUnmanaged(u8) = .empty,
 
             fn sink(state: *@This()) table_reads.ScanStreamSink {
                 return .{ .context = state, .start_fn = start, .write_fn = write };
@@ -15020,17 +15122,35 @@ pub const AntflyApiHandler = struct {
 
             fn start(raw: ?*anyopaque) !void {
                 const state: *@This() = @ptrCast(@alignCast(raw orelse return error.InvalidArgument));
+                if (state.prefix_limit == 0) try state.publish();
+            }
+
+            fn publish(state: *@This()) !void {
                 if (state.writer != null) return;
                 state.writer = try state.ctx.streamResponseWithContentType(200, "application/x-ndjson");
+                if (state.prefix.items.len != 0) {
+                    try state.writer.?.write(state.prefix.items);
+                    state.prefix.clearAndFree(state.ctx.allocator);
+                }
             }
 
             fn write(raw: ?*anyopaque, bytes: []const u8) !void {
                 const state: *@This() = @ptrCast(@alignCast(raw orelse return error.InvalidArgument));
-                if (state.writer == null) try start(state);
+                if (state.writer == null and bytes.len <= state.prefix_limit - state.prefix.items.len) {
+                    return state.prefix.appendSlice(state.ctx.allocator, bytes);
+                }
+                try state.publish();
                 try state.writer.?.write(bytes);
             }
         };
-        var stream = HttpScanSink{ .ctx = ctx };
+        var stream = HttpScanSink{ .ctx = ctx, .prefix_limit = if (scan_req.opts.limit == 0) 0 else 32 * 1024 };
+        defer stream.prefix.deinit(alloc);
+        // Credential-only reads have no signed row-policy proof. Buffer the
+        // bounded page for all revocable reads until the final owner returns.
+        // Anonymous scans without filters can still stream directly.
+        const protected_page = admission != null or row_policy_proof != null or row_filter_json != null;
+        var page = table_reads.ScanResponseCapture.initProtected(alloc);
+        defer page.deinit();
         const found = source.scanStream(
             alloc,
             decoded_table_name,
@@ -15038,7 +15158,7 @@ pub const AntflyApiHandler = struct {
             scan_req.to,
             scan_req.opts,
             .read_index,
-            stream.sink(),
+            if (protected_page) page.sink() else stream.sink(),
         ) catch |err| {
             if (stream.writer != null) return err;
             if (http_route_helpers.scanRequestError(err)) |response| {
@@ -15058,10 +15178,7 @@ pub const AntflyApiHandler = struct {
                     _ = ctx.status(503);
                     return ctx.text("row policy authority unavailable");
                 },
-                error.TableNotFound => {
-                    _ = ctx.status(404);
-                    return ctx.text("not found");
-                },
+                error.TableNotFound => return releaseScanPage(ctx, admission, null, relational),
                 error.HAReadRequiresPrimary, error.ReadRequiresPrimary => {
                     _ = ctx.status(503);
                     return ctx.text("read requires primary");
@@ -15112,10 +15229,29 @@ pub const AntflyApiHandler = struct {
             };
         };
         if (!found) {
-            _ = ctx.status(404);
-            return ctx.text("not found");
+            if (stream.writer != null) return error.TableNotFound;
+            return releaseScanPage(ctx, admission, null, relational);
         }
+        if (protected_page) return releaseScanPage(ctx, admission, page.bytes.items, relational);
+        try stream.publish();
         try stream.writer.?.close();
+        return ctx.response.build();
+    }
+
+    // Confirm the original admission before the first header, including
+    // empty pages and absence. No authorization lock spans owner I/O.
+    fn releaseScanPage(ctx: *httpx.Context, admission: ?ApiHttpServer.ManagedReadFence, page: ?[]const u8, comptime relational: bool) !httpx.Response {
+        if (admission) |live| live.checkAgent() catch {
+            if (relational) return jsonErrorResponse(ctx, 403, "forbidden");
+            return textResponse(ctx, 403, "forbidden");
+        };
+        const ndjson = page orelse {
+            if (relational) return jsonErrorResponse(ctx, 404, "not found");
+            return textResponse(ctx, 404, "not found");
+        };
+        var writer = try ctx.streamResponseWithContentType(200, "application/x-ndjson");
+        if (ndjson.len != 0) try writer.write(ndjson);
+        try writer.close();
         return ctx.response.build();
     }
 
@@ -15202,6 +15338,7 @@ pub const AntflyApiHandler = struct {
                 error.RowPolicyCatalogChanged, error.RowPolicyReadersActive, error.RowPolicyTopologyUnsupported, error.RowPolicyUnsupported => return textResponse(ctx, 409, "row policy publication changed"),
                 error.RowPolicyAuthorityUnavailable => return textResponse(ctx, 503, "row policy authority unavailable"),
                 error.StorageReadTemporarilyUnavailable, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout => {
+                    if (db_mod.types.write_stall_trace.enabled()) std.log.info("antfly_stall_lookup phase=binding_unavailable err={s}", .{@errorName(err)});
                     var response = try public_table_http.storageReadTemporarilyUnavailableOwnedResponse(ctx.allocator);
                     return respondOwnedApiResponse(ctx, &response);
                 },
@@ -15237,8 +15374,7 @@ pub const AntflyApiHandler = struct {
         const decoded_key = (try decodePathParamOrBadRequest(ctx, key)) orelse return ctx.text("invalid path parameter");
         defer alloc.free(decoded_key);
         const source = self.api_server.table_reads orelse {
-            _ = ctx.status(404);
-            return ctx.text("not found");
+            return releaseDocumentAbsence(ctx, admission);
         };
 
         var lookup_opts = http_route_helpers.parseLookupOptions(alloc, ctx.request.uri.query orelse "") catch |err| switch (err) {
@@ -15303,8 +15439,7 @@ pub const AntflyApiHandler = struct {
                     var response = try public_table_http.storageReadTemporarilyUnavailableOwnedResponse(alloc);
                     return respondOwnedApiResponse(ctx, &response);
                 };
-                _ = ctx.status(404);
-                return ctx.text("not found");
+                return releaseDocumentAbsence(ctx, admission);
             },
             error.HAReadRequiresPrimary, error.ReadRequiresPrimary => {
                 _ = ctx.status(503);
@@ -15340,9 +15475,11 @@ pub const AntflyApiHandler = struct {
             error.RestoreStagingInProgress,
             error.GenerationTransitionActive,
             => {
+                if (db_mod.types.write_stall_trace.enabled()) std.log.info("antfly_stall_lookup phase=lookup_unavailable err={s}", .{@errorName(err)});
                 var response = try public_table_http.storageReadTemporarilyUnavailableOwnedResponse(alloc);
                 return respondOwnedApiResponse(ctx, &response);
             },
+            error.CatalogGenerationChanged,
             error.TopologyChanged,
             error.IdentityReadGenerationChanged,
             error.DocIdentityNamespaceMismatch,
@@ -15365,8 +15502,7 @@ pub const AntflyApiHandler = struct {
                 var response = try public_table_http.storageReadTemporarilyUnavailableOwnedResponse(alloc);
                 return respondOwnedApiResponse(ctx, &response);
             };
-            _ = ctx.status(404);
-            return ctx.text("not found");
+            return releaseDocumentAbsence(ctx, admission);
         };
         defer result.deinit(alloc);
 
@@ -15409,7 +15545,7 @@ pub const AntflyApiHandler = struct {
             error.DeadlineExceeded, error.Timeout => return textResponse(ctx, 504, "request deadline exceeded"),
             error.Cancelled, error.Canceled => return textResponse(ctx, 408, "request canceled"),
             else => return err,
-        }) orelse return textResponse(ctx, 404, "not found");
+        }) orelse return releaseDocumentAbsence(ctx, admission);
         defer owned.deinit();
         const version = owned.row.version orelse return textResponse(ctx, 503, "managed document version unavailable");
         return if (options.opts.fields.len == 0)
@@ -15472,7 +15608,7 @@ pub const AntflyApiHandler = struct {
             error.DeadlineExceeded, error.Timeout => return textResponse(ctx, 504, "request deadline exceeded"),
             error.Cancelled, error.Canceled => return textResponse(ctx, 408, "request canceled"),
             else => return err,
-        }) orelse return textResponse(ctx, 404, "not found");
+        }) orelse return releaseDocumentAbsence(ctx, admission);
         defer result.deinit();
 
         var decoded = std.json.parseFromSlice(std.json.Value, a, result.row.json, .{ .parse_numbers = false }) catch |err| switch (err) {
@@ -15491,7 +15627,7 @@ pub const AntflyApiHandler = struct {
         if (try http_server_mod.resolveEffectiveRowFilterJson(a, identity, selection.logical)) |row_filter| {
             defer a.free(row_filter);
             if (!try server.docJsonMatchesRowFilter(selection.key, visible, row_filter))
-                return textResponse(ctx, 404, "not found");
+                return releaseDocumentAbsence(ctx, admission);
         }
         if (options.opts.fields.len == 0) return formatDocumentLookup(ctx, admission, visible, result.row.version);
         const document_query = @import("antfly_local_sources").storage_db_document_query;
@@ -15500,6 +15636,11 @@ pub const AntflyApiHandler = struct {
         const json = try std.json.Stringify.valueAlloc(a, projected, .{});
         defer a.free(json);
         return formatDocumentLookup(ctx, admission, json, result.row.version);
+    }
+
+    fn releaseDocumentAbsence(ctx: *httpx.Context, admission: ?ApiHttpServer.ManagedReadFence) !httpx.Response {
+        if (admission) |live| live.checkAgent() catch return textResponse(ctx, 403, "forbidden");
+        return textResponse(ctx, 404, "not found");
     }
 
     fn formatDocumentLookup(ctx: *httpx.Context, admission: ?ApiHttpServer.ManagedReadFence, json: []const u8, version: u64) !httpx.Response {
@@ -15533,6 +15674,16 @@ pub const AntflyApiHandler = struct {
         return respondOwnedApiResponse(ctx, resp);
     }
 
+    fn checkArtifactSourceRow(self: *AntflyApiHandler, ctx: *httpx.Context, table: []const u8, key: []const u8, identity: ?AuthenticatedIdentity, request: operation_contract.RequestContext) !?httpx.Response {
+        const visible = self.api_server.sourceDocumentVisibleToIdentity(table, key, identity, request) catch |err| switch (err) {
+            error.DeadlineExceeded, error.Timeout => return try textResponse(ctx, 504, "request deadline exceeded"),
+            error.Canceled, error.Cancelled => return try textResponse(ctx, 408, "request canceled"),
+            else => return err,
+        };
+        if (!visible) return try textResponse(ctx, 404, "not found");
+        return null;
+    }
+
     pub fn getDocumentArtifactManifest(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, key: []const u8, artifact_name: []const u8, params: metadata_server_openapi.server.GetDocumentArtifactManifestParams) !httpx.Response {
         _ = params;
         var authenticated_identity: ?AuthenticatedIdentity = null;
@@ -15560,11 +15711,10 @@ pub const AntflyApiHandler = struct {
                 return ctx.text("forbidden");
             },
         };
-        if (!(try self.api_server.sourceDocumentVisibleToIdentity(decoded_table_name, decoded_key, authenticated_identity))) {
-            _ = ctx.status(404);
-            return ctx.text("not found");
-        }
-        var resp = try public_table_http.handleDocumentArtifactManifest(alloc, decoded_table_name, decoded_key, decoded_artifact_name, opts, self.api_server.tableApi(operationContext(ctx, authenticated_identity)));
+        const request = tableReadContext(ctx, &authenticated_identity);
+        if (try self.checkArtifactSourceRow(ctx, decoded_table_name, decoded_key, authenticated_identity, request)) |denied| return denied;
+        const report = try public_table_http.handleDocumentArtifactManifest(alloc, decoded_table_name, decoded_key, decoded_artifact_name, opts, self.api_server.tableApi(request));
+        var resp = self.api_server.releaseArtifactReport(alloc, request, decoded_table_name, decoded_key, report) catch |err| return dependencyFailure(ctx, err);
         return releaseArtifactRead(ctx, admission, &resp);
     }
 
@@ -15586,8 +15736,9 @@ pub const AntflyApiHandler = struct {
         if (wait_timeout_ms > 30_000) return textResponse(ctx, 400, "wait_timeout_ms must be 0..30000");
         // Dependency state names the source documents an output consumed:
         // only callers who may see the source document itself get it.
-        if (!(try self.api_server.sourceDocumentVisibleToIdentity(decoded_table_name, decoded_key, authenticated_identity))) return textResponse(ctx, 404, "not found");
-        var resp = self.api_server.handlePublicArtifactDependencies(alloc, tableReadContext(ctx, &authenticated_identity), decoded_table_name, decoded_key, decoded_artifact_name, require_current, wait_timeout_ms) catch |err| return dependencyFailure(ctx, err);
+        const request = tableReadContext(ctx, &authenticated_identity);
+        if (try self.checkArtifactSourceRow(ctx, decoded_table_name, decoded_key, authenticated_identity, request)) |denied| return denied;
+        var resp = self.api_server.handlePublicArtifactDependencies(alloc, request, decoded_table_name, decoded_key, decoded_artifact_name, require_current, wait_timeout_ms) catch |err| return dependencyFailure(ctx, err);
         return releaseArtifactRead(ctx, admission, &resp);
     }
 
@@ -15609,6 +15760,9 @@ pub const AntflyApiHandler = struct {
             error.Forbidden => textResponse(ctx, 403, "forbidden"),
             error.TableNotFound, error.NotFound => textResponse(ctx, 404, "not found"),
             error.InvalidArgument => textResponse(ctx, 400, "invalid dependency request"),
+            error.CatalogGenerationChanged => textResponse(ctx, 409, "table generation changed; refresh and retry"),
+            error.DeadlineExceeded, error.Timeout => textResponse(ctx, 504, "request deadline exceeded"),
+            error.Canceled, error.Cancelled => textResponse(ctx, 408, "request canceled"),
             error.OutOfMemory => err,
             else => blk: {
                 std.log.warn("context dependency read failed err={s}", .{@errorName(err)});
@@ -15639,11 +15793,10 @@ pub const AntflyApiHandler = struct {
                 return ctx.text("forbidden");
             },
         };
-        if (!(try self.api_server.sourceDocumentVisibleToIdentity(decoded_table_name, decoded_key, authenticated_identity))) {
-            _ = ctx.status(404);
-            return ctx.text("not found");
-        }
-        var resp = try public_table_http.handleDocumentArtifactManifests(alloc, decoded_table_name, decoded_key, opts, self.api_server.tableApi(operationContext(ctx, authenticated_identity)));
+        const request = tableReadContext(ctx, &authenticated_identity);
+        if (try self.checkArtifactSourceRow(ctx, decoded_table_name, decoded_key, authenticated_identity, request)) |denied| return denied;
+        const report = try public_table_http.handleDocumentArtifactManifests(alloc, decoded_table_name, decoded_key, opts, self.api_server.tableApi(request));
+        var resp = self.api_server.releaseArtifactReport(alloc, request, decoded_table_name, decoded_key, report) catch |err| return dependencyFailure(ctx, err);
         return releaseArtifactRead(ctx, admission, &resp);
     }
 
@@ -15766,8 +15919,11 @@ pub const AntflyApiHandler = struct {
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
         const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
         defer ctx.allocator.free(decoded_table_name);
-        var response = try self.api_server.handlePublicTableRepairJob(decoded_table_name, job_id);
-        return respondOwnedApiResponseWithAllocator(ctx, &response, self.api_server.alloc);
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
+        const request = tableReadContext(ctx, &authenticated_identity);
+        var resp = self.api_server.handlePublicTableRepairJob(ctx.allocator, request, decoded_table_name, job_id) catch |err|
+            return dependencyFailure(ctx, err);
+        return releaseArtifactRead(ctx, admission, &resp);
     }
 
     pub fn advanceTableRepairJob(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, job_id: []const u8) !httpx.Response {
@@ -15801,11 +15957,9 @@ pub const AntflyApiHandler = struct {
         defer alloc.free(decoded_key);
         const decoded_artifact_name = (try decodePathParamOrBadRequest(ctx, artifact_name)) orelse return ctx.text("invalid path parameter");
         defer alloc.free(decoded_artifact_name);
-        if (!(try self.api_server.sourceDocumentVisibleToIdentity(decoded_table_name, decoded_key, authenticated_identity))) {
-            _ = ctx.status(404);
-            return ctx.text("not found");
-        }
-        var resp = try public_table_http.handleReprocessDocumentArtifact(alloc, decoded_table_name, decoded_key, decoded_artifact_name, self.api_server.tableApi(operationContext(ctx, authenticated_identity)));
+        const request = operationContext(ctx, authenticated_identity);
+        if (try self.checkArtifactSourceRow(ctx, decoded_table_name, decoded_key, authenticated_identity, request)) |denied| return denied;
+        var resp = try public_table_http.handleReprocessDocumentArtifact(alloc, decoded_table_name, decoded_key, decoded_artifact_name, self.api_server.tableApi(request));
         return respondOwnedApiResponse(ctx, &resp);
     }
 
@@ -15840,8 +15994,11 @@ pub const AntflyApiHandler = struct {
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
         const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
         defer ctx.allocator.free(decoded_table_name);
-        var response = try self.api_server.handlePublicDocumentArtifactReprocessJob(decoded_table_name, artifact_name, job_id);
-        return respondOwnedApiResponseWithAllocator(ctx, &response, self.api_server.alloc);
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
+        const request = tableReadContext(ctx, &authenticated_identity);
+        var resp = self.api_server.handlePublicDocumentArtifactReprocessJob(ctx.allocator, request, decoded_table_name, artifact_name, job_id) catch |err|
+            return dependencyFailure(ctx, err);
+        return releaseArtifactRead(ctx, admission, &resp);
     }
 
     pub fn advanceDocumentArtifactReprocessJob(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8, job_id: []const u8) !httpx.Response {
@@ -15891,28 +16048,34 @@ pub const AntflyApiHandler = struct {
             @import("index_aliases.zig").remove(self.api_server, ctx.allocator, table, name, ctx.header("If-Match"), operationContext(ctx, identity))
         else
             @import("index_aliases.zig").executeObserved(self.api_server, ctx.allocator, table, name, body, operationContext(ctx, identity), &observed_etag);
-        const response = result catch |err| {
-            if (err == error.MetadataMutationOutcomeUnknown) {
-                try ctx.setHeader(metadata_http_routes.Routes.raft_mutation_outcome_header, metadata_http_routes.Routes.raft_mutation_outcome_unknown);
-                try ctx.setHeader("Retry-After", "1");
-            }
-            return jsonErrorResponse(ctx, switch (err) {
-                error.TableNotFound, error.IndexNotFound, error.IndexAliasNotFound, error.NotFound => 404,
-                error.InvalidIndexAliasRequest => 400,
-                error.HAReadOnlyStandby, error.HAFencedPrimary, error.HAPromotedStandbyRequiresPrimaryOpen => 409,
-                error.IndexAliasPreconditionRequired => 428,
-                error.IndexAliasPreconditionFailed => 412,
-                error.MetadataTopologyCommandTooLarge, error.IndexAliasNameConflict, error.IndexAliasExpectedIndexMismatch, error.IndexAliasIdempotencyConflict, error.IncompatibleIndexAliasTarget, error.IndexAliasGraphConflict, error.IndexReferencedByAlias, error.IndexAliasTargetNotReady, error.IndexAliasReceiptCapacity, error.TableGenerationChanged, error.TableTransitionActive, error.VectorMigrationActive, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings, error.Conflict => 409,
-                error.UnsupportedOperation, error.IndexAliasProtocolUpgradeRequired, error.TableTopologyProtocolUpgradeRequired => 501,
-                error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress, error.MetadataLinearizableReadTimeout, error.MetadataMutationOutcomeUnknown => 503,
-                error.Canceled, error.Cancelled => 499,
-                error.DeadlineExceeded => 504,
-                else => 500,
-            }, @errorName(err));
-        };
+        const response = result catch |err| return indexAliasRequestError(ctx, err);
         defer ctx.allocator.free(response);
         if (observed_etag) |tag| try ctx.setHeader("ETag", tag);
         return jsonResponse(ctx, 200, response);
+    }
+
+    fn indexAliasRequestError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        if (err == error.MetadataMutationOutcomeUnknown or err == error.MetadataMutationNotApplied) {
+            const wire = metadata_http_routes.Routes;
+            try ctx.setHeader(wire.raft_mutation_outcome_header, if (err == error.MetadataMutationNotApplied)
+                wire.raft_mutation_outcome_not_applied
+            else
+                wire.raft_mutation_outcome_unknown);
+            try ctx.setHeader("Retry-After", "1");
+        }
+        return jsonErrorResponse(ctx, switch (err) {
+            error.TableNotFound, error.IndexNotFound, error.IndexAliasNotFound, error.NotFound => 404,
+            error.InvalidIndexAliasRequest => 400,
+            error.HAReadOnlyStandby, error.HAFencedPrimary, error.HAPromotedStandbyRequiresPrimaryOpen => 409,
+            error.IndexAliasPreconditionRequired => 428,
+            error.IndexAliasPreconditionFailed => 412,
+            error.MetadataTopologyCommandTooLarge, error.IndexAliasNameConflict, error.IndexAliasExpectedIndexMismatch, error.IndexAliasIdempotencyConflict, error.IncompatibleIndexAliasTarget, error.IndexAliasGraphConflict, error.IndexReferencedByAlias, error.IndexAliasTargetNotReady, error.IndexAliasReceiptCapacity, error.TableGenerationChanged, error.TableTransitionActive, error.VectorMigrationActive, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings, error.Conflict => 409,
+            error.UnsupportedOperation, error.IndexAliasProtocolUpgradeRequired, error.TableTopologyProtocolUpgradeRequired => 501,
+            error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress, error.MetadataLinearizableReadTimeout, error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown => 503,
+            error.Canceled, error.Cancelled => 499,
+            error.DeadlineExceeded => 504,
+            else => 500,
+        }, @errorName(err));
     }
 
     pub fn getTableIndexAlias(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, alias_name: []const u8) !httpx.Response {
@@ -16510,6 +16673,21 @@ pub const AntflyApiHandler = struct {
         return self.privacyRequest(ctx, table_name, .findings, "");
     }
 
+    pub fn replaceArtifactModel(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8) !httpx.Response {
+        var authenticated_identity: ?AuthenticatedIdentity = null;
+        defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
+        if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
+        const alloc = ctx.allocator;
+        const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
+        defer alloc.free(decoded_table_name);
+        const decoded_artifact_name = (try decodePathParamOrBadRequest(ctx, artifact_name)) orelse return ctx.text("invalid path parameter");
+        defer alloc.free(decoded_artifact_name);
+        const body_data = (try ctx.body()) orelse "";
+        const mutation = tableMutationContext(ctx, &authenticated_identity);
+        var resp = try self.api_server.handleModelReplacement(decoded_table_name, decoded_artifact_name, body_data, mutation);
+        return respondOwnedApiResponseWithAllocator(ctx, &resp, self.api_server.alloc);
+    }
+
     pub fn putArtifactEnrichment(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
@@ -16569,8 +16747,12 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const users = try manager.listUsers();
-        defer http_server_mod.freeOwnedStrings(alloc, users);
+        const users = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy try manager.listUsers();
+        };
+        defer http_server_mod.freeOwnedStrings(manager.alloc, users);
         const listed_users = try http_server_mod.makeListedUsers(alloc, users);
         defer alloc.free(listed_users);
         return ctx.openApiJson(listed_users);
@@ -16596,7 +16778,7 @@ pub const AntflyApiHandler = struct {
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         try ctx.setHeader("Cache-Control", "no-store");
-        try ctx.setHeader("X-Antfly-Policy-Stamp", try alloc.dupe(u8, &snapshot.stamp));
+        try ctx.setHeader("X-Antfly-Policy-Stamp", &snapshot.stamp);
         const generated = try http_server_mod.userToOpenApi(arena_impl.allocator(), snapshot.user);
         return ctx.openApiJson(generated);
     }
@@ -16630,7 +16812,7 @@ pub const AntflyApiHandler = struct {
             },
             else => return err,
         };
-        defer created.deinit(alloc);
+        defer created.deinit(manager.alloc);
         _ = ctx.status(201);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
@@ -16647,6 +16829,7 @@ pub const AntflyApiHandler = struct {
             return ctx.text("user management not configured");
         };
         manager.deleteUser(user_name) catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.UserNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
@@ -16694,14 +16877,19 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const permissions = manager.getPermissionsForUser(user_name) catch |err| switch (err) {
+        const snapshot = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy manager.getPermissionsForUser(user_name);
+        };
+        const permissions = snapshot catch |err| switch (err) {
             error.UserNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
             else => return err,
         };
-        defer http_server_mod.freePermissions(alloc, permissions);
+        defer http_server_mod.freePermissions(manager.alloc, permissions);
         const generated_permissions = try http_server_mod.clonePermissionsToOpenApi(alloc, permissions);
         defer alloc.free(generated_permissions);
         return ctx.openApiJson(generated_permissions);
@@ -16775,19 +16963,23 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
-        const alloc = ctx.allocator;
         const manager = self.api_server.cfg.user_manager orelse {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const roles = manager.getRolesForUser(user_name) catch |err| switch (err) {
+        const snapshot = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy manager.getRolesForUser(user_name);
+        };
+        const roles = snapshot catch |err| switch (err) {
             error.UserNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
             else => return err,
         };
-        defer http_server_mod.freeOwnedStrings(alloc, roles);
+        defer http_server_mod.freeOwnedStrings(manager.alloc, roles);
         return ctx.openApiJson(roles);
     }
 
@@ -16853,11 +17045,37 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const subjects = try manager.listAuthSubjects();
-        defer http_server_mod.freeAuthSubjects(alloc, subjects);
+        const snapshot = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy manager.listAuthSubjects();
+        };
+        const subjects = snapshot catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
+            else => return err,
+        };
+        defer http_server_mod.freeAuthSubjects(manager.alloc, subjects);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         return ctx.openApiJson(try http_server_mod.authSubjectsToResponse(arena_impl.allocator(), subjects));
+    }
+
+    fn rowFilterUnconfirmed(ctx: *httpx.Context) !httpx.Response {
+        _ = ctx.status(503);
+        return ctx.json(.{ .code = "row_filter_outcome_unknown" });
+    }
+
+    fn rowFilterWriteFailure(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        switch (err) {
+            error.InvalidPolicyKey, error.InvalidCasbinKey => return jsonErrorResponse(ctx, 400, "invalid row filter"),
+            error.PolicyConflict => return jsonErrorResponse(ctx, 409, "row filter conflicts with stored policy"),
+            error.HAAuthMutationNotReplicated => return jsonErrorResponse(ctx, 503, "row filter changes unavailable while HA is active"),
+            else => {
+                // Never include subjects, predicates or storage keys in the diagnostic.
+                std.log.warn("row filter write failed err={s}", .{@errorName(err)});
+                return jsonErrorResponse(ctx, 500, "row filter write failed");
+            },
+        }
     }
 
     pub fn listRowFilters(self: *AntflyApiHandler, ctx: *httpx.Context, user_name: []const u8) !httpx.Response {
@@ -16869,14 +17087,20 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const row_filters = manager.listRowFilters(user_name) catch |err| switch (err) {
+        const snapshot = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy manager.listRowFilters(user_name);
+        };
+        const row_filters = snapshot catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.UserNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
             else => return err,
         };
-        defer http_server_mod.freeRowFilters(alloc, row_filters);
+        defer http_server_mod.freeRowFilters(manager.alloc, row_filters);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
@@ -16898,14 +17122,20 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const filter_json = manager.getRowFilter(user_name, table) catch |err| switch (err) {
+        const snapshot = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy manager.getRowFilter(user_name, table);
+        };
+        const filter_json = snapshot catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.UserNotFound, error.RowFilterNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
             else => return err,
         };
-        defer alloc.free(filter_json);
+        defer manager.alloc.free(filter_json);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const generated = try http_server_mod.rowFilterEntryToOpenApi(arena_impl.allocator(), .{
@@ -16939,13 +17169,12 @@ pub const AntflyApiHandler = struct {
             return jsonErrorResponse(ctx, 400, "invalid row filter");
         };
         manager.setRowFilter(user_name, table, normalized_filter) catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.UserNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
-            else => {
-                return jsonErrorResponse(ctx, 400, "invalid row filter");
-            },
+            else => return rowFilterWriteFailure(ctx, err),
         };
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
@@ -16967,11 +17196,12 @@ pub const AntflyApiHandler = struct {
             return ctx.text("user management not configured");
         };
         manager.removeRowFilter(user_name, table) catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.UserNotFound, error.RowFilterNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
-            else => return err,
+            else => return rowFilterWriteFailure(ctx, err),
         };
         _ = ctx.status(204);
         return ctx.text("");
@@ -16986,8 +17216,16 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const row_filters = try manager.listSubjectRowFilters(subject);
-        defer http_server_mod.freeRowFilters(alloc, row_filters);
+        const snapshot = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy manager.listSubjectRowFilters(subject);
+        };
+        const row_filters = snapshot catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
+            else => return err,
+        };
+        defer http_server_mod.freeRowFilters(manager.alloc, row_filters);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
@@ -17009,14 +17247,20 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const filter_json = manager.getSubjectRowFilter(subject, table) catch |err| switch (err) {
+        const snapshot = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy manager.getSubjectRowFilter(subject, table);
+        };
+        const filter_json = snapshot catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.RowFilterNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
             else => return err,
         };
-        defer alloc.free(filter_json);
+        defer manager.alloc.free(filter_json);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const generated = try http_server_mod.rowFilterEntryToOpenApi(arena_impl.allocator(), .{
@@ -17049,8 +17293,9 @@ pub const AntflyApiHandler = struct {
         http_server_mod.validateAuthRowFilterJson(alloc, normalized_filter) catch {
             return jsonErrorResponse(ctx, 400, "invalid row filter");
         };
-        manager.setSubjectRowFilter(subject, table, normalized_filter) catch {
-            return jsonErrorResponse(ctx, 400, "invalid row filter");
+        manager.setSubjectRowFilter(subject, table, normalized_filter) catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
+            else => return rowFilterWriteFailure(ctx, err),
         };
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
@@ -17072,11 +17317,12 @@ pub const AntflyApiHandler = struct {
             return ctx.text("user management not configured");
         };
         manager.removeSubjectRowFilter(subject, table) catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.RowFilterNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
-            else => return err,
+            else => return rowFilterWriteFailure(ctx, err),
         };
         _ = ctx.status(204);
         return ctx.text("");
@@ -17091,14 +17337,19 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const keys = manager.listApiKeys(user_name) catch |err| switch (err) {
+        const snapshot = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy manager.listApiKeys(user_name);
+        };
+        const keys = snapshot catch |err| switch (err) {
             error.UserNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
             else => return err,
         };
-        defer http_server_mod.freeApiKeys(alloc, keys);
+        defer http_server_mod.freeApiKeys(manager.alloc, keys);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
@@ -17144,7 +17395,7 @@ pub const AntflyApiHandler = struct {
             },
             else => return err,
         };
-        defer created.deinit(alloc);
+        defer created.deinit(manager.alloc);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const generated = try http_server_mod.createdApiKeyToOpenApi(arena_impl.allocator(), created);
@@ -17164,6 +17415,11 @@ pub const AntflyApiHandler = struct {
             error.ApiKeyNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
+            },
+            error.KeyWithdrawalUnavailable, error.KeyWithdrawalOutcomeUnknown => {
+                _ = ctx.status(503);
+                const code: []const u8 = if (err == error.KeyWithdrawalUnavailable) "key_withdrawal_unavailable" else "key_withdrawal_outcome_unknown";
+                return ctx.json(.{ .code = code });
             },
             else => return err,
         };
@@ -17332,6 +17588,30 @@ test "httpx index alias routes register with the generated API" {
     try handler.initRuntime(a);
     defer handler.deinitRuntime();
     try handler.registerRoutes(&server);
+}
+
+test "httpx index alias distinguishes superseded metadata from an unknown result" {
+    var request = try httpx.Request.init(std.testing.allocator, .PUT, "/tables/docs/index-aliases/live");
+    defer request.deinit();
+    const wire = metadata_http_routes.Routes;
+    for ([_]anyerror{ error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown, error.TableGenerationChanged }) |failure| {
+        var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try AntflyApiHandler.indexAliasRequestError(&ctx, failure);
+        defer response.deinit();
+        const outcome = response.headers.get(wire.raft_mutation_outcome_header);
+        if (failure == error.TableGenerationChanged) {
+            try std.testing.expectEqual(@as(u16, 409), response.status.code);
+            try std.testing.expect(outcome == null);
+            continue;
+        }
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        try std.testing.expectEqualStrings("1", response.headers.get("retry-after").?);
+        try std.testing.expectEqualStrings(if (failure == error.MetadataMutationNotApplied)
+            wire.raft_mutation_outcome_not_applied
+        else
+            wire.raft_mutation_outcome_unknown, outcome.?);
+    }
 }
 
 test "httpx index alias GET permits readers and mutations require table admin and conditional deletion" {
@@ -17677,7 +17957,24 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
         mismatch_enroll: bool = false,
         rollout_requests: usize = 0,
         rollout_active: bool = false,
+        replacement_requests: usize = 0,
+        replacement_mismatch: bool = false,
+        replacement_failure: ?anyerror = null,
         enroll_error: ?anyerror = null,
+        owner_calls: usize = 0,
+
+        fn owner(ptr: *anyopaque, a: std.mem.Allocator, raw: []const u8, context: operation_contract.RequestContext) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.owner_calls += 1;
+            if (!context.setting_admin or context.principal == null or !std.mem.eql(u8, context.principal.?.subject, "root_admin"))
+                return error.Forbidden;
+            if (std.mem.eql(u8, raw, "{\"inspect\":true}")) return a.dupe(u8, "{\"owner\":7}");
+            if (std.mem.eql(u8, raw, "{\"malformed\":true}")) return a.dupe(u8, "[1]");
+            if (std.mem.eql(u8, raw, "{\"stale\":true}")) return error.CheckpointActivationChanged;
+            if (std.mem.eql(u8, raw, "{\"oversized\":true}")) return a.alloc(u8, metadata_http_routes.Routes.checkpoint_owner_max_bytes + 1);
+            return error.PrivateOwnerFailure;
+        }
+
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 77, .metrics = .{}, .projected_stores = 1 };
         }
@@ -17685,6 +17982,20 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (!context.setting_admin) return error.TestUnexpectedResult;
             switch (call) {
+                .change_managed_checkpoint => |bytes| {
+                    const change = @import("../metadata/managed_checkpoint_change.zig");
+                    var arena = std.heap.ArenaAllocator.init(a);
+                    defer arena.deinit();
+                    const input = try change.decode(arena.allocator(), bytes);
+                    try std.testing.expect(input == .inspect);
+                    try std.testing.expectEqual(@as(u64, 37), input.inspect.ref.data_group);
+                    self.replacement_requests += 1;
+                    if (self.replacement_failure) |err| return err;
+                    var live: change.Observation = .{ .count = 2, .catalog_revision = 40 };
+                    live.reporters[0..2].* = .{ 8, 9 };
+                    const result: change.Progress = .{ .ref = input.inspect.ref, .observed = true, .live = live };
+                    return std.json.Stringify.valueAlloc(a, result.bindObserved(if (self.replacement_mismatch) "another" else bytes), .{});
+                },
                 .start_managed_checkpoint_policy => |request| {
                     try request.validate();
                     try std.testing.expectEqual(@as(u64, 9007199254740993), request.data_group);
@@ -17725,7 +18036,11 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
         }
     };
     var source = Source{};
-    var api_server = ApiHttpServer.init(alloc, .{ .auth_enabled = true, .user_manager = &auth.manager }, source.iface(), null, null);
+    var api_server = ApiHttpServer.init(alloc, .{
+        .auth_enabled = true,
+        .user_manager = &auth.manager,
+        .managed_checkpoint_owner = http_server_mod.ManagedCheckpointOwnerSource.bind(&source, Source.owner),
+    }, source.iface(), null, null);
     defer api_server.deinit();
     var e2e: HttpxE2eServer = undefined;
     try e2e.init(alloc, &api_server);
@@ -17835,6 +18150,94 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
     try std.testing.expectEqual(@as(u16, 200), active.status.code);
     try std.testing.expectEqualStrings("{\"status\":\"active\",\"data_group\":\"9007199254740993\",\"policy_revision\":\"71\"}", active.body.?);
     try std.testing.expectEqual(@as(usize, 2), source.rollout_requests);
+
+    const change = @import("../metadata/managed_checkpoint_change.zig");
+    const wire = metadata_http_routes.Routes;
+    const replacement_url = try std.fmt.allocPrint(alloc, "{s}/db/v1/raft/checkpoint-policy/replacement", .{base});
+    defer alloc.free(replacement_url);
+    const ref: change.Reference = .{ .data_group = 37, .operation = @splat(1) };
+    const inspect: change.Command = .{ .inspect = .{ .ref = ref } };
+    const query = try std.json.Stringify.valueAlloc(alloc, inspect, .{});
+    defer alloc.free(query);
+    var rejected = try requestWithRetry(&client, io.io(), .POST, replacement_url, query, &reader_headers, 20);
+    defer rejected.deinit();
+    try std.testing.expectEqual(@as(u16, 403), rejected.status.code);
+    try std.testing.expectEqualStrings(wire.raft_mutation_outcome_not_proposed, rejected.headers.get(outcome_header).?);
+    const padded = try std.mem.concat(alloc, u8, &.{ " ", query });
+    defer alloc.free(padded);
+    for ([_][]const u8{ "{}", padded }) |malformed| {
+        var bad = try requestWithRetry(&client, io.io(), .POST, replacement_url, malformed, &admin_headers, 20);
+        defer bad.deinit();
+        try std.testing.expectEqual(@as(u16, 400), bad.status.code);
+        try std.testing.expectEqualStrings(wire.raft_mutation_outcome_not_proposed, bad.headers.get(outcome_header).?);
+    }
+    const vote: change.Command = .{ .approve = .{
+        .ref = ref,
+        .cut = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .data_group = 37, .catalog_revision = 40, .leader_term = 2, .leader = 4, .cohort = @splat(1), .nonce = @splat(4) },
+        .node = 4,
+        .proof = .{ .classical = @splat(0), .pq = @splat(0) },
+    } };
+    const private_body = try std.json.Stringify.valueAlloc(alloc, vote, .{});
+    defer alloc.free(private_body);
+    var private = try requestWithRetry(&client, io.io(), .POST, replacement_url, private_body, &admin_headers, 20);
+    defer private.deinit();
+    try std.testing.expectEqual(@as(u16, 403), private.status.code);
+    try std.testing.expectEqual(@as(usize, 0), source.replacement_requests);
+    var allowed_query = try requestWithRetry(&client, io.io(), .POST, replacement_url, query, &admin_headers, 20);
+    defer allowed_query.deinit();
+    try std.testing.expectEqual(@as(u16, 200), allowed_query.status.code);
+    try std.testing.expectEqualStrings(wire.raft_mutation_outcome_committed, allowed_query.headers.get(outcome_header).?);
+    try std.testing.expectEqualStrings("no-store", allowed_query.headers.get("cache-control").?);
+    const progress = try std.json.parseFromSlice(change.Progress, alloc, allowed_query.body.?, .{});
+    defer progress.deinit();
+    try std.testing.expectEqual(change.Progress.commandDigest(query), progress.value.command_sha256.?);
+    try std.testing.expectEqual(@as(u64, 9), progress.value.live.?.reporters[1]);
+    source.replacement_failure = error.CheckpointActivationChanged;
+    var changed = try requestWithRetry(&client, io.io(), .POST, replacement_url, query, &admin_headers, 20);
+    defer changed.deinit();
+    try std.testing.expectEqual(@as(u16, 409), changed.status.code);
+    try std.testing.expectEqualStrings(wire.raft_mutation_outcome_not_proposed, changed.headers.get(outcome_header).?);
+    source.replacement_failure = null;
+    source.replacement_mismatch = true;
+    var stale = try requestWithRetry(&client, io.io(), .POST, replacement_url, query, &admin_headers, 20);
+    defer stale.deinit();
+    try std.testing.expectEqual(@as(u16, 503), stale.status.code);
+    try std.testing.expectEqualStrings(wire.raft_mutation_outcome_unknown, stale.headers.get(outcome_header).?);
+    try std.testing.expectEqual(@as(usize, 3), source.replacement_requests);
+
+    const owner_url = try std.mem.concat(alloc, u8, &.{ base, wire.checkpoint_owner });
+    defer alloc.free(owner_url);
+    const owner_request = "{\"inspect\":true}";
+    const binding = api_server.cfg.managed_checkpoint_owner.?;
+    const no_admin = binding.call_fn(binding.ptr, alloc, owner_request, .{});
+    try std.testing.expectEqual(@as(u16, 403), no_admin.failure.status);
+    var missing_owner_auth = try requestWithRetry(&client, io.io(), .POST, owner_url, owner_request, null, 1);
+    defer missing_owner_auth.deinit();
+    try std.testing.expectEqual(@as(u16, 401), missing_owner_auth.status.code);
+    var denied_owner = try requestWithRetry(&client, io.io(), .POST, owner_url, owner_request, &reader_headers, 1);
+    defer denied_owner.deinit();
+    try std.testing.expectEqual(@as(u16, 403), denied_owner.status.code);
+    for ([_][]const u8{ "[]", "{bad" }) |bad_body| {
+        var malformed = try requestWithRetry(&client, io.io(), .POST, owner_url, bad_body, &admin_headers, 1);
+        defer malformed.deinit();
+        try std.testing.expectEqual(@as(u16, 400), malformed.status.code);
+    }
+    try std.testing.expectEqual(0, source.owner_calls);
+    var owner_reply = try requestWithRetry(&client, io.io(), .POST, owner_url, owner_request, &admin_headers, 1);
+    defer owner_reply.deinit();
+    try std.testing.expectEqual(@as(u16, 200), owner_reply.status.code);
+    try std.testing.expectEqualStrings("{\"owner\":7}", owner_reply.body.?);
+    try std.testing.expectEqualStrings("no-store", owner_reply.headers.get("Cache-Control").?);
+    try std.testing.expect(owner_reply.headers.get(outcome_header) == null);
+    for ([_][]const u8{ "{\"malformed\":true}", "{\"oversized\":true}", "{\"stale\":true}", "{\"private\":\"sample\"}" }, [_]u16{ 503, 503, 409, 500 }) |payload, expected_code| {
+        var failure = try requestWithRetry(&client, io.io(), .POST, owner_url, payload, &admin_headers, 1);
+        defer failure.deinit();
+        try std.testing.expectEqual(expected_code, failure.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, failure.body.?, "PrivateOwnerFailure") == null);
+        try std.testing.expect(std.mem.indexOf(u8, failure.body.?, "sample") == null);
+    }
+    try std.testing.expectEqual(5, source.owner_calls);
+    try std.testing.expectEqual(3, source.replacement_requests);
 }
 
 test "compressed requests authenticate before decompression and reuse the identity" {
@@ -17935,6 +18338,7 @@ const LookupStatusSource = struct {
 pub const SchemaUpdateStatusSource = struct {
     memory_logical_name: ?[]const u8 = null,
     table_name: []const u8 = "docs",
+    committed_schema_calls: std.atomic.Value(u32) = .init(0),
     projection_wait_calls: std.atomic.Value(u32) = .init(0),
     schema_json: ?[]const u8 = null,
     owns_schema_json: bool = false,
@@ -17951,7 +18355,7 @@ pub const SchemaUpdateStatusSource = struct {
                 .free_admin_snapshot = freeAdminSnapshot,
                 .update_schema = updateSchema,
                 .mutate_schema = mutateSchema,
-                .wait_table_projection = waitTableProjection,
+                .wait_catalog = waitCatalog,
             },
         };
     }
@@ -18063,7 +18467,20 @@ pub const SchemaUpdateStatusSource = struct {
         };
     }
 
-    fn waitTableProjection(ptr: *anyopaque, table_name: []const u8, schema_json: ?[]const u8, indexes_json: ?[]const u8) !void {
+    fn waitCatalog(ptr: *anyopaque, input: http_server_mod.CatalogWait) !void {
+        if (input.demand == .committed_schema) {
+            const observer: *@This() = @ptrCast(@alignCast(ptr));
+            var snapshot = try adminSnapshot(ptr);
+            defer freeAdminSnapshot(ptr, &snapshot);
+            if (!try input.demand.matches(std.testing.allocator, &snapshot, input.name, .local))
+                return error.TableVisibilityTimeout;
+            _ = observer.committed_schema_calls.fetchAdd(1, .monotonic);
+            return;
+        }
+        try std.testing.expect(input.demand == .projection);
+        const table_name = input.name;
+        const schema_json = input.demand.projection.schema_json;
+        const indexes_json = input.demand.projection.indexes_json;
         const self: *@This() = @ptrCast(@alignCast(ptr));
         try std.testing.expectEqualStrings("docs", table_name);
         try std.testing.expect(indexes_json != null);
@@ -18218,6 +18635,57 @@ test "internal routed batch preserves typed validation across the HTTP forwardin
         wire.unknown = false;
         wire.status = 500;
         try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchGroupBatchWithForwarding("http://127.0.0.1", 7, "docs", body, 1000, forwarding, null, null));
+    }
+}
+
+test "httpx model replacement owns responses and fences the observed catalog" {
+    const Source = struct {
+        const tm = @import("../metadata/table_manager.zig");
+        reads: usize = 0,
+        unavailable: bool = false,
+
+        fn load(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8) !?tm.TableRecord {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.unavailable) return error.ConnectionTimedOut;
+            self.reads += 1;
+            const catalog =
+                \\{"enrichments":[{"name":"pdf","kind":"asset","producer_json":"{\"type\":\"reader\",\"config\":{\"provider\":\"antfly\",\"model\":\"a/one\"}}"}]}
+            ;
+            // Simulate recreation between preparing the change and CAS admission.
+            return try tm.cloneTable(alloc, .{ .table_id = self.reads, .name = name, .indexes_json = catalog });
+        }
+    };
+    const alloc = std.testing.allocator;
+    var source = Source{};
+    var api = ApiHttpServer.init(alloc, .{}, .{ .ptr = &source, .vtable = &.{ .status = undefined, .table_record = Source.load } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    for ([_]u16{ 200, 409, 503 }) |expected| {
+        // Server-owned buffers must not be freed through the request arena.
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        var request = try httpx.Request.init(arena.allocator(), .PATCH, "http://127.0.0.1/db/v1/tables/docs/artifacts/pdf/enrichment");
+        defer request.deinit();
+        try request.setBody(if (expected == 200)
+            \\{"provider":"antfly","model":"a/one"}
+        else
+            \\{"provider":"antfly","model":"a/two"}
+        );
+        source.reads = 0;
+        source.unavailable = expected == 503;
+        var ctx = httpx.Context.init(arena.allocator(), std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.replaceArtifactModel(&ctx, "docs", "pdf");
+        defer response.deinit();
+        try std.testing.expectEqual(expected, response.status.code);
+        switch (expected) {
+            200 => {
+                try std.testing.expectEqualStrings("{}", response.body.?);
+                try std.testing.expectEqual(@as(usize, 1), source.reads);
+            },
+            409 => try std.testing.expectEqual(@as(usize, 2), source.reads),
+            else => try std.testing.expectEqualStrings("1", response.headers.get("Retry-After").?),
+        }
     }
 }
 
@@ -19924,6 +20392,27 @@ test "httpx managed replica rotation requires an admin and forwards the exact ta
     try std.testing.expectEqual(@as(usize, 2), fake.cancels);
 }
 
+test "httpx owned response survives producer teardown before build" {
+    const alloc = std.testing.allocator;
+    var request = try httpx.Request.init(alloc, .GET, "http://localhost/");
+    defer request.deinit();
+    var ctx = httpx.Context.init(alloc, std.testing.io, &request);
+    defer ctx.deinit();
+
+    const payload = "response from a temporary allocator";
+    var storage: [128]u8 = undefined;
+    var producer = std.heap.FixedBufferAllocator.init(&storage);
+    var result = public_table_http.OwnedResponse{
+        .status = 200,
+        .body = try producer.allocator().dupe(u8, payload),
+    };
+    try AntflyApiHandler.setOwnedApiResponse(&ctx, &result, producer.allocator());
+    @memset(&storage, 0);
+    var response = try ctx.response.build();
+    defer response.deinit();
+    try std.testing.expectEqualStrings(payload, response.body.?);
+}
+
 test "httpx owned response preserves retryable JSON metadata" {
     const alloc = std.testing.allocator;
     var request = try httpx.Request.init(alloc, .GET, "http://127.0.0.1/db/v1/tables/docs/doc:a");
@@ -20431,6 +20920,63 @@ test "httpx query admission releases a cancelled query slot" {
     admission.release();
     try std.testing.expect(admission.tryAcquire());
     admission.release();
+}
+
+test "batch routing admission proves no attempt and never converts an ambiguous outcome" {
+    const Source = struct {
+        failure: anyerror,
+        reads: usize = 0,
+
+        fn catalog(ptr: *anyopaque, _: std.mem.Allocator, _: operation_contract.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const source: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(call == .resolve);
+            source.reads += 1;
+            return source.failure;
+        }
+    };
+    const alloc = std.testing.allocator;
+    const Case = struct { failure: anyerror, retryable: bool };
+    for ([_]Case{
+        .{ .failure = error.ReadUnavailable, .retryable = true },
+        .{ .failure = error.CatalogRoutingUnavailable, .retryable = true },
+        .{ .failure = error.CatalogProjectionRefreshRequired, .retryable = true },
+        .{ .failure = error.MetadataMutationOutcomeUnknown, .retryable = false },
+        .{ .failure = error.InvalidCatalogRecord, .retryable = false },
+        .{ .failure = error.DeadlineExceeded, .retryable = false },
+    }) |case| {
+        var source = Source{ .failure = case.failure };
+        var server = ApiHttpServer.init(alloc, .{ .write_max_concurrent_requests = 1 }, .{
+            .ptr = &source,
+            .vtable = &.{ .status = AuthStatusSource.status, .system_catalog = Source.catalog },
+        }, null, null);
+        defer server.deinit();
+        var handler = AntflyApiHandler{ .api_server = &server };
+        try std.testing.expect(server.tryAcquireWrite());
+        defer server.releaseWrite();
+        var request = try httpx.Request.init(alloc, .POST, "http://127.0.0.1/db/v1/tables/docs/batch");
+        defer request.deinit();
+        request.body = "{}";
+        var ctx = httpx.Context.init(alloc, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.batchWrite(&ctx, "docs");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(usize, 1), source.reads);
+        try std.testing.expectEqual(@as(u64, 0), server.writeAdmissionStats().rejected_total);
+        if (!case.retryable) {
+            try std.testing.expect(response.headers.get("Retry-After") == null);
+            try std.testing.expect(std.mem.indexOf(u8, response.body.?, "transaction_precommit_read_unavailable") == null);
+            continue;
+        }
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        try std.testing.expectEqualStrings("1", response.headers.get("Retry-After").?);
+        try std.testing.expectEqualStrings("application/json", response.headers.get("Content-Type").?);
+        const Reply = struct { code: []const u8, message: []const u8, retryable: bool, retry_after_ms: u32 };
+        var reply = try std.json.parseFromSlice(Reply, alloc, response.body.?, .{});
+        defer reply.deinit();
+        try std.testing.expectEqualStrings("transaction_precommit_read_unavailable", reply.value.code);
+        try std.testing.expect(reply.value.retryable);
+        try std.testing.expectEqual(@as(u32, 1000), reply.value.retry_after_ms);
+    }
 }
 
 test "httpx write admission rejects saturated table mutations" {
@@ -25965,6 +26511,8 @@ test "HTTP managed public document lookup and batch use the published encrypted 
         state: enum { pending, active, missing_row, old_peer, ambiguous_write } = .pending,
         calls: usize = 0,
         writes: usize = 0,
+        check_lookup: bool = false,
+        lookup_deadline: ?u64 = null,
 
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{} };
@@ -25972,6 +26520,13 @@ test "HTTP managed public document lookup and batch use the published encrypted 
 
         fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, context: operation_contract.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.check_lookup) {
+                try std.testing.expect(context.deadline_ns != null);
+                if (call == .resolve) self.lookup_deadline = context.deadline_ns else {
+                    try std.testing.expectEqual(self.lookup_deadline, context.deadline_ns);
+                    return error.DeadlineExceeded;
+                }
+            }
             const requested = switch (call) {
                 .resolve => |target_request| target_request,
                 .managed_table_point_route => |point_request| blk: {
@@ -26185,6 +26740,15 @@ test "HTTP managed public document lookup and batch use the published encrypted 
         try std.testing.expectEqual(@as(u16, 403), response.status.code);
     }
     try auth.manager.addRoleToUser("clinician", "writer");
+    fixture.check_lookup = true;
+    {
+        var response = try Fixture.batch(&handler, authorization, valid_batch);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        try std.testing.expect(fixture.lookup_deadline != null);
+        try std.testing.expectEqual(0, fixture.writes);
+    }
+    fixture.check_lookup = false;
     {
         var response = try Fixture.batch(&handler, authorization, "{}");
         defer response.deinit();
@@ -26506,8 +27070,13 @@ test "httpx antfly scan reports a stale owner descriptor as temporarily unavaila
             return error.UnexpectedTestCall;
         }
 
-        fn scanStream(_: *anyopaque, _: std.mem.Allocator, table_name: []const u8, _: []const u8, _: []const u8, _: db_mod.types.ScanOptions, _: raft_mod.ReadConsistency, _: table_reads.ScanStreamSink) !bool {
+        fn scanStream(_: *anyopaque, _: std.mem.Allocator, table_name: []const u8, _: []const u8, _: []const u8, opts: db_mod.types.ScanOptions, _: raft_mod.ReadConsistency, sink: table_reads.ScanStreamSink) !bool {
             try std.testing.expectEqualStrings("docs", table_name);
+            if (opts.limit != 0) {
+                try sink.start();
+                try sink.write("{\"title\":\"first-shard\"}\n");
+                return error.StorageReadTemporarilyUnavailable;
+            }
             return error.StorageKernelOwnerStaleDescriptor;
         }
 
@@ -26522,13 +27091,17 @@ test "httpx antfly scan reports a stale owner descriptor as temporarily unavaila
     }, null);
     defer api_server.deinit();
     var handler = AntflyApiHandler{ .api_server = &api_server };
-    var request = try httpx.Request.init(alloc, .POST, "http://127.0.0.1/db/v1/tables/docs/documents");
-    defer request.deinit();
-    var ctx = httpx.Context.init(alloc, undefined, &request);
-    defer ctx.deinit();
-    var response = try handler.scanKeys(&ctx, "docs");
-    defer response.deinit();
-    try std.testing.expectEqual(@as(u16, 503), response.status.code);
+    for ([_][]const u8{ "{}", "{\"limit\":10}" }) |body| {
+        var request = try httpx.Request.init(alloc, .POST, "http://127.0.0.1/db/v1/tables/docs/documents");
+        defer request.deinit();
+        request.body = body;
+        var ctx = httpx.Context.init(alloc, undefined, &request);
+        defer ctx.deinit();
+        var response = try handler.scanKeys(&ctx, "docs");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, response.body orelse "", "first-shard") == null);
+    }
 }
 
 test "httpx antfly scan honors optional body and documented bad requests" {
@@ -26585,6 +27158,30 @@ test "httpx antfly scan honors optional body and documented bad requests" {
     try std.testing.expect(std.mem.indexOf(u8, bodyless.body.?, "\"_id\":\"doc:a\"") != null);
 
     const headers = [_][2][]const u8{.{ "content-type", "application/json" }};
+    var limited = try requestWithRetry(&client, client_io.io(), .POST, scan_url, "{\"limit\":10}", &headers, 20);
+    defer limited.deinit();
+    try std.testing.expectEqual(@as(u16, 200), limited.status.code);
+    try std.testing.expectEqualStrings(bodyless.body.?, limited.body.?);
+
+    // Crossing the prefix budget must flush the first row exactly once,
+    // preserve the large row and stream the suffix in order.
+    const large: [33 * 1024]u8 = @splat('x');
+    try db.batch(.{
+        .writes = &.{
+            .{ .key = "doc:b", .value = "{\"title\":\"" ++ large ++ "\"}" },
+            .{ .key = "doc:c", .value = "{\"title\":\"omega\"}" },
+        },
+        .timestamp_ns = 4322,
+    });
+    var spilled = try requestWithRetry(&client, client_io.io(), .POST, scan_url, "{\"limit\":10,\"fields\":[\"title\"]}", &headers, 20);
+    defer spilled.deinit();
+    try std.testing.expectEqual(@as(u16, 200), spilled.status.code);
+    var lines = std.mem.tokenizeScalar(u8, spilled.body.?, '\n');
+    try std.testing.expect(std.mem.indexOf(u8, lines.next().?, "alpha") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines.next().?, &large) != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines.next().?, "omega") != null);
+    try std.testing.expect(lines.next() == null);
+
     var unsupported = try requestWithRetry(
         &client,
         client_io.io(),
@@ -26732,9 +27329,8 @@ test "httpx antfly schema update returns full table status after projection" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("docs", parsed.value.name);
     try std.testing.expect(parsed.value.schema != null);
-    // The authoritative mutation source already exposes the committed version
-    // in its snapshot, so the optimistic projection check avoids a redundant
-    // lifecycle wait before encoding the response.
+    // The exact generation satisfied the request in one observation.
+    try std.testing.expectEqual(@as(u32, 1), source.committed_schema_calls.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 0), source.projection_wait_calls.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 1), writes.reconcile_calls.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 0), writes.synchronous_update_calls.load(.monotonic));
@@ -27758,6 +28354,171 @@ test "httpx document and artifact release rejects stale admission after policy r
     try std.testing.expect(response.headers.get("X-Antfly-Version") == null);
 }
 
+test "httpx document and artifact release fences buffered ranked, agent and graph replies after regrant" {
+    const a = std.testing.allocator;
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var permission = try usermgr.Permission.initOwned(a, .table, "docs", .read);
+    defer permission.deinit(a);
+    var user = try auth.manager.createUser("viewer", "secret", &.{permission});
+    defer user.deinit(a);
+    const identity = AuthenticatedIdentity{
+        .username = @constCast("viewer"),
+        .credential_principal = @constCast("basic:viewer"),
+        .user_instance_id = user.instance_id,
+        .live_user_manager = &auth.manager,
+    };
+    var sources: AntflyApiHandler.GatewaySources = .{ .server = undefined, .ctx = undefined, .identity = identity };
+    const port = sources.port();
+    try sources.admitTable();
+    try port.authorization.check();
+    port.reset.?(port.ptr);
+    const stale = ApiHttpServer.ManagedReadFence.agent(identity).?;
+    try stale.checkAgent();
+    try auth.manager.setRowFilter("viewer", "docs", "{}");
+    try auth.manager.removeRowFilter("viewer", "docs");
+    const fresh = ApiHttpServer.ManagedReadFence.agent(identity).?;
+    try fresh.checkAgent();
+    // Restoring the same row policy cannot release a previous item's answer.
+    try std.testing.expectError(error.Forbidden, port.authorization.check());
+    try std.testing.expectError(error.Forbidden, sources.admitTable());
+    const private = "{\"hits\":[{\"_highlights\":\"private-snippet\"}],\"generation\":\"private-answer\"}";
+    for ([_]bool{ true, false }) |withdrawn| {
+        const admission = if (withdrawn) stale else fresh;
+        for ([_]u16{ 200, 202, 409, 503 }) |status| {
+            var request = try httpx.Request.init(a, .POST, "/");
+            defer request.deinit();
+            var ctx = httpx.Context.init(a, std.testing.io, &request);
+            defer ctx.deinit();
+            var owned = contextual_operations.jsonWithStatus(status, try a.dupe(u8, private), true);
+            owned.headers = try a.alloc(contextual_operations.Header, 1);
+            owned.headers[0] = .{ .name = try a.dupe(u8, "Location"), .value = try a.dupe(u8, "/jobs/private-id") };
+            const job = status == 202 or status == 409;
+            var response = if (job)
+                try AntflyApiHandler.releaseBufferedRead(&ctx, admission, &owned, a, .agent_job)
+            else
+                try AntflyApiHandler.releaseBufferedRead(&ctx, admission, &owned, a, .query);
+            defer response.deinit();
+            if (withdrawn) {
+                try std.testing.expectEqual(@as(u16, if (job) 404 else 403), response.status.code);
+                try std.testing.expect(std.mem.indexOf(u8, response.body.?, "private") == null);
+                try std.testing.expect(response.headers.get("Location") == null);
+                try std.testing.expect(response.headers.get("Access-Control-Allow-Origin") == null);
+            } else {
+                try std.testing.expectEqual(status, response.status.code);
+                try std.testing.expectEqualStrings(private, response.body.?);
+                try std.testing.expectEqualStrings("/jobs/private-id", response.headers.get("Location").?);
+            }
+        }
+        var request = try httpx.Request.init(a, .POST, "/");
+        defer request.deinit();
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var reply = AntflyApiHandler.GraphReply{ .result = .{ .body = try a.dupe(u8, private) } };
+        var response = try reply.release(&ctx, admission, a);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, if (withdrawn) 403 else 200), response.status.code);
+        try std.testing.expectEqual(!withdrawn, std.mem.eql(u8, private, response.body.?));
+    }
+    {
+        var request = try httpx.Request.init(a, .POST, "/");
+        defer request.deinit();
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try AntflyApiHandler.researchJobErrorResponse(&ctx, stale, error.GenerationCapacityUnavailable);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 404), response.status.code);
+        try std.testing.expect(response.headers.get("Retry-After") == null);
+    }
+    {
+        var request = try httpx.Request.init(a, .POST, "/");
+        defer request.deinit();
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var reply = AntflyApiHandler.GraphReply{ .diagnostic = .{ .message = "private-diagnostic" }, .failure = error.CypherWriteRequestAlreadyUsed, .write_outcome = .unknown };
+        var response = try reply.release(&ctx, stale, a);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, response.body.?, "private") == null);
+        try std.testing.expect(std.mem.indexOf(u8, response.body.?, "\"write_outcome\":\"unknown\"") != null);
+    }
+    for ([_]@import("graph_write_receipt.zig").Status{ .committed, .committed_pending, .committed_repair_required, .unknown }) |status| {
+        var request = try httpx.Request.init(a, .POST, "/");
+        defer request.deinit();
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        const id: [32]u8 = @splat('e');
+        var reply = AntflyApiHandler.GraphReply{ .result = .{
+            .body = try a.dupe(u8, private),
+            .receipt = .{ .transaction_id = id, .status = status, .graph_incarnation = 1, .graph_revision = 2 },
+        } };
+        var response = try reply.release(&ctx, stale, a);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, response.body.?, "private") == null);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+        defer parsed.deinit();
+        const result = parsed.value.object;
+        try std.testing.expect(!result.get("complete").?.bool);
+        try std.testing.expectEqual(@as(usize, 0), result.get("rows").?.array.items.len);
+        const receipt = result.get("commit").?.object;
+        try std.testing.expectEqualStrings(&id, receipt.get("transaction_id").?.string);
+        try std.testing.expectEqualStrings(@tagName(status), receipt.get("status").?.string);
+    }
+}
+
+test "httpx document and artifact release withholds revoked scans and absence before HTTP success" {
+    const a = std.testing.allocator;
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var permission = try usermgr.Permission.initOwned(a, .table, "docs", .read);
+    defer permission.deinit(a);
+    var user = try auth.manager.createUser("viewer", "secret", &.{permission});
+    defer user.deinit(a);
+    const admission = ApiHttpServer.ManagedReadFence.agent(.{
+        .username = @constCast("viewer"),
+        .credential_principal = @constCast("basic:viewer"),
+        .user_instance_id = user.instance_id,
+        .live_user_manager = &auth.manager,
+        .admitted_authorization_revision = auth.manager.authorization_revision.load(.acquire),
+    }).?;
+    try admission.checkAgent();
+    var page = table_reads.ScanResponseCapture.initProtected(a);
+    defer page.deinit();
+    try std.testing.expectEqual(@as(usize, 16 * 1024 * 1024), page.max_bytes);
+    try page.sink().start();
+    try page.sink().write("private-source\n");
+    try auth.manager.setRowFilter("viewer", "docs", "{}");
+    try auth.manager.removeRowFilter("viewer", "docs");
+    inline for (.{ false, true }) |relational| {
+        for ([_]?[]const u8{ page.bytes.items, "", null }) |body| {
+            var request = try httpx.Request.init(a, .POST, "/");
+            defer request.deinit();
+            var ctx = httpx.Context.init(a, std.testing.io, &request);
+            defer ctx.deinit();
+            var response = try AntflyApiHandler.releaseScanPage(&ctx, admission, body, relational);
+            defer response.deinit();
+            try std.testing.expectEqual(@as(u16, 403), response.status.code);
+            try std.testing.expect(std.mem.indexOf(u8, response.body.?, "private-source") == null);
+        }
+    }
+    for ([_]?ApiHttpServer.ManagedReadFence{ admission, null }) |live| {
+        var request = try httpx.Request.init(a, .GET, "/");
+        defer request.deinit();
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try AntflyApiHandler.releaseDocumentAbsence(&ctx, live);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, if (live != null) 403 else 404), response.status.code);
+    }
+}
+
 test "httpx schema rewrite authorizes incoming dependencies before source admission" {
     const alloc = std.testing.allocator;
     var auth = try initTestAuthManager(alloc);
@@ -28517,7 +29278,7 @@ test "httpx agent generation output failures preserve context errors across stre
         }
     };
     const a = std.testing.allocator;
-    for ([_]anyerror{ error.AgentContextBudgetExceeded, error.ContextSummaryMissingCitation, error.InvalidContextRequest, error.TestPrivateProviderFailure }) |err| {
+    for ([_]anyerror{ error.AgentContextBudgetExceeded, error.ContextSummaryMissingCitation, error.InvalidContextRequest, error.TestPrivateProviderFailure, error.Forbidden, error.RowPolicyDenied, error.StaleAuthorization, error.CatalogGenerationChanged, error.TableGenerationChanged, error.InferenceAttributionDenied }) |err| {
         var request = try httpx.Request.init(a, .POST, "http://localhost/db/v1/agents/retrieval");
         defer request.deinit();
         var ctx = httpx.Context.init(a, std.testing.io, &request);
@@ -28533,7 +29294,11 @@ test "httpx agent generation output failures preserve context errors across stre
         try std.testing.expectEqual(@as(usize, 1), transport.starts);
         try std.testing.expect(transport.closed);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transport.bytes.items, "event: error\n"));
-        if (@import("agent_context.zig").failure(err)) |detail| {
+        if (err == error.Forbidden or err == error.RowPolicyDenied or err == error.StaleAuthorization or
+            err == error.CatalogGenerationChanged or err == error.TableGenerationChanged or err == error.InferenceAttributionDenied)
+        {
+            try std.testing.expect(std.mem.endsWith(u8, transport.bytes.items, "event: error\ndata: {\"error\":\"Forbidden\"}\n\n"));
+        } else if (@import("agent_context.zig").failure(err)) |detail| {
             try std.testing.expect(std.mem.indexOf(u8, transport.bytes.items, @errorName(err)) != null);
             var json_ctx = httpx.Context.init(a, std.testing.io, &request);
             defer json_ctx.deinit();
@@ -28547,6 +29312,26 @@ test "httpx agent generation output failures preserve context errors across stre
         } else {
             try std.testing.expect(std.mem.indexOf(u8, transport.bytes.items, "RetrievalFailed") != null);
             try std.testing.expect(std.mem.indexOf(u8, transport.bytes.items, @errorName(err)) == null);
+        }
+    }
+}
+
+test "httpx agent generation requires readmission after a producer changes" {
+    const alloc = std.testing.allocator;
+    for ([_]anyerror{ error.CatalogGenerationChanged, error.TableGenerationChanged, error.RowPolicyCatalogChanged }) |failure| {
+        for ([_]bool{ false, true }) |research| {
+            var request = try httpx.Request.init(alloc, .POST, if (research) "http://localhost/db/v1/agents/research" else "http://localhost/db/v1/agents/retrieval");
+            defer request.deinit();
+            var ctx = httpx.Context.init(alloc, std.testing.io, &request);
+            defer ctx.deinit();
+            var response = if (research)
+                try AntflyApiHandler.researchErrorResponse(&ctx, failure)
+            else
+                (try AntflyApiHandler.respondRetrievalReadError(&ctx, failure)) orelse return error.ExpectedReadConflict;
+            defer response.deinit();
+            try std.testing.expectEqual(@as(u16, 409), response.status.code);
+            try std.testing.expect(response.headers.get("Retry-After") == null);
+            try std.testing.expect(std.mem.indexOf(u8, response.body.?, @errorName(failure)) == null);
         }
     }
 }
@@ -29066,6 +29851,44 @@ test "httpx inference gateway batches buffer in-process targets without a socket
     try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("summary").?.object.get("succeeded").?.integer);
     try std.testing.expectEqual(@as(usize, 2), target.calls);
     try std.testing.expect(!target.saw_stream);
+    try std.testing.expectEqual(@as(usize, 0), api_server.inferenceAdmissionStats().in_flight);
+
+    // Withdrawal after the last item has completed must also withhold
+    // the aggregate response. The provider actually receives the image.
+    const Image = struct {
+        loaded: bool = false,
+        withdrawn: bool = false,
+
+        fn lookup(raw: *anyopaque, a: std.mem.Allocator, _: inference_gateway.source_media.Reference) ![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.loaded = true;
+            return a.dupe(u8, "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7S8AAAAASUVORK5CYII=");
+        }
+        fn reset(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.withdrawn = self.loaded;
+        }
+        fn check(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            if (self.withdrawn) return error.Forbidden;
+        }
+    };
+    var image: Image = .{};
+    var next = try httpx.Request.init(alloc, .POST, "http://localhost/ai/v1/generate/batch");
+    defer next.deinit();
+    next.body =
+        \\{"requests":[{"custom_id":"image","body":{"model":"local/backend","messages":[{"role":"user","content":[{"type":"source","source":{"table":"docs","document_id":"a","field":"assets.preview","revision_field":"revision","revision":"r1","sha256":"dea884ad8de840cab494dc165734f6e03916a57d36a2eeff6f3e625cfe0f534a","mime_type":"image/png","byte_length":68,"max_pixels":16}}]}]}}]}
+    ;
+    var denied = httpx.Context.init(alloc, std.testing.io, &next);
+    defer denied.deinit();
+    try std.testing.expectError(error.Forbidden, inference_gateway.batchWithSources(&api_server, &denied, .{
+        .ptr = &image,
+        .lookup = Image.lookup,
+        .reset = Image.reset,
+        .authorization = .{ .context = &image, .check_fn = Image.check },
+    }));
+    try std.testing.expect(image.withdrawn);
+    try std.testing.expectEqual(@as(usize, 3), target.calls);
     try std.testing.expectEqual(@as(usize, 0), api_server.inferenceAdmissionStats().in_flight);
 }
 
@@ -32611,7 +33434,10 @@ test "subscription receipt RPC binds internal service, group and deadline before
             try std.testing.expectEqual(.POST, request.method);
             try std.testing.expect(std.mem.endsWith(u8, request.uri, "/groups/9/tables/items" ++ wire.route_suffix));
             try std.testing.expect(request.header(internal_service_auth.header_name) != null);
-            try std.testing.expectEqualStrings("5000", request.header(@import("logical_replication_capture_worker.zig").budget_header).?);
+            const capture_wire = @import("logical_replication_capture_worker.zig");
+            const budget = try std.fmt.parseUnsigned(u32, request.header(capture_wire.budget_header).?, 10);
+            const maximum: u32 = if (self.remote_calls == 0) capture_wire.max_budget_ms else 1500;
+            try std.testing.expect(budget > 0 and budget <= maximum);
             const parsed = try std.json.parseFromSlice(wire.Request, alloc, request.body, .{});
             defer parsed.deinit();
             try std.testing.expectEqual(.activated, parsed.value.stage.stage);
@@ -32685,9 +33511,20 @@ test "subscription receipt RPC binds internal service, group and deadline before
         },
     };
     try std.testing.expect((try api.routedReplicationReceipt(a, "items", fence, control, .{ .setting_admin = true })) == null);
+    const clock = @import("antfly_platform").time;
+    try std.testing.expect((try api.routedReplicationReceipt(a, "items", fence, control, .{
+        .setting_admin = true,
+        .deadline_ns = clock.monotonicNs() + 1500 * std.time.ns_per_ms,
+    })) == null);
+    try std.testing.expectError(error.DeadlineExceeded, api.routedReplicationReceipt(a, "items", fence, control, .{ .setting_admin = true, .deadline_ns = 0 }));
+    var canceled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, api.routedReplicationReceipt(a, "items", fence, control, .{
+        .setting_admin = true,
+        .cancellation = operation_contract.CancellationToken.fromAtomic(&canceled),
+    }));
     fence.topology_epoch += 1;
     try std.testing.expectError(error.IdentityNamespaceMismatch, api.routedReplicationReceipt(a, "items", fence, control, .{ .setting_admin = true }));
-    try std.testing.expectEqual(@as(usize, 1), fixture.remote_calls);
+    try std.testing.expectEqual(@as(usize, 2), fixture.remote_calls);
 }
 
 test "httpx source scope retirement control refuses missing and invalid authority in legacy mode" {
@@ -33271,6 +34108,52 @@ test "managed cohort attestation requires a service credential" {
     try std.testing.expectEqual(@as(usize, 2), fixture.calls);
 }
 
+test "managed point ambiguous writes require reconciliation and disallow blind retries" {
+    const a = std.testing.allocator;
+    const wire = metadata_http_routes.Routes;
+    var request = try httpx.Request.init(a, .POST, "/tables/records/batch");
+    defer request.deinit();
+    var ctx = httpx.Context.init(a, std.testing.io, &request);
+    defer ctx.deinit();
+    var response = try AntflyApiHandler.managedBatchOutcomeUnknown(&ctx);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 409), response.status.code);
+    try std.testing.expectEqualStrings(wire.raft_mutation_outcome_unknown, response.headers.get(wire.raft_mutation_outcome_header).?);
+    try std.testing.expect(response.headers.get(http_common.metadata_mutation_not_admitted_header) == null);
+    try std.testing.expect(response.headers.get("Retry-After") == null);
+    const Reply = struct { code: []const u8, retryable: bool, @"error": []const u8 };
+    const parsed = try std.json.parseFromSlice(Reply, a, response.body.?, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("managed_batch_outcome_unknown", parsed.value.code);
+    try std.testing.expect(!parsed.value.retryable);
+}
+
+test "context statement issuer refuses an unsigned request even during service credential rollout" {
+    const a = std.testing.allocator;
+    var api = ApiHttpServer.init(a, .{
+        .auth_enabled = true,
+        .internal_service_secret = "0123456789abcdef0123456789abcdef",
+        .internal_service_issuer = "statement-test",
+        .internal_service_accept_legacy_unauthenticated = true,
+        .managed_coordinator = .{ .node_id = 4, .store_id = 99 },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    const token = try internal_service_auth.tokenAlloc(a, .{ .secret = api.cfg.internal_service_secret.?, .issuer = api.cfg.internal_service_issuer.? }, @intCast(@divFloor(api.internalAuthRealtimeNs(), std.time.ns_per_s)));
+    defer a.free(token);
+    for ([_]u16{ 401, 403 }, 0..) |status, index| {
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ @import("context_statement_transport.zig").path);
+        defer request.deinit();
+        request.body = "{}";
+        if (index != 0) try request.headers.set(internal_service_auth.header_name, token);
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.internalContextStatement(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(status, response.status.code);
+    }
+}
+
 test "managed point read requires a service credential and forwards the scoped grant" {
     const a = std.testing.allocator;
     const operations = @import("managed_point_operations.zig");
@@ -33290,10 +34173,11 @@ test "managed point read requires a service credential and forwards the scoped g
             const row: operations.Row = .{ .json = "{}", .private_value = if (input.decrypt) "\x00\xff" else null };
             return try row.encode(alloc);
         }
-        fn write(raw: *anyopaque, _: std.mem.Allocator, input: operations.WriteRequest, rows: []const @import("../data/managed_row_log.zig").Row, _: operation_contract.RequestContext) !operations.WriteReceipt {
+        fn write(raw: *anyopaque, _: std.mem.Allocator, input: operations.WriteRequest, rows: []const @import("../data/managed_row_log.zig").Row, control: operations.WriteControl) !operations.WriteReceipt {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.writes += 1;
             if (input.rows != null) {
+                try std.testing.expect(control.admission.deadline_ns.? < control.observation.deadline_ns.?);
                 try std.testing.expectEqual(@as(usize, 2), rows.len);
                 try std.testing.expectEqualStrings("\xff", rows[0].key);
                 try std.testing.expectEqualStrings("{}", rows[0].json.?);
@@ -33439,6 +34323,8 @@ test "managed point read requires a service credential and forwards the scoped g
         var request = try httpx.Request.init(a, .POST, operations.write_path);
         defer request.deinit();
         try request.headers.set(internal_service_auth.header_name, token);
+        try request.headers.set(operations.write_remaining_ms_header, "1000");
+        try request.headers.set(operations.write_observation_ms_header, "4000");
         request.body = body;
         var ctx = httpx.Context.init(a, std.testing.io, &request);
         defer ctx.deinit();
@@ -33468,5 +34354,23 @@ test "managed point read requires a service credential and forwards the scoped g
     try std.testing.expectEqual(cases.len, fixture.writes);
     const omitted_mutation = try std.json.Stringify.valueAlloc(a, .{ .lookup = write_input.lookup, .expected = write_input.expected, .grant = "writer" }, .{});
     defer a.free(omitted_mutation);
-    try std.testing.expectError(error.InvalidCatalogMutation, operations.executeWrite(null, a, omitted_mutation, .{}));
+    try std.testing.expectError(error.InvalidCatalogMutation, operations.executeWrite(null, a, omitted_mutation, .shared(.{})));
+}
+
+test "publication receipt admission requires budgets on every registered group operation" {
+    const a = std.testing.allocator;
+    const wire = @import("logical_replication_capture_worker.zig");
+    const prefix = "http://localhost" ++ routes.internal_groups_prefix ++ "7/tables/t";
+    inline for (AntflyApiHandler.publication_routes) |route| {
+        for ([_]?[]const u8{ null, "0", "5001", "500" }, 0..) |budget, i| {
+            var request = try httpx.Request.init(a, .POST, prefix ++ route[0]);
+            defer request.deinit();
+            if (budget) |value| try request.headers.set(wire.budget_header, value);
+            var context = httpx.Context.init(a, std.testing.io, &request);
+            defer context.deinit();
+            AntflyApiHandler.establishInternalPublicationCaptureDeadline(&context);
+            try std.testing.expectEqual(i != 3, context.application_deadline_invalid);
+            try std.testing.expectEqual(i == 3, context.application_deadline_ns != null);
+        }
+    }
 }

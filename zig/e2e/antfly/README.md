@@ -502,7 +502,7 @@ root. The runner launches fresh Raft/Raft and QuePaxa/QuePaxa clusters for
 each scenario. Keep the selected executable unchanged throughout the run.
 
 ```bash
-(cd zig && zig build antfly -Doptimize=ReleaseFast -Dstrip=true)
+(cd zig && python3 tools/run_bounded_zig_build.py -- build antfly -Dstrip=true)
 cd zig/e2e/antfly
 uv run --with PyYAML python replication_matrix.py \
   --binary ../../zig-out/bin/antfly --report ../../.zig-cache/replication-matrix.json
@@ -514,6 +514,10 @@ pairs, or any route without a paired success, except for the eight explicit
 data gateway rejections in [the checker](replication_matrix.py). These require
 a paired assertion of the expected error and must have no successful response.
 Every scenario must contribute a common operation on the same role.
+The catalog lifecycle scenario requires seven metadata operations and four
+data gateway operations on both engines. Exercising a route only through
+one listener cannot satisfy the other listener's check.
+
 The runner atomically replaces the report at startup and after each teardown.
 Only passing cases contribute observations. During the run, `matrix.passed`
 stays false and `matrix.pytest_exit_code` is null. An interruption leaves
@@ -535,7 +539,12 @@ loading, SQL population and lock recovery, collation rename, security
 labels, role grants and revocation, publication capture, schema evolution,
 guarded document views, materialized views, catalog lifecycle, temporary
 table isolation after an owner crash, catalog failover during TEMP close,
-rolling restarts and tenant isolation. The changefeed cases check expiry
+rolling restarts and tenant isolation. The online merge scenarios interrupt
+snapshot transfer with an active graph index or a DAG whose cycle authority
+is on the receiver or a third shard. The foreign-key cases check retained
+references after owner crashes and a lost release reply. Donor-owned DAG
+authority and five-voter recovery run separately in the QuePaxa suite.
+The changefeed cases check expiry
 after losing the catalog worker and distinguish a delayed quota report
 from confirmed storage pressure.
 The enrichment tests hold a provider response across a worker handoff,
@@ -606,6 +615,15 @@ incidental 4xx during a retry contributes to neither count. For example,
 the distributed inference and vector migration scenarios check disabled
 personal connections and single-owner storage operations this way.
 
+The checker also compares explicitly asserted catalog outcomes in
+`matched_outcomes`. The store-root scenario requires a pending status read
+before enrollment and a confirmed receipt after a lost reply. Recovery cases
+require a schema conflict with unknown submission status and distinguish an
+acknowledged DAG cycle rejection from an unconfirmed abort. An unknown write
+can still commit. Neither a setup request nor an incidental 409 or 503 can
+satisfy these checks. Every operation still needs the ordinary paired
+success or its declared rejection.
+
 Use this inventory to find missing workloads. A 2xx response establishes
 route reachability. The scenario assertions establish the promised result,
 durability and failure behavior. SQL statements share a route and need
@@ -660,16 +678,28 @@ When these envs are absent, the remote backup tests skip cleanly.
 
 With MinIO and the AWS CLI on PATH, run the self-contained test from
 `zig/`. It uses disposable credentials, a loopback bucket and a fresh
-test CA. Each rejected proxy must receive a ClientHello and no HTTP
-request. The controls cover P-384, X25519MLKEM768 and an ECDSA leaf
-under the same CA. The successful proxy uses SecP384r1MLKEM1024 and
-ML-DSA-87. Its upstream to MinIO is local HTTP.
+test CA. Each rejected proxy must report the expected handshake error
+for every ClientHello and receive no HTTP requests. The controls cover
+P-384, X25519MLKEM768 and an ECDSA P-384 leaf under the same CA. The
+successful proxy uses SecP384r1MLKEM1024 and an ML-DSA-87 leaf. Its
+upstream to MinIO is local HTTP.
 
 ```sh
 go build -o zig-out/s3-tls-proxy e2e/fixtures/s3_tls_proxy/main.go
 export ANTFLY_S3_TEST_TLS_PROXY="$PWD/zig-out/s3-tls-proxy"
 export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
 uv run --project e2e/antfly pytest -q -rs e2e/antfly/test_local_s3_transport.py
+```
+
+To run just this drill and emit a JSON receipt, build the same proxy
+and run the following command from `zig/`. The `loopback_s3_tls` section
+records TLS 1.3, negotiated groups and cipher suites for the local
+Antfly-to-proxy requests. It identifies the generated fixture leaf and
+each rejected offer. Hosted S3 requires separate deployment evidence.
+
+```sh
+PYTHONPATH="$PWD/../scripts" e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus s3-loopback-tls --binary zig-out/bin/antfly --proxy zig-out/s3-tls-proxy
 ```
 
 For a manual key exchange check, run the loopback MinIO fixture through
@@ -707,6 +737,24 @@ uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --foc
 uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus encrypted-native-archives
 uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus consensus-peer-tls
 ```
+
+To check prepared statements across managed SQL failover on encrypted
+APFS or LUKS2 storage, run the three Raft cases together.
+
+```sh
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
+  --focus encrypted-managed-sql --binary zig/zig-out/bin/antfly \
+  > zig/zig-out/managed-sql.json
+```
+
+The two column cases replace protected values, restart the data voters
+and revoke the shared or separate decrypt roles on the existing session.
+The range case adds 256 rows per input to a sparse join, stops the leader
+and checks protected and public results after revocation. The drill checks
+that the spill directory is empty and scans the cluster files for value
+markers. The JSON report records the server digest and each case's
+ordered checks and elapsed time under `managed_sql_grants`. Elapsed time
+includes setup and recovery and should only be used to diagnose the drill.
 
 To check grant changes during query embedding and reranking, use a
 packaged server and the local Go identity fixture.
@@ -778,7 +826,12 @@ with ML-DSA-87, SecP384r1MLKEM1024 and X25519MLKEM768. Set
 The tests check negotiated TLS 1.3, SecP384r1MLKEM1024 and
 TLS_AES_256_GCM_SHA384 on successful requests through local listeners.
 They cover Raft metadata checkpoint upload, hosted agents, data failover
-and QuePaxa cold and rolling issuer changes. HAProxy terminates TLS and
+and QuePaxa cold and rolling issuer changes. Both data profiles open a
+SQL connection on one gateway and send a statement through another.
+The issuing gateway must receive the forwarded request over its advertised
+HTTPS endpoint. Every catalog listener must serve authenticated capability
+and head reads. Discovery can stop at the first suitable coordinator.
+HAProxy terminates TLS and
 forwards HTTP to loopback peers. Deployment checks must cover each actual
 proxy leg and client identity separately.
 
@@ -796,20 +849,32 @@ PYTHONPATH="$PWD/py/packages/embedded/src" uv run --project zig/e2e/antfly pytho
   > zig/zig-out/local-recovery.json
 ```
 
-Set `ANTFLY_PQ_OPENSSL_LIBRARY` to the absolute path of the OpenSSL 3.5+
-libcrypto matching `ANTFLY_PQ_OPENSSL`. The 59 server cases cover 18 OAuth issuer checks,
-10 enrollment and historical verifier checks, 10 ingress and peer checks,
-two managed checkpoint transfers, two standby connections, one S3 restore
-and 16 lake cases. The runner also launches the embedded archive test
-separately. Adding `--openssl-library` selects two signed native recovery
-cases. Each signed case runs a cold restore and reconciles the published
-generation with simulated GCS and ZIP copies.
+Both the full run and the signed native primary run require
+`ANTFLY_PQ_OPENSSL` and the absolute path of its matching OpenSSL 3.5+
+libcrypto. The full run checks 80 server cases and one embedded archive
+restore. It covers issuer and verifier history, managed checkpoints,
+signed backups, peer and proxy connections, standby, S3 and lake storage.
+
+To check just the six native primary cases, run the following from the
+repository root with the candidate and both OpenSSL paths set.
+
+```sh
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
+  --focus signed-native-primary --binary "$ANTFLY_BIN" \
+  --openssl-library "$ANTFLY_PQ_OPENSSL_LIBRARY" \
+  > zig/zig-out/signed-native-primary.json
+```
+
+Raft and QuePaxa each exercise normal recovery and recovery with a cold
+worker. The other two cases publish through the metadata and data
+coordinators. Every case must attest to ML-DSA-87 and SLH-DSA-SHA2-256s
+signatures and an independently configured verifier. Simulated GCS and ZIP
+copies exercise reconciliation without contacting a cloud provider.
 
 The runner uses fresh local identities and rejects skipped, repeated,
 missing and unexpected cases. Accept the report only when the command
-exits successfully. The JSON lists 62 passed cases with signed recovery
-or 60 without, UTC timestamps, issuer and relay measurements and tool digests.
-With `--openssl-library`, the JSON includes `signed_recovery`. The
+exits successfully. The full report lists 81 passed cases, UTC timestamps,
+issuer and relay measurements and tool digests. Under `signed_recovery`, the
 metadata coordinator reports four elapsed times from a monotonic clock.
 The runner rejects missing, repeated, nonpositive or inconsistent timings.
 
@@ -826,7 +891,7 @@ The full cutover includes intentional failure and recovery exercises.
 
 Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
 native library to require seventeen more SDK cases and record its digest.
-Expect 79 passes with signed recovery or 77 without. The eighteen embedded
+Expect 98 passes with the native library. The eighteen embedded
 cases, including the CLI archive restore, exercise loopback KMS policies.
 The fixture compares every KMS request with the proxy's negotiated group
 after shutdown. Each downgrade control must reach ClientHello and send

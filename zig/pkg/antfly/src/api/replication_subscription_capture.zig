@@ -576,7 +576,7 @@ pub const Capture = struct {
             return error.ReplicationCutoverAuthorityLost;
         const retained = try self.retainCompleted(authority);
         const expected = try Attestation.Snapshot.expected(self.held, retained.ready, 1, attempt, retained.page_chain);
-        const proof = try signer.sign(signer.ptr, self.allocator, expected, context);
+        const proof = try signer.proof(self.allocator, expected, context);
         try proof.verify(expected);
         try authority.check();
         return admission.seal(self.allocator, null, .{
@@ -797,8 +797,25 @@ test "subscription capture retains provider pages across bounded quanta" {
     try std.testing.expectError(error.InvalidCatalogMutation, mutation.validate());
     const attested = bootstrap.initialization.?.snapshot;
     const ready = attested.ready;
-    try attested.proof.verify(try Attestation.Snapshot.expected(held, ready, 1, @splat(11), attested.page_chain));
+    const snapshot_expected = try Attestation.Snapshot.expected(held, ready, 1, @splat(11), attested.page_chain);
+    try attested.proof.verify(snapshot_expected);
     try attested.proof.verifyPq(&public);
+    {
+        const Callback = struct {
+            fn run(raw: *anyopaque, _: A, _: Attestation.Expected, _: Context) !Attestation.Proof {
+                const value: *const Attestation.Proof = @ptrCast(@alignCast(raw));
+                return value.*;
+            }
+        };
+        var supplied = attested.proof;
+        const driver: admission.SnapshotSigningDriver = .{ .ptr = &supplied, .sign = Callback.run };
+        supplied.mldsa87 = null;
+        try supplied.verify(snapshot_expected); // Retained classical records are still readable.
+        try std.testing.expectError(error.ReplicationCutoverAuthorityLost, driver.proof(a, snapshot_expected, trusted));
+        supplied = attested.proof;
+        supplied.mldsa87.?[0] = '!';
+        try std.testing.expectError(error.ReplicationCutoverAuthorityLost, driver.proof(a, snapshot_expected, trusted));
+    }
     var truncated = ready;
     truncated.total_rows -= 1;
     try std.testing.expectError(error.InvalidReplicationPayloadAdmission, attested.proof.verify(try Attestation.Snapshot.expected(held, truncated, 1, @splat(11), attested.page_chain)));

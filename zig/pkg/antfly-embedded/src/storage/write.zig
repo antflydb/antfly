@@ -2265,9 +2265,10 @@ pub fn repairStorageKernelOwnerDb(
         error.DurableIndexRepairStateUnavailable => if (target_index_name != null or advance_index_repair) return err else db_mod.DB.IndexRepairIntentSummary{},
         else => return err,
     };
-    // Observation must expose allowlisted startup debt before an intent exists.
-    // The next leader-admitted repair turn performs discovery and mutation.
-    var automatic_pending = target_index_name == null and db.core.index_manager.failedIndexLoadSummary().rebuild_from_artifacts != 0;
+    // Observation only wakes the owner. Discovery rechecks a replay handoff
+    // against the ordered catalog and committed range before any local work.
+    var automatic_pending = target_index_name == null and (db.core.index_manager.failedIndexLoadSummary().rebuild_from_artifacts != 0 or
+        db.async_context.target_advance.generatedRangeSurplusPending());
     if (advance_index_repair and (repair_summary.runnable != 0 or automatic_pending)) {
         var effective = options;
         effective.target_index_name = target_index_name;
@@ -2291,7 +2292,8 @@ pub fn repairStorageKernelOwnerDb(
         result.next_retry_at_ms = repair_summary.earliest_retry_at_ms;
     }
 
-    automatic_pending = target_index_name == null and db.core.index_manager.failedIndexLoadSummary().rebuild_from_artifacts != 0;
+    automatic_pending = target_index_name == null and (db.core.index_manager.failedIndexLoadSummary().rebuild_from_artifacts != 0 or
+        db.async_context.target_advance.generatedRangeSurplusPending());
     if (automatic_pending and result.repair_remaining == 0) result.repair_remaining = 1;
     result.repair_paused = repair_summary.paused;
     result.state = if (repair_summary.terminal != 0)

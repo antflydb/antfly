@@ -49,62 +49,79 @@ pub fn verifyRecord(a: std.mem.Allocator, reader: anytype, group: u64, kind: led
     }
     // verifyGroup separately checks classical signatures, canonical encoding,
     // proof digests and lineage. Never impose a newer floor on legacy records.
+    var floor = baseline;
     const dual = switch (kind) {
         inline else => |tag| blk: {
             const Record = (comptime codec(tag)) orelse return baseline;
             const value = Record.decode(bytes) catch return error.InvalidCatalogRecord;
             break :blk switch (tag) {
-                .preparation => try verifyReceipt(a, reader, group, value, null),
-                .parent => try verifyReceipt(a, reader, group, value.signed, null),
+                .preparation => try verifyReceipt(a, reader, group, value, null, .checkpoint),
+                .parent => try verifyReceipt(a, reader, group, value.signed, null, .checkpoint),
                 .proof, .proof_history => obs: {
                     const observation = if (tag == .proof) value else value.signed;
                     break :obs switch (observation) {
-                        inline else => |signed| try verifyReceipt(a, reader, group, signed, null),
+                        inline else => |signed| try verifyReceipt(a, reader, group, signed, null, .checkpoint),
                     };
                 },
-                .root_epoch => switch (value.request.proposal) {
-                    inline .audited, .audited_native => |audit| try verifyReceipt(a, reader, group, audit.observation, &audit.destination),
-                    inline .bootstrap, .native_bootstrap => |certificate| try verifyReceipt(a, reader, group, certificate, null),
+                .root_epoch => epoch: {
+                    if (value.request.lineage == .quepaxa_replay) floor = protocol.consensus_proof_version;
+                    break :epoch try verifyProposal(a, reader, group, &value.request, .checkpoint);
                 },
                 else => unreachable,
             };
         },
     };
-    return if (dual) hybrid.Policy.schema_validation.version() else baseline;
+    return if (dual) @max(floor, hybrid.Policy.schema_validation.version()) else floor;
 }
 
-/// Point reads (including exact retries) already ran Epoch.validate for
-/// classical evidence. Check both hybrid signatures against the historical
-/// enrollment, independently of today's reporter and activation policy.
-pub fn verifyAuditedEpoch(reader: anytype, group: u64, audit: anytype) !void {
-    if (audit.observation.schema_validation_mldsa87 == null and audit.destination.image_mldsa87 == null) return;
+/// Epoch.validate already verified the classical evidence on point reads,
+/// including exact retries. Authenticate every countersignature against the
+/// original enrollment, independently of today's reporter and activation.
+pub fn verifyRootEpoch(reader: anytype, group: u64, request: *const roots.Request) !void {
     // Enrollment JSON is bounded to 4 KiB by retainedRootVerifier.
     var scratch: [16 * 1024]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-    _ = try verifyReceipt(fixed.allocator(), reader, group, audit.observation, &audit.destination);
+    _ = try verifyProposal(fixed.allocator(), reader, group, request, .point_read);
 }
 
-fn verifyReceipt(a: std.mem.Allocator, reader: anytype, group: u64, receipt: anytype, destination: ?*const @import("antfly_local_sources").storage_db_relational_schema_root_contract.Evidence) !bool {
-    // A removed countersignature changes the Ed25519 signing input. Check
-    // that choice even when the decoder sees only a classical receipt.
-    receipt.proof.verify(try receipt.evidenceDigest()) catch return error.InvalidCatalogRecord;
+/// Call only after validating the retained receipt's classical signature
+/// and scope. This operation grants no authority to submit a new proof.
+pub fn verifyPointCountersignature(reader: anytype, group: u64, receipt: anytype) !void {
+    var scratch: [16 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    _ = try verifyReceipt(fixed.allocator(), reader, group, receipt, null, .point_read);
+}
+
+const Mode = enum { checkpoint, point_read };
+
+fn verifyProposal(a: std.mem.Allocator, reader: anytype, group: u64, request: *const roots.Request, comptime mode: Mode) !bool {
+    return switch (request.proposal) {
+        inline .audited, .audited_native => |*audit| verifyReceipt(a, reader, group, audit.observation, &audit.destination, mode),
+        inline .bootstrap, .native_bootstrap => |*certificate| verifyReceipt(a, reader, group, certificate.*, null, mode),
+    };
+}
+
+fn verifyReceipt(a: std.mem.Allocator, reader: anytype, group: u64, receipt: anytype, destination: ?*const @import("antfly_local_sources").storage_db_relational_schema_root_contract.Evidence, comptime mode: Mode) !bool {
+    // The checkpoint pass starts with raw rows. Point reads have already
+    // checked the Ed25519 signature, which commits to the selected mode.
+    if (mode == .checkpoint) receipt.proof.verify(try receipt.evidenceDigest()) catch return error.InvalidCatalogRecord;
     if (destination) |image| {
-        // Only released classical pairs and complete hybrid pairs are valid.
         if ((image.image_mldsa87 == null) != (receipt.schema_validation_mldsa87 == null) or
             image.value.signing_root != receipt.proof.identity.root_incarnation) return error.InvalidCatalogRecord;
-        image.verify(receipt.proof.identity.public_key) catch return error.InvalidCatalogRecord;
+        if (mode == .checkpoint) image.verify(receipt.proof.identity.public_key) catch return error.InvalidCatalogRecord;
+    }
+    if (receipt.schema_validation_mldsa87 == null) {
+        if (@hasField(@TypeOf(receipt), "preparation")) {
+            if (receipt.preparation.schema_validation_mldsa87 != null) return error.InvalidCatalogRecord;
+            if (mode == .checkpoint) receipt.preparation.proof.verify(try receipt.preparation.evidenceDigest()) catch return error.InvalidCatalogRecord;
+        }
+        if (mode == .point_read) return false;
     }
     // Every schema proof was admitted under an administrative enrollment.
     // An old Ed25519 receipt can predate PQ promotion, but the embedded
     // public key alone is never evidence of that enrollment.
     const public = try hybrid.retainedRootVerifier(a, reader, group, receipt.proof.identity, receipt.schema_validation_mldsa87 != null);
-    if (public == null) {
-        if (@hasField(@TypeOf(receipt), "preparation")) {
-            if (receipt.preparation.schema_validation_mldsa87 != null) return error.InvalidCatalogRecord;
-            receipt.preparation.proof.verify(try receipt.preparation.evidenceDigest()) catch return error.InvalidCatalogRecord;
-        }
-        return false;
-    }
+    if (public == null) return false;
     receipt.verifyCountersignature(a, public) catch return error.InvalidCatalogRecord;
     if (destination) |image| image.verifyCountersignature(public.?) catch return error.InvalidCatalogRecord;
     return true;

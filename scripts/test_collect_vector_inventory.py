@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
+import time
 
 import pytest
 
@@ -201,7 +202,8 @@ def test_standalone_inherited_journal_covers_every_lane_without_vectors(
         retention.check_secondary_coverage(*args)
 
 
-def test_standalone_journal_needs_explicit_owner(tmp_path):
+@pytest.mark.parametrize("with_posting", [False, True])
+def test_standalone_journal_needs_explicit_owner(tmp_path, monkeypatch, with_posting):
     root = tmp_path.resolve()
     primary = root / "primary"
     journal = primary / "change_journal"
@@ -214,6 +216,27 @@ def test_standalone_journal_needs_explicit_owner(tmp_path):
     (journal / "manifest.bin").write_bytes(b"AFDMCK03" + bytes(80))
     (journal / "wal/index").write_bytes(bytes(68))
     args = binary, primary, "primary", ring
+    if with_posting:
+        posting = primary / "indexes/dense/posting-segments"
+        posting.mkdir(parents=True)
+        for name in ("CURRENT", "AUTHORITY", "segment-1.afps"):
+            (posting / name).write_bytes(bytes(32))
+
+        def probe(_cli, directory, owner, _ring, index, command, path, kind, *_):
+            assert (directory, owner, index) == (primary, "primary", "dense")
+            assert command == "index-control" and kind == "hbc_posting"
+            assert path == posting / "CURRENT"
+            return dict(
+                kind=kind,
+                sha256=collector.file_sha256(path).hex(),
+                envelope_sha256=collector.file_sha256(primary / "directory.key").hex(),
+                authority_sha256=collector.file_sha256(posting / "AUTHORITY").hex(),
+                active_extent=dict(generation=2, committed_bytes=0),
+                sealed_extents=[],
+                segments=[dict(generation=1, segment_checksum=7)],
+            )
+
+        monkeypatch.setattr(collector, "_verify_index_file", probe)
     with pytest.raises(ValueError, match="independent journal"):
         collector.collect(*args, journal_owner="journal")
     # An inherited journal cannot present an independently keyed checkpoint.
@@ -228,7 +251,13 @@ def test_standalone_journal_needs_explicit_owner(tmp_path):
         rows = collector.collect(
             *args, profile="default", journal_owner="journal", journal_profile=override
         )["copies"]
+        if with_posting:
+            vector_rows = [row for row in rows if row.get("index_name") == "dense"]
+            assert len(vector_rows) == 2
+            assert all(row["envelope"] == rows[0]["path"] for row in vector_rows)
+            rows = [row for row in rows if row.get("index_name") != "dense"]
         assert len(rows) == 5
+        assert rows[1]["path"] == str(journal / "directory.key")
         assert all(
             row["owner"] == "journal"
             and row["recovery_profile"] == (override or "default")
@@ -696,84 +725,7 @@ def test_replica_vector_collection(tmp_path, monkeypatch, backend, nested):
         run(antfly=binary, keyring_profiles=profiles)
 
 
-def test_native_frozen_vectors_stay_with_their_own_keyring(tmp_path, capsys):
-    if not os.environ.get("ANTFLY_BIN") or not os.environ.get("ANTFLY_LIBRARY"):
-        pytest.skip("requires packaged CLI and embedded library")
-    import antfly_embedded as af
-
-    binary = Path(os.environ["ANTFLY_BIN"]).resolve()
-    root = tmp_path.resolve()
-    primary = root / "table-db"
-    frozen = primary / ("frozen-archive-" + "ab" * 32)
-    profiles = {}
-    primaries = {}
-    for name, store in (("current", primary), ("retained", frozen)):
-        ring = root / name
-        ring.touch(mode=0o600)
-        ring.write_text(
-            json.dumps(
-                dict(active=name, keys=[dict(id=name, key=secrets.token_hex(32))])
-            )
-        )
-        profiles[name] = dict(keyring=str(ring))
-        with af.open(
-            store,
-            storage=af.Storage.DIRECTORY,
-            directory_owner=name,
-            directory_keyring=ring,
-        ) as db:
-            db.add_index(
-                dict(
-                    name="profiles",
-                    kind="dense_vector",
-                    config_json=json.dumps(
-                        dict(field="embedding", dims=3, external=True)
-                    ),
-                )
-            )
-            db.batch(
-                [
-                    af.WriteIntent(
-                        key=name, value=b'{"_embeddings":{"profiles":[1,0,0]}}'
-                    )
-                ],
-                timestamp=1,
-            )
-            db.run_until_idle()
-        envelope = store / "directory.key"
-        primaries[store] = dict(
-            ref=name,
-            format="directory_key",
-            path=str(envelope),
-            sha256=collector.file_sha256(envelope).hex(),
-            owner=name,
-            recovery_profile=name,
-            inherited_journal_marker_sha256=collector.file_sha256(
-                store / "change_journal/wal.protection"
-            ).hex(),
-        )
-
-    config = root / "profiles.json"
-    config.write_text(json.dumps(profiles))
-    indexes = collector.ReplicaIndexes(binary, config)
-    copies = list(primaries.values())
-    generations = retention.directory_envelope_members(primary)[2]
-    with pytest.raises(ValueError, match="missing frozen vector primary"):
-        indexes.extend(copies, generations, {primary: primaries[primary]})
-    indexes.extend(copies, generations, primaries)
-    indexes.finish()
-    assert len({row["path"] for row in copies}) == len(copies)
-    for kind in ("exact_vector_block", "hbc_posting_segment"):
-        assert {row["owner"] for row in copies if row.get("kind") == kind} == set(
-            profiles
-        )
-    for item in copies[2:]:
-        owner = frozen if Path(item["path"]).is_relative_to(frozen) else primary
-        parent = primaries[owner]
-        assert item["envelope"] == parent["path"]
-        assert item["owner"] == parent["owner"]
-        assert item["recovery_profile"] == parent["recovery_profile"]
-
+def _assert_retained_index_dependencies(binary, root, config, primary, copies, capsys):
     source = root / "inventory.json"
     source.write_text(json.dumps(dict(version=1, copies=copies)))
     capsys.readouterr()
@@ -800,9 +752,343 @@ def test_native_frozen_vectors_stay_with_their_own_keyring(tmp_path, capsys):
     fleet.match_local_inventory(source.read_bytes(), report, inventory_dir=root)
 
 
-def test_misplaced_block_cannot_escape_replica_or_retirement_scan(tmp_path):
+def test_native_index_rebuild_retains_the_stopped_source(tmp_path, capsys):
+    """Retain the source in place while a new primary rebuilds the exported cut."""
+    if not os.environ.get("ANTFLY_BIN") or not os.environ.get("ANTFLY_LIBRARY"):
+        pytest.skip("requires packaged CLI and embedded library")
+    import base64
+    import mmap
+
+    import antfly_embedded as af
+    from recovery.encrypted_indexes import (
+        verify_graph_inventory,
+        verify_text_inventory,
+        verify_vector_inventory,
+    )
+
     root = tmp_path.resolve()
-    misplaced = root / "block-2-4.afvb"
+    binary = Path(os.environ["ANTFLY_BIN"]).resolve()
+    archive = root / "source.afe"
+    old, new = "first" + secrets.token_hex(12), "later" + secrets.token_hex(12)
+    profiles = {}
+    for owner in ("retained", "live", "transport"):
+        ring = root / f"{owner}.json"
+        ring.touch(mode=0o600)
+        ring.write_text(
+            json.dumps(
+                dict(active=owner, keys=[dict(id=owner, key=secrets.token_hex(32))])
+            )
+        )
+        profiles[owner] = dict(keyring=str(ring))
+    transport = Path(profiles.pop("transport")["keyring"])
+    replica = root / "replica"
+    stores = {name: replica / name / "table-db" for name in profiles}
+    for path in stores.values():
+        path.parent.mkdir(parents=True)
+
+    def mount(name, mode=af.OpenMode.WRITER):
+        return af.open(
+            stores[name],
+            storage=af.Storage.DIRECTORY,
+            mode=mode,
+            directory_owner=name,
+            directory_keyring=profiles[name]["keyring"],
+        )
+
+    def edge(target):
+        return dict(
+            index_name="links", source="anchor", target=target, edge_type="cites"
+        )
+
+    def write(db, term):
+        # Change the winners and reverse edges, so stale projections cannot pass.
+        winner, runner = [1, 0, 0], [0, 1, 0]
+        if term == new:
+            winner, runner = runner, winner
+        rows = {
+            "anchor": {"title": term, "_embeddings": {"profiles": winner}},
+            "other": {"title": "control", "_embeddings": {"profiles": runner}},
+            term: {"title": "target", "_embeddings": {"profiles": [0, 0, 1]}},
+        }
+        db.batch_json(
+            dict(
+                inserts=rows,
+                sync_level="full_index",
+                graph_writes=[edge(term)],
+                graph_deletes=[edge(old)] if term == new else [],
+            )
+        )
+        db.run_until_idle()
+
+    def read(db, term):
+        def hits(**query):
+            result = db.search(dict(query, limit=1))
+            return [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
+
+        other = new if term == old else old
+        assert hits(full_text_search=dict(field="title", match=term)) == ["anchor"]
+        assert not hits(full_text_search=dict(field="title", match=other))
+        winner = "anchor" if term == old else "other"
+        assert hits(indexes=["profiles"], embeddings={"profiles": [1, 0, 0]}) == [
+            winner
+        ]
+        outgoing = db.edges("links", "anchor", "cites", af.GraphDirection.OUT)
+        incoming = db.edges("links", term, "cites", af.GraphDirection.IN)
+        assert [base64.b64decode(e["target_b64"]) for e in outgoing] == [term.encode()]
+        assert [base64.b64decode(e["source_b64"]) for e in incoming] == [b"anchor"]
+        assert not db.edges("links", other, "cites", af.GraphDirection.IN)
+
+    def stopped_cut(path):
+        result = {}
+        for file in path.rglob("*"):
+            if not file.is_file():
+                continue
+            result[str(file.relative_to(path))] = collector.file_sha256(file)
+            if file.stat().st_size:
+                with (
+                    file.open("rb") as source,
+                    mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as payload,
+                ):
+                    for marker in (old, new):
+                        assert payload.find(marker.encode()) == -1, file
+        return result
+
+    with mount("retained") as db:
+        db.add_index(
+            dict(
+                name="full_text_index_v0",
+                kind="full_text",
+                config_json='{"field":"title"}',
+            )
+        )
+        db.add_index(dict(name="links", kind="graph", config_json="{}"))
+        db.add_index(
+            dict(
+                name="profiles",
+                kind="dense_vector",
+                config_json=json.dumps(dict(field="embedding", dims=3, external=True)),
+            )
+        )
+        write(db, old)
+        read(db, old)
+        db.backup_to_file(archive, keyring=transport)
+    archive_digest = collector.file_sha256(archive).hex()
+    original = stopped_cut(stores["retained"])
+
+    # Import reconstructs all three indexes in an unpublished directory.
+    # Leave the stopped source in place and withhold its key until the
+    # replacement has recovered independently and served a cold read.
+    old_key = Path(profiles["retained"]["keyring"])
+    offline = old_key.rename(root / "offline-key")
+    try:
+        with mount("live") as db:
+            db.import_encrypted_file(
+                archive,
+                keyring=transport,
+                source_sha256=archive_digest,
+            )
+            db.run_until_idle()
+            read(db, old)
+            write(db, new)
+        archive.unlink()
+        transport.unlink()
+        # Inventory the first clean close. Another writer could recover an
+        # unpublished WAL tail, hiding an incomplete durability boundary.
+        with mount("live", af.OpenMode.READONLY) as db:
+            read(db, new)
+    finally:
+        offline.rename(old_key)
+    with mount("retained", af.OpenMode.READONLY) as db:
+        read(db, old)
+    assert stopped_cut(stores["retained"]) == original
+    assert stopped_cut(stores["live"])["directory.key"] != original["directory.key"]
+
+    def stopped_inventory(name):
+        return collector.collect(
+            binary,
+            stores[name],
+            name,
+            Path(profiles[name]["keyring"]),
+            profile=name,
+            ref_prefix=name + "/",
+        )["copies"]
+
+    copies = stopped_inventory("retained") + stopped_inventory("live")
+    verify_text_inventory(stores.values(), copies)
+    verify_graph_inventory(stores.values(), copies)
+    verify_vector_inventory(stores.values(), copies)
+    config = root / "profiles.json"
+    config.write_text(json.dumps(profiles))
+    _assert_retained_index_dependencies(binary, root, config, replica, copies, capsys)
+
+
+def test_native_frozen_vectors_stay_with_their_own_keyring(tmp_path, capsys):
+    if not os.environ.get("ANTFLY_BIN") or not os.environ.get("ANTFLY_LIBRARY"):
+        pytest.skip("requires packaged CLI and embedded library")
+    import antfly_embedded as af
+    from recovery.encrypted_indexes import verify_vector_inventory
+
+    binary = Path(os.environ["ANTFLY_BIN"]).resolve()
+    root = tmp_path.resolve()
+    primary = root / "table-db"
+    frozen = primary / ("frozen-archive-" + "ab" * 32)
+    profiles = {}
+    primaries = {}
+
+    index_config = dict(
+        name="profiles",
+        kind="dense_vector",
+        config_json=json.dumps(dict(field="embedding", dims=3, external=True)),
+    )
+
+    def insert(db, key):
+        row = {"title": key, "_embeddings": {"profiles": [1, 0, 0]}}
+        db.batch_json({"inserts": {key: row}, "sync_level": "full_index"})
+        db.run_until_idle()
+
+    def winners(db):
+        result = db.search(
+            {"embeddings": {"profiles": [1, 0, 0]}, "indexes": ["profiles"], "limit": 2}
+        )
+        return [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
+
+    for name, store in (("current", primary), ("retained", frozen)):
+        ring = root / name
+        ring.touch(mode=0o600)
+        ring.write_text(
+            json.dumps(
+                dict(active=name, keys=[dict(id=name, key=secrets.token_hex(32))])
+            )
+        )
+        profiles[name] = dict(keyring=str(ring))
+        with af.open(
+            store,
+            storage=af.Storage.DIRECTORY,
+            directory_owner=name,
+            directory_keyring=ring,
+        ) as db:
+            db.add_index(index_config)
+            insert(db, name)
+            assert winners(db) == [name]
+        envelope = store / "directory.key"
+        primaries[store] = dict(
+            ref=name,
+            format="directory_key",
+            path=str(envelope),
+            sha256=collector.file_sha256(envelope).hex(),
+            owner=name,
+            recovery_profile=name,
+            inherited_journal_marker_sha256=collector.file_sha256(
+                store / "change_journal/wal.protection"
+            ).hex(),
+        )
+
+    config = root / "profiles.json"
+    config.write_text(json.dumps(profiles))
+
+    def inventory():
+        indexes = collector.ReplicaIndexes(binary, config)
+        parents = {path: item.copy() for path, item in primaries.items()}
+        rows = list(parents.values())
+        generations = retention.directory_envelope_members(primary)[2]
+        with pytest.raises(ValueError, match="missing frozen vector primary"):
+            indexes.extend(rows, generations, {primary: parents[primary]})
+        indexes.extend(rows, generations, parents)
+        indexes.finish()
+        verify_vector_inventory(parents, rows)
+        return rows
+
+    # Repopulate the live index under its original name. A document
+    # update alone can leave the previous checkpoint in place.
+    before = inventory()
+    options = dict(
+        storage=af.Storage.DIRECTORY,
+        directory_owner="current",
+        directory_keyring=root / "current",
+    )
+    with af.open(primary, **options) as db:
+        assert winners(db) == ["current"]
+        assert db.delete_index("profiles")
+        db.run_until_idle()
+        db.batch_json({"deletes": ["current"], "sync_level": "full_index"})
+        db.run_until_idle()
+        # The replay drain can finish before asynchronous cleanup releases
+        # the original name. Preserve the frozen primaries throughout.
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                db.add_index(index_config)
+                break
+            except af.BusyError as error:
+                if (
+                    error.message != "IndexArtifactCleanupPending"
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.01)
+        insert(db, "new")
+
+    with af.open(primary, mode=af.OpenMode.READONLY, **options) as db:
+        assert winners(db) == ["new"]
+
+    copies = inventory()
+
+    def active_blocks(rows):
+        return {
+            item["artifact_id"]
+            for item in rows
+            if item.get("kind") == "exact_vector_block"
+            and item.get("control_ref") == "current/vector-blocks/CURRENT"
+        }
+
+    original = active_blocks(before)
+    assert original and active_blocks(copies) - original
+    with pytest.raises(ValueError, match="stale vector|unexpected vector member"):
+        verify_vector_inventory(primaries, before)
+    assert {r["ref"]: r for r in copies if r["owner"] == "retained"} == {
+        r["ref"]: r for r in before if r["owner"] == "retained"
+    }
+    assert len({row["path"] for row in copies}) == len(copies)
+    for kind in ("exact_vector_block", "hbc_posting_segment"):
+        assert {row["owner"] for row in copies if row.get("kind") == kind} == set(
+            profiles
+        )
+    for item in copies[2:]:
+        owner = frozen if Path(item["path"]).is_relative_to(frozen) else primary
+        parent = primaries[owner]
+        assert item["envelope"] == parent["path"]
+        assert item["owner"] == parent["owner"]
+        assert item["recovery_profile"] == parent["recovery_profile"]
+
+    _assert_retained_index_dependencies(binary, root, config, primary, copies, capsys)
+
+    # The retained table owns its posting authority even when the live
+    # table has an index with the same name and generation.
+    from recovery.index_controls import frozen_index_controls, index_restart_controls
+
+    members = index_restart_controls(root, copies)[frozen / "directory.key"]
+    pinned = frozen_index_controls(root, primaries[frozen], members, set())
+    (posting,) = [
+        path
+        for path in pinned
+        if path.name == "CURRENT" and path.parent.name == "posting-segments"
+    ]
+    assert posting.with_name("AUTHORITY") in pinned
+    assert frozen / "vector-blocks/CURRENT" in pinned
+    assert all(path.is_relative_to(frozen) for path in pinned)
+    assert all(
+        collector.file_sha256(path).hex() == digest for path, digest in pinned.items()
+    )
+    with pytest.raises(ValueError, match="differs from audited primary"):
+        frozen_index_controls(root, primaries[primary], members, set())
+
+
+@pytest.mark.parametrize(
+    "name", ["block-2-4.afvb", "wal-1.afvw.tmp-7", "metadata-1.afvmeta.tmp-2"]
+)
+def test_misplaced_block_cannot_escape_replica_or_retirement_scan(tmp_path, name):
+    root = tmp_path.resolve()
+    misplaced = root / name
     misplaced.write_bytes(b"unexpected")
     _, _, files, _ = retention.directory_envelope_members(root)
     assert misplaced in files
@@ -810,6 +1096,46 @@ def test_misplaced_block_cannot_escape_replica_or_retirement_scan(tmp_path):
         retention.check_vector_coverage(root, files, [], [], root)
     with pytest.raises(ValueError, match="unknown vector file location"):
         collector.ReplicaIndexes(None, None).extend([], files, {root: {}})
+
+
+@pytest.mark.parametrize(
+    "generation",
+    [
+        "table-db",
+        "table-db/.repair-shadow-a",
+        "table-db.restore-stage-1-a/.shadow-128",
+        "table-db/frozen-archive-" + "ac" * 32,
+    ],
+)
+@pytest.mark.parametrize(
+    "lane,member,error",
+    [
+        ("source-vectors", "metadata-3.afvmeta", "plaintext vector metadata"),
+        ("vector-blocks", "metadata-9.afvmeta.tmp-4", "plaintext vector metadata"),
+        ("source-vectors", "SOURCE_DIRECTORY.tmp-9", "unfinished vector"),
+        ("source-vectors", "GC_DEADLINE.tmp-6", "unfinished vector"),
+        ("vector-blocks", "compact-7-3.tmp.tmp-11", "unfinished vector"),
+        ("vector-blocks", "spool-" + "ab" * 16 + "-1.tmp.tmp-7", "unfinished vector"),
+        ("indexes/dense/posting-segments", "AUTHORITY.tmp-0", "unfinished vector"),
+    ],
+)
+def test_vector_caches_and_unfinished_publications_block_retirement(
+    tmp_path, generation, lane, member, error
+):
+    root = tmp_path.resolve()
+    primary = root / generation.split("/.")[0]
+    path = root / generation / lane / member
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"unpublished")
+    _, required, files, _ = retention.directory_envelope_members(root)
+    assert primary / "directory.key" in required and path in files
+    with pytest.raises(ValueError, match=error):
+        collector.ReplicaIndexes(None, None).extend([], files, {primary: {}})
+    with pytest.raises(ValueError, match=error):
+        retention.check_vector_coverage(root, files, [], [], root)
+    with pytest.raises(ValueError, match=error):
+        verify_mounted_files({root: "restored"}, {"restored"}, {})
+    assert path.read_bytes() == b"unpublished"
 
 
 @pytest.mark.parametrize(
@@ -883,6 +1209,198 @@ def test_retained_extent_requires_approved_historical_control(
     assert row["committed_bytes"] == 54 and "control_ref" not in row
 
 
+def _bind_index_owners(rows):
+    parents = {}
+    for row in rows:
+        key = Path(row["envelope"])
+        if key not in parents:
+            key.write_bytes(str(key.parent).encode())
+            parents[key] = dict(
+                format="directory_key",
+                path=str(key),
+                owner=str(key.parent),
+                sha256=collector.file_sha256(key).hex(),
+                recovery_profile=key.parent.name,
+            )
+        parent = parents[key]
+        payload = Path(row["path"])
+        if row["format"] == "directory_index_checkpoint":
+            row["manifest_sha256"] = collector.file_sha256(
+                payload / "manifest.bin"
+            ).hex()
+        else:
+            row["sha256"] = collector.file_sha256(payload).hex()
+        row.update(
+            owner=parent["owner"],
+            envelope_sha256=parent["sha256"],
+            recovery_profile=parent["recovery_profile"],
+        )
+    return list(parents.values())
+
+
+@pytest.mark.parametrize("replicated", [False, True])
+def test_leann_active_generation_is_authenticated(tmp_path, monkeypatch, replicated):
+    from recovery import encrypted_indexes as indexes
+
+    binary, ring = tmp_path / "cli", tmp_path / "keyring"
+    binary.touch()
+    ring.touch()
+    primary = tmp_path / "table-db"
+    canonical = primary / "indexes/profiles"
+    selected = primary / ".repair-shadow-11-2/indexes/profiles"
+    stale = primary / ".repair-shadow-22-3/indexes/profiles"
+    filename = "leann.replica" if replicated else "leann.store"
+    for directory in (canonical, selected, stale):
+        directory.mkdir(parents=True)
+    pointer = canonical / indexes.ROOT_POINTER
+    manifest = selected / indexes.GENERATION
+    graph = selected / filename
+    files = [
+        (pointer, "active_index_root"),
+        (manifest, "index_generation"),
+        (graph, "leann_graph"),
+        (stale / filename, "leann_graph"),
+    ]
+    copies = []
+    for path, kind in files:
+        path.write_bytes(str(path).encode())
+        copies.append(
+            dict(
+                path=str(path),
+                envelope=str(primary / "directory.key"),
+                format="directory_index_artifact",
+                index_name="profiles",
+                artifact_id=int(replicated and kind == "leann_graph"),
+                kind=kind,
+            )
+        )
+    (parent,) = _bind_index_owners(copies)
+    target = hashlib.sha256(str(selected.relative_to(primary)).encode()).hexdigest()
+    reports = {
+        Path(row["path"]): dict(
+            row, index_cipher="aes256-gcm", target_sha256=target, native_v2=False
+        )
+        for row in copies
+    }
+    probed = []
+
+    def probe(cli, root, owner, keyring, name, command, path, kind, role, scope):
+        assert (cli, root, owner, keyring) == (binary, primary, parent["owner"], ring)
+        assert command == "index-artifact" and name == scope == "profiles"
+        probed.append(path)
+        return reports[path]
+
+    monkeypatch.setattr(indexes, "_verify_index_file", probe)
+    args = (binary, primary, parent["owner"], ring, "profiles")
+
+    def active():
+        return indexes.verify_active_leann(*args, replicated=replicated)
+
+    def inventory(rows):
+        indexes.verify_leann_inventory(
+            [primary],
+            [parent, *rows],
+            "profiles",
+            replicated=replicated,
+            binary=binary,
+            keyring_profiles={parent["recovery_profile"]: {"keyring": ring}},
+        )
+
+    # Unpublished shadows alone never supply an active file. Without a
+    # pointer, only the canonical file is eligible, and it must authenticate.
+    staged = pointer.rename(pointer.with_suffix(".staged"))
+    assert active() is None
+    canonical_graph = graph.rename(canonical / filename)
+    reports[canonical_graph] = reports[graph]
+    assert active() == canonical_graph
+    assert probed == [canonical_graph]
+    canonical_graph.rename(graph)
+    staged.rename(pointer)
+    probed.clear()
+    assert active() == graph
+    assert probed == [pointer, manifest, graph]
+    probed.clear()
+    indexes.verify_leann_files(*args, replicated=replicated)
+    assert probed == [pointer, manifest, graph, stale / filename]
+    inventory(copies)
+    with pytest.raises(ValueError, match="missing authenticated LEANN control"):
+        inventory(copies[1:])
+    with pytest.raises(ValueError, match="missing LEANN graph in inventory"):
+        inventory(copies[:-1])
+    with pytest.raises(ValueError, match="unexpected LEANN control"):
+        inventory(
+            [
+                dict(copies[0], envelope=str(tmp_path / "other/directory.key")),
+                *copies[1:],
+            ]
+        )
+
+    # The old generation still needs its own inventory row and authenticated
+    # control even when the selected graph and every graph digest match.
+    retained = stale / indexes.GENERATION
+    retained.write_bytes(b"prior generation")
+    prior = dict(
+        copies[1], path=str(retained), sha256=collector.file_sha256(retained).hex()
+    )
+    reports[retained] = dict(
+        reports[manifest],
+        **prior,
+        target_sha256=hashlib.sha256(
+            str(stale.relative_to(primary)).encode()
+        ).hexdigest(),
+    )
+    with pytest.raises(ValueError, match="missing authenticated LEANN control"):
+        inventory(copies)
+    inventory([*copies, prior])
+    probed.clear()
+    indexes.verify_leann_files(*args, replicated=replicated)
+    assert retained in probed
+    reports[retained]["target_sha256"] = target
+    with pytest.raises(ValueError, match="target_sha256"):
+        indexes.verify_leann_files(*args, replicated=replicated)
+    with pytest.raises(ValueError, match="target_sha256"):
+        inventory([*copies, prior])
+    staged_manifest = retained.rename(retained.with_name(retained.name + ".tmp-9"))
+    with pytest.raises(ValueError, match="unfinished"):
+        inventory(copies)
+    staged_manifest.unlink()
+
+    # A retained canonical file must never mask a missing published graph.
+    (canonical / filename).touch()
+    graph.unlink()
+    assert active() is None
+    with pytest.raises(ValueError, match="missing live LEANN"):
+        indexes.verify_leann_files(*args, replicated=replicated)
+    graph.symlink_to(stale / filename)
+    with pytest.raises(ValueError, match="invalid LEANN member"):
+        active()
+    graph.unlink()
+    graph.touch()
+    for path, field, bad in (
+        (pointer, "target_sha256", "ab" * 32),
+        (manifest, "target_sha256", "cd" * 32),
+        (pointer, "native_v2", True),
+        (manifest, "native_v2", True),
+        (graph, "artifact_id", int(not replicated)),
+        (graph, "index_cipher", "plaintext"),
+    ):
+        previous = reports[path][field]
+        reports[path][field] = bad
+        with pytest.raises(ValueError):
+            active()
+        reports[path][field] = previous
+
+    def change_selection(*args):
+        result = probe(*args)
+        if result["kind"] == "leann_graph":
+            pointer.write_bytes(b"another selection")
+        return result
+
+    monkeypatch.setattr(indexes, "_verify_index_file", change_selection)
+    with pytest.raises(ValueError, match="changed during verification"):
+        active()
+
+
 @pytest.mark.parametrize("replicated", [False, True])
 def test_leann_inventory_requires_each_repair_graph(tmp_path, replicated):
     from recovery.encrypted_indexes import verify_leann_inventory
@@ -904,9 +1422,123 @@ def test_leann_inventory_requires_each_repair_graph(tmp_path, replicated):
                 artifact_id=int(replicated),
             )
         )
-    verify_leann_inventory([primary], copies, "profiles", replicated=replicated)
+    parents = _bind_index_owners(copies)
+    verify_leann_inventory(
+        [primary], copies + parents, "profiles", replicated=replicated
+    )
     with pytest.raises(ValueError, match="missing LEANN graph in inventory"):
-        verify_leann_inventory([primary], copies[:1], "profiles", replicated=replicated)
+        verify_leann_inventory(
+            [primary], copies[:1] + parents, "profiles", replicated=replicated
+        )
+    # Reusing a retained path with the same envelope must not reuse the
+    # previous generation's inventory receipt.
+    graph.write_bytes(b"later graph")
+    with pytest.raises(ValueError, match="digest"):
+        verify_leann_inventory(
+            [primary], copies + parents, "profiles", replicated=replicated
+        )
+
+
+@pytest.mark.parametrize("replicated", [False, True])
+@pytest.mark.parametrize("frozen", [False, True])
+def test_split_graph_reconciliation_pins_each_staged_primary(
+    tmp_path, replicated, frozen
+):
+    from recovery.encrypted_indexes import verify_leann_inventory
+    from recovery.index_controls import secondary_members
+
+    group = tmp_path.resolve() / "group-12"
+    live = group / ("table-db" + (".frozen-import-" + "ac" * 32 if frozen else ""))
+    staged = live.with_name(live.name + ".restore-stage-1-a")
+    name = "leann.replica" if replicated else "leann.store"
+    # Split shadows inherit the enclosing primary. Even a byte-identical
+    # copy of the selected graph cannot stand in for the staged generation.
+    roots = {live, staged}
+    for root in roots:
+        (root / "change_journal").mkdir(parents=True)
+        (root / "change_journal/directory.key").write_bytes(b"journal")
+        (root / "directory.key").write_bytes(str(root).encode())
+        for path in (root, root / ".shadow-128"):
+            index = path / "indexes/profiles"
+            index.mkdir(parents=True)
+            (index / name).write_bytes(b"protected graph")
+
+    generations = retention.directory_envelope_members(group)[2]
+    graphs = {}
+    for owner, path, identity in secondary_members(generations, roots):
+        assert owner in roots and path.is_relative_to(owner)
+        assert identity["kind"] == "leann_graph"
+        assert identity["artifact_id"] == int(replicated)
+        graphs[path] = dict(
+            identity, path=str(path), envelope=str(owner / "directory.key")
+        )
+    assert len(graphs) == 4
+    parents = _bind_index_owners(graphs.values())
+
+    def check():
+        verify_leann_inventory(
+            roots, [*parents, *graphs.values()], "profiles", replicated=replicated
+        )
+
+    check()
+    path = staged / ".shadow-128/indexes/profiles" / name
+    original = graphs.pop(path)
+    with pytest.raises(ValueError, match="missing LEANN graph in inventory"):
+        check()
+    graphs[path] = dict(graphs[live / path.relative_to(staged)], path=str(path))
+    with pytest.raises(ValueError, match="unexpected LEANN graph or envelope"):
+        check()
+    graphs[path] = original
+    (staged / "directory.key").write_bytes(b"new generation")
+    with pytest.raises(ValueError, match="stale LEANN envelope"):
+        check()
+
+
+@pytest.mark.parametrize("replicated", [False, True])
+def test_leann_inventory_requires_frozen_owner(tmp_path, replicated):
+    from recovery.encrypted_indexes import verify_leann_inventory
+
+    primary = tmp_path / "table-db"
+    frozen = primary / ("frozen-archive-" + "ab" * 32)
+    filename = "leann.replica" if replicated else "leann.store"
+    copies = []
+    for owner in (primary, frozen):
+        path = owner / "indexes/profiles" / filename
+        path.parent.mkdir(parents=True)
+        path.touch()
+        copies.append(
+            dict(
+                path=str(path),
+                envelope=str(owner / "directory.key"),
+                format="directory_index_artifact",
+                index_name="profiles",
+                artifact_id=int(replicated),
+                kind="leann_graph",
+            )
+        )
+
+    parent, key = _bind_index_owners(copies)
+
+    def check(rows):
+        verify_leann_inventory(
+            [primary], [parent, *rows], "profiles", replicated=replicated
+        )
+
+    with pytest.raises(ValueError, match="missing retained LEANN envelope"):
+        check(copies)
+    check([key, *copies])
+    live, archived = copies
+    with pytest.raises(ValueError, match="audited primary"):
+        check([key, live, dict(archived, recovery_profile=live["recovery_profile"])])
+    with pytest.raises(ValueError, match="missing LEANN graph in inventory"):
+        check([key, live])
+    with pytest.raises(ValueError, match="unexpected LEANN graph or envelope"):
+        check([key, live, dict(archived, envelope=live["envelope"])])
+    with pytest.raises(ValueError, match="missing retained LEANN envelope"):
+        check([dict(key, disposition="removed"), *copies])
+    path.rename(path.with_suffix(".tmp"))
+    with pytest.raises(ValueError, match="unexpected LEANN graph file"):
+        check([key, live])
 
 
 def test_native_leann_graph_inventory(tmp_path, capsys):
@@ -1211,53 +1843,60 @@ def test_native_dense_retained_manifest_pair(tmp_path, fault):
     ]
 
 
-@pytest.mark.parametrize("fault", [None, "identity", "digest", "exit"])
-def test_sealed_graph_replica_identity(tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize("filename,writer", [("leann.store", 0), ("leann.replica", 1)])
+@pytest.mark.parametrize(
+    "fault", [None, "identity", "digest", "authentication", "exit"]
+)
+def test_sealed_graph_replica_identity(tmp_path, monkeypatch, filename, writer, fault):
+    primary = tmp_path / "snapshot/primary-lsm"
+    primary.mkdir(parents=True)
+    envelope = primary / "directory.key"
+    envelope.write_bytes(b"envelope")
+    path = primary.parent / "indexes/profiles" / filename
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"graph")
     ring = tmp_path / "ring"
     ring.touch(mode=0o600)
-    (tmp_path / "antfly").touch()
-    indexes = collector.ReplicaIndexes.for_keyring(tmp_path / "antfly", "current", ring)
-    parent = dict(
-        recovery_profile="current",
-        owner="primary",
-        path="directory.key",
-        sha256="aa" * 32,
-    )
+    binary = tmp_path / "antfly"
+    binary.touch()
     roles = []
 
     def native(command, timeout):
         role = int(command[-2])
         roles.append(role)
-        if fault == "exit" or role == 0:
+        if fault in ("exit", "authentication"):
             raise subprocess.CalledProcessError(2 if fault == "exit" else 1, command)
         return dict(
             format="directory_index_artifact",
             kind="leann_graph",
-            artifact_id=0 if fault == "identity" else role,
+            artifact_id=1 - writer if fault == "identity" else role,
             index_name="profiles",
             index_cipher="aes256-gcm",
-            sha256="cc" * 32 if fault == "digest" else "bb" * 32,
-            envelope_sha256=parent["sha256"],
+            sha256="cc" * 32
+            if fault == "digest"
+            else collector.file_sha256(path).hex(),
+            envelope_sha256=collector.file_sha256(envelope).hex(),
         )
 
     monkeypatch.setattr(collector, "native_report", native)
 
     def resolve():
-        return indexes.sealed_graph_id(
-            tmp_path / "leann.store", parent, "profiles", "bb" * 32
+        result = collector.collect_sealed_indexes(
+            binary, primary, "primary", ring, "current", "cut/"
         )
+        _, graph = result["copies"]
+        assert graph["path"] == str(path)
+        return graph["artifact_id"]
 
-    if fault == "exit":
+    if fault in ("exit", "authentication"):
         with pytest.raises(subprocess.CalledProcessError):
             resolve()
-        assert roles == [0]
-        return
-    if fault:
+    elif fault:
         with pytest.raises(ValueError, match="physical owner"):
             resolve()
     else:
-        assert resolve() == 1
-    assert roles == [0, 1]
+        assert resolve() == writer
+    assert roles == [writer]
 
 
 def test_detached_posting_requires_both_control_files(tmp_path):
@@ -1657,6 +2296,8 @@ def test_active_index_root_requires_its_audited_generation(tmp_path, fault):
         "no_pin",
         "different",
         "other_generation",
+        "construction_pointer",
+        "construction_manifest",
         "wrong_format",
         "invalid_pin",
         "unknown_status",
@@ -1683,7 +2324,14 @@ def test_native_index_pointer_requires_same_generation_posting_authority(
                 kind=kind,
                 index_name="dense",
             ),
-            dict(status="requires_key", target_sha256=target, native_v2=True),
+            dict(
+                status="requires_key",
+                target_sha256=target,
+                native_v2=not (
+                    (kind == "active_index_root" and fault == "construction_pointer")
+                    or (kind == "index_generation" and fault == "construction_manifest")
+                ),
+            ),
         )
     current = tmp_path / shadow / "posting-segments/CURRENT"
     if fault == "other_generation":
@@ -2097,12 +2745,11 @@ def test_text_inventory_distinguishes_nested_frozen_owner(tmp_path, staged):
     assert set(text_segments(frozen, "body")) == {
         Path(row["path"]) for row in copies[2:]
     }
-    for roots in ([table, frozen], [frozen, table]):
+    copies.extend(_bind_index_owners(copies))
+    for roots in ([table], [table, frozen], [frozen, table]):
+        with pytest.raises(ValueError, match="missing retained text envelope"):
+            verify_text_inventory(roots, copies[:-1], "body")
         verify_text_inventory(roots, copies, "body")
-    with pytest.raises(ValueError, match="missing retained text envelope"):
-        verify_text_inventory([table], copies, "body")
-    copies.append(dict(format="directory_key", path=str(frozen / "directory.key")))
-    verify_text_inventory([table], copies, "body")
     changed = [*copies]
     changed[2] = dict(copies[2], disposition="destroyed")
     with pytest.raises(ValueError, match="missing text segment in inventory"):
@@ -2203,6 +2850,17 @@ def test_repaired_payload_identity_after_volume_detachment(
             copies.append(
                 dict(
                     common,
+                    ref=f"manifest{i}",
+                    path=str(store / "manifest.bin"),
+                    format="directory_manifest_artifact",
+                    kind="sealed",
+                    manifest_id=0,
+                    sequence=0,
+                )
+            )
+            copies.append(
+                dict(
+                    common,
                     ref=f"marker{i}",
                     path=str(store / "wal.protection"),
                     format="directory_manifest_artifact",
@@ -2290,13 +2948,67 @@ def _detached_secondary(tmp_path, *, sealed=False):
     return root / "indexes/terms", parent, member
 
 
+@pytest.mark.parametrize("scope", ["sparse", "graph_forward", "hbc_compatibility"])
+@pytest.mark.parametrize("retained", [True, False])
+def test_detached_run_needs_its_own_manifest(tmp_path, scope, retained):
+    from recovery.index_controls import secondary_commitment
+
+    shadow, parent, member = _detached_secondary(tmp_path)
+    live = tmp_path / "table-db/indexes/terms"
+    copies = [parent]
+    results = {}
+
+    def register(store, filename, kind, fmt="directory_manifest_artifact", **extra):
+        path = store / filename
+        item = dict(
+            member,
+            ref=str(path),
+            path=str(path),
+            lsm_scope=scope,
+            format=fmt,
+            kind=kind,
+            **extra,
+        )
+        copies.append(item)
+        results[item["ref"]] = dict(status="verified")
+        return item
+
+    def check():
+        return secondary_commitment(tmp_path, tmp_path, list(reversed(copies)), results)
+
+    for generation in (live, shadow):
+        store = generation / "forward" if scope == "graph_forward" else generation
+        register(store, "wal.protection", "wal_protection", manifest_id=0, sequence=0)
+        manifest = register(store, "manifest.bin", "sealed", manifest_id=0, sequence=0)
+        register(
+            store, "runs/1.tbl", "lsm_run", "directory_index_artifact", artifact_id=1
+        )
+        if (generation == shadow) == retained:
+            selected = store
+            missing = manifest
+
+    assert check()
+    copies.remove(missing)
+    with pytest.raises(ValueError, match="secondary index run manifest"):
+        check()
+    if scope == "hbc_compatibility":
+        # A native posting generation may retain an old checkpoint pair,
+        # but such a pair cannot account for a compatibility store with runs.
+        register(
+            selected, "manifest-3.checkpoint", "checkpoint", manifest_id=3, sequence=30
+        )
+        register(selected, "manifest-3.journal", "journal", manifest_id=3, sequence=31)
+        with pytest.raises(ValueError, match="secondary index run manifest"):
+            check()
+
+
 @pytest.mark.parametrize("sealed", [False, True])
 @pytest.mark.parametrize("writer", [0, 1])
 def test_detached_leann_writer_identity(tmp_path, sealed, writer):
     from recovery.index_controls import secondary_commitment
 
     store, parent, member = _detached_secondary(tmp_path, sealed=sealed)
-    name = "leann.store" if sealed or not writer else "leann.replica"
+    name = "leann.replica" if writer else "leann.store"
     item = dict(
         member,
         format="directory_index_artifact",
@@ -2314,7 +3026,8 @@ def test_detached_leann_writer_identity(tmp_path, sealed, writer):
 
     assert check()
     for change in (
-        dict(artifact_id=2 if sealed else 1 - writer),
+        dict(artifact_id=1 - writer),
+        dict(artifact_id=2),
         dict(artifact_id=bool(writer)),
         dict(index_name="other"),
         dict(kind="text_segment"),
@@ -2421,6 +3134,198 @@ def test_detached_manifest_replays_local_sequence_evidence(tmp_path, fault):
         copies.remove(link)
         copies.remove(target)
         assert check()
+        # A standalone compatibility pair is valid only once its data
+        # lanes are gone. A WAL control still binds this generation.
+        raw = bytes(16) + (1).to_bytes(8, "little") + bytes(44)
+        control = register("wal/index", "wal_current", 0, 0)
+        control.update(
+            lsm_scope="hbc_compatibility", sha256=hashlib.sha256(raw).hexdigest()
+        )
+        results["wal/index"]["wal_control_hex"] = raw.hex()
+        with pytest.raises(
+            ValueError, match="missing secondary index manifest descriptor"
+        ):
+            check()
+        copies.remove(control)
         checkpoint["sequence"] = 29
     with pytest.raises(ValueError, match="secondary index"):
         check()
+
+
+@pytest.mark.parametrize("sealed", [False, True])
+def test_graph_inventory_reconciles_each_primary_and_retained_generation(
+    tmp_path, sealed
+):
+    from recovery.encrypted_indexes import verify_graph_inventory
+
+    a, b = (tmp_path / voter / "table-db" for voter in ("a", "b"))
+    shadow = b / ".repair-shadow-1-0"
+    frozen = b / ("frozen-archive-" + "ab" * 32)
+    rows = []
+
+    def lane(root, direction):
+        store = root / "indexes/links" / direction
+        store.mkdir(parents=True)
+        if sealed:
+            (store / "manifest.bin").write_bytes(b"AFDMCK04" + bytes(56))
+            item = dict(format="directory_index_checkpoint", path=str(store))
+        else:
+            marker = store / "wal.protection"
+            marker.write_bytes(bytes(64))
+            item = dict(
+                format="directory_manifest_artifact",
+                kind="wal_protection",
+                path=str(marker),
+                sequence=0,
+                manifest_id=0,
+            )
+        rows.append(
+            dict(
+                **item,
+                index_name="links",
+                lsm_scope="graph_" + direction,
+                envelope=str((b if root == shadow else root) / "directory.key"),
+            )
+        )
+
+    lane(a, "forward")
+    lane(a, "reverse")
+    lane(b, "forward")
+    lane(shadow, "reverse")
+    with pytest.raises(ValueError, match="paired graph"):
+        verify_graph_inventory([a, b], rows)
+    lane(b, "reverse")
+    lane(frozen, "forward")
+    lane(frozen, "reverse")
+    parents = _bind_index_owners(rows)
+    with pytest.raises(ValueError, match="missing retained"):
+        verify_graph_inventory([a, b], rows + parents[:-1])
+    verify_graph_inventory([a, b], rows + parents)
+    for i, row in enumerate(rows):
+        changed = rows + parents
+        changed.pop(i)
+        with pytest.raises(ValueError, match="missing retained"):
+            verify_graph_inventory([a, b], changed)
+        with pytest.raises(ValueError, match="unexpected graph"):
+            verify_graph_inventory([a, b], rows + [row] + parents)
+        changed = rows + parents
+        changed[i] = dict(row, owner="other")
+        with pytest.raises(ValueError, match="audited primary"):
+            verify_graph_inventory([a, b], changed)
+    rows[-1]["envelope"] = str(b / "directory.key")
+    with pytest.raises(ValueError, match="unexpected graph"):
+        verify_graph_inventory([a, b], rows + parents)
+    rows[-1]["envelope"] = str(frozen / "directory.key")
+    rows[-1]["manifest_sha256" if sealed else "sha256"] = "01" * 32
+    with pytest.raises(ValueError, match="digest"):
+        verify_graph_inventory([a, b], rows + parents)
+
+
+@pytest.mark.parametrize(
+    "member,changes",
+    [
+        ("vector-blocks/block-7-1.afvb", {"artifact_id": 8}),
+        ("vector-blocks/block-7-1.afvb", {"shard": True}),
+        ("source-vectors/block-7-1.afvb", {"kind": "exact_vector_block"}),
+        ("source-vectors/SOURCE_DIRECTORY", {"control_name": "SOURCE_CHECKPOINT"}),
+        ("source-vectors/wal-2.afvw", {"generation": 3}),
+        ("vector-blocks/CURRENT", {"kind": "source_vector"}),
+        ("indexes/terms/posting-segments/segment-9.afps", {"artifact_id": 8}),
+        ("indexes/terms/posting-segments/wal-3.afpw", {"generation": 2}),
+    ],
+)
+def test_detached_native_vector_identity(tmp_path, member, changes):
+    from recovery.index_controls import native_member, secondary_commitment
+
+    store, parent, binding = _detached_secondary(tmp_path)
+    path = store.parents[1] / member
+    if "posting-segments" not in member:
+        del binding["index_name"]
+    record = dict(binding, **native_member(path), path=str(path), ref="vector")
+
+    def replay(row):
+        return secondary_commitment(
+            tmp_path, tmp_path, [parent, row], {"vector": {"status": "verified"}}
+        )
+
+    assert replay(record)
+    with pytest.raises(ValueError, match="vector identity"):
+        replay(dict(record, **changes))
+    for displaced in (path.with_name("renamed"), store.parents[1] / "renamed"):
+        with pytest.raises(ValueError, match="vector identity|posting index owner"):
+            replay(dict(record, path=str(displaced)))
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "owner",
+        "envelope_sha256",
+        "recovery_profile",
+        "duplicate",
+        "replaced",
+        "missing",
+        "deleted",
+        "symlink",
+    ],
+)
+def test_stopped_index_requires_current_unique_envelope(tmp_path, fault):
+    from recovery.encrypted_indexes import verify_text_inventory
+
+    primary = tmp_path / "table-db"
+    segment = primary / ".repair-shadow-2-1/indexes/body/segments/1.seg"
+    segment.parent.mkdir(parents=True)
+    segment.touch()
+    key = primary / "directory.key"
+    member = dict(
+        format="directory_index_artifact",
+        kind="text_segment",
+        artifact_id=1,
+        index_name="body",
+        path=str(segment),
+        envelope=str(key),
+    )
+    (parent,) = _bind_index_owners([member])
+    copies = [member, parent]
+    verify_text_inventory([primary], iter(copies), "body")
+    if fault == "duplicate":
+        copies.append(parent.copy())
+    elif fault == "replaced":
+        key.write_bytes(b"new generation")
+    elif fault == "missing":
+        copies.pop()
+    elif fault == "deleted":
+        key.unlink()
+    elif fault == "symlink":
+        target = key.rename(tmp_path / "other")
+        key.symlink_to(target)
+    else:
+        member[fault] = "ab" * 32
+    with pytest.raises(ValueError, match="envelope|audited primary"):
+        verify_text_inventory([primary], copies, "body")
+
+
+def test_stopped_index_rechecks_pinned_envelope_after_reading_all_rows(tmp_path):
+    from recovery.encrypted_indexes import verify_text_inventory
+
+    segment = tmp_path / "indexes/body/segments/1.seg"
+    segment.parent.mkdir(parents=True)
+    segment.touch()
+    key = tmp_path / "directory.key"
+    member = dict(
+        format="directory_index_artifact",
+        kind="text_segment",
+        artifact_id=1,
+        index_name="body",
+        path=str(segment),
+        envelope=str(key),
+    )
+    (parent,) = _bind_index_owners([member])
+
+    def rows():
+        yield parent
+        key.write_bytes(b"rotated while listing")
+        yield member
+
+    with pytest.raises(ValueError, match="envelope"):
+        verify_text_inventory([tmp_path], rows(), "body")

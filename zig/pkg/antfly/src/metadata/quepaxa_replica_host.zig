@@ -15,10 +15,12 @@
 
 //! Owns the storage and peer registration of one QuePaxa metadata replica.
 const std = @import("std");
+const snapshot_files = @import("../storage/snapshot_files.zig");
 const qp = @import("quepaxa");
 const quepaxa = @import("../quepaxa/mod.zig");
 const transport = @import("../common/http/mod.zig");
 const wal = @import("../storage/wal_runtime.zig");
+const protection = @import("../storage/replica_protection.zig");
 const replica_wal = @import("../quepaxa/replica_wal.zig");
 const storage = @import("storage/mod.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
@@ -35,15 +37,18 @@ pub fn openProjection(a: std.mem.Allocator, projection: []const u8, cfg: anytype
 pub fn openProjectionMode(a: std.mem.Allocator, projection: []const u8, cfg: anytype, context: ?*anyopaque, pending: bool, read_only: bool) !storage.ApplyStore {
     var store_cfg: storage.ApplyStoreConfig = .{ .root_dir = projection, .read_only = read_only };
     if (@hasField(storage.ApplyStoreConfig, "context")) store_cfg.context = context;
-    var projection_owner: [192]u8 = undefined;
-    if (try wal.keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING")) |keyring_path| {
-        store_cfg.directory_keyring = .{
-            .owner = try replica_wal.directoryOwner(&projection_owner, .metadata, cfg),
-            .keyring_path = keyring_path,
-            .create_if_missing = pending,
-        };
-    }
+    var projection_owner: protection.OwnerBuffer = undefined;
+    try bindLocalProjection(&store_cfg, &projection_owner, cfg, pending);
     return storage.ApplyStore.init(a, store_cfg);
+}
+
+/// The voter projection and the accepting gateway derive their local
+/// workflow owner from the same certified catalog identity and keyring.
+pub fn bindLocalProjection(store_cfg: *storage.ApplyStoreConfig, projection_owner: *protection.OwnerBuffer, cfg: anytype, pending: bool) !void {
+    if (try wal.keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING")) |keyring_path| {
+        const identity: protection.MetadataProjection = .{ .quepaxa = try protection.QuePaxa.fromConfig(cfg) };
+        try identity.bindProjection(store_cfg, projection_owner, keyring_path, pending, null);
+    }
 }
 
 pub fn Host(comptime voters: usize, comptime Application: type) type {
@@ -209,6 +214,10 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
         }
 
         fn replayWal(self: *Self, journal: *wal.WAL, path: [:0]const u8, generation: ?voter_wal.Generation, key: [32]u8) !Log {
+            if (generation) |selected| {
+                const dir = try selected.openForReplay(self.genesis.io, self.genesis.dir);
+                dir.close(self.genesis.io);
+            } else try voter_wal.checkInitialWal(self.genesis.io, self.genesis.dir, self.genesis.pending);
             journal.* = try replica_wal.open(self.genesis.io, path.ptr, self.genesis.config, self.genesis.pending);
             errdefer journal.abandonAfterCrash();
             const cfg = self.genesis.config;
@@ -378,7 +387,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const dir = try generation.openDir(io, root_dir);
             defer if (!installed) dir.close(io);
             {
-                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true });
+                const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
                 defer file.close(io);
                 var owner: [128]u8 = undefined;
                 try captured.?.writeGeneration(self.a, io, file, cfg.epoch, signing_key, Log.PeerProtocol.max_handoff_snapshot_bytes, try metadata_snapshot.protection(&owner, cfg));
@@ -404,19 +413,21 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const applied = try self.voter.catalog.appliedIndex(cfg.group);
             try rewrite.log.confirmCompactedApplication(.{ .index = applied, .hash = try self.log.prefixHash(applied) });
             try candidate.sync(true);
-            publishing = true;
-            try self.publishLiveGenerationLocked(generation, dir, path, &candidate, &rewrite.log, null);
+            try self.publishLiveGenerationLocked(&publishing, generation, dir, path, &candidate, &rewrite.log, null);
             installed = true;
             return true;
         }
 
         const ProjectionInstall = struct { bytes: []const u8, prior: ?[32]u8 };
 
-        fn publishLiveGenerationLocked(self: *Self, generation: voter_wal.Generation, dir: std.Io.Dir, path: [:0]u8, candidate: *wal.WAL, replacement: *Log, projection: ?ProjectionInstall) !void {
+        fn publishLiveGenerationLocked(self: *Self, publishing: *bool, generation: voter_wal.Generation, dir: std.Io.Dir, path: [:0]u8, candidate: *wal.WAL, replacement: *Log, projection: ?ProjectionInstall) !void {
             const io = self.genesis.io;
             // Rename or projection application may already be durable when
             // an operation fails. Keep both generations and stop voting.
-            self.selectLiveGenerationLocked(generation, projection, replacement) catch |err| {
+            self.selectLiveGenerationLocked(publishing, generation, projection, replacement) catch |err| {
+                // No selector replacement or projection change was attempted.
+                // The worker can release the private stage and retry later.
+                if (!publishing.*) return err;
                 std.log.err("QuePaxa catalog WAL selection failed err={s}", .{@errorName(err)});
                 self.log.store.poisoned = true;
                 return error.CatalogWalSelectionUncertain;
@@ -433,8 +444,8 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             self.voter.peer.voter_snapshot_dir = dir;
         }
 
-        fn selectLiveGenerationLocked(self: *Self, generation: voter_wal.Generation, projection: ?ProjectionInstall, replacement: *Log) !void {
-            try generation.publish(self.genesis.io, self.genesis.dir);
+        fn selectLiveGenerationLocked(self: *Self, publishing: *bool, generation: voter_wal.Generation, projection: ?ProjectionInstall, replacement: *Log) !void {
+            try generation.publishTracked(self.genesis.io, self.genesis.dir, publishing);
             if (projection) |input| {
                 const cfg = self.log.config;
                 try self.store.installQuePaxaSnapshot(self.a, cfg.group, generation.snapshot.index, input.bytes, input.prior, generation.snapshot.hash);
@@ -494,7 +505,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const dir = try generation.openDir(io, root_dir);
             defer if (!installed) dir.close(io);
             {
-                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .read = true, .exclusive = true });
+                const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
                 defer file.close(io);
                 var transfer = donor.history.transfer;
                 if (try metadata_snapshot.requiredPrefix(cfg)) |prefix| transfer.required_snapshot_prefix = prefix;
@@ -528,8 +539,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             if (!try pinned.finishCatchUp(&self.log, &replacement)) return false;
             const applied = try self.voter.catalog.appliedIndex(cfg.group);
             const prior = if (applied == 0) null else try self.log.prefixHash(applied);
-            publishing = true;
-            try self.publishLiveGenerationLocked(generation, dir, path, &candidate, &replacement, .{ .bytes = image.snapshot.payload, .prior = prior });
+            try self.publishLiveGenerationLocked(&publishing, generation, dir, path, &candidate, &replacement, .{ .bytes = image.snapshot.payload, .prior = prior });
             installed = true;
             return true;
         }
@@ -579,7 +589,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             errdefer if (!publishing) root_dir.deleteTree(io, &generation.name()) catch {};
             const dir = try generation.openDir(io, root_dir);
             defer dir.close(io);
-            const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .read = true, .exclusive = true });
+            const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
             defer file.close(io);
             if (donor) |source| {
                 var transfer = source.history.transfer;
@@ -617,8 +627,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 defer recovered.deinit();
                 try recovered.confirmCompactedApplication(anchor);
             }
-            publishing = true;
-            try generation.publish(io, root_dir);
+            try generation.publishTracked(io, root_dir, &publishing);
             return generation;
         }
 

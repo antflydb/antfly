@@ -102,10 +102,14 @@ pub const SplitReplicationCheckpoint = struct {
 /// destination batch carries this context so all replicas create the physical
 /// DB with the same namespace before the destination range is catalog-visible.
 pub const SplitReplicationContext = struct {
+    pub const embeddings = @import("split_embeddings.zig");
     pub const Operation = enum {
         bootstrap_chunk,
         delta,
         checkpoint,
+        // A distinct tag makes old readers reject the batch rather than
+        // silently applying documents without their bound candidates.
+        bootstrap_vectors,
     };
 
     transition_id: u64,
@@ -117,6 +121,7 @@ pub const SplitReplicationContext = struct {
     /// null and are fenced by the completed destination marker.
     bootstrap_sequence: ?u64 = null,
     operation: Operation = .bootstrap_chunk,
+    vectors: []const embeddings.Row = &.{},
     /// Source split-delta sequence. Zero for bootstrap chunks.
     sequence: u64 = 0,
     /// Exact destination watermark that must precede this delta. Source
@@ -124,7 +129,68 @@ pub const SplitReplicationContext = struct {
     /// do not mutate the split range. Null preserves the legacy consecutive-
     /// sequence contract for already persisted requests.
     previous_sequence: ?u64 = null,
+
+    // Released QuePaxa split import decoders reject unknown JSON fields.
+    // Keep document-only operations byte-compatible during rolling upgrades.
+    pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
+        return std.mem.eql(u8, name, "vectors") and self.vectors.len == 0;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            if (!self.nativeJsonSkipField(name)) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
 };
+
+test "split bootstrap vectors preserve released document-only import envelopes" {
+    const a = std.testing.allocator;
+    const Released = struct {
+        transition_id: u64,
+        attempt_epoch: u64,
+        source_group_id: u64,
+        destination_group_id: u64,
+        identity_namespace: doc_identity_mod.Namespace,
+        bootstrap_sequence: ?u64,
+        operation: enum { bootstrap_chunk, delta, checkpoint },
+        sequence: u64,
+        previous_sequence: ?u64,
+    };
+    var current: SplitReplicationContext = .{
+        .transition_id = 3,
+        .attempt_epoch = 2,
+        .source_group_id = 4,
+        .destination_group_id = 5,
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .bootstrap_sequence = 0,
+    };
+    for ([_]SplitReplicationContext.Operation{ .bootstrap_chunk, .delta, .checkpoint }) |operation| {
+        current.operation = operation;
+        const encoded = try std.json.Stringify.valueAlloc(a, current, .{});
+        defer a.free(encoded);
+        const legacy = try std.json.parseFromSlice(Released, a, encoded, .{});
+        defer legacy.deinit();
+        const old_bytes = try std.json.Stringify.valueAlloc(a, legacy.value, .{});
+        defer a.free(old_bytes);
+        try std.testing.expectEqualSlices(u8, encoded, old_bytes);
+        const reopened = try std.json.parseFromSlice(SplitReplicationContext, a, old_bytes, .{});
+        defer reopened.deinit();
+        try std.testing.expectEqual(operation, reopened.value.operation);
+        try std.testing.expectEqual(@as(usize, 0), reopened.value.vectors.len);
+    }
+    current.operation = .bootstrap_vectors;
+    current.vectors = &.{.{ .key = "key", .source = @splat(4), .value = &.{ 0, 128, 255 } }};
+    const encoded = try std.json.Stringify.valueAlloc(a, current, .{});
+    defer a.free(encoded);
+    const reopened = try std.json.parseFromSlice(SplitReplicationContext, a, encoded, .{});
+    defer reopened.deinit();
+    try std.testing.expectEqualSlices(u8, current.vectors[0].value, reopened.value.vectors[0].value);
+}
 
 pub const SplitTransitionMutation = struct {
     pub const Kind = enum {
@@ -1025,13 +1091,34 @@ pub const EnrichmentNeighborContextConfig = struct {
     }
 };
 
+/// Invocation bindings are copied into the catalog and may outlive a parsed request.
+pub const ExecutionModelName = InlineStatusText(256);
+
 pub const EnrichmentExecutionConfig = struct {
+    ocr_reader_model: ?ExecutionModelName = null,
+    ocr_recovery_model: ?ExecutionModelName = null,
+    ocr_detector_model: ?ExecutionModelName = null,
+    invocation_model: ?ExecutionModelName = null,
+    model_generation: ?u64 = null,
     max_encoded_bytes_per_attachment: ?u64 = null,
     max_ocr_recovery_regions: ?u8 = null,
     max_output_tokens_per_item: ?u32 = null,
     batch_items: ?u32 = null,
     batch_bytes: ?u64 = null,
     max_document_pages: ?u32 = null,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        inline for (comptime std.meta.fieldNames(@This())) |field| {
+            const value = @field(self, field);
+            const binding = comptime std.mem.endsWith(u8, field, "_model") or std.mem.eql(u8, field, "model_generation");
+            if (value != null or !binding) {
+                try jw.objectField(field);
+                try jw.write(value);
+            }
+        }
+        try jw.endObject();
+    }
 };
 
 pub fn enrichmentConfigHash(cfg: EnrichmentConfig) u64 {
@@ -1787,7 +1874,7 @@ pub const LookupOptions = struct {
     /// Resolved credential filter; evaluated on the full visible document before field projection.
     credential_filter_json: []const u8 = "",
     /// Permit another active voter to serve the same ReadIndex lookup when
-    /// the preferred remote is unavailable. Local coordinator option only.
+    /// the preferred replica is unavailable. Local coordinator option only.
     /// Never set on mutation, lock or maintenance requests.
     retry_remote_read_index: bool = false,
     /// Private optimistic observation: captures version and SHA256 of the
@@ -2051,6 +2138,10 @@ pub const ScanOptions = struct {
     /// Only trusted internal transports preserve this marker.
     resume_from_key: bool = false,
 
+    pub fn excludesFromKey(self: *const ScanOptions, from: []const u8, key: []const u8) bool {
+        return (self.resume_from_key or (from.len != 0 and !self.inclusive_from)) and std.mem.eql(u8, from, key);
+    }
+
     pub fn isRelational(self: ScanOptions) bool {
         return self.relational_query != null or self.relational_query_json.len != 0;
     }
@@ -2144,6 +2235,21 @@ pub const DocumentArtifactReprocessShardResume = struct {
     group_id: ?u64 = null,
     next_key: []const u8,
     limit: u32 = 0,
+
+    /// Accept the documented response cursor verbatim as well as the
+    /// original short form. Counts describe the last page only and cannot
+    /// influence scheduling or cumulative job accounting.
+    pub fn fromCursor(cursor: DocumentArtifactReprocessShardCursor) @This() {
+        return .{ .initial_bound = cursor.initial_bound, .group_id = cursor.group_id, .next_key = cursor.next_key, .limit = cursor.limit };
+    }
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return fromCursor(try std.json.innerParse(DocumentArtifactReprocessShardCursor, alloc, source, options));
+    }
+
+    pub fn jsonParseFromValue(alloc: Allocator, value: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return fromCursor(try std.json.innerParseFromValue(DocumentArtifactReprocessShardCursor, alloc, value, options));
+    }
 };
 
 pub const ReviewReason = enum(u3) {
@@ -2185,9 +2291,180 @@ pub const QualitySummary = struct {
         return n;
     }
 };
-pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, preview_review, page_digests };
+/// Immutable selection for a single replacement. Bytes 1..33 identify
+/// outgoing evidence. The rest bind the job to the admitted recipe and
+/// all active overrides, including the deployment that selected them.
+/// A rollback can restore the same model names but never an older job.
+pub const ModelRotation = struct {
+    pub const Binding = [73]u8;
+    pub const InvocationTarget = struct {
+        digest: [32]u8,
+        generation: u64,
+        epoch: u64,
+        catalog_revision: u64 = 0,
+
+        pub fn current(self: *const InvocationTarget, installed: u64, authority: u64, observed: u64) !bool {
+            if (self.epoch != authority) return false;
+            return switch (compareGeneration(self.generation, installed, self.catalog_revision, observed)) {
+                .pending => error.ArtifactPublicationPending,
+                .current => true,
+                .superseded => false,
+            };
+        }
+    };
+
+    // Execution generations identify a deployment, but only order edits
+    // within one recipe lifetime. Delete/recreate can reset the generation
+    // without changing the ordered recipe or even its authority epoch.
+    // A lagging replica must retain a replay it might need as leader.
+    pub fn compareGeneration(required: u64, installed: u64, selected: u64, observed: u64) Deployment {
+        if (required == installed) return .current;
+        if (selected != 0) return if (observed > selected) .superseded else .pending;
+        // Local selections and legacy journals lack a catalog revision.
+        return if (installed < required) .pending else .superseded;
+    }
+
+    // Before admission, let the coordinator check supersession against
+    // metadata on the next pass. The shard may still have an older recipe.
+    pub fn admission(binding: *const Binding, producer: []const u8, policy: anytype, ordered: bool) Deployment {
+        if (ordered and binding[0] <= invocation and generation(binding) != (policy.model_generation orelse 0)) return .pending;
+        return deployment(binding, producer, policy);
+    }
+
+    pub fn withGeneration(binding: Binding, number: u64) Binding {
+        var updated = binding;
+        std.mem.writeInt(u64, updated[65..], number, .little);
+        return updated;
+    }
+
+    pub fn generation(binding: *const Binding) u64 {
+        return std.mem.readInt(u64, binding[65..], .little);
+    }
+
+    pub fn bind(recovery: bool, previous: []const u8, producer: []const u8, reader: []const u8, fallback: []const u8) Binding {
+        return bindRole(@intFromBool(recovery), previous, producer, reader, fallback, "", "");
+    }
+
+    pub const detector: u8 = 2;
+    pub const invocation: u8 = 3;
+
+    pub fn bindRole(role: u8, previous: []const u8, producer: []const u8, reader: []const u8, fallback: []const u8, detection: []const u8, direct: []const u8) Binding {
+        var result: Binding = @splat(0);
+        result[0] = role;
+        std.crypto.hash.sha2.Sha256.hash(previous, result[1..33], .{});
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(producer);
+        h.update("\x00");
+        h.update(reader);
+        h.update("\x00");
+        h.update(fallback);
+        if (detection.len != 0 or direct.len != 0) {
+            h.update("\x00");
+            h.update(detection);
+            h.update("\x00");
+            h.update(direct);
+        }
+        h.final(result[33..65]);
+        return result;
+    }
+
+    pub fn activeBinding(role: u8, producer: []const u8, policy: anytype) Binding {
+        const binding = bindRole(role, "", producer, if (policy.ocr_reader_model) |*v| v.slice() else "", if (policy.ocr_recovery_model) |*v| v.slice() else "", if (policy.ocr_detector_model) |*v| v.slice() else "", if (policy.invocation_model) |*v| v.slice() else "");
+        return withGeneration(binding, policy.model_generation orelse 0);
+    }
+
+    pub const Deployment = enum { pending, current, superseded };
+
+    pub fn deployment(binding: *const Binding, producer: []const u8, policy: anytype) Deployment {
+        return deploymentAt(binding, producer, policy, 0, 0);
+    }
+
+    pub fn deploymentAt(binding: *const Binding, producer: []const u8, policy: anytype, selected: u64, observed: u64) Deployment {
+        if (binding[0] > invocation) return .superseded;
+        const installed = policy.model_generation orelse 0;
+        const required = generation(binding);
+        const state = compareGeneration(required, installed, selected, observed);
+        if (state != .current) return state;
+        const active = activeBinding(binding[0], producer, policy);
+        return if (std.mem.eql(u8, binding[33..65], active[33..65])) .current else .superseded;
+    }
+};
+
+pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, preview_review, page_digests, previous_model };
+
+/// Recheck the job binding against the acquired physical writer. A lease
+/// can be released between a scan, an extraction and its observation.
+pub fn requireArtifactTableOwner(owner_table_id: ?u64, physical_table_id: u64) error{NotFound}!void {
+    if (owner_table_id) |owner| if (owner != physical_table_id) return error.NotFound;
+}
+
+/// Owner request for one selected document. Model replay crosses a
+/// lease boundary, so its binding and scan witness travel together.
+pub const DocumentArtifactReplayRequest = struct {
+    owner_table_id: ?u64 = null,
+    observe_extraction: ?[32]u8 = null,
+    only_incomplete: bool = false,
+    review_mask: ?u8 = null,
+    digest_only: bool = false,
+    doc_key: []const u8,
+    artifact_name: []const u8,
+    model: ?struct {
+        binding: ModelRotation.Binding,
+        target: [32]u8,
+        previous_model: bool,
+    } = null,
+
+    pub fn selective(self: *const @This()) bool {
+        return self.only_incomplete or self.review_mask != null or self.digest_only or self.model != null;
+    }
+
+    pub fn selection(self: *const @This()) !ArtifactReprocessSelection {
+        if (self.observe_extraction != null) return error.InvalidArgument;
+        if (self.only_incomplete and self.review_mask != null) return error.InvalidArgument;
+        if (self.digest_only) {
+            if (self.only_incomplete or self.review_mask != null or self.model != null) return error.InvalidArgument;
+            return .page_digests;
+        }
+        if (self.model) |*model| if (model.previous_model) {
+            if (self.only_incomplete or self.review_mask != null) return error.InvalidArgument;
+            return .previous_model;
+        };
+        if (self.review_mask != null) return .needs_review;
+        return if (self.only_incomplete) .incomplete else .all;
+    }
+
+    pub fn extractionProbe(self: *const @This(), digest: [32]u8) @This() {
+        return .{
+            .owner_table_id = self.owner_table_id,
+            .doc_key = self.doc_key,
+            .artifact_name = self.artifact_name,
+            .observe_extraction = digest,
+        };
+    }
+
+    // Older owners parse strictly. Only bound jobs and model replay
+    // require the additional fields on the owner wire.
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (comptime std.meta.fieldNames(@This())) |name| {
+            const emit = if (comptime std.mem.eql(u8, name, "owner_table_id"))
+                self.owner_table_id != null
+            else
+                self.model != null or !std.mem.eql(u8, name, "model");
+            if (emit) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
+};
 
 pub const DocumentArtifactTableReprocessRequest = struct {
+    model_binding: ?ModelRotation.Binding = null,
+    /// Private job binding. Each group must still serve this physical
+    /// table when the page or a later replay observation reaches it.
+    owner_table_id: ?u64 = null,
     /// Coordinator only. A job can persist unadmitted shards for another pass.
     defer_unassigned: bool = false,
     // Internal owner-wire flag. Both bounds carry the same nonempty ID so
@@ -2203,14 +2480,23 @@ pub const DocumentArtifactTableReprocessRequest = struct {
     /// even when empty. Keep the identifier in one place on the owner wire.
     resume_from_key: bool = false,
 
+    fn emitField(self: *const @This(), comptime name: []const u8) bool {
+        if (std.mem.eql(u8, name, "owner_table_id")) return self.owner_table_id != null;
+        if (std.mem.eql(u8, name, "model_binding")) return self.model_binding != null;
+        if (std.mem.eql(u8, name, "exact")) return self.exact;
+        if (std.mem.eql(u8, name, "resume_from_key")) return self.resume_from_key;
+        if (std.mem.eql(u8, name, "selection")) return self.selection != .all;
+        if (std.mem.eql(u8, name, "reasons")) return self.reasons.len != 0;
+        return true;
+    }
+
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
         // Preserve the legacy initial-request envelope. Only actual resumes
         // add the marker; an empty cursor remains distinct from an open bound.
         inline for (comptime std.meta.fieldNames(@This())) |name| {
             if (comptime std.mem.eql(u8, name, "defer_unassigned")) continue;
-            const emit = if (comptime std.mem.eql(u8, name, "exact")) self.exact else if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else if (comptime std.mem.eql(u8, name, "reasons")) self.reasons.len != 0 else true;
-            if (emit) {
+            if (self.emitField(name)) {
                 try writer.objectField(name);
                 try writer.write(@field(self, name));
             }
@@ -4675,6 +4961,12 @@ pub fn InlineStatusText(comptime capacity: usize) type {
             if (value.len > capacity) return error.Overflow;
             return init(value);
         }
+
+        pub fn jsonParseFromValue(_: Allocator, raw: std.json.Value, _: std.json.ParseOptions) !@This() {
+            if (raw != .string) return error.UnexpectedToken;
+            if (raw.string.len > capacity) return error.Overflow;
+            return init(raw.string);
+        }
     };
 }
 
@@ -5465,6 +5757,9 @@ pub const ArtifactRepairListResult = struct {
 };
 
 pub const ArtifactRepairRunRequest = struct {
+    /// Catalog identity captured when the coordinator created this job.
+    /// Forward it even when a remote shard has no cancellation callback.
+    owner_table_id: ?u64 = null,
     target: RepairTarget = .artifact,
     artifact_kind: ?ArtifactRepairKind = null,
     index_name: ?[]const u8 = null,
@@ -5648,6 +5943,14 @@ pub const ArtifactRepairRunOptions = struct {
     /// observe the durable replay outcome. Standalone callers leave this false
     /// and execute their repair pass synchronously.
     defer_durable_index_repair_execution: bool = false,
+
+    /// Split parents can retain physical vectors outside their new range.
+    /// Both the assigned worker and a follower with a local activation
+    /// fence must discover that debt before a durable intent exists.
+    /// Actual ownership is rechecked before publishing or retiring it.
+    pub fn tracksGeneratedRangeSurplus(self: ArtifactRepairRunOptions, pending: bool) bool {
+        return pending and !self.source_replay_only and self.activation_check != null;
+    }
 
     pub fn cancelled(self: ArtifactRepairRunOptions) bool {
         if (self.cancel_check) |check| return check.requested();
@@ -6838,13 +7141,33 @@ pub fn requiresScalarWindowRetirementProtocol(req: BatchRequest) bool {
     return requiresCatalogEffectProtocol(req, @import("artifact_inventory.zig").scalar_window_retirement_protocol);
 }
 
+pub fn requiresOrderedRepairReader(req: BatchRequest) bool {
+    if (req.artifact_publication) |command| if (command.requiresRepairReader()) return true;
+    if (req.artifact_publication_transport) |upload| if (upload.repair_reader) return true;
+    return requiresCatalogEffectProtocol(req, @import("artifact_inventory.zig").ordered_repair_protocol);
+}
+
+pub fn requiresModelRotationReader(req: BatchRequest) bool {
+    if (req.artifact_publication) |command| if (command.requiresModelReader()) return true;
+    if (req.artifact_publication_transport) |upload| if (upload.model_reader) return true;
+    return requiresCatalogEffectProtocol(req, @import("artifact_inventory.zig").model_rotation_protocol);
+}
+
 pub fn requiresCatalogEffectProtocol(req: BatchRequest, floor: u16) bool {
+    if (req.merge_page) |page| if (page.source.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
+    return installsCatalogEffectProtocol(req, floor);
+}
+
+/// Probe every applying peer when installing the catalog, including
+/// receiver accept and begin-copy. A merge page can only use the exact
+/// source already committed in its checkpoint. Keep its decoder floor
+/// for journal consumers without repeating network probes per page.
+pub fn installsCatalogEffectProtocol(req: BatchRequest, floor: u16) bool {
     if (req.artifact_catalog) |catalog| if (catalog.binding.effect_protocol >= floor) return true;
     if (req.online_source) |source| if (source == .admit) {
         if (source.admit.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
     };
     if (req.merge_checkpoint) |checkpoint| if (checkpoint.page_source) |source| if (source.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
-    if (req.merge_page) |page| if (page.source.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
     return false;
 }
 

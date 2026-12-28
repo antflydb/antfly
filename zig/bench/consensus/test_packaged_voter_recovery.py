@@ -108,13 +108,17 @@ def test_cold_document_probe_only_retries_unavailable_loopback_address(monkeypat
     errors = iter([errno.EADDRNOTAVAIL, None, errno.EADDRNOTAVAIL, errno.ECONNREFUSED])
 
     def read(uri, method, timeout):
+        assert (
+            uri
+            == "http://voter/db/v1/tables/placed/documents/first?consistency=read_index"
+        )
         assert method == "GET" and 0 < timeout <= 8
         error = next(errors)
         if error:
             raise URLError(OSError(error, "loopback"))
-        return 200, b'{"count":4}'
+        return 200, b'{"count":4}', {}
 
-    monkeypatch.setattr(hosted, "json_request", read)
+    monkeypatch.setattr(hosted, "json_response", read)
     monkeypatch.setattr(hosted.time, "sleep", lambda seconds: None)
     args = ("http://voter", "first", 4, False)
     assert hosted.assert_mixed_document(*args, cold=True) == {"loopback_unavailable": 1}
@@ -156,6 +160,60 @@ def test_rewrap_preflights_all_successors(tmp_path, monkeypatch, recipient):
     )
     with pytest.raises(ValueError, match="successor"):
         hosted.rewrap_directories("antfly", stores, {}, fresh, expected)
+
+
+def test_rotation_covers_standalone_controls_on_live_and_retired_disks(tmp_path):
+    from recovery.envelope_rotation import InvalidRotation
+    from rotation_evidence import extend_standalone_controls
+
+    keys = []
+    for voter in ("live", "retired"):
+        for store, owner in (
+            ("api-transaction-sessions", "antfly/data-sessions/v1/root"),
+            ("data-apply-store", "antfly/data-raft/apply/v1/root/root"),
+            ("raft-wal", "antfly/data-raft/wal/v1/root/1"),
+            ("group-1/table-db", "table"),
+        ):
+            home = tmp_path / voter / store
+            keys.append(
+                dict(
+                    format="directory_key",
+                    path=str(home / "directory.key"),
+                    ref=f"{voter}/{store}",
+                    recovery_profile=voter,
+                    sha256="a" * 64,
+                    owner=owner,
+                )
+            )
+            if owner == "table":
+                continue
+            (home / "wal").mkdir(parents=True)
+            (home / "wal.protection").write_bytes(bytes(64))
+            (home / "wal/index").write_bytes(bytes(68))
+            (home / "wal/replay.index").write_bytes(bytes(84))
+    copies = keys.copy()
+    extend_standalone_controls(copies)
+    controls = copies[len(keys) :]
+    assert len(controls) == 18
+    for key in keys:
+        rows = [row for row in controls if row["envelope"] == key["path"]]
+        if key["owner"] == "table":
+            assert not rows
+            continue
+        assert {row["kind"] for row in rows} == {
+            "wal_protection",
+            "wal_current",
+            "wal_replay",
+        }
+        for row in rows:
+            assert row["recovery_profile"] == key["recovery_profile"]
+            assert row["envelope_sha256"] == key["sha256"]
+            assert row["ref"].startswith(key["ref"] + "/")
+
+    (tmp_path / "retired/api-transaction-sessions/wal/index").unlink()
+    with pytest.raises(InvalidRotation, match="current index"):
+        extend_standalone_controls(keys)
+    assert len(keys) == 8
 
 
 def test_rotation_collector_agrees_on_members_and_envelopes():

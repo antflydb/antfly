@@ -21,7 +21,10 @@ See the [repository README](../../../README.md) and [C API](../../CAPI.md).
 From `zig/`, build the public CLI with `zig build antfly`, the embedding library
 with `zig build libantfly`, or both with `zig build release`.
 
-For backend development and qualification, `zig build` inside this directory
+For backend development and qualification, run
+`python3 ../../tools/run_bounded_zig_build.py -- build` inside this directory
+to enable [local cache cleanup](../../README.md#reusing-local-build-outputs).
+This runs the same standalone graph as `zig build` and
 builds `zig-out/bin/antfly-inference-dev`. It accepts direct commands such as
 `antfly-inference-dev run`; benchmark and qualification scripts use it to avoid
 building server adapters. It is a development tool and is not shipped in native

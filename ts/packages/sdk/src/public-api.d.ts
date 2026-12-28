@@ -2497,7 +2497,16 @@ export interface paths {
         delete: operations["deleteArtifactEnrichment"];
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Replace a compatible artifact model
+         * @description Change the model used for subsequent invocations of an existing
+         *     asset enrichment. The provider must match the installed
+         *     connection. Preserves credentials, endpoint, recipe, accepted pages
+         *     and reviewer decisions. A changed binding can optionally create a
+         *     bounded, queued reprocess job. Advance it with the standard job API.
+         *     Repeating an already applied change creates no new work.
+         */
+        patch: operations["replaceArtifactModel"];
         trace?: never;
     };
     "/db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs": {
@@ -8251,12 +8260,25 @@ export interface components {
             /** @description Fingerprint of the ML-DSA-87 store-root verifier to enroll or observe. */
             pq_key_id?: string;
         };
+        StoreRootEnrollmentRequestIdentity: {
+            metadata_incarnation: string;
+            /** Format: int64 */
+            node_id: number;
+            /** Format: int64 */
+            store_id: number;
+            /** @description Decimal u128 string; never pass through a floating-point JSON number. */
+            root_incarnation: string;
+            /** @description Ed25519 public key in lowercase hex. */
+            public_key: string;
+            /** @description Fingerprint of the ML-DSA-87 store-root verifier to enroll or observe. */
+            pq_key_id: string;
+        };
         StoreRootMldsa87Binding: {
             public_key: string;
             signature: string;
         };
         StoreRootEnrollmentRequest: {
-            identity: components["schemas"]["StoreRootEnrollmentIdentity"];
+            identity: components["schemas"]["StoreRootEnrollmentRequestIdentity"];
             /** @description Ed25519 proof-of-possession signature in lowercase hex. */
             signature: string;
             /** @description ML-DSA-87 proof bound to the required identity.pq_key_id fingerprint. */
@@ -9987,7 +10009,7 @@ export interface components {
              */
             accepted_sequence?: number;
             /**
-             * @description Published has a manifest receipt for the accepted request and can include extraction failures. Pending has no matching publication. Superseded no longer matches the configured producer. Unverified is a legacy intent whose target generation was reached without a publication receipt.
+             * @description Published has a manifest receipt for the accepted request and can include extraction failures. Pending has no matching publication. Superseded means the configured producer changed or a newer source revision replaced the input of a pending model replay. Unverified is a legacy intent whose target generation was reached without a publication receipt.
              * @enum {string}
              */
             status: "pending" | "published" | "superseded" | "unverified";
@@ -10655,6 +10677,36 @@ export interface components {
             /** @description Per-shard continuation cursors for distributed repairs. Durable background repair jobs should persist and resume these independently instead of collapsing progress into a single global cursor. */
             shard_cursors: components["schemas"]["DocumentArtifactReprocessShardCursor"][];
         };
+        ArtifactModelReplacement: {
+            /**
+             * @description Select an existing artifact invocation. Query-time rerankers use named configuration and have no stored work.
+             * @default reader
+             * @enum {string}
+             */
+            role?: "reader" | "recovery" | "detector" | "captioner" | "generator" | "extractor" | "classifier" | "reviewer" | "transcriber";
+            /** @description Existing provider for this role. */
+            provider: string;
+            /** @description Provider model ID. An Antfly registry model requires a revision or an inline @ pin. */
+            model: string;
+            /** @description Registry revision, omitted for a model ID that already includes its version. Hosted visual descriptions require an explicit revision. */
+            revision?: string;
+            reprocess?: components["schemas"]["ModelReprocessOptions"];
+        };
+        ModelReprocessOptions: {
+            /**
+             * @description One-time work. previous_model requires attributable evidence for the outgoing model. Unknown attribution never implies a match. needs_review requires a PDF review queue.
+             * @default none
+             * @enum {string}
+             */
+            selection?: "none" | "incomplete" | "needs_review" | "previous_model" | "all";
+            /** @description Match any of these reasons. Valid only with needs_review. */
+            reasons?: ("footer_only" | "uncovered_text_regions" | "identifier_disagreement" | "identifier_unverified" | "low_confidence" | "garbled_text" | "redaction_marker" | "table_fragment")[];
+            /**
+             * @description Maximum source records per shard per advance.
+             * @default 100
+             */
+            limit?: number;
+        };
         /** @description Request to create a durable table artifact reprocess job. */
         DocumentArtifactReprocessJobStartRequest: {
             /** @description Select pages matching any reason. Only valid for needs_review. */
@@ -10691,11 +10743,11 @@ export interface components {
             /** @description Select pages matching any reason. Only valid for needs_review. */
             reasons?: ("footer_only" | "uncovered_text_regions" | "identifier_disagreement" | "identifier_unverified" | "low_confidence" | "garbled_text" | "redaction_marker" | "table_fragment")[];
             /**
-             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes completed PDF pages without inference after verifying the original PDF digest and all stored page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+             * @description all requests a full pass over eligible records. incomplete retries missing or incomplete extractions, including failed OCR pages. For model changes it can also select missing direct assets. needs_review selects flagged pages from compatible completed PDFs. page_digests verifies the original PDF and stored page identities before publishing missing source_sha256 values without inference. previous_model is specific to model changes and selects only outputs attributed to the outgoing model for the chosen role. Jobs retain selection and cursors. Acceptance does not certify completion.
              * @default all
              * @enum {string}
              */
-            selection?: "all" | "incomplete" | "needs_review" | "page_digests";
+            selection?: "all" | "incomplete" | "needs_review" | "page_digests" | "previous_model";
             /**
              * Format: uint64
              * @description Server-assigned durable repair job identifier.
@@ -39933,6 +39985,79 @@ export interface operations {
             405: components["responses"]["MethodNotAllowed"];
             500: components["responses"]["InternalServerError"];
             503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    replaceArtifactModel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Name of the table */
+                tableName: string;
+                /** @description Stable generated artifact name. */
+                artifactName: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArtifactModelReplacement"];
+            };
+        };
+        responses: {
+            /** @description Binding active. No job created. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description Binding active and reprocessing queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentArtifactReprocessJob"];
+                };
+            };
+            /** @description Invalid model, provider, role or reprocess options. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Table or artifact not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Reprocessing unavailable on this server. */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Concurrent catalog change. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Catalog or job store unavailable. Check the binding before retrying. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     startDocumentArtifactReprocessJob: {

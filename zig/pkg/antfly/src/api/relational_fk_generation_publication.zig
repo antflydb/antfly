@@ -806,6 +806,29 @@ test "SQL relation lifetime FK receipts bind actual native position descriptor a
     parent.native_proof = try template.sign(root, parent.digest());
     try countersignNative(&parent, &pq);
     try verifyNativePq(parent, &public);
+    // Retirement admission, receipt observation and replay all decode the
+    // same checksummed owner record. Exercise both variants with the actual
+    // signed bytes and verify the proofs after recovering the record.
+    const physical = @import("../metadata/retirement/table/physical.zig");
+    const lookup: physical.Lookup = .{ .group = std.math.maxInt(u64), .table = request.child_table_id, .id = request.plan_id };
+    inline for (.{ physical.Evidence{ .source = hybrid }, physical.Evidence{ .parent = parent } }) |evidence| {
+        const stored: physical.Receipt = .{
+            .root = lookup,
+            .ordinal = 4095,
+            .step = if (evidence == .source) .source_fenced else .parent_staged,
+            .evidence = evidence,
+        };
+        var record = try physical.ReceiptRecord.init(stored);
+        try std.testing.expect(record.len > 4096 + 44);
+        const recovered = try physical.ReceiptRecord.decode(record.slice());
+        try std.testing.expectEqualDeep(stored, recovered);
+        switch (recovered.evidence) {
+            inline else => |signed| try verifyNativePq(signed, &public),
+        }
+        record.bytes[record.len - 1] ^= 1;
+        try std.testing.expectError(error.InvalidGenerationPublication, physical.ReceiptRecord.decode(record.slice()));
+    }
+
     parent.fk_generation_mldsa87 = hybrid.fk_generation_mldsa87;
     try std.testing.expectError(error.InvalidGenerationPublication, verifyNativePq(parent, &public));
     hybrid.fk_generation_mldsa87.?[0] = '!';

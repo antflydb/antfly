@@ -271,6 +271,7 @@ class OwnerLinkFault:
         self.window = window
         self.lock = threading.Lock()
         self.healed = False
+        self.data_procs_after_heal = ()
         self.hits = set()
         self.raft_cut = threading.Event()
         self.raft_seen = threading.Event()
@@ -696,8 +697,19 @@ class OwnerLinkFault:
         with self.lock:
             return set(self.hits)
 
-    def reject_before_proposal(self, index, body):
+    def reject_before_proposal(self, index, body, *, method, path):
         with self.lock:
+            # The advertised proxy outlives a stopped voter. Refuse a new
+            # routed batch before dispatch, even for opaque batch envelopes.
+            # Never use process state to classify a failed upstream send.
+            if (
+                method == "POST"
+                and path.startswith("/internal/v1/groups/")
+                and path.endswith("/batch-routed-v1")
+                and index < len(self.data_procs_after_heal)
+                and self.data_procs_after_heal[index].poll() is not None
+            ):
+                return True
             if (
                 not self.reject_first_completion
                 or self.rejected_completion is not None
@@ -728,8 +740,10 @@ class OwnerLinkFault:
                 None,
             )
 
-    def heal(self):
+    def heal(self, *, data_procs=()):
         with self.lock:
+            # Keep the live slots. Restart replaces each process in place.
+            self.data_procs_after_heal = data_procs
             self.healed = True
             self.pause_after_accept = False
 
@@ -1677,6 +1691,111 @@ class BackupReplyFault(OwnerLinkFault):
                         self.crashed.set()
 
 
+class GuardedAdoptionFault(OwnerLinkFault):
+    """Lose the first durable adoption reply, then hold only its certified finish."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.finish = None
+
+    @staticmethod
+    def kind(body):
+        if body.get("_fault_path", "").endswith("/quepaxa/online-merge-write"):
+            return (body.get("_merge_checkpoint") or {}).get("kind")
+        return None
+
+    def drop_reply(self, index, body):
+        if self.kind(body) != "merge_proof_adoption_v1":
+            return False
+        with self.lock:
+            if self.healed or self.reply_dropped.is_set():
+                return False
+            self.accepted_request = (index, body["_merge_proof_adoption"])
+            self.reply_dropped.set()
+            return True
+
+    def block(self, index, body):
+        if self.kind(body) != "page_v6":
+            return False
+        page = body["_merge_page"]
+        finish = (page.get("tail") or {}).get("finish") or {}
+        if page["phase"] != "tail" or finish.get("adoption_end") is None:
+            return False
+        with self.lock:
+            if self.healed:
+                return False
+            if self.finish is None:
+                self.finish = page
+            return True
+
+    def held_finish(self):
+        with self.lock:
+            return self.finish
+
+    def forget_finish(self):
+        with self.lock:
+            self.finish = None
+
+
+def test_guarded_adoption_refuses_only_undispatched_batches_to_stopped_owners():
+    from unittest.mock import Mock
+
+    fault = GuardedAdoptionFault("guarded_adoption")
+    path = "/internal/v1/groups/7/tables/docs/batch-routed-v1"
+
+    def refused(index, method="POST", route=path):
+        # A routed batch can be opaque to the owner control decoder.
+        return fault.reject_before_proposal(index, {}, method=method, path=route)
+
+    live = Mock(poll=Mock(return_value=None))
+    stopped = Mock(poll=Mock(return_value=-9))
+    processes = [live, live, stopped]
+    assert not refused(2)
+    fault.heal(data_procs=processes)
+    assert refused(2)
+    assert not refused(0)
+    assert not refused(2, method="GET")
+    assert not refused(2, route="/internal/v1/groups/7/quepaxa/online-merge-write")
+    assert not refused(2, route="/api/v1/tables/docs/batch-routed-v1")
+    processes[2] = live
+    assert not refused(2)
+
+
+def test_guarded_adoption_fault_is_scoped_to_certified_finish():
+    fault = GuardedAdoptionFault("guarded_adoption")
+
+    def control(kind, **fields):
+        return parse_owner_control(
+            json.dumps(
+                {
+                    "batch_json": json.dumps(
+                        {"_merge_checkpoint": {"kind": kind}, **fields}
+                    )
+                }
+            ),
+            "/internal/groups/4/tables/t/quepaxa/online-merge-write",
+        )
+
+    adoption = control(
+        "merge_proof_adoption_v1", _merge_proof_adoption={"transition_id": 11}
+    )
+    assert not fault.block(0, adoption)
+    assert fault.drop_reply(0, adoption)
+    assert not fault.drop_reply(1, adoption)
+    page = {"phase": "tail", "tail": {"finish": {}}}
+    assert not fault.block(0, control("page_v6", _merge_page=page))
+    page["tail"]["finish"]["adoption_end"] = [23] * 32
+    certified = control("page_v6", _merge_page=page)
+    assert not fault.block(0, {**certified, "_fault_path": "/batch"})
+    assert fault.block(0, certified)
+    assert fault.held_finish() == page
+    fault.forget_finish()
+    assert fault.held_finish() is None
+    assert fault.block(1, certified)
+    fault.heal()
+    assert not fault.block(1, certified)
+
+
 @pytest.fixture
 def owner_link_fault(request, monkeypatch):
     if request.param in (
@@ -1692,6 +1811,8 @@ def owner_link_fault(request, monkeypatch):
         fault_type = OcrPublicationFault
     elif request.param.startswith("cdc_"):
         fault_type = CdcUploadFault
+    elif request.param == "guarded_adoption":
+        fault_type = GuardedAdoptionFault
     elif request.param == "dag_activation_source_fences":
         fault_type = DagActivationFenceProbe
     else:
@@ -1770,7 +1891,9 @@ def owner_link_fault(request, monkeypatch):
                     return
                 if raft_blocked:
                     fault.raft_seen.set()
-                if is_owner and fault.reject_before_proposal(index, control):
+                if is_owner and fault.reject_before_proposal(
+                    index, control, method=self.command, path=self.path
+                ):
                     self.send_response(503)
                     self.send_header("X-Antfly-Raft-Batch-Outcome", "not-proposed-v1")
                     self.send_header("Content-Length", "0")
@@ -1834,6 +1957,10 @@ def owner_link_fault(request, monkeypatch):
                                     )
                                     == "1"
                                 )
+                            )
+                            and (
+                                fault.window != "guarded_adoption"
+                                or response.status_code == 204
                             )
                             and fault.drop_reply(index, control)
                         ):
@@ -1966,7 +2093,26 @@ def faulted_merge_cluster(owner_link_fault, three_by_three_backup_cluster):
 def test_backup_recovers_lost_owner_reply(
     faulted_merge_cluster, owner_link_fault, backup_format
 ):
-    cluster = faulted_merge_cluster
+    _exercise_backup_owner_reply(
+        faulted_merge_cluster, owner_link_fault, backup_format, coordinator_role=None
+    )
+
+
+@backups.both_replication_backends
+@pytest.mark.parametrize("owner_link_fault", ["backup_pin_reply"], indirect=True)
+@pytest.mark.parametrize("coordinator_role", ["metadata", "data"])
+def test_backup_checkpoint_dispatch(
+    faulted_merge_cluster, owner_link_fault, coordinator_role
+):
+    """Resolve a lost seal acknowledgement through each public listener."""
+    _exercise_backup_owner_reply(
+        faulted_merge_cluster, owner_link_fault, "native", coordinator_role
+    )
+
+
+def _exercise_backup_owner_reply(
+    cluster, owner_link_fault, backup_format, coordinator_role
+):
     table = "lost_backup_reply"
     repository = cluster.root / "lost-reply-repository"
     repository.mkdir()
@@ -2006,14 +2152,20 @@ def test_backup_recovers_lost_owner_reply(
         # A non-voting ingress guarantees that the selected pin owner
         # is remote even when all three data voters host every shard.
         ingress = None
-        if pin and cluster.backend == "quepaxa":
+        if coordinator_role == "data" or (
+            coordinator_role is None and pin and cluster.backend == "quepaxa"
+        ):
             ingress, log, owner_link_fault.coordinator = stack.enter_context(
                 cluster.additional_data_frontend()
             )
 
         def submit(body):
             for _ in range(3):
-                url = ingress or cluster.backup_url(timeout_s=30)
+                if coordinator_role == "metadata":
+                    owner = cluster.wait_for_metadata_work_owner(timeout_s=30)
+                    url = cluster.metadata_public_urls[owner]
+                else:
+                    url = ingress or cluster.backup_url(timeout_s=30)
                 if crash and not ingress:
                     owner_link_fault.coordinator = cluster.metadata_procs[
                         cluster.metadata_public_urls.index(url)
@@ -3789,24 +3941,24 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
             lambda: has_edge(cluster, session, table, target), timeout_s=45
         ), cluster.debug_logs()
 
+        # Recover the receiver's graph or the surviving DAG authority
+        # without the voter that owned it before the restart.
+        assert surviving_group is not None
+        owner = cluster.wait_for_group_work_owner(session, table, surviving_group)
+        excluded = cluster.data_node_ids[owner]
+        majority = len(cluster.data_node_ids) // 2 + 1
+        voters = tuple(
+            index
+            for index, node_id in enumerate(cluster.data_node_ids)
+            if node_id != excluded
+        )[:majority]
+        assert len(voters) == majority
+        cluster.restart_cold_majority(metadata=False, voters=voters)
+        assert wait_until(
+            lambda: has_edge(cluster, session, table, target, voters=voters),
+            timeout_s=60,
+        ), cluster.debug_logs()
         if dag:
-            # A cold majority must recover cycle state without the voter
-            # that held authority immediately before the restart.
-            assert surviving_group is not None
-            owner = cluster.wait_for_group_work_owner(session, table, surviving_group)
-            excluded = cluster.data_node_ids[owner]
-            majority = len(cluster.data_node_ids) // 2 + 1
-            voters = tuple(
-                index
-                for index, node_id in enumerate(cluster.data_node_ids)
-                if node_id != excluded
-            )[:majority]
-            assert len(voters) == majority
-            cluster.restart_cold_majority(metadata=False, voters=voters)
-            assert wait_until(
-                lambda: has_edge(cluster, session, table, target, voters=voters),
-                timeout_s=60,
-            ), cluster.debug_logs()
             response = session.post(
                 f"{cluster.data_api_urls[voters[0]]}/tables/{table}/batch",
                 json={"inserts": {target: {"neighbors": [source]}}},

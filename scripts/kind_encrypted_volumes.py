@@ -26,6 +26,7 @@ import sys
 import tempfile
 import time
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -65,6 +66,8 @@ def seal(key, path, chunks, identity):
             raise ValueError("invalid fixture size")
         write(encryptor.finalize())
         write(encryptor.tag)
+        out.flush()
+        os.fsync(out.fileno())
     return size + VOLUME_OVERHEAD, digest.hexdigest(), original.digest()
 
 
@@ -76,13 +79,14 @@ def _decrypt(source, key, identity, size, receipt):
     decryptor.authenticate_additional_data(identity)
     digest = hashlib.sha256(nonce)
     remaining = size - VOLUME_OVERHEAD
+    buffer = memoryview(bytearray(min(BLOCK, remaining)))
     while remaining:
-        chunk = source.read(min(BLOCK, remaining))
-        if not chunk:
+        count = source.readinto(buffer[:remaining])
+        if not count:
             raise RuntimeError("physical archive changed")
-        remaining -= len(chunk)
-        digest.update(chunk)
-        yield decryptor.update(chunk)
+        remaining -= count
+        digest.update(buffer[:count])
+        yield decryptor.update(buffer[:count])
     tag = source.read(17)
     if len(tag) != 16:
         raise RuntimeError("physical archive changed")
@@ -92,6 +96,24 @@ def _decrypt(source, key, identity, size, receipt):
     ):
         raise RuntimeError("physical archive changed")
     decryptor.finalize_with_tag(tag)
+
+
+def verify_capture(key, path, identity, receipt, expected_digest):
+    # Only a local digest sees provisional bytes. Exhaust the decoder to
+    # validate the receipt and GCM tag before accepting the stream. Restore
+    # requires a rewindable, fully authenticated reader and uses unseal.
+    observed = hashlib.sha256()
+    with path.open("rb") as source:
+        size = os.fstat(source.fileno()).st_size
+        if size != receipt["archive_bytes"] or not (
+            VOLUME_OVERHEAD < size <= LIMIT + VOLUME_OVERHEAD
+        ):
+            raise RuntimeError("physical archive changed")
+        for chunk in _decrypt(source, key, identity, size, receipt):
+            observed.update(chunk)
+            del chunk  # Release the plaintext before decrypting the next block.
+    if observed.digest() != expected_digest:
+        raise RuntimeError("backup verification failed")
 
 
 @contextmanager
@@ -160,7 +182,65 @@ def capture_archive(command, timeout=90):
                 process.kill()
 
 
+@dataclass(frozen=True)
+class VolumeIdentity:
+    voter: int
+    claim_uid: str
+    volume_uid: str
+    path: str
+
+
 class VolumeDrill(DataDrill):
+    def __init__(self, kubeconfig, cluster, image):
+        super().__init__(kubeconfig, cluster, image)
+        self.volume_history: dict[str, VolumeIdentity] = {}
+
+    def verify_backing_volumes(self, bindings):
+        # Kubernetes can reuse a PV name. Require both directions of the
+        # binding and preserve physical identities across source deletion.
+        expected = {name: (node, uid) for node, (uid, name) in bindings.items()}
+        rows = json.loads(
+            run(self.base + ["get", "pv", *sorted(expected), "-o", "json"])
+        )["items"]
+        observed = {}
+        for row in rows:
+            meta, spec = row["metadata"], row["spec"]
+            name = meta["name"]
+            if name not in expected or name in observed:
+                raise RuntimeError("unexpected voter volume")
+            node, uid = expected[name]
+            ref = spec.get("claimRef", {})
+            if (
+                meta.get("deletionTimestamp")
+                or row["status"]["phase"] != "Bound"
+                or spec.get("storageClassName") != "standard"
+                or ref.get("kind") != "PersistentVolumeClaim"
+                or ref.get("namespace") != self.namespace
+                or ref.get("name") != f"voter-{node}"
+                or ref.get("uid") != uid
+                or not meta.get("uid")
+            ):
+                raise RuntimeError("unexpected voter volume claim binding")
+            # The disposable kind cluster uses local-path storage. Reject
+            # reused paths even when new PV and PVC objects were allocated.
+            paths = [spec[k]["path"] for k in ("hostPath", "local") if k in spec]
+            if len(paths) != 1 or not Path(paths[0]).is_absolute():
+                raise RuntimeError("expected a local kind volume path")
+            observed[name] = VolumeIdentity(
+                node, uid, meta["uid"], os.path.normpath(paths[0])
+            )
+        if observed.keys() != expected.keys():
+            raise RuntimeError("missing voter volume")
+        for name, identity in observed.items():
+            if self.volume_history.get(name, identity) != identity:
+                raise RuntimeError("voter volume identity changed")
+        history = self.volume_history | observed
+        if len({item.volume_uid for item in history.values()}) != len(history) or len(
+            {item.path for item in history.values()}
+        ) != len(history):
+            raise RuntimeError("reused backing volume")
+        self.volume_history = history
+
     def helpers(self, *, capture):
         names = []
         for node in self.diagnostic_nodes:
@@ -228,6 +308,14 @@ class VolumeDrill(DataDrill):
                 raise RuntimeError("expected six distinct bound volumes")
         if bindings.keys() != set(self.diagnostic_nodes):
             raise RuntimeError("incomplete voter PVC inventory")
+        if any(
+            item["metadata"].get("namespace") != self.namespace
+            or item["spec"].get("storageClassName") != "standard"
+            or item["status"]["phase"] != "Bound"
+            for item in claims
+        ):
+            raise RuntimeError("expected bound standard voter claims")
+        self.verify_backing_volumes(bindings)
         return bindings
 
     def check_bindings(self, evidence, phase):
@@ -237,6 +325,22 @@ class VolumeDrill(DataDrill):
         }
         if self.bound_volumes() != expected:
             raise RuntimeError(f"{phase} volume bindings changed")
+
+    def record_backing_volumes(self, evidence):
+        # Replay needs to distinguish a new PVC and PV name from a new
+        # backing directory. Do not export host paths in the report.
+        for item in evidence:
+            for phase in ("source", "restored"):
+                identity = self.volume_history[item[phase + "_volume"]]
+                if (identity.voter, identity.claim_uid) != (
+                    item["voter"],
+                    item[phase + "_uid"],
+                ):
+                    raise RuntimeError("volume receipt differs from observed binding")
+                item[phase + "_volume_uid"] = identity.volume_uid
+                item[phase + "_path_sha256"] = hashlib.sha256(
+                    os.fsencode(identity.path)
+                ).hexdigest()
 
     def archive(self, node):
         # Limit bytes on the producer as well as when opening a retained copy.
@@ -274,9 +378,9 @@ class VolumeDrill(DataDrill):
             path = directory / str(node)
             with closing(self.archive(node)) as chunks:
                 size, digest, original = seal(key, path, chunks, identity)
-            with unseal(key, path, identity) as verified:
-                if hashlib.file_digest(verified, "sha256").digest() != original:
-                    raise RuntimeError("backup verification failed")
+            verify_capture(
+                key, path, identity, dict(archive_bytes=size, sha256=digest), original
+            )
             evidence.append(
                 dict(
                     voter=node,
@@ -357,6 +461,8 @@ class VolumeDrill(DataDrill):
                         verified,
                     )
         run(self.kube + ["delete", "pod", *copies, "--wait=true"])
+        self.check_bindings(evidence, "restored")
+        self.record_backing_volumes(evidence)
         return evidence
 
     def exercise(self):
@@ -379,6 +485,8 @@ class VolumeDrill(DataDrill):
             verified += self.verify_envelopes(node, self.stores(node))
             self.check_rows(node, local=True)
         self.check_bindings(volumes, "restored")
+        for item in volumes:
+            item["restored_auth_sha256"] = self.auth[item["voter"]]["sha256"]
         restored = self.capture_data_checkpoints()
         before = len(self.docs)
         self.write(DATA[0])
@@ -396,16 +504,18 @@ class VolumeDrill(DataDrill):
             restored_envelopes=verified,
             post_restore_placement=self.observe_placement(),
             restored_checkpoints=restored,
-            post_restore_checkpoints=self.capture_data_checkpoints(),
+            post_restore_checkpoints=self.wait_for_write(restored),
             post_restore_writes=restored_writes,
             writes=len(self.docs),
         )
+        self.check_bindings(volumes, "restored")
         return report
 
 
-def drill(kubeconfig, cluster, image, *, shards=1):
+def drill(kubeconfig, cluster, image, *, shards=1, expected_binary=None):
     """Replace all six synthetic PVCs from authenticated offline archives."""
     scenario = VolumeDrill(kubeconfig, cluster, image)
+    scenario.binary = expected_binary
     scenario.shards = shards
     return scenario.execute()
 

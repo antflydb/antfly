@@ -19,6 +19,7 @@ const c = @import("image_native_contract");
 const v = c.values;
 const A = std.mem.Allocator;
 pub const processing = @import("image_processing");
+pub const ruled_grid = processing.ruled_grid;
 pub const work_control = c.transport.work;
 pub const Format = v.Format;
 pub const DecodeLimits = v.DecodeLimits;

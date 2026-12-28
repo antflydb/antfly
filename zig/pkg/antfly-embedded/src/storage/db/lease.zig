@@ -68,12 +68,12 @@ pub const Lease = struct {
             error.NotFound => return null,
             else => return err,
         };
-        const data = try alloc.dupe(u8, raw);
-        defer alloc.free(data);
+        return decodeRecord(alloc, raw);
+    }
 
-        const parsed = try std.json.parseFromSlice(LeaseRecord, alloc, data, .{
-            .allocate = .alloc_always,
-        });
+    /// The caller owns the returned record independently of the read buffer.
+    pub fn decodeRecord(alloc: Allocator, raw: []const u8) !?LeaseRecord {
+        const parsed = try std.json.parseFromSlice(LeaseRecord, alloc, raw, .{});
         defer parsed.deinit();
         if (parsed.value.expires_at_ms == 0) return null;
         return try cloneRecord(alloc, parsed.value);

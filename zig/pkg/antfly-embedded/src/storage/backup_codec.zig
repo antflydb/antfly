@@ -561,6 +561,53 @@ pub const FileReader = struct {
     }
 };
 
+fn readPart(reader: anytype, bytes: []u8) !void {
+    if (@TypeOf(reader.*) == SliceReader) {
+        @memcpy(bytes, try reader.readExact(bytes.len));
+    } else try reader.readExact(bytes);
+}
+
+/// Read a framed prefix and a variable-length body into their final buffers.
+/// The caller keeps both private until the frame and enclosing object verify.
+/// Canonical frames need no allocation. Older compressed frames still use
+/// the regular decoder with the same output limit.
+pub fn readBlockPartsInto(reader: anytype, alloc: Allocator, kind: BlockType, prefix: []u8, out: []u8) !usize {
+    var cursor = reader.*;
+    var env: [6]u8 = undefined;
+    try readPart(&cursor, &env);
+    if (env[0] != @backingInt(kind)) return error.InvalidBackupManifest;
+    const limit = @min(reader.max_block_bytes, prefix.len +| out.len);
+    if (env[1] & block_flag_compressed != 0) {
+        const block = try reader.readBlockLimited(alloc, limit);
+        defer {
+            std.crypto.secureZero(u8, @constCast(block.payload));
+            alloc.free(block.payload);
+        }
+        if (block.block_type != kind or block.payload.len < prefix.len) return error.InvalidBackupManifest;
+        const body = block.payload[prefix.len..];
+        @memcpy(prefix, block.payload[0..prefix.len]);
+        @memcpy(out[0..body.len], body);
+        return body.len;
+    }
+    const size = std.mem.readInt(u32, env[2..6], .little);
+    if (size > max_block_payload_bytes) return error.BackupBlockTooLarge;
+    if (size > limit) return error.BackupExpansionLimitExceeded;
+    if (size < prefix.len) return error.InvalidBackupManifest;
+    const body = out[0 .. size - prefix.len];
+    try readPart(&cursor, prefix);
+    try readPart(&cursor, body);
+    var checksum: [4]u8 = undefined;
+    try readPart(&cursor, &checksum);
+    var crc = Crc32.init();
+    crc.update(&env);
+    crc.update(prefix);
+    crc.update(body);
+    if (crc.final() != std.mem.readInt(u32, &checksum, .little)) return error.BlockCrcMismatch;
+    if (@TypeOf(cursor) == FileReader) cursor.plain_payload_offset = reader.pos + env.len;
+    reader.* = cursor;
+    return body.len;
+}
+
 pub fn decompressZstd(alloc: Allocator, compressed: []const u8) ![]u8 {
     return decompressZstdLimited(alloc, compressed, max_block_payload_bytes);
 }
@@ -1780,8 +1827,22 @@ test "bounded block readers reject stored payload before allocation and accept e
     const from_file = try reader.readBlock(a);
     defer a.free(from_file.payload);
     try std.testing.expectEqualStrings("payload", from_file.payload);
+    const fingerprint = try reader.verifiedFingerprint();
 
     var prefix: [2]u8 = undefined;
+    var body: [5]u8 = undefined;
+    slice.reset();
+    try std.testing.expectError(error.BackupExpansionLimitExceeded, readBlockPartsInto(&slice, bounded.allocator(), .document_batch, &prefix, body[0..4]));
+    slice.reset();
+    try std.testing.expectEqual(@as(usize, 5), try readBlockPartsInto(&slice, bounded.allocator(), .document_batch, &prefix, &body));
+    try std.testing.expectEqualStrings("pa", &prefix);
+    try std.testing.expectEqualStrings("yload", &body);
+    reader = FileReader.init(io, file, data.items.len);
+    try std.testing.expectEqual(@as(usize, 5), try readBlockPartsInto(&reader, bounded.allocator(), .document_batch, &prefix, &body));
+    try std.testing.expectEqualStrings("pa", &prefix);
+    try std.testing.expectEqualStrings("yload", &body);
+    try reader.verifyFingerprint(fingerprint);
+
     var region: [2]u8 = undefined;
     reader = FileReader.init(io, file, data.items.len);
     try reader.readPlainBlockRegion(.document_batch, 7, &prefix, 3, &region);
@@ -1808,6 +1869,18 @@ test "bounded block readers reject stored payload before allocation and accept e
     try file.writePositionalAll(io, &env, 0);
     reader = FileReader.init(io, file, env.len);
     try std.testing.expectError(error.InvalidBackupManifest, reader.readPlainBlock(bounded.allocator(), .blob_header, 4096));
+
+    // A single raw zstd block containing "payload" exercises the bounded
+    // decompression fallback used by noncanonical compressed AFB frames.
+    data.clearRetainingCapacity();
+    try writeBlock(&data, a, .document_batch, "\x28\xb5\x2f\xfd\x20\x07\x39\x00\x00payload");
+    data.items[1] = block_flag_compressed;
+    const end = data.items.len - 4;
+    std.mem.writeInt(u32, data.items[end..][0..4], Crc32.hash(data.items[0..end]), .little);
+    slice = SliceReader.init(data.items);
+    try std.testing.expectEqual(@as(usize, 5), try readBlockPartsInto(&slice, a, .document_batch, &prefix, &body));
+    try std.testing.expectEqualStrings("pa", &prefix);
+    try std.testing.expectEqualStrings("yload", &body);
 }
 
 test "backup preflight borrowed key value reader validates complete batches without allocation" {

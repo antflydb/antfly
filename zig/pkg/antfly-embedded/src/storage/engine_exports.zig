@@ -615,10 +615,6 @@ fn repairRecoverableStartupIndexFailures(self: *DB, alloc: std.mem.Allocator, li
     return .{ .value = self.repairRecoverableStartupIndexFailures(alloc, limit, options) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn reprocessDocumentArtifactRange(self: *DB, alloc: std.mem.Allocator, artifact_name: []const u8, req: types.DocumentArtifactTableReprocessRequest) engine.Outcome(types.DocumentArtifactTableReprocessResult) {
-    return .{ .value = self.reprocessDocumentArtifactRange(alloc, artifact_name, req) catch |err| return .{ .failure = .init(@errorName(err)) } };
-}
-
 fn updateRange(self: *DB, byte_range: types.ByteRange) engine.Outcome(void) {
     return .{ .value = self.updateRange(byte_range) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -629,6 +625,10 @@ fn setSplitDeltaFinalSeq(self: *DB, seq: u64) engine.Outcome(void) {
 
 fn importContextMergeState(self: *DB, donor: *DB, byte_range: types.ByteRange) engine.Outcome(void) {
     return .{ .value = self.importContextMergeState(donor, byte_range) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn splitEmbeddingPage(self: *DB, alloc: std.mem.Allocator, request: types.SplitReplicationContext.embeddings.Capture) engine.Outcome([]const types.SplitReplicationContext.embeddings.Row) {
+    return .{ .value = self.splitEmbeddingPage(alloc, request) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn mergeArtifactsPage(self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) engine.Outcome([]types.BatchWrite) {
@@ -1203,8 +1203,8 @@ fn repairVerifiedPrimarySnapshot(alloc: std.mem.Allocator, staged: *const @impor
     return .{ .value = DB.repairVerifiedPrimarySnapshot(alloc, staged, namespace, receipt, root_generation) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn repairVerifiedPrimarySnapshotWithKeys(alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64, keys: ?@import("db/native_raft_snapshot_contract.zig").ManagedCutKeys) engine.Outcome(void) {
-    return .{ .value = DB.repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, keys) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn repairVerifiedPrimarySnapshotWithKeys(alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64, keys: ?@import("db/native_raft_snapshot_contract.zig").ManagedCutKeys, replicated_leann: bool) engine.Outcome(void) {
+    return .{ .value = DB.repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, keys, replicated_leann) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn restoreSnapshotToStagedGeneration(staged_generation: *const @import("db/generation_lifecycle.zig").StagedGeneration, alloc: std.mem.Allocator, snapshot_root: []const u8, path: []const u8, opts: db.OpenOptions) engine.Outcome(void) {
@@ -1673,8 +1673,8 @@ fn searchRequestAtCurrentIdentityGeneration(self: *DB, req: types.SearchRequest)
     return .{ .value = result };
 }
 
-fn graphHasIncomingEdgesForInternalReadBoundedAt(self: *DB, alloc: std.mem.Allocator, index_name: []const u8, keys: []const []const u8, expected: @import("db/catalog/index_manager.zig").IndexManager.CoverageIdentity, identity_read_generation: ?u64, ttl_now_ns: u64, max_scanned_rows: usize) engine.Outcome(@import("../graph/graph.zig").GraphIndex.IncomingProbeResult) {
-    return .{ .value = self.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, index_name, keys, expected, identity_read_generation, ttl_now_ns, max_scanned_rows) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn graphHasIncomingEdgesForInternalReadBoundedAt(self: *DB, alloc: std.mem.Allocator, index_name: []const u8, keys: []const []const u8, expected: @import("db/catalog/index_manager.zig").IndexManager.CoverageIdentity, identity_read_generation: ?u64, ttl_now_ns: u64, max_scanned_rows: usize, audience: ?types.RecordedContextAudience) engine.Outcome(@import("../graph/graph.zig").GraphIndex.IncomingProbeResult) {
+    return .{ .value = self.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, index_name, keys, expected, identity_read_generation, ttl_now_ns, max_scanned_rows, audience) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn authorizeOfflineVectorMigrationCandidate(self: *DB, stage: *const @import("db/generation_lifecycle.zig").StagedGeneration) engine.Outcome(void) {
@@ -2029,8 +2029,24 @@ fn recoverReplicatedRestoreFinish(self: *DB, finish: @FieldType(@import("db/rest
     return .{ .value = self.recoverReplicatedRestoreFinish(finish) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn reprocessDocumentArtifactAcceptance(self: *DB, alloc: Allocator, doc_key: []const u8, artifact_name: []const u8) engine.Outcome(types.DocumentArtifactReprocessAcceptance) {
-    return .{ .value = self.reprocessDocumentArtifactAcceptance(alloc, doc_key, artifact_name) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn submitArtifactReprocess(self: *DB, alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, deferred: ?*DB.DeferredReplays) engine.Outcome(types.DocumentArtifactReprocessAcceptance) {
+    return .{ .value = self.submitArtifactReprocess(alloc, doc_key, artifact_name, deferred) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn reprocessArtifactPage(self: *DB, alloc: Allocator, requested_name: []const u8, req: types.DocumentArtifactTableReprocessRequest, deferred: ?*DB.DeferredReplays) engine.Outcome(types.DocumentArtifactTableReprocessResult) {
+    return .{ .value = self.reprocessArtifactPage(alloc, requested_name, req, deferred) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn observeModelReplay(self: *DB, probe: @import("db/artifact_publication.zig").ReplayProbe) engine.Outcome(u64) {
+    return .{ .value = self.observeModelReplay(probe) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn submitExtractionReplay(self: *DB, alloc: Allocator, replay: *const types.DocumentArtifactReplayRequest) engine.Outcome(?[32]u8) {
+    return .{ .value = self.submitExtractionReplay(alloc, replay) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn observeExtractionReplay(self: *DB, alloc: Allocator, document: []const u8, requested: []const u8, digest: [32]u8) engine.Outcome(?u64) {
+    return .{ .value = self.observeExtractionReplay(alloc, document, requested, digest) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn reprocessDocumentArtifact(self: *DB, alloc: std.mem.Allocator, doc_key: []const u8, artifact_name: []const u8) engine.Outcome(bool) {

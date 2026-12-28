@@ -239,7 +239,23 @@ fn describeMember(a: A, attempt: Attempt, member: Member, ordinal: u16) !Permit 
 
 pub const SnapshotSigningDriver = struct {
     ptr: *anyopaque,
-    sign: *const fn (*anyopaque, A, @import("../metadata/replication_initialization_attestation.zig").Expected, local.api_operation.RequestContext) anyerror!@import("../metadata/replication_initialization_attestation.zig").Proof,
+    sign: @FieldType(Methods, "sign"),
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    const Attestation = @import("../metadata/replication_initialization_attestation.zig");
+    const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(Methods);
+    const Methods = struct {
+        sign: *const fn (*anyopaque, A, Attestation.Expected, local.api_operation.RequestContext) anyerror!Attestation.Proof,
+    };
+
+    pub fn proof(self: @This(), a: A, expected: Attestation.Expected, context: local.api_operation.RequestContext) !Attestation.Proof {
+        const issued = try Boundary.call("sign", self.boundary_dispatch, self.sign, .{ self.ptr, a, expected, context });
+        // The snapshot RPC can publish this result before catalog admission.
+        // Require complete evidence here. Only the catalog has the enrolled key.
+        const detached = @import("../metadata/hybrid_proof.zig").detached;
+        detached.requireCanonicalSignature(&issued.mldsa87) catch return error.ReplicationCutoverAuthorityLost;
+        return issued;
+    }
 };
 
 const row_planner = @import("replication_subscription_rows.zig");

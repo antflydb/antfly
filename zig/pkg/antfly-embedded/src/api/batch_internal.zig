@@ -720,6 +720,7 @@ pub const OwnedBatchRequest = struct {
     merge_receiver_base_end: ?[]u8 = null,
     merge_range_start: ?[]u8 = null,
     merge_range_end: ?[]u8 = null,
+    split_vectors: ?std.json.Parsed([]const db_types.SplitReplicationContext.embeddings.Row) = null,
     merge_artifacts: ?std.json.Parsed([]const db_types.BatchWrite) = null,
     merge_page: ?std.json.Parsed(merge_pages.Command) = null,
     merge_page_effects: ?std.json.Parsed(MergePageEffects) = null,
@@ -817,6 +818,7 @@ pub const OwnedBatchRequest = struct {
         if (self.merge_range_start) |value| alloc.free(value);
         if (self.merge_range_end) |value| alloc.free(value);
         if (self.prepared_domain_rows) |*value| value.deinit();
+        if (self.split_vectors) |*value| value.deinit();
         if (self.merge_artifacts) |*value| value.deinit();
         if (self.merge_page) |*value| value.deinit();
         if (self.merge_source_catalogs) |*value| value.deinit();
@@ -1134,7 +1136,7 @@ fn parseBatchValue(alloc: std.mem.Allocator, input_value: std.json.Value, allow_
     try parseBatchRowsAndControls(alloc, root, allow_internal, versioned, domain_envelope, prepared_envelope, &out);
     try parseTriggerPreparation(alloc, root, trigger_envelope, &out);
     try parseBatchTransitions(alloc, root, allow_internal, local_owner, document_versions_envelope or prepared_envelope, &out);
-    try finishBatchRequest(root, allow_internal, local_owner, versioned, &out);
+    try finishBatchRequest(alloc, root, allow_internal, local_owner, versioned, &out);
     if (allow_internal and !prepared_envelope and requiresDocumentVersionsEnvelope(out.req) != document_versions_envelope) return error.InvalidBatchRequest;
     if (prepared_envelope != (out.req.prepared_enrichments_json != null or out.req.commit_requires == .direct_enrichments)) return error.InvalidBatchRequest;
     return out;
@@ -1752,8 +1754,14 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
             try parseInternalU64(bootstrap_value)
         else
             null;
+        if (object.get("vectors")) |rows| {
+            if (rows != .array or rows.array.items.len == 0 or rows.array.items.len > db_types.SplitReplicationContext.embeddings.max_vectors)
+                return error.InvalidBatchRequest;
+            out.split_vectors = try std.json.parseFromValue([]const db_types.SplitReplicationContext.embeddings.Row, alloc, rows, .{ .allocate = .alloc_always });
+        }
         const operation = std.meta.stringToEnum(db_types.SplitReplicationContext.Operation, operation_value.string) orelse
             return error.InvalidBatchRequest;
+        if ((operation == .bootstrap_vectors) != (out.split_vectors != null)) return error.InvalidBatchRequest;
         if (transition_id == 0 or attempt_epoch == 0 or source_group_id == 0 or destination_group_id == 0 or table_id == 0 or shard_id == 0 or range_id == 0) return error.InvalidBatchRequest;
         if (previous_sequence) |previous| {
             if (operation != .delta or sequence == 0 or previous >= sequence)
@@ -1773,6 +1781,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
             .sequence = sequence,
             .previous_sequence = previous_sequence,
             .bootstrap_sequence = bootstrap_sequence,
+            .vectors = if (out.split_vectors) |rows| rows.value else &.{},
         };
     };
 
@@ -2376,7 +2385,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
     };
 }
 
-noinline fn finishBatchRequest(root: std.json.ObjectMap, allow_internal: bool, local_owner: bool, versioned: bool, out: *OwnedBatchRequest) !void {
+noinline fn finishBatchRequest(alloc: std.mem.Allocator, root: std.json.ObjectMap, allow_internal: bool, local_owner: bool, versioned: bool, out: *OwnedBatchRequest) !void {
     const atomic_owner = local_owner and out.req.transaction == null and out.req.reject_graph_transform_projections;
     if ((out.req.split_transition != null or out.req.merge_source_transition != null) and
         (out.writes.len != 0 or out.deletes.len != 0 or out.transforms.len != 0 or
@@ -2482,6 +2491,10 @@ noinline fn finishBatchRequest(root: std.json.ObjectMap, allow_internal: bool, l
     out.req.predicates = out.predicates;
     out.req.merge_page = if (out.merge_page) |value| value.value else null;
     out.req.merge_artifacts = if (out.merge_artifacts) |value| value.value else &.{};
+    if (out.req.split_replication) |replication| {
+        if (replication.operation == .bootstrap_vectors)
+            try db_types.SplitReplicationContext.embeddings.validate(alloc, out.req.writes, replication.vectors);
+    }
     if (atomic_owner) try out.req.requireAtomicIntentShape();
     try validateRowPolicyPublicationRequest(out.req);
     try @import("../storage/range_protection.zig").validateRequest(out.req);
@@ -3235,6 +3248,11 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
             std.json.fmt(@tagName(replication.operation), .{}),
             replication.sequence,
         });
+        if ((replication.operation == .bootstrap_vectors) != (replication.vectors.len != 0)) return error.InvalidBatchRequest;
+        if (replication.vectors.len != 0) {
+            try db_types.SplitReplicationContext.embeddings.validate(alloc, req.writes, replication.vectors);
+            try writer.print(",\"vectors\":{f}", .{std.json.fmt(replication.vectors, .{})});
+        }
         if (replication.bootstrap_sequence) |sequence| {
             try writer.print(",\"bootstrap_sequence\":\"{d}\"", .{sequence});
         }
@@ -4361,6 +4379,38 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 41), replication.source_group_id);
             try std.testing.expectEqual(@as(u64, 42), replication.destination_group_id);
             try std.testing.expectEqual(@as(u64, 4100), replication.identity_namespace.range_id);
+        }
+
+        test "internal split bootstrap vectors require a private typed operation" {
+            const a = std.testing.allocator;
+            const split = db_types.SplitReplicationContext.embeddings;
+            const key = try @import("../storage/internal_keys.zig").embeddingArtifactKeyForDocumentAlloc(a, "doc", "m");
+            defer a.free(key);
+            const value = try @import("../storage/db/enrichment/artifact_codec.zig").encodeProducedDenseEmbeddingAlloc(a, 9, true, &.{ 2, 1 });
+            defer a.free(value);
+            var request: db_types.BatchRequest = .{
+                .writes = &.{.{ .key = "doc", .value = "{}" }},
+                .split_replication = .{
+                    .transition_id = 40,
+                    .attempt_epoch = 1,
+                    .source_group_id = 41,
+                    .destination_group_id = 42,
+                    .identity_namespace = .{ .table_id = 7, .shard_id = 41, .range_id = 4100 },
+                    .bootstrap_sequence = 5,
+                    .operation = .bootstrap_vectors,
+                    .vectors = &.{.{ .key = key, .source = split.Source.init("doc", "{}").digest, .value = value }},
+                },
+            };
+            const encoded = try encodeBatchRequest(a, request);
+            defer a.free(encoded);
+            try std.testing.expectError(error.InvalidBatchRequest, parseBatchRequest(a, encoded));
+            var decoded = try parseInternalBatchRequest(a, encoded);
+            defer decoded.deinit(a);
+            const vector = decoded.req.split_replication.?.vectors[0];
+            try std.testing.expectEqualSlices(u8, key, vector.key);
+            try std.testing.expectEqualSlices(u8, value, vector.value);
+            request.split_replication.?.operation = .bootstrap_chunk;
+            try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
         }
 
         test "internal batch split identity round trips the full u64 id space" {

@@ -1277,7 +1277,7 @@ fn parseTarget(a: Allocator, source: *Source, object: std.json.ObjectMap, opts: 
             } else if (std.mem.eql(u8, key, "order_by")) {
                 source.order_by = try parseOrderBy(a, field);
             } else return error.InvalidContextSourcesConfig,
-            .search => try parseSearchField(a, &source.search, key, field),
+            .search => try parseSearchField(a, &source.search, key, field, allow_identity),
         }
     }
     if (tree != .null) source.tree = try stringifyAlloc(a, tree);
@@ -1372,12 +1372,15 @@ fn parseGraphField(a: Allocator, g: *GraphSpec, key: []const u8, field: std.json
     } else return error.InvalidContextSourcesConfig;
 }
 
-fn parseSearchField(a: Allocator, s: *SearchSpec, key: []const u8, field: std.json.Value) Error!void {
+fn parseSearchField(a: Allocator, s: *SearchSpec, key: []const u8, field: std.json.Value, stored: bool) Error!void {
     if (std.mem.eql(u8, key, "text")) {
         s.text = try parseOperand(a, field, true);
         if (s.text.literal.len != 0 and s.text.literal[0] != '"') return error.InvalidContextSourcesConfig;
     } else if (std.mem.eql(u8, key, "text_field")) {
-        if (field != .string or !validFieldPath(field.string)) return error.InvalidContextSourcesConfig;
+        // Canonical declarations materialize the omitted text selector.
+        // Keep the sentinel out of projection paths and public field names.
+        if (field != .string or (!validFieldPath(field.string) and
+            !(stored and std.mem.eql(u8, field.string, "_all")))) return error.InvalidContextSourcesConfig;
         s.text_field = try a.dupe(u8, field.string);
     } else if (std.mem.eql(u8, key, "vector")) {
         const operand = try parseOperand(a, field, false);

@@ -3960,9 +3960,13 @@ pub const TableRuntimeSnapshotCache = struct {
         observed_revision: u64,
     ) void {
         _ = self;
+        // A refresh token orders the attempt, not the cached facts it may
+        // carry. Preserve an accepted proof for its exact target, but only
+        // a new owner observation may discharge a subsequent fence.
+        const sampled = !runtimeStatusSourceIsNonAuthoritativeRefresh(status.metadata.source);
         if (state.required_target_observation_revisions.getPtr(group_id)) |required| {
             const includes_target = status.metadata.target_observation_revision >= required.source_target_sequence;
-            if (status.metadata.target_observation_complete and includes_target and
+            if (sampled and status.metadata.target_observation_complete and includes_target and
                 observed_revision >= required.event_revision)
             {
                 required.observed = true;
@@ -3986,7 +3990,7 @@ pub const TableRuntimeSnapshotCache = struct {
             const index_required = authority.convergence_requirements.getPtr(group_id) orelse continue;
             const coverage_sequence = item.runtime_coverage_source_sequence orelse item.replay_target_sequence;
             const includes_target = coverage_sequence >= index_required.source_target_sequence;
-            if (observed_revision >= index_required.event_revision and includes_target) {
+            if (sampled and observed_revision >= index_required.event_revision and includes_target) {
                 index_required.observed = true;
                 index_required.observed_source_target_sequence = @max(index_required.observed_source_target_sequence, coverage_sequence);
             }
@@ -12313,6 +12317,63 @@ fn consumerTests() type {
                 var pending = (try cache.snapshotGroupStatus(alloc, "docs", 7)).?;
                 defer pending.deinit(alloc);
                 try std.testing.expect(!pending.metadata.target_observation_complete);
+            }
+        }
+
+        test "cached and synthetic refreshes cannot certify a target across a catalog fence" {
+            const alloc = std.testing.allocator;
+            const identity = TableRuntimeSnapshotCache.IndexIdentity{
+                .index_name = "generated",
+                .kind = .dense_vector,
+                .incarnation = 42,
+                .config_hash = 99,
+            };
+            var indexes = [_]db_mod.types.DBIndexStats{.{
+                .name = "generated",
+                .kind = .dense_vector,
+                .coverage_generation = 42,
+                .coverage_config_hash = 99,
+                .coverage_identity_ready = true,
+                .coverage_summary_ready = true,
+                .coverage_produced_count = 1,
+                .coverage_skipped_count = 17,
+                .runtime_coverage_source_sequence = 6,
+                .replay_target_sequence = 6,
+                .replay_applied_sequence = 6,
+                .doc_count = 1,
+            }};
+            const live = LocalTableRuntimeStatus{
+                .group_id = 7,
+                .metadata = .{ .source = .live_writer_publish, .freshness = .fresh, .target_observation_revision = 6 },
+                .stats = .{ .source_doc_count = 18, .index_count = 1, .indexes = &indexes },
+            };
+            for ([_]RuntimeStatusSource{ .cached_snapshot, .synthetic_config }) |source| {
+                var cache = TableRuntimeSnapshotCache.init(alloc);
+                defer cache.deinit();
+                _ = try publishGroupForTest(&cache, "docs", live);
+                // The refresh starts after the notification but reuses
+                // matching counters from before the catalog changed.
+                var refresh = [_]TableRuntimeSnapshot{.{
+                    .table_name = try alloc.dupe(u8, "docs"),
+                    .statuses = (try cache.snapshot(alloc, "docs")).?,
+                }};
+                refresh[0].statuses.items[0].relabel(source, .fresh, 1);
+                cache.fenceTablePublications("docs");
+                cache.markGroupTargetObservationPending("docs", 7, 6);
+                cache.markIndexTargetObservationPending("docs", 7, identity, 6);
+                try publishRefreshForTest(&cache, &refresh);
+
+                var pending = (try cache.snapshotGroupStatus(alloc, "docs", 7)).?;
+                defer pending.deinit(alloc);
+                try std.testing.expectEqual(17, pending.stats.indexes[0].coverage_skipped_count);
+                try std.testing.expect(!pending.metadata.target_observation_complete);
+                try std.testing.expect(!pending.stats.indexes[0].runtime_target_observation_complete);
+
+                _ = try publishGroupForTest(&cache, "docs", live);
+                var observed = (try cache.snapshotGroupStatus(alloc, "docs", 7)).?;
+                defer observed.deinit(alloc);
+                try std.testing.expect(observed.metadata.target_observation_complete);
+                try std.testing.expect(observed.stats.indexes[0].runtime_target_observation_complete);
             }
         }
 

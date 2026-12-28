@@ -24,23 +24,7 @@ const wal_client = @import("kernel_wal_client.zig");
 const data_apply_client = @import("data_raft_apply_client.zig");
 const metadata_apply_client = @import("metadata_raft_apply_client.zig");
 
-/// Direct compiled-owner fixtures lack MultiRaft's retained-Ready driver.
-/// Mirror its transient admission classification while preserving exactly the
-/// same committed body, term, and index; all semantic failures still escape.
-fn applyCommittedOwnerEntry(owner: *client.Owner, table: []const u8, body: []const u8, term: u64, index: u64) !client.Response {
-    const clock = @import("antfly_platform").time;
-    const deadline = clock.monotonicNs() +| 2 * std.time.ns_per_s;
-    while (true) {
-        return owner.replicatedBatchAtRaftEntryJson(table, body, term, index) catch |err| switch (err) {
-            error.RaftApplyWriterUnavailable => {
-                if (clock.monotonicNs() >= deadline) return err;
-                try std.testing.io.sleep(.fromMilliseconds(2), .awake);
-                continue;
-            },
-            else => return err,
-        };
-    }
-}
+const applyCommittedOwnerEntry = @import("committed_entry_fixture.zig").apply;
 
 test "compiled plan admission requires authority on owners without grouped sources" {
     const a = std.testing.allocator;
@@ -1832,6 +1816,7 @@ const TestWalOptions = struct {
     group_commit_max_requests: usize = 64,
     commit_backend: CommitBackend = .adaptive,
     no_sync: bool = false,
+    disable_compression: bool = false,
     read_only: bool = false,
     model_commit_backend_completions: bool = false,
 
@@ -2208,7 +2193,13 @@ test "opaque WAL preserves durable operations and exact failure identity" {
 
     const path_z = try std.testing.allocator.dupeSentinel(u8, path, 0);
     defer std.testing.allocator.free(path_z);
-    var wal = try wal_client.WAL.open(path_z.ptr, TestWalOptions{});
+    var rejected_open: abi.WalOpenResult = .{};
+    try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_wal_open(&.{
+        .path = .fromSlice(path),
+        .disable_compression = 2,
+    }, &rejected_open));
+    try std.testing.expect(rejected_open.handle == null);
+    var wal = try wal_client.WAL.open(path_z.ptr, TestWalOptions{ .disable_compression = true });
     defer wal.close();
     try wal.admitAppendBytes(5);
     try std.testing.expectError(error.WalRecordTooLarge, wal.admitAppendBytes(std.math.maxInt(usize)));
@@ -2441,6 +2432,21 @@ test "opaque storage context owns Lite system namespaces auth and table owners" 
     var auth_write = try users.beginWrite();
     try auth_write.put(.{ .name = "usermgr_users" }, "userpass:admin", "hash");
     try auth_write.commit();
+    {
+        var check = try users.beginWrite();
+        defer check.abort();
+        try std.testing.expectError(error.InvalidArgument, check.openCursor(.{ .name = "usermgr_casbin" }));
+        try std.testing.expectError(error.InvalidArgument, check.openCursor(.{ .name = null }));
+        {
+            var cursor = try check.openCursor(.{ .name = "usermgr_users" });
+            defer cursor.close();
+            const entry = (try cursor.seekAtOrAfter("userpass:")).?;
+            try std.testing.expectEqualStrings("userpass:admin", entry.key);
+            try std.testing.expectEqualStrings("hash", entry.value);
+            try std.testing.expect((try cursor.next()) == null);
+        }
+        try check.delete(.{ .name = "usermgr_users" }, "userpass:admin");
+    }
     var auth_read = try users.beginRead();
     var auth_cursor = try auth_read.openCursor(.{ .name = "usermgr_users" });
     const first = (try auth_cursor.first()).?;
@@ -2627,23 +2633,8 @@ test "opaque storage owner schedules source verification after reopen without tr
     return error.SourceVerificationDidNotRun;
 }
 
-// A committed entry is replayable at exactly this term/index. The production
-// Raft adapter normalizes a nonblocking writer lock into this retry identity;
-// maintenance can acquire that lock between any two fixture calls. Retry only
-// this admitted entry, never an ambiguous public write or a semantic rejection.
 fn applyRaftEntryEventually(owner: *client.Owner, table_name: []const u8, json: []const u8, term: u64, index: u64) !client.Response {
-    const time = @import("antfly_platform").time;
-    const deadline = time.monotonicNs() + 5 * std.time.ns_per_s;
-    while (true) {
-        return owner.replicatedBatchAtRaftEntryJson(table_name, json, term, index) catch |err| switch (err) {
-            error.RaftApplyWriterUnavailable => {
-                if (time.monotonicNs() >= deadline) return err;
-                try std.testing.io.sleep(.fromMilliseconds(2), .awake);
-                continue;
-            },
-            else => return err,
-        };
-    }
+    return @import("committed_entry_fixture.zig").applyWithin(owner, table_name, json, term, index, 5 * std.time.ns_per_s);
 }
 
 /// Status is a nonblocking observation. Only wait for temporary apply-lock
@@ -2739,6 +2730,56 @@ test "opaque storage owner preserves dense profiles and captured identity" {
             if (body.get("profile")) |value| if (value != .null) return error.UnexpectedUnprofiledMetadata;
         }
     }
+}
+
+test "opaque storage owner rejects detached artifact jobs and replay observations" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var owner = try client.Owner.open(.{
+        .path = .fromSlice(path),
+        .table_name = .fromSlice("docs"),
+        .group_id = 7001,
+        .has_identity_namespace = 1,
+        .identity_table_id = 7,
+        .identity_shard_id = 7001,
+        .identity_range_id = 7001,
+    });
+    defer owner.deinit();
+    const Case = struct {
+        fn reject(handle: *client.Owner, operation: abi.ArtifactOperation, body: anytype, expected: anyerror) !void {
+            const raw = try std.json.Stringify.valueAlloc(std.testing.allocator, body, .{});
+            defer std.testing.allocator.free(raw);
+            try std.testing.expectError(expected, handle.artifactOperationJson("docs", operation, raw, null, null, false));
+        }
+    };
+
+    try Case.reject(&owner, .repair_issues, .{ .owner_table_id = 8 }, error.NotFound);
+    // Only the original owner reaches exact-range input validation.
+    try Case.reject(&owner, .reprocess_document_range, .{ .artifact_name = "units", .request = .{ .owner_table_id = 7, .exact = true } }, error.InvalidArgument);
+    try Case.reject(&owner, .reprocess_document_range, .{ .artifact_name = "units", .request = .{ .owner_table_id = 8, .exact = true } }, error.NotFound);
+
+    // After a scan lease is released, a replacement must reject deferred
+    // work and observations for requests sent to the original writer.
+    const digest: [32]u8 = @splat(1);
+    try Case.reject(&owner, .reprocess_document, .{
+        .owner_table_id = 8,
+        .doc_key = "doc",
+        .artifact_name = "units",
+    }, error.DocIdentityNamespaceMismatch);
+    try Case.reject(&owner, .reprocess_document, .{
+        .owner_table_id = 8,
+        .doc_key = "doc",
+        .artifact_name = "units",
+        .observe_extraction = digest,
+    }, error.DocIdentityNamespaceMismatch);
+    try Case.reject(&owner, .reprocess_document_range, .{
+        .request = .{ .owner_table_id = 8 },
+        .artifact_name = "units",
+        .observe_invocation = .{ .digest = digest },
+    }, error.DocIdentityNamespaceMismatch);
 }
 
 test "opaque storage owner performs coarse batch and query on one live DB" {
@@ -4378,6 +4419,11 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
         try std.testing.expect(rejected == null);
         try std.testing.expect((try target.latestBatch(8181)) == null);
         request.range_end = .{};
+        request.replicated_leann = 1;
+        try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_snapshot_prepare(&request, &rejected));
+        try std.testing.expect(rejected == null);
+        try std.testing.expect((try target.latestBatch(8181)) == null);
+        request.replicated_leann = 0;
         bytes[bytes.len / 2] ^= 1;
         try std.testing.expect(abi.antfly_storage_snapshot_prepare(&request, &rejected) != .ok);
         try std.testing.expect(rejected == null);
@@ -4449,6 +4495,7 @@ test "opaque protected QuePaxa enrollment verifies the cut and publishes indepen
     var recipient = table;
     recipient.context = target_context.handle;
     recipient.path = .fromSlice(target_path);
+    recipient.replicated_leann = 1;
     var owner = try client.Owner.open(recipient);
     defer owner.deinit();
     var found = try owner.lookupJson("docs", "{\"key\":\"a\"}");

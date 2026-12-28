@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 from statistics import median
 
@@ -40,7 +41,7 @@ def catalog_workload(profile):
     )
 
 
-def arguments(binary, engine, profile, pairs=25):
+def arguments(binary, engine, profile, pairs=25, payload_bytes=0):
     args = [
         sys.executable,
         "-u",
@@ -62,6 +63,8 @@ def arguments(binary, engine, profile, pairs=25):
     ]
     if profile == "public_voter_crash":
         # The fault driver selects both survivors and manages its own readers.
+        if payload_bytes:
+            args += ["--crash-payload-bytes", str(payload_bytes)]
         return args + ["--mixed-voter-crash"]
     creates, workers = catalog_workload(profile)
     args += [
@@ -81,7 +84,27 @@ def arguments(binary, engine, profile, pairs=25):
     return args
 
 
-def verify(rows, engine, profile, pairs=25):
+def verify_voter_counts(resources, profile):
+    # The sampler keeps the original process handles across a crash. A
+    # replacement cannot count as a survivor or hide an unintended exit.
+    data = 2 if profile == "public_voter_crash" else 3
+    metadata = 2 if profile in METADATA_FAULTS else 3
+    for role, start, end in (
+        ("data", 3, data),
+        ("metadata", 3, metadata),
+        ("cluster", 6, data + metadata),
+    ):
+        readings = resources.get(role, {})
+        for boundary, expected in (("initial", start), ("final", end)):
+            observed = readings.get(boundary, {}).get("live_voters")
+            if observed != expected:
+                raise ValueError(
+                    f"{profile} expected {expected} live {role} voters "
+                    f"at {boundary} sample, observed {observed}"
+                )
+
+
+def verify(rows, engine, profile, pairs=25, payload_bytes=0):
     expected_operations = 16 * pairs
 
     def phase(name):
@@ -105,11 +128,20 @@ def verify(rows, engine, profile, pairs=25):
         and measured["voter_resources"]["samples"] >= 2
     ):
         raise ValueError("Missing indexed workload or voter observations")
+    verify_voter_counts(measured["voter_resources"], profile)
     if profile == "public_voter_crash":
         cold = phase("public_voter_crash_cold_verification")
         acknowledged = measured["acknowledged_write_latency"]["count"]
+        visible = measured["unacknowledged_visible"]
+        missing = measured["unacknowledged_missing"]
         if not (
-            measured["writes_per_client"] == pairs
+            measured.get("crash_payload_bytes", 0) == payload_bytes
+            and cold.get("crash_payload_bytes", 0) == payload_bytes
+            and measured["write_admission_limit_override"] == 32
+            and measured["writes_per_client"] == pairs
+            and 0 <= visible <= cold["unacknowledged_present"]
+            and 0 <= cold["unacknowledged_absent"] <= missing
+            and acknowledged + visible + missing == expected_operations
             and measured["strong_read_latency"]["count"] == expected_operations
             and measured["write_attempts_in_flight_at_crash"] > 0
             and measured["pre_crash_acknowledged"] > 0
@@ -122,7 +154,29 @@ def verify(rows, engine, profile, pairs=25):
             == expected_operations
         ):
             raise ValueError("Incomplete recovery after data voter loss")
-        return measured
+        # A dropped connection to the killed voter and a fresh request
+        # with no definite outcome on a survivor have different causes.
+        # Require the dispatch accounting to agree with the actual cut.
+        late = measured["post_crash_dispatched_unacknowledged"]
+        early = visible + missing - late
+        rejected = measured["in_flight_definite_rejections"]
+        overlap = (
+            acknowledged
+            - measured["pre_crash_acknowledged"]
+            - measured["post_crash_dispatched_and_acknowledged"]
+        )
+        if not (
+            0 <= late <= visible + missing
+            and overlap >= 0
+            and 0 <= rejected <= measured["definite_write_retries"]
+            and early + overlap + rejected
+            == measured["write_attempts_in_flight_at_crash"]
+        ):
+            raise ValueError("Inconsistent in-flight write accounting")
+        return measured | {
+            "unacknowledged_first_seen_cold": cold["unacknowledged_present"] - visible,
+            "unacknowledged_absent_cold": cold["unacknowledged_absent"],
+        }
     if profile in METADATA_FAULTS and not (
         measured["pre_crash_acknowledged_updates"] > 0
         and measured["post_crash_dispatched_and_acknowledged_updates"] > 0
@@ -222,27 +276,63 @@ def retained_storage(root):
 
 def trial_metrics(profile, measured, storage):
     """Keep mixed operations and acknowledged writes in distinct units."""
-    resources = measured["voter_resources"]["cluster"]
+    samples = measured["voter_resources"]
+    resources = samples["cluster"]
     metrics = {
         "sampled_cpu_s": resources["sampled_cpu_s"],
         "sampled_peak_rss_bytes": resources["sampled_peak_rss_bytes"],
         "retained_logical_bytes": sum(role["total_bytes"] for role in storage.values()),
     }
+    # Host busy includes clients, voters and other activity on a shared
+    # machine. Keep it distinct from the per-process CPU time deltas.
+    if "host_busy_percent" in samples:
+        metrics["host_busy_percent"] = samples["host_busy_percent"]
+    for role in ("metadata", "data"):
+        if role in samples:
+            for field in (
+                "sampled_cpu_s",
+                "sampled_peak_rss_bytes",
+                "sampled_peak_threads",
+            ):
+                if field in samples[role]:
+                    metrics[f"{role}_{field}"] = samples[role][field]
     # Thread and RSS peaks need not coincide. Use simultaneous cluster
     # samples rather than summing independent data and metadata maxima.
-    for key in ("sampled_peak_threads", "threads_at_peak_rss"):
+    for key in (
+        "sampled_peak_threads",
+        "threads_at_peak_rss",
+        "sampled_disk_read_bytes",
+        "sampled_disk_write_bytes",
+    ):
         if key in resources:
             metrics[key] = resources[key]
     if all("allocated_total_bytes" in role for role in storage.values()):
         metrics["retained_allocated_bytes"] = sum(
             role["allocated_total_bytes"] for role in storage.values()
         )
+    # A completion from a pre-fault dispatch can end a quiet period without
+    # establishing that the cluster has admitted fresh work.
+    streams = (
+        (("write", measured),)
+        if profile == "public_voter_crash"
+        else (("update", measured["updates"]), ("catalog", measured["catalog_creates"]))
+    )
+    for name, stream in streams:
+        if (gap := stream.get("longest_ack_gap_ms")) is not None:
+            metrics[f"longest_{name}_ack_gap_ms"] = gap
     if profile == "public_voter_crash":
         metrics.update(
             acknowledged_writes_per_s=measured["acknowledged_writes_per_s"],
             acknowledged_write_p99_ms=measured["acknowledged_write_latency"]["p99_ms"],
             strong_read_p99_ms=measured["strong_read_latency"]["p99_ms"],
             ms_to_first_new_write_ack=measured["ms_to_first_new_write_ack"],
+            unacknowledged_visible=measured["unacknowledged_visible"],
+            unacknowledged_missing=measured["unacknowledged_missing"],
+            post_crash_dispatched_unacknowledged=measured[
+                "post_crash_dispatched_unacknowledged"
+            ],
+            unacknowledged_first_seen_cold=measured["unacknowledged_first_seen_cold"],
+            unacknowledged_absent_cold=measured["unacknowledged_absent_cold"],
         )
     else:
         metrics.update(
@@ -272,6 +362,33 @@ def trial_medians(samples):
     return {key: median(sample[key] for sample in samples) for key in sorted(common)}
 
 
+def catalog_totals(samples):
+    """Keep infrequent admission failures visible even when the median is zero."""
+    reasons = Counter()
+    affected = []
+    counts = Counter()
+    for label, row in samples:
+        retries = row["admission_retry_reasons"]
+        if sum(retries.values()) != row["admission_retries"]:
+            raise ValueError(f"{label} has inconsistent catalog admission accounting")
+        reasons.update(retries)
+        if row["admission_retries"] or row["dispatch_retries"]:
+            affected.append(label)
+        for key in (
+            "count",
+            "unconfirmed",
+            "admission_retries",
+            "dispatch_retries",
+            "recovered_commit_receipts",
+        ):
+            counts[key] += row[key]
+    return {
+        **counts,
+        "admission_retry_reasons": dict(sorted(reasons.items())),
+        "trials_with_retries": affected,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -282,12 +399,24 @@ def main():
     parser.add_argument("--profile", choices=PROFILES, help="Run one matched profile")
     parser.add_argument("--pairs-per-client", type=int, default=25)
     parser.add_argument(
+        "--crash-payload-bytes",
+        type=int,
+        default=0,
+        help="Extra bytes per document in the public_voter_crash profile",
+    )
+    parser.add_argument(
         "--cooldown-seconds",
         type=int,
         default=0,
         help="Wait before each cluster starts to let local client ports recycle",
     )
     options = parser.parse_args()
+    if options.crash_payload_bytes < 0 or (
+        options.crash_payload_bytes and options.profile != "public_voter_crash"
+    ):
+        parser.error(
+            "--crash-payload-bytes requires --profile public_voter_crash and a nonnegative size"
+        )
     if options.cooldown_seconds < 0:
         parser.error("Expected a nonnegative cooldown")
     if options.pairs_per_client < 1:
@@ -301,6 +430,11 @@ def main():
     output.mkdir(parents=True)
     trials = []
     metrics = {profile: {"raft": [], "quepaxa": []} for profile in profiles}
+    catalogs = {
+        profile: {"raft": [], "quepaxa": []}
+        for profile in profiles
+        if profile != "public_voter_crash"
+    }
     for repeat in range(options.rounds):
         engines = ("raft", "quepaxa") if repeat % 2 == 0 else ("quepaxa", "raft")
         for profile in profiles:
@@ -312,7 +446,13 @@ def main():
                 if digest(binary) != expected:
                     raise ValueError("Server executable changed between trials")
                 log = output / f"{label}.log"
-                command = arguments(binary, engine, profile, options.pairs_per_client)
+                command = arguments(
+                    binary,
+                    engine,
+                    profile,
+                    options.pairs_per_client,
+                    options.crash_payload_bytes,
+                )
                 with (
                     tempfile.TemporaryDirectory(dir=output) as root,
                     log.open("w") as stream,
@@ -331,7 +471,17 @@ def main():
                     for line in log.read_text().splitlines()
                     if line.startswith("{")
                 ]
-                measured = verify(rows, engine, profile, options.pairs_per_client)
+                measured = verify(
+                    rows,
+                    engine,
+                    profile,
+                    options.pairs_per_client,
+                    options.crash_payload_bytes,
+                )
+                if profile in catalogs:
+                    catalogs[profile][engine].append(
+                        (label, measured["catalog_creates"])
+                    )
                 metrics[profile][engine].append(
                     trial_metrics(profile, measured, storage)
                 )
@@ -351,7 +501,18 @@ def main():
     }
     (output / "comparison.json").write_text(
         json.dumps(
-            {"binary_sha256": expected, "trial_medians": summary, "trials": trials},
+            {
+                "binary_sha256": expected,
+                "trial_medians": summary,
+                "catalog_totals": {
+                    profile: {
+                        engine: catalog_totals(samples)
+                        for engine, samples in engines.items()
+                    }
+                    for profile, engines in catalogs.items()
+                },
+                "trials": trials,
+            },
             indent=2,
         )
         + "\n"

@@ -18,7 +18,8 @@ const std = @import("std");
 // Version 2 additionally enforces managed privacy sources and read fences.
 /// v1: artifact sources; v2: privacy serving; v3: opaque index alias catalog state;
 /// v4: lifecycle-scoped alias deletion validators.
-pub const artifact_sources_protocol_version: u16 = 4;
+pub const split_vector_protocol_version: u16 = 5;
+pub const artifact_sources_protocol_version: u16 = split_vector_protocol_version;
 /// The store understands native HBC authority markers, WAL recovery, and the
 /// fail-closed placement contract used during rolling upgrades.
 pub const dense_native_storage_protocol_version: u16 = 1;
@@ -2682,6 +2683,12 @@ fn cloneOwnedOptional(alloc: std.mem.Allocator, value: ?[]const u8) !?[]const u8
 
 fn freeOwnedOptional(alloc: std.mem.Allocator, value: ?[]const u8) void {
     if (value) |bytes| alloc.free(bytes);
+}
+
+/// Planning needs SQL persistence to distinguish native relations. The
+/// schema, index payloads and storage policy stay at the catalog.
+pub fn clonePlanningTable(a: std.mem.Allocator, table: TableRecord) !TableRecord {
+    return cloneTable(a, .{ .table_id = table.table_id, .name = table.name, .sql_persistence = table.sql_persistence });
 }
 
 pub const cloneTable = @import("antfly_local_sources").metadata_local_catalog.cloneTable;

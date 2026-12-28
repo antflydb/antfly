@@ -793,7 +793,10 @@ fn savepointQuantumChecked(server: *Server, a: A, context: operation.RequestCont
         if (cut.bound_control) |known| {
             if (!std.mem.eql(u8, &known.nonce, &effect.nonce) or known.action != .control or !std.meta.eql(known.action.control, effect.action.control)) return error.LockEffectChanged;
             phase.* = .receipt;
-            const receipt = (try observe(server, a, private, part.spec.table_name, .{ .admission = part.admission, .effect = known })).receipt orelse return error.InvalidSqlBackendResponse;
+            // Older participants report only the assignment. Fall back to
+            // their exact-effect lookup without issuing another mutation.
+            const receipt = cut.receipt orelse (try observe(server, a, private, part.spec.table_name, .{ .admission = part.admission, .effect = known })).receipt orelse return error.InvalidSqlBackendResponse;
+            try receipt.requireFor(part.admission.binding.namespace, known);
             if (receipt.outcome == .completed) continue;
             if (receipt.outcome != .pending) return error.InvalidSqlBackendResponse;
         }
