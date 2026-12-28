@@ -10481,6 +10481,9 @@ const StatementStats = struct {
         close_suppressed,
         close_descriptor_reuses,
         close_prefix_reuses,
+        recovery_projection_checks,
+        recovery_projection_check_ns,
+        recovery_projection_reuses,
         close_projection_checks,
         close_projection_check_ns,
         close_projection_reuses,
@@ -12405,13 +12408,17 @@ pub const DataServer = struct {
     }
 
     fn projectStatementGroupFence(self: *DataServer, alloc: std.mem.Allocator, table: []const u8, group: u64, deadline: u64, timeline: @FieldType(antfly.metadata_api.CatalogRouteFence, "statement_timeline")) !antfly.metadata_api.CatalogRouteFence {
+        var snapshot = try self.statementRouting(alloc, table, deadline);
+        defer snapshot.deinit(alloc);
+        return statementGroupFenceFromSnapshot(&snapshot, table, group, deadline, timeline);
+    }
+
+    fn statementRouting(self: *DataServer, alloc: std.mem.Allocator, table: []const u8, deadline: u64) !antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot {
         const catalog = self.write_source.catalog;
         const now = platform_time.monotonicNs();
         if (now >= deadline) return error.Timeout;
         const until = catalog.budget(null).nowNs() +| (deadline - now);
-        var snapshot = try antfly.public_api.table_catalog.authoritativeTableRoutingSnapshot(alloc, catalog, table, until) orelse return error.TopologyChanged;
-        defer snapshot.deinit(alloc);
-        return statementGroupFenceFromSnapshot(&snapshot, table, group, deadline, timeline);
+        return try antfly.public_api.table_catalog.authoritativeTableRoutingSnapshot(alloc, catalog, table, until) orelse error.TopologyChanged;
     }
 
     fn statementGroupFenceFromSnapshot(snapshot: *const antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot, table: []const u8, group: u64, deadline: u64, timeline: @FieldType(antfly.metadata_api.CatalogRouteFence, "statement_timeline")) !antfly.metadata_api.CatalogRouteFence {
@@ -12633,7 +12640,13 @@ pub const DataServer = struct {
                 };
             };
             job.mark(.route);
-            const fence = try server.statementGroupFence(server.alloc, job.table, group, deadline);
+            var driver = TimelineRecoveryDriver{
+                .job = job,
+                .proof = proof,
+                .peers = try StatementPeers.forRecovery(server, job.table, group, deadline, .fromAtomic(&server.background_jobs_shutdown)),
+            };
+            defer driver.peers.deinit();
+            const fence = driver.peers.fence;
             const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
             if (!std.meta.eql(job.lineage, timeline.lineage)) return error.InvalidTimelineOwner;
             const owner = server.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
@@ -12644,12 +12657,6 @@ pub const DataServer = struct {
             job.mark(.binding);
             const binding = try owner.statementVerifier(group, job.table, desc, deadline).statementBinding();
             if (!std.meta.eql(binding.domain() orelse return error.InvalidTimelineOwner, job.incarnation)) return error.InvalidTimelineOwner;
-            var driver = TimelineRecoveryDriver{
-                .job = job,
-                .proof = proof,
-                .peers = .{ .server = server, .alloc = server.alloc, .table = job.table, .fence = fence, .deadline = deadline, .cancellation = .fromAtomic(&server.background_jobs_shutdown) },
-            };
-            defer driver.peers.deinit();
             const recovery = @import("statement_recovery.zig");
             if (job.decision.phase == .begun or job.decision.phase == .prepared) {
                 const limits = @import("../storage/server_transaction_recovery_contract.zig").Config{};
@@ -12963,10 +12970,7 @@ pub const DataServer = struct {
             try self.beginOperation();
             const job = self.job;
             job.mark(.destination);
-            const dest = try job.server.statementGroupFence(self.peers.alloc, job.table, group, self.peers.deadline);
-            if (dest.table_id != self.peers.fence.table_id or dest.topology_epoch != self.peers.fence.topology_epoch or
-                !std.meta.eql(dest.statement_timeline, self.peers.fence.statement_timeline) or !std.meta.eql(dest.metadata_incarnation, self.peers.fence.metadata_incarnation))
-                return error.TopologyChanged;
+            const dest = try self.peers.deliveryRoute(group);
             var arena = std.heap.ArenaAllocator.init(self.peers.alloc);
             defer arena.deinit();
             const alloc = arena.allocator();
@@ -13014,9 +13018,9 @@ pub const DataServer = struct {
         deadline: u64,
         cancellation: antfly.db.types.CancellationToken = .none,
 
-        // One immutable routing projection per decision, never shared across
-        // proposals. Each receiver still revalidates the fence before and after
-        // reading its participant. A changed topology ends this collection.
+        // One immutable routing projection per decision or recovery job.
+        // Each receiver revalidates its fence before and after reading the
+        // participant. A changed topology ends the collection.
         routing: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null,
 
         // Only the final, linearizable participant read can bind the
@@ -13047,14 +13051,48 @@ pub const DataServer = struct {
             self.routing = null;
         }
 
-        fn routeFor(self: *@This(), group: u64) !antfly.metadata_api.CatalogRouteFence {
-            if (self.routing == null) {
+        fn forRecovery(server: *DataServer, table: []const u8, group: u64, deadline: u64, cancellation: antfly.db.types.CancellationToken) !@This() {
+            try cancellation.check();
+            var routing = try server.statementRouting(server.alloc, table, deadline);
+            errdefer routing.deinit(server.alloc);
+            const fence = try statementGroupFenceFromSnapshot(&routing, table, group, deadline, null);
+            return .{
+                .server = server,
+                .alloc = server.alloc,
+                .table = table,
+                .fence = fence,
+                .deadline = deadline,
+                .cancellation = cancellation,
+                .routing = routing,
+            };
+        }
+
+        // Each recovery delivery starts with a fresh linearizable catalog
+        // check. Only the route data can be reused. Confirmation never
+        // substitutes for coordinator or participant observation.
+        fn deliveryRoute(self: *@This(), group: u64) !antfly.metadata_api.CatalogRouteFence {
+            try self.cancellation.check();
+            if (self.routing) |*prior| {
                 const catalog = self.server.write_source.catalog;
                 const remaining = self.deadline -| platform_time.monotonicNs();
                 if (remaining == 0) return error.Timeout;
-                const until = catalog.budget(null).nowNs() +| remaining;
-                self.routing = try antfly.public_api.table_catalog.authoritativeTableRoutingSnapshot(self.alloc, catalog, self.table, until) orelse return error.TopologyChanged;
+                var budget = catalog.budget(catalog.budget(null).nowNs() +| remaining);
+                budget.cancellation = self.cancellation;
+                if (try self.server.confirmStatementProjection(prior, self.table, budget, .recovery)) {
+                    self.server.statement_stats.add(.recovery_projection_reuses, 1);
+                } else {
+                    self.deinit();
+                }
             }
+            try self.cancellation.check();
+            const dest = try self.routeFor(group);
+            try self.cancellation.check();
+            if (platform_time.monotonicNs() >= self.deadline) return error.Timeout;
+            return dest;
+        }
+
+        fn routeFor(self: *@This(), group: u64) !antfly.metadata_api.CatalogRouteFence {
+            if (self.routing == null) self.routing = try self.server.statementRouting(self.alloc, self.table, self.deadline);
             const peer = try statementGroupFenceFromSnapshot(&self.routing.?, self.table, group, self.deadline, null);
             if (peer.table_id != self.fence.table_id or peer.topology_epoch != self.fence.topology_epoch or
                 peer.metadata_group_id != self.fence.metadata_group_id or !std.meta.eql(peer.metadata_incarnation, self.fence.metadata_incarnation) or
@@ -13600,7 +13638,13 @@ pub const DataServer = struct {
         }
     };
 
-    fn confirmStatementCloseProjection(self: *DataServer, prior: *const StatementCloseProjection.Cut, table: []const u8, until: u64) !bool {
+    fn confirmStatementProjection(
+        self: *DataServer,
+        prior: *const antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot,
+        table: []const u8,
+        budget: antfly.public_api.table_catalog.RoutingBudget,
+        comptime work: enum { close, recovery },
+    ) !bool {
         const remote = self.remote_metadata orelse return false;
         const catalog = self.write_source.catalog;
         const point = prior.authoritativePoint(catalog) orelse return false;
@@ -13611,9 +13655,9 @@ pub const DataServer = struct {
             !token.eql(antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(point.*))) return false;
 
         const started = self.dataRaftMonotonicNs();
-        defer self.statement_stats.add(.close_projection_check_ns, self.dataRaftMonotonicNs() -| started);
-        self.statement_stats.add(.close_projection_checks, 1);
-        const current = try remote.probeAuthoritativeRoutingToken(catalog.budget(until)) orelse return false;
+        defer self.statement_stats.add(if (work == .close) .close_projection_check_ns else .recovery_projection_check_ns, self.dataRaftMonotonicNs() -| started);
+        self.statement_stats.add(if (work == .close) .close_projection_checks else .recovery_projection_checks, 1);
+        const current = try remote.probeAuthoritativeRoutingToken(budget) orelse return false;
         return token.eql(current);
     }
 
@@ -13621,7 +13665,7 @@ pub const DataServer = struct {
         if (batch.point) |*prior| {
             if (prior.table_id == table_id) {
                 if (batch.verified) return prior;
-                if (try self.confirmStatementCloseProjection(prior, table, until)) {
+                if (try self.confirmStatementProjection(prior, table, self.write_source.catalog.budget(until), .close)) {
                     self.statement_stats.add(.close_projection_reuses, 1);
                     batch.verified = true;
                     return prior;
@@ -75716,9 +75760,33 @@ fn consumerTests() type {
             point.revision += 1;
             try point.dispatch(&server, &owner);
             try std.testing.expectEqual(2, point.downloads);
+            // Recovery owns a separate projection for one job. Each
+            // delivery must independently reconfirm the metadata identity,
+            // even on a cache hit. A changed revision must replace it.
+            var recovery_peers = try DataServer.StatementPeers.forRecovery(&server, "docs", group, platform_time.monotonicNs() +| std.time.ns_per_s, .none);
+            defer recovery_peers.deinit();
+            try std.testing.expectEqual(3, point.downloads);
+            const checks_before = point.tokens;
+            for (0..2) |_| {
+                const dest = try recovery_peers.deliveryRoute(group);
+                try std.testing.expectEqual(point.revision, dest.catalog_revision);
+            }
+            try std.testing.expectEqual(checks_before + 2, point.tokens);
+            try std.testing.expectEqual(3, point.downloads);
+            point.revision += 1;
+            try std.testing.expectEqual(point.revision, (try recovery_peers.deliveryRoute(group)).catalog_revision);
+            try std.testing.expectEqual(4, point.downloads);
             point.unsupported = true;
             try point.dispatch(&server, &owner);
-            try std.testing.expectEqual(3, point.downloads);
+            try std.testing.expectEqual(5, point.downloads);
+            _ = try recovery_peers.deliveryRoute(group);
+            try std.testing.expectEqual(6, point.downloads);
+            // Even a reconfirmed token is insufficient if the original
+            // job belongs to a different topology.
+            recovery_peers.fence.topology_epoch +%= 1;
+            try std.testing.expectError(error.TopologyChanged, recovery_peers.deliveryRoute(group));
+            recovery_peers.deadline = platform_time.monotonicNs();
+            try std.testing.expectError(error.Timeout, recovery_peers.deliveryRoute(group));
         }
 
         test "statement protocol preflight only hands off the exact durable coordinator decision" {
