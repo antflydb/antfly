@@ -116,15 +116,109 @@ pub const PressureAllocator = struct {
 /// The operation is advisory: `false` means either that this target has no
 /// supported process allocator purge or that glibc did not release pages.
 pub fn reclaimUnusedProcessMemory() bool {
-    if (comptime builtin.os.tag == .linux and builtin.link_libc and builtin.abi.isGnu()) {
+    if (comptime is_glibc) {
         return glibc.malloc_trim(0) != 0;
     }
     return false;
 }
 
-const glibc = if (builtin.os.tag == .linux and builtin.link_libc and builtin.abi.isGnu()) struct {
+const is_glibc = builtin.os.tag == .linux and builtin.link_libc and builtin.abi.isGnu();
+const glibc = if (is_glibc) struct {
+    const M_TRIM_THRESHOLD = -1;
+    const M_MMAP_THRESHOLD = -3;
+    extern "c" fn mallopt(param: c_int, value: c_int) c_int;
     extern "c" fn malloc_trim(pad: usize) c_int;
 } else struct {};
+
+/// Called once by the executable before runtime dispatch. Embedded callers
+/// own their process allocator. Pinning both thresholds keeps large transient
+/// buffers from raising the adaptive mmap cutoff for later allocations.
+pub fn configureProcessAllocator(env: *const std.process.Environ.Map) error{MalloptFailed}!void {
+    if (comptime !is_glibc) return;
+    if (!shouldTune(env)) return;
+    const threshold = 128 * 1024;
+    const mmap_ok = glibc.mallopt(glibc.M_MMAP_THRESHOLD, threshold) != 0;
+    const trim_ok = glibc.mallopt(glibc.M_TRIM_THRESHOLD, threshold) != 0;
+    if (!mmap_ok or !trim_ok) return error.MalloptFailed;
+}
+
+fn shouldTune(env: *const std.process.Environ.Map) bool {
+    if (env.get("ANTFLY_GLIBC_MALLOC_TUNING")) |value| {
+        if (!@import("env.zig").truthy(value)) return false;
+    }
+    // Either setting disables dynamic tuning. Leave the pair to the operator.
+    if (env.get("MALLOC_MMAP_THRESHOLD_") != null or env.get("MALLOC_TRIM_THRESHOLD_") != null) return false;
+    var entries = std.mem.tokenizeScalar(u8, env.get("GLIBC_TUNABLES") orelse "", ':');
+    while (entries.next()) |entry| {
+        if (std.mem.startsWith(u8, entry, "glibc.malloc.mmap_threshold=") or
+            std.mem.startsWith(u8, entry, "glibc.malloc.trim_threshold=")) return false;
+    }
+    return true;
+}
+
+test "process allocator defaults respect either operator threshold and opt-out" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expect(shouldTune(&env));
+    try env.put("ANTFLY_GLIBC_MALLOC_TUNING", "off");
+    try std.testing.expect(!shouldTune(&env));
+    try configureProcessAllocator(&env);
+    try env.put("ANTFLY_GLIBC_MALLOC_TUNING", "on");
+    try env.put("GLIBC_TUNABLES", "glibc.malloc.arena_max=2:other.glibc.malloc.trim_threshold=1");
+    try std.testing.expect(shouldTune(&env));
+    for ([_][]const u8{ "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_" }) |key| {
+        try env.put(key, "0");
+        try std.testing.expect(!shouldTune(&env));
+        try std.testing.expect(env.swapRemove(key));
+    }
+    for ([_][]const u8{ "glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1", "glibc.malloc.trim_threshold=0:glibc.malloc.arena_max=2" }) |value| {
+        try env.put("GLIBC_TUNABLES", value);
+        try std.testing.expect(!shouldTune(&env));
+    }
+}
+
+test "glibc startup policy controls direct mappings after a large free" {
+    if (comptime !is_glibc) return error.SkipZigTest;
+    // CI runs each case in a fresh process. glibc cannot restore adaptive
+    // thresholds after a successful mallopt call.
+    const mode = @import("env.zig").getenv("ANTFLY_TEST_GLIBC_MALLOPT") orelse return error.SkipZigTest;
+    const tuned = std.mem.eql(u8, mode, "1");
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    if (!tuned) try env.put("ANTFLY_GLIBC_MALLOC_TUNING", "off");
+    try configureProcessAllocator(&env);
+
+    // Only use the mapping count from the glibc 2.28 ABI. Its 32-bit byte
+    // counters can overflow, but this isolated test has few mappings.
+    const Heap = struct {
+        const Info = extern struct {
+            arena: c_int,
+            ordblks: c_int,
+            smblks: c_int,
+            hblks: c_int,
+            hblkhd: c_int,
+            usmblks: c_int,
+            fsmblks: c_int,
+            uordblks: c_int,
+            fordblks: c_int,
+            keepcost: c_int,
+        };
+        extern "c" fn mallinfo() Info;
+    };
+    const before = Heap.mallinfo().hblks;
+    const large = std.c.malloc(8 * 1024 * 1024) orelse return error.OutOfMemory;
+    std.mem.doNotOptimizeAway(large);
+    const peak = Heap.mallinfo().hblks;
+    std.c.free(large);
+    try std.testing.expectEqual(before + 1, peak);
+    try std.testing.expectEqual(before, Heap.mallinfo().hblks);
+
+    // The free above normally raises the mmap cutoff above 1 MiB.
+    const medium = std.c.malloc(1024 * 1024) orelse return error.OutOfMemory;
+    defer std.c.free(medium);
+    std.mem.doNotOptimizeAway(medium);
+    try std.testing.expectEqual(before + @as(c_int, @intFromBool(tuned)), Heap.mallinfo().hblks);
+}
 
 test "process allocator reclamation is a portable best-effort operation" {
     _ = reclaimUnusedProcessMemory();
