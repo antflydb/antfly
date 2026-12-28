@@ -106,6 +106,40 @@ class ComparisonTests(unittest.TestCase):
         self.changed = False
         self.report = None
 
+    def test_build_cleanup_keeps_each_local_cache_in_its_source_worktree(self):
+        # Simulate the wrapper. Never start a compiler from the harness tests.
+        for success in (True, False):
+            source = self.root / str(success)
+            (source / "zig").mkdir(parents=True)
+            dest = self.root / f"report-{success}"
+            dest.mkdir()
+            paths = []
+
+            def run(command, *, cwd, env, **kwargs):
+                self.assertEqual(cwd, source / "zig")
+                cache = Path(env["ZIG_LOCAL_CACHE_DIR"])
+                self.assertEqual(cache.parent.parent, cwd / ".zig-cache")
+                prefix = Path(command[command.index("--prefix") + 1])
+                self.assertEqual(prefix.parent, cache.parent)
+                paths.append(cache.parent)
+                cache.mkdir()
+                if success:
+                    (prefix / "bin").mkdir(parents=True)
+                    (prefix / "bin/antfly").write_bytes(b"server")
+                return SimpleNamespace(returncode=0 if success else 1)
+
+            with (
+                patch.object(compare.subprocess, "run", run),
+                patch.object(compare, "copy_binary", shutil.copy2),
+            ):
+                self.assertEqual(
+                    compare.build_arm(source, dest, ["wrapper"], {}), success
+                )
+            self.assertEqual(len(paths), 1)
+            self.assertFalse(paths[0].exists())
+            self.assertTrue((dest / "build.log").is_file())
+            self.assertEqual((dest / "antfly").is_file(), success)
+
     def git(self, path, *args):
         if args[0] == "status":
             return " M dirty" if self.changed and self.builds else ""

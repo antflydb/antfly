@@ -74,7 +74,11 @@ def copy_binary(source, destination):
 def build_arm(source, dest, cmd, env):
     # Keep the shared dependency store, but never install over (or pick
     # up) another arm's server, including a concurrent local development build.
-    with tempfile.TemporaryDirectory(dir=dest) as workspace:
+    cache_root = source / "zig" / ".zig-cache"
+    cache_root.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        dir=cache_root, prefix="statement-compare-"
+    ) as workspace:
         prefix = Path(workspace) / "install"
         command = [*cmd, "--prefix", str(prefix)]
         with (dest / "build.log").open("w") as log:
