@@ -315,9 +315,9 @@ pub const Model = struct {
         // long transcription's windows encoding in batched forwards and
         // decoding in one batch. `ANTFLY_PARAKEET_TDT_LANE=1` (Metal) puts
         // the decoder on a lane of its own beside the next window's encoder
-        // instead: with the F16 decode that measured slower from 60 s up
-        // (180 s 478 against 423 ms, 600 s 1,674 against 1,617; see
-        // plan-execution.md, "Parakeet's TDT decode in F16").
+        // instead: that measured slower from 60 s up (F16 decode: 180 s 478
+        // against 423 ms, 600 s 1,674 against 1,617; see plan-execution.md,
+        // "Parakeet's TDT decode in F16").
         const device_lane = backend == .metal and config.head == .tdt and platform.env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_LANE", false);
         // Host tensors of a planned forward live in one planned arena.
         const planned = planEnabled() and !profile_sections;

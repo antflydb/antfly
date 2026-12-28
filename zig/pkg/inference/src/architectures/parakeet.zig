@@ -1844,12 +1844,13 @@ pub const DeviceDecoder = struct {
     /// `ANTFLY_PARAKEET_TDT_INPUT_TABLE=0` keeps the embedding.
     input_table: bool = false,
     zeros: []f32,
-    /// The decoder weights (LSTM, output projection, joint head) and the
-    /// label table are F16 copies, read by the F16 programs, with F32 sums
-    /// and activations: half the weight traffic of each loop iteration. On
-    /// every recording measured the tokens equal the F32 weights' (see
+    /// With `ANTFLY_PARAKEET_TDT_F16=1` the decoder weights (LSTM, output
+    /// projection, joint head) and the label table are F16 copies, read by
+    /// the F16 programs with F32 sums and activations: half the weight
+    /// traffic of each loop iteration. Off by default: on one 60 min
+    /// recording of the eighteen qualified, one window lost eleven words
+    /// that the F32 weights (and the reference text) keep (see
     /// plan-execution.md, "Parakeet's TDT decode in F16").
-    /// `ANTFLY_PARAKEET_TDT_F16=0` keeps F32 weights.
     half: bool = false,
     /// Device copies of each layer's input and state weights, `[4h, in]`
     /// and `[4h, h]`, read in place by `lstmStepMasked`. With `input_table`
@@ -1910,7 +1911,7 @@ pub const DeviceDecoder = struct {
         const labels = table_host.len / h;
         const input_table = layers != 0 and env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_INPUT_TABLE", true);
         const window = @max(tdtWindow(), 1);
-        const half = env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_F16", true) and cb.vtable.transducerJointHead != null and
+        const half = env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_F16", false) and cb.vtable.transducerJointHead != null and
             transducer_step.halfShapes(h, h, capacity * window);
         if (input_table) {
             // Each label's first-layer input products, `[labels, 4h]`, a
