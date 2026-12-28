@@ -81,7 +81,7 @@ export AWS_ENDPOINT_URL="http://${endpoint}" AWS_ACCESS_KEY_ID="${access_key}" A
 export ZIG_LOCAL_CACHE_DIR="${repo_root}/zig/.zig-cache" ZIG_GLOBAL_CACHE_DIR="${repo_root}/zig/.zig-cache/global"
 cd "${repo_root}/zig"
 python3 tools/run_bounded_zig_build.py -- build lake-execution-abi-integration-test \
-  -Doptimize=debug -Dstrip=false -Dcpu=baseline -Dshared-image-operations=true -Dshared-lake-execution=true \
+  -Doptimize=debug -Dstrip=true -Dcpu=baseline -Dshared-image-operations=true -Dshared-lake-execution=true \
   -Dmetal=false -Dcuda=false -Dsystem-blas=false --summary all -j1 2>&1 | tee "${report_dir}/test.log"
 # An environment-gated skip must never be reported as cloud/transport success.
 python3 - "${report_dir}" <<'PYREPORT'
