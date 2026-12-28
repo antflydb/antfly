@@ -15931,14 +15931,6 @@ fn tryCublasLtF32Linear(
             // Preserve warmed physical capture and explicit-policy authority:
             // neither can silently select a different vendor/SIMT schedule.
             if (strictSeq2seqMatmul(self) or (self.physical_execution_storage != null and self.debug_cuda_graph_capture_active)) return err;
-            // A plan frame records this projection only when cuBLASLt already
-            // holds its plan: discovery is refused during capture, and the
-            // portable F32 linear it would fall back to is about 50 times
-            // slower (a 60 min Parakeet request: 6,992 captured 6.9 ms
-            // linears, 48.6 s, against 0.1 to 0.3 ms through cuBLASLt). The
-            // frame fails instead and its segment runs uncaptured, where the
-            // plan is found (`plan_frame.zig`).
-            if (self.plan_frame.active) return err;
             return false;
         },
         else => return err,
