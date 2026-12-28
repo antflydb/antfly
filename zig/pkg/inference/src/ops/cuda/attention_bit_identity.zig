@@ -281,20 +281,22 @@ fn fromBf16(x: u16) f32 {
 // BF16 buffers through the width-72 tiles: the F64 oracle runs the F16
 // tile's description on the BF16-rounded inputs; the output's BF16 store
 // adds at most half a BF16 unit (|out| < 1 here).
-test "attention BF16 tiles match the F64 oracle at width-72 vision shapes" {
+test "attention BF16 tiles match the F64 oracle at width-64 and width-72 vision shapes" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     if (compute.ctx.info.compute_major < 8) return error.SkipZigTest;
-    const Case = struct { batch: usize, seq: usize, heads: usize, head_major: bool, padded: usize };
+    const Case = struct { batch: usize, seq: usize, heads: usize, dim: usize, head_major: bool, padded: usize };
     const cases = [_]Case{
-        .{ .batch = 1, .seq = 2520, .heads = 16, .head_major = false, .padded = 0 },
-        .{ .batch = 2, .seq = 333, .heads = 16, .head_major = true, .padded = 11 },
+        .{ .batch = 1, .seq = 2520, .heads = 16, .dim = 72, .head_major = false, .padded = 0 },
+        .{ .batch = 2, .seq = 333, .heads = 16, .dim = 72, .head_major = true, .padded = 11 },
+        .{ .batch = 1, .seq = 3072, .heads = 16, .dim = 64, .head_major = false, .padded = 0 },
+        .{ .batch = 2, .seq = 333, .heads = 16, .dim = 64, .head_major = true, .padded = 11 },
     };
-    const dim: usize = 72;
     var failures: usize = 0;
     for (cases, 0..) |c, case_index| {
+        const dim = c.dim;
         const width = c.heads * dim;
         const count = c.batch * c.seq * width;
         const host = try a.alloc(f32, 3 * count);
@@ -336,13 +338,12 @@ test "attention BF16 tiles match the F64 oracle at width-72 vision shapes" {
         defer a.free(oracle);
         @memset(oracle, 0);
         const args: tile_attention.Args = .{ .q = q, .k = k, .v = v, .out = oracle, .tq = c.seq, .tk = c.seq, .heads = c.heads, .ld_q = width, .ld_k = width, .ld_v = width, .ld_o = width, .scale = scale, .batch = c.batch, .key_mask = if (masked) mask else null };
-        if (c.head_major)
-            try tile_attention.reference(attention_unmasked.tiles(72, .head_major), args)
-        else
-            try tile_attention.reference(attention_unmasked.tiles(72, .token_major), args);
+        inline for (attention_unmasked.tile_bf16_widths) |w| inline for (attention_unmasked.tile_layouts) |l| {
+            if (dim == w and c.head_major == (l == .head_major)) try tile_attention.reference(attention_unmasked.tiles(w, l), args);
+        };
         var worst: f32 = 0;
         for (got, oracle) |x, y| worst = @max(worst, @abs(fromBf16(x) - y));
-        std.debug.print("attention BF16 tiles case {d} ({d} rows, {s}): max |gpu - f64| = {e}\n", .{ case_index, c.seq, if (c.head_major) "head-major" else "token-major", worst });
+        std.debug.print("attention BF16 tiles case {d} (d{d}, {d} rows, {s}): max |gpu - f64| = {e}\n", .{ case_index, dim, c.seq, if (c.head_major) "head-major" else "token-major", worst });
         if (!(worst <= 6e-3)) failures += 1;
     }
     try std.testing.expectEqual(@as(usize, 0), failures);

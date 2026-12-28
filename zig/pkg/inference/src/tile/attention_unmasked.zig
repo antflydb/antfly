@@ -80,7 +80,7 @@ pub fn tilesBf16(comptime head_dim: u32, comptime layout: attention.Layout) atte
     return d;
 }
 
-pub const tile_bf16_widths = [_]u32{72};
+pub const tile_bf16_widths = [_]u32{ 64, 72 };
 
 pub const tiles_source = blk: {
     var s: []const u8 = "";
