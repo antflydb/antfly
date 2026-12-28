@@ -42791,7 +42791,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer freeOp(ctx, k_row);
         const v_row = try sliceRows2DOp(ctx, request.values, position, 1, request.out_dim);
         defer freeOp(ctx, v_row);
-        return decoderRuntimeApplyLinearQkvIntoOp(ctx, &.{
+        if (try decoderRuntimeApplyLinearQkvIntoOp(ctx, &.{
             .q_slot = slots[0],
             .k_slot = slots[1],
             .v_slot = slots[2],
@@ -42799,7 +42799,23 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .in_dim = request.in_dim,
             .q_out_dim = request.out_dim,
             .kv_out_dim = request.out_dim,
-        }, k_row, v_row);
+        }, k_row, v_row)) |q| return q;
+        // Slots the fused kernel has no form for (float16 ones): three row
+        // projections, K and V stored straight into their rows, as the
+        // dense schedule's are.
+        const q = (try decoderRuntimeApplyLinearOp(ctx, &.{ .slot = slots[0], .input = request.input, .in_dim = request.in_dim, .out_dim = request.out_dim })) orelse return null;
+        errdefer freeOp(ctx, q);
+        // A decline after Q leaves the caller to project all three again;
+        // the rows it rewrites are the same.
+        if (!try self.applyPreparedLinearInto(&.{ .slot = slots[1], .input = request.input, .in_dim = request.in_dim, .out_dim = request.out_dim }, k_row)) {
+            freeOp(ctx, q);
+            return null;
+        }
+        if (!try self.applyPreparedLinearInto(&.{ .slot = slots[2], .input = request.input, .in_dim = request.in_dim, .out_dim = request.out_dim }, v_row)) {
+            freeOp(ctx, q);
+            return null;
+        }
+        return q;
     }
 
     fn applyLinearQkvIntoDeviceRows(self: *MetalCompute, request: *const ops.DecoderRuntimeApplyLinearQkvRequest, input: MetalTensor, key: MetalTensor, value: MetalTensor) !?MetalTensor {
