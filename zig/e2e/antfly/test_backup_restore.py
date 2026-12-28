@@ -14736,6 +14736,35 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                 startup_deadline = None
 
                 def begin_if_available(db):
+                    phase = "admission"
+                    phase_start = time.monotonic_ns()
+                    try:
+                        if not try_admit(db):
+                            return False
+                        phase = "rollback"
+                        phase_start = time.monotonic_ns()
+                        _finish_transaction_once(cluster, db, "ROLLBACK")
+                        return True
+                    except psycopg.Error as exc:
+                        # Never replay the accepted statement. Report only
+                        # bounded error names, without SQL or client data.
+                        now = time.monotonic_ns()
+                        failures = [
+                            re.findall(
+                                r"\b(?:err|error|class)=([A-Za-z][A-Za-z0-9_]{0,95})\b",
+                                _read_log_tail(log),
+                            )[-8:]
+                            for log in cluster.metadata_log_paths
+                        ]
+                        exc.add_note(
+                            f"{backend} {phase} took {(now - phase_start) // 1_000_000} ms "
+                            f"after {len(denials)} denials, {len(admissions)} admissions, "
+                            f"{(now - started) // 1_000_000} ms elapsed, "
+                            f"voter errors {failures}"
+                        )
+                        raise
+
+                def try_admit(db):
                     try:
                         db.execute("BEGIN")
                     except psycopg.errors.TooManyConnections:
@@ -14755,7 +14784,6 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                             cluster.pgwire_ports.index(db.info.port),
                         )
                     )
-                    _finish_transaction_once(cluster, db, "ROLLBACK")
                     return True
 
                 def begin_on_new_connection():
@@ -14790,6 +14818,11 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                 )
             finally:
                 abandoned.close()
+            if backend == "quepaxa":
+                # Cold owner discovery can precede pgwire startup readiness.
+                # The first successful connection still has to see the
+                # occupied slot. Never retry its BEGIN on a different socket.
+                startup_deadline = time.monotonic() + 36
             assert not begin_on_new_connection(), "cold restart lost the occupied slot"
             replacement = cluster.current_issuer()
             assert replacement is not None and replacement != owner
@@ -14805,10 +14838,14 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                     interval_s=2,
                 ), cluster.debug_logs()
             else:
-                # Observe the replacement owner's quota on one connection,
-                # independently of repeated authentication and discovery.
+                # Only a definitive rejection before startup completes
+                # can restart setup. All quota probes use one accepted socket.
+                deadline = time.monotonic() + 150
+                connection = cluster.connect_after_recovery(startup_deadline=deadline)
                 assert _poll_session_probe(
-                    cluster.connect(), begin_if_available, timeout_s=150
+                    connection,
+                    begin_if_available,
+                    timeout_s=deadline - time.monotonic(),
                 ), cluster.debug_logs()
             released, issuer = admissions[0]
             initial_denials = len(denials)
@@ -14820,8 +14857,10 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                         "no repeated reconnects before admission"
                     )
                 second_start = time.monotonic_ns() - started
-                if continuity:
-                    startup_deadline = time.monotonic() + 90
+                # Both QuePaxa scenarios create a fresh client here. Give
+                # startup the same bounded share of the existing 90s window
+                # in both cases. A timeout or failed BEGIN is never replayed.
+                startup_deadline = time.monotonic() + 90
                 assert wait_until(
                     begin_on_new_connection, timeout_s=90, interval_s=2
                 ), "released slot unavailable to a new client"
