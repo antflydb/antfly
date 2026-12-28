@@ -637,3 +637,74 @@ test "key-tile CPU lowering matches the F64 oracle with grouped heads and shifte
     try attention.reference(shifted, ref2);
     for (got2, want2) |x, y| try std.testing.expectApproxEqAbs(y, x, 2e-5);
 }
+
+test "thread-per-key rows match the F64 oracle with disentangled positions and packed keys" {
+    const a = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(47);
+    const fillRandom = struct {
+        fn f(r: *std.Random.DefaultPrng, buf: []f32) void {
+            for (buf) |*x| x.* = r.random().float(f32) * 2 - 1;
+        }
+    }.f;
+    const softmax: attention.Softmax = .{ .reduce = .tree, .tree_threads = 256, .normalize = .probabilities, .final = .reciprocal, .floor = 1e-12, .max_init = .lowest };
+    const rows_schedule: attention.Schedule = .{ .row_block = .{ .warps = 8, .max_keys = 512, .dot = .thread_per_key } };
+
+    // Disentangled positions with a key mask.
+    const dis: Attention = .{ .name = "dis", .head_dim = 0, .max_head_dim = 64, .position = .disentangled, .mask = .{ .causal = .none, .key_padding = .i64 }, .scale = .{ .source = .param, .apply = .score }, .softmax = softmax, .schedule = rows_schedule };
+    const s = 9;
+    const heads = 2;
+    const d = 16;
+    const w = heads * d;
+    const bufs = try a.alloc(f32, 3 * s * w + 2 * (2 * s - 1) * w + 2 * s * w);
+    defer a.free(bufs);
+    fillRandom(&rng, bufs);
+    const q = bufs[0 .. s * w];
+    const k = bufs[s * w .. 2 * s * w];
+    const v = bufs[2 * s * w .. 3 * s * w];
+    const kr = bufs[3 * s * w .. 3 * s * w + (2 * s - 1) * w];
+    const qr = bufs[3 * s * w + (2 * s - 1) * w .. 3 * s * w + 2 * (2 * s - 1) * w];
+    const got = bufs[3 * s * w + 2 * (2 * s - 1) * w ..][0 .. s * w];
+    const want = bufs[3 * s * w + 2 * (2 * s - 1) * w + s * w ..][0 .. s * w];
+    var mask: [s]i64 = @splat(1);
+    mask[3] = 0;
+    const args: attention.Args = .{ .q = q, .k = k, .v = v, .out = got, .tq = s, .tk = s, .heads = heads, .ld_q = w, .ld_k = w, .ld_v = w, .ld_o = w, .scale = 0.144, .head_dim = d, .key_mask = &mask, .key_positions = kr, .query_positions = qr };
+    attention.runScalar(dis, args);
+    var ref = args;
+    ref.out = want;
+    try attention.reference(dis, ref);
+    for (got, want) |x, y| try std.testing.expectApproxEqAbs(y, x, 2e-5);
+
+    // Packed keys: polar4 and turbo3, grouped heads, the cached causal limit.
+    inline for (.{ attention.KeyCodec.polar4, attention.KeyCodec.turbo3 }) |codec| {
+        const desc: Attention = .{ .name = "packed", .head_dim = 0, .max_head_dim = 64, .kv_group = 0, .key_codec = codec, .mask = .{ .causal = .always }, .scale = .{ .source = .param, .apply = .score }, .softmax = softmax, .schedule = rows_schedule };
+        const qh = 4;
+        const kvh = 2;
+        const hd = 16;
+        const tq = 3;
+        const tk = 13;
+        const row_bytes: usize = switch (codec) {
+            .polar4 => kvh * hd / 2,
+            .turbo3 => (kvh * hd * 3 + 7) / 8 + (kvh * 32 + 7) / 8,
+            .none => unreachable,
+        };
+        const keys = try a.alloc(u8, tk * row_bytes);
+        defer a.free(keys);
+        rng.random().bytes(keys);
+        const qq = try a.alloc(f32, tq * qh * hd);
+        defer a.free(qq);
+        const vv = try a.alloc(f32, tk * kvh * hd);
+        defer a.free(vv);
+        const o1 = try a.alloc(f32, tq * qh * hd);
+        defer a.free(o1);
+        const o2 = try a.alloc(f32, tq * qh * hd);
+        defer a.free(o2);
+        fillRandom(&rng, qq);
+        fillRandom(&rng, vv);
+        const pa: attention.Args = .{ .q = qq, .k = &.{}, .v = vv, .out = o1, .tq = tq, .tk = tk, .heads = qh, .kv_heads = kvh, .ld_q = qh * hd, .ld_k = kvh * hd, .ld_v = kvh * hd, .ld_o = qh * hd, .scale = 0.25, .q_offset = tk - tq, .head_dim = hd, .packed_keys = keys, .key_row_bytes = row_bytes };
+        attention.runScalar(desc, pa);
+        var pr = pa;
+        pr.out = o2;
+        try attention.reference(desc, pr);
+        for (o1, o2) |x, y| try std.testing.expectApproxEqAbs(y, x, 3e-5);
+    }
+}

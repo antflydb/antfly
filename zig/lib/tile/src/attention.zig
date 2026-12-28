@@ -175,6 +175,10 @@ pub const Softmax = struct {
     tree_threads: u32 = 0,
     /// Round-to-nearest, unfused subtract/add/divide in the softmax.
     rn: bool = false,
+    /// `normalize = .probabilities` with `final = .reciprocal`: each
+    /// probability is multiplied by `1 / max(denominator, floor)` (zero: by
+    /// `1 / denominator`).
+    floor: f32 = 0,
 };
 
 /// Precisions. `q`/`k`/`v`/`out` are buffer element types. The two rounding
@@ -207,7 +211,10 @@ pub const RowBlock = struct {
 /// lane-split dot and a warp tree. `block_per_key`: the whole block scores
 /// one key at a time, each thread striding the head dim, then a shared
 /// halving tree over every thread.
-pub const RowDot = enum { warp_per_key, block_per_key };
+/// `thread_per_key`: each thread scores whole keys `tid, tid + threads, ..`
+/// with a serial dot; the softmax reductions are then the `tree` over every
+/// thread of the block.
+pub const RowDot = enum { warp_per_key, block_per_key, thread_per_key };
 
 /// One block per `queries` consecutive query rows of one head, one warp
 /// each. K and then V are staged through shared memory `key_tile` rows at a
@@ -294,7 +301,20 @@ pub const Split = struct { keys: u32 };
 /// like Q and `positions` (2 * tk - 1 rows) like K, with the query head's
 /// columns. The two products of a head element accumulate together, in
 /// element order.
-pub const Position = enum { none, shifted };
+/// `disentangled` adds DeBERTa's two relative terms to the content dot:
+/// `q_i . key_positions[rel] + query_positions[rel] . k_j` with
+/// `rel = i - j + tk - 1` (2 * tk - 1 position rows laid out like Q). The
+/// content, content-to-position and position-to-content products keep
+/// separate accumulators, summed in that order.
+pub const Position = enum { none, shifted, disentangled };
+
+/// Packed key storage. `polar4`: two 4-bit codes per byte, low nibble
+/// first, `code / 7.5 - 1`. `turbo3`: 3-bit codes `code / 3.5 - 1` packed
+/// LSB-first across each row's bytes, then one 32-bit residual sign sketch
+/// per key head; the score adds `0.125 / 32 * sum_p sign_p * (r_p . q)`
+/// with deterministic random sign projections `r_p`. Keys are byte rows
+/// (`Args.packed_keys`).
+pub const KeyCodec = enum { none, polar4, turbo3 };
 
 pub const Attention = struct {
     name: []const u8,
@@ -305,10 +325,11 @@ pub const Attention = struct {
     /// GPU: SIMD-groups (one query row each) per block.
     queries_per_block: u32 = 4,
     /// Query heads per key head (grouped-query attention). Zero: read at
-    /// run time, `heads / kv_heads` (`Args.kv_heads`; the `key_tile`
-    /// schedule only).
+    /// run time, `heads / kv_heads` (`Args.kv_heads`; the `key_tile` and
+    /// thread-per-key row schedules only).
     kv_group: u32 = 1,
     position: Position = .none,
+    key_codec: KeyCodec = .none,
     layout: Layout = .token_major,
     key_order: KeyOrder = .rows,
     storage: Storage = .{},
@@ -380,9 +401,11 @@ pub const ValidationError = error{
     /// A `key_tile` workgroup is at most 1,024 threads, its key count divides
     /// the head capacity, and it has no split or bias.
     KeyTileShape,
-    /// Position terms are token-major `key_tile` descriptions without
-    /// grouped heads.
+    /// Position terms are token-major `key_tile` (shifted) or thread-per-key
+    /// row (disentangled) descriptions without grouped heads.
     PositionTerm,
+    /// Packed keys are token-major thread-per-key rows.
+    KeyCodec,
     /// `Dot.lanes = .strided` serves the row-block warp dot, with the scale
     /// on the score.
     StridedLanes,
@@ -398,8 +421,11 @@ pub const ValidationError = error{
 pub fn validate(att: Attention) ValidationError!void {
     if (att.head_dim == 0 and att.max_head_dim == 0) return error.EmptyHeadDim;
     if (att.headDimCap() > max_head_dim) return error.RuntimeHeadDim;
-    if (att.kv_group == 0 and att.schedule != .key_tile) return error.EmptyGroup;
-    if (att.position != .none and (att.schedule != .key_tile or att.layout != .token_major or att.kv_group != 1)) return error.PositionTerm;
+    const runtime_groups = att.schedule == .key_tile or (att.schedule == .row_block and att.schedule.row_block.dot == .thread_per_key);
+    if (att.kv_group == 0 and !runtime_groups) return error.EmptyGroup;
+    if (att.position == .shifted and (att.schedule != .key_tile or att.layout != .token_major or att.kv_group != 1)) return error.PositionTerm;
+    if (att.position == .disentangled and (att.schedule != .row_block or att.schedule.row_block.dot != .thread_per_key or att.layout != .token_major or att.kv_group != 1)) return error.PositionTerm;
+    if (att.key_codec != .none and (att.schedule != .row_block or att.schedule.row_block.dot != .thread_per_key or att.layout != .token_major or att.position != .none)) return error.KeyCodec;
     if (att.optional_bias and att.bias == .none) return error.OptionalBias;
     if (att.head_dim == 0 and att.schedule == .matrix_tile) return error.RuntimeHeadDim;
     if (att.mask.ragged and att.layout != .token_major) return error.RaggedLayout;
@@ -644,7 +670,68 @@ pub const Args = struct {
     /// relative position rows (K's layout, 2 * tk - 1 rows).
     q_position: ?[]const f32 = null,
     positions: ?[]const f32 = null,
+    /// `position = .disentangled`: the key-position rows (c2p) and the
+    /// query-position rows (p2c), each 2 * tk - 1 rows laid out like Q.
+    key_positions: ?[]const f32 = null,
+    query_positions: ?[]const f32 = null,
+    /// Key codecs other than `.none`: the packed key rows, `key_row_bytes`
+    /// each, in token-row order.
+    packed_keys: ?[]const u8 = null,
+    key_row_bytes: usize = 0,
 };
+
+/// Decoded packed key element e of key head g in token row `row`.
+fn packedKey(comptime att: Attention, a: Args, row: usize, g: usize, e: usize) f32 {
+    const keys = a.packed_keys.?;
+    const value_index = g * dim(att, a) + e;
+    const base = row * a.key_row_bytes;
+    switch (att.key_codec) {
+        .none => unreachable,
+        .polar4 => {
+            const byte = keys[base + value_index / 2];
+            const code: u32 = if (value_index % 2 == 1) (byte >> 4) & 0x0f else byte & 0x0f;
+            return @as(f32, @floatFromInt(code)) / 7.5 - 1.0;
+        },
+        .turbo3 => {
+            const bit = value_index * 3;
+            const at = base + bit / 8;
+            const shift: u5 = @intCast(bit % 8);
+            var bits: u32 = @as(u32, keys[at]) >> shift;
+            if (shift > 5) bits |= @as(u32, keys[at + 1]) << @intCast(8 - @as(u32, shift));
+            return @as(f32, @floatFromInt(bits & 7)) / 3.5 - 1.0;
+        },
+    }
+}
+
+/// turbo3's deterministic projection sign of (key head, projection, element).
+fn turboSign(head: usize, projection: usize, element: usize) f32 {
+    var x: u64 = (@as(u64, head) + 1) *% 0x9e3779b97f4a7c15;
+    x ^= (@as(u64, projection) + 1) *% 0xbf58476d1ce4e5b9;
+    x ^= (@as(u64, element) + 1) *% 0x94d049bb133111eb;
+    x ^= x >> 30;
+    x *%= 0xbf58476d1ce4e5b9;
+    x ^= x >> 27;
+    x *%= 0x94d049bb133111eb;
+    x ^= x >> 31;
+    return if (x & 1 == 0) 1.0 else -1.0;
+}
+
+/// turbo3's residual term of key token row `row`, key head g, query (b, h, i).
+fn turboResidual(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: usize, row: usize, g: usize) f64 {
+    const keys = a.packed_keys.?;
+    const kv_heads = kvHeadCount(att, a);
+    const base_bytes = (kv_heads * dim(att, a) * 3 + 7) / 8;
+    const residual = row * a.key_row_bytes + base_bytes;
+    var sum: f64 = 0;
+    for (0..32) |p| {
+        var projected: f64 = 0;
+        for (0..dim(att, a)) |e| projected += @as(f64, turboSign(g, p, e)) * a.q[qIndex(att, a, r, b, h, i, e)];
+        const bit_index = g * 32 + p;
+        const bit = (keys[residual + bit_index / 8] >> @intCast(bit_index % 8)) & 1;
+        sum += (if (bit != 0) projected else -projected);
+    }
+    return 0.125 * sum / 32.0;
+}
 
 /// Key head of query head h.
 fn group(comptime att: Attention, a: Args, h: usize) usize {
@@ -759,9 +846,16 @@ pub fn reference(comptime att: Attention, a: Args) !void {
             const g = group(att, args, h);
             var acc: f64 = 0;
             for (0..dim(att, args)) |e| {
-                acc += @as(f64, args.q[qIndex(att, args, r, b, h, i, e)]) * args.k[kIndex(att, args, r, b, g, j, e)];
+                const kv: f64 = if (att.key_codec != .none) packedKey(att, args, r.k_base + j, g, e) else args.k[kIndex(att, args, r, b, g, j, e)];
+                acc += @as(f64, args.q[qIndex(att, args, r, b, h, i, e)]) * kv;
                 if (att.position == .shifted) acc += @as(f64, args.q_position.?[qIndex(att, args, r, b, h, i, e)]) * args.positions.?[(args.tk - 1 - i + j) * args.ld_k + h * dim(att, args) + e];
+                if (att.position == .disentangled) {
+                    const rel = (i + args.tk - 1 - j) * args.ld_q + h * dim(att, args) + e;
+                    acc += @as(f64, args.q[qIndex(att, args, r, b, h, i, e)]) * args.key_positions.?[rel];
+                    acc += @as(f64, args.query_positions.?[rel]) * args.k[kIndex(att, args, r, b, g, j, e)];
+                }
             }
+            if (att.key_codec == .turbo3) acc += turboResidual(att, args, r, b, h, i, r.k_base + j, g);
             return acc * s + biasValue(att, args, b, h, i, j);
         }
     };
@@ -817,6 +911,7 @@ fn score(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: usize
 fn scoreFused(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: usize, j: usize, fused: bool) f32 {
     const g = group(att, a, h);
     const s = scaleValue(att, a);
+    if (att.key_codec != .none or att.position == .disentangled) return threadKeyScore(att, a, r, b, h, i, j, g, s);
     var acc: f32 = 0;
     for (0..dim(att, a)) |e| {
         var qv = roundTo(stageRound(att), a.q[qIndex(att, a, r, b, h, i, e)]);
@@ -836,6 +931,27 @@ fn scoreFused(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: 
     if (att.scale.apply != .query) acc *= s;
     if (att.bias != .none) acc += biasValue(att, a, b, h, i, j);
     return acc;
+}
+
+/// The serial per-thread score of a `thread_per_key` row (packed keys or
+/// disentangled terms), in the WebGPU kernels' order.
+fn threadKeyScore(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: usize, j: usize, g: usize, s: f32) f32 {
+    var cc: f32 = 0;
+    var c2p: f32 = 0;
+    var p2c: f32 = 0;
+    for (0..dim(att, a)) |e| {
+        const qv = a.q[qIndex(att, a, r, b, h, i, e)];
+        const kv = if (att.key_codec != .none) packedKey(att, a, r.k_base + j, g, e) else a.k[kIndex(att, a, r, b, g, j, e)];
+        cc += qv * kv;
+        if (att.position == .disentangled) {
+            const rel = (i + a.tk - 1 - j) * a.ld_q + h * dim(att, a) + e;
+            c2p += qv * a.key_positions.?[rel];
+            p2c += a.query_positions.?[rel] * kv;
+        }
+    }
+    var dot = cc + c2p + p2c;
+    if (att.key_codec == .turbo3) dot += @floatCast(turboResidual(att, a, r, b, h, i, r.k_base + j, g));
+    return dot * s;
 }
 
 fn guardedExp(comptime att: Attention, x: f32, max: f32) f32 {
@@ -919,7 +1035,9 @@ fn accumulate(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: 
             for (begin..end) |j| {
                 if (!visible(att, a, r, i, j)) continue;
                 var p = guardedExp(att, score(att, a, r, b, h, i, j), m);
-                if (att.softmax.normalize == .probabilities) p /= l;
+                if (att.softmax.normalize == .probabilities) {
+                    if (att.softmax.final == .reciprocal) p *= 1.0 / @max(l, att.softmax.floor) else p /= l;
+                }
                 const pv = roundTo(P, p);
                 for (o, 0..) |*x, e| x.* = @mulAdd(f32, pv, roundTo(stageRound(att), a.v[vIndex(att, a, r, b, g, j, e)]), x.*);
             }

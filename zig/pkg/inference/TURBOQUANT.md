@@ -440,8 +440,8 @@ The SIMD implementation should live next to the codec math or in
 
 Dedicated shaders exist instead of overloading `gqa_cached_attention.wgsl`:
 
-- `web/shaders/gqa_cached_attention_polar4.wgsl`
-- `web/shaders/gqa_cached_attention_turbo3.wgsl`
+- `web/shaders/generated/tile_cached_attention_polar4.wgsl` (generated from the `cached_polar4` attention description, `src/tile/attention_web.zig`)
+- `web/shaders/generated/tile_cached_attention_turbo3.wgsl` (generated from the `cached_turbo3` attention description)
 
 Along with:
 

@@ -94,6 +94,9 @@ pub const files = [_]File{
     .{ .path = "web/shaders/generated/tile_decode_attention.wgsl", .data = @import("antfly_tile").decode_attention.renderSource(.{ .name = "tile_decode_attention", .key = .f32, .value = .f32 }, .wgsl) },
     .{ .path = "web/shaders/generated/tile_relative_attention_64.wgsl", .data = web_attention.source(web_attention.relative_64) },
     .{ .path = "web/shaders/generated/tile_relative_attention_128.wgsl", .data = web_attention.source(web_attention.relative_128) },
+    .{ .path = "web/shaders/generated/tile_disentangled_attention.wgsl", .data = web_attention.source(web_attention.disentangled) },
+    .{ .path = "web/shaders/generated/tile_cached_attention_polar4.wgsl", .data = web_attention.source(web_attention.cached_polar4) },
+    .{ .path = "web/shaders/generated/tile_cached_attention_turbo3.wgsl", .data = web_attention.source(web_attention.cached_turbo3) },
 };
 
 /// Generated regions inside hand-maintained files, by family.
