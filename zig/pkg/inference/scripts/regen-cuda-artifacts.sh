@@ -501,13 +501,15 @@ required_symbols=(
   antfly_gqa_attention_decode_turboquant_f32
   antfly_kv_write_suffix_turboquant_f32
   antfly_gemma4_mtp_preproject_f32
-  antfly_gemma4_mtp_masked_select_f32
-  antfly_gemma4_mtp_centroid_scores_hidden_f32
-  antfly_gemma4_mtp_centroid_topk_u32
+  antfly_cluster_screen_scores
+  antfly_cluster_screen_scores_row
+  antfly_cluster_screen_select
+  antfly_cluster_screen_select_row
+  antfly_cluster_screen_candidates
+  antfly_cluster_screen_candidates_group
+  antfly_cluster_screen_final
+  antfly_cluster_screen_final_group
   antfly_probability_top8_f32_128
-  antfly_gemma4_mtp_restricted_lm_head_scores_f32
-  antfly_gemma4_mtp_reduce_token_scores_f32
-  antfly_gemma4_mtp_masked_argmax_f32
   antfly_gemma4_mtp_verify_commit_u32
   antfly_linear_q8_0_argmax_rows_stage1_tile4
   antfly_linear_q4_0_argmax_rows_stage1_tile4
@@ -641,6 +643,12 @@ retired_symbols=(
   antfly_linear_q4_0_bias_f32_tc_hmma_bf16
   antfly_linear_q4_0_bias_gelu_f32_tc_hmma_bf16
   antfly_linear_q4_0_bias_add_f32_tc_hmma_bf16
+  antfly_gemma4_mtp_masked_select_f32
+  antfly_gemma4_mtp_centroid_scores_hidden_f32
+  antfly_gemma4_mtp_centroid_topk_u32
+  antfly_gemma4_mtp_restricted_lm_head_scores_f32
+  antfly_gemma4_mtp_reduce_token_scores_f32
+  antfly_gemma4_mtp_masked_argmax_f32
 )
 
 check_required_symbols() {
