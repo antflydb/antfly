@@ -16,9 +16,12 @@
 package main
 
 import (
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestCorpusRequestsIdentifyApplication(t *testing.T) {
@@ -34,5 +37,30 @@ func TestCorpusRequestsIdentifyApplication(t *testing.T) {
 	}
 	if _, err := cloudJobRequest(server.Client(), http.MethodPost, server.URL, "fixture", map[string]any{}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSlowQueryTransferSeparatesHeadersFromBody(t *testing.T) {
+	var out strings.Builder
+	logger := slog.New(slog.NewTextHandler(&out, nil))
+	resp := &http.Response{StatusCode: 200, Header: make(http.Header)}
+	const requestID = "12345678-aaaa-bbbb-cccc-123456789012"
+	resp.Header.Set("X-Request-ID", requestID)
+	body := []byte("private")
+	logQueryTransfer(logger, resp, body, time.Second, 200*time.Millisecond, false)
+	if out.Len() != 0 {
+		t.Fatal("ordinary query logged")
+	}
+	logQueryTransfer(logger, resp, body, 250*time.Millisecond, 30*time.Second, false)
+	for _, field := range []string{"request_id=" + requestID, "headers_ms=250", "body_ms=30000", "bytes=7", "status=200"} {
+		if !strings.Contains(out.String(), field) {
+			t.Fatalf("missing %s: %s", field, out.String())
+		}
+	}
+	resp.Header.Set("X-Request-ID", "private")
+	logQueryTransfer(logger, resp, body, time.Second, time.Second, true)
+	logQueryTransfer(logger, nil, nil, 3*time.Second, 0, true)
+	if strings.Contains(out.String(), "private") || strings.Count(out.String(), "transport_error=true") != 2 {
+		t.Fatal(out.String())
 	}
 }

@@ -1716,6 +1716,30 @@ The result reports `qualified: false`. Keep queries on the serving alias
 while comparing the candidate directly. Check page coverage, literal
 identifiers, citations, relevance and latency before promotion.
 
+Before cutting a runtime candidate, use isolated copies of the sealed
+inputs to check both supported branches.
+
+1. Replay failed pages, their successful siblings and all differences
+   against both frozen readings. Bind comparisons to the source bytes,
+   page and publication. Check headings, ordered labels, table cells
+   and identifiers explicitly. Repeated publication and a restart must
+   preserve evidence, decisions and terminal failure classifications.
+2. Run fresh extraction on representative misses with pinned readers.
+   Record separately what is indexed, what is a private suggestion and
+   what is generated. A capture replay tests publication logic only.
+   Missing or unfamiliar review reasons block unattended qualification.
+   A visual-only geometry warning can pass the literal check only when
+   the OCR task itself is complete or inapplicable.
+3. Probe the physical indexes during build, at convergence and after
+   restart. Check grouped matches, page citations and source digests.
+   Traverse the first two pages of members on a pinned snapshot and
+   repeat with a filter. Compare identifiers and rare body terms against
+   the serving version. Inspect losses even if the aggregate improves.
+4. Record cold and warm query times separately. Compare Antfly's query
+   time with time to response headers, body transfer and total wall time.
+   Log the request ID for outliers. Keep the serving alias unchanged
+   until coverage, review and end-to-end search checks pass.
+
 For a completed legacy PDF with a verified manifest digest and missing
 page digests, save its manifest and page baseline first. POST
 `{"selection":"page_digests","exact_key":"<source key>"}` to

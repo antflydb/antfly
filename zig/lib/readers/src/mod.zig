@@ -159,6 +159,7 @@ test "reader classifies retryable HTTP statuses" {
         \\{"error":"INFERENCE_TIMEOUT","phase":"executing","retryable":true}
     ));
     try std.testing.expectEqual(error.ReadRequestTimeout, readAntflyHttpError(a, null, 504, false, "gateway"));
+    try std.testing.expectEqual(error.ReadRequestTimeout, readAntflyHttpError(a, null, 524, false, "gateway"));
     try std.testing.expect(readHttpStatusError(429, false) == error.InferenceUpstreamRateLimited);
     try std.testing.expect(readHttpStatusError(503, false) == error.ReadTransientFailure);
     try std.testing.expect(readHttpStatusError(400, false) == error.ReadRequestFailed);

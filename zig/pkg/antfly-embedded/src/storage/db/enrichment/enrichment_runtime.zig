@@ -28194,7 +28194,10 @@ fn retainPlainDetail(alloc: Allocator, work: Allocator, unit: *document_extracti
     const before = std.mem.trim(u8, unit.text, &std.ascii.whitespace);
     if (!document_extraction_mod.hasMeaningfulOcrContent(line)) return .empty_band_result;
     if (pdf_evidence.hasFigure(line)) return .generated_description;
-    if (document_extraction_mod.sparseHiddenStamp(unit.*)) |stamp| {
+    if (document_extraction_mod.hasSheetGap(unit.*)) {
+        const stamp = pdf_evidence.nativeStamp(unit.text) orelse return .missing_reference;
+        if (stampSuggestionRejection(stamp, line)) |reason| return reason;
+    } else if (document_extraction_mod.sparseHiddenStamp(unit.*)) |stamp| {
         if (stampSuggestionRejection(stamp, line)) |reason| return reason;
     } else if (document_extraction_mod.identifiersConflict(pdf_evidence.nativeStamp(before) orelse before, line)) return .reference_mismatch;
     if (document_extraction_mod.footerIdentifier(line)) return .footer_echo;
@@ -31592,6 +31595,7 @@ fn splitGroundedPage(a: Allocator, unit: *document_extraction_mod.Unit, parsed: 
     var page = if (unit.grounded_page_json) |raw| try std.json.parseFromSliceLeaky(grounded_page.Page, scratch, raw, .{}) else grounded_page.Page{ .width = unit.ocr_rendered_width.?, .height = unit.ocr_rendered_height.? };
     page.reader = model;
     page.generated = generated.regions;
+    parsed.grounded_visual_count = generated.regions.len;
     page.rejected_visual = split.rejected;
     if (scan_proof.requested(unit.*)) {
         // Corroboration always retains the native spans. Resolve detector
@@ -32599,6 +32603,12 @@ fn applyParsedRuntimeGeneratedUnitText(
             const owned_output_quality = if (projection) |value| blk: {
                 defer alloc.free(base);
                 break :blk try value.quality(alloc, base, raw);
+            } else if (selection == .compare_quality and !checking_scan and parsed.sheet_read_complete and parsed.warning == null and
+                !document_extraction_mod.hasRejectedVisual(unit.*) and
+                document_extraction_mod.sheetGap(unit.*, parsed.grounded_visual_count, if (text_choice == .embedded) unit.text else parsed.text, text_choice == .embedded))
+            blk: {
+                defer alloc.free(base);
+                break :blk try std.mem.concat(alloc, u8, &.{ base[0 .. base.len - 1], ",\"grounded_sheet_gap\":true}" });
             } else if (selection == .compare_quality and parsed.complete_read and parsed.warning == null and
                 std.mem.startsWith(u8, unit.ocr_trigger_reasons orelse "", ocr_routing.panel_prefix) and
                 unit.grounded_page_json != null and !document_extraction_mod.hasRejectedVisual(unit.*) and
@@ -32925,6 +32935,8 @@ const RuntimeParsedGeneratedUnitText = struct {
     text: []u8,
     complete_read: bool = false,
     coverage_finalized: bool = false,
+    grounded_visual_count: usize = 0,
+    sheet_read_complete: bool = false,
     // Only coordinates cross the projection boundary. The rejected body
     // cannot be used as a transcription or a caption.
     visual_hints: [][4]f64 = &.{},
@@ -33068,6 +33080,9 @@ fn parseStructuredReaderWithScanCheck(
 
     var out = RuntimeParsedGeneratedUnitText{ .text = try alloc.dupe(u8, text_value.string) };
     errdefer out.deinit(alloc);
+    // A complete envelope is sufficient to request review. Only the
+    // stronger independent check below can attest the native transcript.
+    out.sheet_read_complete = std.mem.eql(u8, runtimeGeneratedTextJsonStringField(result.object, "completion") orelse "", "complete");
     if (scan_reader) |reader| {
         // Verification never publishes reader spans. Check the independent
         // result once and retain only its confidence and literal input.
@@ -34184,7 +34199,7 @@ fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_e
     if (pdf_evidence.nativeStamp(next.text)) |id| if (doc.identifiersConflict(id, prior.text)) return null;
     // Do not hide quarantined output, an unresolved failure or a lost crop
     // behind the quality of a retained literal.
-    if (doc.hasReviewCrop(next) or doc.hasGeneratedFigure(next) or doc.hasMissingContactLabels(next)) return null;
+    if (doc.hasReviewCrop(next) or doc.hasGeneratedFigure(next) or doc.hasSheetGap(next) or doc.hasMissingContactLabels(next)) return null;
     if (failed and (projected or disputed_hybrid or quality.status != .accepted or
         doc.hasUncoveredDetection(next) or doc.hasRejectedVisual(next) or !doc.hasMeaningfulOcrContent(prior.text))) return null;
     const current = doc.pageQuality(next);
@@ -69587,6 +69602,49 @@ test "PDF evidence saved photo projection preserves receipts and requires the so
     try std.testing.expect(try projectSavedPhoto(a, native, old, .{}) == null);
 }
 
+test "content aware OCR requests a private page suggestion for a partially labeled grounded grid" {
+    const a = std.testing.allocator;
+    const doc = document_extraction_mod;
+    const pin = "test/reader@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const config = doc.Config{ .pinned_ocr_reader = true, .ocr_model = pin, .ocr_recovery_model = "reader@1", .content_aware = true, .ocr_prompt = "grounding", .max_ocr_recovery_regions = 1 };
+    const frames = "![image](0,100,450,430) Photo\n![image](500,100,950,430) Photo\n![image](0,500,450,830) Photo\n![image](500,500,950,830) Photo\n";
+    const stamp = "ABCD00000012";
+    for ([_][]const u8{ "01.JPG\n03.JPG\n", "01.JPG\n02.JPG\n03.JPG\n04.JPG\n", "" }, 0..) |labels, index| {
+        var unit = try cloneDocumentExtractionUnit(a, .{
+            .unit_id = @constCast("page:1"),
+            .unit_type = @constCast("page"),
+            .page_number = 1,
+            .page_bbox = .{ 0, 0, 512, 512 },
+            .method = @constCast("pdf_ocr_pending"),
+            .native_text_diagnostics = .{ .source_run_count = 2, .emitted_run_count = 2, .invisible_runs = 1, .semantic_coverage = .partial, .has_nontext_visual = true, .glyph_mappings = .{ .fallback = 15 } },
+            .ocr_rendered_width = 512,
+            .ocr_rendered_height = 512,
+            .text = @constCast(if (index == 2) "IN\n" ++ stamp else stamp),
+            .ocr_attempted = true,
+            .ocr_trigger_reasons = @constCast("too_short"),
+        });
+        defer unit.deinit(a);
+        const text = try std.mem.concat(a, u8, &.{ frames, if (labels.len != 0) "![text](0,830,900,901) " else "", labels, "![footer](780,910,967,969) ", stamp });
+        defer a.free(text);
+        const response = try std.json.Stringify.valueAlloc(a, .{.{ .text = text, .completion = "complete" }}, .{});
+        try applyRuntimeGeneratedUnitText(a, a, &unit, response, "ocr_text", "completed", .ocr, .structured_reader, .{ .grounded_reader = pin }, "grounding");
+        try std.testing.expectEqual(index != 1, doc.hasSheetGap(unit));
+        var nested = unit;
+        nested.ocr_output_quality = @constCast("{\"prior\":{\"grounded_sheet_gap\":true}}");
+        try std.testing.expect(!doc.hasSheetGap(nested));
+        if (index == 1) continue;
+        try std.testing.expect(recoveryRoute(config, unit) == .quality_retry);
+        try std.testing.expect(doc.pageTasks(unit).?.ocr == .partial);
+        const original = try a.dupe(u8, unit.text);
+        defer a.free(original);
+        try std.testing.expect(try retainPlainReview(a, a, &unit, "Title\nABCD00000013", "reader@1") == .reference_mismatch);
+        try std.testing.expect(try retainPlainReview(a, a, &unit, "Title\n" ++ stamp, "reader@1") == .review_only);
+        try std.testing.expectEqualStrings(original, unit.text);
+        try std.testing.expect(doc.hasGroundedCandidate(unit));
+        try std.testing.expect(doc.pageQuality(unit).reviewReason(unit, doc.review_selection_version) == null);
+    }
+}
+
 test "content aware OCR hidden marks cannot prevent review of a grounded footer" {
     const a = std.testing.allocator;
     const doc = document_extraction_mod;
@@ -70879,6 +70937,7 @@ test "content aware OCR replays migration evidence against frozen transcripts" {
         next: document_extraction_mod.Unit,
         expected: enum { unchanged, retained, disputed },
         expected_literal: ?[]const u8 = null,
+        expected_conflict: bool = false,
     };
     const parsed = try std.json.parseFromSlice([]const Row, a, input, .{});
     defer parsed.deinit();
@@ -70888,10 +70947,18 @@ test "content aware OCR replays migration evidence against frozen transcripts" {
         defer scratch.deinit();
         try std.testing.expectEqual(@as(usize, 64), row.digest.len);
         const result = try retainLiteral(scratch.allocator(), .migration, row.prior, row.next, "units", 1, "fp", row.digest[0..64].*);
-        const unit = result orelse row.next;
+        var unit = result orelse row.next;
+        if (result == null) {
+            if (try missingContactReceipt(row.prior, unit, "units", 1, "fp", row.digest[0..64].*)) |receipt|
+                try recordLiteralComparisons(scratch.allocator(), &unit, &.{receipt});
+        }
         const quality = document_extraction_mod.pageQuality(unit);
         const tasks = document_extraction_mod.pageTasks(unit).?;
         std.debug.print("literal-check {d} {s} {s} {s}\n", .{ row.id, unit.method, @tagName(tasks.ocr.?), if (quality.reasons.len == 0) "ok" else quality.reasons[0] });
+        if (row.expected_conflict) {
+            try std.testing.expect(quality.status == .needs_review and tasks.ocr == .partial);
+            try std.testing.expectEqualStrings(row.next.text, unit.text);
+        }
         try std.testing.expectEqual(row.expected != .unchanged, result != null);
         if (result != null) {
             try std.testing.expectEqualStrings(row.expected_literal orelse try pdf_evidence.legacyLiteral(scratch.allocator(), row.prior.text), unit.text);

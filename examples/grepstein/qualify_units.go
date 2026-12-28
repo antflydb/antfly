@@ -677,11 +677,27 @@ func incompleteLiteral(attempted bool, task, quality string, reasons []string) s
 		return "unresolved page quality"
 	}
 	if quality == "needs_review" {
+		// Only an explicitly visual-only flag can pass without a literal
+		// decision. Keep unknown reason strings out of the public export
+		// and the reviewer journal, including when a known flag comes first.
+		if len(reasons) == 0 {
+			return "unspecified literal review"
+		}
+		first := ""
 		for _, reason := range reasons {
 			switch reason {
-			case "unverified_text_layer", "reviewed_transcript", "redaction_marker", "low_confidence", "literal_disagreement", "footer_only", "garbled_text", "table_fragment", "uncovered_text_regions", "identifier_disagreement", "identifier_unverified", "missing_contact_labels", "partial_review":
-				return reason
+			case "invalid_visual_geometry":
+				continue
+			case "unverified_text_layer", "reviewed_transcript", "redaction_marker", "low_confidence", "literal_disagreement", "footer_only", "garbled_text", "table_fragment", "uncovered_text_regions", "identifier_disagreement", "identifier_unverified", "missing_contact_labels", "partial_review", "generated_figure":
+				if first == "" {
+					first = reason
+				}
+			default:
+				return "unsupported literal review"
 			}
+		}
+		if first != "" {
+			return first
 		}
 	}
 	if task == "partial" {
