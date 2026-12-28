@@ -4622,13 +4622,20 @@ test "QuePaxa backup decoder admission retries only unavailable observations bef
     const Fixture = struct {
         const Support = enum { unavailable, supported, incompatible };
         probes: usize = 0,
+        initial_probes: usize = 1,
+        blocked: bool = false,
         first: Support = .unavailable,
         subsequent: Support = .supported,
 
         fn decoderSupport(self: *@This(), required: u16) !Support {
             try std.testing.expectEqual(@as(u16, 71), required);
             self.probes += 1;
-            return if (self.probes == 1) self.first else self.subsequent;
+            if (self.blocked) {
+                var stalled: std.Io.Event = .unset;
+                try stalled.wait(std.testing.io);
+                unreachable;
+            }
+            return if (self.probes <= self.initial_probes) self.first else self.subsequent;
         }
 
         fn cancel(_: *const anyopaque) !void {
@@ -4640,16 +4647,29 @@ test "QuePaxa backup decoder admission retries only unavailable observations bef
         .clock = catalog.RoutingBudget.initIo(std.math.maxInt(u64), std.testing.io),
         .cancellation = .{},
     };
-    var opening: Fixture = .{};
+    // A quorum can accept the first rows while the third voter is still
+    // opening. Five fast negative liveness probes are not a version refusal.
+    var opening: Fixture = .{ .initial_probes = 5 };
     try wait.requireRecoveryDecoders(&opening, 71, .backup);
-    try std.testing.expectEqual(@as(usize, 2), opening.probes);
+    try std.testing.expectEqual(@as(usize, 6), opening.probes);
+    var short = wait;
+    short.clock.deadline_ns = short.clock.nowNs() + std.time.ns_per_s;
     var missing: Fixture = .{ .subsequent = .unavailable };
-    try std.testing.expectError(error.ApplicationDecoderUnavailable, wait.requireRecoveryDecoders(&missing, 71, .backup));
-    try std.testing.expectEqual(@as(usize, 5), missing.probes);
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, short.requireRecoveryDecoders(&missing, 71, .backup));
+    try std.testing.expect(missing.probes > 0);
+    _ = try short.nextWait(); // the caller retains time to unwind
+    short.clock.deadline_ns = short.clock.nowNs() + std.time.ns_per_s;
+    var stalled: Fixture = .{ .blocked = true };
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, short.requireRecoveryDecoders(&stalled, 71, .backup));
+    try std.testing.expectEqual(@as(usize, 1), stalled.probes);
+    _ = try short.nextWait();
     inline for (.{ .backup, .restore }) |purpose| {
         var older: Fixture = .{ .first = .incompatible };
         try std.testing.expectError(error.ApplicationDecoderUnavailable, wait.requireRecoveryDecoders(&older, 71, purpose));
         try std.testing.expectEqual(@as(usize, 1), older.probes);
+        var late_refusal: Fixture = .{ .subsequent = .incompatible };
+        try std.testing.expectError(error.ApplicationDecoderUnavailable, wait.requireRecoveryDecoders(&late_refusal, 71, purpose));
+        try std.testing.expectEqual(@as(usize, 2), late_refusal.probes);
     }
     var canceled: Fixture = .{};
     wait.cancellation = .{ .ptr = &canceled, .check_fn = Fixture.cancel };
@@ -4774,18 +4794,32 @@ const ConsensusWait = struct {
     /// Require fresh evidence from every voter in the same attempt. Only
     /// the read-only probe can repeat, never the activation or the freeze.
     fn requireRecoveryDecoders(self: ConsensusWait, peer: anytype, required: u16, purpose: enum { backup, restore }) !void {
+        var probes = self;
+        if (purpose == .backup) {
+            // The first freeze holds a repository reservation. Give a newly
+            // placed voter time to open its route, even if it refuses each
+            // probe immediately. Cap the entire discovery (including a slow
+            // RPC) and leave at least half the remaining time for unwinding.
+            const now = self.clock.nowNs();
+            const remaining = self.clock.deadline_ns.? -| now;
+            probes.clock.deadline_ns = now +| @min(remaining / 2, 2 * std.time.ns_per_s);
+        }
         var delay_ms: u64 = 10;
         while (true) {
-            _ = try self.nextWait();
-            switch (try self.run(.admission, @TypeOf(peer.*).decoderSupport, .{ peer, required })) {
+            const observation = probes.run(.admission, @TypeOf(peer.*).decoderSupport, .{ peer, required }) catch |err| {
+                if (purpose != .backup or err != error.CatalogRoutingSnapshotTimeout or
+                    probes.clock.nowNs() < probes.clock.deadline_ns.?) return err;
+                // Only the private discovery budget expired. Preserve the
+                // caller's cancellation or routing timeout if it also fired.
+                _ = try self.nextWait();
+                return error.ApplicationDecoderUnavailable;
+            };
+            switch (observation) {
                 .supported => return,
                 .incompatible => return error.ApplicationDecoderUnavailable,
                 .unavailable => {},
             }
-            // A backup already holds the repository reservation. Leave time
-            // to release it if the roster really is missing a member.
-            if (purpose == .backup and delay_ms >= 100) return error.ApplicationDecoderUnavailable;
-            if (self.clock.deadline_ns.? -| self.clock.nowNs() <= delay_ms * std.time.ns_per_ms)
+            if (probes.clock.deadline_ns.? -| probes.clock.nowNs() <= delay_ms * std.time.ns_per_ms)
                 return error.ApplicationDecoderUnavailable;
             try self.io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake);
             delay_ms = @min(100, delay_ms * 2);
