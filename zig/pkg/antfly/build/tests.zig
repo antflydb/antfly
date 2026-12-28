@@ -5333,6 +5333,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "metadata http server preserves extension-owned table drop conflicts",
             "metadata http client preserves extension ownership across forwarding",
             "metadata http server maps source split merge doc identity conflicts",
+            "metadata authority retry classification is fail closed",
+            "table workflow proves no topology submission on lease and placement read failure",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });

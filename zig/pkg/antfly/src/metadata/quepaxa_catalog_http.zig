@@ -1630,7 +1630,7 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn queueSplit(session: *CatalogMutation, a: std.mem.Allocator, name: []const u8, req: http.SplitRequest) !void {
-            var admin_view = try session.adminSnapshot();
+            var admin_view = session.adminSnapshot() catch |err| return @import("authority.zig").beforeTopologyIntent(err);
             defer session.freeAdminSnapshot(&admin_view);
             const intent = (try http.prepareSplitIntentWithPolicy(&admin_view, name, req, .per_attempt)) orelse return;
             const store = session.group.store;
@@ -1679,7 +1679,7 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn queueMerge(session: *CatalogMutation, a: std.mem.Allocator, name: []const u8, req: http.MergeRequest) !void {
-            var admin_view = try session.adminSnapshot();
+            var admin_view = session.adminSnapshot() catch |err| return @import("authority.zig").beforeTopologyIntent(err);
             defer session.freeAdminSnapshot(&admin_view);
             const table = for (admin_view.tables) |table| {
                 if (std.mem.eql(u8, table.name, name)) break table;

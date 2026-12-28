@@ -1184,7 +1184,7 @@ pub const AdminSource = struct {
         table_name: []const u8,
         req: SplitRequest,
     ) !void {
-        var snapshot = try svc.adminSnapshot();
+        var snapshot = svc.adminSnapshot() catch |err| return metadata_authority.beforeTopologyIntent(err);
         defer svc.freeAdminSnapshot(&snapshot);
         const intent = (try prepareSplitIntent(&snapshot, table_name, req)) orelse return;
 
@@ -1199,7 +1199,7 @@ pub const AdminSource = struct {
         table_name: []const u8,
         req: MergeRequest,
     ) !void {
-        var snapshot = try svc.adminSnapshot();
+        var snapshot = svc.adminSnapshot() catch |err| return metadata_authority.beforeTopologyIntent(err);
         defer svc.freeAdminSnapshot(&snapshot);
         const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
         try group_ids.requireDataGroupId(req.donor_group_id);
