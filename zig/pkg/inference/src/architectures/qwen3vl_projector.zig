@@ -873,6 +873,41 @@ test "LightOnOCR3 shared GGUF projector reuses immutable weights and preserves v
     try std.testing.expectEqualSlices(f32, legacy.embeddings, projected.embeddings);
 }
 
+test "LightOnOCR3 GPU tower rows print a hash per page size" {
+    // `ANTFLY_TEST_LIGHTONOCR3_MMPROJ`: the checkpoint's mmproj GGUF. The
+    // hashes compare two trees' towers bit for bit (greedy text can hide
+    // small differences); the largest limit takes Metal's row chunks.
+    const path = platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_MMPROJ") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const factory = @import("../backends/compute_factory.zig");
+    const config = try gpt_config.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
+    const Native = @import("../ops/native_compute.zig");
+    var native_store = Native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
+    defer native_store.deinitOwned();
+    var metal_store: if (build_options.enable_metal) @import("../ops/gpu_hosted_store.zig").WeightStore else void = if (build_options.enable_metal) .{ .allocator = a, .prefix = "", .lazy_weights = .empty } else {};
+    defer if (comptime build_options.enable_metal) factory.closeMetalWeights(a, &metal_store);
+    _ = &metal_store;
+    var cuda_compute: ?*if (build_options.enable_cuda) @import("../ops/cuda/cuda_compute.zig").CudaCompute else void = null;
+    defer if (comptime build_options.enable_cuda) if (cuda_compute) |compute| factory.closeCuda(a, compute);
+    const cb: ComputeBackend = if (comptime build_options.enable_cuda) cuda: {
+        const compute = factory.createCuda(a, .{}, .causal_transformer, .{}, .dynamic) catch |err| return @import("../ops/cuda/testing/device.zig").unavailable(err);
+        cuda_compute = compute;
+        try compute.attachLazyHostStore(&native_store);
+        break :cuda try factory.acquireCuda(compute, null);
+    } else if (comptime build_options.enable_metal) metal: {
+        if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+        break :metal try factory.createMetal(a, &metal_store, null, std.testing.io, .{}, .{});
+    } else return error.SkipZigTest;
+    defer if (comptime !build_options.enable_cuda) cb.deinitWithCleanup(.{ .outside_execution = true });
+    const images: []const []const u8 = &.{@embedFile("../models/testdata/lightonocr3/invoice.png")};
+    for ([_]usize{ 16, 1024, 16_384 }) |max_tokens| {
+        var projected = try encodeProjectedImagesQualified(&cb, a, path, images, .{ .min_merged_tokens = 4, .max_merged_tokens = max_tokens }, false, &config);
+        defer projected.deinit();
+        const digest = sha256F32LeHex(projected.embeddings);
+        std.debug.print("LightOnOCR3 {s} tower, at most {d} tokens: {d} tokens, embeddings sha256 {s}\n", .{ @tagName(cb.kind()), max_tokens, projected.tokens_per_image[0], &digest });
+    }
+}
+
 test "Qwen3-VL external CPU projector publishes DeepStack without reopening the artifact" {
     const path = platform.env.getenv("ANTFLY_TEST_QWEN3VL_PROJECTOR_GGUF") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
