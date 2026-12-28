@@ -1981,6 +1981,7 @@ test "ordered artifact inventory staged extraction binds page order, producer an
         try std.testing.expectEqualStrings(unit, collected.docs.items[0].key);
         try std.testing.expectEqualStrings(payload, collected.docs.items[0].value);
     }
+    try std.testing.expectEqual(1, try db.core.index_manager.resetFullTextIndexForArtifactRebuild(db.core.store, "pages"));
 }
 
 test "ordered artifact inventory extraction replacement needs local ranges and the same child catalog" {

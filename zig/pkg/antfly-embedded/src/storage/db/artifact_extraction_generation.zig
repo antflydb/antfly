@@ -1048,6 +1048,177 @@ pub const PreparedRetirement = struct {
     }
 };
 
+test "ordered artifact inventory named extraction backfill selects only published text chunks across scopes" {
+    const a = std.testing.allocator;
+    const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/chunk-backfill", .{tmp.sub_path});
+    defer a.free(path);
+    var db = try db_mod.DB.open(a, path, .{ .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.setSchemaJson(a, "{}");
+    try db.addEnrichment(.{ .name = "chunks", .kind = .chunk, .field = "text", .chunk_size = 64 });
+    try db.addEnrichment(.{ .name = "default_chunks", .kind = .chunk, .field = "text", .chunk_size = 64, .full_text_index = true });
+    try db.addIndex(.{ .name = "implicit", .kind = .full_text, .config_json = "{\"field\":\"text\"}" });
+    try db.addIndex(.{ .name = "parts", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"chunks\"}]}" });
+    const store = db.core.store;
+    const doc = "doc\x00x";
+    const authority: publication.Authority = .{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) };
+    const rows = [_][]const u8{
+        "{\"text\":\"selected first\",\"_mime_type\":\"text/plain\"}",
+        "{\"text\":\"obsolete\",\"_mime_type\":\"image/png\"}",
+        "{\"text\":\"selected last\",\"_mime_type\":\"text/plain\"}",
+    };
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try @import("../source_authority.zig").bind(&txn, .native, authority.namespace);
+        try publication.stageAuthority(&txn, .{ .mode = .activate, .namespace = authority.namespace, .authority_epoch = authority.epoch, .catalog_digest = authority.catalog_digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) });
+        const included = try keys.chunkArtifactKeyAlloc(a, doc, "default_chunks", 0);
+        defer a.free(included);
+        try txn.put(included, rows[0]);
+        const media = try keys.chunkArtifactKeyAlloc(a, doc, "default_chunks", 1);
+        defer a.free(media);
+        try txn.put(media, rows[1]);
+        for ([_]?[]const u8{ null, "a\x00b", "empty", "legacy" }) |unit| {
+            const stale = if (unit) |id| try keys.documentUnitChunkArtifactKeyAlloc(a, doc, "chunks", id, 10) else try keys.chunkArtifactKeyAlloc(a, doc, "chunks", 10);
+            defer a.free(stale);
+            const legacy = unit != null and std.mem.eql(u8, unit.?, "legacy");
+            try txn.put(stale, if (legacy) rows[0] else "{\"text\":\"obsolete\"}");
+            if (legacy) continue;
+            const scope = try manifest.scopedKeyAlloc(a, doc, "chunks", unit);
+            defer a.free(scope);
+            const empty = unit != null and std.mem.eql(u8, unit.?, "empty");
+            for (1..3) |incarnation| {
+                var builder = manifest.Builder.init();
+                if (!empty) for (rows, 0..) |row, i| try builder.append(@intCast(i), row);
+                var plan = try generations.Plan.init(a, scope, try generations.Spec.init(authority, scope, @splat(3), builder.finish(), incarnation));
+                defer plan.deinit();
+                _ = try plan.begin(&txn);
+                if (!empty) {
+                    var append = try generations.PreparedAppend.init(a, &plan, try plan.load(&txn), &rows);
+                    defer append.deinit();
+                    _ = try append.stage(&plan, &txn);
+                }
+                if (incarnation == 1) _ = try plan.publish(&txn, null, struct {
+                    pub fn validate(_: @This(), _: anytype) !void {}
+                }{});
+            }
+        }
+        try txn.commit();
+    }
+    const count = try db.core.index_manager.resetFullTextIndexForArtifactRebuild(store, "parts");
+    try std.testing.expectEqual(5, count);
+    var result = try db.search(a, .{ .return_mode = .member, .index_name = "parts", .full_text = .{ .match = .{ .field = "text", .text = "selected" } }, .limit = 8 });
+    defer result.deinit();
+    try std.testing.expectEqual(5, result.total_hits);
+    // Only default_chunks opted in, and its binary member is a text deletion.
+    try std.testing.expectEqual(1, try db.core.index_manager.resetFullTextIndexForArtifactRebuild(store, "implicit"));
+}
+
+test "ordered artifact inventory named extraction backfill resumes inside the selected directory and ignores shadowed units" {
+    const a = std.testing.allocator;
+    const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
+    const manager_mod = @import("catalog/index_manager.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/unit-backfill", .{tmp.sub_path});
+    defer a.free(path);
+    var db = try db_mod.DB.open(a, path, .{ .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.setSchemaJson(a, "{}");
+    try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .producer_json = "{\"type\":\"document_extraction\"}" });
+    try db.addIndex(.{ .name = "pages", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"units\"}]}" });
+    const store = db.core.store;
+    const manager = db.core.index_manager;
+    const doc = "doc\x00x";
+    const scope = try scopes.extractionKeyAlloc(a, doc, "units");
+    defer a.free(scope);
+    const authority: publication.Authority = .{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) };
+    const root = try keys.artifactNamedPrefixAlloc(a, doc, "asset", "units");
+    defer a.free(root);
+    var parent_ordinal: u32 = undefined;
+    const orphan = try keys.documentUnitArtifactKeyAlloc(a, doc, "units", "removed");
+    defer a.free(orphan);
+    const rows = [_]Entry{
+        .{ .name = "root", .value = "{\"unit_count\":2}" },
+        .{ .name = "\x01z", .value = "{\"text\":\"selected first\"}" },
+        .{ .name = "\x01a\x00b", .value = "{\"text\":\"selected second\"}" },
+    };
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try @import("../source_authority.zig").bind(&txn, .native, authority.namespace);
+        try txn.commit();
+    }
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(root, rows[0].value);
+        try txn.put(orphan, "{\"text\":\"obsolete\"}");
+        // Raw binary document IDs can coincide with an encoded member ID.
+        // A parent filter must resolve both units to the source's ordinal.
+        const first_key = try keys.documentUnitArtifactKeyAlloc(a, doc, "units", "z");
+        defer a.free(first_key);
+        for ([_][]const u8{ doc, first_key }, 0..) |id, i| {
+            const primary = try keys.documentKeyAlloc(a, id);
+            defer a.free(primary);
+            try txn.put(primary, "{}");
+            const identity = try @import("doc_identity.zig").ensureOrdinalForNamespaceTxn(a, &txn, db.core.identity_namespace, 1, id);
+            if (i == 0) parent_ordinal = identity.ordinal;
+        }
+        try publication.stageAuthority(&txn, .{ .mode = .activate, .namespace = authority.namespace, .authority_epoch = authority.epoch, .catalog_digest = authority.catalog_digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) });
+        for (1..3) |incarnation| {
+            var staged = rows;
+            if (incarnation == 2) staged[1] = .{ .name = "\x01future", .value = "{\"text\":\"staged\"}" };
+            var builder = manifest.Builder.init();
+            for (staged, 0..) |entry, ordinal| {
+                const encoded = try encodeEntry(a, entry);
+                defer a.free(encoded);
+                try builder.append(@intCast(ordinal), encoded);
+            }
+            var plan = try Plan.init(a, scope, try generations.Spec.init(authority, scope, @splat(3), builder.finish(), incarnation));
+            defer plan.deinit();
+            _ = try plan.begin(&txn);
+            var append = try PreparedAppend.init(a, &plan, try plan.core.load(&txn), &staged);
+            defer append.deinit();
+            _ = try append.stage(&plan, &txn);
+            if (incarnation == 1) _ = try plan.publish(&txn, null, struct {
+                pub fn validate(_: @This(), _: anytype) !void {}
+            }{});
+        }
+        try txn.commit();
+    }
+    manager_mod.test_text_backfill_batch_size = 1;
+    defer manager_mod.test_text_backfill_batch_size = null;
+    const Yield = struct {
+        fn requested(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    var token: u8 = 0;
+    {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        var first = try manager.rebuildFullTextIndexFromReadTxnSlice(store, &read, "pages", null, .{ .yield_check = .{ .ptr = &token, .is_requested = Yield.requested } });
+        defer first.deinit(a);
+        try std.testing.expectEqual(1, first.rebuilt);
+        const cursor = first.resume_key orelse return error.MissedYield;
+        var rest = try manager.rebuildFullTextIndexFromReadTxnSlice(store, &read, "pages", cursor, .{});
+        defer rest.deinit(a);
+        try std.testing.expect(rest.resume_key == null);
+        try std.testing.expectEqual(2, rest.rebuilt);
+        const snapshot = manager.textIndexEntry("pages").?.persistent.acquireSnapshot();
+        defer snapshot.release();
+        for (0..2) |i| try std.testing.expectEqual(@as(?u32, parent_ordinal), try snapshot.docOrdinal(@intCast(i)));
+    }
+    try std.testing.expectEqual(2, try manager.resetFullTextIndexForArtifactRebuild(store, "pages"));
+    var result = try db.search(a, .{ .return_mode = .member, .index_name = "pages", .full_text = .{ .match = .{ .field = "text", .text = "selected" } }, .limit = 3 });
+    defer result.deinit();
+    try std.testing.expectEqual(2, result.total_hits);
+}
+
 test "ordered artifact inventory named extraction directory resumes lookup enumeration and metadata-only retirement" {
     const alloc = std.testing.allocator;
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
