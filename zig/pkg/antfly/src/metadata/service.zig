@@ -12272,7 +12272,10 @@ pub const MetadataHttpService = struct {
         try activateStatementFor(self, record.table_id, .{
             .incarnation = incarnation,
             .generation = fence.generation,
-            .definition = metadata_table_manager.tableDefinitionFingerprint(record),
+            // PREPARE compares against the stored definition. The routing
+            // view projects alias receipts out and can expand resolver indexes.
+            // Use it for placement and restore checks, never as the CAS key.
+            .definition = metadata_table_manager.tableDefinitionFingerprint(binding),
         }, installer, .{ .deadline_ns = deadline +| @as(u64, @intCast(view.ranges.len)) * 2 * std.time.ns_per_s, .cancellation = cancellation });
         return true;
     }
@@ -23936,9 +23939,18 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         try std.testing.expect((try store.statementProtocol(group, .{})).checkpoint.? > active.checkpoint.?);
         try std.testing.expect(!try store.hasStatementFrontier(group, head.table));
         // Retain replay compatibility with previously committed records.
+        // Alias retry receipts are part of the durable definition but not
+        // the query-facing index document returned by catalog routing.
+        _ = try svc.ensureTableTopologyProtocolReadyWithContext(.{}, metadata_topology_protocol.index_alias_lifecycle_version);
+        var alias_arena = std.heap.ArenaAllocator.init(a);
+        defer alias_arena.deinit();
+        const alias_alloc = alias_arena.allocator();
+        const aliases = @import("antfly_local_sources").api_index_metadata.aliases;
+        const ready = try std.json.parseFromSliceLeaky(std.json.Value, alias_alloc, "{\"complete\":true,\"evidence\":\"receipt\"}", .{});
+        const indexes = try aliases.put(alias_alloc, "{\"text\":{\"type\":\"full_text\",\"_index_incarnation\":41}}", "live", .{ .index = "text", .idempotency_key = "1" }, ready, 1);
         _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .apply_table_topology = .{ .create = .{
             .expected_transition_generation = 0,
-            .table = .{ .table_id = head.table, .name = "docs", .min_ranges = 1, .requires_statement_timeline = true },
+            .table = .{ .table_id = head.table, .name = "docs", .min_ranges = 1, .requires_statement_timeline = true, .indexes_json = indexes },
             .ranges = &.{.{ .group_id = 100, .range_id = 100, .table_id = head.table, .start_key = "" }},
         } } });
         try std.testing.expect((try store.statementProtocol(group, .{})).requires_timeline);
@@ -23946,7 +23958,7 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
         const key = pair.public_key.toBytes();
         _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .register_node = .{ .node_id = 1, .role = "data", .lifecycle = metadata_table_manager.node_lifecycle_active } });
-        _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .register_store = .{ .store_id = 1, .node_id = 1, .reporter_incarnation = 1, .replica_root_incarnation = 1, .replica_root_public_key = key, .role = "data", .live = true } });
+        _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .register_store = .{ .store_id = 1, .node_id = 1, .reporter_incarnation = 1, .replica_root_incarnation = 1, .replica_root_public_key = key, .role = "data", .live = true, .artifact_sources_protocol_version = 4 } });
         const enrollment = try @import("store_root_enrollment.zig").Request.sign(.{ .metadata_incarnation = incarnation, .node_id = 1, .store_id = 1, .root_incarnation = 1, .public_key = key }, seed);
         const encoded = try std.json.Stringify.valueAlloc(a, enrollment, .{});
         defer a.free(encoded);
@@ -23957,6 +23969,9 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
             .expected_target_drain_requested = false,
             .replacement = .{ .record = .{ .group_id = 100, .replica_id = 1, .local_node_id = 1 }, .store_id = 1, .peer_node_ids = &.{1}, .serving_state = .serving },
         } });
+        const query_catalog = try store.captureCatalogTableDefinition(alias_alloc, group, "docs", null);
+        try std.testing.expectEqual(1, query_catalog.tables.len);
+        try std.testing.expect(!std.mem.eql(u8, indexes, query_catalog.tables[0].indexes_json));
         var route: [1]durable.Base.Range = undefined;
         const base = (try store.statementBase(group, incarnation, head.table, &.{100}, &route, .{})) orelse return error.MissingStatementRoute;
         var current = head;

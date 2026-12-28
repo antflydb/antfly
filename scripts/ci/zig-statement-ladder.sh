@@ -59,6 +59,7 @@ if [[ "$stage" == release ]]; then
         "metadata table topology protocol requires timeline decoding before fresh CREATE"
         "metadata table topology protocol requires timeline decoding for system catalog reservations"
         "statement recovery drains only completed fresh activations and yields on a bounded budget"
+        "statement frontier legacy replay requires explicit commands and preserves the head across service rounds"
         "dense query bundle preserves serving owners on denied replacement until slow readers release"
         "selected owner readiness compiled statement base owns the whole route"
         "time series pinned pending replacements rank scalar terms by text and preserve typed composite keys"
