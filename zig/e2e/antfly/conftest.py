@@ -1258,7 +1258,13 @@ def _standalone_stateful_command(
 
 
 def _metadata_command(
-    binary: str, *, host: str, raft_port: int, admin_port: int, root: Path
+    binary: str,
+    *,
+    host: str,
+    raft_port: int,
+    admin_port: int,
+    root: Path,
+    health_port: int | None = None,
 ) -> list[str]:
     return [
         binary,
@@ -1272,7 +1278,8 @@ def _metadata_command(
         "--api-port",
         str(admin_port),
         "--health",
-        "false",
+        "true" if health_port is not None else "false",
+        *(["--health-port", str(health_port)] if health_port is not None else []),
         "--data-dir",
         str(root),
         "--raft-tick-ms",
@@ -1436,6 +1443,13 @@ class StatefulAntflyServer:
             if self.pgwire_port is not None:
                 self.data_ports += (self.pgwire_port,)
             self.metadata_admin_url = f"http://{host}:{self.metadata_admin_port}"
+            self.metadata_ports = (self.metadata_port, self.metadata_admin_port)
+            self.metadata_health_port = None
+            self.metadata_health_url = None
+            if os.getenv("ANTFLY_COMPARISON_DEBT") == "1":
+                self.metadata_health_port = self.port_reservations.reserve()
+                self.metadata_ports += (self.metadata_health_port,)
+                self.metadata_health_url = f"http://{host}:{self.metadata_health_port}"
             setup.pop_all()
 
         try:
@@ -1473,6 +1487,7 @@ class StatefulAntflyServer:
             raft_port=self.metadata_port,
             admin_port=self.metadata_admin_port,
             root=self.root,
+            health_port=self.metadata_health_port,
         )
         if self.metadata_config_path is not None:
             metadata_command.extend(["--config", str(self.metadata_config_path)])
@@ -1484,7 +1499,7 @@ class StatefulAntflyServer:
                 "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD": AUTH_BOOTSTRAP_PASSWORD,
             }
         self.metadata_proc = self.port_reservations.handoff_to(
-            (self.metadata_port, self.metadata_admin_port),
+            self.metadata_ports,
             lambda: subprocess.Popen(
                 metadata_command,
                 env=metadata_env,
@@ -1589,8 +1604,7 @@ class StatefulAntflyServer:
     def pause(self, *, crash: bool = False) -> None:
         self._stop_processes(crash=crash)
         self.port_reservations.ensure_reserved(
-            self.metadata_port,
-            self.metadata_admin_port,
+            *self.metadata_ports,
             *self.data_ports,
         )
 

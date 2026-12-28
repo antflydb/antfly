@@ -1438,6 +1438,88 @@ def test_native_capture_conflicts_keep_only_bounded_states(monkeypatch):
     }
 
 
+def metadata_read_sample(server):
+    """Keep the metadata process and its scrape window distinct from data."""
+    url = getattr(server, "metadata_health_url", None)
+    if not url:
+        return {}
+    sent = time.monotonic_ns()
+    response = requests.get(url + "/metrics", timeout=5, allow_redirects=False)
+    received = time.monotonic_ns()
+    response.raise_for_status()
+    values = {}
+    for line in response.text.splitlines():
+        name, _, value = line.partition(" ")
+        if (
+            name
+            in (
+                "antfly_metadata_read_registrations_total",
+                "antfly_metadata_read_joins_total",
+                "antfly_metadata_read_submissions_total",
+                "antfly_metadata_read_retries_total",
+                "antfly_service_read_index_requests_total",
+            )
+            and value.isdecimal()
+        ):
+            values[name] = int(value)
+    # Older controls may only report accepted submissions. Never infer
+    # zero retries or joins from an absent counter.
+    if not values:
+        return {}
+    values.update(sent_ns=sent, received_ns=received)
+    if "X-Antfly-Metrics-Generation" in response.headers:
+        values["generation"] = int(response.headers["X-Antfly-Metrics-Generation"])
+        values["age_ms"] = int(response.headers["X-Antfly-Metrics-Age-Ms"])
+    return {"metadata_reads": values}
+
+
+def test_metadata_quorum_probes_keep_their_own_generation(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from conftest import _metadata_command
+
+    args = dict(host="127.0.0.1", raft_port=1, admin_port=2, root=tmp_path)
+    disabled = _metadata_command("antfly", **args)
+    assert "--health-port" not in disabled
+    assert disabled[disabled.index("--health") + 1] == "false"
+    enabled = _metadata_command("antfly", **args, health_port=3)
+    assert enabled[enabled.index("--health-port") + 1] == "3"
+    assert enabled[enabled.index("--health") + 1] == "true"
+    assert metadata_read_sample(SimpleNamespace()) == {}
+
+    def get(url, *, timeout, allow_redirects):
+        assert url == "http://localhost:3/metrics"
+        assert timeout == 5 and not allow_redirects
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            headers={
+                "X-Antfly-Metrics-Generation": "4",
+                "X-Antfly-Metrics-Age-Ms": "817",
+            },
+            text=(
+                "antfly_service_read_index_requests_total 51\n"
+                "antfly_metadata_read_registrations_total 81\n"
+                "antfly_metadata_read_joins_total 31\n"
+                "antfly_metadata_read_submissions_total 53\n"
+                'antfly_metadata_read_retries_total{table="private"} 7\n'
+            ),
+        )
+
+    monkeypatch.setattr(requests, "get", get)
+    sample = metadata_read_sample(
+        SimpleNamespace(metadata_health_url="http://localhost:3")
+    )
+    values = sample["metadata_reads"]
+    assert values.pop("sent_ns") <= values.pop("received_ns")
+    assert values == dict(
+        antfly_service_read_index_requests_total=51,
+        antfly_metadata_read_registrations_total=81,
+        antfly_metadata_read_joins_total=31,
+        antfly_metadata_read_submissions_total=53,
+        generation=4,
+        age_ms=817,
+    )
+
+
 def debt_sample(server):
     sent = time.monotonic_ns()
     response = requests.get(
@@ -4976,6 +5058,7 @@ def test_hourly_comparison(stateful_api):
                     "after_pause": after_pause,
                     **usage,
                     **debt_sample(api._server),
+                    **metadata_read_sample(api._server),
                     "finished_ns": time.monotonic_ns(),
                 }
             )
