@@ -271,6 +271,7 @@ class OwnerLinkFault:
         self.window = window
         self.lock = threading.Lock()
         self.healed = False
+        self.data_procs_after_heal = ()
         self.hits = set()
         self.raft_cut = threading.Event()
         self.raft_seen = threading.Event()
@@ -696,8 +697,19 @@ class OwnerLinkFault:
         with self.lock:
             return set(self.hits)
 
-    def reject_before_proposal(self, index, body):
+    def reject_before_proposal(self, index, body, *, method, path):
         with self.lock:
+            # The advertised proxy outlives a stopped voter. Refuse a new
+            # routed batch before dispatch, even for opaque batch envelopes.
+            # Never use process state to classify a failed upstream send.
+            if (
+                method == "POST"
+                and path.startswith("/internal/v1/groups/")
+                and path.endswith("/batch-routed-v1")
+                and index < len(self.data_procs_after_heal)
+                and self.data_procs_after_heal[index].poll() is not None
+            ):
+                return True
             if (
                 not self.reject_first_completion
                 or self.rejected_completion is not None
@@ -728,8 +740,10 @@ class OwnerLinkFault:
                 None,
             )
 
-    def heal(self):
+    def heal(self, *, data_procs=()):
         with self.lock:
+            # Keep the live slots. Restart replaces each process in place.
+            self.data_procs_after_heal = data_procs
             self.healed = True
             self.pause_after_accept = False
 
@@ -1723,6 +1737,30 @@ class GuardedAdoptionFault(OwnerLinkFault):
             self.finish = None
 
 
+def test_guarded_adoption_refuses_only_undispatched_batches_to_stopped_owners():
+    from unittest.mock import Mock
+
+    fault = GuardedAdoptionFault("guarded_adoption")
+    path = "/internal/v1/groups/7/tables/docs/batch-routed-v1"
+
+    def refused(index, method="POST", route=path):
+        # A routed batch can be opaque to the owner control decoder.
+        return fault.reject_before_proposal(index, {}, method=method, path=route)
+
+    live = Mock(poll=Mock(return_value=None))
+    stopped = Mock(poll=Mock(return_value=-9))
+    processes = [live, live, stopped]
+    assert not refused(2)
+    fault.heal(data_procs=processes)
+    assert refused(2)
+    assert not refused(0)
+    assert not refused(2, method="GET")
+    assert not refused(2, route="/internal/v1/groups/7/quepaxa/online-merge-write")
+    assert not refused(2, route="/api/v1/tables/docs/batch-routed-v1")
+    processes[2] = live
+    assert not refused(2)
+
+
 def test_guarded_adoption_fault_is_scoped_to_certified_finish():
     fault = GuardedAdoptionFault("guarded_adoption")
 
@@ -1853,7 +1891,9 @@ def owner_link_fault(request, monkeypatch):
                     return
                 if raft_blocked:
                     fault.raft_seen.set()
-                if is_owner and fault.reject_before_proposal(index, control):
+                if is_owner and fault.reject_before_proposal(
+                    index, control, method=self.command, path=self.path
+                ):
                     self.send_response(503)
                     self.send_header("X-Antfly-Raft-Batch-Outcome", "not-proposed-v1")
                     self.send_header("Content-Length", "0")

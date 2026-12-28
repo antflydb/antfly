@@ -162,7 +162,7 @@ def _interrupt_adoption(fault, cluster, table_id, donor, receiver, _table, docum
         assert wait_until(final_tail, timeout_s=30, interval_s=0.25) == state
         return state
     finally:
-        fault.heal()
+        fault.heal(data_procs=cluster.data_procs)
 
 
 def _run_mixed_merge(
