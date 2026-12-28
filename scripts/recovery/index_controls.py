@@ -980,6 +980,10 @@ def frozen_index_controls(base, key, controls, observed):
                 continue
             if not directory(index):
                 raise ValueError("changed frozen index directory")
+            # Sealed native images keep shared exact vectors directly under
+            # indexes/vector-blocks. Installation moves them to the table root.
+            if index.name == "vector-blocks":
+                check(index / "CURRENT")
             check(index / ROOT_POINTER)
             check(index / GENERATION)
             for name in INDEX_DIRECTORIES:

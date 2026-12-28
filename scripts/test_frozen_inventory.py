@@ -2019,7 +2019,17 @@ def test_restart_frozen_index_publication(voter, tmp_path, generation, fault):
 
 
 @pytest.mark.parametrize(
-    "change", ["posting", "authority", "source", "new", "duplicate", "wrong_profile"]
+    "change",
+    [
+        "posting",
+        "authority",
+        "source",
+        "blocks",
+        "omitted",
+        "new",
+        "duplicate",
+        "wrong_profile",
+    ],
 )
 def test_frozen_restart_rechecks_vector_controls(voter, tmp_path, change):
     from recovery.generations import current_generations
@@ -2034,14 +2044,17 @@ def test_frozen_restart_rechecks_vector_controls(voter, tmp_path, change):
     posting = shadow / "indexes/profiles/posting-segments/CURRENT"
     source = shadow / "source-vectors/SOURCE_CHECKPOINT"
     authority = posting.with_name("AUTHORITY")
-    for path in (posting, source, authority):
+    blocks = image / "indexes/vector-blocks/CURRENT"
+    for path in (posting, source, authority, blocks):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(bytes(32))
     # Pin the same control identities used by native vector collection.
-    for path in (source, posting):
+    for path in (source, blocks, posting):
+        if path == blocks and change == "omitted":
+            continue
         row = dict(
             **native_member(path),
-            ref=path.name,
+            ref=f"{path.parent.name}-{path.name}",
             path=str(path),
             envelope=key["path"],
             envelope_sha256=key["sha256"],
@@ -2066,9 +2079,14 @@ def test_frozen_restart_rechecks_vector_controls(voter, tmp_path, change):
         ):
             check()
         return
+    if change == "omitted":
+        with pytest.raises(ValueError, match="unlisted frozen index control"):
+            check()
+        return
     pins = check()
-    assert {posting, authority, source} <= {path for path, _ in pins}
+    assert {posting, authority, source, blocks} <= {path for path, _ in pins}
     target = {
+        "blocks": blocks,
         "posting": posting,
         "authority": authority,
         "source": source,
