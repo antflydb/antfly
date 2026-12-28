@@ -1421,7 +1421,7 @@ def query_revocation_steps(test):
     return {}
 
 
-def query_revocations(case):
+def query_revocations(case, unmatched):
     test = case.get("name")
     expected = query_revocation_steps(test)
     observed = {}
@@ -1434,13 +1434,14 @@ def query_revocations(case):
         value = prop.get("value")
         if step in observed or value not in valid:
             raise ValueError(f"invalid query revocation evidence: {test}/{step}")
+        unmatched.remove(prop)
         observed[step] = [int(status) for status in valid[value].split(":")]
     if missing := expected.keys() - observed.keys():
         raise ValueError(f"missing query revocation evidence: {test}/{sorted(missing)}")
     return observed
 
 
-def remote_document_grants(case, backend):
+def remote_document_grants(case, backend, unmatched):
     # Keep both changes and the retry bound to the same remote read surface.
     # A deleted key may be rejected by authentication or the release check.
     observations = {}
@@ -1460,6 +1461,7 @@ def remote_document_grants(case, backend):
             raise ValueError(
                 f"invalid remote document grant evidence: {backend}/{surface}"
             )
+        unmatched.remove(prop)
         observations[surface] = {
             "owner_method": method,
             "owner_status": owner,
@@ -1749,6 +1751,36 @@ def managed_rotation_progress(receipts):
     return dict(group=group, recovered_prefix=prefix, voters=voters)
 
 
+# Only the responsible testcase can consume these properties. Index the
+# entire report so duplicate or misplaced evidence cannot hide alongside
+# a complete set of passing cases, including in a selected rerun.
+CASE_EVIDENCE = {
+    "native_manifest_": "native manifest",
+    "loopback_s3_": "loopback S3 TLS",
+    "managed_sql_grant": "managed SQL grant",
+    "mixed_index_recovery": "mixed index recovery",
+    "quepaxa_restore": "QuePaxa restore",
+    "managed_checkpoint_replacement": "managed checkpoint replacement",
+    "secondary_index_recovery": "secondary index",
+    "cold_data_account": "cold data account recovery",
+    "query_revocation": "query revocation",
+    "remote_document_grant": "remote document grant",
+    "ranked_revocation": "ranked revocation",
+    "peer_recovery": "peer recovery",
+}
+
+
+def index_case_evidence(report):
+    pending = {prefix: set() for prefix in CASE_EVIDENCE}
+    for prop in report.iter("property"):
+        name = prop.get("name", "")
+        for prefix, entries in pending.items():
+            if name.startswith(prefix):
+                entries.add(prop)
+                break
+    return pending
+
+
 def verify_results(path, matrix, *, require_volume=False, selection=None):
     # Keep the full focus when selecting cases. Several checks depend on
     # the grant, backend and volume requirements of the original inventory.
@@ -1766,48 +1798,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
     seen = set()
     timings = {}
     report = ET.parse(path)
-    unmatched_manifests = {
-        prop
-        for prop in report.iter("property")
-        if prop.get("name", "").startswith("native_manifest_")
-    }
-    unmatched_s3 = {
-        prop
-        for prop in report.iter("property")
-        if prop.get("name", "").startswith("loopback_s3_")
-    }
-    # The ordinary managed-grants run shares the column selectors. Consume
-    # evidence only from the three mounted SQL cases, never at suite scope.
-    unmatched_sql = {
-        prop
-        for prop in report.iter("property")
-        if prop.get("name", "").startswith("managed_sql_grant")
-    }
-    unmatched_mixed = {
-        prop
-        for prop in report.iter("property")
-        if prop.get("name", "").startswith("mixed_index_recovery")
-    }
-    unmatched_restores = {
-        prop
-        for prop in report.iter("property")
-        if prop.get("name", "").startswith("quepaxa_restore")
-    }
-    unmatched_replacements = {
-        prop
-        for prop in report.iter("property")
-        if prop.get("name", "").startswith("managed_checkpoint_replacement")
-    }
-    unmatched_indexes = {
-        prop
-        for prop in report.iter("property")
-        if prop.get("name", "").startswith("secondary_index_recovery")
-    }
-    unmatched_accounts = {
-        prop
-        for prop in report.iter("property")
-        if prop.get("name", "").startswith("cold_data_account")
-    }
+    pending = index_case_evidence(report)
     for case in report.iter("testcase"):
         name = f"{case.get('classname')}.py::{case.get('name')}"
         if name not in expected or name in seen:
@@ -1820,7 +1811,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             properties = [
                 prop
                 for prop in case.findall("./properties/property")
-                if prop in unmatched_manifests
+                if prop in pending["native_manifest_"]
             ]
             observed = {p.get("name"): p.get("value") for p in properties}
             required = MANIFEST_EVIDENCE
@@ -1831,7 +1822,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 }
             if len(properties) != len(required) or observed != required:
                 raise ValueError(f"missing or invalid native manifest evidence: {name}")
-            unmatched_manifests.difference_update(properties)
+            pending["native_manifest_"].difference_update(properties)
             timings.setdefault("native_manifests", {})[name] = observed
         if matrix in (FOCUSED[RAFT_DERIVED_FOCUS], FOCUSED[QUEPAXA_DERIVED_FOCUS]):
             consensus = "Raft" if matrix == FOCUSED[RAFT_DERIVED_FOCUS] else "QuePaxa"
@@ -1876,7 +1867,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             )
             if [p.get("value") for p in facts] != [f"{backend}:{voters}:{profile}"]:
                 raise ValueError(f"missing or invalid secondary index evidence: {name}")
-            unmatched_indexes.remove(facts[0])
+            pending["secondary_index_recovery"].remove(facts[0])
             timings.setdefault("secondary_index_recovery", {})[name] = {
                 "backend": backend,
                 "data_voters": voters,
@@ -1894,7 +1885,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 or {p.get("value") for p in receipts} != wanted
             ):
                 raise ValueError(f"incomplete cold data account recovery: {name}")
-            unmatched_accounts.difference_update(receipts)
+            pending["cold_data_account"].difference_update(receipts)
             timings.setdefault("data_account_rotation", {})[backend] = [
                 {"voter": node, "provider": provider, "verified_directories": 4}
                 for node, provider in DATA_ACCOUNT_VOTERS.items()
@@ -1907,11 +1898,9 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 ("raft", 3) if "::test_data_raft_" in name else ("quepaxa", 1)
             )
             stores = 3 * (3 + 3 + 4 * shards)
-            receipts = [
-                prop.get("value")
-                for prop in case.findall("./properties/property")
-                if prop.get("name") == "peer_recovery"
-            ]
+            props = case.findall("./properties/property[@name='peer_recovery']")
+            pending["peer_recovery"].difference_update(props)
+            receipts = [prop.get("value") for prop in props]
             if receipts != [f"{backend}:{stores}"]:
                 raise ValueError(f"missing or invalid peer recovery evidence: {name}")
             timings.setdefault("peer_recovery", {})[name] = {
@@ -1935,19 +1924,21 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         ]
         if name in MIXED_INDEX_CASES:
             timings.setdefault("mixed_index_recovery", {})[name] = mixed_index_recovery(
-                case, name, unmatched_mixed
+                case, name, pending["mixed_index_recovery"]
             )
         if profile := RESTORE_CASES.get(name):
             timings.setdefault("quepaxa_restore", {})[name] = quepaxa_restore(
-                case, profile, unmatched_restores
+                case, profile, pending["quepaxa_restore"]
             )
         if catalog := REPLACEMENT_CASES.get(name):
             timings.setdefault("managed_checkpoint_replacement", {})[catalog] = (
-                checkpoint_replacement(case, catalog, unmatched_replacements)
+                checkpoint_replacement(
+                    case, catalog, pending["managed_checkpoint_replacement"]
+                )
             )
         if matrix == FOCUSED[MANAGED_SQL_FOCUS]:
             timings.setdefault("managed_sql_grants", {})[name] = managed_sql_grants(
-                case, unmatched_sql
+                case, pending["managed_sql_grant"]
             )
         if matrix == FOCUSED[ROTATION_FOCUS]:
             timings["local_managed_rotation"] = managed_rotation_progress(managed)
@@ -1997,15 +1988,13 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 "successor": successor,
                 "verified_directories": 6,
             }
-        if observed := query_revocations(case):
+        if observed := query_revocations(case, pending["query_revocation"]):
             timings.setdefault("query_revocation", {})[name] = observed
         if matrix == FOCUSED[RANKED_FOCUS]:
             engine = name.rsplit("[", 1)[1].removesuffix("]")
-            checks = [
-                prop.get("value")
-                for prop in case.findall("./properties/property")
-                if prop.get("name") == "ranked_revocation"
-            ]
+            props = case.findall("./properties/property[@name='ranked_revocation']")
+            pending["ranked_revocation"].difference_update(props)
+            checks = [prop.get("value") for prop in props]
             if checks != ["rerank-regrant", "embedding-regrant", RANKED_PROOFS[engine]]:
                 raise ValueError(f"invalid ranked revocation evidence: {name}")
             timings.setdefault("ranked_revocation", {})[engine] = checks
@@ -2014,7 +2003,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         if matrix == FOCUSED[REMOTE_DOCUMENT_FOCUS]:
             backend = name.rsplit("[", 1)[1].removesuffix("]")
             timings.setdefault("remote_document_grants", {})[backend] = (
-                remote_document_grants(case, backend)
+                remote_document_grants(case, backend, pending["remote_document_grant"])
             )
         elif any(
             prop.get("name", "").startswith("remote_document_grant")
@@ -2025,7 +2014,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             prop = case.find("./properties/property[@name='loopback_s3_tls']")
             if prop is None:
                 raise ValueError("missing loopback S3 TLS evidence")
-            unmatched_s3.remove(prop)
+            pending["loopback_s3_"].remove(prop)
             timings["loopback_s3_tls"] = loopback_s3.verify(
                 json.loads(prop.get("value", ""), object_pairs_hook=unique_fields)
             )
@@ -2034,22 +2023,9 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         timings.update(relay_measurements(case, name))
         timings.update(recovery_timings(case, name))
         seen.add(name)
-    if unmatched_manifests:
-        raise ValueError("misplaced native manifest evidence")
-    if unmatched_s3:
-        raise ValueError("duplicate or misplaced loopback S3 TLS evidence")
-    if unmatched_sql:
-        raise ValueError("misplaced managed SQL grant evidence")
-    if unmatched_mixed:
-        raise ValueError("misplaced mixed index recovery evidence")
-    if unmatched_restores:
-        raise ValueError("misplaced QuePaxa restore evidence")
-    if unmatched_replacements:
-        raise ValueError("misplaced managed checkpoint replacement evidence")
-    if unmatched_indexes:
-        raise ValueError("misplaced secondary index evidence")
-    if unmatched_accounts:
-        raise ValueError("misplaced cold data account recovery evidence")
+    for prefix, entries in pending.items():
+        if entries:
+            raise ValueError(f"duplicate or misplaced {CASE_EVIDENCE[prefix]} evidence")
     if missing := expected - seen:
         raise ValueError(f"missing required tests: {sorted(missing)}")
     return sorted(seen), timings

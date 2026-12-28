@@ -2209,6 +2209,43 @@ def test_cold_account_recovery_requires_each_voter_and_provider(tmp_path, change
 
 
 @pytest.mark.parametrize(
+    "focus,marker,error",
+    [
+        (local.PEER_DISK_FOCUS, "peer_recovery", "peer recovery"),
+        (local.RANKED_FOCUS, "ranked_revocation", "ranked revocation"),
+        (
+            local.REMOTE_DOCUMENT_FOCUS,
+            "remote_document_grant.get_present",
+            "remote document grant",
+        ),
+        (
+            local.REMOTE_DOCUMENT_FOCUS,
+            "query_revocation.point-filter",
+            "query revocation",
+        ),
+    ],
+)
+@pytest.mark.parametrize("scope", ["suite", "nested"])
+def test_unbound_evidence_cannot_accompany_valid_receipts(
+    tmp_path, focus, marker, error, scope
+):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[focus]
+    selection = sorted(local.expected_cases(matrix))[:1]
+    suite = results(path, selection, volume=focus in local.VOLUME_FOCUSES)
+    local.verify_results(path, matrix, selection=selection)
+    receipt = suite.find(f"./testcase/properties/property[@name='{marker}']")
+    assert receipt is not None
+    # All required checks still pass on the selected case. A second,
+    # unbound status must not be ignored, even outside a testcase.
+    parent = suite if scope == "suite" else ET.SubElement(suite[0], "system-out")
+    ET.SubElement(ET.SubElement(parent, "properties"), "property", receipt.attrib)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match=error):
+        local.verify_results(path, matrix, selection=selection)
+
+
+@pytest.mark.parametrize(
     "case_name", sorted(local.expected_cases(local.FOCUSED[local.PEER_DISK_FOCUS]))
 )
 @pytest.mark.parametrize(
