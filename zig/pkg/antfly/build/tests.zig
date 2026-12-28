@@ -4169,7 +4169,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     test_imports.configure(b, managed_raft_recovery_mod, true);
     managed_raft_recovery_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
-    const managed_raft_recovery_tests = b.addTest(.{
+    // The combined pgwire and storage suite exceeds the arm64 Mach-O
+    // branch range. Let the native final linker insert branch islands.
+    const managed_raft_recovery = @import("linked_tests.zig").add(b, .{
+        .name = "managed-raft-recovery-tests",
         .root_module = managed_raft_recovery_mod,
         // The macOS Debug pgwire and storage fixtures peaked at 16.89 GB.
         .max_rss = if (b.graph.host.result.os.tag == .macos and target.result.os.tag == .macos and optimize == .debug) 18 * 1024 * 1024 * 1024 else 0,
@@ -4281,9 +4284,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     // Initial FK placement exercises the catalog and storage apply paths
     // together and exceeds the default 16 MiB main stack in Debug.
+    const managed_raft_recovery_tests = managed_raft_recovery.executable;
     if (optimize == .debug) managed_raft_recovery_tests.stack_size = 32 * 1024 * 1024;
-    const run_managed_raft_recovery_tests = @import("../../../build_support/antfly/test_support.zig").addRequiredTestRunArtifact(b, managed_raft_recovery_tests, 15 * 60 * 1000);
-    const install_managed_raft_recovery = b.addInstallArtifact(managed_raft_recovery_tests, .{ .dest_sub_path = "managed-raft-recovery-tests" });
+    const run_managed_raft_recovery_tests = managed_raft_recovery.run(b);
+    run_managed_raft_recovery_tests.addArgs(&.{ "--require-no-skips", "--timeout-ms=900000" });
+    const install_managed_raft_recovery = b.addInstallBinFile(managed_raft_recovery_tests.getEmittedBin(), "managed-raft-recovery-tests");
     b.step("install-managed-raft-recovery-tests", "Install the Raft test driver for mixed-package recovery qualification").dependOn(&install_managed_raft_recovery.step);
     b.step("antfly-managed-raft-recovery-test", "Verify encrypted Raft quorum, enrollment, bootstrap and cold recovery").dependOn(&run_managed_raft_recovery_tests.step);
 
