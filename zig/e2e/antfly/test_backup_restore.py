@@ -9651,9 +9651,7 @@ def _exercise_cold_split_writes(
         }
 
         # Carry the published cut from the voter that will stay offline.
-        # Legacy binaries still run the existing read-index recovery checks.
-        floor = None
-        if restored and os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"):
+        if restored:
             floor = _restored_split_statement(
                 session, cluster.data_api_urls[-1], table, split[1], rows
             )
@@ -9758,7 +9756,7 @@ def _exercise_cold_split_writes(
                 recovery_endpoints[index % len(recovery_endpoints)], key, expected
             )
 
-        if floor is not None:
+        if restored:
             floor = _restored_split_statement(
                 session, recovery_endpoints[0], table, split[1], rows, floor=floor
             )
@@ -9821,7 +9819,7 @@ def _exercise_cold_split_writes(
             for key in deletes:
                 check_row(endpoint, key, None)
 
-        if floor is not None:
+        if restored:
             after = {key: row for key, row in rows.items() if key not in deletes}
             after.update(changes)
             _restored_split_statement(

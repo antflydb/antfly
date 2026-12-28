@@ -591,14 +591,9 @@ test "retained read client search cohort intersects native primary pins after co
         try std.testing.expectError(error.InvalidTimelineBaseline, database.applyOrderedTimelineBaseline(entry, instant, route.bounds));
         var unbound = opts;
         unbound.required_lineage = null;
-        if (i == 0) {
-            try std.testing.expectError(error.GenerationTransitionActive, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, unbound));
-        } else {
-            var installed = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, unbound);
-            defer installed.deinit();
-            try std.testing.expectEqual(T.tick(7), installed.read_time orelse return error.MissingVisibility);
-            try std.testing.expect(!installed.catalog_timeline);
-        }
+        // A partially or fully installed owner set cannot authorize reads
+        // without the corresponding published catalog identity.
+        try std.testing.expectError(error.CatalogGenerationChanged, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, unbound));
         try std.testing.expect(l.held == null and r.held == null);
     }
     opts.required_lineage = @as([16]u8, @splat(12));

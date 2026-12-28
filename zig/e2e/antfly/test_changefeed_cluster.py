@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import json
-import os
 import secrets
 import signal
 import time
@@ -103,9 +102,7 @@ def test_changefeed_starts_on_published_restore(
         table, table_id = backups._three_by_three_cluster_backup_restore(
             cluster, session=client
         )
-        groups = None
-        if os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE"):
-            groups = _published_feed_roster(client, base, table)
+        groups = _published_feed_roster(client, base, table)
         admitted = _changefeed_call(
             client,
             "POST",
@@ -133,8 +130,7 @@ def test_changefeed_starts_on_published_restore(
             json={"cursor": page.headers["Antfly-Changefeed-Cursor"]},
         )
         _changefeed_call(client, "DELETE", feed)
-        if groups is not None:
-            assert _published_feed_roster(client, base, table) == groups
+        assert _published_feed_roster(client, base, table) == groups
 
 
 @backups._replication_backends(enroll_store_roots=True)
@@ -228,7 +224,7 @@ def test_artifact_changefeed_keeps_its_start_after_cold_data_restart(
         _changefeed_call(client, "DELETE", feed)
 
 
-@backups._replication_backends(auth_enabled=True)
+@backups._replication_backends(auth_enabled=True, enroll_store_roots=True)
 @pytest.mark.parametrize("restart_voters", [False, True], ids=["live", "cold"])
 def test_dag_changefeed_replays_snapshot(
     distributed_feed_principal, three_by_three_backup_cluster, restart_voters
@@ -913,9 +909,7 @@ def test_changefeed_continues_after_manual_shard_split(
             timeout_s=90,
         ), cluster.debug_logs()
 
-        groups = None
-        if os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE"):
-            groups = _published_feed_roster(client, base, table, 2)
+        groups = _published_feed_roster(client, base, table, 2)
         after = {"doc:b": {"rank": 2}, "doc:y": {"rank": 3}}
         for key, value in after.items():
             backups._batch_cluster_docs_when_writable(
@@ -935,8 +929,7 @@ def test_changefeed_continues_after_manual_shard_split(
         assert observed == after
         assert _feed_page(client, feed, cursor).json()["events"] == []
         _changefeed_call(client, "DELETE", feed)
-        if groups is not None:
-            assert _published_feed_roster(client, base, table, 2) == groups
+        assert _published_feed_roster(client, base, table, 2) == groups
 
 
 @backups.both_replication_backends

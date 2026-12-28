@@ -1753,6 +1753,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "distributed query rejects a stale physical range",
         "distributed query transport failures become one retryable availability condition",
         "remote lookup transport failures preserve read availability without retrying",
+        "remote group query",
+        "public graph metric borrowed wire document authority rejects missing capability",
     };
     const lib_api_distributed_query_availability_tests = @import("linked_tests.zig").add(b, .{
         .name = "api-distributed-query-availability-tests",

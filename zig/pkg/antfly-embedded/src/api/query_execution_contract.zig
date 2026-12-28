@@ -701,18 +701,6 @@ fn binaryFilterForWire(json: []const u8, cached: ?*const filter_predicate.Parsed
     return if (parsed.matches(json)) parsed else null;
 }
 
-/// Released owners understand the admitted JSON but may reject the binary
-/// representation. Remove only the borrowed caches on a retry. Keep both
-/// predicates and the independent verification policy unchanged.
-pub fn retryWithJsonFilters(req: *db_mod.types.SearchRequest) bool {
-    const bound = req.doc_filter_bindings.len > 0;
-    if (binaryFilterForWire(req.filter_query_json, req.parsed_filter, bound) == null and
-        binaryFilterForWire(req.exclusion_query_json, req.parsed_exclusion, bound) == null) return false;
-    req.parsed_filter = null;
-    req.parsed_exclusion = null;
-    return true;
-}
-
 fn appendFilterWireField(
     alloc: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(u8),

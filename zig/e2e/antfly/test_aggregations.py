@@ -866,12 +866,11 @@ def test_distributed_minimum_revisions(stateful_api, shards):
     """Reuse one opaque bound across ranking, hybrid and aggregate requests."""
     api = stateful_api
     name = f"minimum_{time.time_ns()}"
-    explicit = api.uses_stateful_raft and explicit_statement_enrollment()
-    if explicit:
+    if api.uses_stateful_raft and explicit_statement_enrollment():
         enroll_local_owner(api)
     _create_domain_table(api, name, shards, _spread_key)
     timeline = api.get_table(name).get("statement_ready") is True
-    if explicit:
+    if api.uses_stateful_raft:
         assert timeline, "replicated CREATE did not activate its statement timeline"
     issued_times = {}
     search = {
@@ -1022,6 +1021,8 @@ def test_distributed_minimum_revisions(stateful_api, shards):
                 assert reopened["revision_token"] == future, reopened
         api.delete_table(name)
         _create_domain_table(api, name, shards, _spread_key)
+        if api.uses_stateful_raft:
+            assert api.get_table(name).get("statement_ready") is True
         status, replacement = read(search)
         assert status == 200, replacement
         assert replacement["revision_token"] != floors
@@ -1038,8 +1039,7 @@ def test_distributed_minimum_revisions(stateful_api, shards):
 def test_grouped_hourly_statement(stateful_api, shards):
     """Rank the merged series and count every matching row at one revision."""
     api = stateful_api
-    explicit = api.uses_stateful_raft and explicit_statement_enrollment()
-    if explicit:
+    if api.uses_stateful_raft and explicit_statement_enrollment():
         enroll_local_owner(api)
     name = f"grouped_hourly_{shards}_{time.time_ns()}"
     config, recipe = hourly_config(shards, "indexed")
@@ -1057,7 +1057,7 @@ def test_grouped_hourly_statement(stateful_api, shards):
     ]
     finish_create_table(api, name, api._request("POST", f"/tables/{name}", config))
     timeline = api.get_table(name).get("statement_ready") is True
-    if explicit:
+    if api.uses_stateful_raft:
         assert timeline, "replicated CREATE did not activate its statement timeline"
 
     hours, _ = hourly_fields()

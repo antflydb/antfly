@@ -283,6 +283,8 @@ for required in \
     "data raft row protocol preflight never strips producer identity to satisfy an older decoder" \
     "data server registered data raft uses wal state backend by default" \
     "metadata raft apply store statement frontier fresh queue survives PREPARE snapshot until activation" \
+    "metadata raft apply store statement frontier reserves a marked restore before owner work" \
+    "metadata raft apply store statement frontier ignores old restore identities and progress" \
     "metadata raft apply store statement frontier identifies reserving creates across wire formats" \
     "metadata raft apply store statement frontier fences retained and applied creates before PREPARE" \
     "metadata raft apply store statement frontier refuses to enroll unmarked tables after cold open" \
@@ -329,7 +331,9 @@ for required in \
     "statement repair no worker producer publication preserves earlier text insertions" \
     "statement repair no worker graph suffix cannot certify an untrusted checkpoint" \
     "statement repair rejects a future progress cursor before asynchronous graph appends" \
-    "retained read client search cohort unwinds an unadmitted join exactly once" \
+    "remote group query never retries without principal verification" \
+    "remote group query rejects incompatible filters with one request per operation" \
+    "public graph metric borrowed wire document authority rejects missing capability without downgrading" \
     "retained read client search cohort bounds fallback identity snapshots through pinned routing" \
     "retained read client search cohort keeps request and admission cancellation independent" \
     "statement repair no worker graph source TTL rejects untrusted checkpoints at the journal tip" \

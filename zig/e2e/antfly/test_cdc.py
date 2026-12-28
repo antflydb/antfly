@@ -3359,8 +3359,7 @@ def test_public_changefeed_bootstraps_multiple_partitions_and_replays():
                 timeout=15,
             )
             assert write.status_code == 201, write.text
-            if os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE"):
-                assert write.json()["status"] == "committed", write.text
+            assert write.json()["status"] == "committed", write.text
             row = client.get(
                 f"{table_url}/documents/post-cut",
                 params={"consistency": "read_index", "fields": "phase"},
@@ -3423,12 +3422,12 @@ def _exercise_partitioned_changefeed(
             timeout=15,
         )
 
-    groups = None
-    if os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE") and rejected_cycle is None:
-        groups = _published_feed_roster(client, base, table)
-    seeded = write(seeds, sync_level="full_index" if groups is not None else "write")
+    groups = _published_feed_roster(client, base, table)
+    # The cold DAG case exercises cycle rejection after a write-level seed.
+    sync_level = "full_index" if rejected_cycle is None else "write"
+    seeded = write(seeds, sync_level=sync_level)
     seeded.raise_for_status()
-    if groups is not None:
+    if sync_level == "full_index":
         assert seeded.status_code == 201, seeded.text
         assert seeded.json()["status"] == "committed", seeded.text
         # Ask the same authenticated owners for a primary count and page.
@@ -3514,10 +3513,9 @@ def _exercise_partitioned_changefeed(
     else:
         pytest.fail(debug_logs())
     call("DELETE", feed)
-    if groups is not None:
-        # A restarted voter must still publish each original group through
-        # the native timeline after enrollment, acknowledgment and removal.
-        assert _published_feed_roster(client, base, table) == groups
+    # A restarted voter must still publish each original group through
+    # the native timeline after enrollment, acknowledgment and removal.
+    assert _published_feed_roster(client, base, table) == groups
 
 
 def test_public_changefeed_multiple_tables_use_independent_row_filters():

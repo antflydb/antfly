@@ -3632,7 +3632,6 @@ pub const ProvisionedTableReadSource = struct {
 
             fn admit(
                 self: *@This(),
-                catalog: table_catalog.CatalogSource,
                 join: ?*JoinStatement,
                 ranges: []const *const metadata_table_manager.RangeRecord,
                 cleanup: *@import("search_cohort.zig").LeaseCleanup,
@@ -3646,7 +3645,6 @@ pub const ProvisionedTableReadSource = struct {
                     }
                 }
                 try requireRankedRanges(&self.pins, ranges);
-                try table_catalog.validateStatementTimeline(catalog, self.pins.read_time != null, self.pins.catalog_timeline);
                 try checkQueryDeadline(.{ .execution_deadline_ns = cleanup.deadline_ns, .cancellation = cleanup.cancellation });
             }
 
@@ -4041,13 +4039,12 @@ pub const ProvisionedTableReadSource = struct {
             };
         }
         var last_retry: ?anyerror = null;
-        // Backpressure alone omits proof displacement and partial installation.
+        // Backpressure alone omits proof displacement.
         // Count each failed acquisition once, before releasing its turn.
         var failed_phases: @TypeOf(turn.conflicts) = @splat(0);
-        var installing_attempts: usize = 0;
         errdefer {
             if (platform_time.monotonicNs() >= deadline)
-                std.log.warn("statement admission expired err={s} local={} shards={d} attempts={d} busy_captures={d} window_retries={d} elapsed_ms={d} queued_polls={d} shared={} offers={d} phase={s} group={d} last_busy_group={d} busy_by_phase={any} failed_by_phase={any} installing={d} capture_failures={any} alignment_repins={d} interval_repins={d} fence_misses={d} unavailable={d} waiting_group={d} lower={d} upper={d} lag={d}", .{ @errorName(last_retry orelse error.Timeout), local, prepared.group_ids.len, attempts, busy_captures, turn.window_retries, (platform_time.monotonicNs() -| start) / std.time.ns_per_ms, queued_polls, turn.queue != null, turn.offers, @tagName(turn.phase), turn.group, turn.last_busy_group, turn.conflicts, failed_phases, installing_attempts, turn.capture_failures, turn.alignment_repins, turn.interval_repins, turn.fence_misses, turn.prefix_misses, turn.waiting_group, turn.waiting_lower, turn.waiting_upper, turn.waiting_lag });
+                std.log.warn("statement admission expired err={s} local={} shards={d} attempts={d} busy_captures={d} window_retries={d} elapsed_ms={d} queued_polls={d} shared={} offers={d} phase={s} group={d} last_busy_group={d} busy_by_phase={any} failed_by_phase={any} capture_failures={any} alignment_repins={d} interval_repins={d} fence_misses={d} unavailable={d} waiting_group={d} lower={d} upper={d} lag={d}", .{ @errorName(last_retry orelse error.Timeout), local, prepared.group_ids.len, attempts, busy_captures, turn.window_retries, (platform_time.monotonicNs() -| start) / std.time.ns_per_ms, queued_polls, turn.queue != null, turn.offers, @tagName(turn.phase), turn.group, turn.last_busy_group, turn.conflicts, failed_phases, turn.capture_failures, turn.alignment_repins, turn.interval_repins, turn.fence_misses, turn.prefix_misses, turn.waiting_group, turn.waiting_lower, turn.waiting_upper, turn.waiting_lag });
         }
         defer turn.leave();
         var jitter = std.Random.DefaultPrng.init(start ^ @intFromPtr(prepared));
@@ -4077,22 +4074,18 @@ pub const ProvisionedTableReadSource = struct {
                 turn.failAttempt();
                 failed_phases[@backingInt(turn.phase)] +|= 1;
                 if (err == error.CatalogRoutingSnapshotTimeout) return error.Timeout;
-                // An idle close or the very first migration entry can displace
-                // a frozen proof. Pre-migration routes also contend with graph
-                // replay while pinning. No owner has begun evaluation here.
+                // An idle close can displace a frozen proof. Graph replay
+                // can contend with pinning before any owner begins evaluation.
                 const displaced = turn.canRediscoverOwner(err) or (err == error.ReadUnavailable and
                     (prepared.statement_timeline != null or switch (turn.phase) {
                         .fence, .pin, .validate => true,
                         else => false,
                     }));
-                const installing = err == error.GenerationTransitionActive and prepared.statement_timeline == null and turn.phase == .visibility;
-                if (!displaced and !installing and err != error.Backpressured and err != error.IndexRebuilding and err != error.StatementFloorPending) {
+                if (!displaced and err != error.Backpressured and err != error.IndexRebuilding and err != error.StatementFloorPending) {
                     statementFailure(@tagName(turn.phase), err);
                     if (err == error.CatalogGenerationChanged) std.log.debug("statement admission generation changed phase={s} timeline={} shards={d}", .{ @tagName(turn.phase), prepared.statement_timeline != null, prepared.group_ids.len });
                     return err;
                 }
-                if (installing) installing_attempts += 1;
-                if (installing and (last_retry == null or last_retry.? != error.GenerationTransitionActive)) std.log.debug("statement admission awaiting range timeline installation shards={d}", .{prepared.group_ids.len});
                 // Failed capture has unwound every owner. Drop structural
                 // admission before waiting so the next attempt can align
                 // replay and revalidate the pinned topology independently.
@@ -6720,7 +6713,7 @@ pub const ProvisionedTableReadSource = struct {
             try self.acquireLocalRankedCohort(a, table, prepared, req, cleanup)
         else
             .{ .pins = try self.acquireOwnerRankedCohort(a, table, prepared, ranges, req, consistency, cleanup), .direct = {} };
-        try candidate.admit(self.catalog, self.join_statement, ranges, cleanup);
+        try candidate.admit(self.join_statement, ranges, cleanup);
         return candidate;
     }
 
@@ -6976,15 +6969,12 @@ pub const ProvisionedTableReadSource = struct {
         }
         meta.revision_table_id = pins.readers[0].proof.table_id;
         meta.revision_domain = pins.revision_domain;
-        if (pins.catalog_timeline) {
+        if (pins.read_time) |read_time| {
             meta.statement_lineage = (pins.readers[0].proof.visibility_window orelse {
                 telemetry.failure = error.IndexRebuilding;
                 return error.IndexRebuilding;
             }).lineage;
-            meta.statement_read_time = @backingInt(pins.read_time orelse {
-                telemetry.failure = error.IndexRebuilding;
-                return error.IndexRebuilding;
-            });
+            meta.statement_read_time = @backingInt(read_time);
         }
         stats.execution_ns = platform_time.monotonicNs() -| telemetry.start_ns;
         if (meta.aggregation_execution) |route| {
@@ -11245,7 +11235,7 @@ fn collectHostedSearchRequestTextStatsParallel(
                     table_name_inner,
                     body_inner,
                 ),
-                .remote => |remote| queryTextStatsRemote(source.internalExecutor(), arena, remote.base_uri, group_id, table_name_inner, body_inner, req_inner),
+                .remote => |remote| textStatsRemote(source.internalExecutor(), arena, remote.base_uri, group_id, table_name_inner, body_inner, req_inner),
             } catch |err| {
                 slot.err = err;
                 return;
@@ -21180,7 +21170,7 @@ fn collectHostedSearchRequestTextStats(
                     table_name,
                     body,
                 )) orelse return error.TableNotFound,
-                .remote => |remote| (try queryTextStatsRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, body, group_req)) orelse return error.TableNotFound,
+                .remote => |remote| (try textStatsRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, body, group_req)) orelse return error.TableNotFound,
             };
             defer response.deinit(alloc);
             shard_stats[i] = try parseTextStatsResponse(alloc, response.json);
@@ -21213,7 +21203,7 @@ fn collectHostedSearchRequestTextStats(
         const route = routes[i];
         var response = switch (route) {
             .local => (try self.groupLocalSource().textStatsGroupLocal(alloc, group_id, table_name, body)) orelse return error.TableNotFound,
-            .remote => |remote| (try queryTextStatsRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, body, req)) orelse return error.TableNotFound,
+            .remote => |remote| (try textStatsRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, body, req)) orelse return error.TableNotFound,
         };
         defer response.deinit(alloc);
         shard_stats[i] = try parseTextStatsResponse(alloc, response.json);
@@ -21673,13 +21663,9 @@ fn queryRemoteWithScratch(
     req: db_mod.types.SearchRequest,
 ) !db_mod.types.SearchResult {
     var result = queryResponseRemote(executor, scratch, base_uri, group_id, table_name, req) catch |err| {
-        if ((req.document_authority_mode == .hydrate or req.document_authority_mode == .lookup) and err == error.UnexpectedHttpStatus) return error.StorageReadTemporarilyUnavailable;
-        if (req.document_authority_mode != .candidates or err != error.UnexpectedHttpStatus) return err;
-        var legacy = req;
-        legacy.document_authority_mode = .none;
-        legacy.document_authority_group = 0;
-        legacy.include_stored = true;
-        return queryRemoteWithScratch(executor, alloc, scratch, base_uri, group_id, table_name, legacy);
+        if (req.document_authority_mode != .none and err == error.UnexpectedHttpStatus)
+            return error.StorageReadTemporarilyUnavailable;
+        return err;
     };
     defer result.deinit(scratch);
     var parsed = if (req.document_authority_mode != .none and req.document_authority_mode != .lookup)
@@ -21693,17 +21679,8 @@ fn queryRemoteWithScratch(
     parsed.identity_read_generation = result.identity_read_generation;
     if (parsed.identity_read_generation == null and !usesRetainedQueryCarrier(req)) return error.InvalidQueryRequest;
     if (req.document_authority_mode != .none and req.document_authority_mode != .lookup) {
-        if (parsed.document_authority_version != 1) {
-            if (req.document_authority_mode != .candidates) return error.StorageReadTemporarilyUnavailable;
-            var legacy = req;
-            legacy.document_authority_mode = .none;
-            legacy.document_authority_group = 0;
-            legacy.include_stored = true;
-            parsed.deinit();
-            // errdefer owns only the live replacement if the fallback fails.
-            parsed = .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
-            return queryRemoteWithScratch(executor, alloc, scratch, base_uri, group_id, table_name, legacy);
-        }
+        // Never reopen the shard without the admitted document proof.
+        if (parsed.document_authority_version != 1) return error.StorageReadTemporarilyUnavailable;
         for (parsed.hits) |hit| {
             const proof = hit.document_authority orelse return error.InvalidRemoteResponse;
             if (proof.group != group_id or (req.document_authority_mode == .hydrate and hit.stored_data == null)) return error.InvalidRemoteResponse;
@@ -21737,18 +21714,10 @@ fn queryResponseRemote(
     var result = if (vector_body) |body| vector: {
         defer alloc.free(body);
         break :vector try client.fetchGroupVectorWorkerWithControl(base_uri, group_id, table_name, body, try queryRemainingTimeoutMs(req), cancellation_ptr);
-    } else query: while (true) {
+    } else query: {
         const body = try encodeQueryRequest(alloc, req);
         defer alloc.free(body);
-        break :query client.fetchGroupQueryWithControl(base_uri, group_id, table_name, body, try queryRemainingTimeoutMs(req), cancellation_ptr) catch |err| {
-            if (err != error.InvalidQueryRequest) return err;
-            if (local_query_contract.retryWithJsonFilters(&req)) continue;
-            if (!local_query_contract.hasPrincipalScopedValueVerification(req)) return err;
-            // Older owners reject the private field. The combined predicate
-            // stays in place and those owners can still use their index plan.
-            req.authorization_filter_query_json = "";
-            continue;
-        };
+        break :query try client.fetchGroupQueryWithControl(base_uri, group_id, table_name, body, try queryRemainingTimeoutMs(req), cancellation_ptr);
     };
     defer result.deinit(alloc);
     const owner = result.owner_allocator orelse alloc;
@@ -21788,32 +21757,9 @@ fn preflightRemote(
     req.authorization_filter_query_json = "";
     const body = try encodeQueryRequest(alloc, req);
     defer alloc.free(body);
-    var summary = client.fetchGroupQueryPreflightWithControl(base_uri, group_id, table_name, body, max_work, timeout_ms, cancellation_ptr) catch |err| retry: {
-        if (err != error.InvalidQueryRequest or !local_query_contract.retryWithJsonFilters(&req)) return err;
-        const legacy = try encodeQueryRequest(alloc, req);
-        defer alloc.free(legacy);
-        break :retry try client.fetchGroupQueryPreflightWithControl(base_uri, group_id, table_name, legacy, max_work, try queryRemainingTimeoutMs(req), cancellation_ptr);
-    };
+    var summary = try client.fetchGroupQueryPreflightWithControl(base_uri, group_id, table_name, body, max_work, timeout_ms, cancellation_ptr);
     summary.remote_shard_count = summary.shard_count;
     return summary;
-}
-
-fn queryTextStatsRemote(
-    executor: http_common.RequestExecutor,
-    alloc: std.mem.Allocator,
-    base_uri: []const u8,
-    group_id: u64,
-    table_name: []const u8,
-    input: []const u8,
-    req: db_mod.types.SearchRequest,
-) !?query_api.QueryResponse {
-    return textStatsRemote(executor, alloc, base_uri, group_id, table_name, input, req) catch |err| {
-        var legacy = req;
-        if (err != error.InvalidQueryRequest or !local_query_contract.retryWithJsonFilters(&legacy)) return err;
-        const body = try encodeQueryTextStatsRequest(alloc, legacy);
-        defer alloc.free(body);
-        return textStatsRemote(executor, alloc, base_uri, group_id, table_name, body, legacy);
-    };
 }
 
 fn textStatsRemote(
@@ -22905,7 +22851,7 @@ pub const consumer_tests = consumerTests();
 fn consumerTests() type {
     if (!(builtin.is_test and !implementation_tests_only)) return struct {};
     const Suite = struct {
-        test "remote group query retries rejected binary filters without changing the admitted request" {
+        test "remote group query rejects incompatible filters with one request per operation" {
             const a = std.testing.allocator;
             var admitted = try query_contract.parsePublicQueryRequest(a, null, "docs",
                 \\{"query":{"bool":{"filter":[{"range":{"field":"n","gte":9007199254740993}}]}},
@@ -22913,9 +22859,8 @@ fn consumerTests() type {
             );
             defer admitted.deinit(a);
             const Remote = struct {
-                req: *const db_mod.types.SearchRequest,
                 calls: usize = 0,
-                reject_all: bool = false,
+                reject: bool = false,
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.calls += 1;
@@ -22924,19 +22869,13 @@ fn consumerTests() type {
                     const envelope = parsed.value.object;
                     const query = (envelope.get("query_request") orelse parsed.value).object;
                     const is_stats = std.mem.endsWith(u8, request.uri, "/text-stats");
-                    if (self.calls % 2 == 1) {
-                        try std.testing.expect(query.contains("_filter_predicate") and query.contains("_exclusion_predicate"));
-                        return .{ .status = 400, .body = try alloc.dupe(u8, if (is_stats) "invalid text stats request" else "InvalidQueryRequest") };
-                    }
-                    try std.testing.expect(!query.contains("_filter_predicate") and !query.contains("_exclusion_predicate"));
-                    try std.testing.expectEqualStrings(self.req.filter_query_json, query.get("_filter_query_json").?.string);
-                    try std.testing.expectEqualStrings(self.req.exclusion_query_json, query.get("_exclusion_query_json").?.string);
+                    try std.testing.expect(query.contains("_filter_predicate") and query.contains("_exclusion_predicate"));
                     if (envelope.get("max_work")) |work| try std.testing.expectEqual(@as(i64, 31), work.integer);
-                    if (self.reject_all) return .{ .status = 400, .body = try alloc.dupe(u8, "InvalidQueryRequest") };
+                    if (self.reject) return .{ .status = 400, .body = try alloc.dupe(u8, if (is_stats) "invalid text stats request" else "InvalidQueryRequest") };
                     return .{ .status = 200, .body = try alloc.dupe(u8, "{}") };
                 }
             };
-            var remote: Remote = .{ .req = &admitted.req };
+            var remote: Remote = .{};
             const transport: http_common.RequestExecutor = .{ .ptr = &remote, .vtable = &.{ .execute = Remote.execute } };
             var result = try queryResponseRemote(transport, a, "http://native.test", 7, "docs", admitted.req);
             defer result.deinit(a);
@@ -22944,15 +22883,17 @@ fn consumerTests() type {
             defer summary.deinit(a);
             const body = try encodeQueryTextStatsRequest(a, admitted.req);
             defer a.free(body);
-            var stats = (try queryTextStatsRemote(transport, a, "http://native.test", 7, "docs", body, admitted.req)).?;
+            var stats = (try textStatsRemote(transport, a, "http://native.test", 7, "docs", body, admitted.req)).?;
             defer stats.deinit(a);
-            try std.testing.expectEqual(@as(usize, 6), remote.calls);
-            remote.reject_all = true;
+            try std.testing.expectEqual(@as(usize, 3), remote.calls);
+            remote.reject = true;
             try std.testing.expectError(error.InvalidQueryRequest, queryResponseRemote(transport, a, "http://native.test", 7, "docs", admitted.req));
-            try std.testing.expectEqual(@as(usize, 8), remote.calls);
+            try std.testing.expectError(error.InvalidQueryRequest, preflightRemote(transport, a, "http://native.test", 7, "docs", admitted.req, 31));
+            try std.testing.expectError(error.InvalidQueryRequest, textStatsRemote(transport, a, "http://native.test", 7, "docs", body, admitted.req));
+            try std.testing.expectEqual(@as(usize, 6), remote.calls);
         }
 
-        test "remote group query retains combined policy when an older owner rejects private verification metadata" {
+        test "remote group query never retries without principal verification" {
             const a = std.testing.allocator;
             const policy =
                 \\{"term":{"path":"/tenant","value":"allowed"}}
@@ -22966,24 +22907,19 @@ fn consumerTests() type {
                     defer forwarded.deinit(alloc);
                     try std.testing.expectEqualStrings(policy, forwarded.req.filter_query_json);
                     try std.testing.expect(forwarded.req.value_search_execution.allow_scan);
-                    if (self.calls == 1) {
-                        try std.testing.expectEqualStrings(policy, forwarded.req.authorization_filter_query_json);
-                        return .{ .status = 400, .body = try alloc.dupe(u8, "InvalidQueryRequest") };
-                    }
-                    try std.testing.expectEqualStrings("", forwarded.req.authorization_filter_query_json);
-                    return .{ .status = 200, .body = try alloc.dupe(u8, "{}") };
+                    try std.testing.expectEqualStrings(policy, forwarded.req.authorization_filter_query_json);
+                    return .{ .status = 400, .body = try alloc.dupe(u8, "InvalidQueryRequest") };
                 }
             };
             var remote: Remote = .{};
             const transport: http_common.RequestExecutor = .{ .ptr = &remote, .vtable = &.{ .execute = Remote.execute } };
-            var result = try queryResponseRemote(transport, a, "http://native.test", 7, "docs", .{
+            try std.testing.expectError(error.InvalidQueryRequest, queryResponseRemote(transport, a, "http://native.test", 7, "docs", .{
                 .filter_query_json = policy,
                 .authorization_filter_query_json = policy,
                 .order_by = &.{.{ .field = "_id" }},
                 .value_search_execution = .{ .allow_scan = true },
-            });
-            defer result.deinit(a);
-            try std.testing.expectEqual(@as(usize, 2), remote.calls);
+            }));
+            try std.testing.expectEqual(@as(usize, 1), remote.calls);
         }
 
         test "retained graph readonly rows fork the captured cut without manufacturing transaction guards" {
@@ -25714,7 +25650,7 @@ fn consumerTests() type {
                 const signal = std.atomic.Value(bool).init(reason == .cancelled);
                 var budget = sc.LeaseCleanup{ .deadline_ns = if (reason == .expired) 0 else null, .cancellation = .fromAtomic(&signal) };
                 var read = ProvisionedTableReadSource.RankedRead(false){ .pins = .{ .alloc = a, .readers = &.{} }, .direct = {} };
-                const admitted = read.admit(.{ .ptr = undefined, .vtable = undefined }, &binding, &.{}, &budget);
+                const admitted = read.admit(&binding, &.{}, &budget);
                 switch (reason) {
                     .expired => try std.testing.expectError(error.Timeout, admitted),
                     .cancelled => try std.testing.expectError(error.Cancelled, admitted),
@@ -31900,7 +31836,7 @@ fn consumerTests() type {
                 controlled_request,
                 0,
             ));
-            try std.testing.expectError(error.Timeout, queryTextStatsRemote(
+            try std.testing.expectError(error.Timeout, textStatsRemote(
                 state.iface(),
                 alloc,
                 "http://remote.test",
@@ -34780,7 +34716,7 @@ pub const document_hydration_tests = if (builtin.is_test) struct {
         try std.testing.expect(canDeferDistributedDocuments(.{}));
     }
 
-    test "public graph metric borrowed wire document authority remote capability fallback and spoof resistance" {
+    test "public graph metric borrowed wire document authority rejects missing capability without downgrading" {
         const Fixture = struct {
             capability: bool,
             calls: usize = 0,
@@ -34803,18 +34739,18 @@ pub const document_hydration_tests = if (builtin.is_test) struct {
             fn run(a: std.mem.Allocator, capability: bool) !void {
                 var fixture: @This() = .{ .capability = capability };
                 const executor: http_common.RequestExecutor = .{ .ptr = &fixture, .vtable = &.{ .execute = execute } };
-                var result = try queryRemoteWithScratch(executor, a, a, "http://remote.test", 11, "docs", .{ .include_stored = false, .document_authority_mode = .candidates, .document_authority_group = 11 });
+                var result = queryRemoteWithScratch(executor, a, a, "http://remote.test", 11, "docs", .{ .include_stored = false, .document_authority_mode = .candidates, .document_authority_group = 11 }) catch |err| {
+                    if (err != error.StorageReadTemporarilyUnavailable or capability) return err;
+                    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+                    return;
+                };
                 defer result.deinit();
                 try std.testing.expectEqual(@as(?u64, 42), result.identity_read_generation);
-                try std.testing.expectEqual(@as(usize, if (capability) 1 else 2), fixture.calls);
+                try std.testing.expect(capability);
+                try std.testing.expectEqual(@as(usize, 1), fixture.calls);
                 const hit = result.hits[0];
-                if (capability) {
-                    try std.testing.expectEqual(@as(u64, 9), hit.document_authority.?.version);
-                    try std.testing.expectEqualStrings("{\"title\":\"winner\"}", hit.stored_data.?);
-                } else {
-                    try std.testing.expect(hit.document_authority == null);
-                    try std.testing.expect(std.mem.indexOf(u8, hit.stored_data.?, "__antfly_document_authority_v1") != null);
-                }
+                try std.testing.expectEqual(@as(u64, 9), hit.document_authority.?.version);
+                try std.testing.expectEqualStrings("{\"title\":\"winner\"}", hit.stored_data.?);
             }
         };
         try Fixture.run(std.testing.allocator, true);
@@ -44835,16 +44771,7 @@ fn temporalOwnerCall(self: anytype, alloc: std.mem.Allocator, group_id: u64, tab
                 if (comptime control_only_storage_sources) if (self.local_read_source == null) break :blk null;
                 break :blk try self.requireAlgebraicPartialsLocal(alloc, group_id, table_name, body);
             },
-            .remote => |remote| algebraicPartialsRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, body, req) catch |err| retry: {
-                // v0.3 owners can reject a nested query as an invalid plan.
-                var legacy = req;
-                if ((err != error.InvalidQueryRequest and err != error.UnsupportedQueryRequest) or
-                    !local_query_contract.retryWithJsonFilters(&legacy)) return err;
-                const next = try temporalOwnerBody(alloc, table_name, legacy, group_id, shards_json);
-                defer alloc.free(next);
-                if (next.len > local_query_contract.temporal_max_bytes) return error.QueryCandidateBudgetExceeded;
-                break :retry try algebraicPartialsRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, next, legacy);
-            },
+            .remote => |remote| try algebraicPartialsRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, body, req),
         };
     } else {
         return try self.groupLocalSource().algebraicPartialsGroupLocal(alloc, group_id, table_name, body);

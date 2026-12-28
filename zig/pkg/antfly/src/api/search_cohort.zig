@@ -1004,6 +1004,10 @@ pub const Proof = struct {
         if (opts.required_lineage) |required| {
             const window = self.visibility_window orelse return error.CatalogGenerationChanged;
             if (!std.meta.eql(window.lineage, required)) return error.CatalogGenerationChanged;
+        } else if (self.visibility_window != null) {
+            // Even unanimous owners cannot substitute a timeline for the
+            // catalog's statement identity. Refresh the whole route.
+            return error.CatalogGenerationChanged;
         }
         _ = try self.fencedIdentity();
     }
@@ -1118,7 +1122,6 @@ pub fn Cohort(comptime Pin: type) type {
         revision_domain: ?[16]u8 = null,
         telemetry_statement_id: u128 = 0,
         admission: ?@import("antfly_local_sources").api_query_contract.operation_trace.Admission = null,
-        catalog_timeline: bool = false,
         read_time: ?visibility_clock.Time = null,
         /// Every phase must see the entire original cover exactly once.
         /// Validate it once before scoring, then use positional lookups.
@@ -1516,7 +1519,7 @@ fn releaseFences(fences: []Fence, held: *usize) void {
 fn sequenceDomain(opts: Options, readers: anytype) ?[16]u8 {
     var hash = std.crypto.hash.Blake3.init(.{});
     // A physical replay floor is meaningful only in the history that
-    // issued it. Preserve the wire domain of every legacy table.
+    // issued it. Keep physical and timeline-backed token domains distinct.
     if (readers[0].proof.visibility_window) |window| {
         hash.update("antfly.statement.timeline-sequences.v1");
         hash.update(&window.lineage);
@@ -1555,13 +1558,10 @@ fn commonInstant(alloc: std.mem.Allocator, readers: anytype, opts: Options) !?vi
     defer alloc.free(spans);
     const cursors = try alloc.alloc(usize, readers.len);
     defer alloc.free(cursors);
-    var present: usize = 0;
-    for (readers) |entry| {
+    for (readers, 0..) |entry, i| {
         try opts.check();
         const proof = entry.proof;
-        const window = proof.visibility_window orelse continue;
-        const i = present;
-        present += 1;
+        const window = proof.visibility_window orelse return error.CatalogGenerationChanged;
         const domain = proof.sequence_domain orelse return error.CatalogGenerationChanged;
         // An empty history still contributes its lineage and close proof.
         // Validate later owners even if this component rules out a cut.
@@ -1578,17 +1578,7 @@ fn commonInstant(alloc: std.mem.Allocator, readers: anytype, opts: Options) !?vi
             .history = if (usable) spans[i..][0..1] else &.{},
         };
     }
-    // Validate every supplied component even during installation. A bad
-    // lineage or close proof takes precedence over transient unavailability.
-    const selected = visibility_clock.select(components[0..present], @fromBackingInt(opts.floor_time orelse 0), cursors[0..present]) catch return error.CatalogGenerationChanged;
-    if (present != readers.len) {
-        // A legacy route may overlap the initial installation. Never serve
-        // a subset or fall back to a physical cut. Once the catalog
-        // binds the lineage, a missing window is a broken proof.
-        if (opts.required_lineage != null) return error.CatalogGenerationChanged;
-        return error.GenerationTransitionActive;
-    }
-    return selected;
+    return visibility_clock.select(components, @fromBackingInt(opts.floor_time orelse 0), cursors) catch return error.CatalogGenerationChanged;
 }
 
 fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), requested: Options) !Cohort(Pin) {
@@ -1757,9 +1747,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     }
     // Validate the complete logical proof before classifying freshness.
     // Even a caught-up owner may contain a partially resolved decision.
-    const versioned = for (readers) |entry| {
-        if (entry.proof.visibility_window != null) break true;
-    } else false;
+    const versioned = opts.required_lineage != null;
     var selected = if (versioned) try commonInstant(alloc, readers, opts) else null;
     const domain = sequenceDomain(opts, readers);
     if (opts.minimums.len != 0 and (domain == null or !std.meta.eql(domain, opts.floor_domain)))
@@ -1771,14 +1759,14 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         try opts.check();
         // A companion was pinned under the original overlapping fences.
         // Replacing only one relation would break that statement boundary.
-        if (selected == null and opts.required_lineage != null and opts.companion == null and opts.replay_budget != null)
+        if (selected == null and opts.companion == null and opts.replay_budget != null)
             selected = try alignWindows(Pin, alloc, participants, readers, opts, capture_start);
         try opts.check();
         if (opts.floor_time) |floor| {
             const instant = selected orelse return error.StatementFloorPending;
             if (@backingInt(instant) < floor) return error.StatementFloorPending;
         }
-        return .{ .alloc = alloc, .readers = readers, .lease_cleanup = cleanup.*, .revision_domain = domain, .catalog_timeline = opts.required_lineage != null, .read_time = selected orelse return error.IndexRebuilding };
+        return .{ .alloc = alloc, .readers = readers, .lease_cleanup = cleanup.*, .revision_domain = domain, .read_time = selected orelse return error.IndexRebuilding };
     }
 
     // Without a shared timeline only the primary versions captured by
@@ -2292,8 +2280,6 @@ fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
             var transferred = false;
             defer if (!transferred) opts.retire(Pin, &replacement);
             const next = replacement.proof;
-            // A migration during legacy replay invalidates the whole cut.
-            if (next.visibility_window != null) return error.CatalogGenerationChanged;
             const prior = entry.proof;
             if (next.publication == null or next.range_digest == null or
                 !std.meta.eql(next.sequence_domain, prior.sequence_domain) or
@@ -2603,6 +2589,10 @@ const Fixture = struct {
         var left: Owner = .{ .state = state, .id = 10 };
         var right: Owner = .{ .state = state, .id = 4 };
         var opts = options;
+        if (state.windows != null) {
+            state.independent = true;
+            opts.required_lineage = @splat(1);
+        }
         opts.cancellation = .fromAtomic(&state.signal);
         var cohort = try acquire(Pin, alloc, &.{ left.participant("", "m"), right.participant("m", null) }, opts);
         defer cohort.deinit();
@@ -3591,23 +3581,24 @@ test "retained read client search cohort selects a cold logical cut across unrel
     opts.floor_time = observed;
     prior = try acquire(Fixture.Pin, a, &parts, opts);
     opts.floor_time = null;
-    opts.required_lineage = null;
     prior.deinit();
     opts.minimums = &.{ 1230, 493 };
-    state = .{ .windows = original, .fault = .stale };
+    state = .{ .independent = true, .windows = original, .fault = .stale };
     try std.testing.expectError(error.StatementFloorPending, acquire(Fixture.Pin, a, &parts, opts));
     try std.testing.expectEqual(0, state.pinned);
     try std.testing.expectEqual(0, state.held);
-    state = .{ .windows = original, .fault = .stale };
+    state = .{ .independent = true, .windows = original, .fault = .stale };
     state.windows.?[1].lineage = @splat(9);
     try std.testing.expectError(error.CatalogGenerationChanged, acquire(Fixture.Pin, a, &parts, opts));
     try std.testing.expectEqual(0, state.pinned);
     // Even unanimous replacement owners must not accept a token issued
     // under the previous history with identical physical revisions.
-    state = .{ .windows = original };
+    state = .{ .independent = true, .windows = original };
+    opts.required_lineage = @splat(9);
     for (&state.windows.?) |*window| window.lineage = @splat(9);
     try std.testing.expectError(error.InvalidQueryRequest, acquire(Fixture.Pin, a, &parts, opts));
     try std.testing.expectEqual(0, state.pinned);
+    opts.required_lineage = null;
     state = .{};
     try std.testing.expectError(error.InvalidQueryRequest, acquire(Fixture.Pin, a, &parts, opts));
     try std.testing.expectEqual(0, state.held);
@@ -3624,17 +3615,16 @@ test "retained read client search cohort selects a cold logical cut across unrel
     // logical cut across an unresolved prepare or a missing owner proof.
     for (0..2) |i| {
         state = .{ .windows = original, .omit_window = i, .fault = .stale };
-        try std.testing.expectError(error.GenerationTransitionActive, state.run(a));
+        try std.testing.expectError(error.CatalogGenerationChanged, state.run(a));
         try std.testing.expectEqual(0, state.pinned);
         try std.testing.expectEqual(0, state.held);
         state = .{ .windows = original, .omit_window = i };
-        try std.testing.expectError(error.GenerationTransitionActive, state.run(a));
+        try std.testing.expectError(error.CatalogGenerationChanged, state.run(a));
         try std.testing.expectEqual(0, state.pinned);
         try std.testing.expectEqual(0, state.held);
-        state = .{ .windows = original, .omit_window = i, .independent = true };
-        var bound = Fixture.options;
-        bound.required_lineage = original.?[0].lineage;
-        try std.testing.expectError(error.CatalogGenerationChanged, acquire(Fixture.Pin, a, &parts, bound));
+        state = .{ .windows = original, .omit_window = i };
+        // A route without a timeline must not infer one from a peer either.
+        try std.testing.expectError(error.CatalogGenerationChanged, acquire(Fixture.Pin, a, &parts, Fixture.options));
         try std.testing.expectEqual(0, state.pinned);
         try std.testing.expectEqual(0, state.held);
         state = .{ .windows = original };

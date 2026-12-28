@@ -974,7 +974,7 @@ def print_admission_failure(logs):
         r"attempts=\d+ busy_captures=\d+ (?:window_retries=\d+ )?"
         r"(?:projection_retries=\d+ )?elapsed_ms=\d+ queued_polls=\d+ shared=\w+ offers=\d+"
         r"(?: phase=\w+ group=\d+ last_busy_group=\d+ busy_by_phase=[{0-9, }]+"
-        r"(?:failed_by_phase=[{0-9, }]+installing=\d+)?"
+        r"(?:failed_by_phase=\{[0-9, ]*\}(?: installing=\d+)?)?"
         r"(?: capture_failures=[{0-9, }]+alignment_repins=\d+)?"
         r"(?: interval_repins=\d+)?"
         r"(?: fence_misses=\d+ unavailable=\d+)?"
@@ -989,7 +989,7 @@ def test_admission_diagnostic_preserves_only_known_fields(capsys):
     for extra in (
         "",
         "failed_by_phase={ 0, 2 } installing=1 capture_failures={ 1, 4 } alignment_repins=3 ",
-        "failed_by_phase={ 0, 2 } installing=1 capture_failures={ 1, 4 } "
+        "failed_by_phase={ 0, 2 } capture_failures={ 1, 4 } "
         "alignment_repins=3 interval_repins=7 fence_misses=8 unavailable=8 ",
     ):
         line = (

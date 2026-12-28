@@ -17385,6 +17385,8 @@ pub const TransitionCommand = union(enum) {
                 const create = topology.create orelse return false;
                 return create.table.requires_statement_timeline;
             },
+            .apply_restore_staging, .reserve_sql_catalog_restore => |bytes| return restoreReservesTimeline(allocator, bytes, .command),
+            .create_restore_job_with_staging => |job| return restoreReservesTimeline(allocator, job.plan_json, .plan),
             .apply_table_topology => |op| return op == .create and op.create.table.requires_statement_timeline,
             .upsert_table => |table| return table.requires_statement_timeline and table.statement_timeline == null,
             .apply_extension_lifecycle, .apply_extension_lifecycle_v2 => |delta| {
@@ -21640,11 +21642,15 @@ test "relational integrity restore staging cancellation tombstone defeats delaye
 }
 
 test "relational integrity restore staging publishes all targets only after exact owner validation" {
-    try verifyRestorePublicationForTest(false);
+    try verifyRestorePublicationForTest(false, false);
 }
 
 test "relational integrity restore staging publishes catalog cohort and prepared outcome atomically" {
-    try verifyRestorePublicationForTest(true);
+    try verifyRestorePublicationForTest(true, false);
+}
+
+test "metadata raft apply store statement frontier reserves a marked restore before owner work" {
+    try verifyRestorePublicationForTest(false, true);
 }
 
 fn bindRestorePublicationForTest(txn: *docstore.DocStore.Txn, group: u64, original: restore_staging.Plan) !ApplyStore.PreparedTransactions.Record {
@@ -21699,7 +21705,7 @@ fn bindRestorePublicationForTest(txn: *docstore.DocStore.Txn, group: u64, origin
     return record;
 }
 
-fn verifyRestorePublicationForTest(transaction_bound: bool) !void {
+fn verifyRestorePublicationForTest(transaction_bound: bool, marked: bool) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -21730,7 +21736,13 @@ fn verifyRestorePublicationForTest(transaction_bound: bool) !void {
         defer alloc.free(retry_key);
         break :bind try restore_staging.idForAttempt(try attempts.jobIdForIdempotency(alloc, "sql-catalog:fixture", retry_key), 1);
     } else @splat(7);
-    const plan: restore_staging.Plan = .{ .id = id, .cohort_digest = @splat(9), .targets = &targets };
+    targets[1].table.requires_statement_timeline = marked;
+    const plan: restore_staging.Plan = .{
+        .id = id,
+        .cohort_digest = @splat(9),
+        .expected_incarnation = if (marked) "01010101010101010101010101010101".* else null,
+        .targets = &targets,
+    };
     const digest = try plan.digest(alloc);
     var txn = try store.store.beginWriteTxn();
     var txn_open = true;
@@ -21749,6 +21761,19 @@ fn verifyRestorePublicationForTest(transaction_bound: bool) !void {
     var reserve_parsed = try restore_staging.parseCommand(alloc, reserve_bytes);
     defer reserve_parsed.deinit();
     try std.testing.expect(reserve_parsed.value.plan.?.readerPublicationRequired());
+    const plan_json = try std.json.Stringify.valueAlloc(alloc, plan, .{});
+    defer alloc.free(plan_json);
+    for ([_]TransitionCommand{
+        .{ .apply_restore_staging = reserve_bytes },
+        .{ .reserve_sql_catalog_restore = reserve_bytes },
+        .{ .create_restore_job_with_staging = .{ .key = restore_job_logical_prefix ++ "0000000000000001", .value = "{}", .plan_json = plan_json } },
+    }) |command| {
+        const wire = try encodeTransitionCommand(alloc, command);
+        defer alloc.free(wire);
+        try std.testing.expectEqual(marked, try command.reservesStatementTimeline(alloc));
+        try std.testing.expectEqual(marked, statementEntry(wire));
+        if (marked) try std.testing.expect(containsStatementEntry(wire));
+    }
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .reserve, .plan = plan }));
     var rejected_job_buf: [256]u8 = undefined;
     try std.testing.expect((try ApplyStore.stagingGet(&txn, try restore_staging.jobKey(&rejected_job_buf, group_id, plan.id))) == null);
@@ -21767,9 +21792,21 @@ fn verifyRestorePublicationForTest(transaction_bound: bool) !void {
         try std.testing.expectError(error.NotFound, txn.get(try restore_staging.nameKey(&buf, group_id, target.table.name)));
     }
     targets[1].table.statement_timeline = null;
+    var identity_buf: [192]u8 = undefined;
+    const identity_key = try metadataIncarnationKeyForGroup(&identity_buf, group_id);
+    if (marked) {
+        var unbound = plan;
+        unbound.expected_incarnation = null;
+        try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .reserve, .plan = unbound });
+        try std.testing.expectError(error.NotFound, txn.get(try restore_staging.jobKey(&rejected_job_buf, group_id, plan.id)));
+    }
+    try std.testing.expectEqual(.none, (try decodeMetadataIncarnationRecord(try txn.get(identity_key))).statement_format);
     try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .reserve, .plan = plan });
     try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .reserve, .plan = plan });
     var key_buf: [catalog_name_key_buffer_bytes]u8 = undefined;
+    const reserved = try decodeMetadataIncarnationRecord(try txn.get(identity_key));
+    try std.testing.expectEqual(if (marked) StatementFormat.timeline else StatementFormat.none, reserved.statement_format);
+    try std.testing.expectError(error.NotFound, txn.get(try statementInitializationKey(&key_buf, group_id, targets[1].table.table_id)));
     const reservation = try txn.get(try restore_staging.nameKey(&key_buf, group_id, targets[0].table.name));
     try std.testing.expectEqualSlices(u8, &plan.id, reservation);
     var registry = try ApplyStore.RelationRegistry(docstore.DocStore.Txn).init(alloc, &txn, group_id);
@@ -21919,6 +21956,16 @@ fn verifyRestorePublicationForTest(transaction_bound: bool) !void {
         }
         try ApplyStore.requireSqlPreparedCatalogOwnerAcksTxn(a, &txn, group_id, next);
     } else {
+        if (marked) {
+            // An older persisted job with no decoder floor cannot publish its
+            // first destination on the strength of an ID-only command.
+            var stale = reserved;
+            stale.statement_format = .none;
+            try writeMetadataIncarnationRecordTxn(&txn, group_id, stale);
+            try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .publish, .expected_revision = 2 });
+            for (targets) |target| try std.testing.expectError(error.NotFound, txn.get(try tableKeyForGroup(&key_buf, group_id, target.table.table_id)));
+            try writeMetadataIncarnationRecordTxn(&txn, group_id, reserved);
+        }
         try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .publish, .expected_revision = 2 });
         try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .publish, .expected_revision = 2 });
     }
@@ -21947,6 +21994,9 @@ fn verifyRestorePublicationForTest(transaction_bound: bool) !void {
     var loaded = (try store.loadRestoreStaging(alloc, group_id, plan.id)).?;
     defer loaded.deinit();
     try std.testing.expectEqual(restore_staging.State.published, loaded.value.state);
+    var cursor: u64 = 0;
+    const initial: ?u64 = if (marked) targets[1].table.table_id else null;
+    try std.testing.expectEqual(initial, try store.nextFreshStatement(group_id, &cursor, .{}));
     if (decision_operation) |operation| {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -58763,6 +58813,8 @@ pub const ApplyStore = struct {
             if (current != null) return; // Immutable identity; callers verify plan digest after apply.
             if (try stagingGet(txn, progress_key) != null) return; // Canceled before admission.
             const plan = command.plan.?;
+            const requires_timeline = markedRestoreTargets(plan.targets);
+            if (requires_timeline and plan.expected_incarnation == null) return;
             if (!try metadataIncarnationMatchesTxn(txn, group_id, plan.expected_incarnation)) return;
             self.requireTruncatePreparationTxn(txn, group_id, plan, false) catch |err| switch (err) {
                 error.OutOfMemory => return err,
@@ -58937,6 +58989,9 @@ pub const ApplyStore = struct {
             defer self.alloc.free(value);
             try @import("../trigger_restore_claims.zig").acquire(catalog_arena.allocator(), txn, group_id, plan);
             _ = try restoreLogicalOidRangeTxn(catalog_arena.allocator(), txn, group_id, plan, true);
+            // A later publish carries only the job ID. Reserve the decoder
+            // with the accepted job before any hidden owner can do work.
+            if (requires_timeline) _ = try requireStatementFormatTxn(txn, group_id, .timeline);
             try txn.put(job_key, value);
             try @import("../sql/relation_lifecycle/hidden_lifetimes.zig").stagePlan(txn, group_id, plan, job.plan_digest);
             // This source-loss decision is irreversible and precedes all
@@ -59387,9 +59442,16 @@ pub const ApplyStore = struct {
                         (command.action == .finish_cancel and (next.state != .canceling or next.completed_owners != cancel_required))) return;
                     // Also guard jobs staged by an earlier binary, before
                     // deleting a replacement or publishing any part of the set.
-                    if (command.action == .publish) for (job.value.plan.targets) |target| {
-                        if (target.table.statement_timeline != null) return;
-                    };
+                    if (command.action == .publish) {
+                        const plan = job.value.plan;
+                        for (plan.targets) |target| if (target.table.statement_timeline != null) return;
+                        if (markedRestoreTargets(plan.targets)) {
+                            if (plan.expected_incarnation == null) return;
+                            var identity_buf: [192]u8 = undefined;
+                            const identity = try decodeMetadataIncarnationRecord(try txn.get(try metadataIncarnationKeyForGroup(&identity_buf, group_id)));
+                            if (!identity.statement_format.covers(.timeline)) return;
+                        }
+                    }
                     if (command.action == .publish) for (job.value.plan.targets) |target| if (target.replace) |old| {
                         for (old.ranges) |range| {
                             const graph_scope = restore_staging.graphSealScopeForOldRange(self.alloc, job.value.plan, job.value.plan_digest, target, range) catch |err| switch (err) {
@@ -71963,6 +72025,41 @@ fn replicationCutoverRetirementCleared(
 
 const transition_magic = "afmd1";
 
+fn possibleTimelineRequirement(json: []const u8) bool {
+    // Escaped field names must go through the same JSON parser.
+    return std.mem.indexOf(u8, json, "requires_statement_timeline") != null or
+        std.mem.indexOf(u8, json, "\\u") != null;
+}
+
+fn markedRestoreTargets(targets: anytype) bool {
+    for (targets) |target| if (target.table.requires_statement_timeline) return true;
+    return false;
+}
+
+// Publication carries only a job ID. Enroll the decoder at reservation,
+// while the immutable destination tables are still on the wire. Neither a
+// replacement's prior table nor later progress receipts confer authority.
+fn restoreReservesTimeline(alloc: std.mem.Allocator, bytes: []const u8, comptime shape: enum { command, plan }) !bool {
+    if (bytes.len > restore_staging.max_encoded_bytes) return error.InvalidMetadataTransitionEncoding;
+    if (!possibleTimelineRequirement(bytes)) return false;
+    const Target = struct { table: struct { requires_statement_timeline: bool = false } };
+    const Plan = struct { targets: []const Target = &.{} };
+    const Header = if (shape == .plan) Plan else struct {
+        action: ?restore_staging.Command.Action = null,
+        plan: ?Plan = null,
+    };
+    var header = std.json.parseFromSlice(Header, alloc, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidMetadataTransitionEncoding,
+    };
+    defer header.deinit();
+    const plan = if (shape == .plan) header.value else blk: {
+        if (header.value.action != .reserve) return false;
+        break :blk header.value.plan orelse return false;
+    };
+    return markedRestoreTargets(plan.targets);
+}
+
 // Only the reservation fields are needed at leader append. Stream extension
 // updates so scratch space is independent of the number of existing tables.
 const StatementUpserts = struct {
@@ -72012,14 +72109,26 @@ fn statementTransition(bytes: []const u8, comptime mode: enum { exact, batch }) 
             const table = borrowTableProjection(record, .snapshot_policy) catch return true;
             return table.requires_statement_timeline and (tag == .apply_table_topology or table.statement_timeline == null);
         },
-        .apply_system_catalog, .apply_extension_lifecycle, .apply_extension_lifecycle_v2 => {
-            if (mode == .batch) return true;
+        .apply_system_catalog,
+        .apply_extension_lifecycle,
+        .apply_extension_lifecycle_v2,
+        .apply_restore_staging,
+        .reserve_sql_catalog_restore,
+        .create_restore_job_with_staging,
+        => {
+            if (tag == .create_restore_job_with_staging) {
+                _ = borrowRequiredString(bytes, &pos) catch return true; // key
+                _ = borrowRequiredString(bytes, &pos) catch return true; // job
+            }
             const json = borrowRequiredString(bytes, &pos) catch return true;
-            // Escaped field names must go through the same JSON parser.
-            if (std.mem.indexOf(u8, json, "requires_statement_timeline") == null and
-                std.mem.indexOf(u8, json, "\\u") == null) return false;
+            if (mode == .batch) return possibleTimelineRequirement(json);
             var buffer: [4096]u8 = undefined;
             var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+            if (tag == .apply_restore_staging or tag == .reserve_sql_catalog_restore)
+                return restoreReservesTimeline(fixed.allocator(), json, .command) catch true;
+            if (tag == .create_restore_job_with_staging)
+                return restoreReservesTimeline(fixed.allocator(), json, .plan) catch true;
+            if (!possibleTimelineRequirement(json)) return false;
             if (tag == .apply_system_catalog) {
                 const command: TransitionCommand = .{ .apply_system_catalog = json };
                 return command.reservesStatementTimeline(fixed.allocator()) catch true;
@@ -72165,6 +72274,24 @@ pub fn checkStatementFrontierAppend(raw: *anyopaque, context: raft_engine.core.P
         } else if (configuration and statementEntry(entry.data)) {
             return error.MembershipChangeFenced;
         }
+    }
+}
+
+test "metadata raft apply store statement frontier ignores old restore identities and progress" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        \\{"action":"reserve","plan":{"targets":[{"table":{},"replace":{"table":{"requires_statement_timeline":true}}}]}}
+        ,
+        \\{"action":"freeze_rewrite","plan":{"targets":[{"table":{"requires_statement_timeline":true}}]}}
+        ,
+        \\{"action":"publish","expected_revision":2}
+        ,
+    }) |bytes| {
+        const command: TransitionCommand = .{ .apply_restore_staging = bytes };
+        const wire = try encodeTransitionCommand(a, command);
+        defer a.free(wire);
+        try std.testing.expect(!try command.reservesStatementTimeline(a));
+        try std.testing.expect(!statementEntry(wire));
     }
 }
 
