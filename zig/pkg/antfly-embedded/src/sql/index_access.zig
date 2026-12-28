@@ -21,8 +21,13 @@ const catalog = @import("catalog.zig");
 const native = @import("../storage/relational_index.zig");
 const Budget = @import("memory_budget.zig");
 const Allocator = std.mem.Allocator;
+/// A statement-local equality on a public text column. Its operand came
+/// directly from the query or its parameter frame, never from a stored row.
+pub const JoinPoint = struct { column: []const u8, key: []const u8 };
 pub const Control = struct {
     include_conditions: bool = false,
+    /// Optional planner scratch owned by the same region as the access facts.
+    join_points: ?*std.ArrayList(JoinPoint) = null,
     null_extended_columns: []const bool = &.{},
     ptr: ?*anyopaque = null,
     checkpoint: ?*const fn (?*anyopaque) anyerror!void = null,
@@ -173,6 +178,24 @@ const Preparation = struct {
         };
     }
 
+    fn explicitOperand(self: *const @This(), root: u32) bool {
+        const value = self.program.instructions[root];
+        switch (value.operation) {
+            .literal, .parameter => return true,
+            .cast => |cast| {
+                // The binder may wrap a text parameter to give both sides
+                // the same text type. Admit only this identity operation.
+                if (cast.operand >= root or cast.type != .string or canonicalElement(cast.type, cast.element_type) != .text or
+                    cast.domain_check or cast.domain_source or cast.enum_view != null or value.type.domain_binding != null) return false;
+                const source = self.program.instructions[cast.operand];
+                return (source.operation == .parameter or source.operation == .literal) and
+                    source.type.kind == .string and canonicalElement(.string, source.type.element_type) == .text and
+                    source.type.domain_binding == null and source.type.enum_view == null and source.type.enum_reference == null;
+            },
+            else => return false,
+        }
+    }
+
     fn key(self: *@This(), root: u32, key_root: u32, value_root: u32, op: catalog.Condition.Op) !void {
         if (key_root >= self.constants.len or value_root >= self.constants.len) return error.InvalidSqlProgram;
         if (self.constants[key_root] or !self.constants[value_root]) return;
@@ -181,10 +204,8 @@ const Preparation = struct {
         if (direct == null and (self.schema == null or op != .eq or self.hints.items.len == 256)) return;
         // Never export a computed result (e.g. a decryption function) as
         // an operand to a managed owner. The coordinator keeps the residual.
-        if (self.table.managed_relational != null) switch (self.program.instructions[value_root].operation) {
-            .literal, .parameter => {},
-            else => return,
-        };
+        const explicit = self.explicitOperand(value_root);
+        if (self.table.managed_relational != null and !explicit) return;
         try State.poll(&self.state);
         var budget: Budget = .{ .backing = self.backing, .limit = temporaryLimit(self.backing) };
         var scratch = std.heap.ArenaAllocator.init(budget.allocator());
@@ -244,6 +265,16 @@ const Preparation = struct {
         try State.poll(&self.state);
         const owned = try @import("../storage/typed_json.zig").clone(self.output, wire);
         if (direct) |column| {
+            // A native condition may contain a computed constant. Preserve
+            // provenance here, before conditions and primary keys lose it.
+            if (self.state.control.join_points) |points| {
+                if (points.items.len < 256 and explicit and op == .eq and column.type == .string and
+                    owned == .string and owned.string.len != 0 and owned.string.len <= 1024 and
+                    std.mem.indexOfScalar(u8, owned.string, 0) == null and std.unicode.utf8ValidateSlice(owned.string))
+                {
+                    try points.append(self.output, .{ .column = column.name, .key = owned.string });
+                }
+            }
             if (std.mem.eql(u8, column.name, "_id")) {
                 if (owned != .string or owned.string.len == 0 or !std.unicode.utf8ValidateSlice(owned.string)) return;
                 self.primary_key = owned.string;

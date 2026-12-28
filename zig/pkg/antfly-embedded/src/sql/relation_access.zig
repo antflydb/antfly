@@ -243,6 +243,7 @@ const State = struct {
     conditions: [64]std.ArrayList(catalog.Condition) = @splat(.empty),
     hints: [64]std.ArrayList(@import("../storage/relational_index.zig").ExpressionEqualityHint) = @splat(.empty),
     primary_keys: [64]?[]const u8 = @splat(null),
+    join_points: []std.ArrayList(access.JoinPoint) = &.{},
 
     fn checkpoint(raw: ?*anyopaque) !void {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
@@ -251,6 +252,13 @@ const State = struct {
     fn run(self: *@This(), output: A, bound: *const @import("describe.zig").BoundStatement) ![]const catalog.StatementScan {
         const control: access.Control = .{ .ptr = self, .checkpoint = checkpoint, .clock_values = self.backend.clock_values };
         self.graph = self.relation.access_graph orelse try Graph.createLeaky(self.a, self.relation.root, control);
+        if (self.relation.scans.len > 1) for (self.relation.scans) |scan| {
+            if (scan.table.managed_relational != null) {
+                self.join_points = try self.a.alloc(std.ArrayList(access.JoinPoint), self.relation.scans.len);
+                @memset(self.join_points, .empty);
+                break;
+            }
+        };
         if (bound.scalars.predicate) |*program| try self.prepareProgram(self.relation.root, null, null, program, bound.scalars.columns);
         for (self.graph.entries, 0..) |entry, index| {
             try checkpoint(self);
@@ -263,6 +271,12 @@ const State = struct {
                     try self.prepareProgram(entry.node, @intCast(index), entry.node, program, try scalarColumns(self.a, entry.node.columns));
                 },
                 else => {},
+            }
+        }
+        for (self.join_points) |points| {
+            if (points.items.len != 0) {
+                try self.prepareJoinPoints();
+                break;
             }
         }
         var changed = false;
@@ -302,6 +316,57 @@ const State = struct {
         return scans;
     }
 
+    // Private joins cannot send dynamic filters to another owner. A direct
+    // equality with an explicit public operand can restrict a managed range
+    // before capture. Never inspect build rows or forward computed values.
+    fn prepareJoinPoints(self: *@This()) !void {
+        for (self.graph.entries, 0..) |entry, owner| {
+            if (entry.node.operation != .join or entry.node.security_barrier or entry.node.row_filter != null) continue;
+            const join = entry.node.operation.join;
+            if (join.correlation or join.membership != null or join.condition == null) continue;
+            if (join.kind == .full or join.kind == .cross) continue;
+            if (join.left_keys.len != join.right_keys.len) return error.InvalidSqlBackendResponse;
+            for (join.left_keys, join.right_keys) |left_key, right_key| {
+                try checkpoint(self);
+                const left = self.joinColumn(@intCast(owner), join.left, left_key) orelse continue;
+                const right = self.joinColumn(@intCast(owner), join.right, right_key) orelse continue;
+                if (left.scan == right.scan) continue;
+                // No ON restriction on the nullable input can discard rows
+                // from the preserved input. Leave the full residual in SQL.
+                if (join.kind != .right) self.bindJoinPoint(left, right);
+                if (join.kind != .left) self.bindJoinPoint(right, left);
+            }
+        }
+    }
+
+    fn joinColumn(self: *const @This(), owner: u32, node: *const Node, key: scalar.Program) ?Graph.Lineage {
+        if (node.operation != .scan or node.security_barrier or node.row_filter != null) return null;
+        const op = key.instructions[key.root].operation;
+        if (op != .column) return null;
+        const scan = node.operation.scan;
+        if (op.column >= scan.source_columns.len or op.column >= node.columns.len or scan.index >= self.relation.scans.len) return null;
+        const source = self.graph.nodeIndex(node) orelse return null;
+        if (!self.graph.dominates(owner, source)) return null;
+        const entry = self.relation.scans[scan.index];
+        if (!eligibleScan(entry) or entry.table.virtual_columns_override != null) return null;
+        const column = entry.table.column(scan.source_columns[op.column]) catch return null;
+        if (column.type != .string or column.domain_view != null or access.canonicalElement(column.type, column.element_type) != .text or
+            !sameDomain(node.columns[op.column], column) or entry.table.isManagedPrivateColumn(column)) return null;
+        return .{ .scan = scan.index, .column = column.name };
+    }
+
+    fn bindJoinPoint(self: *@This(), from: Graph.Lineage, to: Graph.Lineage) void {
+        const entry = self.relation.scans[to.scan];
+        if (entry.table.managed_relational == null or !std.mem.eql(u8, to.column, "_id")) return;
+        const bounds = entry.request.managed_primary_bounds;
+        if (self.primary_keys[to.scan] != null or entry.request.primary_key != null or bounds.lower != null or bounds.upper != null) return;
+        for (self.join_points[from.scan].items) |point| {
+            if (!std.mem.eql(u8, point.column, from.column)) continue;
+            self.primary_keys[to.scan] = point.key;
+            return;
+        }
+    }
+
     fn prepareProgram(self: *@This(), source: *const Node, owner: ?u32, on: ?*const Node, program_: *const scalar.Program, columns: []const scalar.Column) !void {
         const lineage = try self.a.alloc(?Graph.Lineage, columns.len);
         @memset(lineage, null);
@@ -336,7 +401,14 @@ const State = struct {
                 column.aliases = &.{};
                 flag.* = if (item) |found| found.scan == index and found.nullable else false;
             }
-            const facts = try access.prepareAccess(self.a, self.backing, scan.table, program_, canonical, self.parameters, .{ .include_conditions = true, .null_extended_columns = nullable, .ptr = self, .checkpoint = checkpoint, .clock_values = self.backend.clock_values });
+            const facts = try access.prepareAccess(self.a, self.backing, scan.table, program_, canonical, self.parameters, .{
+                .include_conditions = true,
+                .join_points = if (self.join_points.len != 0) &self.join_points[index] else null,
+                .null_extended_columns = nullable,
+                .ptr = self,
+                .checkpoint = checkpoint,
+                .clock_values = self.backend.clock_values,
+            });
             if (self.primary_keys[index] == null) self.primary_keys[index] = facts.primary_key;
             for (facts.conditions) |condition| if (self.conditions[index].items.len < 256) try self.conditions[index].append(self.a, condition);
             for (facts.equalities) |hint| if (self.hints[index].items.len < 256) try self.hints[index].append(self.a, hint);
@@ -516,11 +588,12 @@ test "SQL relation access filters managed joins before decryption and preserves 
                 .managed_relational = .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 },
                 // Simulate a typed private field. Planning must honor policy
                 // independently of the SQL type and projected name list.
-                .managed_private_columns = &.{ "notes", "balance" },
+                .managed_private_columns = &.{ "notes", "balance", "private_tag" },
                 .managed_private_projections = &.{"notes"},
                 .columns = &.{
                     .{ .name = "visits", .path = "visits", .type = .integer, .nullable = false },
                     .{ .name = "balance", .path = "balance", .type = .integer, .nullable = false },
+                    .{ .name = "private_tag", .path = "private_tag", .type = .string, .nullable = false },
                     .{ .name = "notes", .path = "notes", .type = .bytea, .nullable = false },
                 },
             };
@@ -592,5 +665,56 @@ test "SQL relation access filters managed joins before decryption and preserves 
     for (prepared) |scan| {
         try std.testing.expectEqual(0, scan.request.expression_equalities.len);
         try std.testing.expectEqualStrings("notes", scan.table.managed_private_projections[0]);
+    }
+
+    // A prepared mixed join may use the explicit native operand as a managed
+    // point. NULL and out-of-domain values keep their original SQL semantics.
+    var mixed = try @import("compiler.zig").compile(a,
+        \\SELECT s.item, m.notes FROM scores s LEFT JOIN records m
+        \\ON s.item=m._id AND m.visits>1 WHERE s.item=$1
+    , .{});
+    defer mixed.deinit();
+    for ([_]?[]const u8{ "first", null, "", &long_key, "other" }) |key| {
+        const bound = try @import("describe.zig").bind(owned, backend, &mixed, &.{.string});
+        const invocation = bound.parameter_invocation.?;
+        const value: std.json.Value = if (key) |text| .{ .string = text } else .null;
+        try invocation.prepareJson(a, &.{value}, .{});
+        defer invocation.deinitFrame();
+        const scans = try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
+        try std.testing.expect(bound.relation.?.scans[1].request.primary_key == null);
+        try std.testing.expect(scans[0].request.primary_key == null);
+        try std.testing.expectEqual(1, scans[1].request.conditions.len);
+        try std.testing.expectEqualStrings("notes", scans[1].table.managed_private_projections[0]);
+        const point = scans[1].request.primary_key;
+        if (key != null and key.?.len > 0 and key.?.len <= 1024) {
+            try std.testing.expectEqualStrings(key.?, point orelse return error.MissingManagedPrimaryKey);
+        } else try std.testing.expect(point == null);
+    }
+
+    const Case = struct { sql: []const u8, expected: [2]?[]const u8 };
+    for ([_]Case{
+        .{ .sql = "SELECT l.notes FROM records l JOIN records r ON r._id=l._id WHERE r._id='a'", .expected = .{ "a", "a" } },
+        .{ .sql = "SELECT r.notes FROM records l LEFT JOIN records r ON l._id=r._id WHERE l._id='a'", .expected = .{ "a", "a" } },
+        .{ .sql = "SELECT l.notes FROM records l RIGHT JOIN records r ON l._id=r._id WHERE r._id='b'", .expected = .{ "b", "b" } },
+        .{ .sql = "SELECT l.notes FROM records l LEFT JOIN records r ON l._id=r._id AND r._id='b'", .expected = .{ null, "b" } },
+        .{ .sql = "SELECT r.notes FROM records l FULL JOIN records r ON l._id=r._id AND l._id='a'", .expected = .{ null, null } },
+        .{ .sql = "SELECT r.notes FROM records l JOIN records r ON l._id=r._id WHERE l._id='a' AND r._id='b'", .expected = .{ "a", "b" } },
+        .{ .sql = "SELECT l.notes FROM records l JOIN records r ON lower(l._id)=r._id WHERE l._id='A'", .expected = .{ "A", null } },
+        .{ .sql = "SELECT l.notes FROM records l JOIN records r ON l.private_tag=r._id WHERE l.private_tag='a'", .expected = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item=lower('A')", .expected = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item=lower('A')::text", .expected = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item=7::text", .expected = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id OR m.visits=5 WHERE s.item='a'", .expected = .{ null, null } },
+    }) |case| {
+        errdefer std.debug.print("failed relation access case {s}\n", .{case.sql});
+        var query = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer query.deinit();
+        const bound = try @import("describe.zig").bind(owned, backend, &query, &.{});
+        const scans = try prepareScans(owned, a, backend, &bound, &.{});
+        for (scans, case.expected) |scan, expected| {
+            if (expected) |value| {
+                try std.testing.expectEqualStrings(value, scan.request.primary_key orelse return error.MissingManagedPrimaryKey);
+            } else try std.testing.expect(scan.request.primary_key == null);
+        }
     }
 }

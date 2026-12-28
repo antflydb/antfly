@@ -8120,6 +8120,15 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def bounded_labels(key):
+            return reads.execute(
+                "SELECT r._id, r.notes, l.notes FROM range_records r "
+                "LEFT JOIN range_labels l ON r._id = l._id WHERE r._id = %s",
+                (key,),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def joined_private(both=False):
             fields = "r._id, r.notes" + (", l.notes" if both else "")
             return sorted(
@@ -8142,6 +8151,14 @@ def test_clustered_managed_relational_range_reads(
 
         expected_mixed = [(9, rows[0][2]), (11, rows[-1][2])]
         assert mixed_rows() == expected_mixed
+        for (key, _, notes), score in zip((rows[0], rows[-1]), (9, 11), strict=True):
+            assert reads.execute(
+                "SELECT n.score, r.notes FROM range_native n "
+                "LEFT JOIN range_records r ON n.id = r._id WHERE n.id = %s",
+                (key,),
+                binary=True,
+                prepare=True,
+            ).fetchall() == [(score, notes)]
         # Rebind the managed range on each shard without filtering away
         # the preserved native rows when no private cell qualifies.
         assert mixed_point(rows[0][0], 3) == [(9, rows[0][2]), (11, None)]
@@ -9530,7 +9547,14 @@ def test_clustered_managed_relational_range_reads(
         for analyze in (False, True):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 explain_mixed(analyze)
+        # A missing right-hand row still requires its decrypt grant. Reuse
+        # the prepared statement across shard changes and role withdrawal.
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            bounded_labels(split_key)
         change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
+        assert bounded_labels(rows[0][0]) == [(*expected_private[0], label_marker)]
+        assert bounded_labels(split_key) == [(split_key, rows[1][2], None)]
+        assert bounded_labels(rows[-1][0]) == [(*expected_private[1], rows[0][2])]
         assert joined_private(both=True) == [
             (*expected_private[0], label_marker),
             (*expected_private[1], rows[0][2]),
@@ -9589,6 +9613,8 @@ def test_clustered_managed_relational_range_reads(
         for analyze in (False, True):
             explain_mixed(analyze)
         change_grant(f"REVOKE {role_names[4]} FROM {reader[0]}")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            bounded_labels(rows[0][0])
         for analyze in (False, True):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 explain_mixed(analyze)
