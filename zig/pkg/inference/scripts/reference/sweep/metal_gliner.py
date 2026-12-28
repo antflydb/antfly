@@ -14,7 +14,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GLiNER2.5 rows on a Mac, ours (each arm an environment) and PyTorch MPS.
+"""GLiNER2.5 rows, ours (each arm an environment) and PyTorch MPS on a Mac.
+
+With --backend cuda the arms run on CUDA (each after a quiet GPU; run the
+whole script under `flock ~/gpu-timing.lock`) and memory is the peak device
+MiB; PyTorch is sweep.py's.
 
     metal_gliner.py --ours BIN --inputs DIR --work DIR
                     [--arms 'plan:{"ANTFLY_INFERENCE_GLINER_PLAN":"1"}' ...]
@@ -78,6 +82,7 @@ def main():
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--port", type=int, default=18931)
+    ap.add_argument("--backend", default="metal", choices=["metal", "cuda"])
     a = ap.parse_args()
     os.makedirs(a.work, exist_ok=True)
     gl = json.load(open(os.path.join(a.inputs, "gliner.json")))
@@ -131,13 +136,15 @@ def main():
         for spec in a.arms:
             label, env = spec.split(":", 1)
             env = {
-                "ANTFLY_INFERENCE_REQUIRED_BACKEND": "metal",
-                "ANTFLY_INFERENCE_PREFERRED_BACKEND": "metal",
+                "ANTFLY_INFERENCE_REQUIRED_BACKEND": a.backend,
+                "ANTFLY_INFERENCE_PREFERRED_BACKEND": a.backend,
                 **json.loads(env),
             }
             arm = SWEEP.OursArm(g, a.work, a.ours, "ours", a.port)
             arm.g = dict(g, ours_env=env, name=f"gliner25-{label}-{rnd}")
             os.environ.pop("SWEEP_OURS_ENV", None)
+            if a.backend == "cuda":
+                print(f"  {label}: GPU quiet {SWEEP.wait_quiet_gpu()}", flush=True)
             arm.start()
             rows = {}
             try:
@@ -157,7 +164,11 @@ def main():
                         "output": first,
                         "raw": raw,
                     }
-                mem = footprint_mib(arm.proc.p.pid)
+                mem = (
+                    footprint_mib(arm.proc.p.pid)
+                    if a.backend == "metal"
+                    else arm.proc.s.dev
+                )
             finally:
                 arm.stop()
             for name, row in rows.items():
