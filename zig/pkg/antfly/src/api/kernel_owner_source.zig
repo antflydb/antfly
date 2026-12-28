@@ -19583,6 +19583,7 @@ test "owner descriptor admission shares physical definitions while sampling root
     const alloc = std.testing.allocator;
     const Fixture = struct {
         const Metadata = @import("../metadata/table_manager.zig");
+        const incarnation: [32]u8 = @splat('9');
         const ranges = [_]Metadata.RangeRecord{
             .{ .table_id = 1, .group_id = 2, .range_id = 12, .doc_identity_shard_id = 2, .start_key = "", .end_key = "m" },
             .{ .table_id = 1, .group_id = 3, .range_id = 13, .doc_identity_shard_id = 3, .start_key = "m", .restore_backup_id = "backup", .restore_location = "fixture", .restore_snapshot_path = "snapshot" },
@@ -19603,7 +19604,7 @@ test "owner descriptor admission shares physical definitions while sampling root
         cached: ?*table_catalog.RoutingGeneration = null,
         revision: u64 = 42,
         fn snapshot(self: *@This()) metadata_api.CatalogRoutingSnapshot {
-            const token = metadata_api.CatalogRoutingChangeToken{ .metadata_group_id = 11, .metadata_incarnation = @splat(9), .revision = self.revision };
+            const token = metadata_api.CatalogRoutingChangeToken{ .metadata_group_id = 11, .metadata_incarnation = incarnation, .revision = self.revision };
             return .{
                 .metadata_group_id = token.metadata_group_id,
                 .metadata_incarnation = token.metadata_incarnation,
@@ -19635,7 +19636,7 @@ test "owner descriptor admission shares physical definitions while sampling root
         }
     };
     var fixture: Fixture = .{};
-    fixture.tables[0].statement_timeline = try Fixture.Metadata.TableRecord.StatementTimeline.derive(@as([32]u8, @splat(9)), 1, 1);
+    fixture.tables[0].statement_timeline = try Fixture.Metadata.TableRecord.StatementTimeline.derive(Fixture.incarnation, 1, 1);
     var source = Source.init(alloc, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
     var vtable = source.catalog.vtable.*;
     vtable.table_routing_snapshot = Fixture.capture;
@@ -19711,7 +19712,7 @@ test "owner descriptor admission shares physical definitions while sampling root
         var changed = anchor;
         switch (i) {
             0 => changed.catalog_revision += 1,
-            1 => changed.metadata_incarnation = @splat(3),
+            1 => changed.metadata_incarnation = @splat('3'),
             2 => changed.topology_epoch +%= 1,
             3 => changed.statement_timeline.?.lineage = @splat(5),
             else => unreachable,
