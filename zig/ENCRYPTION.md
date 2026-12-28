@@ -31,6 +31,14 @@ Authenticated status requests also return 404 if required grants are
 missing. The server checks ownership again after resolving live failures
 and before returning a report.
 
+The coordinator sends each publication audience and dependency read to
+the data group selected by the original catalog snapshot. A remote request
+carries the group, the catalog fence and the remaining deadline. The
+receiving voter authenticates the request and must acknowledge the fence.
+If the owner is unavailable, the coordinator withholds the report. It
+cannot create a data directory on a metadata voter or treat an unavailable
+audience as empty.
+
 Send retries to the gateway that accepted the job. Each gateway persists
 its own queue and counter for each job type. A job ID is an exact JSON
 integer local to that issuer. It does not confer access or establish
@@ -4956,6 +4964,17 @@ already retained, and rechecks the local owner and term before each
 submission. Metadata revalidates the complete set when publishing
 the policy floor. Single-voter cohorts record the leader’s own approval.
 [Checkpoint activation approvals](pkg/antfly/src/raft/transport/managed_checkpoint_activation.zig)
+
+If a replacement voter restarts after ballot collection and the operator
+loses the response, retry from the encrypted operator journal. The
+[checkpoint controller](pkg/antfly/src/metadata/managed_checkpoint_plan.zig)
+resubmits the exact pending command. If the reporter has changed, a
+read-only inspection can confirm the old ballot from the original
+reporters and signed file receipts. The digest of that stored command
+must match the journal. Missing files, a stale catalog or conflicting
+evidence leave the operation pending. A historical observation cannot
+authorize a vote. Refresh the live roster and collect new approvals
+before publishing with a replacement reporter.
 
 Prepare and enroll each voter's verifier before requesting activation.
 Run the first command on the admitted physical data root. Run the two
@@ -19528,14 +19547,19 @@ exit with code 1, emit no data and report `LiteFileKeyRequired`. A missing
 file, unrelated error or failed process cannot establish key enforcement.
 
 The kind Lite receipt includes both authenticated archive descriptors
-and seven rejection checks. A wrong source digest must prevent the
-rotation pod from publishing a successor. The recovery pod must reject
+and eight rejection checks. A wrong source digest or an unsupported
+rekey cipher must prevent the rotation pod from publishing a successor.
+The recovery pod must reject
 the successor when given the original digest, then restore it with the
 verified successor digest. The other checks cover both directions of
 the key swap, a torn successor and the wrong or missing destination key.
 Offline replay requires different stream IDs and ciphertext digests
 and checks the exact rejection diagnostics. Regenerate earlier receipts
-that omit these checks.
+that omit these checks. At each handoff the drill checks the binary digest
+and requires each mounted artifact to be a nonempty regular file with
+one link. It compares the file length and digest with the producer's
+receipt and requires the authenticated payload length to survive rekeying.
+Retaining the original archive still requires retaining its decryption key.
 
 The stripped Linux arm64 Debug binary `c5076a2202f5` passed the four-pod
 drill and offline receipt replay on a disposable single-node kind cluster.
