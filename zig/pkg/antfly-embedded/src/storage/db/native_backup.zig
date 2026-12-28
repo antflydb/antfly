@@ -1542,14 +1542,26 @@ const ArchivedWalAudit = struct {
         return bytes;
     }
 
-    fn verifyExtent(self: ArchivedWalAudit, directory: []const u8, scope: *const DirectoryProtection, generation: u64, bytes: u64, comptime suffix: []const u8, comptime magic: *const [4]u8) !void {
-        const path = try std.fmt.allocPrint(self.alloc, "{s}/wal-{d}" ++ suffix, .{ directory, generation });
-        defer self.alloc.free(path);
-        const artifact = findArtifact(self.snapshot, path) orelse {
+    /// CURRENT selects exact files within one retained generation. The outer
+    /// inventory authenticates listed files but cannot detect an omitted block.
+    /// Resolve each reference in that same inventory before counting the cut.
+    fn member(self: ArchivedWalAudit, current: Artifact, comptime name: []const u8, args: anytype) !?Artifact {
+        try ensureActive(self.cancellation);
+        const directory = std.fs.path.dirnamePosix(current.path) orelse return error.InvalidNativeBackupManifest;
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(&buffer, "{s}/" ++ name, .{directory} ++ args) catch return error.InvalidNativeBackupManifest;
+        const artifact = findArtifact(self.snapshot, path) orelse return null;
+        if (artifact.role != current.role or !std.mem.eql(u8, artifact.projection_name, current.projection_name))
+            return error.InvalidNativeBackupManifest;
+        return artifact;
+    }
+
+    fn verifyExtent(self: ArchivedWalAudit, current: Artifact, scope: *const DirectoryProtection, generation: u64, bytes: u64, comptime suffix: []const u8, comptime magic: *const [4]u8) !void {
+        const artifact = (try self.member(current, "wal-{d}" ++ suffix, .{generation})) orelse {
             if (bytes == 0) return;
             return error.BackupArtifactMissing;
         };
-        var source = try self.tree.open(path);
+        var source = try self.tree.open(artifact.path);
         defer source.close();
         if (source.len() != artifact.size_bytes) return error.BackupArtifactIntegrityMismatch;
         const committed = std.math.cast(usize, bytes) orelse return error.BackupInputLimitExceeded;
@@ -1572,14 +1584,18 @@ const ArchivedWalAudit = struct {
         var decoded = try @import("antfly_vectorindex").vector_block_manifest.decodeAlloc(self.alloc, control.payload);
         defer decoded.deinit(self.alloc);
         const manifest = &decoded.manifest;
-        const directory = std.fs.path.dirnamePosix(artifact.path) orelse return error.InvalidNativeBackupManifest;
+        for (manifest.segments) |segment| {
+            const block = (try self.member(artifact, "block-{d}-{d}.afvb", .{ segment.generation, segment.shard_id })) orelse
+                return error.BackupArtifactMissing;
+            if (block.size_bytes != try ArtifactCipher.physicalSize(segment.bytes)) return error.BackupArtifactIntegrityMismatch;
+        }
         var wal = WalFrames.vectorScope(owner);
         defer wal.deinit();
         for (manifest.sealed_wals.slice()) |extent| {
-            try self.verifyExtent(directory, &wal, extent.generation, extent.committed_bytes, ".afvw", WalFrames.frame_magic);
+            try self.verifyExtent(artifact, &wal, extent.generation, extent.committed_bytes, ".afvw", WalFrames.frame_magic);
         }
         const active = manifest.wal_committed_bytes - try manifest.sealed_wals.bytes();
-        try self.verifyExtent(directory, &wal, manifest.wal_generation, active, ".afvw", WalFrames.frame_magic);
+        try self.verifyExtent(artifact, &wal, manifest.wal_generation, active, ".afvw", WalFrames.frame_magic);
         self.result.addControl(control);
     }
 
@@ -1593,12 +1609,17 @@ const ArchivedWalAudit = struct {
         const control = try WalFrames.inspectControl(&key, bytes, WalFrames.posting_manifest_magic);
         const checkpoint = try Checkpoint.decode(control.payload);
         if (checkpoint.wal_generation == 0) return error.InvalidNativeBackupManifest;
-        const directory = std.fs.path.dirnamePosix(artifact.path) orelse return error.InvalidNativeBackupManifest;
+        _ = (try self.member(artifact, "{s}", .{@import("../posting_segment_store.zig").authority_name})) orelse
+            return error.BackupArtifactMissing;
+        for (0..checkpoint.segmentCount()) |index| {
+            _ = (try self.member(artifact, "segment-{d}.afps", .{checkpoint.segment(index).generation})) orelse
+                return error.BackupArtifactMissing;
+        }
         for (checkpoint.sealed_wals[0..checkpoint.sealed_wal_count]) |extent| {
-            try self.verifyExtent(directory, wal, extent.generation, extent.committed_bytes, ".afpw", WalFrames.posting_frame_magic);
+            try self.verifyExtent(artifact, wal, extent.generation, extent.committed_bytes, ".afpw", WalFrames.posting_frame_magic);
         }
         const active = checkpoint.wal_committed_bytes - checkpoint.sealedWalBytes();
-        try self.verifyExtent(directory, wal, checkpoint.wal_generation, active, ".afpw", WalFrames.posting_frame_magic);
+        try self.verifyExtent(artifact, wal, checkpoint.wal_generation, active, ".afpw", WalFrames.posting_frame_magic);
         self.result.addControl(control);
     }
 };
@@ -2860,6 +2881,27 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
             return .{ .path = path, .role = role, .size_bytes = bytes.len, .sha256 = "", .projection_name = projection };
         }
 
+        const payload = "generation-specific immutable payload";
+
+        fn segment(storage: lsm_backend.Storage, root: []const u8, path: []const u8, parent: *const DirectoryProtection, generation: u64) !Artifact {
+            const file = try std.fs.path.join(a, &.{ root, path });
+            defer a.free(file);
+            var key = (try PostingScope.init(parent, "hbc")).derive();
+            defer key.deinit();
+            try @import("../protected_posting_segment.zig").publish(a, storage, file, &key, generation, payload, payload.len);
+            return .{ .path = path, .role = .projection, .projection_name = "hbc", .size_bytes = try ArtifactCipher.physicalSize(payload.len), .sha256 = "" };
+        }
+
+        fn block(storage: lsm_backend.Storage, root: []const u8, path: []const u8, parent: *const DirectoryProtection, role: ArtifactRole) !Artifact {
+            const file = try std.fs.path.join(a, &.{ root, path });
+            defer a.free(file);
+            var sink = try @import("../protected_vector_block.zig").Sink.init(a, storage, file, parent, 1, 0, .normal);
+            defer sink.deinit();
+            try sink.appendSlice(payload);
+            try sink.finish();
+            return .{ .path = path, .role = role, .projection_name = "", .size_bytes = try ArtifactCipher.physicalSize(payload.len), .sha256 = "" };
+        }
+
         fn frame(scope: *const DirectoryProtection, generation: u64, offset: u64, comptime magic: *const [4]u8) ![wal_cipher.overhead + 3]u8 {
             var encoded: [wal_cipher.overhead + 3]u8 = @splat(0);
             encoded[wal_cipher.header_len..][0..3].* = "row".*;
@@ -2893,7 +2935,7 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
         .wal_committed_bytes = 6,
         .covered_source_sequence = 7,
         .shard_count = 1,
-        .segments = &.{},
+        .segments = &.{.{ .generation = 1, .shard_id = 0, .covered_source_sequence = 7, .bytes = Fixture.payload.len, .admission_checksum = 1 }},
         .score_precision = .authoritative_float32,
     };
     manifest.sealed_wals.count = 1;
@@ -2904,13 +2946,15 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
     defer a.free(vector_control);
     const source_control = try WalFrames.sealManifest(a, &source, vector_plain);
     defer a.free(source_control);
-    const posting_checkpoint: vectorindex.posting_wal.Checkpoint = .{
+    var posting_checkpoint: vectorindex.posting_wal.Checkpoint = .{
         .segment_generation = 1,
         .segment_checksum = 0x12345678,
         .wal_generation = 2,
         .wal_committed_bytes = 6,
         .covered_source_sequence = 7,
     };
+    posting_checkpoint.delta_segment_count = 1;
+    posting_checkpoint.delta_segments[0] = .{ .generation = 2, .checksum = 0x43211000 };
     const posting_control = try WalFrames.sealControl(a, &posting_control_key, &posting_checkpoint.encode(), WalFrames.posting_manifest_magic);
     defer a.free(posting_control);
 
@@ -2931,15 +2975,21 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
     const authority = @import("../posting_segment_store.zig").authorityReceipt(
         try PostingScope.init(&parent, "hbc"),
     );
+    var files = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer files.deinit();
     var artifacts = [_]Artifact{
         try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/AUTHORITY", authority.bytes(), .projection, "hbc"),
         try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/CURRENT", posting_control, .projection, "hbc"),
+        try Fixture.segment(files.storage(), root, "indexes/hbc/posting-segments/segment-1.afps", &parent, 1),
+        try Fixture.segment(files.storage(), root, "indexes/hbc/posting-segments/segment-2.afps", &parent, 2),
         try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/wal-2.afpw", &mixed_posting, .projection, "hbc"),
         try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/wal-3.afpw", "unreferenced", .projection, "hbc"),
         try Fixture.write(tmp.dir, "indexes/vector-blocks/CURRENT", vector_control, .shared_acceleration, ""),
+        try Fixture.block(files.storage(), root, "indexes/vector-blocks/block-1-0.afvb", &parent, .shared_acceleration),
         try Fixture.write(tmp.dir, "indexes/vector-blocks/wal-1.afvw", &sealed_exact, .shared_acceleration, ""),
         try Fixture.write(tmp.dir, "indexes/vector-blocks/wal-2.afvw", &active_exact, .shared_acceleration, ""),
         try Fixture.write(tmp.dir, "source-vectors/CURRENT", source_control, .primary, ""),
+        try Fixture.block(files.storage(), root, "source-vectors/block-1-0.afvb", &source, .primary),
         try Fixture.write(tmp.dir, "source-vectors/wal-1.afvw", &sealed_source, .primary, ""),
         try Fixture.write(tmp.dir, "source-vectors/wal-2.afvw", &active_source, .primary, ""),
     };
@@ -2965,11 +3015,38 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
         }},
     };
     const result = try inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none);
-    try std.testing.expectEqual(@as(u64, 3), result.aes256_gcm_artifacts);
+    try std.testing.expectEqual(@as(u64, 7), result.aes256_gcm_artifacts);
     try std.testing.expectEqual(@as(u64, 5), result.wal_extents);
     try std.testing.expectEqual(@as(u64, 6), result.wal_ciphers.aes256_gcm_records);
     try std.testing.expectEqual(@as(u64, 1), result.cipher_free_controls);
-    try std.testing.expectEqual(@as(u64, 9), result.total());
+    try std.testing.expectEqual(@as(u64, 13), result.total());
+
+    // Keep every file on disk. An omitted dependency must not be recovered
+    // from another generation, classified as absent, or silently ignored.
+    for ([_]usize{ 0, 2, 3, 7, 11 }) |omitted| {
+        var subset: [artifacts.len - 1]Artifact = undefined;
+        @memcpy(subset[0..omitted], artifacts[0..omitted]);
+        @memcpy(subset[omitted..], artifacts[omitted + 1 ..]);
+        var incomplete = snapshot;
+        incomplete.artifacts = &subset;
+        try std.testing.expectError(error.BackupArtifactMissing, inspectMountedProjectionCiphers(a, io, root, &incomplete, &parent, .none));
+    }
+    artifacts[3].projection_name = "foreign";
+    try std.testing.expectError(error.InvalidNativeBackupManifest, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
+    artifacts[3].projection_name = "hbc";
+
+    // A validly sealed CURRENT can still describe a different block length.
+    var wrong_segment = manifest.segments[0];
+    wrong_segment.bytes += 1;
+    var wrong_manifest = manifest;
+    wrong_manifest.segments = &.{wrong_segment};
+    const wrong_plain = try wrong_manifest.encodeAlloc(a);
+    defer a.free(wrong_plain);
+    const wrong_control = try WalFrames.sealManifest(a, &parent, wrong_plain);
+    defer a.free(wrong_control);
+    artifacts[6] = try Fixture.write(tmp.dir, artifacts[6].path, wrong_control, .shared_acceleration, "");
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
+    artifacts[6] = try Fixture.write(tmp.dir, artifacts[6].path, vector_control, .shared_acceleration, "");
 
     var corrupted = authority.data;
     corrupted[0] ^= 1;
@@ -2978,6 +3055,6 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
     _ = try Fixture.write(tmp.dir, artifacts[0].path, authority.bytes(), .projection, "hbc");
 
     // The archive can authenticate a larger file than its CURRENT authorizes.
-    artifacts[2] = try Fixture.write(tmp.dir, artifacts[2].path, &(mixed_posting ++ posting_last), .projection, "hbc");
+    artifacts[4] = try Fixture.write(tmp.dir, artifacts[4].path, &(mixed_posting ++ posting_last), .projection, "hbc");
     try std.testing.expectError(error.InvalidVectorWalExtent, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
 }
