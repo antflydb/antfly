@@ -107,6 +107,7 @@ fn coveringPublishedPrefix(
     group: u64,
     prior: read_gate.ReadSafetyBarrier.FrozenProof,
     required: u64,
+    insufficient: ?*u64,
 ) !read_gate.ReadSafetyBarrier.FrozenProof {
     if (required <= prior.applied_index) return prior;
     if (prior.quepaxa != null or prior.native != null) return error.ReadUnavailable;
@@ -119,7 +120,10 @@ fn coveringPublishedPrefix(
         else => return err,
     };
     try prior.validateRetained(observed);
-    if (observed.applied_index < required) return error.ReadUnavailable;
+    if (observed.applied_index < required) {
+        if (insufficient) |cursor| cursor.* = observed.applied_index;
+        return error.ReadUnavailable;
+    }
     return observed;
 }
 
@@ -141,26 +145,26 @@ test "retained read client search cohort bounds completed prefix refresh to one 
     const before = Barrier.FrozenProof{ .term = 4, .incarnation = 3, .local_mount = 2, .applied_index = 81 };
     var probe = Probe{ .initial = before, .latest = before };
     const barrier: Barrier = .{ .ptr = &probe, .vtable = &.{ .wait_read_safe = undefined, .published_prefix = Probe.observe } };
-    try std.testing.expectEqual(before, try coveringPublishedPrefix(barrier, 17, before, 81));
+    try std.testing.expectEqual(before, try coveringPublishedPrefix(barrier, 17, before, 81, null));
     try std.testing.expectEqual(@as(usize, 0), probe.calls);
-    try std.testing.expectError(error.ReadUnavailable, coveringPublishedPrefix(barrier, 17, before, 82));
+    try std.testing.expectError(error.ReadUnavailable, coveringPublishedPrefix(barrier, 17, before, 82, null));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     probe.latest.applied_index = 83;
-    try std.testing.expectEqual(probe.latest, try coveringPublishedPrefix(barrier, 17, before, 82));
+    try std.testing.expectEqual(probe.latest, try coveringPublishedPrefix(barrier, 17, before, 82, null));
     try std.testing.expectEqual(@as(usize, 2), probe.calls);
     probe.latest.term += 1;
-    try std.testing.expectError(error.NotLeader, coveringPublishedPrefix(barrier, 17, before, 82));
+    try std.testing.expectError(error.NotLeader, coveringPublishedPrefix(barrier, 17, before, 82, null));
     probe.latest.term = before.term;
     probe.latest.local_mount = 3;
-    try std.testing.expectError(error.NotLeader, coveringPublishedPrefix(barrier, 17, before, 82));
+    try std.testing.expectError(error.NotLeader, coveringPublishedPrefix(barrier, 17, before, 82, null));
     probe.busy = true;
-    try std.testing.expectError(error.ReadUnavailable, coveringPublishedPrefix(barrier, 17, before, 82));
+    try std.testing.expectError(error.ReadUnavailable, coveringPublishedPrefix(barrier, 17, before, 82, null));
     var unbound = before;
     unbound.local_mount = null;
-    try std.testing.expectError(error.NotLeader, coveringPublishedPrefix(barrier, 17, unbound, 82));
+    try std.testing.expectError(error.NotLeader, coveringPublishedPrefix(barrier, 17, unbound, 82, null));
     const exact = Barrier.FrozenProof{ .applied_index = 81, .quepaxa = .{ .incarnation = @splat(1), .configuration = 1, .prefix = @splat(2), .mount_generation = 3 } };
-    try std.testing.expectEqual(exact, try coveringPublishedPrefix(barrier, 17, exact, 81));
-    try std.testing.expectError(error.ReadUnavailable, coveringPublishedPrefix(barrier, 17, exact, 82));
+    try std.testing.expectEqual(exact, try coveringPublishedPrefix(barrier, 17, exact, 81, null));
+    try std.testing.expectError(error.ReadUnavailable, coveringPublishedPrefix(barrier, 17, exact, 82, null));
     try std.testing.expectEqual(@as(usize, 5), probe.calls);
 }
 
@@ -219,7 +223,8 @@ test "retained read client search cohort keeps one pin when its completed prefix
             if (self.checks == 3 and self.mode == .busy_remount) return error.SqlRelationOwnerChanged;
             return self.latest;
         }
-        fn capture(raw: *anyopaque, _: std.mem.Allocator, _: Native.RankedInput) !Native.RankedRead {
+        fn capture(raw: *anyopaque, _: std.mem.Allocator, input: Native.RankedInput) !Native.RankedRead {
+            try std.testing.expect(input.insufficient_prefix == null);
             const self = get(raw);
             self.pins += 1;
             if (self.mode != .behind) self.latest.applied_index = 82;
@@ -259,6 +264,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
     };
     for ([_]Mode{ .completed, .behind, .remount, .busy, .busy_remount, .catalog_moved }) |mode| {
         var probe = Probe{ .route = route, .mode = mode };
+        var missed: u64 = 0;
         var source = Source.init(a, "unused", .{
             .ptr = &probe,
             .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined, .validate_route = Probe.resolve },
@@ -295,7 +301,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
             };
             defer Source.RetainedStatementFence.release(held);
             try held.validateCapture();
-            const input: Native.RankedInput = .{ .table = "docs", .table_id = 7, .schema_version = null, .request = .{} };
+            const input: Native.RankedInput = .{ .table = "docs", .table_id = 7, .schema_version = null, .request = .{}, .insufficient_prefix = &missed };
             if (mode == .completed) {
                 // Two pins, one registry user. The sibling releases before
                 // the gate and the surviving reader outlives its arena.
@@ -330,6 +336,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
             try std.testing.expectEqual(0, probe.route_checks);
         }
         try std.testing.expectEqual(@as(usize, if (mode == .completed) 2 else 1), probe.pins);
+        try std.testing.expectEqual(@as(u64, if (mode == .behind) Probe.initial.applied_index else 0), missed);
         try std.testing.expectEqual(1, probe.fences_closed);
         try std.testing.expectEqual(probe.pins, probe.releases);
         try std.testing.expectEqual(0, entry.active_users);
@@ -14293,7 +14300,9 @@ pub const ProvisionedKernelOwnerSource = struct {
             else
                 try self.snapshotAuthority();
             try self.validateCapture();
-            const native = self.native.captureRanked(alloc, input) catch |err| {
+            var native_input = input;
+            native_input.insufficient_prefix = null;
+            const native = self.native.captureRanked(alloc, native_input) catch |err| {
                 if (err == error.ReadUnavailable or err == error.Backpressured) CaptureConflict.record(.pin_native);
                 return err;
             };
@@ -14302,7 +14311,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 const window = native.visibility_window orelse return error.CatalogGenerationChanged;
                 const timeline = self.route.statement_timeline orelse return error.CatalogGenerationChanged;
                 if (!std.meta.eql(window.lineage, timeline.lineage)) return error.CatalogGenerationChanged;
-                authority.published = coveringPublishedPrefix(self.source.read_safety_barrier, self.group, authority.published, window.applied_position) catch |err| {
+                authority.published = coveringPublishedPrefix(self.source.read_safety_barrier, self.group, authority.published, window.applied_position, input.insufficient_prefix) catch |err| {
                     if (err == error.ReadUnavailable or err == error.Backpressured) CaptureConflict.record(.pin_prefix);
                     return err;
                 };

@@ -33,6 +33,9 @@ pub const RankedInput = struct {
     table_id: u64,
     schema_version: ?u32,
     request: types.SearchRequest,
+    /// Local scheduling hint for a rejected pin. Only set synchronously
+    /// after a validated prefix falls short. Never a read authorization.
+    insufficient_prefix: ?*u64 = null,
 };
 
 pub const timeline = @import("statement_timeline.zig");

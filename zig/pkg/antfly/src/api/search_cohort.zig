@@ -1001,6 +1001,7 @@ pub fn Reader(comptime Pin: type) type {
 pub const PositionHint = struct {
     load: *const fn (*anyopaque) ?u64,
     last_retry: u64 = 0,
+    insufficient_prefix: u64 = 0,
 
     fn watchAt(self: *const PositionHint, pinned: u64) u64 {
         // Non-row progress can advance the completion cursor without
@@ -1667,6 +1668,7 @@ const WindowRetry = struct {
         }
         const start = budget.nowNs();
         const admit = if (self.retries == 0) initial_admission else self.readmit;
+        if (part.position_hint) |hint| hint.insufficient_prefix = 0;
         const cursor = if (turn.phase_start != null) CaptureConflict.cursor() else null;
         return captureAttempt(Pin, alloc, part, opts, defer_proof, admit) catch |err| {
             self.conflict = if (cursor) |prior| CaptureConflict.observedSince(prior) else null;
@@ -1699,15 +1701,19 @@ const WindowRetry = struct {
             self.readmit = remount or !part.recapturable or turn.phase != .fence;
             self.resume_ns = now +| wait;
             // The native reader can outrun its owner's completed prefix.
-            // Sample only after a failed local published pin has unwound
-            // its fence, before this lane goes on to other owners. Never
-            // reuse this cursor across retries or as a visibility proof.
+            // Prefer the prefix observed by the failed pin. Apply can finish
+            // during fence release. Sampling only afterwards would park on
+            // the new value until another write or the cooldown expires.
+            // Other failures still take a best-effort sample after release.
             self.pin_position = 0;
             if (wait != 0 and turn.phase == .pin and err == error.ReadUnavailable and
                 !defer_proof and opts.required_lineage != null and opts.companion == null and
                 opts.floor_time == null and opts.minimums.len == 0 and part.wait_position != null)
             {
-                if (part.position_hint) |hint| self.pin_position = hint.load(part.ctx) orelse 0;
+                if (part.position_hint) |hint| self.pin_position = if (hint.insufficient_prefix != 0)
+                    hint.insufficient_prefix
+                else
+                    hint.load(part.ctx) orelse 0;
             }
             self.retries += 1;
             return null;
@@ -4015,12 +4021,13 @@ test "retained read client search cohort attributes only the work of each retrie
 
 test "retained read client search cohort interrupts only failed published pin cooldowns on local apply" {
     const ms = std.time.ns_per_ms;
-    const Scenario = enum { applied, raced, stationary, timeout, no_position, busy, cancelled, deadline };
+    const Scenario = enum { applied, raced, released, stationary, timeout, no_position, busy, cancelled, deadline };
     const Probe = struct {
         owner: Fixture.Owner,
         scenario: Scenario,
         ns: u64 = 0,
         position: u64 = 41,
+        hint: PositionHint = .{ .load = current },
         attempts: usize = 0,
 
         fn get(raw: *anyopaque) *@This() {
@@ -4035,10 +4042,28 @@ test "retained read client search cohort interrupts only failed published pin co
             if (timeout != .duration or timeout.duration.clock != .awake or self.owner.state.held != 0) return error.Canceled;
             self.ns += @intCast(timeout.duration.raw.nanoseconds);
         }
+        fn capture(raw: *anyopaque, a: std.mem.Allocator) !?Fence {
+            var fence = (try Fixture.Owner.capture(raw, a)) orelse return null;
+            fence.release_fn = release;
+            return fence;
+        }
+
+        fn release(raw: *anyopaque) void {
+            const self = get(raw);
+            Fixture.Owner.release(raw);
+            // The owner finishes applying once. A waiter that sampled
+            // after cleanup would never see another notification.
+            if (self.scenario == .released and self.hint.insufficient_prefix != 0)
+                self.position += 1;
+        }
+
         fn pin(raw: *anyopaque, a: std.mem.Allocator, fence: Fence) !Reader(Fixture.Pin) {
             const self = get(raw);
             const state = self.owner.state;
             try std.testing.expectEqual(1, state.held);
+            try std.testing.expectEqual(0, self.hint.insufficient_prefix);
+            if (self.scenario == .released and state.displaced == 0)
+                self.hint.insufficient_prefix = self.position;
             // The first completion may be unrelated. A second failed pin
             // must watch the new cursor and acquire another full proof.
             if (state.displaced == 0 or (self.scenario == .applied and state.displaced == 1)) {
@@ -4057,6 +4082,10 @@ test "retained read client search cohort interrupts only failed published pin co
         fn park(raw: *anyopaque, position: u64, duration: u64) !?bool {
             const self = get(raw);
             try std.testing.expectEqual(0, self.owner.state.held + self.owner.state.pinned);
+            if (self.scenario == .released) {
+                try std.testing.expectEqual(position + 1, self.position);
+                return null;
+            }
             try std.testing.expectEqual(self.position, position);
             self.attempts += 1;
             try std.testing.expectEqual(self.attempts * ms, duration);
@@ -4087,11 +4116,12 @@ test "retained read client search cohort interrupts only failed published pin co
         const window = visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = visibility_clock.Time.tick(3), .upper = visibility_clock.Time.tick(8) }, 42, 43);
         var state = Fixture{ .independent = true, .width = 1, .windows = .{ window, window } };
         var probe = Probe{ .owner = .{ .state = &state, .id = 4 }, .scenario = scenario };
-        var hint = PositionHint{ .load = Probe.current, .last_retry = 99 };
+        probe.hint.last_retry = 99;
         var part = probe.owner.participant("", null);
+        part.capture = Probe.capture;
         part.pin = Probe.pin;
         part.recapturable = true;
-        part.position_hint = &hint;
+        part.position_hint = &probe.hint;
         part.wait_position = Probe.park;
         var turn: CaptureQueue.Turn = .{};
         var opts = Fixture.options;
@@ -4116,14 +4146,18 @@ test "retained read client search cohort interrupts only failed published pin co
             try std.testing.expectEqual(if (served) state.displaced else 0, turn.window_retries);
         }
         try std.testing.expectEqual(0, state.held + state.pinned);
-        try std.testing.expectEqual(99, hint.last_retry);
+        try std.testing.expectEqual(99, probe.hint.last_retry);
+        if (scenario == .released) {
+            try std.testing.expectEqual(42, probe.position);
+            try std.testing.expectEqual(1, probe.owner.probed);
+        }
         try std.testing.expectEqual(0, turn.alignment_parks + turn.alignment_wakes);
         try std.testing.expectEqual(state.displaced, turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.pin)]);
         const wakes: usize = if (scenario == .applied) 2 else 0;
         try std.testing.expectEqual(wakes, turn.capture_wakes);
         try std.testing.expectEqual(wakes + @as(usize, @intFromBool(scenario == .timeout)), turn.capture_parks);
         const elapsed: u64 = switch (scenario) {
-            .deadline => 0,
+            .deadline, .released => 0,
             .applied => ms / 2,
             .raced, .cancelled => ms / 4,
             else => ms,

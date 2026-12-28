@@ -3841,7 +3841,13 @@ pub const ProvisionedTableReadSource = struct {
             }
             errdefer if (graph) |read| read.deinit();
             const f = self.catalog_fence;
-            const native = try self.held.?.captureRanked(a, .{ .table = self.table, .table_id = f.table_id, .schema_version = null, .request = req });
+            const native = try self.held.?.captureRanked(a, .{
+                .table = self.table,
+                .table_id = f.table_id,
+                .schema_version = null,
+                .request = req,
+                .insufficient_prefix = if (self.publishedLocal()) &self.position_hint.insufficient_prefix else null,
+            });
             return .{ .value = .{ .request = req, .graph = graph, .owner = .{ .local = native } }, .proof = .{
                 .table_id = f.table_id,
                 .group_id = f.route.group_id,

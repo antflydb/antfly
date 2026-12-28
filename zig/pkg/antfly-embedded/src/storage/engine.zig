@@ -712,7 +712,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 99 adds range-bound ranked readers and temporal reduction on pinned statements.
 /// Version 100 reports the committed row time through the caller's batch options.
 /// Version 101 keeps model replay selection and ordered admission in the storage owner.
-pub const descriptor_version: u32 = 101;
+/// Version 102 adds the synchronous failed-prefix cursor to RankedInput.
+pub const descriptor_version: u32 = 102;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,
