@@ -8210,6 +8210,18 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def native_prefix(prefix, pattern):
+            # An ON prefix can narrow the protected side only. Preserve the
+            # native row even when the prepared pattern no longer matches.
+            return reads.execute(
+                "SELECT n.score, l.notes FROM range_native n "
+                "LEFT JOIN range_labels l ON n.id = l._id AND l._id LIKE %s ESCAPE '!' "
+                "WHERE starts_with(n.id, %s) ORDER BY n.score",
+                (pattern, prefix),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def joined_private(both=False):
             fields = "r._id, r.notes" + (", l.notes" if both else "")
             return sorted(
@@ -9656,7 +9668,12 @@ def test_clustered_managed_relational_range_reads(
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             bounded_labels(split_key)
         digest_reads = (native_digests, native_alternatives)
-        protected_windows = (label_interval, native_interval, *digest_reads)
+        protected_windows = (
+            label_interval,
+            native_interval,
+            native_prefix,
+            *digest_reads,
+        )
         for window in protected_windows:
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 window(rows[-1][0], rows[0][0])
@@ -9673,6 +9690,11 @@ def test_clustered_managed_relational_range_reads(
         assert label_interval(split_key, split_key) == [(split_key, rows[1][2], None)]
         assert native_interval(rows[0][0], split_key) == [(9, label_marker)]
         assert native_interval(split_key, "zz") == [(11, rows[0][2])]
+        assert native_prefix("0", "0!-%") == [(9, label_marker)]
+        assert native_prefix("z", "z-__per") == [(11, rows[0][2])]
+        assert native_prefix("", "z-!%") == [(9, None), (11, None)]
+        assert native_prefix("", "0%") == [(9, label_marker), (11, None)]
+        assert native_prefix("missing", "%") == []
         expected_digests = [
             (9, hashlib.sha256(label_marker).digest()),
             (11, hashlib.sha256(rows[0][2]).digest()),

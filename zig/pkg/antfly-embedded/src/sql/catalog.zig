@@ -888,6 +888,56 @@ pub const Scan = struct {
         lower: ?Bound = null,
         upper: ?Bound = null,
 
+        /// Keys borrow the pattern or allocator. Null selects a literal
+        /// prefix, and SQL ESCAPE '' disables quoting in a LIKE pattern.
+        pub fn fromPrefix(allocator: std.mem.Allocator, pattern: []const u8, like_escape: ?[]const u8) !ManagedPrimaryBounds {
+            if (pattern.len == 0) return .{};
+            var prefix = pattern;
+            if (like_escape) |escape| {
+                if (escape.len > 4 or (std.unicode.utf8CountCodepoints(escape) catch return .{}) > 1) return .{};
+                if (prefix.len > 1024 or !std.unicode.utf8ValidateSlice(prefix)) return .{};
+                var wildcard = false;
+                if (escape.len != 0 and std.mem.indexOf(u8, prefix, escape) != null) {
+                    const decoded = try allocator.alloc(u8, prefix.len);
+                    var used: usize = 0;
+                    var chars = std.unicode.Utf8View.initUnchecked(prefix).iterator();
+                    // Consume quoted codepoints before checking wildcards.
+                    // Validate the suffix too so pruning cannot hide a
+                    // dangling escape error from the residual expression.
+                    while (chars.nextCodepointSlice()) |raw| {
+                        const quoted = std.mem.eql(u8, raw, escape);
+                        const ch = if (quoted) chars.nextCodepointSlice() orelse return .{} else raw;
+                        if (!quoted and (ch[0] == '%' or ch[0] == '_')) wildcard = true;
+                        if (!wildcard) {
+                            @memcpy(decoded[used..][0..ch.len], ch);
+                            used += ch.len;
+                        }
+                    }
+                    prefix = decoded[0..used];
+                } else if (std.mem.indexOfAny(u8, prefix, "%_")) |end| {
+                    wildcard = true;
+                    prefix = prefix[0..end];
+                }
+                if (prefix.len == 0) return .{};
+                if (!wildcard) {
+                    const point: Bound = .{ .key = prefix, .inclusive = true };
+                    return .{ .lower = point, .upper = point };
+                }
+            }
+            var bounds: ManagedPrimaryBounds = .{ .lower = .{ .key = prefix, .inclusive = true } };
+            // Routing compares raw key bytes. Increment the last
+            // non-FF byte, dropping the suffix. Limit scratch even
+            // for oversized parameters. The residual checks all bytes.
+            var end = @min(prefix.len, 1024);
+            while (end > 0 and prefix[end - 1] == 0xff) end -= 1;
+            if (end > 0) {
+                const successor = try allocator.dupe(u8, prefix[0..end]);
+                successor[end - 1] += 1;
+                bounds.upper = .{ .key = successor, .inclusive = false };
+            }
+            return bounds;
+        }
+
         pub fn narrow(self: *ManagedPrimaryBounds, op: ast.Comparison, key: []const u8) void {
             const lower = switch (op) {
                 .gt, .gte => true,

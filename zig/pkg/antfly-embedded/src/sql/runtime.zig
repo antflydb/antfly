@@ -1184,52 +1184,10 @@ pub const Context = struct {
             };
         }
 
-        // null selects a literal prefix. SQL ESCAPE '' disables quoting.
         fn prefixInterval(ctx: Context, input: ast.Value, like_escape: ?[]const u8) !KeyInterval {
-            var interval = try comparison(ctx, .gte, input);
-            var prefix = (interval.bounds.lower orelse return interval).key;
-            if (like_escape) |escape| {
-                if (prefix.len > 1024 or !std.unicode.utf8ValidateSlice(prefix)) return .{};
-                var wildcard = false;
-                if (escape.len != 0 and std.mem.indexOf(u8, prefix, escape) != null) {
-                    const decoded = try ctx.arena.alloc(u8, prefix.len);
-                    var used: usize = 0;
-                    var chars = std.unicode.Utf8View.initUnchecked(prefix).iterator();
-                    // Consume quoted codepoints before checking wildcards.
-                    // Validate the suffix too so pruning cannot hide a
-                    // dangling escape error from the residual expression.
-                    while (chars.nextCodepointSlice()) |raw| {
-                        const quoted = std.mem.eql(u8, raw, escape);
-                        const ch = if (quoted) chars.nextCodepointSlice() orelse return .{} else raw;
-                        if (!quoted and (ch[0] == '%' or ch[0] == '_')) wildcard = true;
-                        if (!wildcard) {
-                            @memcpy(decoded[used..][0..ch.len], ch);
-                            used += ch.len;
-                        }
-                    }
-                    prefix = decoded[0..used];
-                } else if (std.mem.indexOfAny(u8, prefix, "%_")) |end| {
-                    wildcard = true;
-                    prefix = prefix[0..end];
-                }
-                if (prefix.len == 0) return .{};
-                interval.bounds.lower.?.key = prefix;
-                if (!wildcard) {
-                    interval.bounds.upper = interval.bounds.lower;
-                    return interval;
-                }
-            }
-            // Routing compares raw key bytes. Increment the last
-            // non-FF byte, dropping the suffix. Limit scratch even
-            // for oversized parameters. The residual checks all bytes.
-            var end = @min(prefix.len, 1024);
-            while (end > 0 and prefix[end - 1] == 0xff) end -= 1;
-            if (end > 0) {
-                const successor = try ctx.arena.dupe(u8, prefix[0..end]);
-                successor[end - 1] += 1;
-                interval.bounds.upper = .{ .key = successor, .inclusive = false };
-            }
-            return interval;
+            const interval = try comparison(ctx, .gte, input);
+            const lower = interval.bounds.lower orelse return interval;
+            return .{ .bounds = try Bounds.fromPrefix(ctx.arena, lower.key, like_escape) };
         }
 
         // Derive bounds from this invocation's typed parameters. Never
@@ -1267,8 +1225,6 @@ pub const Context = struct {
                         },
                         else => return .{},
                     };
-                    // Leave malformed escapes and NULL handling to SQL.
-                    if (escape.len > 4 or (std.unicode.utf8CountCodepoints(escape) catch return .{}) > 1) return .{};
                     return prefixInterval(ctx, call.args[1].literal, escape);
                 }
                 if (call.args.len != 2 or !std.mem.eql(u8, call.name, "starts_with")) return .{};

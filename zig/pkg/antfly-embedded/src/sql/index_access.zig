@@ -334,15 +334,35 @@ const Preparation = struct {
             values[count] = if (key_root == part.left) part.right else part.left;
             count += 1;
         }
-        try self.joinSpan(root, operand orelse return, values[0..count]);
+        try self.joinSpan(root, operand orelse return, values[0..count], .alternatives);
     }
 
-    // Positive IN and equality alternatives reject NULL, including
-    // outer-join padding. A single unsupported expression invalidates the
-    // whole hint. Keep gaps and the SQL three-valued result in the residual.
-    fn joinSpan(self: *@This(), root: u32, operand: u32, values: []const u32) !void {
+    // Never evaluate a row-dependent expression for a remote range hint.
+    // A SQL NULL is distinct from an unsupported operand in an IN list.
+    fn joinText(self: *@This(), root: u32, item: u32, temporary: Allocator, budget: *Budget) !?scalar.Datum {
+        try State.poll(&self.state);
+        if (item >= root) return error.InvalidSqlProgram;
+        if (!self.explicitOperand(item)) return null;
+        const type_ = self.program.instructions[item].type;
+        if (type_.domain_binding != null or type_.enum_view != null or type_.enum_reference != null) return null;
+        if (type_.kind != null and (type_.kind != .string or canonicalElement(.string, type_.element_type) != .text)) return null;
+        const value = self.program.evaluateInstructionWithLimits(temporary, item, self.parameters, self.limits()) catch |err| {
+            try self.state.optional(err, budget);
+            return null;
+        };
+        if (!value.sql_null and value.value != .string) return null;
+        return value;
+    }
+
+    const JoinMatch = union(enum) { alternatives, starts_with, like, escaped: u32 };
+
+    // All admitted predicates reject NULL, including outer-join padding.
+    // A prefix pattern is one operand, with a separately bound escape.
+    // Keep gaps, pattern suffixes and SQL three-valued logic in the residual.
+    fn joinSpan(self: *@This(), root: u32, operand: u32, values: []const u32, match: JoinMatch) !void {
         const terms = self.state.control.join_terms orelse return;
         if (values.len == 0 or values.len > max_join_alternatives or terms.items.len > 254) return;
+        if (match != .alternatives and values.len != 1) return error.InvalidSqlProgram;
         if (operand >= root) return error.InvalidSqlProgram;
         const column = self.directColumn(operand) orelse return;
         if (column.type != .string or column.domain_view != null or column.enum_view != null) return;
@@ -352,18 +372,9 @@ const Preparation = struct {
         defer scratch.deinit();
         var span: ?struct { low: []const u8, high: []const u8 } = null;
         for (values) |item| {
-            try State.poll(&self.state);
-            if (item >= root) return error.InvalidSqlProgram;
-            if (!self.explicitOperand(item)) return;
-            const type_ = self.program.instructions[item].type;
-            if (type_.domain_binding != null or type_.enum_view != null or type_.enum_reference != null) return;
-            if (type_.kind != null and (type_.kind != .string or canonicalElement(.string, type_.element_type) != .text)) return;
-            const value = self.program.evaluateInstructionWithLimits(scratch.allocator(), item, self.parameters, self.limits()) catch |err| {
-                try self.state.optional(err, &budget);
-                return;
-            };
+            const value = (try self.joinText(root, item, scratch.allocator(), &budget)) orelse return;
             if (value.sql_null) continue;
-            if (value.value != .string or !validJoinKey(value.value.string)) return;
+            if (!validJoinKey(value.value.string)) return;
             // Plain text comparison in the scalar executor is bytewise.
             const key_ = value.value.string;
             if (span) |*keys| {
@@ -371,13 +382,38 @@ const Preparation = struct {
                 if (std.mem.order(u8, key_, keys.high) == .gt) keys.high = key_;
             } else span = .{ .low = key_, .high = key_ };
         }
-        const keys = span orelse return;
+        var keys = span orelse return;
+        var inclusive = true;
+        if (match != .alternatives) {
+            const escape: ?[]const u8 = switch (match) {
+                .alternatives => unreachable,
+                .starts_with => null,
+                .like => "\\",
+                .escaped => |index| blk: {
+                    const value = (try self.joinText(root, index, scratch.allocator(), &budget)) orelse return;
+                    if (value.sql_null) return;
+                    break :blk value.value.string;
+                },
+            };
+            const bounds = catalog.Scan.ManagedPrimaryBounds.fromPrefix(scratch.allocator(), keys.low, escape) catch |err| {
+                try self.state.optional(err, &budget);
+                return;
+            };
+            keys.low = (bounds.lower orelse return).key;
+            const upper = bounds.upper orelse return;
+            keys.high = upper.key;
+            inclusive = upper.inclusive;
+        }
+        try State.poll(&self.state);
         const low = try self.output.dupe(u8, keys.low);
-        if (std.mem.eql(u8, low, keys.high)) {
+        if (inclusive and std.mem.eql(u8, low, keys.high)) {
             try terms.append(self.output, .{ .column = column.name, .op = .eq, .key = low });
         } else {
-            try terms.append(self.output, .{ .column = column.name, .op = .gte, .key = low });
-            try terms.append(self.output, .{ .column = column.name, .op = .lte, .key = try self.output.dupe(u8, keys.high) });
+            const high = try self.output.dupe(u8, keys.high);
+            try terms.appendSlice(self.output, &.{
+                .{ .column = column.name, .op = .gte, .key = low },
+                .{ .column = column.name, .op = if (inclusive) .lte else .lt, .key = high },
+            });
         }
     }
 
@@ -405,11 +441,24 @@ const Preparation = struct {
         }
         if (instruction.operation == .in_list) {
             const list = instruction.operation.in_list;
-            if (!list.negated) try self.joinSpan(root, list.operand, list.values);
+            if (!list.negated) try self.joinSpan(root, list.operand, list.values, .alternatives);
             return;
+        }
+        if (instruction.operation == .call) {
+            const call = instruction.operation.call;
+            if (call.routine != null) return;
+            if (call.function == .starts_with and call.args.len == 2)
+                return self.joinSpan(root, call.args[0], call.args[1..2], .starts_with);
+            if (call.function != .@"$like_escape" or call.args.len != 4) return;
+            if (call.args[3] >= root) return error.InvalidSqlProgram;
+            // The fourth argument distinguishes LIKE from ILIKE.
+            const mode = self.program.instructions[call.args[3]].operation;
+            if (mode != .literal or mode.literal != .bool or mode.literal.bool) return;
+            return self.joinSpan(root, call.args[0], call.args[1..2], .{ .escaped = call.args[2] });
         }
         if (instruction.operation != .binary) return;
         const binary = instruction.operation.binary;
+        if (binary.op == .like) return self.joinSpan(root, binary.left, &.{binary.right}, .like);
         if (binary.op == .@"or") return self.joinDisjunction(root);
         if (binary.op == .@"and") {
             try self.walk(binary.left, depth + 1);

@@ -802,6 +802,66 @@ test "SQL relation access filters managed joins before decryption and preserves 
         } else try std.testing.expect(bounds.lower == null and bounds.upper == null);
     };
 
+    // Resolve each pattern from its execution frame, then release the
+    // frame before inspecting the managed alias's retained request.
+    const prefix_select = "SELECT s.item, m.notes FROM scores s LEFT JOIN records m ON s.item=m._id WHERE ";
+    var starts = try @import("compiler.zig").compile(a, prefix_select ++ "starts_with(s.item, $1)", .{});
+    defer starts.deinit();
+    var pattern = try @import("compiler.zig").compile(a, prefix_select ++ "s.item LIKE $1", .{});
+    defer pattern.deinit();
+    var escaped = try @import("compiler.zig").compile(a, prefix_select ++ "s.item LIKE $1 ESCAPE $2", .{});
+    defer escaped.deinit();
+    const PrefixCase = struct {
+        query: *const @TypeOf(starts),
+        text: ?[]const u8,
+        escape: ?[]const u8 = null,
+        point: ?[]const u8 = null,
+        span: ?[2][]const u8 = null,
+    };
+    for ([_]PrefixCase{
+        .{ .query = &starts, .text = "p%", .span = .{ "p%", "p&" } },
+        .{ .query = &starts, .text = "" },
+        .{ .query = &starts, .text = &long_key },
+        .{ .query = &pattern, .text = "org\\_%z", .span = .{ "org_", "org\x60" } },
+        .{ .query = &pattern, .text = "ÿ%x", .span = .{ "ÿ", "\xc3\xc0" } },
+        .{ .query = &pattern, .text = "plain", .point = "plain" },
+        .{ .query = &pattern, .text = "%leading" },
+        .{ .query = &pattern, .text = "bad%\\" },
+        .{ .query = &pattern, .text = null },
+        .{ .query = &escaped, .text = "org雪%1", .escape = "雪", .point = "org%1" },
+        .{ .query = &escaped, .text = "org_x", .escape = "", .span = .{ "org", "orh" } },
+        .{ .query = &escaped, .text = "org%", .escape = "!!" },
+        .{ .query = &escaped, .text = "org%", .escape = null },
+    }) |case| {
+        const count: usize = if (case.query == &escaped) 2 else 1;
+        const types = [_]?@import("ast.zig").ColumnType{ .string, .string };
+        const bound = try @import("describe.zig").bind(owned, backend, case.query, types[0..count]);
+        const invocation = bound.parameter_invocation.?;
+        const values = [_]std.json.Value{
+            if (case.text) |text| .{ .string = text } else .null,
+            if (case.escape) |text| .{ .string = text } else .null,
+        };
+        const scans = block: {
+            try invocation.prepareJson(a, values[0..count], .{});
+            defer invocation.deinitFrame();
+            break :block try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
+        };
+        const managed = scans[1];
+        try std.testing.expectEqualStrings("notes", managed.table.managed_private_projections[0]);
+        try std.testing.expectEqual(0, managed.request.conditions.len);
+        if (case.point) |point| {
+            try std.testing.expectEqualStrings(point, managed.request.primary_key orelse return error.MissingManagedPrimaryKey);
+        } else try std.testing.expect(managed.request.primary_key == null);
+        const bounds = managed.request.managed_primary_bounds;
+        if (case.span) |span| {
+            const low = bounds.lower orelse return error.MissingManagedLowerBound;
+            const high = bounds.upper orelse return error.MissingManagedUpperBound;
+            try std.testing.expect(low.inclusive and !high.inclusive);
+            try std.testing.expectEqualStrings(span[0], low.key);
+            try std.testing.expectEqualStrings(span[1], high.key);
+        } else try std.testing.expect(bounds.lower == null and bounds.upper == null);
+    }
+
     // ON can reduce matches on the nullable side only. A strict endpoint
     // wins a tie, even when the weaker comparison was collected first.
     const RangeCase = struct { sql: []const u8, lower: [2]?[]const u8, inclusive: [2]bool = .{ true, true } };
@@ -824,6 +884,13 @@ test "SQL relation access filters managed joins before decryption and preserves 
         .{ .sql = "SELECT m.notes FROM scores s LEFT JOIN records m ON s.item=m._id AND (s.item='a' OR s.item='z')", .lower = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item='a' OR s.item=lower('Z')", .lower = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item='a' OR s.item=7::text", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s LEFT JOIN records m ON s.item=m._id AND s.item LIKE 'a%'", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item ILIKE 'A%'", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item ILIKE 'A%' ESCAPE '!'", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item NOT LIKE 'a%'", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE starts_with(s.item, lower('A'))", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item LIKE 'a%' ESCAPE m.private_tag", .lower = .{ null, null } },
+        .{ .sql = "SELECT l.notes FROM records l JOIN records r ON l.private_tag=r._id WHERE l.private_tag LIKE 'a%'", .lower = .{ null, null } },
     }) |case| {
         errdefer std.debug.print("failed relation interval case {s}\n", .{case.sql});
         var query = try @import("compiler.zig").compile(a, case.sql, .{});
@@ -847,6 +914,7 @@ test "SQL relation access filters managed joins before decryption and preserves 
         .{ .sql = "SELECT r.notes FROM records l LEFT JOIN records r ON l._id=r._id WHERE l._id='a'", .expected = .{ "a", "a" } },
         .{ .sql = "SELECT l.notes FROM records l RIGHT JOIN records r ON l._id=r._id WHERE r._id='b'", .expected = .{ "b", "b" } },
         .{ .sql = "SELECT l.notes FROM records l LEFT JOIN records r ON l._id=r._id AND r._id='b'", .expected = .{ null, "b" } },
+        .{ .sql = "SELECT r.notes FROM records l LEFT JOIN records r ON l._id=r._id AND r._id LIKE 'b'", .expected = .{ null, "b" } },
         .{ .sql = "SELECT l.notes FROM records l JOIN records r ON r._id=l._id WHERE l._id='a' OR 'a'::text=l._id", .expected = .{ "a", "a" } },
         .{ .sql = "SELECT r.notes FROM records l LEFT JOIN records r ON l._id=r._id AND (r._id='b' OR 'b'=r._id)", .expected = .{ null, "b" } },
         .{ .sql = "SELECT r.notes FROM records l FULL JOIN records r ON l._id=r._id AND l._id='a'", .expected = .{ null, null } },
