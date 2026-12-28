@@ -618,6 +618,7 @@ pub fn submitFrame(ctx: *anyopaque, outputs: ?[]const CT) anyerror!void {
         return err;
     };
     defer self.ctx.destroyGraphChecked(&graph) catch {};
+    noteNodeKinds(self, graph);
     if (log) |*open| if (outputs) |list| if (!open.broken) {
         const launches = fingerprint(self, graph);
         if (launches != null and (finishLog(self, open, list) catch false)) {
@@ -721,6 +722,40 @@ fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
         }
     }
     return hasher.final();
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the captured graphs holding nodes
+/// other than kernels, copies, sets and empties (a library's stream-ordered
+/// allocation during capture is a memory node the graph owns), with their
+/// kinds, capped at 16 lines.
+var kinds_logged: u8 = 0;
+fn noteNodeKinds(self: *CudaCompute, graph: driver_mod.CUgraph) void {
+    if (kinds_logged >= 16) return;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    const fns = &self.ctx.driver.fns;
+    const get_nodes = fns.cuGraphGetNodes orelse return;
+    const get_type = fns.cuGraphNodeGetType orelse return;
+    var count: usize = 0;
+    if (get_nodes(graph, null, &count) != driver_mod.CUDA_SUCCESS or count == 0) return;
+    const nodes = self.allocator.alloc(driver_mod.CUgraphNode, count) catch return;
+    defer self.allocator.free(nodes);
+    var listed = count;
+    if (get_nodes(graph, nodes.ptr, &listed) != driver_mod.CUDA_SUCCESS) return;
+    var kinds: [16]u32 = @splat(0);
+    var other = false;
+    for (nodes[0..listed]) |node| {
+        var kind: c_uint = 0;
+        if (get_type(node, &kind) != driver_mod.CUDA_SUCCESS) continue;
+        kinds[@min(kind, 15)] += 1;
+        switch (kind) {
+            driver_mod.CU_GRAPH_NODE_TYPE_KERNEL, driver_mod.CU_GRAPH_NODE_TYPE_MEMCPY, driver_mod.CU_GRAPH_NODE_TYPE_MEMSET, driver_mod.CU_GRAPH_NODE_TYPE_EMPTY => {},
+            else => other = true,
+        }
+    }
+    if (!other) return;
+    kinds_logged += 1;
+    std.log.info("cuda plan frame: graph of {d} nodes holds other node kinds (count by kind 0..15): {any}", .{ listed, kinds });
 }
 
 fn nodeCount(self: *CudaCompute, graph: driver_mod.CUgraph) usize {
