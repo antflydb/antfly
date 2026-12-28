@@ -152619,8 +152619,11 @@ const StatementTemporalCoverageTest = struct {
         var page = try pin.searchShard(a, &.{});
         defer page.result.deinit();
         try std.testing.expectEqual(3, page.result.hits.len);
-        for (page.result.hits, [_][]const u8{ "move", "new", "sparse" }) |hit, key|
+        for (page.result.hits, [_][]const u8{ "move", "new", "sparse" }) |hit, key| {
             try std.testing.expectEqualStrings(key, hit.id);
+            const row = hit.stored_data orelse return error.MissingAggregationRow;
+            if (!std.mem.eql(u8, key, "sparse")) try std.testing.expect(std.mem.indexOf(u8, row, "2026-11-06T13:02:00Z") != null);
+        }
     }
 };
 
@@ -152730,6 +152733,10 @@ test "statement repair corrects paused temporal deletes and replacements on the 
     try std.testing.expect(repeated.temporal.?.delta_after == null);
     try T.expectMaterialized(&repeated);
 
+    const partial = try after_replay.temporalReduce(T.a, null);
+    defer T.a.free(partial);
+    const partials = try std.fmt.allocPrint(T.a, "[{s}]", .{partial});
+    defer T.a.free(partials);
     // Alter the current primary, projection and identity after both pins.
     // Neither pin may count this resurrection or apply the delta twice.
     try db.batch(.{ .writes = &.{.{ .key = "drop", .value = T.early }}, .sync_level = .full_index });
@@ -152738,9 +152745,13 @@ test "statement repair corrects paused temporal deletes and replacements on the 
     {
         var occupied = try resources.reserve(.search_aggregation_working_set, charge.hard_limit_bytes);
         defer occupied.release();
-        const decline = try before_replay.temporalReduce(T.a, null);
-        defer T.a.free(decline);
-        try std.testing.expectEqualStrings("\"scan_temporal_budget\"", decline);
+        // Exhaustion must decline a corrected shard, a clean shard and the
+        // coordinator fold. None may escape admission using the response allocator.
+        for ([_]*DB.RankedStatement{ &before_replay, &after_replay, &after_replay }, [_]?[]const u8{ null, null, partials }) |pin, shards| {
+            const decline = try pin.temporalReduce(T.a, shards);
+            defer T.a.free(decline);
+            try std.testing.expectEqualStrings("\"scan_temporal_budget\"", decline);
+        }
     }
     try std.testing.expectEqual(0, resources.sliceStats(.search_aggregation_working_set).used_bytes);
     try T.expectMaterialized(&before_replay);
@@ -152792,7 +152803,18 @@ test "statement repair declines untrusted temporal progress even at the current 
         }
         try apply_state.saveProjectionCheckpoint(db.core.store, T.cfg.name, damaged);
         try std.testing.expect(!try @import("../query.zig").algebraicIndexFreshEnoughForName(T.a, T.cfg.name, &db));
-        var pin = try T.capture(&db, T.request);
+        // An aggregation-only caller may omit stored rows or project a
+        // field unrelated to the histogram. The internal scan still needs ts.
+        var req = T.request;
+        switch (reason) {
+            .rebuilding => req.include_stored = false,
+            .wrong_config => {
+                req.include_all_fields = false;
+                req.fields = &.{"other"};
+            },
+            .future => {},
+        }
+        var pin = try T.capture(&db, req);
         defer pin.deinit();
         try std.testing.expectEqual(target, pin.reader.revision);
         const encoded = try pin.temporalReduce(T.a, null);
