@@ -3575,3 +3575,56 @@ fixtures plus read-only status checks passed five selected cases on
 CLI `ce1e61f45a96` in 3.98 seconds. They covered both orders of the
 initial-child and foreign-key receipts and both hybrid successors. This
 selection uses frozen v0.3.12 fixtures.
+
+### December 28 UTC checkpoint membership and retained restore receipts
+
+The [managed checkpoint selection](../../scripts/recovery/local_transport.py)
+finished all eight cases in 4,018.60 seconds on macOS arm64 with encrypted
+APFS storage. The stripped Debug CLI had SHA-256
+`ce1e61f45a9685bbd7ea25fe7004883dbb79b92a1638fc1b01c88c0f567f403a`.
+The report identified both the executable and the local proxy before
+and after the run. Four cases forced a client disconnect and checked
+document-field grants or compacted relational catch-up on each backend.
+
+| Catalog | Previous voters | Successors | Sealed checkpoints | Applied after each cold reopen | Rows recovered | Voters denying the revoked grant |
+| --- | --- | --- | --- | --- | --- | --- |
+| Raft | 5, 6, 7 | 4, 6, 7 | 2 | 7 then 9 | 4 | 4, 6, 7 |
+| QuePaxa | 5, 6, 7 | 4, 6, 7 | 2 | 7 then 9 | 4 | 4, 6, 7 |
+
+The [retirement reconciler](../../scripts/verify_key_retirement_evidence.py)
+at `6a3e3efdd1` preserves the independently verified native signature
+set, verifier fingerprints, repository, generation and any available
+backup ID for each retained copy. The key index still reports the
+wrapping dependencies separately. The two offline suites passed
+3,070 cases. After `685e8c827e`, 329 staging and inventory cases
+passed. Planning checks the detached signature digest before copying
+an archive. Recovery still verifies the signatures over the selected
+manifest.
+
+At `80e7eaa6aa`, a completed file rewrap can be checked after a
+separately authorized predecessor reclaim. Reopening each table must
+reproduce its signed history and the same physical state through the
+end of verification. Publication and unfinished fleet work still require
+the predecessor file. All 464 managed lifecycle cases passed with
+embedded library `69764706bd0a`, including both document and column
+rewraps. These checks do not retire provider keys.
+
+### December 28 UTC signed restore, generated answers and encrypted joins
+
+The [native backup scenarios](../../zig/e2e/antfly/test_hosted_backup_signers.py)
+and [encrypted primary lifecycle](../../zig/e2e/antfly/test_managed_enrollment.py)
+at `3d1de338b8` passed six cases on macOS arm64 loopback with OpenSSL 3.5.9
+and stripped Debug CLI SHA-256
+`baccb7dd1ec8d2b21fc6fb153b45765f840b8c47880b33a2cc8173891ab55edf`.
+The metadata and data workers each exercised independent ML-DSA-87
+and SLH-DSA-SHA2-256s signers. Both Raft and QuePaxa completed the
+signed native primary cases with a running worker and again after a cold
+worker restart. These runs used local signing fixtures. They establish no
+hosted identity or provider inventory.
+
+The same CLI passed all three clustered managed SQL cases in 832 seconds,
+including range reads and column replacement with shared and separate
+roles. The artifact HTTP, agent generation, retrieval, managed relation
+and pgcrypto targets passed 349 tests over 90 stripped Debug build steps.
+The packaged SDK scenario has a separate exact-version assertion after
+a cold voter restart and table name reuse.
