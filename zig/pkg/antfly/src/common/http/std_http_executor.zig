@@ -194,6 +194,31 @@ pub const StdHttpExecutor = struct {
         };
     }
 
+    /// The caller owns a live pool of interchangeable clients sharing one IO
+    /// runtime. A handle can be used later or never used, so prefer an idle
+    /// client without reserving it. Dispatch still owns admission and shutdown.
+    pub fn executorForPool(pool: []StdHttpExecutor, sequence: usize) common.RequestExecutor {
+        const first = sequence % pool.len;
+        const preferred = &pool[first];
+        if (pool.len == 1 or !preferred.cfg.keep_alive or concurrentPool(preferred.cfg) or
+            (preferred.idleHint() orelse true)) return preferred.executor();
+
+        for (1..pool.len) |offset| {
+            const candidate = &pool[(first + offset) % pool.len];
+            if (candidate.idleHint() orelse false) return candidate.executor();
+        }
+        return preferred.executor();
+    }
+
+    // Only divert an observed busy client. Preserve the preferred client's
+    // shutdown result and never queue behind another lifecycle operation.
+    fn idleHint(self: *StdHttpExecutor) ?bool {
+        if (!self.lifecycle_mutex.tryLock()) return null;
+        defer self.lifecycle_mutex.unlock(self.io_impl.io());
+        if (self.closing) return null;
+        return self.in_flight == 0;
+    }
+
     fn concurrentPool(cfg: StdHttpExecutorConfig) bool {
         return cfg.resolve_before_connect and cfg.keep_alive and cfg.reuse_resolved_connections and cfg.concurrent_resolved_pool;
     }
@@ -1048,6 +1073,41 @@ test "executor connect deadline is independent of whole request deadline" {
     const resolved = StdHttpExecutor.resolvedClientConfig(cfg);
     try std.testing.expectEqual(@as(u64, 7_500), resolved.timeouts.connect_ms);
     try std.testing.expectEqual(@as(u64, 0), resolved.timeouts.request_ms);
+}
+
+test "std http executor prefers an idle pool member without reserving it or bypassing shutdown" {
+    var io = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io.deinit();
+    var pool: [3]StdHttpExecutor = undefined;
+    var initialized: usize = 0;
+    defer for (pool[0..initialized]) |*slot| slot.deinit();
+    for (&pool) |*slot| {
+        try slot.initSharedInPlaceFallible(std.testing.allocator, .{ .keep_alive = true }, &io);
+        initialized += 1;
+    }
+    const select = StdHttpExecutor.executorForPool;
+    try std.testing.expect(select(&pool, 5).ptr == pool[2].executor().ptr);
+    try pool[2].beginRequest();
+    defer pool[2].endRequest();
+    const alternate = select(&pool, 5);
+    try std.testing.expect(alternate.ptr == pool[0].executor().ptr);
+    try std.testing.expect(alternate.clock_io != null);
+    try std.testing.expectEqual(@as(usize, 0), pool[0].in_flight);
+    {
+        try std.testing.expect(pool[0].lifecycle_mutex.tryLock());
+        defer pool[0].lifecycle_mutex.unlock(io.io());
+        try std.testing.expect(select(&pool, 5).ptr == pool[1].executor().ptr);
+    }
+    pool[0].closing = true;
+    try std.testing.expect(select(&pool, 5).ptr == pool[1].executor().ptr);
+    try std.testing.expect(select(&pool, 0).ptr == pool[0].executor().ptr);
+    try std.testing.expectError(error.ExecutorShuttingDown, alternate.execute(std.testing.allocator, .{
+        .method = .GET,
+        .uri = "http://metadata.invalid",
+    }));
+    try pool[1].beginRequest();
+    defer pool[1].endRequest();
+    try std.testing.expect(select(&pool, 5).ptr == pool[2].executor().ptr);
 }
 
 test "std http executor queues pooled requests before consuming transport workers" {

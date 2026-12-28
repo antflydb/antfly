@@ -53586,7 +53586,7 @@ const RemoteMetadataSource = struct {
         const sequence = self.next_http_executor.fetchAdd(1, .monotonic);
         if (self.request_executors.len > 0)
             return self.request_executors[sequence % self.request_executors.len];
-        return self.http_executors[sequence % self.http_executors.len].executor();
+        return antfly.raft.transport.std_http_executor.StdHttpExecutor.executorForPool(self.http_executors, sequence);
     }
 
     fn ensureBudgetActive(budget: ?antfly.metadata_http_client.RequestBudget) !void {

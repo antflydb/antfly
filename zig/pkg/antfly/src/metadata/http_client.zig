@@ -615,11 +615,9 @@ pub const MetadataHttpClient = struct {
         const uri = try join(self.alloc, base_uri, scopes.path);
         defer self.alloc.free(uri);
         const timeout = @min(@as(u32, 5000), (try context.remainingTimeoutMs()) orelse 5000);
-        var encoded_budget: [20]u8 = undefined;
-        const headers = [_]http_common.RequestHeader{.{ .name = routes.routing_remaining_ms_header, .value = try std.fmt.bufPrint(&encoded_budget, "{d}", .{timeout}) }};
         var signal = http_common.RequestCancellation.fromToken(context.cancellation);
         const budget: RequestBudget = .{ .deadline_ns = platform_time.monotonicNs() +| @as(u64, timeout) * std.time.ns_per_ms, .cancellation = &signal };
-        var response = self.executeWithRetryPolicy(.{ .method = .POST, .uri = uri, .body = bytes, .content_type = "application/json", .headers = &headers, .timeout_ms = timeout, .max_response_bytes = scopes.wire.max_reply_bytes, .cancellation = &signal }, budget, .replay_safe) catch |err| switch (err) {
+        var response = self.executeWithRetryPolicy(.routing, .{ .method = .POST, .uri = uri, .body = bytes, .content_type = "application/json", .timeout_ms = timeout, .max_response_bytes = scopes.wire.max_reply_bytes, .cancellation = &signal }, budget, .replay_safe) catch |err| switch (err) {
             error.ReallocationOutcomeUnknown, error.MetadataMutationOutcomeUnknown, error.Timeout, error.ConnectionTimedOut, error.ConnectionRefused, error.ConnectionResetByPeer, error.BrokenPipe, error.EndOfStream, error.HttpConnectionClosing => return error.ReadUnavailable,
             else => return err,
         };
@@ -676,8 +674,6 @@ pub const MetadataHttpClient = struct {
         const uri = try join(self.alloc, base_uri, path);
         defer self.alloc.free(uri);
         const timeout = @min(@as(u32, 5000), (try request.remainingTimeoutMs()) orelse 5000);
-        var encoded_budget: [20]u8 = undefined;
-        const headers = [_]http_common.RequestHeader{.{ .name = routes.routing_remaining_ms_header, .value = try std.fmt.bufPrint(&encoded_budget, "{d}", .{timeout}) }};
         var signal = http_common.RequestCancellation.fromToken(request.cancellation);
         var delivery: http_common.RequestDeliveryTracker = .{};
         delivery.markNotSent();
@@ -685,7 +681,7 @@ pub const MetadataHttpClient = struct {
         // clock. The request's absolute deadline may use a borrowed test clock.
         const transport_budget: RequestBudget = .{ .deadline_ns = platform_time.monotonicNs() +| @as(u64, timeout) * std.time.ns_per_ms, .cancellation = &signal };
         const policy: RetryPolicy = if (mutates) .at_most_once else .replay_safe;
-        var response = self.executeWithRetryPolicy(.{ .method = .POST, .uri = uri, .body = bytes, .content_type = "application/json", .headers = &headers, .timeout_ms = timeout, .max_response_bytes = wire_limit, .cancellation = &signal, .delivery_tracker = &delivery }, transport_budget, policy) catch |err| {
+        var response = self.executeWithRetryPolicy(.routing, .{ .method = .POST, .uri = uri, .body = bytes, .content_type = "application/json", .timeout_ms = timeout, .max_response_bytes = wire_limit, .cancellation = &signal, .delivery_tracker = &delivery }, transport_budget, policy) catch |err| {
             if (mutates) {
                 if (err == error.ReallocationOutcomeUnknown or err == error.MetadataMutationOutcomeUnknown or delivery.load() != .not_sent) return error.MetadataMutationOutcomeUnknown;
                 return err;
@@ -764,8 +760,6 @@ pub const MetadataHttpClient = struct {
         const uri = try join(self.alloc, base_uri, path);
         defer self.alloc.free(uri);
 
-        var remaining_buf: [32]u8 = undefined;
-        var headers: [1]http_common.RequestHeader = undefined;
         var request: http_common.HttpRequest = .{
             .method = method,
             .uri = uri,
@@ -776,20 +770,7 @@ pub const MetadataHttpClient = struct {
             request.body = body orelse "{}";
             request.content_type = "application/json";
         }
-        if (budget) |value| {
-            const now_ns = value.nowNs();
-            if (now_ns >= value.deadline_ns) return error.CatalogRoutingSnapshotTimeout;
-            const remaining_ns = value.deadline_ns - now_ns;
-            const remaining_ms = @max(
-                @as(u64, 1),
-                (remaining_ns +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms,
-            );
-            const encoded = try std.fmt.bufPrint(&remaining_buf, "{d}", .{remaining_ms});
-            headers[0] = .{ .name = routes.routing_remaining_ms_header, .value = encoded };
-            request.headers = headers[0..];
-        }
-
-        var resp = self.executeWithRetryBudget(request, budget) catch |err| switch (err) {
+        var resp = self.executeWithRetryPolicy(.routing, request, budget, .replay_safe) catch |err| switch (err) {
             error.Timeout, error.DeadlineExceeded => return error.CatalogRoutingSnapshotTimeout,
             else => return err,
         };
@@ -817,29 +798,18 @@ pub const MetadataHttpClient = struct {
 
         const now_ns = budget.nowNs();
         if (now_ns >= budget.deadline_ns) return error.CatalogRoutingSnapshotTimeout;
-        const remaining_ns = budget.deadline_ns - now_ns;
-        const remaining_ms = @max(
-            @as(u64, 1),
-            (remaining_ns +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms,
-        );
-        var remaining_buf: [32]u8 = undefined;
-        const remaining = try std.fmt.bufPrint(&remaining_buf, "{d}", .{remaining_ms});
         const body = try std.json.Stringify.valueAlloc(self.alloc, metadata_api.CatalogRoutingChangeRequest{
             .observed_token = observed_token,
             .confirm_absence = confirm_absence,
         }, .{});
         defer self.alloc.free(body);
-        const headers = [_]http_common.RequestHeader{
-            .{ .name = routes.routing_remaining_ms_header, .value = remaining },
-        };
-        var resp = self.executeWithRetryBudget(.{
+        var resp = self.executeWithRetryPolicy(.routing, .{
             .method = .POST,
             .uri = uri,
             .body = body,
             .content_type = "application/json",
-            .headers = headers[0..],
             .timeout_ms = default_request_timeout_ms,
-        }, budget) catch |err| switch (err) {
+        }, budget, .replay_safe) catch |err| switch (err) {
             error.Timeout, error.DeadlineExceeded => return error.CatalogRoutingSnapshotTimeout,
             else => return err,
         };
@@ -861,25 +831,15 @@ pub const MetadataHttpClient = struct {
         defer self.alloc.free(uri);
         const now_ns = budget.nowNs();
         if (now_ns >= budget.deadline_ns) return error.CatalogRoutingSnapshotTimeout;
-        const remaining_ms = @max(
-            @as(u64, 1),
-            ((budget.deadline_ns - now_ns) +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms,
-        );
-        var remaining_buf: [32]u8 = undefined;
-        const remaining = try std.fmt.bufPrint(&remaining_buf, "{d}", .{remaining_ms});
         const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
-        const headers = [_]http_common.RequestHeader{
-            .{ .name = routes.routing_remaining_ms_header, .value = remaining },
-        };
-        var resp = self.executeWithRetryBudget(.{
+        var resp = self.executeWithRetryPolicy(.routing, .{
             .method = .POST,
             .uri = uri,
             .body = body,
             .content_type = "application/json",
-            .headers = headers[0..],
             .timeout_ms = default_request_timeout_ms,
-        }, budget) catch |err| switch (err) {
+        }, budget, .replay_safe) catch |err| switch (err) {
             error.Timeout, error.DeadlineExceeded => return error.CatalogRoutingSnapshotTimeout,
             else => return err,
         };
@@ -1000,7 +960,7 @@ pub const MetadataHttpClient = struct {
         const uri = try join(self.alloc, base_uri, routes.Routes.internal_reallocate);
         defer self.alloc.free(uri);
 
-        var resp = try self.executeWithRetryPolicy(.{
+        var resp = try self.executeWithRetryPolicy(.transport, .{
             .method = .POST,
             .uri = uri,
             .body = "",
@@ -1025,7 +985,7 @@ pub const MetadataHttpClient = struct {
     ) !void {
         const uri = try join(self.alloc, base_uri, routes.Routes.internal_nodes);
         defer self.alloc.free(uri);
-        var response = self.executeWithRetryPolicy(.{
+        var response = self.executeWithRetryPolicy(.transport, .{
             .method = .POST,
             .uri = uri,
             .body = body,
@@ -2427,7 +2387,7 @@ pub const MetadataHttpClient = struct {
         };
         var delivery: http_common.RequestDeliveryTracker = .{};
         delivery.markNotSent();
-        var response = self.executeWithRetryPolicy(.{ .method = if (scan) .POST else .PUT, .uri = uri, .body = body, .content_type = "application/json", .headers = if (if_match != null) &headers else headers[0..1], .timeout_ms = timeout, .cancellation = &signal, .delivery_tracker = &delivery }, if (request.deadline_ns) |deadline| .{ .deadline_ns = deadline, .cancellation = &signal } else null, .at_most_once) catch |err| switch (err) {
+        var response = self.executeWithRetryPolicy(.transport, .{ .method = if (scan) .POST else .PUT, .uri = uri, .body = body, .content_type = "application/json", .headers = if (if_match != null) &headers else headers[0..1], .timeout_ms = timeout, .cancellation = &signal, .delivery_tracker = &delivery }, if (request.deadline_ns) |deadline| .{ .deadline_ns = deadline, .cancellation = &signal } else null, .at_most_once) catch |err| switch (err) {
             error.ReallocationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
             // These outcomes prove non-admission independently of the
             // executor's send telemetry. Preserve established failover rules.
@@ -2551,7 +2511,7 @@ pub const MetadataHttpClient = struct {
         const budget = caller_budget orelse RequestBudget{
             .deadline_ns = default_clock.nowNs() +| @as(u64, default_request_timeout_ms) * std.time.ns_per_ms,
         };
-        var response = self.executeWithRetryPolicy(.{
+        var response = self.executeWithRetryPolicy(.transport, .{
             .method = .PUT,
             .uri = uri,
             .body = body,
@@ -2965,11 +2925,12 @@ pub const MetadataHttpClient = struct {
         req: http_common.HttpRequest,
         budget: ?RequestBudget,
     ) !http_common.HttpResponse {
-        return try self.executeWithRetryPolicy(req, budget, .replay_safe);
+        return try self.executeWithRetryPolicy(.transport, req, budget, .replay_safe);
     }
 
     fn executeWithRetryPolicy(
         self: *MetadataHttpClient,
+        timeout_scope: enum { transport, routing },
         req: http_common.HttpRequest,
         budget: ?RequestBudget,
         retry_policy: RetryPolicy,
@@ -2978,8 +2939,21 @@ pub const MetadataHttpClient = struct {
         var not_leader_attempt: usize = 0;
         var previous_not_applied = false;
         while (true) {
-            const controlled_req = applyRequestBudget(req, budget) catch |err|
+            var controlled_req = applyRequestBudget(req, budget) catch |err|
                 return if (previous_not_applied) error.MetadataMutationNotApplied else err;
+            // Encode the remaining portion of the caller's deadline on every
+            // attempt, before authentication. A retry must never grant the
+            // server time already consumed by an earlier exchange.
+            var encoded: [10]u8 = undefined;
+            var routing_header: [1]http_common.RequestHeader = undefined;
+            if (timeout_scope == .routing and budget != null) {
+                if (req.headers.len != 0) return error.InvalidRoutingHeaders;
+                routing_header[0] = .{
+                    .name = routes.routing_remaining_ms_header,
+                    .value = std.fmt.bufPrint(&encoded, "{d}", .{controlled_req.timeout_ms.?}) catch unreachable,
+                };
+                controlled_req.headers = &routing_header;
+            }
             var resp = internal_service_auth.executeRequest(
                 self.alloc,
                 self.executor,
@@ -5872,6 +5846,57 @@ fn consumerTests() type {
 }
 comptime {
     if (@import("builtin").is_test) _ = consumer_tests;
+}
+
+test "public execution routing budgets shrink before privacy binding retries" {
+    const Clock = @import("vopr").vopr_io.VoprIo;
+    const Mode = enum { transport, not_leader, cancel, expire };
+    const Executor = struct {
+        clock: *Clock,
+        mode: Mode,
+        signal: http_common.RequestCancellation = .{},
+        calls: usize = 0,
+
+        fn execute(ptr: *anyopaque, a: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expectEqual(http_common.Method.POST, req.method);
+            try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.internal_privacy_policy_binding));
+            try std.testing.expectEqualStrings("{\"table_name\":\"docs\"}", req.body);
+            try std.testing.expect(req.cancellation == &self.signal);
+            const expected: u32 = if (self.calls == 1) 1501 else 751;
+            try std.testing.expectEqual(expected, req.timeout_ms.?);
+            const header = req.header(routes.routing_remaining_ms_header) orelse return error.TestExpectedDeadline;
+            try std.testing.expectEqual(expected, try std.fmt.parseUnsigned(u32, header, 10));
+            if (self.calls > 1) return .{ .status = 504 };
+
+            self.clock.monotonic_ns += 750 * std.time.ns_per_ms;
+            switch (self.mode) {
+                .transport => return error.ConnectionRefused,
+                .cancel => self.signal.cancel(),
+                .expire => self.clock.monotonic_ns += std.time.ns_per_s,
+                .not_leader => {
+                    const headers = try a.alloc(http_common.Header, 1);
+                    errdefer a.free(headers);
+                    const key = try a.dupe(u8, http_common.metadata_not_leader_header);
+                    errdefer a.free(key);
+                    headers[0] = .{ .name = key, .value = try a.dupe(u8, http_common.metadata_not_leader_value) };
+                    return .{ .status = 503, .headers = headers };
+                },
+            }
+            return error.ConnectionRefused;
+        }
+    };
+    for ([_]Mode{ .transport, .not_leader, .cancel, .expire }) |mode| {
+        var clock = try Clock.init(.{ .monotonic_ns = 17 * std.time.ns_per_s });
+        defer clock.deinit();
+        var executor = Executor{ .clock = &clock, .mode = mode };
+        var client = MetadataHttpClient.init(std.testing.allocator, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+        const budget = RequestBudget{ .io = clock.io(), .deadline_ns = 18 * std.time.ns_per_s + 501 * std.time.ns_per_ms, .cancellation = &executor.signal };
+        const result = client.fetchPrivacyPolicyBinding("http://metadata.test", "docs", budget);
+        try std.testing.expectError(if (mode == .cancel) error.Cancelled else error.CatalogRoutingSnapshotTimeout, result);
+        try std.testing.expectEqual(@as(usize, if (mode == .cancel or mode == .expire) 1 else 2), executor.calls);
+    }
 }
 
 test "system catalog direct read carries identity and deadline without a discovery RPC" {

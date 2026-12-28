@@ -1601,9 +1601,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_common_http_tests = addFilteredTestRunArtifactWithRuntimeFilters(b, common_http_tests, &.{});
     const common_http_test_step = b.step("common-http-test", "Run common HTTP listener and client tests");
     common_http_test_step.dependOn(&run_common_http_tests.step);
-    const retained_http_io = addFilteredTestRunArtifactWithRuntimeFilters(b, common_http_tests, &.{"std http executor exports request Io"});
+    const retained_http_io = addFilteredTestRunArtifactWithRuntimeFilters(b, common_http_tests, &.{
+        "std http executor exports request Io",
+        "std http executor prefers an idle pool member",
+    });
     retained_http_io.addArg("--require-no-skips");
-    b.step("common-http-retained-io-test", "Verify the HTTP executor retains its std.Io clock and secure-random capability")
+    b.step("common-http-retained-io-test", "Verify HTTP executor pool selection and retained std.Io capabilities")
         .dependOn(&retained_http_io.step);
 
     const api_json_helpers_test_mod = b.createModule(.{

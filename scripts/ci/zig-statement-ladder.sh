@@ -44,9 +44,12 @@ if [[ "$stage" == release ]]; then
     targets+=(grepaf antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test opaque-read-session-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         runtime-error-identities-test api-kernel-abi-test antfly-api-artifact-http-test
+        common-http-retained-io-test antfly-api-execution-budget-test
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
+        "std http executor prefers an idle pool member without reserving it or bypassing shutdown"
+        "public execution routing budgets shrink before privacy binding retries"
         "statement visibility and delivery failures survive independently compiled callback domains"
         "artifact graph expansion accepts only completed handoffs and preserves producer limits"
         "privacy compact bindings exclude retained job bytes and refresh at semantic publication"
