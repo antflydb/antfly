@@ -14746,6 +14746,54 @@ The rounding controls are off by default. Adopting BF16 activations, stored
 by the producing ops rather than as extra rounding launches, would trade
 some step time for vLLM-like step counts.
 
+### BF16 activations by default
+
+From the group results above, the planned forward now keeps BF16 values
+where a BF16 runtime publishes them in three places: the residual stream
+between layers, the router logits and the vocabulary logits. The
+`ANTFLY_DIFFUSIONGEMMA_PLANNED_ROUND` switches are gone (343c3a828e), so
+this is the only behaviour.
+
+The two logit roundings are fused into their consumers through a new
+standalone image, `bf16_logit_heads`:
+
+- `MoeSelectRoutesTensorRequest.bf16_logits` makes the route selection
+  score each router logit as its BF16 value
+  (`route_select.renderCudaBf16LogitsSelect`).
+- A new `logitSoftcap` op caps the vocabulary logits from their BF16
+  values in one pass (`lib/tile` `logit_softcap`). It replaces three F32
+  passes: scale, tanh, scale.
+
+The residual stream uses the existing rounding op, one launch per layer.
+Metal has neither kernel; there the forward rounds first and runs the
+plain ops.
+
+Validation used rel13 (343c3a828e). The Debug test binary's filters
+(`read logits as BF16`, `routed experts over BF16`, `grouped attention over
+token-major`, `DiffusionGemma`, `route select`, `plan compute`) selected
+109 tests: 80 passed, 29 skipped, none failed. The four `dgask` questions
+(17 x 3, the capital of France, the first five primes, `planet`
+backwards) answered correctly.
+
+Sixteen 31,770-token prompts (nonces 1000 to 1015), served one at a time.
+vLLM's steps come from its iteration log and cover both blocks. Ours are
+first-block passes plus the second block's two. Requests two to sixteen:
+
+| | Steps, sum | Per step | Prefill | Total ms, median | Sum |
+|---|---:|---:|---:|---:|---:|
+| Planned (rel13) | 403 | 285 ms + 4.8 ms sampling | 10.6 s | 19,522 | 280,880 |
+| vLLM | 412 | 257 to 269 ms | 10.4 s (13 chunks) | **18,245** | **265,311** |
+
+Step counts are now at vLLM's: 403 against 412, where the unrounded
+forward took about 25% more. The remaining 6% of request time is step
+time, about 290 ms against about 266.
+
+Text: every request at every depth starts with the expected answer.
+vLLM's stream shows the model's thinking channel ("thought\n..."). Ours
+publishes only public tokens, so one 31,770-token request whose 512 tokens
+all stayed in the thinking channel published no text (0 public tokens),
+and one published 60.
+
 ### Text against vLLM
 
 `diffusion_depth.sh`, 512 tokens with end of turn ignored, warm servers,

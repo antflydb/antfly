@@ -419,7 +419,12 @@ pub const Planned = struct {
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
             const guided_before = plan.stats.guided_forwards;
-            plan.begin(plan_mod.key("diffusiongemma-encode", &.{ rows, prior.positions, @intFromBool(media != null) }));
+            // A text chunk's token ids enter by their length, so its
+            // recording guides every chunk of its shape, whatever its
+            // tokens. Media spans are call operands, so a media chunk keys
+            // on its values as before.
+            const encode_key = plan_mod.key("diffusiongemma-encode", &.{ rows, prior.positions, @intFromBool(media != null) });
+            if (media == null) plan.beginDynamic(encode_key, &.{}) else plan.begin(encode_key);
             var forward = plan.backend();
             var made = try Cache.init(self.allocator, prior.layers.len);
             const failure: anyerror = blk: {
@@ -459,7 +464,15 @@ pub const Planned = struct {
         @memset(pending, .{ null, null });
         defer for (pending) |pair| for (pair) |maybe| if (maybe) |t| f.free(t);
         for (text.layers, prior.layers, made.layers, pending, 0..) |layer, entry, *out, *pair, i| {
-            const result = try self.layerForward(f, layer, i, hidden, ids.len, real, prior.positions, entry, .encoder, spans, i + 1 < text.layers.len);
+            // The retained prefix is a new tensor every chunk and request:
+            // named by its layer, every chunk of a shape reads the same, so
+            // one recording guides them all.
+            var adopted = entry;
+            if (entry.key) |k| adopted.key = try self.plan.adoptAs(k, prefixRole(i, 0));
+            defer if (adopted.key != null and entry.key != null) f.free(adopted.key.?);
+            if (entry.value) |v| adopted.value = try self.plan.adoptAs(v, prefixRole(i, 1));
+            defer if (adopted.value != null and entry.value != null) f.free(adopted.value.?);
+            const result = try self.layerForward(f, layer, i, hidden, ids.len, real, prior.positions, adopted, .encoder, spans, i + 1 < text.layers.len);
             f.free(hidden);
             hidden = result.hidden;
             pair.* = .{ result.key, result.value };
@@ -478,13 +491,18 @@ pub const Planned = struct {
     /// projected signal `[canvas, hidden]`, or null.
     const soft_role: u64 = 0x6467_736f_6674; // "dgsoft"
 
+    fn prefixRole(layer: usize, plane: u64) u64 {
+        return 0x6467_7072_0000_0000 | (@as(u64, layer) << 1) | plane; // "dgpr"
+    }
+
     pub fn refine(self: *Planned, ids: []const i64, cache: *const Cache, soft: ?CT) !CT {
         if (ids.len != block_diffusion.canvas_length or cache.positions == 0 or cache.layers.len != self.text.layers.len) return error.InvalidShape;
         const plan = self.plan;
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
             const guided_before = plan.stats.guided_forwards;
-            plan.begin(plan_mod.key("diffusiongemma-refine", &.{ ids.len, cache.positions, @intFromBool(soft != null) }));
+            // The canvas changes every pass: its ids enter by their length.
+            plan.beginDynamic(plan_mod.key("diffusiongemma-refine", &.{ ids.len, cache.positions, @intFromBool(soft != null) }), &.{});
             var forward = plan.backend();
             const failure: anyerror = blk: {
                 // The previous pass's probabilities are a new tensor every
@@ -519,8 +537,15 @@ pub const Planned = struct {
         var hidden = try roundBf16(f, try selfConditioning(f, text, embeddings, soft, rows));
         defer f.free(hidden);
         for (text.layers, cache.layers, 0..) |layer, entry, i| {
-            if (entry.key == null) return error.InvalidCheckpoint;
-            const result = try self.layerForward(f, layer, i, hidden, rows, rows, cache.positions, entry, .decoder, &.{}, true);
+            if (entry.key == null or entry.value == null) return error.InvalidCheckpoint;
+            // Named by layer, as the prompt chunks name it: every request's
+            // passes at one position read the same.
+            var adopted = entry;
+            adopted.key = try self.plan.adoptAs(entry.key.?, prefixRole(i, 0));
+            defer f.free(adopted.key.?);
+            adopted.value = try self.plan.adoptAs(entry.value.?, prefixRole(i, 1));
+            defer f.free(adopted.value.?);
+            const result = try self.layerForward(f, layer, i, hidden, rows, rows, cache.positions, adopted, .decoder, &.{}, true);
             f.free(hidden);
             hidden = result.hidden;
         }
