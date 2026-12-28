@@ -408,8 +408,9 @@ def test_invalid_restore_checks_fail_before_setup(paired_kit, flags):
     assert not calls
 
 
+@pytest.mark.parametrize("incomplete", [False, True])
 def test_cold_reader_runs_fingerprinted_sdk(
-    paired_kit, healthy_index, monkeypatch, tmp_path, capsys
+    paired_kit, healthy_index, monkeypatch, tmp_path, capsys, incomplete
 ):
     argv, calls = paired_kit
     argv.extend(["--index-searches", "1", "--max-cold-reopen-rss-bytes", "32"])
@@ -427,7 +428,16 @@ def test_cold_reader_runs_fingerprinted_sdk(
         if "--index-worker" not in command:
             return original_measure(command)
         readers.append(env["ANTFLY_LIBRARY"])
-        stdout.write(b'{"queries_per_batch":1}')
+        receipt = {
+            "queries_per_batch": 1,
+            "first_batch_seconds": 0.01,
+            "repeat_batch_seconds": 0.005,
+            "first_pass": {"latency_samples": 1, "p95_ms": 9},
+            "repeat_pass": {"latency_samples": 1, "p95_ms": 4},
+        }
+        if incomplete and len(readers) == 3:
+            del receipt["first_pass"]
+        stdout.write(json.dumps(receipt).encode())
         return {"peak_rss_bytes": 32}
 
     def scan(command):
@@ -441,6 +451,11 @@ def test_cold_reader_runs_fingerprinted_sdk(
 
     monkeypatch.setattr(bench, "measure", measure)
     monkeypatch.setattr(bench.subprocess, "check_output", scan)
+    if incomplete:
+        with pytest.raises(ValueError, match="first"):
+            bench.main()
+        assert len(readers) == 3 and not capsys.readouterr().out
+        return
     bench.main()
     report = json.loads(capsys.readouterr().out)
     assert report["reader_library_sha256"] == bench.archive_sha256(library)

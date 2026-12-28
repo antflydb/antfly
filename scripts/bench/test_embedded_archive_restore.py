@@ -1210,6 +1210,87 @@ def test_nonindexed_comparison_requires_matching_work_and_independent_peaks(
         restore_trial_metrics(info, report, cold_reopen=True)
 
 
+@pytest.mark.parametrize("cold", [False, True])
+@pytest.mark.parametrize(
+    "indexes, missing",
+    [
+        ({}, "search"),
+        ({"vector_dimensions": 128, "without_text": True}, "profiles_search"),
+        ({"vector_dimensions": 128}, "terms_search"),
+    ],
+)
+def test_indexed_comparison_requires_both_passes_without_mixed_gate(
+    cold, indexes, missing
+):
+    from embedded_archive_restore import restore_trial_metrics
+
+    info = {"rows": 33, "value_bytes": 512, "index_searches": 8, **indexes}
+
+    def reader():
+        data = mixed_reader()
+        names = ["search"] if not info.get("without_text") else []
+        if info.get("vector_dimensions"):
+            names.extend(("profiles_search", "terms_search"))
+        return {
+            "integrity_verified": True,
+            "peak_rss_bytes": 20,
+            "peak_through_search_bytes": 20,
+            "peak_through_verification_bytes": 20,
+            **{name: data[name] for name in names},
+        }
+
+    report = {
+        **info,
+        **reader(),
+        "archive_bytes": 4096,
+        "restore_seconds": 2,
+        "archive_restore_bytes_per_second": 2048,
+        "peak_through_import_bytes": 18,
+    }
+    if cold:
+        report["cold_reopen"] = reader()
+    stage = "cold" if cold else "restore"
+    metrics = restore_trial_metrics(info, report, cold_reopen=cold)
+    selected = report["cold_reopen"] if cold else report
+    del selected[missing]["repeat_pass"]
+    with pytest.raises(ValueError, match=missing):
+        restore_trial_metrics(info, report, cold_reopen=cold)
+    assert metrics[f"{stage}_{missing}_first_p95_ms"] == 1.3
+    assert metrics[f"{stage}_{missing}_repeat_seconds"] == 0.008
+
+
+@pytest.mark.parametrize("cold", [False, True])
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("graph_verified", {"incoming": 33}),
+        ("graph_verified", {"incoming": 33.0, "outgoing": 33}),
+        ("graph_verify_seconds", float("nan")),
+    ],
+)
+def test_graph_checks_do_not_depend_on_mixed_index_mode(cold, field, value):
+    from embedded_archive_restore import restore_trial_metrics
+
+    info = dict(rows=33, value_bytes=512, index_searches=8, graph=True)
+    report = dict(
+        **info,
+        **mixed_reader(),
+        archive_bytes=4096,
+        restore_seconds=2,
+        archive_restore_bytes_per_second=2048,
+        peak_through_import_bytes=18,
+    )
+    if cold:
+        report["cold_reopen"] = mixed_reader()
+    metrics = restore_trial_metrics(info, report, cold_reopen=cold)
+    stage = "cold" if cold else "restore"
+    assert metrics[f"{stage}_graph_verify_seconds"] == 0.2
+    reader = report["cold_reopen"] if cold else report
+    reader[field] = value
+    with pytest.raises(ValueError, match="graph"):
+        restore_trial_metrics(info, report, cold_reopen=cold)
+
+
 def test_paired_mixed_qualification_checks_all_trials(tmp_path, monkeypatch):
     import json
     import embedded_archive_restore as bench
@@ -1358,10 +1439,10 @@ def profile_fixture(tmp_path, monkeypatch):
         "backup.afe",
         "archive-key.json",
         "recovery.json",
-        "fixture.json",
         library.name,
     ):
         (tmp_path / name).write_text(name)
+    (tmp_path / "fixture.json").write_text('{"rows":2,"value_bytes":4}')
     monkeypatch.setitem(
         sys.modules,
         "antfly_embedded._library",
@@ -1416,7 +1497,11 @@ def test_profile_identifies_inputs_and_qualifies_measured_size(
         assert command[command.index("--file-keyring") + 1] == str(
             (tmp_path / "recovery.json").resolve()
         )
-        report = {"peak_rss_bytes": 128, "integrity_verified": True}
+        report = {
+            "peak_rss_bytes": 128,
+            "peak_through_verification_bytes": 128,
+            "integrity_verified": True,
+        }
         if command[2] == "restore":
             assert command[command.index("--source-sha256") + 1] == digest
             target = tmp_path / command[command.index("--destination-dir") + 1]
@@ -1424,6 +1509,11 @@ def test_profile_identifies_inputs_and_qualifies_measured_size(
             output = target / "target.aflite"
             output.write_bytes(b"restored")
             report.update(
+                rows=2,
+                value_bytes=4,
+                restore_seconds=0.5,
+                archive_restore_bytes_per_second=archive.stat().st_size / 0.5,
+                peak_through_import_bytes=64,
                 archive_bytes=archive.stat().st_size,
                 restored_generation=bench.file_generation(output.lstat()),
                 restored_file_bytes=output.stat().st_size,
@@ -1441,6 +1531,9 @@ def test_profile_identifies_inputs_and_qualifies_measured_size(
         bench.main()
     report = json.loads(capsys.readouterr().out)
     assert workers == ["restore", "reopen"]
+    assert report["restore_rows_per_second"] == 4
+    assert report["raw_value_restore_bytes_per_second"] == 16
+    assert report["cold_peak_rss_bytes"] == 128
     assert report["archive_sha256"] == digest
     assert report["library_sha256"] == hashlib.sha256(b"libantfly").hexdigest()
     assert report["archive_size_check"] == {

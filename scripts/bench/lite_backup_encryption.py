@@ -306,6 +306,32 @@ def measure_index_reads(
     }
 
 
+def verified_search_metrics(search, searches, label):
+    """Require both independently timed passes before counting a reader."""
+    if (
+        not isinstance(search, dict)
+        or type(search.get("queries_per_batch")) is not int
+        or search["queries_per_batch"] != searches
+    ):
+        raise ValueError(f"incomplete {label} query count")
+    metrics = {}
+    for phase in ("first", "repeat"):
+        sample = search.get(f"{phase}_pass")
+        if (
+            not isinstance(sample, dict)
+            or type(sample.get("latency_samples")) is not int
+            or sample["latency_samples"] != min(searches, MAX_LATENCY_SAMPLES)
+        ):
+            raise ValueError(f"incomplete {label} {phase} latency sample")
+        prefix = f"{label}_{phase}"
+        metrics[f"{prefix}_p95_ms"] = sample.get("p95_ms")
+        metrics[f"{prefix}_seconds"] = search.get(f"{phase}_batch_seconds")
+    for key, value in metrics.items():
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"invalid search measurement {key}")
+    return metrics
+
+
 def fixture_payload(index, size):
     # The scan returns decimal IDs in lexicographic order. Regenerate any
     # single value independently of insertion order and the preceding rows.
@@ -405,14 +431,16 @@ def benchmark(args, root, check_inputs, reader_library):
                 env={**os.environ, "ANTFLY_LIBRARY": str(reader_library)},
             )
             report.seek(0)
+            search = json.load(report)
+            verified_search_metrics(search, args.index_searches, "indexed_read")
             # Check coverage after the timed reader so status cannot warm its caches.
             status = json.loads(
                 subprocess.check_output([*cli, *file_credentials, "status", database])
             )
             return {
                 "indexed_read": {
+                    **search,
                     "verified_index_documents": verified_text_count(status, args.rows),
-                    **json.load(report),
                     "process_peak_rss_bytes": worker["peak_rss_bytes"],
                 }
             }
