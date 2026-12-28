@@ -97,7 +97,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 155 adds cache occupancy, serving WAL ownership, per-slice
 // demand, pressure and allocation origins to storage memory telemetry.
 // Version 156 includes timeline recovery and both split endpoints with their original bounds.
-pub const abi_version: u32 = 156;
+// Version 157 optionally reports the owner-local journal position for an applied participant.
+pub const abi_version: u32 = 157;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1694,6 +1695,9 @@ pub const StatementParticipantRequest = extern struct {
     lineage: [16]u8,
     domain: [16]u8,
     id: [16]u8,
+    /// Borrowed output for local visibility waits only. Participant results
+    /// also cross peers, where an owner-local journal offset is meaningless.
+    local_replay_sequence: ?*u64 = null,
 };
 
 pub const StatementParticipantResult = extern struct {
@@ -2510,6 +2514,21 @@ pub const SyncTarget = extern struct {
     sequence: u64 = 0,
     deadline_ns: u64 = 0,
     captured: u8 = 0,
+
+    /// An applied owner may have supplied its exact source sequence. Never
+    /// reset the deadline or the publication cut when a lease yields.
+    pub fn capture(self: *@This(), root: u128, head: u64, deadline: u64) !void {
+        const mem = @import("std").mem;
+        const expected = mem.readInt(u128, &self.root_incarnation_le, .little);
+        if (self.captured > 2 or ((self.captured != 0 or self.sequence != 0 or expected != 0) and expected != root))
+            return error.StorageKernelOwnerStaleDescriptor;
+        if (self.captured != 0) return;
+        if (self.sequence != 0 and (root == 0 or self.sequence > head)) return error.StorageKernelOwnerStaleDescriptor;
+        mem.writeInt(u128, &self.root_incarnation_le, root, .little);
+        if (self.sequence == 0) self.sequence = head;
+        self.deadline_ns = deadline;
+        self.captured = 1;
+    }
 };
 
 pub const SyncRequest = extern struct {

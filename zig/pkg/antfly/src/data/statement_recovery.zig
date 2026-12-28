@@ -773,11 +773,11 @@ test "retained read client search cohort recovers a partial roster without satis
         pub fn waitForCurrentSyncGroupLocalWithContext(_: *@This(), _: u64, _: []const u8, _: types.SyncLevel, _: Context) !void {
             return error.MissingOwnerFence;
         }
-        pub fn waitForSyncGroupLocalAtRoot(self: *@This(), group: u64, table: []const u8, level: types.SyncLevel, ctx: Context, root: ?u128) !void {
+        pub fn waitForSyncGroupLocalAtRoot(self: *@This(), group: u64, table: []const u8, level: types.SyncLevel, ctx: Context, cut: @import("visibility_wait.zig").AppliedTarget) !void {
             try ctx.cancellation.check();
             try std.testing.expectEqualStrings("docs", table);
             try std.testing.expect(group == 2 and level == .full_index and self.records[1].retired == 1);
-            if (root != 42) return error.StorageKernelOwnerStaleDescriptor;
+            if (cut.root != 42) return error.StorageKernelOwnerStaleDescriptor;
             self.waits += 1;
             if (!self.indexed) return error.EnrichmentRetryInProgress;
         }
@@ -821,7 +821,7 @@ test "retained read client search cohort recovers a partial roster without satis
         try std.testing.expectEqual(4, restored.sends);
         try std.testing.expectEqual(1, restored.records[0].certified);
         for (restored.records) |record| try std.testing.expectEqual(1, record.retired);
-        try std.testing.expectError(error.EnrichmentRetryInProgress, wait.waitAppliedOwner(&restored, 2, "docs", .full_index, 42));
+        try std.testing.expectError(error.EnrichmentRetryInProgress, wait.waitAppliedOwner(&restored, 2, "docs", .full_index, .{ .root = 42 }));
     }
     for ([_]Action{ .resolve, .retire }) |phase| {
         var old = Owners{ .records = .{ first, second, third }, .fail_after = phase };
@@ -840,10 +840,10 @@ test "retained read client search cohort recovers a partial roster without satis
         // foreground request still needs the projection on the proven root.
         const req = types.BatchRequest{ .transaction = .{ .resolve = .{ .txn_id = id, .status = .committed, .commit_version = first.timestamp } }, .sync_level = .full_index };
         try std.testing.expect(try ordered.confirmReplay(std.testing.allocator, "docs", 2, req, next.records[1], &plan, Owners.View{ .records = &next.records }));
-        try std.testing.expectError(error.EnrichmentRetryInProgress, wait.waitAppliedOwner(&next, 2, "docs", req.sync_level, 42));
+        try std.testing.expectError(error.EnrichmentRetryInProgress, wait.waitAppliedOwner(&next, 2, "docs", req.sync_level, .{ .root = 42 }));
         next.indexed = true;
-        try std.testing.expectError(error.EnrichmentRetryInProgress, wait.waitAppliedOwner(&next, 2, "docs", req.sync_level, 43));
-        try wait.waitAppliedOwner(&next, 2, "docs", req.sync_level, 42);
+        try std.testing.expectError(error.EnrichmentRetryInProgress, wait.waitAppliedOwner(&next, 2, "docs", req.sync_level, .{ .root = 43 }));
+        try wait.waitAppliedOwner(&next, 2, "docs", req.sync_level, .{ .root = 42 });
         try std.testing.expectEqual(2, next.waits);
     }
 }

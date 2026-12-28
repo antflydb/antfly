@@ -826,6 +826,10 @@ pub const Owner = struct {
         }
 
         pub fn participant(self: Timeline, lineage: [16]u8, id: [16]u8) !abi.StatementParticipantResult {
+            return self.participantWithReplay(lineage, id, null);
+        }
+
+        pub fn participantWithReplay(self: Timeline, lineage: [16]u8, id: [16]u8, local_replay_sequence: ?*u64) !abi.StatementParticipantResult {
             var result: abi.StatementParticipantResult = .{};
             try statusToError(abi.antfly_storage_owner_statement_participant(self.owner.handle, &.{
                 .table_name = .fromSlice(self.table),
@@ -833,6 +837,7 @@ pub const Owner = struct {
                 .lineage = lineage,
                 .domain = self.binding.domain() orelse return error.InvalidTimelineOwner,
                 .id = id,
+                .local_replay_sequence = local_replay_sequence,
             }, &result));
             try result.validate(self.group);
             return result;

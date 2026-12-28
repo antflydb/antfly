@@ -5666,7 +5666,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         table_name: []const u8,
         sync_level: db_types.SyncLevel,
         original: request_operation.RequestContext,
-        expected_root: ?u128,
+        expected: ?@import("../data/visibility_wait.zig").AppliedTarget,
     ) !void {
         switch (sync_level) {
             .propose, .write => return,
@@ -5705,7 +5705,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 var lease = try self.acquireWithControls(group_id, table_name, controls);
                 defer lease.deinit();
                 const slice = Slice{ .outer = cancellation, .until = @min(platform_time.monotonicNs() +| 50 * std.time.ns_per_ms, deadline orelse std.math.maxInt(u64)) };
-                @import("../data/visibility_wait.zig").waitSlice(lease.owner(), group_id, table_name, owner_sync_level, &target, expected_root, .{ .ptr = &slice, .is_cancelled_fn = Slice.cancelled }) catch |err| switch (err) {
+                @import("../data/visibility_wait.zig").waitSlice(lease.owner(), group_id, table_name, owner_sync_level, &target, expected, .{ .ptr = &slice, .is_cancelled_fn = Slice.cancelled }) catch |err| switch (err) {
                     // The storage owner preserves enrichment cancellation's
                     // typed identity across the native boundary. An expired
                     // local slice must yield the lease and resume; only the
@@ -11915,6 +11915,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     pub const StatementObservation = struct {
         progress: @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe,
         participant: ?abi.StatementParticipantResult = null,
+        replay_sequence: u64 = 0,
     };
 
     /// Admission may join a cold open. Keep one descriptor-matched lease
@@ -11993,9 +11994,10 @@ pub const ProvisionedKernelOwnerSource = struct {
     fn observeLeasedStatement(lease: *Lease, group: u64, table: []const u8, lineage: [16]u8, id: ?[16]u8, controls: ReadControls) !StatementObservation {
         const timeline = try lease.owner().timelineOwner(table, group);
         const progress = try @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe.require(timeline, lineage);
-        const participant = if (id) |key| try timeline.participant(lineage, key) else null;
+        var sequence: u64 = 0;
+        const participant = if (id) |key| try timeline.participantWithReplay(lineage, key, &sequence) else null;
         try controls.check();
-        return .{ .progress = progress, .participant = participant };
+        return .{ .progress = progress, .participant = participant, .replay_sequence = sequence };
     }
 
     fn borrowObservation(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: LoadedDescriptor) !?Lease {

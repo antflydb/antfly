@@ -13021,7 +13021,7 @@ pub const DataServer = struct {
         fn replay(self: *const @This(), route: DataRaftBatchRoute, req: antfly.db.types.BatchRequest) !StatementAdmission {
             const current = self.confirmed orelse return error.ReadUnavailable;
             confirmDecisionReceipt(route.decision_receipt, self.fence, req, &current.participant);
-            return .{ .replayed = current.root };
+            return .{ .replayed = current.target };
         }
 
         fn deinit(self: *@This()) void {
@@ -13234,6 +13234,7 @@ pub const DataServer = struct {
     const StatementWrite = struct {
         decision: ?@import("statement_entry.zig").DecisionPlan = null,
         participant: ?@import("statement_entry.zig").ParticipantProbe = null,
+        replay_sequence: u64 = 0,
         before: antfly.raft.ReadSafetyBarrier.FrozenProof,
         probe: @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe,
         digest: [32]u8,
@@ -13273,6 +13274,7 @@ pub const DataServer = struct {
             try self.validateDecisionOwner(next, group, barrier, deadline);
             self.before = next.before;
             self.probe = next.probe;
+            self.replay_sequence = next.replay_sequence;
         }
     };
 
@@ -13287,9 +13289,10 @@ pub const DataServer = struct {
         if (platform_time.monotonicNs() >= budget.deadline) return err;
     }
 
-    // A verified replay has no proposal. Carry only the physical root of
-    // the proven decision across release of the acquisition leases.
-    const StatementAdmission = union(enum) { proposal: StatementWrite, replayed: u128 };
+    // Release acquisition leases before waiting. A verified replay can
+    // name an exact source cut. A new proposal only knows the owning root.
+    const AppliedTarget = @import("visibility_wait.zig").AppliedTarget;
+    const StatementAdmission = union(enum) { proposal: StatementWrite, replayed: AppliedTarget };
 
     // Output belongs to this synchronous resolve only. The applied plan
     // and a confirmed terminal replay carry the same coordinator clock.
@@ -13413,11 +13416,11 @@ pub const DataServer = struct {
                 const started = platform_time.monotonicNs();
                 self.statement_stats.add(.delivered_projection_checks, 1);
                 defer self.statement_stats.add(.delivered_projection_check_ns, platform_time.monotonicNs() -| started);
-                const current = ParticipantOwner{ .root = sample.probe.binding.root, .participant = held };
+                const current = ParticipantOwner{ .target = .{ .root = sample.probe.binding.root, .sequence = sample.replay_sequence }, .participant = held };
                 if (sample.probe.progress.seal == null and try current.coversDelivery(alloc, table_name, group_id, req)) {
                     try self.validateDeliveredProjection(group_id, fence, sample, probe_deadline, route.visibility_cancellation);
                     self.statement_stats.add(.delivered_projection_bound, 1);
-                    return .{ .replayed = current.root };
+                    return .{ .replayed = current.target };
                 }
             }
             var peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = probe_deadline, .cancellation = route.visibility_cancellation };
@@ -13513,14 +13516,14 @@ pub const DataServer = struct {
                     else => return error.ReadUnavailable,
                 }
                 if (platform_time.monotonicNs() >= deadline) return error.Timeout;
-                return .{ .before = cut.proof, .probe = cut.observed.progress, .participant = cut.observed.participant, .digest = digest, .route_digest = route_digest };
+                return .{ .before = cut.proof, .probe = cut.observed.progress, .participant = cut.observed.participant, .replay_sequence = cut.observed.replay_sequence, .digest = digest, .route_digest = route_digest };
             },
             .raft => {},
         };
         const before = try captureFrozenReadProof(self, group);
         if (before.quepaxa != null) return error.ReadUnavailable;
         const observed = try owner.observeStatement(group, table, desc, timeline.lineage, id, deadline, cancellation, null);
-        return .{ .before = before, .probe = observed.progress, .participant = observed.participant, .digest = digest, .route_digest = route_digest };
+        return .{ .before = before, .probe = observed.progress, .participant = observed.participant, .replay_sequence = observed.replay_sequence, .digest = digest, .route_digest = route_digest };
     }
 
     pub fn closeStatementRangeForTest(self: *DataServer, table_id: u64, table: []const u8, group: u64, physical_ns: u64) !void {
@@ -31493,7 +31496,7 @@ pub const DataServer = struct {
         var owner_budget = owner.catalog.budget(until);
         owner_budget.cancellation = cancellation;
         var refresh_projection = false;
-        const visibility_root: u128 = while (true) {
+        const visibility_target: AppliedTarget = while (true) {
             try cancellation.check();
             try fence.admission_cancellation.check();
             if (platform_time.monotonicNs() >= budget.deadline) return error.DeadlineExceeded;
@@ -31527,7 +31530,7 @@ pub const DataServer = struct {
             defer desc.deinit(alloc);
             const input = switch (admission) {
                 .proposal => |*write| write,
-                .replayed => |root| break root,
+                .replayed => |target| break target,
             };
             const prefix = input.before.quepaxa orelse return error.ReadUnavailable;
             if (recovery) |operation| {
@@ -31584,10 +31587,10 @@ pub const DataServer = struct {
                 const logical = if (input.decision) |*decision| decision.logical else null;
                 if (logical) |commit| self.statement_closes.committed(table, fence.table_id, commit, self.dataRaftRealtimeNs()) else self.statement_closes.changed(table);
             }
-            break input.probe.binding.root;
+            break .{ .root = input.probe.binding.root };
         };
         // Release descriptor and proposal admission before waiting on replay.
-        try self.finishAppliedVisibility(alloc, group, table, req.sync_level, @import("visibility_wait.zig").VisibilityWait.afterApply(owner.catalog.budget(until), cancellation), visibility_root);
+        try self.finishAppliedVisibility(alloc, group, table, req.sync_level, @import("visibility_wait.zig").VisibilityWait.afterApply(owner.catalog.budget(until), cancellation), visibility_target);
     }
 
     // v0.3.9 and v0.3.10 advertise batch decoder 31. Only a fresh,
@@ -32147,10 +32150,10 @@ pub const DataServer = struct {
 
     const ParticipantOwner = struct {
         participant: @import("kernel_owner_abi").StatementParticipantResult,
-        root: u128,
+        target: AppliedTarget,
 
         fn coversDelivery(self: *const @This(), alloc: std.mem.Allocator, table: []const u8, group: u64, req: antfly.db.types.BatchRequest) !bool {
-            if (self.root == 0 or self.participant.phase != .committed or self.participant.retired != 0) return false;
+            if (self.target.root == 0 or self.participant.phase != .committed or self.participant.retired != 0) return false;
             return @import("statement_entry.zig").terminalReplay(alloc, table, group, req, self.participant);
         }
     };
@@ -32192,7 +32195,7 @@ pub const DataServer = struct {
                 if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
                 return .{
                     .participant = cut.observed.participant orelse return error.ReadUnavailable,
-                    .root = cut.observed.progress.binding.root,
+                    .target = .{ .root = cut.observed.progress.binding.root, .sequence = cut.observed.replay_sequence },
                 };
             },
             .raft => {},
@@ -32223,7 +32226,7 @@ pub const DataServer = struct {
         try @import("statement_recovery.zig").checkParticipantCatalog(sample, completed);
         return .{
             .participant = observed.participant orelse return error.ReadUnavailable,
-            .root = observed.progress.binding.root,
+            .target = .{ .root = observed.progress.binding.root, .sequence = observed.replay_sequence },
         };
     }
 
@@ -35145,16 +35148,16 @@ pub const DataServer = struct {
         return primary.slots.supportsArtifactJournalFormat(primary.identity.timeline_id, format);
     }
 
-    fn finishRaftVisibility(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, level: antfly.db.types.SyncLevel, route: DataRaftBatchRoute, deadline_ns: u64, expected_root: ?u128) !void {
+    fn finishRaftVisibility(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, level: antfly.db.types.SyncLevel, route: DataRaftBatchRoute, deadline_ns: u64, expected: ?AppliedTarget) !void {
         if (level == .propose or level == .write) return;
         var clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
         if (route.received_forwarded_request) clock.deadline_ns = @min(deadline_ns, route.admission_deadline_ns orelse deadline_ns);
-        try self.finishAppliedVisibility(alloc, group_id, table_name, level, @import("visibility_wait.zig").VisibilityWait.afterApply(clock, route.visibility_cancellation), expected_root);
+        try self.finishAppliedVisibility(alloc, group_id, table_name, level, @import("visibility_wait.zig").VisibilityWait.afterApply(clock, route.visibility_cancellation), expected);
     }
 
     // A terminal receipt proves application, not the caller's requested
     // projection coverage. Recovery may have delivered at write level.
-    fn finishAppliedVisibility(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, level: antfly.db.types.SyncLevel, visibility: @import("visibility_wait.zig").VisibilityWait, expected_root: ?u128) !void {
+    fn finishAppliedVisibility(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, level: antfly.db.types.SyncLevel, visibility: @import("visibility_wait.zig").VisibilityWait, expected: ?AppliedTarget) !void {
         if (level == .propose or level == .write) return;
         const Timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer;
         const index_timer = Timer.begin();
@@ -35167,7 +35170,7 @@ pub const DataServer = struct {
                 defer self.statement_stats.add(.visibility_wait_ns, platform_time.monotonicNs() -| wait_start);
                 const owner_timer = Timer.begin();
                 defer owner_timer.end(.index_owner_ns);
-                try visibility.waitAppliedOwner(owner_source, group_id, table_name, level, expected_root);
+                try visibility.waitAppliedOwner(owner_source, group_id, table_name, level, expected);
             }
             // The owner proves coverage. Publish the local observation
             // before returning. The runtime_status hook schedules a full
@@ -35288,7 +35291,7 @@ pub const DataServer = struct {
         // protocol singleflight and the proposal lock before backoff.
         var resample_admission = false;
         var admission_backoff: u64 = std.time.ns_per_ms;
-        const replay_root: u128 = proposal_attempt: while (true) {
+        const replay_target: AppliedTarget = proposal_attempt: while (true) {
             if (resample_admission) {
                 resample_admission = false;
                 try ensureDataRaftBatchRouteActive(route);
@@ -35804,7 +35807,7 @@ pub const DataServer = struct {
                 };
                 switch (sample) {
                     .proposal => |write| break :preflight write,
-                    .replayed => |root| break :proposal_attempt root,
+                    .replayed => |target| break :proposal_attempt target,
                 }
             };
             const statement_commands = @import("statement_entry.zig");
@@ -36192,7 +36195,7 @@ pub const DataServer = struct {
                         .table_name = table_name,
                     }) catch return error.RaftBatchWriteOutcomeUnknown;
                 }
-                try self.finishRaftVisibility(alloc, group_id, table_name, proposal_req.sync_level, route, deadline_ns, if (stamped) |*write| write.probe.binding.root else null);
+                try self.finishRaftVisibility(alloc, group_id, table_name, proposal_req.sync_level, route, deadline_ns, if (stamped) |*write| .{ .root = write.probe.binding.root } else null);
                 if (proposal_req.sync_level != .propose) {
                     self.reachDataRequestLifecycle(.{
                         .phase = .visibility_confirmed,
@@ -36391,7 +36394,7 @@ pub const DataServer = struct {
         // expression inside the loop runs before its defers. Leave the attempt
         // first so index replay can run without holding proposal admission,
         // the activation gate, or a descriptor lease against split handoff.
-        try self.finishRaftVisibility(alloc, group_id, table_name, req.sync_level, route, deadline_ns, replay_root);
+        try self.finishRaftVisibility(alloc, group_id, table_name, req.sync_level, route, deadline_ns, replay_target);
     }
 
     fn acquireDataForwardingPeers(self: *DataServer, route: DataRaftBatchRoute, deadline_ns: u64) !?*ControlReadGeneration {
@@ -70794,7 +70797,7 @@ fn consumerTests() type {
                 .transaction = .{ .resolve = .{ .txn_id = @splat(9), .commit_version = 19, .status = .committed } },
                 .sync_level = .full_index,
             };
-            var current: DataServer.ParticipantOwner = .{ .root = 27, .participant = .{
+            var current: DataServer.ParticipantOwner = .{ .target = .{ .root = 27 }, .participant = .{
                 .phase = .committed,
                 .count = 2,
                 .ordinal = 1,
@@ -70814,7 +70817,7 @@ fn consumerTests() type {
             current.participant.phase = .prepared;
             try std.testing.expect(!try current.coversDelivery(a, "docs", 16, req));
             current.participant.phase = .committed;
-            current.root = 0;
+            current.target.root = 0;
             try std.testing.expect(!try current.coversDelivery(a, "docs", 16, req));
         }
 
@@ -75755,7 +75758,7 @@ fn consumerTests() type {
                 fn owner(s: *@This()) !DataServer.ParticipantOwner {
                     s.calls += 1;
                     if (s.calls == 1) return s.failure;
-                    var result = DataServer.ParticipantOwner{ .participant = .{ .phase = .committed, .count = 1, .timestamp = 37 }, .root = 77 };
+                    var result = DataServer.ParticipantOwner{ .participant = .{ .phase = .committed, .count = 1, .timestamp = 37 }, .target = .{ .root = 77 } };
                     result.participant.groups[0] = 11;
                     std.mem.writeInt(u128, &result.participant.logical, 37, .big);
                     try result.participant.validate(11);
@@ -75769,7 +75772,7 @@ fn consumerTests() type {
                 var budget = DataServer.ObservationBudget{ .deadline = deadline };
                 const confirmed = try peers.readWithBudget(&budget, DataServer.ParticipantOwner, Reader.owner, .{&reader});
                 try std.testing.expectEqual(2, reader.calls);
-                try std.testing.expectEqual(77, confirmed.root);
+                try std.testing.expectEqual(77, confirmed.target.root);
                 try std.testing.expectEqual(deadline, budget.deadline);
                 reader = .{ .failure = error.TopologyChanged };
                 try std.testing.expectError(error.TopologyChanged, peers.readWithBudget(&budget, DataServer.ParticipantOwner, Reader.owner, .{&reader}));

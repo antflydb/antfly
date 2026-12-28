@@ -7694,6 +7694,7 @@ pub fn storageOwnerReplicatedBatchJson(
 pub fn storageOwnerStatementParticipant(owner: ?*anyopaque, request: *const kernel_owner_abi.StatementParticipantRequest, out: *kernel_owner_abi.StatementParticipantResult) callconv(.c) kernel_owner_abi.Status {
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     out.* = .{};
+    if (request.local_replay_sequence) |sequence| sequence.* = 0;
     const handle = asHandle(owner) orelse return .invalid_argument;
     if (request.group_id == 0 or request.group_id != handle.storage_owner_group_id or !borrowedBytesValid(request.table_name)) return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
@@ -7732,6 +7733,15 @@ pub fn storageOwnerStatementParticipant(owner: ?*anyopaque, request: *const kern
         defer handle.alloc.free(canonical);
         if (!std.mem.eql(u8, canonical, member)) return .invalid_argument;
         result.groups[i] = ref.group_id;
+    }
+    if (request.local_replay_sequence) |sequence| {
+        if (state.replay_sequence != 0) {
+            // Bind the participant to the journal in this exact primary
+            // snapshot. A best-effort live head can be stale or unavailable.
+            const through = handle.db.core.store.lastReplaySequenceFromTxn(&read, 0) catch |err| return storageOwnerStatusFromError(err);
+            if (state.replay_sequence > through) return storageOwnerStatusFromError(error.CorruptReplayMetadata);
+            sequence.* = state.replay_sequence;
+        }
     }
     out.* = result;
     return .ok;
@@ -9965,12 +9975,19 @@ pub fn storageOwnerWaitForSync(
     if (request.target) |target| {
         const root = handle.db.durableRootIncarnation() catch |err| return storageOwnerStatusFromError(err);
         if (target.captured == 0) {
-            std.mem.writeInt(u128, &target.root_incarnation_le, root, .little);
-            target.sequence = handle.db.core.nextDerivedSequence();
+            // A missing hint can be a transient metadata read failure.
+            // Only a successful read can certify an empty replay journal.
+            const head = head: {
+                const cached = handle.db.core.nextDerivedSequence();
+                if (cached != 0 and cached >= target.sequence) break :head cached;
+                var read = handle.db.core.store.beginReadTxn() catch |err| return storageOwnerStatusFromError(err);
+                defer read.abort();
+                break :head handle.db.core.store.lastReplaySequenceFromTxn(&read, 0) catch |err| return storageOwnerStatusFromError(err);
+            };
             const timeout_ms = if (handle.db.enrichment_runtime) |runtime| runtime.syncWaitTimeoutMs() else 5 * std.time.ms_per_min;
-            target.deadline_ns = antfly.platform_time.monotonicNs() +| (std.math.mul(u64, timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64));
-            target.captured = 1;
-        } else if ((target.captured != 1 and target.captured != 2) or std.mem.readInt(u128, &target.root_incarnation_le, .little) != root) return storageOwnerStatusFromError(error.StorageKernelOwnerStaleDescriptor);
+            const deadline = antfly.platform_time.monotonicNs() +| (std.math.mul(u64, timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64));
+            target.capture(root, head, deadline) catch |err| return storageOwnerStatusFromError(err);
+        } else target.capture(root, 0, 0) catch |err| return storageOwnerStatusFromError(err);
         if (antfly.platform_time.monotonicNs() >= target.deadline_ns) return storageOwnerStatusFromError(error.Timeout);
         handle.db.waitForResolvedTransactionSyncTargetWithCancellation(sync_level, &target.sequence, &target.captured, cancellation) catch |err| return storageOwnerStatusFromError(err);
     } else handle.db.waitForCurrentSyncLevelWithCancellation(sync_level, cancellation) catch |err| return storageOwnerStatusFromError(err);

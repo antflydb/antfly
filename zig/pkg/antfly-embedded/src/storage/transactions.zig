@@ -815,6 +815,9 @@ pub const ParticipantState = struct {
     created_at: u64 = 0,
     certified: bool,
     retired: bool = false,
+    /// Local journal position, valid only in the owner that produced this
+    /// observation. Retirements and decisions without row effects have none.
+    replay_sequence: u64 = 0,
 
     pub fn deinit(self: ParticipantState, alloc: Allocator) void {
         freeParticipantList(alloc, self.members);
@@ -869,6 +872,7 @@ pub const ParticipantState = struct {
                 } else return error.InvalidTimelineDecision;
             }
             result.retired = resolved.len == members.len;
+            if (result.phase == .committed and !result.retired) result.replay_sequence = record.replay_sequence;
             if (result.retired and index == 0 and !result.certified) return error.InvalidTimelineDecision;
         }
         return result;
