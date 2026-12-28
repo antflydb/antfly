@@ -156,6 +156,29 @@ class ComparisonTests(unittest.TestCase):
             self.message = message.getvalue()
         return json.loads((output / "manifest.json").read_text())
 
+    def test_changed_binary_invalidates_build_and_excludes_affected_timing(self):
+        # The test runner stands in for an unrelated install during measurement.
+        for when in ("before", "after"):
+            with self.subTest(when=when):
+                self.launches.clear()
+
+                def replace(arm):
+                    binary = Path(self.launches[-1]["ANTFLY_BIN"])
+                    if when == "after":
+                        binary.write_bytes(b"unexpected")
+                    else:
+                        # The next arm can disappear after its original build.
+                        (binary.parents[1] / "off" / "antfly").unlink()
+                    return release_report(arm)
+
+                self.report = replace
+                result = self.invoke(when, "--size", "release")
+                self.assertFalse(result["build_verified"])
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["artifact_mismatch"]["phase"], when)
+                self.assertEqual(len(self.launches), 1)
+                self.assertEqual(len(result["runs"]), int(when == "before"))
+
     def test_reuse_keeps_rejected_timing_out_of_next_cell(self):
         first = self.invoke("first", "--size", "release")
         self.assertFalse(first["complete"])

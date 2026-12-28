@@ -92,6 +92,11 @@ def build_arm(source, dest, cmd, env):
     return True
 
 
+def executable_digest(binary):
+    with binary.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def sources_unchanged(controls, candidate):
     for path, expected in (*controls.values(), (ROOT, candidate)):
         if git(path, "rev-parse", "HEAD") != expected or git(
@@ -720,6 +725,31 @@ def main():
     def save():
         (output / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
+    def verify_executable(arm, index, phase):
+        # A long build or idle wait can separate the install from a measured
+        # run by hours. Check outside the timed region, including mirrored runs.
+        expected = manifest["binaries"][arm]["sha256"]
+        try:
+            actual = executable_digest(output / arm / "antfly")
+        except OSError:
+            actual = None
+        if actual == expected:
+            return True
+        print("Comparison executable changed", arm, index, phase, flush=True)
+        manifest.update(
+            build_verified=False,
+            complete=False,
+            artifact_mismatch={
+                "arm": arm,
+                "index": index,
+                "phase": phase,
+                "expected": expected,
+                "actual": actual,
+            },
+        )
+        save()
+        return False
+
     prior = None
     if args.reuse:
         prior = json.loads((args.reuse / "manifest.json").read_text())
@@ -782,8 +812,7 @@ def main():
                 print(f"{arm} build failed. See {dest / 'build.log'}", flush=True)
                 failed = True
                 continue
-        with binary.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = executable_digest(binary)
         artifact = dict(sha256=digest, build=cmd, isolated_workspace=True)
         if reuse and prior["binaries"][arm] != artifact:
             parser.error(f"{arm} digest or build options changed")
@@ -847,6 +876,8 @@ def main():
             print("Insufficient fixture disk headroom before", arm, flush=True)
             failed = True
             break
+        if not verify_executable(arm, index, "before"):
+            return 1
         print("Measuring", arm, index, flush=True)
         with (dest / f"{index}.log").open("w") as log:
             proc = subprocess.run(
@@ -877,6 +908,8 @@ def main():
                 stderr=subprocess.STDOUT,
             )
         after = host_sample()
+        if not verify_executable(arm, index, "after"):
+            return 1
         run.update(exit_code=proc.returncode, post_load=after["load"], after=after)
         if report.exists():
             metrics = json.loads(report.read_text())
