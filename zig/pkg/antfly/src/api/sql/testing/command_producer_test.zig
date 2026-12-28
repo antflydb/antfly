@@ -1932,6 +1932,15 @@ test "SQL command producer native idle renewal during admission grants exactly o
         changed.registration.lease.expires_at_ms = 3000;
         changed.instance = id(999);
         try std.testing.expect(!try producer.idleRenewalOf(a, idle.value, changed));
+        changed = idle.value;
+        changed.revision += 4;
+        try std.testing.expect(!try producer.idleRenewalOf(a, idle.value, changed));
+        changed.registration.lease.expires_at_ms = 3000;
+        changed.next_command += 1;
+        try std.testing.expect(!try producer.idleRenewalOf(a, idle.value, changed));
+        changed.next_command = idle.value.next_command;
+        changed.revision = idle.value.revision + 1;
+        try std.testing.expect(!try producer.idleRenewalOf(a, idle.value, changed));
     }
 }
 
@@ -2248,7 +2257,7 @@ test "SQL command producer native idle renewal during observation preserves one 
     const Race = struct {
         native: *Native,
         store: *transactions.DurableSessionStore,
-        action: enum { staged, completed, before_read, unproven, recovery },
+        action: enum { staged, completed, before_read, restaged, restaged_completed, unproven, recovery },
         fired: bool = false,
         begins: usize = 0,
 
@@ -2258,6 +2267,19 @@ test "SQL command producer native idle renewal during observation preserves one 
             defer prior.deinit();
             switch (self.action) {
                 .staged => try producer.renew(self.store, "alice", prior.value, instance, 85000, try self.native.head(), self.native.nonce(), 25000),
+                .restaged, .restaged_completed => {
+                    // Other controls can evict the supervisor's admission
+                    // before delivery. Refreshing its nonce and journal head
+                    // advances the local revision without taking a command.
+                    try producer.renew(self.store, "alice", prior.value, instance, 85000, try self.native.head(), self.native.nonce(), 25000);
+                    for (0..authority.outcomes.retained) |_| try std.testing.expectError(error.CatalogGenerationChanged, self.native.submit(prior.value, .{ .renew = .{
+                        .expected_expiry = 59999,
+                        .expires_at_ms = 85000,
+                        .observed_at_ms = 25000,
+                    } }));
+                    try self.native.step(self.store, instance, 25000);
+                    if (self.action == .restaged_completed) try self.native.step(self.store, instance, 25000);
+                },
                 .completed, .before_read => try producer.maintain(self.store, a, prior.value, instance, 25000, self.native.nonce(), self.native.port(), .idle),
                 .unproven => try self.native.submit(prior.value, .{ .renew = .{ .expected_expiry = 60002, .expires_at_ms = 85000, .observed_at_ms = 25000 } }),
                 .recovery => try producer.requestRecovery(self.store, "alice", prior.value),
@@ -2277,7 +2299,7 @@ test "SQL command producer native idle renewal during observation preserves one 
     };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_]@FieldType(Race, "action"){ .staged, .completed, .before_read, .unproven, .recovery }) |action| {
+    for ([_]@FieldType(Race, "action"){ .staged, .completed, .before_read, .restaged, .restaged_completed, .unproven, .recovery }) |action| {
         const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/idle-renewal-{s}", .{ tmp.sub_path, @tagName(action) });
         defer a.free(path);
         var metadata = try storage.RaftApplyStore.init(a, .{ .root_dir = path });

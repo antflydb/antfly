@@ -22,6 +22,7 @@ const admission = @import("connection_admission.zig");
 const A = std.mem.Allocator;
 const RequestContext = @import("antfly_local_sources").api_operation.RequestContext;
 pub const Runtime = @import("advisory_execution.zig").Runtime;
+var admission_conflict_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
 
 pub const Controller = struct {
     store: *@import("../../transactions.zig").DurableSessionStore,
@@ -177,7 +178,18 @@ pub const Controller = struct {
                     if (err != error.SqlConnectionChanged) return err;
                     var current = try self.load(a);
                     defer current.deinit();
-                    if (!try source.idleRenewalOf(a, prior, current.value)) return err;
+                    if (!try source.idleRenewalOf(a, prior, current.value)) {
+                        if (admission_conflict_gate.admit(@import("antfly_platform").time.monotonicNs()))
+                            std.log.warn("SQL command admission changed phase={s} revisions={} pending={s} renewed={} recovery={} advanced={}", .{
+                                @tagName(current.value.phase),
+                                current.value.revision -| prior.revision,
+                                if (current.value.pending) |pending| @tagName(pending.operation) else "none",
+                                current.value.registration.lease.expires_at_ms > prior.registration.lease.expires_at_ms,
+                                current.value.recovery,
+                                current.value.next_command != prior.next_command,
+                            });
+                        return err;
+                    }
                     if (current.value.pending != null) try self.advance(a, current.value);
                     relation_owner = try self.validateConnection(a, null);
                     continue;

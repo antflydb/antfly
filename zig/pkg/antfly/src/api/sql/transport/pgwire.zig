@@ -4173,7 +4173,7 @@ const Job = struct {
                 // Report the failing boundary without logging statement text,
                 // credentials, parameters or a replayable ticket.
                 if ((mapped == error.InvalidSqlBackendResponse or mapped == error.SqlStatementReadUnavailable or mapped == error.SqlCommandAdmissionUnavailable or
-                    mapped == error.SqlMutationOutcomeUnknown or mapped == error.SqlWriteCapacityUnavailable) and
+                    mapped == error.SqlMutationOutcomeUnknown or mapped == error.SqlWriteCapacityUnavailable or mapped == error.SqlConnectionChanged) and
                     receipt_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
                     std.log.warn("managed SQL {s} action={s} stage={s} err={s}", .{ if (mapped == error.InvalidSqlBackendResponse) "failed" else "deferred", @tagName(request.action), @tagName(self.managed_stage), @errorName(err) });
                 return mapped;

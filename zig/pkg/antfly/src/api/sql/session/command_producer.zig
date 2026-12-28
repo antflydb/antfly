@@ -788,17 +788,22 @@ fn digest(a: A, record: Record) ![32]u8 {
     std.crypto.hash.Blake3.hash(bytes, &result, .{});
     return result;
 }
-/// Only a staged or acknowledged renewal may race idle admission. A changed
-/// executor, generation, transaction control or command must still conflict.
+/// Only a staged or acknowledged renewal may race idle admission. Expiry in
+/// the native outcome journal can require a fresh admission nonce and head
+/// before delivery. Each refresh also advances the local revision. Compare
+/// the complete idle record, including the backend, executor and next command,
+/// and use the revision delta only as a lower bound on these durable steps.
 pub fn idleRenewalOf(a: A, prior: Record, current: Record) !bool {
     if (prior.phase != .idle or prior.pending != null or prior.recovery) return false;
+    const advances = current.revision -| prior.revision;
+    if (advances == 0) return false;
     var normalized = current;
     if (current.pending) |request| {
-        if (request.operation != .renew or request.operation.renew.expected_expiry != prior.registration.lease.expires_at_ms or current.revision -| prior.revision != 1 or
+        if (request.operation != .renew or request.operation.renew.expected_expiry != prior.registration.lease.expires_at_ms or
             current.registration.lease.expires_at_ms != prior.registration.lease.expires_at_ms) return false;
         normalized.pending = null;
     } else {
-        if (current.revision -| prior.revision != 2 or
+        if (advances < 2 or
             current.registration.lease.expires_at_ms <= prior.registration.lease.expires_at_ms) return false;
         normalized.registration.lease.expires_at_ms = prior.registration.lease.expires_at_ms;
     }
