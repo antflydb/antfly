@@ -17663,6 +17663,40 @@ test "CUDA plan rehearsal gives an unframed segment the step words and reserved 
     try std.testing.expectEqual(@as(u64, 1), compute.plan_frame.stats.rehearsed);
 }
 
+test "a CUDA plan frame whose capture misses a cuBLASLt plan fails, and captures once the plan is cached" {
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    if (compute.cublaslt == null or compute.ctx.info.compute_major < 8 or !cudaCublasLtEnabled()) return error.SkipZigTest;
+    const ctx: *anyopaque = &compute;
+    compute.strict_f32_weights = true;
+    defer compute.strict_f32_weights = false;
+    const in_dim = 128;
+    const out_dim = 128;
+    var weight = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, in_dim * out_dim * 4);
+    defer weight.free(&compute.ctx);
+    var input = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 384 * in_dim * 4);
+    defer input.free(&compute.ctx);
+    var dst = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 384 * out_dim * 4);
+    defer dst.free(&compute.ctx);
+    // cuBLASLt takes this projection at all.
+    if (!try tryCublasLtF32Linear(&compute, dst, input, weight, 256, in_dim, out_dim)) return error.SkipZigTest;
+    try compute.ctx.synchronize();
+    const frame: ops.ComputeBackend.PlanSegmentFrame = .{ .key = 0x11b1a5 };
+    // 384 rows were never planned: the capture cannot discover the plan.
+    try std.testing.expect(try plan_frame_mod.beginFrame(ctx, &frame));
+    try dst.copyFromDevice(&compute.ctx, input, 64);
+    _ = try tryCublasLtF32Linear(&compute, dst, input, weight, 384, in_dim, out_dim);
+    try std.testing.expectError(error.CudaGraphCaptureLibraryPlanMiss, plan_frame_mod.submitFrame(ctx, null));
+    try std.testing.expectEqual(@as(u64, 1), compute.plan_frame.stats.library_plan_misses);
+    // Uncaptured, as the plan reruns the segment: the plan is found.
+    try std.testing.expect(try tryCublasLtF32Linear(&compute, dst, input, weight, 384, in_dim, out_dim));
+    try std.testing.expect(try plan_frame_mod.beginFrame(ctx, &frame));
+    try std.testing.expect(try tryCublasLtF32Linear(&compute, dst, input, weight, 384, in_dim, out_dim));
+    try plan_frame_mod.submitFrame(ctx, null);
+    try compute.ctx.synchronize();
+    try std.testing.expectEqual(@as(u64, 1), compute.plan_frame.stats.library_plan_misses);
+}
+
 test "CUDA idle temporaries retire past the deferred-free budget without a forced drain" {
     if (!cudaDeferredFreeEnabled()) return error.SkipZigTest;
     var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;

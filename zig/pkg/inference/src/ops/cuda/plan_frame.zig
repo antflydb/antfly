@@ -310,12 +310,18 @@ pub fn beginFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentF
         uploadStep(self, current) catch return false;
     }
     try graph_mod.beginCapture(&self.ctx);
+    self.plan_frame.library_misses_at_begin = libraryPlanMisses(self);
     self.debug_cuda_graph_capture_active = true;
     self.plan_frame.active = true;
     self.plan_frame.frame_key = frame.key;
     self.plan_frame.step = step;
     if (relaunchable) startLog(self, frame, step != null, settled) catch dropLog(self);
     return true;
+}
+
+fn libraryPlanMisses(self: *const CudaCompute) usize {
+    const blas = if (self.cublaslt) |*blas| blas else return 0;
+    return @atomicLoad(usize, &blas.capture_plan_misses, .monotonic);
 }
 
 fn startLog(self: *CudaCompute, frame: *const ops.ComputeBackend.PlanSegmentFrame, step: bool, settled: u64) !void {
@@ -732,11 +738,21 @@ pub fn submitFrame(ctx: *anyopaque, outputs: ?[]const CT) anyerror!void {
     if (log) |open| if (open.broken) {
         self.plan_frame.stats.broken += 1;
     };
+    // A call that found no library plan in the capture recorded its
+    // fallback kernel (cuBLASLt's portable F32 linear is about 50 times
+    // slower). Nothing ran yet: the segment runs uncaptured instead, where
+    // the plan is found and cached for the next capture.
+    const library_missed = libraryPlanMisses(self) != self.plan_frame.library_misses_at_begin;
     var graph = graph_mod.endRecording(&self.ctx) catch |err| {
         self.plan_frame.stats.failed += 1;
         return err;
     };
     defer self.ctx.destroyGraphChecked(&graph) catch {};
+    if (library_missed) {
+        self.plan_frame.stats.library_plan_misses += 1;
+        noteLibraryMiss(self);
+        return error.CudaGraphCaptureLibraryPlanMiss;
+    }
     noteNodeKinds(self, graph);
     if (log) |*open| if (outputs) |list| if (!open.broken) {
         const launches = fingerprint(self, graph);
@@ -875,6 +891,15 @@ fn noteNodeKinds(self: *CudaCompute, graph: driver_mod.CUgraph) void {
     if (!other) return;
     kinds_logged += 1;
     std.log.info("cuda plan frame: graph of {d} nodes holds other node kinds (count by kind 0..15): {any}", .{ listed, kinds });
+}
+
+var library_miss_logged: u8 = 0;
+fn noteLibraryMiss(self: *const CudaCompute) void {
+    if (library_miss_logged >= 8) return;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    library_miss_logged += 1;
+    std.log.info("cuda plan frame {x}: failed, a cuBLASLt plan missed in the capture (its segment runs uncaptured)", .{self.plan_frame.frame_key});
 }
 
 fn nodeCount(self: *CudaCompute, graph: driver_mod.CUgraph) usize {
