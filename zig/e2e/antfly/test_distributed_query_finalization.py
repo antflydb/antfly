@@ -116,6 +116,92 @@ def _table_with_two_hits(api_url: str, num_shards: int) -> str:
     return table
 
 
+def test_distributed_member_cursor_preserves_matching_parent(distributed_api_url):
+    # v0.3.x publishes text chunks through Raft. Use a real replicated
+    # producer and the shared object store required by retained snapshots.
+    api = distributed_api_url
+    table = f"members_{time.time_ns()}"
+    url = f"{api}/tables/{table}"
+    requests.post(url, json={"num_shards": 1}, timeout=30).raise_for_status()
+    requests.put(
+        url + "/artifacts/parts/enrichment",
+        json={
+            "kind": "chunk",
+            "field": "body",
+            "chunk_size": 64,
+            "chunk_overlap": 0,
+            "full_text_index": True,
+        },
+        timeout=30,
+    ).raise_for_status()
+    doc = {"filename": "two.txt", "body": " ".join(f"reading{i}" for i in range(64))}
+    requests.post(
+        url + "/batch",
+        json={"inserts": {"parent": doc}, "sync_level": "full_index"},
+        timeout=30,
+    ).raise_for_status()
+    children = {
+        "parent": {"level": "source", "id": "parent"},
+        "level": "member",
+        "artifact": "parts",
+    }
+    request = {
+        "fields": ["text"],
+        "hierarchy": {"children": children},
+        "order_by": [{"field": "_hierarchy.position"}],
+        "limit": 2,
+    }
+
+    def published():
+        page = _query(api, table, request)
+        if len(page["hits"]["hits"]) == 2:
+            return page
+
+    published_page = wait_until(published, timeout_s=30)
+    assert published_page is not None
+    expected = published_page["hits"]["hits"]
+    assert expected[0]["_id"] != expected[1]["_id"]
+
+    def check_cursor(snapshot, **options):
+        body = {**request, "remote_snapshot": snapshot, "limit": 1, **options}
+        for member in expected:
+            page = _query(api, table, body)
+            assert page["remote_snapshot"] == snapshot
+            assert page["hits"]["hits"] == [member]
+            body["search_after"] = member["_sort"]
+
+    check_cursor(published_page["remote_snapshot"])
+    # A plain member snapshot pins the publication. Capture the full
+    # source snapshot before comparing multiple parent predicates.
+    parent = wait_until(
+        lambda: _query(
+            api,
+            table,
+            {
+                "query": {"match_all": {}},
+                "fields": ["filename"],
+                "order_by": [{"field": "_id"}],
+                "limit": 1,
+            },
+        ),
+        timeout_s=30,
+    )
+    assert parent is not None
+    snapshot = parent["remote_snapshot"]
+    check_cursor(snapshot, filter_query={"field": "filename", "equals": "two.txt"})
+    excluded = _query(
+        api,
+        table,
+        {
+            **request,
+            "remote_snapshot": snapshot,
+            "filter_query": {"field": "filename", "equals": "other.txt"},
+        },
+    )
+    assert excluded["remote_snapshot"] == snapshot
+    assert excluded["hits"]["hits"] == []
+
+
 @pytest.mark.parametrize("num_shards", [1, 2])
 def test_distributed_query_applies_reranker(
     distributed_api_url, inference_reranker, num_shards
