@@ -197,6 +197,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const db_enrichment_filters: []const []const u8 = selectTestFilters(b, &.{
         "content aware OCR",
         "model replay rejects a seed-only change",
+        "db portable restore starts replay",
+        "db portable restore cancellation",
         "PDF evidence",
         "OCR timeout isolation",
         "ordered materialized chunk embeddings recover from shared transport pressure",

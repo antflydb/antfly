@@ -1387,6 +1387,11 @@ pub fn validateStoreAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !void
 /// for admitting a complete portable DB image rather than an identity-only
 /// repair batch.
 pub fn validatePrimaryDocumentCoverageAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !void {
+    _ = try validatePrimaryDocumentCoverageAndGenerationAlloc(alloc, store);
+}
+
+/// Use the validated ordinal states even on images without a visibility summary.
+pub fn validatePrimaryDocumentCoverageAndGenerationAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !u64 {
     try validateStoreAlloc(alloc, store);
     const identity_stats = try fullStatsFromStore(store);
 
@@ -1413,6 +1418,7 @@ pub fn validatePrimaryDocumentCoverageAlloc(alloc: Allocator, store: *docstore_m
     const upper = [_]u8{internal_keys.user_namespace + 1};
     try store.scanWithContext(lower[0..], upper[0..], .{}, &coverage, Coverage.visit);
     if (coverage.live_documents != identity_stats.live_ordinals) return error.InvalidDocIdentity;
+    return @max(identity_stats.max_created_generation, identity_stats.max_deleted_generation);
 }
 
 fn validateLiveDirectoryAlloc(alloc: Allocator, store: *docstore_mod.DocStore, txn: *docstore_mod.DocStore.Txn) !void {

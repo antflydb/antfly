@@ -1286,10 +1286,7 @@ pub fn importPortableBackupFileWithOptions(alloc: std.mem.Allocator, store: *db_
     const stat = try file.stat(io);
     try portable_backup.importPortableFileWithOptions(alloc, store, io, file, stat.size, options);
     try options.cancellation.check();
-    portable_backup.validateCompleteDatabaseImageAlloc(alloc, store) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return error.InvalidBackupRequest,
-    };
+    try portable_backup.finishDatabaseImport(alloc, store, .{ .portable = null });
     try options.cancellation.check();
 }
 
