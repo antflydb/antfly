@@ -175,6 +175,7 @@ def test_incomplete_local_recovery_never_publishes(files, fault, capsys, monkeyp
         ("reopened", "document_sha256", "b" * 64),
         ("staged", "manifest_policy_generation", True),
         ("staged", "manifest_trust", {}),
+        ("staged", "verified_object_count", 1),
         ("job", "manifest_policy_generation", 2),
         ("job", "manifest_repository_id", "ef" * 32),
         ("job", "manifest_mldsa_key_sha256", "ba" * 32),
@@ -389,6 +390,8 @@ def test_native_recovery_requires_pinned_cold_observations(
         "absent",
         "wrong_target",
         "inconsistent_policy",
+        "reused_signature",
+        "empty_sibling_manifest",
         "missing_sibling_revision",
         "invalid_sibling_generation",
         "invalid_target_timestamp",
@@ -418,13 +421,14 @@ def test_batch_receipt_rejected_before_native_restore(fault):
         manifest_sha256="ab" * 32,
         generation_sha256="ed" * 32,
         manifest_policy_generation=1,
-        manifest_trust=trust,
+        manifest_trust=dict(trust, signature_set_sha256="15" * 32),
         verified_object_count=2,
     )
     second = dict(
         first,
         ref="two",
         backup_id="weekly",
+        manifest_trust=trust,
         manifest_sha256="bc" * 32,
         generation_sha256="ef" * 32,
     )
@@ -467,8 +471,12 @@ def test_batch_receipt_rejected_before_native_restore(fault):
         expected["successor_document_sha256"] = expected["document_sha256"]
     elif fault == "missing_write":
         del expected["successor_document_sha256"]
+    elif fault == "reused_signature":
+        first["manifest_trust"] = trust
+    elif fault == "empty_sibling_manifest":
+        first["manifest_sha256"] = hashlib.sha256(b"").hexdigest()
     else:
-        first["manifest_trust"] = dict(trust, slhdsa_key_sha256="ff" * 32)
+        first["manifest_trust"]["slhdsa_key_sha256"] = "ff" * 32
 
     def unexpected(*args):
         pytest.fail("invalid staging selection reached the recovery controller")

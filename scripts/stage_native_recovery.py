@@ -36,6 +36,7 @@ from recovery.native import (
     generation_digest,
     publication_reference,
     publication_seal,
+    require_distinct_attestations,
 )
 from recovery.manifest_trust import attestation_path
 from recovery.generations import current_generations, path_absent, recovery_generation
@@ -182,6 +183,7 @@ def stage(args):
         }
     if args.timeout <= 0:
         raise ValueError("expected positive authentication timeout")
+    require_distinct_attestations(copies.values())
     if args.antfly is None or args.manifest_openssl_library is None:
         raise ValueError("missing native recovery verifier")
     if args.published_receipt_sha256 is not None:
@@ -314,6 +316,11 @@ def copy_generation(args, copy, workspace, observed, copied):
     objects = native_objects(manifest)
     ref, seal, revision = publication(digest, manifest, read_member)
     signature = read_member(signature_member)
+    # Check the inventory commitment even during planning and bounded copies.
+    # The independent verifier still authenticates both signatures before publish.
+    signature_digest = hashlib.sha256(signature).hexdigest()
+    if signature_digest != copy["manifest_trust"]["signature_set_sha256"]:
+        raise ValueError("detached signatures differ from inventory")
     backup_id = manifest["backup_id"]
     manifest_size = len(encoded)
     del manifest
@@ -353,13 +360,16 @@ def copy_generation(args, copy, workspace, observed, copied):
     publication_files = {
         "refs/" + backup_id: ref,
         "seals/" + digest: seal,
-        str(signature_member): signature,
     }
     members = {
         name: {"size_bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
         for name, raw in publication_files.items()
     }
     members["manifests/" + digest] = {"size_bytes": manifest_size, "sha256": digest}
+    members[str(signature_member)] = {
+        "size_bytes": len(signature),
+        "sha256": signature_digest,
+    }
     commitment = generation_digest(members, blobs=objects)
     return backup_id, signature_path, commitment, revision
 

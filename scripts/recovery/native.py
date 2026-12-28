@@ -28,7 +28,7 @@ from .authority import pin_file, read_verified_document
 from .evidence import canonical_json_sha256 as document_digest
 from .evidence import process_ids, string_set, timestamp, unique_fields
 from .generations import scratch_environment
-from .key_dependency import require_descriptors, valid_source_pin
+from .key_dependency import require_descriptors, valid_nonempty_pin, valid_source_pin
 from .manifest_trust import match_trust, policy_binding, trust_pin
 
 
@@ -207,16 +207,21 @@ def check_stage(staged):
         type(staged.get("version")) is not int
         or staged["version"] != 1
         or staged.get("status") != "staged"
-        or not valid_source_pin(staged.get("manifest_sha256"))
+        or not valid_nonempty_pin(staged.get("manifest_sha256"))
         or type(staged.get("verified_object_count")) is not int
-        or staged["verified_object_count"] <= 0
-        or not valid_source_pin(staged.get("inventory_sha256"))
-        or not valid_source_pin(staged.get("generation_sha256"))
+        or staged["verified_object_count"] < 2  # Catalog and at least one shard.
+        or not valid_nonempty_pin(staged.get("inventory_sha256"))
+        or not valid_nonempty_pin(staged.get("generation_sha256"))
         or type(staged.get("manifest_policy_generation")) is not int
         or staged["manifest_policy_generation"] != pin["generation"]
     ):
         raise ValueError("invalid native staging receipt")
     return pin
+
+
+def require_distinct_attestations(rows):
+    """Each manifest in a staged selection needs its own detached signature set."""
+    string_set([row["manifest_trust"]["signature_set_sha256"] for row in rows])
 
 
 def stage_rows(report):
@@ -257,6 +262,7 @@ def stage_rows(report):
             raise ValueError("inconsistent native staging batch")
     for field in ("ref", "backup_id", "manifest_sha256", "generation_sha256"):
         string_set([row.get(field) for row in rows])
+    require_distinct_attestations(rows)
     counts = [row["verified_object_count"] for row in rows]
     if len(repositories) != 1 or not max(counts) <= report["blob_count"] <= sum(counts):
         raise ValueError("inconsistent staged repository or object count")

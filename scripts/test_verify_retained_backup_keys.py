@@ -5907,6 +5907,7 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
         "recheck_detached",
         "recheck_detached_revision",
         "recheck_detached_receipt",
+        "recheck_detached_signature",
         "recheck_detached_corrupt",
         "recheck_detached_keyring",
         "recheck_detached_extra",
@@ -5934,6 +5935,8 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
         "changed_ref",
         "existing",
         "bad_signature",
+        "stale_signature_plan",
+        "stale_signature_copy",
         "generation_mismatch",
         "changed_blob",
         "cli_rotated",
@@ -6100,6 +6103,17 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         str(tmp_path / "shards"),
         *extra,
     ]
+    if case.startswith("stale_signature_"):
+        (inventory.parent / copy["signature_set"]).write_bytes(b"stale!")
+        mode = (
+            ["--dry-run"]
+            if case == "stale_signature_plan"
+            else ["--max-copy-bytes", "1"]
+        )
+        assert staging.main([*arguments, *mode]) == 2
+        assert not capsys.readouterr().out
+        assert not dest.exists()
+        return
     if case.startswith("cancel_"):
         cancel = arguments[: arguments.index("--antfly")] + ["--cancel"]
         if case == "cancel_published":
@@ -6276,6 +6290,8 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             root.rename(tmp_path / "detached")
             if case == "recheck_detached_receipt":
                 receipt_pin = "ab" * 32
+            if case == "recheck_detached_signature":
+                (dest / "attestations/v1/2a" / digest).write_bytes(b"stale!")
             if case == "recheck_detached_revision":
                 (dest / "refs/daily").write_bytes(
                     original.replace(b'"generation":2', b'"generation":3')
@@ -6317,6 +6333,8 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             assert checked == ["verify-manifest", "verify", "verify"]
         else:
             assert status == 2 and not console.out
+            if case == "recheck_detached_signature":
+                assert not checked
         return
     if case == "invalid_timeout":
 
@@ -6932,6 +6950,7 @@ def test_native_generation_digest_merges_sorted_controls_and_blobs():
         "changed_first_blob",
         "changed_pending_ref",
         "second_signature",
+        "reused_signature",
         "duplicate",
         "same_backup_id",
         "mixed_roots",
@@ -6978,6 +6997,13 @@ def test_stage_native_set_publishes_only_complete_selection(
         policy="next-policy",
         manifest_trust=_native_policy(tmp_path / "next-policy", 2),
     )
+    if case != "reused_signature":
+        second["signature_set"] = "weekly.sigset"
+        detached = tmp_path / second["signature_set"]
+        detached.write_bytes(b"weekly signatures")
+        second["manifest_trust"]["signature_set_sha256"] = hashlib.sha256(
+            detached.read_bytes()
+        ).hexdigest()
     if case == "mixed_roots":
         second["path"] = "other"
     if case == "mixed_repository_ids":
@@ -7093,7 +7119,13 @@ def test_stage_native_set_publishes_only_complete_selection(
         )
     if case == "ambiguous_reference":
         args.extend(["--reference-file", str(root / "refs/daily")])
-    if case in {"same_backup_id", "duplicate", "mixed_repository_ids", "unknown"}:
+    if case in {
+        "same_backup_id",
+        "duplicate",
+        "mixed_repository_ids",
+        "unknown",
+        "reused_signature",
+    }:
         assert staging.main([*args, "--dry-run"]) == 2
         assert not dest.exists() and not capsys.readouterr().out
     if case in {"bounded_approved", "bounded_revised"}:
@@ -7177,7 +7209,7 @@ def test_stage_native_set_publishes_only_complete_selection(
         assert source_reads == [new_path]
     if case not in ("shared", "separate_keys"):
         assert status == 2 and not output.out and not dest.exists()
-        if case == "mixed_repository_ids":
+        if case in {"mixed_repository_ids", "reused_signature"}:
             assert not verified and not scans
         if case.startswith("changed_") or case == "second_signature":
             assert verified == ["daily", "weekly"]
@@ -7198,9 +7230,8 @@ def test_stage_native_set_publishes_only_complete_selection(
     assert len(scans) == len(reports) + int(case == "separate_keys")
     assert {p.name for p in (dest / "refs").iterdir()} == set(verified)
     for generation, item in enumerate((first, second), 1):
-        assert (
-            dest / "attestations/v1" / str(generation) / item["sha256"]
-        ).read_bytes() == b"signed"
+        installed = dest / "attestations/v1" / str(generation) / item["sha256"]
+        assert installed.read_bytes() == (tmp_path / item["signature_set"]).read_bytes()
 
     if case == "separate_keys":
         # Shared ciphertext must still be authenticated separately under
