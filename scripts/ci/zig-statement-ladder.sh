@@ -827,6 +827,9 @@ run_case test_public_changefeed_multiple_tables_use_independent_row_filters owne
 # Keep resource convergence separate from the release timings. A scrape
 # may reuse observations, so require independent per-owner samples.
 run_convergence drain medium concurrent 100
+# A short run can miss accumulated debt. Require a fresh observation after
+# all 1,200 decisions at full size, separate from the clean timing runs.
+run_convergence release-drain release concurrent 100
 # Reproduce the single-range controls from #2164 before the 16-shard soak.
 # A seed write with an ambiguous outcome fails both profiles immediately.
 for profile in plain-32000-1-80 indexed-32000-1-80; do

@@ -39,6 +39,27 @@ Reproduce with `statement-admission-test` and the ladder’s fresh flags.
 The private payload session test passed. It requires one reference per
 transaction and reads an external vector after releasing both ancestors.
 
+### Main runs 2127m3 and 2127m4
+
+The merged server built at `9a4e9a5c80` on Stinkbug. The frontier, apply,
+admission and timeline targets passed 67 cases. All three public authority
+checks and the 188 authentication, changefeed and history-control tests
+passed. Storage passed 226 of 227 without leaks. The original hidden-hit
+and exhausted-budget regressions cleared. A second case requested only
+`other` and failed with `UnsupportedQueryRequest` before fallback began.
+
+At `ed454377ab` the same 227 storage tests passed, along with 144 ranked
+tests, without skips or leaks. `48c5a03e25` separates the hit capability
+probe from the internal aggregation page on both sides of the wire.
+For a stale or incompatible materialization, the regression now requires
+a count of three visible documents and exactly two contributions at
+13:00 UTC, including the moved document. It also validates all three
+pinned rows after the exact fold.
+
+These checks use the ladder's fresh flags. Reproduce the two focused
+groups with `statement-admission-test` and `antfly-api-ranked-cohort-test`.
+They do not qualify the optimized workload or later edits.
+
 ### Main run 2127k4
 
 The stripped Debug build at `2c8729ab89` includes upstream `dc690a91c2`.

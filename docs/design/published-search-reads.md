@@ -57,6 +57,10 @@ includes the upstream encryption and worker authorization changes at
 `ff15a3270c`. Repeat the native checks and verify revocation through the
 last delivery boundary on both buffered and typed responses.
 
+[Merged component checks](published-search-reads-evidence.md#main-runs-2127m3-and-2127m4)
+now cover both temporal declines and the request cleanup budget. Repeat
+the public and retained-owner checks together with the distributed tests.
+
 **Release is blocked** pending the checks below on one revision.
 The [2125 profile](published-search-reads-evidence.md#main-runs-2124-and-2125)
 verified 6,438 reads and 1,200 indexed replacements on the full skewed
@@ -193,6 +197,16 @@ then measures 100 replacements with no readers. Repeat without
 flag for concurrent replacements. Use `--size medium` with the same
 options to change only the seed volume. Check the recorded route and
 report any fallback separately. These short runs are diagnostics.
+
+The release ladder also runs a separate traced convergence workload
+with 120,000 rows and 1,200 replacements. Require every decision to retire
+and two independent debt-free observations within 30 seconds of the last
+receipt. Exclude those probes from the timing comparison.
+
+Use the clean `origin/main` control by default. When qualifying the release
+backport, pass `--base-ref origin/v0.3.x` and its matching clean checkout.
+A commit ID is only a diagnostic control. Reuse requires a matching base
+ref, commit, platform and binary provenance.
 
 Use `--size release --reader-period-ms 100` for the paced latency gate.
 Omit the period for the separate saturation run. Both enforce the p99
