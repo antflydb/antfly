@@ -3982,6 +3982,7 @@ fn resolvePublicationMembers(
 }
 
 const Job = struct {
+    var receipt_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
     adapter: *Adapter,
     alloc: std.mem.Allocator,
     credential: *Credential,
@@ -3995,6 +3996,8 @@ const Job = struct {
     failure: ?anyerror = null,
     compile_diagnostic: compiler.Diagnostic = .{},
     compile_diagnostic_valid: bool = false,
+    managed_write_applied: bool = false,
+    managed_stage: enum { preparation, connection, admission, binding, receipt, execution, completion } = .preparation,
     done: std.Io.Event = .unset,
 
     fn run(self: *Job) void {
@@ -4139,8 +4142,16 @@ const Job = struct {
         }
         const managed_write = try @import("../../../pgwire/session_commands.zig").managedWrite(self.alloc, self.request.statement);
         self.runStatement(managed_write) catch |err| {
-            if (managed_write) |request| if (request.returnsReceipt())
-                return @import("../execution/managed_relation.zig").receiptReadError(err);
+            if (managed_write) |request| {
+                const mapped = @import("../execution/managed_relation.zig").trackedCommandError(err, self.managed_write_applied);
+                // Report the failing boundary without logging statement text,
+                // credentials, parameters or a replayable ticket.
+                if ((mapped == error.SqlStatementReadUnavailable or mapped == error.SqlCommandAdmissionUnavailable or
+                    mapped == error.SqlMutationOutcomeUnknown or mapped == error.SqlWriteCapacityUnavailable) and
+                    receipt_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
+                    std.log.warn("managed SQL deferred action={s} stage={s} err={s}", .{ @tagName(request.action), @tagName(self.managed_stage), @errorName(err) });
+                return mapped;
+            }
             return err;
         };
     }
@@ -4310,15 +4321,18 @@ const Job = struct {
         errdefer if (command_scope.failed(identity, null) catch true) {
             if (self.request.diagnostics) |diagnostic| diagnostic.transaction_status = .failed;
         };
+        self.managed_stage = .connection;
         const native_connection = if (self.kind == .execute and profile == null)
             try self.credential.ensureNativeConnection(server, identity, self.request)
         else
             null;
         if (native_connection) |id| {
+            self.managed_stage = .admission;
             connection_lease = try server.sql_connection_admission.acquire(server.alloc, server.embedding_provider_runtime.io, .init(id, self.credential.sessionPrincipal()));
             if (try command_scope.start(server, context, identity, &connection_lease.?, .{ .statement = self.request.statement, .parameters = self.request.parameters, .database = self.request.database }))
                 context = command_scope.attach(context);
         }
+        self.managed_stage = .binding;
         var native_adapter = execution.Adapter{
             .tenant_policies = if (grant != null) &tenant_policies else null,
             .backend_pid = self.request.backend_pid,
@@ -4360,6 +4374,7 @@ const Job = struct {
             managed_relation.configureMaterializedRead(&native_adapter, compiled.statement);
         if (managed_write != null) native_adapter.managed_point_write = managed_relation.pointWrite(compiled.statement);
         defer native_adapter.releaseExecutionOwners();
+        errdefer self.managed_write_applied = native_adapter.managed_operation_affected != null;
         var commit: tenant_block.Commit = undefined;
         if (block) |active| {
             if (compiled.statement != .rollback) {
@@ -4550,6 +4565,7 @@ const Job = struct {
         execution_backend.setting_capture = setting_capture;
         if (managed_write) |request| {
             if (try self.admitManagedWrite(&native_adapter, compiled, request)) |managed_result| {
+                self.managed_stage = .completion;
                 command_scope.finish() catch |err| {
                     if (request.action != .execute) return err;
                     // Admission recovered an existing commit. A failed session
@@ -4562,6 +4578,7 @@ const Job = struct {
                 self.result = managed_result;
                 return;
             }
+            self.managed_stage = .execution;
         }
         const result_allocator = self.request.retained_result_allocator orelse self.request.scratch_allocator orelse self.alloc;
         var limits: native.Limits = .{
@@ -4709,6 +4726,7 @@ const Job = struct {
             .values = self.request.parameter_cells orelse &.{},
             .types = self.request.parameter_types,
         } });
+        self.managed_stage = .receipt;
         switch (request.action) {
             .prepare => {
                 const ticket = try bound.prepare(adapter, self.alloc);
@@ -4733,8 +4751,7 @@ const Job = struct {
                 };
             },
             .execute => {
-                const existing = (try bound.admit(adapter, self.alloc, request.ticket.?)) orelse return null;
-                const count = try managed_relation.TrackedWrite.resultCount(existing);
+                const count = (try bound.recoverCount(adapter, self.alloc, request.ticket.?)) orelse return null;
                 const tag = switch (bound.action) {
                     .insert => "INSERT",
                     .update => "UPDATE",

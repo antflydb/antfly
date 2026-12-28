@@ -6127,7 +6127,9 @@ pub const AntflyApiHandler = struct {
             try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
             return textResponse(ctx, 400, "invalid managed write budget");
         } else {};
-        @import("../request_deadline.zig").tighten(ctx, if (write) budget.observation_ms else operations.read_timeout_ms);
+        const ingress_ms = if (write) budget.observation_ms else operations.readIngressBudget(ctx.header(operations.read_remaining_ms_header)) catch
+            return textResponse(ctx, 400, "invalid managed read budget");
+        @import("../request_deadline.zig").tighten(ctx, ingress_ms);
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "managed point request required");
         const limit = if (write) operations.max_write_request_bytes else operations.max_request_bytes;
@@ -10304,8 +10306,7 @@ pub const AntflyApiHandler = struct {
                     }
                 },
                 .execute => {
-                    const existing = (try bound.admit(&self.adapter, a, request.ticket.?)) orelse return false;
-                    const count = try managed.TrackedWrite.resultCount(existing);
+                    const count = (try bound.recoverCount(&self.adapter, a, request.ticket.?)) orelse return false;
                     self.result = try sql_runtime.Result.empty(std.heap.page_allocator, switch (bound.action) {
                         .insert => "INSERT",
                         .update => "UPDATE",
@@ -11716,7 +11717,9 @@ pub const AntflyApiHandler = struct {
             // A tenant SELECT is fully buffered until the final grant and
             // policy reads succeed. Losing a leader anywhere in that window
             // can safely restart the entire read. Never reclassify a write.
-            const err = if (tenant_lease != null and job.execution_entered and !job.is_write)
+            const err = if (job.managed_write != null)
+                @import("sql/execution/managed_relation.zig").trackedCommandError(failure, job.adapter.managed_operation_affected != null)
+            else if (tenant_lease != null and job.execution_entered and !job.is_write)
                 sql_execution.statementReadAdmissionError(job.adapter.context, failure)
             else
                 failure;

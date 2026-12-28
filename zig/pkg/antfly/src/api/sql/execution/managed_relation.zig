@@ -681,20 +681,29 @@ pub fn receiptReadError(err: anyerror) anyerror {
     // A receipt-only command can finish reading and then lose its session
     // compare before proposal. Preserve the SQL admission witness even at
     // that late boundary. EXECUTE has its own post-effect handling.
-    const classified = local.sql_errors.commandAdmissionError(err);
-    if (classified == error.SqlCommandAdmissionUnavailable or classified == error.QuorumUnavailable or
-        @import("../catalog/ddl_read.zig").unavailable(classified)) return error.SqlStatementReadUnavailable;
-    return classified;
+    return local.sql_errors.catalogReadError(err);
+}
+
+/// A tracked EXECUTE also reads the catalog, checks its ticket and may
+/// fetch a preimage before proposing anything. The point client turns any
+/// unconfirmed delivery into ManagedWriteOutcomeUnknown. A positive receipt
+/// (including zero affected rows) can also precede a later session or
+/// encoding failure. Neither path may advertise safe statement replay.
+pub fn trackedCommandError(err: anyerror, applied: bool) anyerror {
+    if (applied or err == error.ManagedWriteOutcomeUnknown) return error.SqlMutationOutcomeUnknown;
+    return receiptReadError(err);
 }
 
 test "managed write recovery requires read-specific retry evidence" {
-    for ([_]anyerror{ error.QuorumUnavailable, error.MetadataSnapshotUnavailable, error.ReadUnavailable, error.SessionWriteUnavailableBeforeProposal, error.SessionWriteNotLeaderBeforeProposal }) |err| {
+    for ([_]anyerror{ error.QuorumUnavailable, error.MetadataSnapshotUnavailable, error.MetadataSnapshotHeadMismatch, error.ReadUnavailable, error.SessionWriteUnavailableBeforeProposal, error.SessionWriteNotLeaderBeforeProposal }) |err| {
         const diagnostic = local.sql_errors.describe(receiptReadError(err));
         try std.testing.expectEqualStrings("53300", diagnostic.code);
         try std.testing.expectEqual(@as(?bool, true), diagnostic.retryable);
+        try std.testing.expectEqual(error.SqlStatementReadUnavailable, trackedCommandError(err, false));
+        try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, trackedCommandError(err, true));
     }
-    for ([_]anyerror{ error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown }) |err| {
-        const diagnostic = local.sql_errors.describe(receiptReadError(err));
+    for ([_]anyerror{ error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown, error.ManagedWriteOutcomeUnknown, error.SqlMutationOutcomeUnknown }) |err| {
+        const diagnostic = local.sql_errors.describe(trackedCommandError(err, false));
         try std.testing.expectEqualStrings("40003", diagnostic.code);
         try std.testing.expectEqual(@as(?bool, false), diagnostic.retryable);
     }
@@ -726,6 +735,7 @@ pub const TrackedWrite = struct {
     /// Only an operation still inside its retained window can enter execution.
     pub fn admit(self: TrackedWrite, root: *Adapter, a: A, token: []const u8) !?ManagedOperation.Observation {
         root.managed_operation = null;
+        root.managed_operation_affected = null;
         const result = try self.observe(root, a, token);
         switch (result.observation) {
             .unknown => root.managed_operation = .{
@@ -739,12 +749,14 @@ pub const TrackedWrite = struct {
         return null;
     }
 
-    pub fn resultCount(receipt: ManagedOperation.Observation) !u64 {
+    pub fn recoverCount(self: TrackedWrite, root: *Adapter, a: A, token: []const u8) !?u64 {
+        const receipt = (try self.admit(root, a, token)) orelse return null;
         const written = @import("../../managed_point_operations.zig").WriteReceipt.fromObservation(receipt) catch |err| switch (err) {
             error.ManagedWriteOutcomeUnknown => return error.InvalidManagedReadResult,
             error.ManagedPrivateValueTooLarge => return error.SqlProgramLimitExceeded,
             else => return err,
         };
+        root.managed_operation_affected = written.rows_affected;
         return written.rows_affected.?;
     }
 };

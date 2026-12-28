@@ -14581,8 +14581,10 @@ pub const DataServer = struct {
         const key = try request.lookup.key(&key_buf);
         try context.ensureActive();
         const remaining = try context.remainingTimeoutMs();
+        const ops = @import("../api/managed_point_operations.zig");
+        const read_limit = if (request.operation != null) ops.max_receipt_read_ms else ops.read_timeout_ms;
         const controls: antfly.raft.ReadSafetyBarrier.Controls = .{
-            .timeout_ms = @min(remaining orelse 1000, 1000),
+            .timeout_ms = @min(remaining orelse read_limit, read_limit),
             .cancellation = context.cancellation,
         };
         if (request.operation) |operation| {

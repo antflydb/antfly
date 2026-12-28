@@ -45946,6 +45946,9 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     try std.testing.expectEqual(@as(?u8, 0), adapter.managed_operation_affected);
     const no_match = (try delete.admit(&adapter, ra, &delete_ticket)).?;
     try std.testing.expectEqual(tracked_storage.Outcome.no_match, no_match.committed.outcome);
+    try std.testing.expectEqual(@as(?u64, 0), try delete.recoverCount(&adapter, ra, &delete_ticket));
+    try std.testing.expectEqual(@as(?u8, 0), adapter.managed_operation_affected);
+    try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, managed_relation.trackedCommandError(error.MetadataSnapshotUnavailable, adapter.managed_operation_affected != null));
     const wire_values = @import("../pgwire/values.zig");
     const key_parameter = try wire_values.decodeNative(ra, 25, 0, "row");
     const bytea_text = try wire_values.decodeNative(ra, 17, 0, "\\x6e6f74657300ff");
