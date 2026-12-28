@@ -205,6 +205,7 @@ fi
 # must not silently remove a release gate.
 for required in \
     ${release_checks[@]+"${release_checks[@]}"} \
+    "remote routing point reads reuse a generation published while waiting for refresh" \
     "remote routing point reads rotate clock hints without changing delivery" \
     "placement planner counts established voters outside an incremental planning pass" \
     "metadata raft apply store statement frontier rejects stale proposals and survives cold open" \

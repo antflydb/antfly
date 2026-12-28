@@ -52604,51 +52604,10 @@ const RemoteMetadataSource = struct {
         self.catalog_features.store(CatalogFeatures.common(self.routing_protocol_states), .release);
     }
 
-    const RoutingSnapshotCacheEntry = struct {
-        /// The cache owns one reference. Readers retain under `cache_mutex`
-        /// and clone after releasing it, so catalog-sized allocation never
-        /// blocks mutation invalidation or protocol bookkeeping.
-        ref_count: std.atomic.Value(usize) = .init(1),
-        snapshot: antfly.metadata_api.CatalogRoutingSnapshot,
-        generation: *antfly.public_api.table_catalog.RoutingGeneration,
-
-        fn create(
-            alloc: std.mem.Allocator,
-            source: antfly.metadata_api.CatalogRoutingSnapshot,
-        ) !*@This() {
-            return try createUntil(alloc, source, null, null);
-        }
-
-        fn createUntil(
-            alloc: std.mem.Allocator,
-            source: antfly.metadata_api.CatalogRoutingSnapshot,
-            deadline_ns: ?u64,
-            io: ?std.Io,
-        ) !*@This() {
-            return createWithBudget(alloc, source, antfly.public_api.table_catalog.RoutingBudget.initIo(deadline_ns, io));
-        }
-
-        fn createWithBudget(alloc: std.mem.Allocator, source: antfly.metadata_api.CatalogRoutingSnapshot, budget: antfly.public_api.table_catalog.RoutingBudget) !*@This() {
-            const entry = try alloc.create(@This());
-            errdefer alloc.destroy(entry);
-            const generation = try antfly.public_api.table_catalog.RoutingGeneration.create(alloc, source, budget);
-            entry.* = .{ .snapshot = generation.indexed.snapshot.value, .generation = generation };
-            return entry;
-        }
-
-        fn retain(self: *@This()) void {
-            const previous = self.ref_count.fetchAdd(1, .monotonic);
-            std.debug.assert(previous > 0);
-        }
-
-        fn release(self: *@This(), alloc: std.mem.Allocator) void {
-            const previous = self.ref_count.fetchSub(1, .acq_rel);
-            std.debug.assert(previous > 0);
-            if (previous != 1) return;
-            self.generation.release();
-            alloc.destroy(self);
-        }
-    };
+    // The routing generation already owns the compact snapshot. The cache
+    // owns one reference, and readers retain under cache_mutex before using
+    // its indexes or copying out a wire snapshot outside the refresh lock.
+    const RoutingGeneration = antfly.public_api.table_catalog.RoutingGeneration;
 
     const ControlSnapshotOwner = struct {
         alloc: std.mem.Allocator,
@@ -52742,7 +52701,7 @@ const RemoteMetadataSource = struct {
     join_planning_routing: ?antfly.metadata_api.CatalogRoutingChangeToken = null,
     join_planning_refresh_mutex: std.atomic.Mutex = .unlocked,
 
-    cached_routing_snapshot: ?*RoutingSnapshotCacheEntry = null,
+    cached_routing_snapshot: ?*RoutingGeneration = null,
     cached_routing_snapshot_at_ms: u64 = 0,
     authoritative_routing_generation: ?*antfly.public_api.table_catalog.RoutingGeneration = null,
     applied_points: [16]?*AppliedPoint = @splat(null),
@@ -52906,7 +52865,7 @@ const RemoteMetadataSource = struct {
         releaseSnapshot(self.alloc, self.diagnostic_owner, self.diagnostic_snapshot);
         releaseSnapshot(self.alloc, self.cached_snapshot_owner, self.cached_snapshot);
         releaseSnapshot(self.alloc, self.cached_peer_snapshot_owner, self.cached_peer_snapshot);
-        if (self.cached_routing_snapshot) |snapshot| snapshot.release(self.alloc);
+        if (self.cached_routing_snapshot) |snapshot| snapshot.release();
         if (self.authoritative_routing_generation) |generation| generation.release();
         self.alloc.free(self.linearizable_snapshot_unsupported_until_ns);
         self.alloc.free(self.routing_protocol_states);
@@ -53289,7 +53248,7 @@ const RemoteMetadataSource = struct {
 
     pub fn invalidateCache(self: *RemoteMetadataSource) void {
         var retired_snapshot: ?antfly.metadata_api.AdminSnapshot = null;
-        var retired_routing_snapshot: ?*RoutingSnapshotCacheEntry = null;
+        var retired_routing_snapshot: ?*RoutingGeneration = null;
         lockAtomic(&self.cache_mutex);
         const retired_planning = self.join_planning_generation;
         self.join_planning_generation = null;
@@ -53319,7 +53278,7 @@ const RemoteMetadataSource = struct {
         if (retired_hint) |peers| peers.release();
         releaseSnapshot(self.alloc, retired_owner, retired_snapshot);
         releaseSnapshot(self.alloc, retired_peer_owner, retired_peer_snapshot);
-        if (retired_routing_snapshot) |snapshot| snapshot.release(self.alloc);
+        if (retired_routing_snapshot) |snapshot| snapshot.release();
     }
 
     fn acceptLinearizableSnapshot(
@@ -54430,7 +54389,7 @@ const RemoteMetadataSource = struct {
         }
         const invalidation = self.snapshot_invalidation_generation;
         const routing = if (self.cached_routing_snapshot) |entry|
-            antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(entry.snapshot)
+            antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(entry.indexed.snapshot.value)
         else
             null;
         if (self.control_read_miss_refresh) |recent| {
@@ -54489,7 +54448,7 @@ const RemoteMetadataSource = struct {
         defer self.join_planning_refresh_mutex.unlock();
         while (true) {
             try self.lockWithBudget(&self.cache_mutex, budget);
-            const routing = if (self.cached_routing_snapshot) |entry| antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(entry.snapshot) else null;
+            const routing = if (self.cached_routing_snapshot) |entry| antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(entry.indexed.snapshot.value) else null;
             if (self.join_planning_generation) |current| {
                 if (self.join_planning_valid and self.join_planning_fence == self.snapshot_fence_generation and std.meta.eql(routing, self.join_planning_routing) and self.awakeMs() -| self.join_planning_at_ms <= metadata_snapshot_cache_ttl_ms) {
                     const retained = current.retain();
@@ -54517,7 +54476,7 @@ const RemoteMetadataSource = struct {
             const next = reused orelse try antfly.public_api.join_planning.Generation.create(self.alloc, snapshot, .{ .clock = antfly.public_api.table_catalog.RoutingBudget.initIo(deadline_ns, self.io), .cancellation = caller.cancellation });
             errdefer next.release();
             try self.lockWithBudget(&self.cache_mutex, budget);
-            const latest_routing = if (self.cached_routing_snapshot) |entry| antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(entry.snapshot) else null;
+            const latest_routing = if (self.cached_routing_snapshot) |entry| antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(entry.indexed.snapshot.value) else null;
             if (fence != self.snapshot_fence_generation or !std.meta.eql(routing, latest_routing)) {
                 self.cache_mutex.unlock();
                 next.release();
@@ -54718,19 +54677,19 @@ const RemoteMetadataSource = struct {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         if (!self.cache_mutex.tryLock()) return null;
         defer self.cache_mutex.unlock();
-        const generation = self.authoritative_routing_generation orelse if (self.cached_routing_snapshot) |snapshot| snapshot.generation else return null;
+        const generation = self.authoritative_routing_generation orelse self.cached_routing_snapshot orelse return null;
         generation.retain();
         return generation;
     }
 
     fn cachedRoutingGenerationFresh(self: *RemoteMetadataSource, routing_budget: antfly.public_api.table_catalog.RoutingBudget) !?*antfly.public_api.table_catalog.RoutingGeneration {
-        const now_ms: u64 = @intCast(@divTrunc(self.awakeNs(), std.time.ns_per_ms));
         try self.lockRoutingBudget(&self.cache_mutex, routing_budget);
         defer self.cache_mutex.unlock();
         const entry = self.cached_routing_snapshot orelse return null;
+        const now_ms: u64 = @intCast(@divTrunc(self.awakeNs(), std.time.ns_per_ms));
         if (now_ms -| self.cached_routing_snapshot_at_ms > metadata_snapshot_cache_ttl_ms) return null;
-        entry.generation.retain();
-        return entry.generation;
+        entry.retain();
+        return entry;
     }
 
     fn cachedAuthoritativeRoutingGeneration(self: *RemoteMetadataSource, routing_budget: antfly.public_api.table_catalog.RoutingBudget) !?*antfly.public_api.table_catalog.RoutingGeneration {
@@ -54792,13 +54751,8 @@ const RemoteMetadataSource = struct {
 
     fn remoteAcquireRoutingGeneration(ptr: *anyopaque, input_budget: antfly.public_api.table_catalog.RoutingBudget, authoritative: bool) !*antfly.public_api.table_catalog.RoutingGeneration {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        var routing_budget = self.catalogSource().budget(null);
-        routing_budget.deadline_ns = routing_budget.deadlineFrom(input_budget) orelse (self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
-        routing_budget.cancellation = input_budget.cancellation;
+        const routing_budget = self.routingRetryBudget(input_budget);
         try routing_budget.checkpoint();
-        if (!authoritative) {
-            if (try self.cachedRoutingGenerationFresh(routing_budget)) |generation| return generation;
-        }
         if (authoritative) {
             if (try self.cachedAuthoritativeRoutingGeneration(routing_budget)) |generation| {
                 errdefer generation.release();
@@ -54819,7 +54773,10 @@ const RemoteMetadataSource = struct {
                 generation.release();
             }
         }
-        var snapshot = try self.remoteRoutingSnapshotWithBudget(routing_budget, authoritative);
+        var snapshot = switch (try self.readRoutingWithBudget(routing_budget, authoritative)) {
+            .cached => |generation| return generation,
+            .owned => |value| value,
+        };
         defer freeRoutingSnapshotOwned(self.alloc, &snapshot);
         if (!authoritative) {
             if (try self.cachedRoutingGenerationFresh(routing_budget)) |generation| return generation;
@@ -55461,8 +55418,25 @@ const RemoteMetadataSource = struct {
         return self.remoteRoutingSnapshotWithBudget(self.catalogSource().budget(deadline_ns), linearizable);
     }
 
+    // Singleflight followers retain the immutable generation. Only callers
+    // requesting an owned wire snapshot need a clone, outside both locks.
+    const RoutingRead = union(enum) {
+        cached: *antfly.public_api.table_catalog.RoutingGeneration,
+        owned: antfly.metadata_api.CatalogRoutingSnapshot,
+    };
+
     fn remoteRoutingSnapshotWithBudget(self: *RemoteMetadataSource, input_budget: antfly.public_api.table_catalog.RoutingBudget, linearizable: bool) anyerror!antfly.metadata_api.CatalogRoutingSnapshot {
         const budget = self.routingRetryBudget(input_budget);
+        switch (try self.readRoutingWithBudget(budget, linearizable)) {
+            .owned => |snapshot| return snapshot,
+            .cached => |generation| {
+                defer generation.release();
+                return try cloneRoutingSnapshotOwnedWithBudget(self.alloc, generation.indexed.snapshot.value, budget);
+            },
+        }
+    }
+
+    fn readRoutingWithBudget(self: *RemoteMetadataSource, budget: antfly.public_api.table_catalog.RoutingBudget, linearizable: bool) anyerror!RoutingRead {
         while (true) {
             return self.readRoutingSnapshotPass(budget, linearizable) catch |err| {
                 if (!retryRoutingRead(err)) return err;
@@ -55472,24 +55446,24 @@ const RemoteMetadataSource = struct {
         }
     }
 
-    fn readRoutingSnapshotPass(self: *RemoteMetadataSource, routing_budget: antfly.public_api.table_catalog.RoutingBudget, linearizable: bool) !antfly.metadata_api.CatalogRoutingSnapshot {
+    fn readRoutingSnapshotPass(self: *RemoteMetadataSource, routing_budget: antfly.public_api.table_catalog.RoutingBudget, linearizable: bool) !RoutingRead {
         try routing_budget.checkpoint();
         const deadline_ns: ?u64 = routing_budget.deadline_ns orelse (self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
-        var signal = antfly.common.http.http_common.RequestCancellation.fromToken(routing_budget.cancellation);
         var refresh_locked = false;
         defer if (refresh_locked) self.routing_refresh_mutex.unlock();
         var routing_invalidation_generation: u64 = 0;
         if (!linearizable) {
-            if (try self.cachedRoutingSnapshotFreshWithBudget(routing_budget)) |snapshot| return snapshot;
+            if (try self.cachedRoutingGenerationFresh(routing_budget)) |generation| return .{ .cached = generation };
             try self.lockRoutingBudget(&self.routing_refresh_mutex, routing_budget);
             refresh_locked = true;
             // Singleflight followers recheck after the active refresh. This
             // keeps a burst of routed reads to one metadata request.
-            if (try self.cachedRoutingSnapshotFreshWithBudget(routing_budget)) |snapshot| return snapshot;
+            if (try self.cachedRoutingGenerationFresh(routing_budget)) |generation| return .{ .cached = generation };
             try self.lockRoutingBudget(&self.cache_mutex, routing_budget);
             routing_invalidation_generation = self.snapshot_invalidation_generation;
             self.cache_mutex.unlock();
         }
+        var signal = antfly.common.http.http_common.RequestCancellation.fromToken(routing_budget.cancellation);
         const outer_budget: ?antfly.metadata_http_client.RequestBudget = if (deadline_ns) |deadline|
             .{ .deadline_ns = deadline, .io = self.io, .cancellation = &signal }
         else
@@ -55606,7 +55580,7 @@ const RemoteMetadataSource = struct {
                     // stale result or leak an internal cache-generation error
                     // to the request: refresh through the authoritative path
                     // while retaining the caller's original deadline.
-                    return try self.remoteRoutingSnapshotWithBudget(routing_budget, true);
+                    return .{ .owned = try self.remoteRoutingSnapshotWithBudget(routing_budget, true) };
                 }
                 return err;
             };
@@ -55617,39 +55591,12 @@ const RemoteMetadataSource = struct {
                     return error.CatalogRoutingSnapshotTimeout;
                 }
             }
-            return snapshot;
+            return .{ .owned = snapshot };
         }
         if (deadline_ns) |deadline| {
             if (self.awakeNs() >= deadline) return error.CatalogRoutingSnapshotTimeout;
         }
         return last_err;
-    }
-
-    fn cachedRoutingSnapshotFresh(
-        self: *RemoteMetadataSource,
-        deadline_ns: ?u64,
-    ) !?antfly.metadata_api.CatalogRoutingSnapshot {
-        return self.cachedRoutingSnapshotFreshWithBudget(self.catalogSource().budget(deadline_ns));
-    }
-
-    fn cachedRoutingSnapshotFreshWithBudget(
-        self: *RemoteMetadataSource,
-        budget: antfly.public_api.table_catalog.RoutingBudget,
-    ) !?antfly.metadata_api.CatalogRoutingSnapshot {
-        const now_ms: u64 = @intCast(@divTrunc(self.awakeNs(), std.time.ns_per_ms));
-        try self.lockRoutingBudget(&self.cache_mutex, budget);
-        const entry = self.cached_routing_snapshot orelse {
-            self.cache_mutex.unlock();
-            return null;
-        };
-        if (now_ms -| self.cached_routing_snapshot_at_ms > metadata_snapshot_cache_ttl_ms) {
-            self.cache_mutex.unlock();
-            return null;
-        }
-        entry.retain();
-        self.cache_mutex.unlock();
-        defer entry.release(self.alloc);
-        return try cloneRoutingSnapshotOwnedWithBudget(self.alloc, entry.snapshot, budget);
     }
 
     fn publishRoutingSnapshot(
@@ -55667,10 +55614,10 @@ const RemoteMetadataSource = struct {
         invalidation_generation: u64,
         budget: antfly.public_api.table_catalog.RoutingBudget,
     ) !void {
-        const entry = try RoutingSnapshotCacheEntry.createWithBudget(self.alloc, snapshot, budget);
+        const entry = try RoutingGeneration.create(self.alloc, snapshot, budget);
         var published = false;
-        defer if (!published) entry.release(self.alloc);
-        var retired: ?*RoutingSnapshotCacheEntry = null;
+        defer if (!published) entry.release();
+        var retired: ?*RoutingGeneration = null;
         const now_ms: u64 = @intCast(@divTrunc(self.awakeNs(), std.time.ns_per_ms));
         try self.lockRoutingBudget(&self.cache_mutex, budget);
         if (budget.deadline_ns) |deadline| {
@@ -55694,7 +55641,7 @@ const RemoteMetadataSource = struct {
         self.cached_routing_snapshot_at_ms = now_ms;
         published = true;
         self.cache_mutex.unlock();
-        if (retired) |value| value.release(self.alloc);
+        if (retired) |value| value.release();
     }
 
     fn fetchLegacyRoutingSnapshotAtEndpoint(
@@ -79584,7 +79531,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(failed_head_calls + 1, fake.head_calls);
             try std.testing.expectEqual(@as(usize, 1), fake.captures);
             // A real compact routing revision bypasses cooldown immediately.
-            source.cached_routing_snapshot = try RemoteMetadataSource.RoutingSnapshotCacheEntry.create(alloc, .{ .metadata_group_id = 9, .metadata_incarnation = snapshot.status.metadata_incarnation, .catalog_revision = 2, .tables = &.{}, .ranges = &.{} });
+            source.cached_routing_snapshot = try RemoteMetadataSource.RoutingGeneration.create(alloc, .{ .metadata_group_id = 9, .metadata_incarnation = snapshot.status.metadata_incarnation, .catalog_revision = 2, .tables = &.{}, .ranges = &.{} }, .{});
             const revised = try source.refreshControlReadGenerationAfterMiss(refreshed, .{});
             defer revised.release();
             try std.testing.expectEqual(@as(usize, 2), fake.captures);
@@ -82413,14 +82360,14 @@ fn consumerTests() type {
                 .tables = @constCast(tables[0..]),
                 .ranges = @constCast(ranges[0..]),
             };
-            const entry = try RemoteMetadataSource.RoutingSnapshotCacheEntry.create(std.testing.allocator, source);
-            defer entry.release(std.testing.allocator);
+            const entry = try RemoteMetadataSource.RoutingGeneration.create(std.testing.allocator, source, .{});
+            defer entry.release();
 
             entry.retain();
-            defer entry.release(std.testing.allocator);
+            defer entry.release();
             var cloned = try cloneRoutingSnapshotOwnedUntil(
                 std.testing.allocator,
-                entry.snapshot,
+                entry.indexed.snapshot.value,
                 platform_time.monotonicNs() + std.time.ns_per_s,
                 null,
             );
@@ -82431,7 +82378,7 @@ fn consumerTests() type {
                 error.CatalogRoutingSnapshotTimeout,
                 cloneRoutingSnapshotOwnedUntil(
                     std.testing.allocator,
-                    entry.snapshot,
+                    entry.indexed.snapshot.value,
                     platform_time.monotonicNs(),
                     null,
                 ),
@@ -82483,7 +82430,7 @@ fn consumerTests() type {
             lockAtomic(&source.cache_mutex);
             defer source.cache_mutex.unlock();
             try std.testing.expect(source.cached_routing_snapshot == published);
-            try std.testing.expectEqual(@as(u64, 9), source.cached_routing_snapshot.?.snapshot.catalog_revision);
+            try std.testing.expectEqual(@as(u64, 9), source.cached_routing_snapshot.?.indexed.snapshot.value.catalog_revision);
         }
 
         test "remote routing preserves cancellation while normalizing timeout classes" {
@@ -92770,6 +92717,92 @@ fn implementationTests() type {
                 try std.testing.expect((try peers.clockVoter(601, initial, round)) != initial);
             }
             try std.testing.expectEqual(initial, try peers.clockVoter(601, 0, 3));
+        }
+
+        test "remote routing point reads reuse a generation published while waiting for refresh" {
+            const Fixture = struct {
+                const Wake = enum { publish, cancel, expire };
+                source: *RemoteMetadataSource = undefined,
+                failing: *std.testing.FailingAllocator,
+                next: antfly.metadata_api.CatalogRoutingSnapshot,
+                wake: Wake,
+                ns: u64 = 0,
+                waited: bool = false,
+                canceled: std.atomic.Value(bool) = .init(false),
+                requests: usize = 0,
+
+                fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    return .{ .nanoseconds = self.ns };
+                }
+
+                fn sleep(raw: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    if (self.waited) return error.Canceled;
+                    self.waited = true;
+                    // Deliver the leader's publication at the first blocked
+                    // lock attempt. The follower must not need an allocation.
+                    defer self.source.routing_refresh_mutex.unlock();
+                    self.source.publishRoutingSnapshot(self.next, self.source.snapshot_invalidation_generation, null) catch return error.Canceled;
+                    self.failing.fail_index = self.failing.alloc_index;
+                    switch (self.wake) {
+                        .publish => {},
+                        .cancel => self.canceled.store(true, .release),
+                        .expire => self.ns += std.time.ns_per_s,
+                    }
+                }
+
+                fn execute(raw: *anyopaque, _: std.mem.Allocator, _: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.requests += 1;
+                    return error.TestUnexpectedResult;
+                }
+            };
+            var tables = [_]antfly.metadata.table_manager.TableRecord{.{ .table_id = 7, .name = "docs" }};
+            var ranges = [_]antfly.metadata.table_manager.RangeRecord{.{ .table_id = 7, .group_id = 71, .range_id = 71, .start_key = "" }};
+            var vtable = std.testing.io.vtable.*;
+            vtable.now = Fixture.now;
+            vtable.sleep = Fixture.sleep;
+            for ([_]Fixture.Wake{ .publish, .cancel, .expire }) |wake| {
+                var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+                var fixture: Fixture = .{
+                    .failing = &failing,
+                    .next = .{ .metadata_group_id = 1, .catalog_revision = 9, .tables = &tables, .ranges = &ranges },
+                    .wake = wake,
+                };
+                const io: std.Io = .{ .userdata = &fixture, .vtable = &vtable };
+                var source = try RemoteMetadataSource.initWithRequestExecutors(failing.allocator(), &.{"http://metadata.test"}, &.{.{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } }}, io);
+                defer source.deinit();
+                fixture.source = &source;
+                try source.publishRoutingSnapshot(fixture.next, source.snapshot_invalidation_generation, null);
+                fixture.ns += (metadata_snapshot_cache_ttl_ms + 1) * std.time.ns_per_ms;
+                fixture.next.catalog_revision = 10;
+                var budget = source.catalogSource().budget(fixture.ns + std.time.ns_per_s);
+                budget.cancellation = .fromAtomic(&fixture.canceled);
+                try std.testing.expect(source.routing_refresh_mutex.tryLock());
+                defer if (!fixture.waited) source.routing_refresh_mutex.unlock();
+                const read = RemoteMetadataSource.remoteAcquireRoutingGeneration(&source, budget, false);
+                switch (wake) {
+                    .cancel => try std.testing.expectError(error.Canceled, read),
+                    .expire => try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, read),
+                    .publish => {
+                        const generation = try read;
+                        defer generation.release();
+                        try std.testing.expect(generation == source.cached_routing_snapshot.?);
+                        // Wire callers still get their own deep copy.
+                        try std.testing.expectError(error.OutOfMemory, source.remoteRoutingSnapshotWithBudget(budget, false));
+                        failing.fail_index = std.math.maxInt(usize);
+                        var copy = try source.remoteRoutingSnapshotWithBudget(budget, false);
+                        defer RemoteMetadataSource.remoteFreeRoutingSnapshot(&source, &copy);
+                        try std.testing.expect(copy.tables.ptr != generation.indexed.snapshot.value.tables.ptr);
+                        source.invalidateCache();
+                        try std.testing.expect(try source.cachedRoutingGenerationFresh(budget) == null);
+                        try std.testing.expectEqual(@as(u64, 10), generation.indexed.snapshot.value.catalog_revision);
+                    },
+                }
+                try std.testing.expect(fixture.waited);
+                try std.testing.expectEqual(@as(usize, 0), fixture.requests);
+            }
         }
 
         test "remote routing point reads retain restore identity and share a virtual deadline clock" {
