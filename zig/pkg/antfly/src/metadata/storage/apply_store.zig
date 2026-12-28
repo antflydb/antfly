@@ -21741,7 +21741,10 @@ fn verifyRestorePublicationForTest(transaction_bound: bool, marked: bool) !void 
         defer alloc.free(retry_key);
         break :bind try restore_staging.idForAttempt(try attempts.jobIdForIdempotency(alloc, "sql-catalog:fixture", retry_key), 1);
     } else @splat(7);
-    targets[1].table.requires_statement_timeline = marked;
+    if (marked) for (&targets) |*target| {
+        target.table.requires_statement_timeline = true;
+        target.table.schema_json = @import("../../api/tables.zig").default_schema_json;
+    };
     const plan: restore_staging.Plan = .{
         .id = id,
         .cohort_digest = @splat(9),
@@ -21800,6 +21803,14 @@ fn verifyRestorePublicationForTest(transaction_bound: bool, marked: bool) !void 
     var identity_buf: [192]u8 = undefined;
     const identity_key = try metadataIncarnationKeyForGroup(&identity_buf, group_id);
     if (marked) {
+        store.active_resolver_apply_position = .{ .term = 1, .index = 2 };
+        // A valid reservation for one destination cannot cover a stripped
+        // marker on another. No partial job, name, or decoder floor may escape.
+        targets[1].table.requires_statement_timeline = false;
+        try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .reserve, .plan = plan });
+        try std.testing.expectError(error.NotFound, txn.get(try restore_staging.jobKey(&rejected_job_buf, group_id, plan.id)));
+        for (targets) |target| try std.testing.expectError(error.NotFound, txn.get(try restore_staging.nameKey(&rejected_name_buf, group_id, target.table.name)));
+        targets[1].table.requires_statement_timeline = true;
         var unbound = plan;
         unbound.expected_incarnation = null;
         try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .reserve, .plan = unbound });
@@ -21809,6 +21820,7 @@ fn verifyRestorePublicationForTest(transaction_bound: bool, marked: bool) !void 
     try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .reserve, .plan = plan });
     try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .reserve, .plan = plan });
     var key_buf: [catalog_name_key_buffer_bytes]u8 = undefined;
+    store.active_resolver_apply_position = .{};
     const reserved = try decodeMetadataIncarnationRecord(try txn.get(identity_key));
     try std.testing.expectEqual(if (marked) StatementFormat.timeline else StatementFormat.none, reserved.statement_format);
     try std.testing.expectError(error.NotFound, txn.get(try statementInitializationKey(&key_buf, group_id, targets[1].table.table_id)));
@@ -58818,6 +58830,16 @@ pub const ApplyStore = struct {
             if (current != null) return; // Immutable identity; callers verify plan digest after apply.
             if (try stagingGet(txn, progress_key) != null) return; // Canceled before admission.
             const plan = command.plan.?;
+            // Both consensus engines project their entries here. Check the
+            // complete roster before reserving any destination, including
+            // restore jobs submitted together with their staging plans.
+            // Standalone uses this writer directly, without a log position.
+            if (self.active_resolver_apply_position.index != 0) {
+                plan.requireDistributedTimelines(self.alloc) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    return;
+                };
+            }
             const requires_timeline = markedRestoreTargets(plan.targets);
             if (requires_timeline and plan.expected_incarnation == null) return;
             if (!try metadataIncarnationMatchesTxn(txn, group_id, plan.expected_incarnation)) return;

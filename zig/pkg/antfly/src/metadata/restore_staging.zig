@@ -752,7 +752,9 @@ pub const Plan = struct {
     /// Standalone restore uses the same wire format with local ownership.
     pub fn requireDistributedTimelines(self: *const Plan, alloc: std.mem.Allocator) !void {
         for (self.targets) |*target| {
-            if (target.rewrite != null or target.population != null or target.frozen_population != null or
+            // A relational rewrite can also replace a document dependency.
+            // Its preserved schema determines the new table's policy.
+            if (target.population != null or target.frozen_population != null or
                 target.native_reset != null or target.empty_generation or target.materialized_view != null) continue;
             var schema = try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(alloc, target.table.schema_json);
             defer schema.deinit(alloc);

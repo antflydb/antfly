@@ -676,7 +676,7 @@ fn runRewriteWithFailure(comptime Driver: type, invalid_tail: bool, non_raft: bo
         fixture.cache_paths[i] = try std.fmt.allocPrint(a, "{s}/decoder-{d}", .{ root, i });
     }
     try svc.runRound();
-    var plan = try @import("relational_rewrite_admission.zig").build(a, plan_id, &records, &ranges, "parent", proposed, &fixture);
+    var plan = try @import("relational_rewrite_admission.zig").build(a, plan_id, &records, &ranges, "parent", proposed, &fixture, server.cfg.deployment_mode);
     if (empty_generation) {
         const targets = try a.dupe(stages.Target, plan.targets);
         for (targets) |*target| {

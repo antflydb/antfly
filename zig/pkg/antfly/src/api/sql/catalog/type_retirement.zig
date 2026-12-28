@@ -99,7 +99,7 @@ pub fn execute(root: *execution.Adapter, allocators: local.sql_catalog.DdlAlloca
         const id = try stages.idForAttempt(job_id, 1);
         var observer: admission.SourceObserver = .{ .server = server, .context = root.context };
         defer observer.deinit();
-        var plan = try admission.buildReplacements(a, id, cohort, topology.ranges, replacements.items, &observer, null);
+        var plan = try admission.buildReplacements(a, id, cohort, topology.ranges, replacements.items, &observer, null, server.cfg.deployment_mode);
         plan.type_retirement = .{ .request = request, .before = before };
         try admission.bindSequenceHandoffs(server, a, root.context, &plan);
         observation.retirement = .{ .group = (try server.source.status()).metadata_group_id, .id = id, .intent_digest = plan.cohort_digest, .incarnation = request.incarnation, .identity = .{ .id = before.identity.id, .generation = before.identity.generation } };
