@@ -5791,13 +5791,23 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
     try std.testing.expectEqualStrings("b", metadata.operations[1].delete);
     try std.testing.expectEqual(31, metadata.operations[2].flush_split_delta);
     try std.testing.expect(!metadata.invalidate_projection);
+    const SingleOwner = struct {
+        fn prepared(instant: u128) ordered.ParticipantProbe {
+            var vote = ordered.ParticipantProbe{ .phase = .prepared, .count = 1, .timestamp = 1 };
+            vote.groups[0] = 91;
+            std.mem.writeInt(u128, &vote.logical, instant, .big);
+            return vote;
+        }
+
+        pub fn read(_: @This(), _: u64, _: [16]u8) !ordered.ParticipantProbe {
+            return error.UnexpectedParticipantRead;
+        }
+    };
     {
-        const participants = @import("antfly_local_sources").api_local_transaction_contract;
-        const member = try participants.participantIdForGroup(alloc, target.table, 91);
-        defer alloc.free(member);
         const id: [16]u8 = @splat(7);
         for ([_]bool{ false, true }) |committed| {
-            const decision = try ordered.encodeCoordinatorDecision(alloc, target, id, &.{91}, 100, if (committed) &.{.{ .id = id, .participant = member, .at = @fromBackingInt(16) }} else null);
+            const plan = try ordered.DecisionPlan.collect(id, committed, 100, SingleOwner.prepared(16), SingleOwner{});
+            const decision = try plan.encode(alloc, target);
             defer alloc.free(decision);
             var batch = entries;
             batch[0].data = decision;
@@ -5972,8 +5982,6 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         const full = AppliedDataRange{ .start = "", .end = "" };
         try std.testing.expect(try reopened.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, before, binding.root, full, native, 1, 1));
         const id: [16]u8 = @splat(7);
-        const member = try local.api_local_transaction_contract.participantIdForGroup(alloc, target.table, 91);
-        defer alloc.free(member);
         const instant: u128 = 1 << 91;
         const prepare = try ordered.encodeParticipant(alloc, target, .{ .id = id, .groups = &.{91}, .operation = .{ .prepare = .{
             .physical = 1,
@@ -5983,7 +5991,8 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
             .deletes = &.{"a"},
         } } });
         defer alloc.free(prepare);
-        const decision = try ordered.encodeCoordinatorDecision(alloc, target, id, &.{91}, 100, &.{.{ .id = id, .participant = member, .at = @fromBackingInt(instant) }});
+        const plan = try ordered.DecisionPlan.collect(id, true, 100, SingleOwner.prepared(instant), SingleOwner{});
+        const decision = try plan.encode(alloc, target);
         defer alloc.free(decision);
         const suffix = try replication_apply.encodeCommittedEntries(alloc, &.{
             .{ .term = 2, .index = 33, .entry_type = .normal, .data = prepare },

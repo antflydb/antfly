@@ -469,36 +469,10 @@ pub fn encodeParticipant(a: std.mem.Allocator, target: Target, command: Particip
     return encodeCommand(a, target, command);
 }
 
-const transactions = local.storage_transactions;
 const Time = @FieldType(visibility.Progress, "closed");
 
 fn encodeTime(value: Time) [16]u8 {
     return @bitCast(std.mem.nativeToBig(u128, @backingInt(value)));
-}
-
-/// Called with the coordinator's authenticated, ordered participant replies.
-/// A null vote set means a fenced abort. An empty commit cannot be an abort.
-pub fn encodeCoordinatorDecision(a: std.mem.Allocator, target: Target, id: [16]u8, groups: []const u64, timestamp: u64, replies: ?[]const transactions.TimelineVote) ![]u8 {
-    if (groups.len == 0 or groups.len > 64 or groups[0] != target.fence.route.group_id) return error.InvalidTimelineOwner;
-    var times: [64][16]u8 = undefined;
-    var logical: ?[16]u8 = null;
-    if (replies) |votes| {
-        if (votes.len != groups.len) return error.IncompletePrepare;
-        var instants: [64]Time = undefined;
-        for (votes, groups, 0..) |vote, group, i| {
-            const participant = try local.api_local_transaction_contract.participantIdForGroup(a, target.table, group);
-            defer a.free(participant);
-            if (!std.meta.eql(id, vote.id) or !std.mem.eql(u8, participant, vote.participant)) return error.InvalidTimelineVote;
-            instants[i] = vote.at;
-            times[i] = encodeTime(vote.at);
-        }
-        logical = encodeTime(try local.storage_statement_read_fence.timeline.decision(groups.len, instants[0..groups.len]));
-    }
-    return encodeCommand(a, target, .{ .id = id, .groups = groups, .operation = .{ .decision = .{
-        .timestamp = timestamp,
-        .commit = logical,
-        .votes = if (replies != null) times[0..groups.len] else &.{},
-    } } });
 }
 
 fn resolveRoster(a: std.mem.Allocator, table: []const u8, roster: []const []const u8, groups: *[64]u64) !void {
@@ -511,93 +485,6 @@ fn resolveRoster(a: std.mem.Allocator, table: []const u8, roster: []const []cons
         groups[i] = ref.group_id;
     }
 }
-
-/// Do not accept a caller-supplied status, logical time, or roster on
-/// participant recovery. All three come from the same durable decision.
-pub fn encodeDelivery(a: std.mem.Allocator, target: Target, authority: transactions.RecoveryOwner, recovered: transactions.CoordinatorDecision) ![]u8 {
-    const timeline = target.fence.statement_timeline orelse return error.MissingTimelineBaseline;
-    const destination = try local.api_local_transaction_contract.participantIdForGroup(a, target.table, target.fence.route.group_id);
-    defer a.free(destination);
-    _ = try recovered.recipientOrdinal(authority, destination, timeline.lineage);
-    var groups: [64]u64 = undefined;
-    try resolveRoster(a, target.table, recovered.participants, &groups);
-    return encodeCommand(a, target, .{ .id = recovered.id, .groups = groups[0..recovered.participants.len], .operation = .{ .decision = .{
-        .timestamp = recovered.resolutionTimestamp(),
-        .commit = if (recovered.logical) |value| encodeTime(value) else null,
-        .votes = &.{},
-    } } });
-}
-
-/// Ephemeral reduction of authenticated applied replies. A replacement
-/// coordinator can reconstruct every reply from a durable terminal record.
-/// No reply is inferred from successful proposal or transport acceptance.
-pub const Completion = struct {
-    decision: transactions.CoordinatorDecision,
-    delivered: u64 = 0,
-    retired: u64 = 0,
-
-    /// Only a fenced applied reply may retire a participant. Recovery must
-    /// re-read each follower after sealing, even for an aborted transaction.
-    pub fn observeFollower(self: *Completion, a: std.mem.Allocator, table: []const u8, group: u64, reader: anytype) !void {
-        const evidence = self.decision;
-        var groups: [64]u64 = undefined;
-        try resolveRoster(a, table, evidence.participants, &groups);
-        const roster = groups[0..evidence.participants.len];
-        const ordinal = std.mem.indexOfScalar(u64, roster, group) orelse return error.InvalidTimelineOwner;
-        if (ordinal == 0) return error.InvalidTimelineOwner;
-        const state = try reader.read(group, evidence.id);
-        try state.validate(group);
-        if (state.phase == .absent) return error.IncompleteDelivery;
-        if (state.count != roster.len or state.ordinal != ordinal or !std.mem.eql(u64, roster, state.groups[0..state.count]) or
-            state.timestamp != evidence.resolutionTimestamp()) return error.InvalidTimelineDecision;
-        if (evidence.logical) |commit| {
-            if (state.phase != .committed or !std.meta.eql(state.logical, encodeTime(commit))) return error.InvalidTimelineDecision;
-        } else if (state.phase != .aborted) return error.InvalidTimelineDecision;
-        const bit = @as(u64, 1) << @intCast(ordinal);
-        self.delivered |= bit;
-        if (state.retired != 0 and evidence.certified) self.retired |= bit;
-    }
-
-    pub fn observe(self: *Completion, a: std.mem.Allocator, target: Target, db: anytype) !void {
-        try target.validate();
-        const evidence = self.decision;
-        const lineage = (target.fence.statement_timeline orelse return error.MissingTimelineBaseline).lineage;
-        const probe = try visibility.TimelineProbe.require(db, lineage);
-        const ns = target.fence.route.identity_namespace;
-        if (!probe.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }) or
-            !std.meta.eql(lineage, evidence.owner.lineage)) return error.InvalidTimelineOwner;
-        const member = try local.api_local_transaction_contract.participantIdForGroup(a, target.table, target.fence.route.group_id);
-        defer a.free(member);
-        if (evidence.participants.len == 0 or evidence.participants.len > 64) return error.InvalidTimelineDecision;
-        const ordinal: u32 = if (std.mem.eql(u8, member, evidence.participants[0])) blk: {
-            if (!std.meta.eql(evidence.owner, probe.progress.owner)) return error.InvalidTimelineOwner;
-            break :blk 0;
-        } else try evidence.recipientOrdinal(evidence.owner, member, lineage);
-        try transactions.verifyDecisionReplay(db.core.store, evidence.id, evidence.resolutionTimestamp(), .{
-            .entry = .{ .owner = probe.progress.owner, .term = probe.progress.position.term, .index = probe.progress.position.index, .predecessor = 0 },
-            .route = .{ .ordinal = ordinal, .roster = evidence.participants },
-            .commit = evidence.logical,
-        });
-        self.delivered |= @as(u64, 1) << @intCast(ordinal);
-    }
-
-    pub fn encodeComplete(self: Completion, a: std.mem.Allocator, target: Target) ![]u8 {
-        const evidence = self.decision;
-        if (evidence.participants.len == 0 or evidence.participants.len > 64 or
-            (!evidence.certified and @popCount(self.delivered) != evidence.participants.len)) return error.IncompleteDelivery;
-        const timeline = target.fence.statement_timeline orelse return error.MissingTimelineBaseline;
-        if (!std.meta.eql(timeline.lineage, evidence.owner.lineage)) return error.InvalidTimelineOwner;
-        var groups: [64]u64 = undefined;
-        try resolveRoster(a, target.table, evidence.participants, &groups);
-        if (evidence.certified and target.fence.route.group_id == groups[0] and
-            @popCount(self.retired) != evidence.participants.len - 1) return error.IncompleteDelivery;
-        return encodeCommand(a, target, .{ .id = evidence.id, .groups = groups[0..evidence.participants.len], .operation = .{ .complete = .{
-            .seal = !evidence.certified,
-            .timestamp = evidence.resolutionTimestamp(),
-            .commit = if (evidence.logical) |value| encodeTime(value) else null,
-        } } });
-    }
-};
 
 /// Recovery supplies the earlier of the service's ordinary and retained
 /// retry cutoffs. The reader uses authenticated, timeline-fenced group

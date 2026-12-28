@@ -4822,7 +4822,14 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
             .fence = &fence,
             .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
         };
-        const abort_entry = try ordered.encodeCoordinatorDecision(a, target, @splat(81), &.{ 21, 34 }, 100, null);
+        // A coordinator can abort its recovered reservation without a peer.
+        const NoPeers = struct {
+            pub fn read(_: @This(), _: u64, _: [16]u8) !ordered.ParticipantProbe {
+                return error.UnexpectedParticipantRead;
+            }
+        };
+        const abort_plan = try ordered.DecisionPlan.collect(@splat(81), false, 100, recovered_vote, NoPeers{});
+        const abort_entry = try abort_plan.encode(a, target);
         defer a.free(abort_entry);
         var decoded = try ordered.decode(a, target, abort_entry);
         defer decoded.deinit(a);
