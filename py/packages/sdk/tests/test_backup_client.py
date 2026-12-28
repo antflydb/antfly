@@ -1,6 +1,7 @@
 import hashlib
 import json
 from contextlib import contextmanager
+from typing import TypedDict
 
 import httpx
 import pytest
@@ -20,8 +21,19 @@ from antfly import (
     RestoreRequest,
 )
 
-ARCHIVE = {"backup_id": "nightly", "location": "gs://bucket/nightly", "connection": "archive"}
-NATIVE_REQUEST = {**ARCHIVE, "destination_primary_key_policy_id": "b" * 32}
+
+class Archive(TypedDict):
+    backup_id: str
+    location: str
+    connection: str
+
+
+class NativeRequest(Archive):
+    destination_primary_key_policy_id: str
+
+
+ARCHIVE: Archive = {"backup_id": "nightly", "location": "gs://bucket/nightly", "connection": "archive"}
+NATIVE_REQUEST: NativeRequest = {**ARCHIVE, "destination_primary_key_policy_id": "b" * 32}
 RESTORE_JOB = {
     "job_id": "29",
     "backup_id": ARCHIVE["backup_id"],
@@ -275,12 +287,16 @@ def test_backup_and_restore_do_not_follow_redirects(status, limit, operation):
             assert len(calls) == 1
 
 
-def test_invalid_policy_does_not_fall_back_to_ordinary_restore():
+@pytest.mark.parametrize("policy", [None, "0" * 32, "bad", "A" * 32])
+def test_invalid_policy_does_not_fall_back_to_ordinary_restore(policy):
     with responding(202, {}) as (client, calls):
-        for policy in (None, "0" * 32, "bad", "A" * 32):
-            with pytest.raises(ValueError, match="policy"):
-                client.restore_table("docs", RestoreRequest(**ARCHIVE, destination_primary_key_policy_id=policy))
+        with pytest.raises(ValueError, match="policy"):
+            client.restore_table("docs", RestoreRequest(**ARCHIVE, destination_primary_key_policy_id=policy))
         assert not calls
+
+
+def test_restore_without_policy_rejects_empty_response():
+    with responding(202, {}) as (client, calls):
         with pytest.raises(AntflyResponseError):
             client.restore_table("docs", RestoreRequest(**ARCHIVE))
         assert len(calls) == 1

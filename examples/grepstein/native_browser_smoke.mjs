@@ -21,7 +21,7 @@ import {join} from 'node:path';
 import {writeFile} from 'node:fs/promises';
 const require = createRequire(import.meta.url);
 const {chromium} = require(process.env.ANTFLY_GREPSTEIN_PLAYWRIGHT_MODULE || 'playwright');
-const [url, profile, artifacts] = process.argv.slice(2);
+const [url, profile, artifacts, expected = '2'] = process.argv.slice(2);
 assert.ok(['pdf', 'transcription', 'images'].includes(profile));
 const query = profile === 'images' ? 'A red vehicle' : 'Native GCS extraction';
 const browser = await chromium.launch({headless:true, executablePath:process.env.ANTFLY_GREPSTEIN_BROWSER_EXECUTABLE || undefined});
@@ -37,7 +37,7 @@ try {
  await writeFile(join(artifacts, 'search.json'), await (await firstSearch).text());
  await page.waitForFunction(() => document.querySelector('#status').textContent.includes('results.'));
  const cards = page.locator('#results article');
- assert.ok(await cards.count() >= 2, 'search must include both native records');
+ assert.equal(await cards.count(), Number(expected), 'search must include every native record');
  assert.ok((await cards.first().textContent()).includes(query));
  const link = cards.first().getByRole('link', {name:/Open original/});
  const href = await link.getAttribute('href');
@@ -91,7 +91,8 @@ try {
   assert.ok(await page.locator('#syntax').isVisible());
   await box.fill('("Native GCS" OR Manhattan) AND extrac*');
   await submit.click();
-  await page.waitForFunction(()=>document.querySelector('#status').textContent.startsWith('2 results.'));
+  await page.waitForFunction(()=>document.querySelector('#status').textContent.includes('results.'));
+  assert.equal(await cards.count(), Number(expected), 'Boolean search must include every native record');
   await box.fill('flight OR');
   await submit.click();
   await page.waitForFunction(()=>document.querySelector('#status').textContent.includes('Add a word or phrase after OR.'));

@@ -70,7 +70,21 @@ pub const Queue = struct {
             if (self.refs.fetchSub(1, .acq_rel) == 1) self.alloc.destroy(self);
         }
     };
-    const Slot = struct { work: ?WorkToken = null, attempt: ?*Attempt = null, occupied: bool = false, group_id: u64 = 0, digest: [32]u8 = @splat(0), class: Class = .producer, namespace: Namespace = @splat(0), baseline: bool = false, reserved: bool = false, document_control: bool = false };
+    const Slot = struct {
+        work: ?WorkToken = null,
+        attempt: ?*Attempt = null,
+        occupied: bool = false,
+        group_id: u64 = 0,
+        digest: [32]u8 = @splat(0),
+        class: Class = .producer,
+        namespace: Namespace = @splat(0),
+        baseline: bool = false,
+        reserved: bool = false,
+        document_control: bool = false,
+        generation: ?[32]u8 = null,
+        starting: bool = false,
+        successor: ?*anyopaque = null,
+    };
     mutex: std.Io.Mutex = .init,
     slots: [capacity]Slot = @splat(.{}),
     bytes: usize = 0,
@@ -106,6 +120,7 @@ pub const Queue = struct {
         const codec = @import("antfly_local_sources").storage_db_artifact_publication_transport_codec;
         const baseline = class == .control and codec.baselineAdmissionHint(command);
         const document_control = reserved and codec.documentControlAdmissionHint(command);
+        const generation = if (class == .producer) codec.generationAdmissionHint(command) else null;
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update(&namespace);
         hash.update(command);
@@ -127,6 +142,11 @@ pub const Queue = struct {
                         return null;
                     }
                     if (baseline and entry.baseline and std.mem.eql(u8, &entry.namespace, &namespace)) return null;
+                    // A duplicate can observe a reservation while the first
+                    // caller is still copying its page. Never let a subsequent
+                    // page overtake a task that cannot yet own a successor.
+                    if (entry.starting and std.meta.eql(generation, entry.generation) and std.mem.eql(u8, &entry.namespace, &namespace))
+                        return error.ResourceLimitExceeded;
                 }
                 if (!entry.occupied) {
                     if (free == null) free = i;
@@ -158,7 +178,19 @@ pub const Queue = struct {
             }
             // Large control identities borrow shared capacity; the reservation
             // remains available to ordinary small control messages.
-            self.slots[index] = .{ .occupied = true, .group_id = group_id, .work = work, .digest = digest, .class = class, .namespace = namespace, .baseline = baseline, .reserved = reserved, .document_control = document_control };
+            self.slots[index] = .{
+                .occupied = true,
+                .group_id = group_id,
+                .work = work,
+                .digest = digest,
+                .class = class,
+                .namespace = namespace,
+                .baseline = baseline,
+                .reserved = reserved,
+                .document_control = document_control,
+                .generation = generation,
+                .starting = generation != null,
+            };
             if (out != null) observed = self.observe(alloc, index) catch |err| {
                 self.slots[index] = .{};
                 return err;
@@ -168,7 +200,7 @@ pub const Queue = struct {
             self.jobs += 1;
             break :blk index;
         };
-        errdefer self.releaseSlot(io, slot, command.len, .{ .state = .abandoned });
+        errdefer if (self.releaseSlot(io, slot, command.len, .{ .state = .abandoned }) != null) unreachable;
         const job = try alloc.create(Job);
         errdefer alloc.destroy(job);
         job.* = .{ .alloc = alloc, .group_id = group_id, .namespace = namespace, .command = try alloc.dupe(u8, command), .slot = slot };
@@ -187,7 +219,31 @@ pub const Queue = struct {
         return entry.attempt.?.receipt();
     }
 
-    fn releaseSlot(self: *Queue, io: std.Io, slot: usize, bytes: usize, outcome: Receipt.Observation) void {
+    /// Link a fully owned task to the tail of its generation, if any.
+    /// Slots bound the chain as well as its bytes. No execution worker
+    /// waits for another and unrelated generations can run in parallel.
+    /// The slot, not the running task, survives upload handoff.
+    pub fn followGeneration(self: *Queue, io: std.Io, job: *Job, task: *anyopaque) bool {
+        // Only the reservation owner can release this slot before linkage.
+        const generation = self.slots[job.slot].generation orelse return false;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const slot = &self.slots[job.slot];
+        std.debug.assert(slot.occupied and slot.starting);
+        slot.starting = false;
+        for (&self.slots) |*other| {
+            if (other == slot or other.successor != null or other.group_id != slot.group_id) continue;
+            const candidate = other.generation orelse continue;
+            if (!std.mem.eql(u8, &candidate, &generation) or !std.meta.eql(other.work, slot.work) or
+                !std.mem.eql(u8, &other.namespace, &slot.namespace)) continue;
+            std.debug.assert(!other.starting);
+            other.successor = task;
+            return true;
+        }
+        return false;
+    }
+
+    fn releaseSlot(self: *Queue, io: std.Io, slot: usize, bytes: usize, outcome: Receipt.Observation) ?*anyopaque {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         std.debug.assert(self.slots[slot].occupied);
@@ -198,21 +254,29 @@ pub const Queue = struct {
             attempt.state.store(@backingInt(outcome.state), .release);
             Attempt.releaseReceipt(attempt);
         }
+        const next = self.slots[slot].successor;
         self.slots[slot] = .{};
         self.bytes -= bytes;
         self.jobs -= 1;
+        return next;
     }
     pub fn release(self: *Queue, io: std.Io, job: *Job) void {
         self.finish(io, job, .{ .state = .abandoned });
     }
 
     pub fn finish(self: *Queue, io: std.Io, job: *Job, outcome: Receipt.Observation) void {
+        if (self.finishAndTakeNext(io, job, outcome) != null) unreachable;
+    }
+
+    /// Publish the exact attempt outcome before handing off its successor.
+    /// The caller also drains successors on cancellation or submission failure.
+    pub fn finishAndTakeNext(self: *Queue, io: std.Io, job: *Job, outcome: Receipt.Observation) ?*anyopaque {
         const slot = job.slot;
         const len = job.command.len;
         const alloc = job.alloc;
         alloc.free(job.command);
         alloc.destroy(job);
-        self.releaseSlot(io, slot, len, outcome);
+        return self.releaseSlot(io, slot, len, outcome);
     }
     pub fn deinit(self: *Queue) void {
         std.debug.assert(self.jobs == 0 and self.bytes == 0 and self.producer_bytes == 0);

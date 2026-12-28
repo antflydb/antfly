@@ -56,6 +56,11 @@ pub const CollectDocumentWritesProfile = struct {
 };
 
 pub const CollectTextDocumentWritesOptions = struct {
+    publication_context: ?index_manager_mod.TextPublicationContext = null,
+    /// Only positioned, key-only replay can split without renumbering.
+    /// Stop after crossing this many retained unit bytes (one large unit
+    /// always makes progress). Ordinary rows keep their original batching.
+    unit_page_bytes: ?usize = null,
     prefer_inline_when_store_tip_matches_sequence: ?u64 = null,
     relational_base_rows: bool = false,
 };
@@ -69,6 +74,7 @@ pub const CollectDocumentWritesOptions = struct {
 
 pub const CollectedTextDocumentWrites = struct {
     alloc: Allocator,
+    consumed: usize = 0,
     docs: std.ArrayListUnmanaged(mapper.MapperDoc) = .empty,
     owned_values: std.ArrayListUnmanaged([]u8) = .empty,
     // Exact-size batch ownership for ordinary store-backed JSON. Slices in
@@ -121,6 +127,7 @@ pub fn collectDocumentWritesProfiled(
         doc_key: []const u8,
         store_key: []const u8,
         inline_value: ?[]const u8,
+        retired: bool = false,
     };
 
     var lookup_keys = lookup_key_scratch.Scratch.init(alloc, documents.len);
@@ -148,8 +155,6 @@ pub fn collectDocumentWritesProfiled(
         writes.deinit(alloc);
     }
 
-    var txn = try store.beginProbeTxn();
-    defer txn.abort();
     var missing_required: usize = 0;
     const trust_inline = opts.prefer_available_inline_values or
         if (opts.prefer_inline_when_store_tip_matches_sequence) |sequence|
@@ -215,10 +220,18 @@ pub fn collectDocumentWritesProfiled(
         read_keys[i] = item.store_key;
     }
     const read_start_ns = if (profile != null) monotonicTimeNs() else 0;
+    var txn = if (@import("artifact_extraction_generation.zig").containsUnit(read_keys))
+        try store.beginReadTxnWithBlockCacheAdmission(.transient)
+    else
+        try store.beginProbeTxn();
+    defer txn.abort();
     try txn.getManySorted(read_keys, read_values);
     var members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc);
     defer members.deinit();
-    for (read_keys, read_values) |key, *value| value.* = try members.override(&txn, key, value.*);
+    for (read_keys, read_values, pending.items) |key, *value, *item| {
+        value.* = try members.override(&txn, key, value.*);
+        if (value.* == null) item.retired = members.unitRetired(key);
+    }
     if (profile) |p| p.read_ns = monotonicTimeNs() - read_start_ns;
 
     const available_values = availableDocumentValueCount(pending.items, read_values, has_pending_inline);
@@ -226,6 +239,7 @@ pub fn collectDocumentWritesProfiled(
 
     const materialize_start_ns = if (profile != null) monotonicTimeNs() else 0;
     for (pending.items, 0..) |item, i| {
+        if (item.retired) continue;
         if (read_values[i] == null and try replayDocumentIsDurablyDeleted(alloc, &txn, item.doc_key)) continue;
         const value = if (read_values[i]) |store_value| blk: {
             if (profile) |p| p.store_hits += 1;
@@ -304,7 +318,12 @@ pub fn collectTextDocumentWritesForIndex(
     }
 
     var has_pending_inline = false;
-    var result = CollectedTextDocumentWrites{ .alloc = alloc };
+    var txn: docstore_mod.DocStore.Txn = undefined;
+    var opened = false;
+    defer if (opened) txn.abort();
+    var units: UnitCursor = .{};
+    defer units.close();
+    var result = CollectedTextDocumentWrites{ .alloc = alloc, .consumed = documents.len };
     errdefer result.deinit();
     var schema_views = index_manager_mod.IndexManager.SchemaViewSet.init(index_manager);
     defer schema_views.deinit();
@@ -316,10 +335,11 @@ pub fn collectTextDocumentWritesForIndex(
     const active_schema_version = index_manager.activeSchemaVersion();
     const active_write_plan_generation = index_manager.writePlanGeneration();
 
-    for (documents) |doc| {
+    for (documents, 0..) |doc, offset| {
         if (doc.action != .upsert) continue;
         if (!replayDocumentKeyInRange(byte_range, doc.key)) continue;
         if (!documentTargetsTextIndex(doc, index_name, chunk_backed)) continue;
+        const unit = internal_keys.isDocumentUnitArtifactRecordKey(doc.key);
         if (trust_inline and doc.cleaned_value != null) {
             const projected = try textualAssetFullTextProjectionAlloc(
                 alloc,
@@ -350,6 +370,21 @@ pub fn collectTextDocumentWritesForIndex(
             });
             continue;
         }
+        if (unit) {
+            // Head, name index and payload must come from one snapshot.
+            // Consume in journal order, before sorting other keys for I/O.
+            if (!opened) {
+                txn = try store.beginReadTxnWithBlockCacheAdmission(.transient);
+                opened = true;
+            }
+            if (try units.collect(alloc, &txn, index_manager, index_name, opts, doc.key, &result)) {
+                if (opts.unit_page_bytes) |limit| if (units.bytes >= limit or units.count >= 1024) {
+                    result.consumed = offset + 1;
+                    break;
+                };
+                continue;
+            }
+        }
         try pending.append(descriptor_alloc, .{
             .doc_key = doc.key,
             .store_key = try lookup_keys.key(doc.key, opts.relational_base_rows),
@@ -359,9 +394,12 @@ pub fn collectTextDocumentWritesForIndex(
     }
 
     if (pending.items.len == 0) return result;
-
-    var txn = try store.beginProbeTxn();
-    defer txn.abort();
+    units.close();
+    const has_units = opened;
+    if (!opened) {
+        txn = try store.beginProbeTxn();
+        opened = true;
+    }
     const SortContext = struct {};
     std.mem.sort(PendingTextWrite, pending.items, SortContext{}, struct {
         fn lessThan(_: SortContext, lhs: PendingTextWrite, rhs: PendingTextWrite) bool {
@@ -380,7 +418,9 @@ pub fn collectTextDocumentWritesForIndex(
     try txn.getManySorted(read_keys, read_values);
     var members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc);
     defer members.deinit();
-    for (read_keys, read_values) |key, *value| value.* = try members.override(&txn, key, value.*);
+    for (read_keys, read_values) |key, *value| {
+        if (!has_units or !internal_keys.isDocumentUnitArtifactRecordKey(key)) value.* = try members.override(&txn, key, value.*);
+    }
 
     const available_values = availableDocumentValueCount(pending.items, read_values, has_pending_inline);
     try result.docs.ensureTotalCapacityPrecise(alloc, try std.math.add(usize, result.docs.items.len, available_values));
@@ -478,6 +518,47 @@ pub fn collectTextDocumentWritesForIndex(
     return result;
 }
 
+/// A journal lane spans multiple producers. Resolve each consecutive
+/// directory once and skip non-consumers without loading their pages.
+const UnitCursor = struct {
+    units: @import("artifact_extraction_generation.zig").PublishedUnits = .{},
+    bytes: usize = 0,
+    count: usize = 0,
+
+    fn close(self: *@This()) void {
+        self.units.deinit();
+    }
+
+    fn collect(self: *@This(), alloc: Allocator, txn: *docstore_mod.DocStore.Txn, manager: *index_manager_mod.IndexManager, index_name: []const u8, opts: CollectTextDocumentWritesOptions, key: []const u8, result: *CollectedTextDocumentWrites) !bool {
+        if (!self.units.matches(key)) {
+            const consume = if (opts.publication_context) |snapshot|
+                try manager.textReplayConsumesUnit(index_name, snapshot.instance_id, key)
+            else
+                true;
+            try self.units.select(alloc, txn, key, consume);
+        }
+        const reader = if (self.units.reader) |*r| r else return true;
+        // Preserve sorted multi-get and inline fallback for ordinary
+        // physical batches. Positioned replay bounds all unit bodies.
+        if (self.units.unlisted(key)) return true;
+        if (!self.units.authoritative() and opts.unit_page_bytes == null) return false;
+        const page = try reader.nextPage();
+        const encoded = key[self.units.prefix.len .. key.len - 2];
+        const id = (try internal_keys.decodeBodyView(encoded)) orelse try internal_keys.decodeBodyAlloc(page.alloc, encoded);
+        const raw = (try page.get(key, id)) orelse {
+            if (!try self.units.retiredOnMiss(page, key)) result.missing_required += 1;
+            return true;
+        };
+        try result.owned_values.ensureUnusedCapacity(alloc, 1);
+        const value = try alloc.dupe(u8, raw);
+        result.owned_values.appendAssumeCapacity(value);
+        try result.docs.append(alloc, .{ .key = key, .value = value, .source_bytes = value.len });
+        self.bytes +|= raw.len;
+        self.count += 1;
+        return true;
+    }
+};
+
 pub fn replayDocumentKeyInRange(byte_range: types.ByteRange, key: []const u8) bool {
     return internal_keys.isInternalUserKey(key) or byte_range.contains(key);
 }
@@ -492,6 +573,11 @@ pub fn replayDocumentIsDurablyDeleted(alloc: Allocator, txn: anytype, doc_key: [
         if (try doc_identity.lookupStateTxn(txn, ordinal)) |state| {
             if (!state.isLive()) return true;
         }
+    }
+    if (internal_keys.isDocumentUnitArtifactRecordKey(doc_key)) {
+        var input = try @import("artifact_extraction_generation.zig").captureInput(alloc, txn, doc_key);
+        defer input.deinit();
+        return input.head_value != null and input.value == null;
     }
     // A newer immutable chunk head certifies absence beyond its cardinality.
     // Missing rows INSIDE the head still fail as corruption; an absent head
@@ -510,6 +596,16 @@ pub fn textualAssetFullTextProjectionAlloc(
     key: []const u8,
     raw: []const u8,
 ) !?[]u8 {
+    return projectTextAssetAlloc(alloc, index_manager, key, raw, .acquire);
+}
+
+pub fn projectTextAssetAlloc(
+    alloc: Allocator,
+    index_manager: *index_manager_mod.IndexManager,
+    key: []const u8,
+    raw: []const u8,
+    comptime catalog: enum { catalog_locked, acquire },
+) !?[]u8 {
     const name_body = internal_keys.assetArtifactNameBody(key) orelse return null;
     var name_buffer_storage: [256]u8 align(@alignOf(std.c.max_align_t)) = undefined;
     var name_buffer: std.heap.BufferFirstAllocator = .init(&name_buffer_storage, alloc);
@@ -522,17 +618,20 @@ pub fn textualAssetFullTextProjectionAlloc(
         try name_scratch.ensureTotalCapacityPrecise(name_alloc, name_body.len);
         break :blk try internal_keys.decodeBodyIntoList(&name_scratch, name_alloc, name_body);
     };
-    const enrichment = index_manager.getEnrichment(.asset, name) orelse return null;
-    // The lookup borrows its name only for the call; release spill storage
-    // before allocating the projected value.
-    name_scratch.clearAndFree(name_alloc);
-    if (assetContentTypeIsJson(enrichment.content_type)) return null;
-
-    const field = if (enrichment.source_field.len > 0) enrichment.source_field else "text";
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
-    try out.append(alloc, '{');
-    try appendJsonString(alloc, &out, field);
+    {
+        // Replay collects before taking the per-index apply guard. Keep
+        // borrowed catalog bytes pinned only through the field name.
+        if (catalog == .acquire) index_manager.catalog_mutex.lockShared();
+        defer if (catalog == .acquire) index_manager.catalog_mutex.unlockShared();
+        const enrichment = index_manager.getEnrichment(.asset, name) orelse return null;
+        name_scratch.clearAndFree(name_alloc);
+        if (assetContentTypeIsJson(enrichment.content_type)) return null;
+        const field = if (enrichment.source_field.len > 0) enrichment.source_field else "text";
+        try out.append(alloc, '{');
+        try appendJsonString(alloc, &out, field);
+    }
     try out.append(alloc, ':');
     try appendJsonString(alloc, &out, raw);
     try out.append(alloc, '}');

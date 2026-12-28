@@ -194,7 +194,11 @@ pub const VTable = struct {
     batchReplicatedApply: *const fn (self: *DB, req: types.BatchRequest) Outcome(void),
     applyReplicatedRowPolicyPublication: *const fn (self: *DB, bundle_bytes: []const u8, request: @import("../system_catalog/policies.zig").InstallRequest, identity: db.OrderedApplyReceipt) Outcome(?@import("db/row_policy_bundle.zig").Receipt),
     recoverReplicatedRestoreFinish: *const fn (self: *DB, finish: @FieldType(@import("db/restore_staging_contract.zig").Control, "finish")) Outcome(void),
-    reprocessDocumentArtifactAcceptance: *const fn (*DB, Allocator, []const u8, []const u8) Outcome(types.DocumentArtifactReprocessAcceptance),
+    submitArtifactReprocess: *const fn (self: *DB, alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, deferred: ?*DB.DeferredReplays) Outcome(types.DocumentArtifactReprocessAcceptance),
+    reprocessArtifactPage: *const fn (self: *DB, alloc: Allocator, requested_name: []const u8, req: types.DocumentArtifactTableReprocessRequest, deferred: ?*DB.DeferredReplays) Outcome(types.DocumentArtifactTableReprocessResult),
+    observeModelReplay: *const fn (self: *DB, probe: @import("db/artifact_publication.zig").ReplayProbe) Outcome(u64),
+    submitExtractionReplay: *const fn (self: *DB, alloc: Allocator, replay: *const types.DocumentArtifactReplayRequest) Outcome(?[32]u8),
+    observeExtractionReplay: *const fn (self: *DB, alloc: Allocator, document: []const u8, requested: []const u8, digest: [32]u8) Outcome(?u64),
     reprocessDocumentArtifact: *const fn (self: *DB, alloc: std.mem.Allocator, doc_key: []const u8, artifact_name: []const u8) Outcome(bool),
     indexRepairIntentSummary: *const fn (self: *DB, alloc: std.mem.Allocator) Outcome(DB.IndexRepairIntentSummary),
     repairArtifactIssuesWithRequest: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.ArtifactRepairRunRequest) Outcome(types.ArtifactRepairResult),
@@ -528,7 +532,6 @@ pub const VTable = struct {
     listArtifactRepairIssuesPage: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.ArtifactRepairListRequest) Outcome(types.ArtifactRepairListResult),
     discoverRecoverableStartupIndexFailures: *const fn (self: *DB, alloc: std.mem.Allocator, limit: usize) Outcome(DB.StartupIndexRepairDiscovery),
     repairRecoverableStartupIndexFailures: *const fn (self: *DB, alloc: std.mem.Allocator, limit: usize, options: types.ArtifactRepairRunOptions) Outcome(DB.StartupIndexRepairResult),
-    reprocessDocumentArtifactRange: *const fn (self: *DB, alloc: std.mem.Allocator, artifact_name: []const u8, req: types.DocumentArtifactTableReprocessRequest) Outcome(types.DocumentArtifactTableReprocessResult),
     updateRange: *const fn (self: *DB, byte_range: types.ByteRange) Outcome(void),
     setSplitDeltaFinalSeq: *const fn (self: *DB, seq: u64) Outcome(void),
     splitEmbeddingPage: *const fn (self: *DB, alloc: std.mem.Allocator, request: types.SplitReplicationContext.embeddings.Capture) Outcome([]const types.SplitReplicationContext.embeddings.Row),
@@ -704,9 +707,10 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 96 carries a recorded producer audience on graph edge reads.
 /// Version 97 carries placement and limits for private portable export scratch.
 /// Version 98 publishes a slice of enrichment definitions in one catalog operation.
-/// Version 99 passes the recipient LEANN mode to native snapshot repair.
-/// Version 100 adds bounded split vector capture on the leased donor.
-pub const descriptor_version: u32 = 100;
+/// Version 99 keeps model replay selection and ordered admission in the storage owner.
+/// Version 100 passes the recipient LEANN mode to native snapshot repair.
+/// Version 101 adds bounded split vector capture on the leased donor.
+pub const descriptor_version: u32 = 101;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

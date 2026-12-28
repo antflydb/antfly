@@ -196,7 +196,7 @@ test "cloudflare vision readings distinguish upstream shape errors and incomplet
 pub fn endpoint(a: A, account: []const u8, model: []const u8) ![]const u8 {
     if (account.len == 0 or account.len > 64) return error.InvalidCloudflareConfig;
     for (account) |b| if (!std.ascii.isAlphanumeric(b) and b != '_' and b != '-') return error.InvalidCloudflareConfig;
-    if (!std.mem.eql(u8, model, "@cf/cloudflare/clairic") and !std.mem.eql(u8, model, "@cf/cloudflare/clef") and !std.mem.eql(u8, model, "@cf/cloudflare/clef-flash")) return error.UnsupportedCloudflareModel;
+    if (routing.nativeTask(model) == null) return error.UnsupportedCloudflareModel;
     return std.fmt.allocPrint(a, "https://api.cloudflare.com/client/v4/accounts/{s}/ai/run/{s}", .{ account, model });
 }
 pub fn request(a: A, model: []const u8, state: []const u8, key: []const u8, schema: V) !V {

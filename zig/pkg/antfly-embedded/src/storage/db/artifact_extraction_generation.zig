@@ -26,7 +26,12 @@ const publication = @import("artifact_publication.zig");
 const keys = @import("../internal_keys.zig");
 const Digest = publication.Digest;
 
-pub const Entry = struct { name: []const u8, value: []const u8 };
+pub const Entry = struct {
+    name: []const u8,
+    value: []const u8,
+    // Check a retained entry as part of its normal encoding pass.
+    expected_digest: ?Digest = null,
+};
 const max_name_bytes = 1024 * 1024;
 
 /// Typed directory names cannot alias roots, navigation blocks, or unit IDs
@@ -86,6 +91,402 @@ pub fn readUnit(alloc: std.mem.Allocator, txn: anytype, key: []const u8) !?[]con
     return input.value;
 }
 
+/// Resolve the selected directory once per document. The root and directory
+/// belong to the snapshot, while page bytes, keys and decoded data live only
+/// until the next call to nextPage. The caller retains the transaction.
+pub const UnitReader = struct {
+    const Txn = @import("../docstore.zig").DocStore.Txn;
+    const Scope = @import("../backend_erased.zig").ReadScope;
+
+    txn: *Txn,
+    selected: ?View(Txn),
+    scope: ?Scope = null,
+    scratch: std.heap.ArenaAllocator,
+
+    /// Read physical metadata or use a caller-authenticated staged plan.
+    /// Select a producer before reading logical units by name.
+    pub fn init(alloc: std.mem.Allocator, txn: *Txn) UnitReader {
+        return .{
+            .txn = txn,
+            .selected = null,
+            .scratch = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc)),
+        };
+    }
+
+    pub fn open(alloc: std.mem.Allocator, txn: *Txn, doc: []const u8, producer: []const u8) !UnitReader {
+        var reader = init(alloc, txn);
+        errdefer reader.deinit();
+        try reader.select(doc, producer);
+        return reader;
+    }
+
+    /// Switch consecutive producer groups without reopening the snapshot
+    /// or its page scratch. The previous page cannot outlive this call.
+    pub fn select(self: *UnitReader, doc: []const u8, producer: []const u8) !void {
+        const a = self.scratch.child_allocator;
+        const directory = try scopes.extractionKeyAlloc(a, doc, producer);
+        defer a.free(directory);
+        // Only the owned plan escapes. Keep head and progress reads out
+        // of the parent transaction's arena on long multi-producer scans.
+        const page = try self.nextPage();
+        const next = try View(Scope).open(a, page.scope, directory);
+        if (self.selected) |*view| view.deinit();
+        self.selected = if (next) |view| .{ .txn = self.txn, .plan = view.plan } else null;
+    }
+
+    /// Readers of the public inventory must use its units. Before
+    /// protocol 30, a full physical seed could replace that inventory
+    /// without retiring the old immutable directory. Check the root
+    /// descriptor once per producer, never the prior page bodies. Only
+    /// callers enumerating authenticated inventory keys may use .seed.
+    pub fn bindPublished(self: *UnitReader, doc: []const u8, producer: []const u8) !enum { current, retired, seed } {
+        const selected = if (self.selected) |*view| view else return .current;
+        const page = try self.nextPage();
+        const a = page.alloc;
+        const key = try keys.artifactNamedPrefixAlloc(a, doc, "asset", producer);
+        const raw = page.scope.get(key) catch |err| if (err == error.NotFound) return .retired else return err;
+        if (selected.plan.core.spec.output.count == 0) return .current;
+        const directory = View(Scope){ .txn = page.scope, .plan = selected.plan };
+        const descriptor = try directory.findDescriptor(a, "root") orelse return error.ArtifactCatalogCorrupt;
+        const digest = try entryDigest(.{ .name = "root", .value = raw });
+        if (std.mem.eql(u8, &digest, &descriptor.digest)) return .current;
+
+        const completion = @import("enrichment/document_extraction_completion.zig");
+        const header = completion.parseHeader(a, raw) catch |err| switch (err) {
+            error.InvalidDocumentExtractionManifest => return .current,
+            else => return err,
+        };
+        defer header.deinit();
+        const h = &header.value;
+        if (h.generation == 0 or h.reprocess_sequence != 0 or h.mergeState() != .complete or
+            h.source_fingerprint.len == 0 or !std.mem.eql(u8, h._parent_doc_key, doc) or
+            !std.mem.eql(u8, h._artifact_name, producer)) return .current;
+        const records = @import("artifact_seed_chunks.zig");
+        if (!records.protectsExtractionHeader(h, null)) {
+            const marker = try records.extractionKeyAlloc(a, doc, producer);
+            const binding = page.scope.get(marker) catch |err| if (err == error.NotFound) return .current else return err;
+            if (!records.protectsExtractionHeader(h, binding)) return .current;
+        }
+        selected.deinit();
+        self.selected = null;
+        return .seed;
+    }
+
+    /// Navigation metadata remains physical. Release its bytes before
+    /// the next metadata lookup or payload, including on pinned graphs.
+    pub fn metadata(self: *UnitReader, key: []const u8) !?[]const u8 {
+        const page = try self.nextPage();
+        return page.scope.get(key) catch |err| if (err == error.NotFound) return null else return err;
+    }
+
+    pub fn deinit(self: *UnitReader) void {
+        if (self.scope) |*scope| scope.close();
+        self.scratch.deinit();
+        if (self.selected) |*view| view.deinit();
+    }
+
+    pub fn root(self: *const UnitReader, physical: []const u8) !?[]const u8 {
+        if (self.selected) |*view| return view.get(self.scratch.child_allocator, "root");
+        return self.txn.get(physical) catch |err| if (err == error.NotFound) return null else return err;
+    }
+
+    pub const Page = struct {
+        alloc: std.mem.Allocator,
+        scope: *Scope,
+        plan: ?*const Plan,
+
+        pub fn get(self: Page, physical: []const u8, id: []const u8) !?[]const u8 {
+            if (self.plan) |plan| {
+                const view: View(Scope) = .{ .txn = self.scope, .plan = plan.* };
+                return view.get(self.alloc, try unitNameAlloc(self.alloc, id));
+            }
+            return self.scope.get(physical) catch |err| if (err == error.NotFound) return null else return err;
+        }
+    };
+
+    pub fn nextPage(self: *UnitReader) !Page {
+        if (self.scope) |*scope| {
+            scope.reset() catch |err| {
+                if (err != error.ReadScopeResetUnsupported) return err;
+                const next = try self.txn.openReadScope(self.scratch.child_allocator);
+                scope.close();
+                scope.* = next;
+            };
+            if (!self.scratch.reset(.{ .retain_with_limit = 256 * 1024 })) _ = self.scratch.reset(.free_all);
+        } else self.scope = try self.txn.openReadScope(self.scratch.child_allocator);
+        return .{
+            .alloc = self.scratch.allocator(),
+            .scope = &self.scope.?,
+            .plan = if (self.selected) |*view| &view.plan else null,
+        };
+    }
+};
+
+pub fn containsUnit(batch: []const []const u8) bool {
+    // Skip encoded primary and relational keys without decoding the document.
+    for (batch) |key| if (key.len != 0 and key[key.len - 1] == 0 and keys.isDocumentUnitArtifactRecordKey(key)) return true;
+    return false;
+}
+
+/// Ordinary point and batch reads follow the public inventory in one
+/// pinned snapshot. Producer and privacy witnesses must keep using
+/// captureInput: the previous private head cannot certify a newer seed.
+pub fn readPublished(alloc: std.mem.Allocator, txn: *UnitReader.Txn, key: []const u8) !?[]const u8 {
+    if (try keys.parseAssetArtifactKeyAlloc(alloc, key)) |ref| {
+        defer alloc.free(ref.doc_key);
+        defer alloc.free(ref.artifact_name);
+        var reader = try UnitReader.open(alloc, txn, ref.doc_key, ref.artifact_name);
+        defer reader.deinit();
+        if (try reader.bindPublished(ref.doc_key, ref.artifact_name) == .retired) return null;
+        return reader.root(key);
+    }
+    return readPublishedMember(alloc, txn, key);
+}
+
+pub fn readPublishedMember(alloc: std.mem.Allocator, txn: *UnitReader.Txn, key: []const u8) !?[]const u8 {
+    if (keys.isDocumentUnitArtifactRecordKey(key)) {
+        var units: PublishedUnits = .{};
+        defer units.deinit();
+        try units.select(alloc, txn, key, true);
+        return units.get(key, null);
+    }
+    return generations.readMember(alloc, txn, key);
+}
+
+/// Select once per consecutive producer, including authoritative
+/// absence. The key buffer and snapshot must outlive the selection.
+/// Only a legacy replacement needs a physical membership index.
+pub const PublishedUnits = struct {
+    prefix: []const u8 = "",
+    reader: ?UnitReader = null,
+    physical: ?PhysicalMembership = null,
+
+    pub fn deinit(self: *@This()) void {
+        if (self.reader) |*reader| reader.deinit();
+        if (self.physical) |*physical| physical.arena.deinit();
+        self.* = .{};
+    }
+
+    pub fn matches(self: *const @This(), key: []const u8) bool {
+        return self.prefix.len != 0 and std.mem.startsWith(u8, key, self.prefix);
+    }
+
+    pub fn select(self: *@This(), alloc: std.mem.Allocator, txn: *UnitReader.Txn, key: []const u8, consume: bool) !void {
+        self.deinit();
+        errdefer self.deinit();
+        const a = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+        var ref = (try @import("artifact_ids.zig").decodeArtifactRefAlloc(a, key)) orelse return error.InvalidInternalUserKey;
+        defer ref.deinit(a);
+        self.prefix = key[0..keys.documentUnitIdOffset(ref.document_id, "asset", ref.name)];
+        if (consume) try self.bind(a, txn, ref.document_id, ref.name);
+    }
+
+    fn bind(self: *@This(), a: std.mem.Allocator, txn: *UnitReader.Txn, doc: []const u8, producer: []const u8) !void {
+        self.reader = try UnitReader.open(a, txn, doc, producer);
+        const reader = &self.reader.?;
+        switch (try reader.bindPublished(doc, producer)) {
+            .current => {},
+            .retired => {
+                reader.deinit();
+                self.reader = null;
+            },
+            .seed => {
+                self.physical = try PhysicalMembership.open(a, try reader.nextPage(), self.prefix);
+                if (self.physical.?.names == null) return error.InvalidDocumentExtractionState;
+            },
+        }
+    }
+
+    pub fn authoritative(self: *const @This()) bool {
+        return self.reader == null or self.reader.?.selected != null or self.physical != null;
+    }
+
+    pub fn unlisted(self: *const @This(), key: []const u8) bool {
+        return self.reader == null or (self.physical != null and self.physical.?.retired(key));
+    }
+
+    pub fn retiredOnMiss(self: *@This(), page: UnitReader.Page, key: []const u8) !bool {
+        const reader = if (self.reader) |*r| r else return true;
+        if (reader.selected != null) return true;
+        if (self.physical == null) self.physical = try PhysicalMembership.open(reader.scratch.child_allocator, page, self.prefix);
+        return self.physical.?.retired(key);
+    }
+
+    /// Presence checks share a key-only cursor. A complete directory
+    /// authenticates the name and ordinal. Check its backing key as well,
+    /// without pulling either a stale physical body or the selected page.
+    pub fn present(self: *@This(), key: []const u8, cursor: *UnitReader.Txn.CursorAdapter) !bool {
+        if (self.unlisted(key)) return false;
+        const reader = &self.reader.?;
+        const physical = if (reader.selected) |*selected| blk: {
+            const page = try reader.nextPage();
+            const directory = View(UnitReader.Scope){ .txn = page.scope, .plan = selected.plan };
+            const found = try directory.findUnit(page.alloc, key[self.prefix.len..]) orelse return false;
+            break :blk try numberedKey(page.alloc, selected.plan.core.row_prefix, found.ordinal);
+        } else key;
+        if (try cursor.seekAtOrAfter(physical)) |row| {
+            if (std.mem.eql(u8, row.key, physical)) return true;
+        }
+        if (reader.selected != null) return error.ArtifactCatalogCorrupt;
+        if (self.physical != null) return error.InvalidDocumentExtractionState;
+        return false;
+    }
+
+    /// Batch values, unlike a page cursor, must survive producer changes.
+    /// Borrow them from the transaction, with only temporary name storage.
+    pub fn get(self: *@This(), key: []const u8, preloaded: ?struct { value: ?[]const u8 }) !?[]const u8 {
+        if (self.unlisted(key)) return null;
+        const reader = &self.reader.?;
+        if (reader.selected) |*view| {
+            const a = reader.scratch.child_allocator;
+            const found = try view.findUnit(a, key[self.prefix.len..]) orelse return null;
+            return try view.readEntry(a, found);
+        }
+        const raw = if (preloaded) |loaded| loaded.value else reader.txn.get(key) catch |err| if (err == error.NotFound) null else return err;
+        if (raw == null and self.physical != null) return error.InvalidDocumentExtractionState;
+        return raw;
+    }
+};
+
+/// Member cursors sort by logical key, not extraction ordinal. Both key
+/// spaces encode the ID identically after their one-byte unit tag. Seek
+/// directly into the selected name index, or the physical unit prefix
+/// for a legacy inventory. A sealed posting list only needs point seeks.
+/// No unit bodies or preceding pages are retained during enumeration.
+pub fn memberKeysPage(
+    alloc: std.mem.Allocator,
+    txn: *UnitReader.Txn,
+    doc: []const u8,
+    producer: []const u8,
+    root: []const u8,
+    after: ?[]const u8,
+    limit: usize,
+    candidates: ?[]const []const u8,
+    control: @import("../../search/execution_control.zig").ExecutionControl,
+) ![][]u8 {
+    if (limit == 0) return &.{};
+    try control.check();
+    const a = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    const logical = try std.mem.concat(a, u8, &.{ root, &.{keys.document_unit_record_kind} });
+    defer a.free(logical);
+    var units: PublishedUnits = .{ .prefix = logical };
+    defer units.deinit();
+    try units.bind(a, txn, doc, producer);
+    const reader = if (units.reader) |*active| active else return &.{};
+    const names = if (reader.selected) |*view| try std.mem.concat(a, u8, &.{ view.plan.names, "\x01" }) else null;
+    defer if (names) |prefix| a.free(prefix);
+    const prefix = names orelse logical;
+    const lower = if (after) |key| if (std.mem.startsWith(u8, key, logical)) key[logical.len..] else null else null;
+    var cursor = try txn.openPhysicalKeyCursorAdapter();
+    defer cursor.close();
+    var result: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (result.items) |key| alloc.free(key);
+        result.deinit(alloc);
+    }
+    var seek: std.ArrayList(u8) = .empty;
+    defer seek.deinit(a);
+    try seek.appendSlice(a, prefix);
+    if (candidates) |matches| {
+        // The caller has already advanced past the exclusive cursor.
+        for (matches) |key| {
+            if (!std.mem.startsWith(u8, key, logical)) break;
+            try control.check();
+            if (units.unlisted(key)) continue;
+            seek.shrinkRetainingCapacity(prefix.len);
+            try seek.appendSlice(a, key[logical.len..]);
+            const row = (try cursor.seekAtOrAfter(seek.items)) orelse break;
+            if (!std.mem.eql(u8, row.key, seek.items)) continue;
+            try result.ensureUnusedCapacity(alloc, 1);
+            result.appendAssumeCapacity(try alloc.dupe(u8, key));
+            if (result.items.len == limit) break;
+        }
+    } else {
+        if (lower) |suffix| try seek.appendSlice(a, suffix);
+        var row = try cursor.seekAtOrAfter(seek.items);
+        while (row) |entry| : (row = try cursor.next()) {
+            if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+            try control.check();
+            const suffix = entry.key[prefix.len..];
+            if (lower) |exclusive| if (std.mem.eql(u8, suffix, exclusive)) continue;
+            if (names == null) {
+                // Derived vectors can extend a physical unit key.
+                if (!keys.isDocumentUnitArtifactRecordKey(entry.key) or units.unlisted(entry.key)) continue;
+            } else if (suffix.len <= 2 or (keys.findComponentTerminator(suffix, 0) orelse return error.ArtifactCatalogCorrupt) != suffix.len - 2)
+                return error.ArtifactCatalogCorrupt;
+            try result.ensureUnusedCapacity(alloc, 1);
+            result.appendAssumeCapacity(try std.mem.concat(alloc, u8, &.{ logical, suffix }));
+            if (result.items.len == limit) break;
+        }
+    }
+    return result.toOwnedSlice(alloc);
+}
+
+/// An earlier journal window may see a newer physical seed before it
+/// reaches the replacement's deletes. On a miss or when a prior head
+/// still hides physical rows, authenticate that directory once in the
+/// same snapshot and retain just its member names.
+/// A missing member payload or an incomplete publication must still wait.
+const PhysicalMembership = struct {
+    const Names = std.StringHashMapUnmanaged(void);
+    arena: std.heap.ArenaAllocator,
+    names: ?Names,
+
+    fn open(alloc: std.mem.Allocator, page: UnitReader.Page, prefix: []const u8) !@This() {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        errdefer arena.deinit();
+        const names = load(arena.allocator(), page, prefix) catch |err| switch (err) {
+            error.NotFound, error.InvalidDocumentExtractionState, error.InvalidDocumentExtractionManifest => null,
+            else => return err,
+        };
+        return .{ .arena = arena, .names = names };
+    }
+
+    fn retired(self: *const @This(), key: []const u8) bool {
+        return !(self.names orelse return false).contains(key);
+    }
+
+    fn load(owned: std.mem.Allocator, page: UnitReader.Page, prefix: []const u8) !?Names {
+        const doc_identity = @import("doc_identity.zig");
+        const completion = @import("enrichment/document_extraction_completion.zig");
+        const navigation = @import("../hierarchy_navigation.zig");
+        const a = page.alloc;
+        const root_key = prefix[0 .. prefix.len - 1];
+        const ref = (try @import("artifact_ids.zig").decodeArtifactRefAlloc(a, root_key)) orelse return error.InvalidInternalUserKey;
+        const doc = ref.document_id;
+        if (try doc_identity.lookupOrdinalTxn(a, page.scope, doc)) |ordinal| {
+            if (try doc_identity.lookupStateTxn(page.scope, ordinal)) |state| if (!state.isLive()) return Names.empty;
+        }
+        const header = try completion.parseHeader(a, try page.scope.get(root_key));
+        defer header.deinit();
+        const h = &header.value;
+        if (h.generation == 0 or h.mergeState() != .complete or !std.mem.eql(u8, h._parent_doc_key, doc) or
+            !std.mem.eql(u8, h._artifact_name, ref.name) or h.source_fingerprint.len == 0) return null;
+        const raw = try page.scope.get(try keys.assetStateKeyAlloc(a, doc, ref.name));
+        const state = std.json.parseFromSliceLeaky(struct {
+            fingerprint: []const u8,
+            unit_descriptors: []const @import("execution_resources.zig").DocumentExtractionUnitDescriptor,
+        }, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        const count = std.math.cast(u32, h.unit_count) orelse return null;
+        if (count != state.unit_descriptors.len or !std.mem.eql(u8, h.source_fingerprint, state.fingerprint)) return null;
+        const summary = try page.scope.get(try keys.documentUnitNavigationSummaryKeyAlloc(a, doc, ref.name));
+        const digest = try navigation.artifactDigestAlloc(a, state.unit_descriptors);
+        if (!try navigation.summaryMatches(a, summary, h.generation, digest, navigation.blockCount(count), count)) return null;
+
+        var names: Names = .empty;
+        try names.ensureTotalCapacity(owned, count);
+        for (state.unit_descriptors) |unit| {
+            try @import("execution_resources.zig").DocumentExtractionPreviousState.checkUnitKey(prefix, unit.key, unit.key);
+            names.putAssumeCapacity(try owned.dupe(u8, unit.key), {});
+        }
+        if (names.count() != count) return null;
+        return names;
+    }
+};
+
 /// A resumable position, not proof that a producer or consumer completed.
 pub const Position = struct {
     generation: Digest,
@@ -109,17 +510,68 @@ pub const Position = struct {
 
 /// The logical name participates in the output digest, not just its lookup
 /// index. Reordering or renaming identical values changes the generation.
-pub fn encodeEntry(alloc: std.mem.Allocator, entry: Entry) ![]u8 {
+fn entryHeader(entry: Entry) ![16]u8 {
     if (entry.name.len == 0 or entry.name.len > max_name_bytes or entry.value.len > publication.max_payload_bytes or entry.name.len +| entry.value.len +| 48 > publication.max_payload_bytes) return error.InvalidBatchRequest;
-    const raw = try alloc.alloc(u8, 48 + entry.name.len + entry.value.len);
+    var raw: [16]u8 = undefined;
     @memcpy(raw[0..4], "AER1");
     std.mem.writeInt(u32, raw[4..8], @intCast(entry.name.len), .little);
     std.mem.writeInt(u64, raw[8..16], entry.value.len, .little);
+    return raw;
+}
+
+/// Verify bytes against a staged ordinal without copying the whole body.
+pub fn entryDigest(entry: Entry) !Digest {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(&try entryHeader(entry));
+    hash.update(entry.name);
+    hash.update(entry.value);
+    return hash.finalResult();
+}
+
+pub fn encodeEntry(alloc: std.mem.Allocator, entry: Entry) ![]u8 {
+    const header = try entryHeader(entry);
+    const raw = try alloc.alloc(u8, 48 + entry.name.len + entry.value.len);
+    errdefer alloc.free(raw);
+    @memcpy(raw[0..16], &header);
     @memcpy(raw[16 .. 16 + entry.name.len], entry.name);
     @memcpy(raw[16 + entry.name.len .. raw.len - 32], entry.value);
     std.crypto.hash.sha2.Sha256.hash(raw[0 .. raw.len - 32], raw[raw.len - 32 ..][0..32], .{});
+    if (entry.expected_digest) |digest| if (!std.mem.eql(u8, &digest, raw[raw.len - 32 ..])) return error.EnrichmentSourceChanged;
     return raw;
 }
+
+/// A full seed is already replicated. Transfer only the identity of
+/// each retained unit when building an immutable directory from it.
+/// This binary prefix cannot be a JSON unit. Only ordered protocol 30
+/// may emit or resolve it. The digest covers both the unit ID and body.
+pub const RetainedUnit = struct {
+    const prefix = "\x00UR1";
+    const physical_prefix = "\x00UP1";
+    pub const Bytes = [40]u8;
+
+    pub fn encode(encoded_entry: []const u8, physical: bool) Bytes {
+        var ref: Bytes = undefined;
+        @memcpy(ref[0..4], if (physical) physical_prefix else prefix);
+        std.mem.writeInt(u32, ref[4..8], @intCast(encoded_entry.len), .little);
+        @memcpy(ref[8..], encoded_entry[encoded_entry.len - 32 ..]);
+        return ref;
+    }
+
+    pub fn fromPhysical(raw: []const u8) bool {
+        return raw.len == @sizeOf(Bytes) and std.mem.startsWith(u8, raw, physical_prefix);
+    }
+
+    pub fn size(raw: []const u8) ?u32 {
+        if (raw.len != @sizeOf(Bytes) or !(std.mem.startsWith(u8, raw, prefix) or fromPhysical(raw))) return null;
+        return std.mem.readInt(u32, raw[4..8], .little);
+    }
+
+    pub fn resolve(raw: []const u8, name: []const u8, value: []const u8) !Entry {
+        const len = size(raw) orelse return error.InvalidBatchRequest;
+        if (len != 48 +| name.len +| value.len) return error.EnrichmentSourceChanged;
+        return .{ .name = name, .value = value, .expected_digest = raw[8..40].* };
+    }
+};
 
 pub fn decodeEntry(raw: []const u8) !Entry {
     if (raw.len < 48 or raw.len > publication.max_payload_bytes or !std.mem.eql(u8, raw[0..4], "AER1")) return error.ArtifactCatalogCorrupt;
@@ -232,11 +684,11 @@ pub const Plan = struct {
         return descriptor;
     }
 
-    pub fn unitAt(self: *const Plan, alloc: std.mem.Allocator, txn: anytype, ordinal: u32) !Entry {
+    pub fn unitAt(self: *const Plan, alloc: std.mem.Allocator, txn: anytype, ordinal: u32) !struct { name: []const u8, value: []const u8, digest: Digest } {
         const descriptor = try self.unitDescriptorAt(alloc, txn, ordinal);
         const view: View(@TypeOf(txn.*)) = .{ .txn = txn, .plan = self.* };
         const value = try view.readEntry(alloc, descriptor);
-        return .{ .name = descriptor.name[1..], .value = value };
+        return .{ .name = descriptor.name[1..], .value = value, .digest = descriptor.digest };
     }
 
     pub fn publish(self: *const Plan, txn: anytype, expected_head: ?Digest, guard: anytype) !bool {
@@ -323,6 +775,8 @@ pub const PreparedAppend = struct {
     }
 };
 
+pub threadlocal var test_unit_payload_reads: ?*usize = null;
+
 pub fn View(comptime Txn: type) type {
     return struct {
         txn: *Txn,
@@ -354,6 +808,24 @@ pub fn View(comptime Txn: type) type {
             if (!std.mem.eql(u8, found.name, name) or found.ordinal >= self.plan.core.spec.output.count) return error.ArtifactCatalogCorrupt;
             return found;
         }
+        /// The already-encoded logical suffix includes its terminator.
+        /// Append it verbatim after the unit tag, including escaped NULs.
+        fn findUnit(self: *const @This(), alloc: std.mem.Allocator, suffix: []const u8) !?Descriptor {
+            const index = try std.mem.concat(alloc, u8, &.{ self.plan.names, "\x01", suffix });
+            defer alloc.free(index);
+            const raw = self.txn.get(index) catch |err| if (err == error.NotFound) return null else return err;
+            const found = try Descriptor.decode(raw, self.plan.core.spec.id());
+            if (found.ordinal >= self.plan.core.spec.output.count or found.name.len < 2 or
+                found.name[0] != 1 or !keys.componentEquals(suffix, 0, found.name[1..])) return error.ArtifactCatalogCorrupt;
+            return found;
+        }
+        /// A seed written by a pre-30 replica could supersede the
+        /// public root without retiring its old generation pointer.
+        /// Distinguish that case from a broken immutable directory.
+        pub fn matchesRoot(self: *const @This(), alloc: std.mem.Allocator, expected: []const u8) !bool {
+            const root = (try self.get(alloc, "root")) orelse return error.ArtifactCatalogCorrupt;
+            return std.mem.eql(u8, root, expected);
+        }
         /// Membership discovery never materializes a unit body. Accepted
         /// publication of the complete directory is a separate requirement.
         pub fn contains(self: *const @This(), alloc: std.mem.Allocator, name: []const u8) !bool {
@@ -365,6 +837,9 @@ pub fn View(comptime Txn: type) type {
         }
         fn readEntry(self: *const @This(), alloc: std.mem.Allocator, found: Descriptor) ![]const u8 {
             const name = found.name;
+            if (@import("builtin").is_test and name[0] == 1) {
+                if (test_unit_payload_reads) |reads| reads.* += 1;
+            }
             const key = try numberedKey(alloc, self.plan.core.row_prefix, found.ordinal);
             defer alloc.free(key);
             const payload = self.txn.get(key) catch |err| if (err == error.NotFound) return error.ArtifactCatalogCorrupt else return err;
@@ -443,25 +918,82 @@ pub fn unitKeysAlloc(alloc: std.mem.Allocator, txn: anytype, document: []const u
                 return err;
             };
         }
-    } else {
-        const prefix = try keys.artifactNamedPrefixAlloc(alloc, document, "asset", producer);
-        defer alloc.free(prefix);
-        var cursor = try txn.openPhysicalCursorAdapter();
-        defer cursor.close();
-        cursor.setKeysOnly();
-        var row = try cursor.seekAtOrAfter(prefix);
-        while (row) |entry| : (row = try cursor.next()) {
-            if (!std.mem.startsWith(u8, entry.key, prefix)) break;
-            if (!keys.isDocumentUnitArtifactRecordKey(entry.key)) continue;
-            const key = try alloc.dupe(u8, entry.key);
-            result.append(alloc, key) catch |err| {
-                alloc.free(key);
-                return err;
-            };
-        }
+    } else return physicalUnitKeysAlloc(alloc, txn, document, producer);
+    return result.toOwnedSlice(alloc);
+}
+
+pub fn physicalUnitKeysAlloc(alloc: std.mem.Allocator, txn: anytype, document: []const u8, producer: []const u8) ![]const []const u8 {
+    var result: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (result.items) |key| alloc.free(key);
+        result.deinit(alloc);
+    }
+    const prefix = try keys.artifactNamedPrefixAlloc(alloc, document, "asset", producer);
+    defer alloc.free(prefix);
+    var cursor = try txn.openPhysicalCursorAdapter();
+    defer cursor.close();
+    cursor.setKeysOnly();
+    var row = try cursor.seekAtOrAfter(prefix);
+    while (row) |entry| : (row = try cursor.next()) {
+        if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+        if (!keys.isDocumentUnitArtifactRecordKey(entry.key)) continue;
+        const key = try alloc.dupe(u8, entry.key);
+        result.append(alloc, key) catch |err| {
+            alloc.free(key);
+            return err;
+        };
     }
     return result.toOwnedSlice(alloc);
 }
+
+/// The document cleanup scan already passes each selected head before
+/// its ordinal directory. Follow just those prefixes, ignoring staged and
+/// retired generations. No additional snapshots, seeks or body reads.
+pub const DeletedUnits = struct {
+    const Directory = struct {
+        producer: []const u8,
+        id: Digest,
+        count: u32,
+        next: u32 = 0,
+    };
+    directories: std.StringHashMapUnmanaged(Directory) = .empty,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn init(a: std.mem.Allocator) DeletedUnits {
+        return .{ .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *DeletedUnits) void {
+        self.arena.deinit();
+    }
+
+    pub fn observe(self: *DeletedUnits, alloc: std.mem.Allocator, doc: []const u8, kind: usize, key: []const u8, value: []const u8) !?[]u8 {
+        if (key.len <= kind) return null;
+        if (key[kind] == keys.extraction_generation_head_kind and scopes.isHead(key)) {
+            const a = self.arena.allocator();
+            const spec = try generations.Spec.decode(value);
+            const producer = try keys.decodeBodyAlloc(a, key[kind + 1 .. key.len - 2]);
+            const scope = try scopes.extractionKeyAlloc(a, doc, producer);
+            var plan = try Plan.init(a, scope, spec);
+            defer plan.deinit();
+            try self.directories.put(a, try a.dupe(u8, plan.ordinals), .{ .producer = producer, .id = spec.id(), .count = spec.output.count });
+            return null;
+        }
+        if (key[kind] != keys.extraction_generation_ordinal_kind or key.len < 4) return null;
+        const directory = self.directories.getPtr(key[0 .. key.len - 4]) orelse return null;
+        const entry = try Descriptor.decode(value, directory.id);
+        if (entry.ordinal != directory.next or entry.ordinal >= directory.count or entry.ordinal != std.mem.readInt(u32, key[key.len - 4 ..][0..4], .big)) return error.ArtifactCatalogCorrupt;
+        directory.next += 1;
+        if (entry.ordinal == 0) return null;
+        if (entry.name.len < 2 or entry.name[0] != 1) return error.ArtifactCatalogCorrupt;
+        return try keys.documentUnitArtifactKeyAlloc(alloc, doc, directory.producer, entry.name[1..]);
+    }
+
+    pub fn finish(self: *DeletedUnits) !void {
+        var iter = self.directories.valueIterator();
+        while (iter.next()) |dir| if (dir.next != dir.count) return error.ArtifactCatalogCorrupt;
+    }
+};
 
 pub const PreparedRetirement = struct {
     core: generations.PreparedRetirement,
@@ -515,6 +1047,255 @@ pub const PreparedRetirement = struct {
         return true;
     }
 };
+
+test "ordered artifact inventory backfill selects only published asset text in the default index" {
+    const a = std.testing.allocator;
+    const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/asset-backfill", .{tmp.sub_path});
+    defer a.free(path);
+    var db = try db_mod.DB.open(a, path, .{ .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.setSchemaJson(a, "{}");
+    try db.addEnrichment(.{ .name = "caption", .kind = .asset, .field = "payload", .content_type = "application/json", .full_text_index = true });
+    try db.addEnrichment(.{ .name = "transcript", .kind = .asset, .field = "text", .content_type = "text/plain", .full_text_index = true });
+    try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .producer_json = "{\"type\":\"document_extraction\"}", .full_text_index = true });
+    try db.addEnrichment(.{ .name = "sibling", .kind = .asset, .field = "other", .content_type = "application/json" });
+    try db.addIndex(.{ .name = "implicit", .kind = .full_text, .config_json = "{\"field\":\"text\"}" });
+    try db.addIndex(.{ .name = "explicit", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"sibling\"}]}" });
+    const store = db.core.store;
+    const doc = "doc\x00x";
+    const caption = try keys.artifactNamedPrefixAlloc(a, doc, "asset", "caption");
+    defer a.free(caption);
+    const transcript = try keys.artifactNamedPrefixAlloc(a, doc, "asset", "transcript");
+    defer a.free(transcript);
+    const root = try keys.artifactNamedPrefixAlloc(a, doc, "asset", "units");
+    defer a.free(root);
+    const page = try keys.documentUnitArtifactKeyAlloc(a, doc, "units", "a");
+    defer a.free(page);
+    const sibling = try keys.artifactNamedPrefixAlloc(a, doc, "asset", "sibling");
+    defer a.free(sibling);
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(caption, "{\"text\":\"selected caption\"}");
+        try txn.put(transcript, "selected transcript");
+        try txn.put(root, "{\"text\":\"excluded manifest\"}");
+        try txn.put(page, "{\"text\":\"selected page\"}");
+        try txn.put(sibling, "{\"text\":\"excluded sibling\"}");
+        try txn.commit();
+    }
+    const implicit = &[_]@import("derived/derived_types.zig").DerivedTargetRef{.{ .kind = .full_text, .index_name = "implicit" }};
+    _ = try db.derivedAsyncAppendDerivedBatchRecord(.{ .documents = &.{
+        .{ .key = caption, .targets = implicit },
+        .{ .key = transcript, .targets = implicit },
+        .{ .key = page, .targets = implicit },
+        .{ .key = sibling, .targets = &.{.{ .kind = .full_text, .index_name = "explicit" }} },
+    } });
+    try db.catchUpPendingDerivedReplay();
+    for ([_]bool{ false, true }) |rebuild| {
+        if (rebuild) try std.testing.expectEqual(3, try db.core.index_manager.resetFullTextIndexForArtifactRebuild(store, "implicit"));
+        for ([_][]const u8{ "selected", "excluded" }, [_]u32{ 3, 0 }) |term, count| {
+            var hits = try db.search(a, .{ .return_mode = .member, .index_name = "implicit", .full_text = .{ .match = .{ .field = "text", .text = term } }, .limit = 8 });
+            defer hits.deinit();
+            try std.testing.expectEqual(count, hits.total_hits);
+        }
+    }
+}
+
+test "ordered artifact inventory named extraction backfill selects only published text chunks across scopes" {
+    const a = std.testing.allocator;
+    const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/chunk-backfill", .{tmp.sub_path});
+    defer a.free(path);
+    var db = try db_mod.DB.open(a, path, .{ .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.setSchemaJson(a, "{}");
+    try db.addEnrichment(.{ .name = "chunks", .kind = .chunk, .field = "text", .chunk_size = 64 });
+    try db.addEnrichment(.{ .name = "default_chunks", .kind = .chunk, .field = "text", .chunk_size = 64, .full_text_index = true });
+    try db.addIndex(.{ .name = "implicit", .kind = .full_text, .config_json = "{\"field\":\"text\"}" });
+    try db.addIndex(.{ .name = "parts", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"chunks\"}]}" });
+    const store = db.core.store;
+    const doc = "doc\x00x";
+    const authority: publication.Authority = .{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) };
+    const rows = [_][]const u8{
+        "{\"text\":\"selected first\",\"_mime_type\":\"text/plain\"}",
+        "{\"text\":\"obsolete\",\"_mime_type\":\"image/png\"}",
+        "{\"text\":\"selected last\",\"_mime_type\":\"text/plain\"}",
+    };
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try @import("../source_authority.zig").bind(&txn, .native, authority.namespace);
+        try publication.stageAuthority(&txn, .{ .mode = .activate, .namespace = authority.namespace, .authority_epoch = authority.epoch, .catalog_digest = authority.catalog_digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) });
+        const included = try keys.chunkArtifactKeyAlloc(a, doc, "default_chunks", 0);
+        defer a.free(included);
+        try txn.put(included, rows[0]);
+        const media = try keys.chunkArtifactKeyAlloc(a, doc, "default_chunks", 1);
+        defer a.free(media);
+        try txn.put(media, rows[1]);
+        for ([_]?[]const u8{ null, "a\x00b", "empty", "legacy" }) |unit| {
+            const stale = if (unit) |id| try keys.documentUnitChunkArtifactKeyAlloc(a, doc, "chunks", id, 10) else try keys.chunkArtifactKeyAlloc(a, doc, "chunks", 10);
+            defer a.free(stale);
+            const legacy = unit != null and std.mem.eql(u8, unit.?, "legacy");
+            try txn.put(stale, if (legacy) rows[0] else "{\"text\":\"obsolete\"}");
+            if (legacy) continue;
+            const scope = try manifest.scopedKeyAlloc(a, doc, "chunks", unit);
+            defer a.free(scope);
+            const empty = unit != null and std.mem.eql(u8, unit.?, "empty");
+            for (1..3) |incarnation| {
+                var builder = manifest.Builder.init();
+                if (!empty) for (rows, 0..) |row, i| try builder.append(@intCast(i), row);
+                var plan = try generations.Plan.init(a, scope, try generations.Spec.init(authority, scope, @splat(3), builder.finish(), incarnation));
+                defer plan.deinit();
+                _ = try plan.begin(&txn);
+                if (!empty) {
+                    var append = try generations.PreparedAppend.init(a, &plan, try plan.load(&txn), &rows);
+                    defer append.deinit();
+                    _ = try append.stage(&plan, &txn);
+                }
+                if (incarnation == 1) _ = try plan.publish(&txn, null, struct {
+                    pub fn validate(_: @This(), _: anytype) !void {}
+                }{});
+            }
+        }
+        try txn.commit();
+    }
+    // Journal projection coalesces all full-text consumers. Replaying
+    // the explicit producer must not put its selected members into the
+    // sibling default index, even though another producer opted in.
+    {
+        const left = try keys.chunkArtifactKeyAlloc(a, doc, "default_chunks", 0);
+        defer a.free(left);
+        const right = try keys.chunkArtifactKeyAlloc(a, doc, "chunks", 2);
+        defer a.free(right);
+        _ = try db.derivedAsyncAppendDerivedBatchRecord(.{ .documents = &.{
+            .{ .key = left, .targets = &.{.{ .kind = .full_text, .index_name = "implicit" }} },
+            .{ .key = right, .targets = &.{.{ .kind = .full_text, .index_name = "parts" }} },
+        } });
+        try db.catchUpPendingDerivedReplay();
+        for ([_][]const u8{ "parts", "implicit" }, [_][]const u8{ "last", "first" }) |name, term| {
+            var hits = try db.search(a, .{ .return_mode = .member, .index_name = name, .full_text = .{ .match = .{ .field = "text", .text = "selected" } }, .limit = 8 });
+            defer hits.deinit();
+            try std.testing.expectEqual(1, hits.total_hits);
+            var expected = try db.search(a, .{ .return_mode = .member, .index_name = name, .full_text = .{ .match = .{ .field = "text", .text = term } }, .limit = 8 });
+            defer expected.deinit();
+            try std.testing.expectEqual(1, expected.total_hits);
+        }
+    }
+    const count = try db.core.index_manager.resetFullTextIndexForArtifactRebuild(store, "parts");
+    try std.testing.expectEqual(5, count);
+    var result = try db.search(a, .{ .return_mode = .member, .index_name = "parts", .full_text = .{ .match = .{ .field = "text", .text = "selected" } }, .limit = 8 });
+    defer result.deinit();
+    try std.testing.expectEqual(5, result.total_hits);
+    // Only default_chunks opted in, and its binary member is a text deletion.
+    try std.testing.expectEqual(1, try db.core.index_manager.resetFullTextIndexForArtifactRebuild(store, "implicit"));
+}
+
+test "ordered artifact inventory named extraction backfill resumes inside the selected directory and ignores shadowed units" {
+    const a = std.testing.allocator;
+    const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
+    const manager_mod = @import("catalog/index_manager.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/unit-backfill", .{tmp.sub_path});
+    defer a.free(path);
+    var db = try db_mod.DB.open(a, path, .{ .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.setSchemaJson(a, "{}");
+    try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .producer_json = "{\"type\":\"document_extraction\"}" });
+    try db.addIndex(.{ .name = "pages", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"units\"}]}" });
+    const store = db.core.store;
+    const manager = db.core.index_manager;
+    const doc = "doc\x00x";
+    const scope = try scopes.extractionKeyAlloc(a, doc, "units");
+    defer a.free(scope);
+    const authority: publication.Authority = .{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) };
+    const root = try keys.artifactNamedPrefixAlloc(a, doc, "asset", "units");
+    defer a.free(root);
+    var parent_ordinal: u32 = undefined;
+    const orphan = try keys.documentUnitArtifactKeyAlloc(a, doc, "units", "removed");
+    defer a.free(orphan);
+    const rows = [_]Entry{
+        .{ .name = "root", .value = "{\"unit_count\":2}" },
+        .{ .name = "\x01z", .value = "{\"text\":\"selected first\"}" },
+        .{ .name = "\x01a\x00b", .value = "{\"text\":\"selected second\"}" },
+    };
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try @import("../source_authority.zig").bind(&txn, .native, authority.namespace);
+        try txn.commit();
+    }
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(root, rows[0].value);
+        try txn.put(orphan, "{\"text\":\"obsolete\"}");
+        // Raw binary document IDs can coincide with an encoded member ID.
+        // A parent filter must resolve both units to the source's ordinal.
+        const first_key = try keys.documentUnitArtifactKeyAlloc(a, doc, "units", "z");
+        defer a.free(first_key);
+        for ([_][]const u8{ doc, first_key }, 0..) |id, i| {
+            const primary = try keys.documentKeyAlloc(a, id);
+            defer a.free(primary);
+            try txn.put(primary, "{}");
+            const identity = try @import("doc_identity.zig").ensureOrdinalForNamespaceTxn(a, &txn, db.core.identity_namespace, 1, id);
+            if (i == 0) parent_ordinal = identity.ordinal;
+        }
+        try publication.stageAuthority(&txn, .{ .mode = .activate, .namespace = authority.namespace, .authority_epoch = authority.epoch, .catalog_digest = authority.catalog_digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) });
+        for (1..3) |incarnation| {
+            var staged = rows;
+            if (incarnation == 2) staged[1] = .{ .name = "\x01future", .value = "{\"text\":\"staged\"}" };
+            var builder = manifest.Builder.init();
+            for (staged, 0..) |entry, ordinal| {
+                const encoded = try encodeEntry(a, entry);
+                defer a.free(encoded);
+                try builder.append(@intCast(ordinal), encoded);
+            }
+            var plan = try Plan.init(a, scope, try generations.Spec.init(authority, scope, @splat(3), builder.finish(), incarnation));
+            defer plan.deinit();
+            _ = try plan.begin(&txn);
+            var append = try PreparedAppend.init(a, &plan, try plan.core.load(&txn), &staged);
+            defer append.deinit();
+            _ = try append.stage(&plan, &txn);
+            if (incarnation == 1) _ = try plan.publish(&txn, null, struct {
+                pub fn validate(_: @This(), _: anytype) !void {}
+            }{});
+        }
+        try txn.commit();
+    }
+    manager_mod.test_text_backfill_batch_size = 1;
+    defer manager_mod.test_text_backfill_batch_size = null;
+    const Yield = struct {
+        fn requested(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    var token: u8 = 0;
+    {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        var first = try manager.rebuildFullTextIndexFromReadTxnSlice(store, &read, "pages", null, .{ .yield_check = .{ .ptr = &token, .is_requested = Yield.requested } });
+        defer first.deinit(a);
+        try std.testing.expectEqual(1, first.rebuilt);
+        const cursor = first.resume_key orelse return error.MissedYield;
+        var rest = try manager.rebuildFullTextIndexFromReadTxnSlice(store, &read, "pages", cursor, .{});
+        defer rest.deinit(a);
+        try std.testing.expect(rest.resume_key == null);
+        try std.testing.expectEqual(2, rest.rebuilt);
+        const snapshot = manager.textIndexEntry("pages").?.persistent.acquireSnapshot();
+        defer snapshot.release();
+        for (0..2) |i| try std.testing.expectEqual(@as(?u32, parent_ordinal), try snapshot.docOrdinal(@intCast(i)));
+    }
+    try std.testing.expectEqual(2, try manager.resetFullTextIndexForArtifactRebuild(store, "pages"));
+    var result = try db.search(a, .{ .return_mode = .member, .index_name = "pages", .full_text = .{ .match = .{ .field = "text", .text = "selected" } }, .limit = 3 });
+    defer result.deinit();
+    try std.testing.expectEqual(2, result.total_hits);
+}
 
 test "ordered artifact inventory named extraction directory resumes lookup enumeration and metadata-only retirement" {
     const alloc = std.testing.allocator;
@@ -619,6 +1400,37 @@ test "ordered artifact inventory named extraction directory resumes lookup enume
         _ = try plan.publish(&txn, null, Guard{});
         try txn.commit();
     }
+    // Split after one retained payload, not one visited key. The first
+    // position is retired, the next comes from the selected directory,
+    // and the last from another producer's legacy physical row.
+    const ReplayCheck = struct {
+        fn run(a: std.mem.Allocator, owner: *db_mod.DB, stale: []const u8, selected: []const u8, other: []const u8) !void {
+            const derived = @import("derived/derived_types.zig");
+            const versions = @import("derived/text_replay_versions.zig").TextReplayVersions;
+            const collectors = @import("document_collectors.zig");
+            const targets = [_]derived.DerivedTargetRef{.{ .kind = .full_text, .index_name = "pages" }};
+            var docs: [3]derived.DerivedDocument = undefined;
+            for (&docs, [_][]const u8{ stale, selected, other }, 0..) |*doc, key, i| {
+                doc.* = .{ .key = key, .targets = &targets, .sequence = 41 };
+                doc.setTextPosition(@intCast(i + 6));
+            }
+            var offset: usize = 0;
+            for ([_][]const u8{ "first payload", "unselected producer row" }, 0..) |expected, i| {
+                var page = try collectors.collectTextDocumentWritesForIndex(a, owner.core.store, owner.core.index_manager, docs[offset..], "pages", true, .{ .start = "", .end = "" }, .{ .unit_page_bytes = 1 });
+                defer page.deinit();
+                try std.testing.expectEqual(@as(usize, 2) - i, page.consumed);
+                try std.testing.expectEqual(0, page.missing_required);
+                try std.testing.expectEqual(1, page.docs.items.len);
+                try std.testing.expectEqualStrings(expected, page.docs.items[0].value);
+                var source = try versions.init(a, .{ .sequence = 47, .documents = docs[offset..][0..page.consumed] }, page.docs.items, null);
+                defer source.deinit();
+                try std.testing.expectEqual(try @import("../persistent.zig").DocVersion.of(41, 7 + i), page.docs.items[0].doc_version.?);
+                offset += page.consumed;
+            }
+            try std.testing.expectEqual(docs.len, offset);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, ReplayCheck.run, .{ &db, stale_key, unit_key, other_key });
     var pinned = try db.core.store.beginReadTxn();
     defer pinned.abort();
     const Selected = View(@import("../docstore.zig").DocStore.Txn);
@@ -635,6 +1447,24 @@ test "ordered artifact inventory named extraction directory resumes lookup enume
     }
     try std.testing.expectEqualStrings("first payload", (try readUnit(alloc, &pinned, unit_key)).?);
     try std.testing.expect(try readUnit(alloc, &pinned, stale_key) == null);
+    try std.testing.expectEqualStrings("first payload", (try readPublishedMember(alloc, &pinned, unit_key)).?);
+    const fetched = (try db.get(alloc, unit_key)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(fetched);
+    try std.testing.expectEqualStrings("first payload", fetched);
+    try std.testing.expect(try db.get(alloc, stale_key) == null);
+    try std.testing.expectEqualStrings("manifest", (try readPublished(alloc, &pinned, root_key)).?);
+    const PageCheck = struct {
+        fn run(a: std.mem.Allocator, txn: *UnitReader.Txn, root_key_: []const u8, unit: []const u8, stale: []const u8) !void {
+            var pages = try UnitReader.open(a, txn, "doc", "extract");
+            defer pages.deinit();
+            const root = (try pages.root(root_key_)).?;
+            try std.testing.expectEqualStrings("first payload", (try (try pages.nextPage()).get(unit, "unit\x00\xff")).?);
+            try std.testing.expect(try (try pages.nextPage()).get(stale, "stale") == null);
+            // Advancing the page never releases the borrowed root.
+            try std.testing.expectEqualStrings("manifest", root);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, PageCheck.run, .{ &pinned, root_key, unit_key, stale_key });
     var members = generations.MemberReader.init(alloc);
     defer members.deinit();
     try std.testing.expectEqualStrings("first payload", (try members.override(&pinned, unit_key, "obsolete physical row")).?);

@@ -22,6 +22,15 @@ pub const Provider = enum {
     antfly,
     openai,
     google,
+    vertex,
+
+    pub fn defaultModel(self: @This()) ?[]const u8 {
+        return switch (self) {
+            .openai => "whisper-1",
+            .vertex => "latest_long",
+            else => null,
+        };
+    }
 
     /// Mirrors `antfly_transcribing.Provider.supportsResolvedAudio`.
     pub fn supportsResolvedAudio(self: @This()) bool {

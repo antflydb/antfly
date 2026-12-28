@@ -899,3 +899,43 @@ test "document table publication backfills authenticated v6 page markup without 
     try std.testing.expectEqualStrings(page, published.value.object.get("text").?.string);
     try std.testing.expectEqual(@as(usize, 2), published.value.object.get("tables").?.array.items.len);
 }
+
+test "content aware OCR replays authenticated v0.3 PDF pages before optional diagnostics" {
+    const payload = @import("document_unit_payload.zig");
+    const a = std.testing.allocator;
+    const id: payload.Identity = .{ .document = "doc", .producer = "units", .unit = "page:000001" };
+    const unit: document_extraction.Unit = .{
+        .unit_id = @constCast(id.unit),
+        .unit_type = @constCast("page"),
+        .text = @constCast("Stored page"),
+        .method = @constCast("ocr_text"),
+        .ocr_used = true,
+        .native_text_diagnostics = .{ .invisible_runs = 1, .has_nontext_visual = true },
+    };
+    const fp = try fingerprintForVersionAlloc(a, unit, .v6);
+    defer a.free(fp);
+    const raw = try payload.encodeAlloc(a, id.document, id.producer, unit, fp, "input.pdf", "application/pdf", .{ .range_id = "r" });
+    defer a.free(raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    const root = &parsed.value.object;
+    const provenance = &root.getPtr("provenance").?.object;
+    const format = &provenance.getPtr("format_provenance").?.object;
+    for ([_]*std.json.ObjectMap{ root, provenance, format }) |mirror| {
+        const diagnostics = &mirror.getPtr("native_text_diagnostics").?.object;
+        try std.testing.expect(diagnostics.orderedRemove("glyph_mappings"));
+        try std.testing.expect(diagnostics.orderedRemove("startxref_corrected"));
+    }
+    const legacy = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    defer a.free(legacy);
+    var page = try payload.decodeAlloc(a, legacy, id);
+    defer page.deinit();
+    try std.testing.expectEqualDeep(unit.native_text_diagnostics, page.unit.native_text_diagnostics);
+
+    // Missing observations and missing required counters are distinct.
+    const diagnostics = &format.getPtr("native_text_diagnostics").?.object;
+    try std.testing.expect(diagnostics.orderedRemove("outside_page_runs"));
+    const changed = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    defer a.free(changed);
+    try std.testing.expectError(error.InvalidDocumentExtractionManifest, payload.decodeAlloc(a, changed, id));
+}

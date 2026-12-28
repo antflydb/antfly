@@ -36,6 +36,7 @@ pub fn controlAdmissionHint(bytes: []const u8) bool {
     const mode = std.enums.fromInt(@FieldType(publication.Command, "mode"), bytes[4]) orelse return false;
     return mode != .publish and mode != .append_chunks;
 }
+
 /// Document sweeps may emit one control per obligation. They can be retried
 /// independently, but only the exact command digest identifies a duplicate.
 pub fn documentControlAdmissionHint(bytes: []const u8) bool {
@@ -43,13 +44,37 @@ pub fn documentControlAdmissionHint(bytes: []const u8) bool {
     const Mode = @FieldType(publication.Command, "mode");
     return bytes[4] == @backingInt(@as(Mode, .complete_streams)) or bytes[4] == @backingInt(@as(Mode, .reconcile_units));
 }
+
+/// Locally queued pages of one immutable generation share a trailer.
+/// This is only a scheduling hint. Do not decode or hash the (potentially
+/// large) payload on the caller's thread. The worker still verifies it.
+pub fn generationAdmissionHint(bytes: []const u8) ?Digest {
+    const spec_size = @sizeOf(@FieldType(publication.ChunkGeneration, "spec"));
+    // Generation tag, spec, previous flag, retirement flag, envelope checksum.
+    const minimum = 1 + spec_size + 2 + @sizeOf(Digest);
+    if (bytes.len < minimum + 36 or bytes.len > max_encoded_bytes or !std.mem.eql(u8, bytes[0..4], magic)) return null;
+    const mode = std.enums.fromInt(@FieldType(publication.Command, "mode"), bytes[4]) orelse return null;
+    const previous: usize = switch (mode) {
+        .append_chunks => @import("artifact_chunk_manifest.zig").encoded_len,
+        .publish => 0,
+        else => return null,
+    };
+    if (bytes.len < minimum + previous + 36) return null;
+    const page = bytes[bytes.len - minimum - previous ..];
+    if (page[0] != 2 or page[1 + spec_size] != @intFromBool(previous != 0) or page[2 + spec_size + previous] != 0) return null;
+    const spec = @import("artifact_chunk_generation.zig").Spec.decode(page[1..][0..spec_size]) catch return null;
+    if (!std.mem.eql(u8, &spec.authority.namespace, bytes[6..30])) return null;
+    // The immutable spec already ends in a checksum over every field.
+    return page[1 + spec_size - @sizeOf(Digest) ..][0..@sizeOf(Digest)].*;
+}
+
 /// A pending baseline for this owner will be recomputed after apply; changing
 /// the observed Raft watermark must not enqueue another copy of its large bound.
 pub fn baselineAdmissionHint(bytes: []const u8) bool {
     return controlAdmissionHint(bytes) and bytes[4] == @backingInt(@as(@FieldType(publication.Command, "mode"), .baseline));
 }
 comptime {
-    if (@typeInfo(publication.Command).@"struct".field_names.len != 22 or
+    if (@typeInfo(publication.Command).@"struct".field_names.len != 28 or
         @typeInfo(publication.Source).@"struct".field_names.len != 5 or
         @typeInfo(publication.ArtifactSource).@"struct".field_names.len != 4 or
         @typeInfo(publication.Mutation).@"struct".field_names.len != 4 or
@@ -86,7 +111,20 @@ fn positionSize(size: *usize, value: ?Position) !void {
 pub fn encodedLength(command: publication.Command) !usize {
     var size: usize = 4 + 1 + 1 + 24 + 8 + 32 + 8 + 32 + 4 * 4 + 32 + 4;
     if (command.extraction_review_mask != null) try add(&size, 2);
+    if (command.extraction_model_binding) |binding| try add(&size, 1 + binding.len);
+    if (command.extraction_model_revision != 0) try add(&size, 8);
+    if (command.extraction_guarded_all) try add(&size, 1);
     if (command.extraction_digest_only) try add(&size, 1);
+    if (command.invocation_digest != null) try add(&size, 33);
+    if (command.invocation_input != null) try add(&size, 32);
+    if (command.invocation_replay) |page| {
+        try add(&size, 8 + 4);
+        if (page.catalog_revision != 0) try add(&size, 8);
+        for (page.rows) |row| {
+            try blobSize(&size, row.document);
+            try add(&size, row.target.len);
+        }
+    }
     if (command.execution_identity != null) try add(&size, 32);
     try blobSize(&size, command.producer_name);
     try blobSize(&size, command.producer_artifact_name);
@@ -171,7 +209,7 @@ pub fn encodeAlloc(alloc: Allocator, command: publication.Command) ![]u8 {
     const out = try alloc.alloc(u8, try encodedLength(command));
     errdefer alloc.free(out);
     var writer: Writer = .{ .bytes = out };
-    writer.write(if (command.execution_identity != null) "APB2" else magic);
+    writer.write(if (command.invocation_digest != null) "APB3" else if (command.execution_identity != null) "APB2" else magic);
     writer.byte(@backingInt(command.mode));
     writer.byte(@backingInt(command.producer_kind));
     writer.write(&command.namespace);
@@ -179,6 +217,11 @@ pub fn encodeAlloc(alloc: Allocator, command: publication.Command) ![]u8 {
     writer.write(&command.catalog_digest);
     writer.writeU64(command.producer_generation);
     writer.write(&command.publication_digest);
+    if (command.invocation_digest) |value| {
+        writer.write(&value);
+        writer.byte(publication.InvocationFlags.encode(&command));
+        if (command.invocation_input) |input| writer.write(&input);
+    }
     if (command.execution_identity) |value| writer.write(&value);
     writer.blob(command.producer_name);
     writer.blob(command.producer_artifact_name);
@@ -260,10 +303,25 @@ pub fn encodeAlloc(alloc: Allocator, command: publication.Command) ![]u8 {
         writer.byte(@intFromBool(page.retired_through != null));
         if (page.retired_through) |cursor| writer.writeU32(cursor);
     }
+    if (command.extraction_model_binding) |binding| {
+        writer.byte(if (command.extraction_model_revision == 0) 5 else 7);
+        writer.write(&binding);
+        if (command.extraction_model_revision != 0) writer.writeU64(command.extraction_model_revision);
+    }
     if (command.extraction_digest_only) writer.byte(4);
+    if (command.extraction_guarded_all) writer.byte(6);
     if (command.extraction_review_mask) |mask| {
         writer.byte(3);
         writer.byte(mask);
+    }
+    if (command.invocation_replay) |page| {
+        writer.writeU64(page.generation);
+        writer.writeU32(@intCast(page.rows.len));
+        for (page.rows) |row| {
+            writer.blob(row.document);
+            writer.write(&row.target);
+        }
+        if (page.catalog_revision != 0) writer.writeU64(page.catalog_revision);
     }
     const checksum = digest(out[0..writer.pos]);
     writer.write(&checksum);
@@ -314,6 +372,7 @@ pub const Decoded = struct {
     command: publication.Command,
 
     pub fn deinit(self: *Decoded) void {
+        if (self.command.invocation_replay) |page| self.alloc.free(page.rows);
         self.alloc.free(self.sources);
         self.alloc.free(self.artifact_sources);
         self.alloc.free(self.mutation_preconditions);
@@ -344,8 +403,9 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
     if (!std.mem.eql(u8, &expected, bytes[bytes.len - 32 ..])) return error.ArtifactCatalogCorrupt;
     var cursor: Cursor = .{ .bytes = bytes[0 .. bytes.len - 32] };
     const header = try cursor.take(4);
+    const invocation = std.mem.eql(u8, header, "APB3");
     const extended = std.mem.eql(u8, header, "APB2");
-    if (!extended and !std.mem.eql(u8, header, magic)) return error.InvalidBatchRequest;
+    if (!invocation and !extended and !std.mem.eql(u8, header, magic)) return error.InvalidBatchRequest;
     const mode = std.enums.fromInt(@FieldType(publication.Command, "mode"), try cursor.byte()) orelse return error.InvalidBatchRequest;
     const kind = std.enums.fromInt(@FieldType(publication.Command, "producer_kind"), try cursor.byte()) orelse return error.InvalidBatchRequest;
     const namespace: publication.Namespace = (try cursor.take(24))[0..24].*;
@@ -353,7 +413,13 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
     const catalog_digest: Digest = (try cursor.take(32))[0..32].*;
     const producer_generation = try cursor.readU64();
     const publication_digest: Digest = (try cursor.take(32))[0..32].*;
-    const execution_identity: ?Digest = if (extended) (try cursor.take(32))[0..32].* else null;
+    const invocation_digest: ?Digest = if (invocation) (try cursor.take(32))[0..32].* else null;
+    const flags: publication.InvocationFlags = if (invocation)
+        publication.InvocationFlags.decode(try cursor.byte()) orelse return error.InvalidBatchRequest
+    else
+        .{ .execution = extended };
+    const invocation_input: ?Digest = if (flags.input) (try cursor.take(32))[0..32].* else null;
+    const execution_identity: ?Digest = if (flags.execution) (try cursor.take(32))[0..32].* else null;
     const producer_name = try cursor.blob();
     const producer_artifact_name = try cursor.blob();
     const producer_scope_key = try cursor.blob();
@@ -468,14 +534,37 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
         else => return error.InvalidBatchRequest,
     };
     var review_mask: ?u8 = null;
+    const Binding = @import("types.zig").ModelRotation.Binding;
+    var model_binding: ?Binding = null;
+    var model_revision: u64 = 0;
     var digest_only = false;
+    var guarded_all = false;
     if (mode == .request_extraction and cursor.pos != cursor.bytes.len) {
         switch (try cursor.byte()) {
             3 => review_mask = try cursor.byte(),
             4 => digest_only = true,
+            6 => guarded_all = true,
+            5, 7 => |kind_tag| {
+                model_binding = (try cursor.take(@sizeOf(Binding)))[0..@sizeOf(Binding)].*;
+                if (kind_tag == 7) {
+                    model_revision = try cursor.readU64();
+                    if (model_revision == 0) return error.InvalidBatchRequest;
+                }
+            },
             else => return error.InvalidBatchRequest,
         }
     }
+    const replay: ?publication.InvocationPage = if (mode == .request_invocation) blk: {
+        const generation = try cursor.readU64();
+        const count = try cursor.readU32();
+        if (count == 0 or count > publication.InvocationPage.max_rows) return error.InvalidBatchRequest;
+        const rows = try alloc.alloc(publication.InvocationPage.Row, count);
+        errdefer alloc.free(rows);
+        for (rows) |*row| row.* = .{ .document = try cursor.blob(), .target = (try cursor.take(32))[0..32].* };
+        const revision = if (cursor.pos == cursor.bytes.len) 0 else try cursor.readU64();
+        break :blk .{ .generation = generation, .catalog_revision = revision, .rows = rows };
+    } else null;
+    errdefer if (replay) |page| alloc.free(page.rows);
     const chunk_generation: ?publication.ChunkGeneration = if (cursor.pos != cursor.bytes.len) blk: {
         if (try cursor.byte() != 2) return error.InvalidBatchRequest;
         const spec = (try cursor.take(252))[0..252].*;
@@ -495,6 +584,9 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
     const command: publication.Command = .{
         .mode = mode,
         .extraction_review_mask = review_mask,
+        .extraction_model_binding = model_binding,
+        .extraction_model_revision = model_revision,
+        .extraction_guarded_all = guarded_all,
         .extraction_digest_only = digest_only,
         .producer_kind = kind,
         .namespace = namespace,
@@ -503,6 +595,9 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
         .producer_name = producer_name,
         .producer_generation = producer_generation,
         .execution_identity = execution_identity,
+        .invocation_digest = invocation_digest,
+        .invocation_input = invocation_input,
+        .invocation_replay = replay,
         .producer_artifact_name = producer_artifact_name,
         .producer_scope_key = producer_scope_key,
         .sources = sources,

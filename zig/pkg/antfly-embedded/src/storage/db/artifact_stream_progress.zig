@@ -727,6 +727,34 @@ pub fn prepareCommand(alloc: std.mem.Allocator, txn: anytype, root: u128, comman
     return prepared;
 }
 
+// Unit closure authenticates the selected directory at this exact
+// materialization revision. Inspect only its immutable root. An empty
+// directory is accepted absence, distinct from a failed zero-unit root.
+fn extractionFailed(alloc: std.mem.Allocator, txn: anytype, document: []const u8, producer: []const u8) !bool {
+    const scope = try @import("artifact_generation_scope.zig").extractionKeyAlloc(alloc, document, producer);
+    defer alloc.free(scope);
+    const Directory = @import("artifact_extraction_generation.zig").View(@TypeOf(txn.*));
+    var view = (try Directory.open(alloc, txn, scope)) orelse return error.EnrichmentSourceChanged;
+    defer view.deinit();
+    if (view.plan.core.spec.output.count == 0) return false;
+    const raw = (try view.get(alloc, "root")) orelse return error.ArtifactCatalogCorrupt;
+    return switch (try @import("enrichment/document_extraction_completion.zig").publicationState(alloc, raw)) {
+        .pending => error.ArtifactPublicationPending,
+        .complete => false,
+        .failed => true,
+    };
+}
+
+/// An older receiver counts only produced and skipped streams. Upgrade
+/// before sending the final page for an actual extraction failure.
+pub fn needsFailureReader(alloc: std.mem.Allocator, txn: anytype, request: Request, plan: *const Plan, page: *const Prepared) !bool {
+    if (!page.record.closed) return false;
+    const completion = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+    const index = completion.unit_children.get(request.artifact_name) orelse return false;
+    if (try @import("artifact_catalog_activation.zig").repairFenced(txn, page.record.progress.observation.authority)) return false;
+    return extractionFailed(alloc, txn, page.document, completion.nodes[index].upstream);
+}
+
 // Only the receiver derives source outcomes from its verified streams.
 // Index coverage leaves the document's other obligations intact.
 const StreamCoverage = struct {
@@ -734,6 +762,26 @@ const StreamCoverage = struct {
     observation: Observation,
     source: publication.Source,
     transitions: []const publication.Coverage,
+    failure_reader: ?bool,
+
+    // Consumers can share a producer through several child streams. Parse
+    // each root at most once, outside the writer, and keep just the result.
+    const Failures = struct {
+        fenced: ?bool = null,
+        by_producer: std.StringHashMapUnmanaged(bool) = .empty,
+
+        fn failed(self: *@This(), a: std.mem.Allocator, txn: anytype, authority: publication.Authority, plan: *const Plan, document: []const u8, chunk: []const u8) !bool {
+            const completion = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+            const child = completion.unit_children.get(chunk) orelse return false;
+            if (self.fenced == null) self.fenced = try @import("artifact_catalog_activation.zig").repairFenced(txn, authority);
+            if (!self.fenced.?) return false;
+            const producer = completion.nodes[child].upstream;
+            if (self.by_producer.get(producer)) |previous| return previous;
+            const value = try extractionFailed(a, txn, document, producer);
+            try self.by_producer.put(a, producer, value);
+            return value;
+        }
+    };
 
     fn consumes(request: Request, index: []const u8) bool {
         if (request.consumer_indexes.len == 0) return std.mem.eql(u8, request.index_name, index);
@@ -754,7 +802,11 @@ const StreamCoverage = struct {
         var transitions: std.ArrayList(publication.Coverage) = .empty;
         const fallback = [_][]const u8{request.index_name};
         const consumers: []const []const u8 = if (request.consumer_indexes.len == 0) &fallback else request.consumer_indexes;
+        var failures: Failures = .{};
+        defer failures.by_producer.deinit(alloc);
+        const failed = try failures.failed(alloc, txn, observation.authority, plan, page.document, request.artifact_name);
         consumer: for (consumers) |index| {
+            var terminal = failed;
             var produced = page.record.progress.produced;
             // Every contributing stream must be current at this cut.
             // A missing or stale sibling will drive its own census later.
@@ -773,15 +825,16 @@ const StreamCoverage = struct {
                 };
                 try observation.merge(record.progress.observation);
                 produced = produced or record.progress.produced;
+                terminal = terminal or try failures.failed(alloc, txn, observation.authority, plan, page.document, sibling.artifact_name);
             }
             try transitions.append(owned, .{
                 .index_name = try owned.dupe(u8, index),
                 .generation = plan.coverageGeneration(index) orelse return error.ArtifactCatalogDrift,
                 .document_key = page.document,
-                .outcome = if (produced) .produced else .skipped,
+                .outcome = if (terminal) .terminal_failed else if (produced) .produced else .skipped,
             });
         }
-        return .{ .arena = arena, .observation = observation, .source = source, .transitions = transitions.items };
+        return .{ .arena = arena, .observation = observation, .source = source, .transitions = transitions.items, .failure_reader = failures.fenced };
     }
 };
 
@@ -903,6 +956,10 @@ pub fn stage(txn: anytype, root: u128, prepared: *const Prepared) !bool {
     } else if (prepared.expected != null) return error.EnrichmentSourceChanged;
     if (prepared.coverage) |credit| {
         try credit.observation.requireCurrent(txn, prepared.document);
+        // A reader upgrade can keep both the epoch and the outputs.
+        if (credit.failure_reader) |fenced| {
+            if (fenced != try @import("artifact_catalog_activation.zig").repairFenced(txn, credit.observation.authority)) return error.EnrichmentSourceChanged;
+        }
         try publication.stageCoverageForSources(prepared.alloc, txn, credit.observation.authority, &.{credit.source}, &.{}, credit.transitions);
     }
     try txn.put(&prepared.selected, prepared.encoded);

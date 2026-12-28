@@ -112,9 +112,12 @@ pub const protected_snapshot_decoder_version = protocol.quepaxa_portable_native_
 pub const consensus_proof_decoder_version = protocol.batch_protocol_version;
 pub const generation_successor_decoder_version: u16 = protocol.maximum_decodable_batch_protocol_version + 1;
 pub const context_capability: u64 = 1 << 8;
+pub const model_rotation_capability: u64 = 1 << 9;
+pub const ordered_repair_capability: u64 = 1 << 10;
 /// Snapshot and generation decoder floors do not imply support for
 /// producer seals. Probe the authenticated capability on every member.
-pub const guarded_vector_capability: u64 = 1 << 9;
+pub const guarded_vector_capability: u64 = 1 << 11;
+pub const linked_storage_capabilities = context_capability | model_rotation_capability | ordered_repair_capability | guarded_vector_capability;
 const context_protocol = protocol.batch_context_inherited_rows_protocol_version;
 
 fn validActivatedWriteProtocol(version: u16) bool {
@@ -2738,7 +2741,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .cleanup => if (work_token == null or req.sync_level != .write) return error.ShardWorkChanged,
                 }
             } else try requireRows(req);
-            const minimum = try requiredBatchProtocol(a, req);
+            const requirements = try batchRequirements(a, req);
+            const minimum = requirements.version;
             // Activate the final receipt format while all voters can still
             // accept the merge. Cleanup can then run on a cold majority.
             var required_protocol = if (private_control) |control| blk: {
@@ -2761,13 +2765,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             clock.cancellation = fence.admission_cancellation;
             const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
 
-            if (req.online_source) |command| if (command == .admit and command.admit.guarded_vectors) {
-                try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, guarded_vector_capability });
-            };
+            const required = requiredWriteCapabilities(req);
+            if (required != 0) try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, required });
 
             var prepared_json: ?[]u8 = null;
             defer if (prepared_json) |bytes| a.free(bytes);
-            if (req.commit_requires == .direct_enrichments) {
+            // A seed vote needs the same ordered read barrier and frozen
+            // effects as a direct vote. Resolution has only resolved rows.
+            if (req.commit_requires == .direct_enrichments or requirements.seed_preparation == .vote) {
                 if (self.binding.native_first) return error.CommitRequirementUnavailable;
                 if (req.prepared_enrichments_json == null) {
                     if (comptime !linked_storage) return error.CommitRequirementUnavailable;
@@ -3962,6 +3967,27 @@ fn hasOnlyPlainFullText(a: std.mem.Allocator, indexes_json: []const u8) bool {
 // These checks use the catalog contract and queue logic without a physical DB.
 const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "QuePaxa guarded admission requires producer seals independently of catalog effects" {
+        const t = std.testing;
+        try t.expectEqual(4, @popCount(linked_storage_capabilities));
+        var req: types.BatchRequest = .{ .online_source = .{ .admit = .{ .scope = .{
+            .fence = .{ .transition_id = 91, .attempt = 1, .admission_epoch = 1, .owner_group_id = 1, .peer_group_id = 2, .role = .merge_source, .namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 700 }, .catalog_digest = @splat(8) },
+            .receiver_namespace = .{ .table_id = 7, .shard_id = 2, .range_id = 701 },
+            .consumer_epoch = 4,
+            .copy_attempt = .{ .donor_term = 1, .sequence = 1 },
+        } } } };
+        try t.expectEqual(0, requiredWriteCapabilities(req));
+        const admission = &req.online_source.?.admit;
+        admission.guarded_vectors = true;
+        try t.expectEqual(guarded_vector_capability, requiredWriteCapabilities(req));
+        admission.artifact_catalog = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = protocol.model_rotation_protocol };
+        try t.expectEqual(guarded_vector_capability | model_rotation_capability, requiredWriteCapabilities(req));
+        admission.artifact_catalog.?.effect_protocol = protocol.ordered_repair_protocol;
+        try t.expectEqual(guarded_vector_capability | model_rotation_capability | ordered_repair_capability, requiredWriteCapabilities(req));
+        admission.guarded_vectors = false;
+        try t.expectEqual(model_rotation_capability | ordered_repair_capability, requiredWriteCapabilities(req));
+    }
+
     test "OCR recovery catalog sets the QuePaxa decoder floor without DAG activation" {
         var req: types.BatchRequest = .{ .artifact_catalog = .{
             .namespace = @splat(1),
@@ -3970,13 +3996,13 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         } };
         const a = std.testing.allocator;
         try std.testing.expect(!isDagActivationCommand(req));
-        try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+        try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
         req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.visual_description_protocol;
-        try std.testing.expectEqual(protocol.batch_visual_description_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+        try std.testing.expectEqual(protocol.batch_visual_description_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
         req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.caption_selection_protocol;
-        try std.testing.expectEqual(protocol.batch_caption_selection_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+        try std.testing.expectEqual(protocol.batch_caption_selection_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
         req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.content_aware_ocr_protocol;
-        try std.testing.expectEqual(protocol.batch_content_aware_ocr_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+        try std.testing.expectEqual(protocol.batch_content_aware_ocr_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
     }
 
     test "QuePaxa coalesces document writes with uncustomized full-text indexes" {
@@ -4850,11 +4876,24 @@ test "QuePaxa policy installs reject ordinary ingress and mismatched or mixed co
     try std.testing.expectError(error.InvalidBatchRequest, validatePolicyControl(req, fence));
 }
 
-fn requiredBatchProtocol(a: std.mem.Allocator, req: types.BatchRequest) !u16 {
-    return protocol.withExactEnvelopeFloor(
-        try runtime.DataServer.requiredSharedBatchProtocolVersion(a, req),
-        local.api_internal_batch.requiresExactPrepareProtocol(req),
-    ).?;
+// An online admission can carry both a guarded vector cut and a producer
+// catalog. Require the combined mask on every voter in the same probe.
+fn requiredWriteCapabilities(req: types.BatchRequest) u64 {
+    var required: u64 = 0;
+    if (req.online_source) |command| if (command == .admit and command.admit.guarded_vectors) {
+        required |= guarded_vector_capability;
+    };
+    if (types.installsCatalogEffectProtocol(req, protocol.model_rotation_protocol)) {
+        required |= model_rotation_capability;
+        if (types.installsCatalogEffectProtocol(req, protocol.ordered_repair_protocol)) required |= ordered_repair_capability;
+    }
+    return required;
+}
+
+fn batchRequirements(a: std.mem.Allocator, req: types.BatchRequest) !runtime.DataServer.RaftBatchRequirements {
+    var requirements = try runtime.DataServer.sharedBatchRequirements(a, req);
+    requirements.version = protocol.withExactEnvelopeFloor(requirements.version, local.api_internal_batch.requiresExactPrepareProtocol(req)).?;
+    return requirements;
 }
 
 fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {

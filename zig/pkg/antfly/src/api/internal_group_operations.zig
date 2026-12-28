@@ -413,6 +413,7 @@ pub const Operations = struct {
             error.StorageOwnerAdmissionPending,
             error.StorageKernelOwnerStaleDescriptor,
             error.ConcurrencyUnavailable,
+            error.ResourceTemporarilyUnavailable,
             // Routed group-local reads can already have normalized a
             // leadership, read-index or transport interruption.
             error.DistributedQueryUnavailable,
@@ -1184,7 +1185,10 @@ pub const Operations = struct {
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TableNotFound, error.NotFound => return error.NotFound,
-            else => return error.Internal,
+            else => {
+                std.log.warn("internal artifact replay failed group_id={d} err={s}", .{ group_id, @errorName(err) });
+                return error.Internal;
+            },
         }) orelse return error.NotFound;
         if (!handled.handled) return error.NotFound;
         return handled;
@@ -1215,7 +1219,10 @@ pub const Operations = struct {
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TableNotFound, error.NotFound => return error.NotFound,
-            else => return error.Internal,
+            else => {
+                std.log.warn("internal artifact replay failed group_id={d} err={s}", .{ group_id, @errorName(err) });
+                return error.Internal;
+            },
         }) orelse error.NotFound;
     }
 
@@ -2732,6 +2739,11 @@ fn consumerTests() type {
             optional_reads.vtable = &optional_vtable;
             const optional = Operations{ .reads = optional_reads, .shard_db_adapter = null };
             try std.testing.expectError(error.Unsupported, optional.algebraicPartials(alloc, .{}, 7, "docs", "{}"));
+            for ([_]anyerror{ error.ConcurrencyUnavailable, error.StorageKernelOwnerStaleDescriptor, error.StorageBusy }) |failure| {
+                fake.artifact_error = failure;
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.documentArtifactManifest(alloc, .{}, 7, "docs", "doc:a", "chunks"));
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.documentArtifactManifests(alloc, .{}, 7, "docs", "doc:a"));
+            }
             fake.artifact_error = error.ResourceBudgetExceeded;
             try std.testing.expectError(error.ResourceBudgetExceeded, operations.documentArtifactManifest(alloc, .{}, 7, "docs", "doc:a", "dense"));
             try std.testing.expectEqual(error.GroupLeaderUnavailable, mapLookupError(error.NotLeader));

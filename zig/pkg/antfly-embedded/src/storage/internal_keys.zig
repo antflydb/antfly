@@ -177,6 +177,7 @@ pub const GlobalReplayKind = enum(u8) {
     table_storage = 0x40,
     shared_pdf_consumer = 0x42,
     shared_pdf_attempt = 0x43,
+    refused_extraction = 0x5d,
     promoted_keys_state = 0x44,
     graph_expiration = 0x54,
     outcome_receipt = 0x55,
@@ -749,6 +750,15 @@ pub fn artifactRootPrefixAlloc(alloc: Allocator, doc_key: []const u8) ![]u8 {
     try appendDocumentPrefix(&list, alloc, doc_key);
     try list.append(alloc, artifact_kind);
     return try list.toOwnedSlice(alloc);
+}
+
+pub fn assetStateKeyAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8) ![]u8 {
+    var list = std.ArrayListUnmanaged(u8).empty;
+    defer list.deinit(alloc);
+    try appendDocumentPrefix(&list, alloc, doc_key);
+    try list.append(alloc, asset_state_kind);
+    try appendEncodedComponent(&list, alloc, artifact_name);
+    return list.toOwnedSlice(alloc);
 }
 
 pub fn assetStateRootPrefixAlloc(alloc: Allocator, doc_key: []const u8) ![]u8 {
