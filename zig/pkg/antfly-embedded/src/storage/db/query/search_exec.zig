@@ -18391,7 +18391,10 @@ fn searchTextQueryScoped(
         defer result.deinit();
         if (collect_score_timing) execute_ns += platform_time.monotonicNs() - execute_start_ns;
 
-        const candidates_exhausted = !collect_window_candidates or
+        // Count candidates come from the complete filter bitmap, independent
+        // of the ranked candidate window. Grouping has already removed the
+        // page by the time we decide whether to keep its exact parent count.
+        const candidates_exhausted = effective_req.count_only or !collect_window_candidates or
             candidate_limit >= full_candidate_limit or
             (result.total_hits_relation == .exact and result.total_hits <= candidate_limit);
         const candidate_ceiling_reached = candidate_limit >= candidate_ceiling;

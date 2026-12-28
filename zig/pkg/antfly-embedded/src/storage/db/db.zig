@@ -61311,7 +61311,7 @@ pub const DB = struct {
                 };
                 if (captured) |*statement| {
                     defer statement.deinit();
-                    return statement.search(alloc, req.distributed_text_stats);
+                    return statement.executeSearch(alloc, req.distributed_text_stats, .one_shot);
                 }
             }
             if ((req.read_mode == .published or req.read_mode == .at_least) and text_read) {
@@ -61334,7 +61334,7 @@ pub const DB = struct {
                         else => return err,
                     };
                     defer statement.deinit();
-                    return statement.search(alloc, bounded.distributed_text_stats);
+                    return statement.executeSearch(alloc, bounded.distributed_text_stats, .one_shot);
                 }
             }
             const snapshot_input = directSingleVectorRequest(req) orelse req;
@@ -68852,6 +68852,10 @@ pub const DB = struct {
         }
 
         pub fn search(statement: *@This(), a: Allocator, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats")) !SearchWithCapturedRequestResult {
+            return statement.executeSearch(a, term_stats, .retained);
+        }
+
+        fn executeSearch(statement: *@This(), a: Allocator, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats"), usage: RankedExecution) !SearchWithCapturedRequestResult {
             try statement.beginScopeUse();
             statement.discardReservations();
             try db_query_search.checkSearchRequestDeadline(statement.reader.request);
@@ -68859,7 +68863,7 @@ pub const DB = struct {
             try db.enforcePortableRuntimeGate();
             if (statement.reader.source == null) return error.UnsupportedQueryRequest;
             if (statement.reader.peers.len != 0 and term_stats.len != 0) return error.UnsupportedQueryRequest;
-            return db.executeRankedStatement(a, statement, term_stats, &.{}, false);
+            return db.executeRankedStatement(a, statement, term_stats, &.{}, usage);
         }
 
         /// Only the winning page should pay for expansion. The coordinator
@@ -68892,7 +68896,7 @@ pub const DB = struct {
             if (per_list.len != 1 or reader.peers.len != 0) return error.UnsupportedQueryRequest;
             try db_query_search.checkSearchRequestDeadline(reader.request);
             try reader.db.enforcePortableRuntimeGate();
-            return reader.db.executeRankedStatement(a, statement, per_list[0], &.{}, true);
+            return reader.db.executeRankedStatement(a, statement, per_list[0], &.{}, .defer_matches);
         }
 
         /// Resolve the source in this owner's ordinal namespace. A unit
@@ -69001,7 +69005,7 @@ pub const DB = struct {
             if (per_list.len == 1) return statement.search(a, per_list[0]);
             try db_query_search.checkSearchRequestDeadline(statement.reader.request);
             try statement.reader.db.enforcePortableRuntimeGate();
-            return statement.reader.db.executeRankedStatement(a, statement, &.{}, per_list, false);
+            return statement.reader.db.executeRankedStatement(a, statement, &.{}, per_list, .retained);
         }
     };
 
@@ -69588,7 +69592,10 @@ pub const DB = struct {
         return .{ .reserved_vectors = reserved_vectors, .unprotected_primary = primary, .temporal_planned = constraints != null, .temporal = projection, .temporal_decline = decline, .constraints = constraints orelse &.{}, .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
     }
 
-    fn executeRankedStatement(self: *DB, a: Allocator, statement: *RankedStatement, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats"), list_stats: ListStats, defer_matches: bool) !SearchWithCapturedRequestResult {
+    const RankedExecution = enum { one_shot, retained, defer_matches };
+
+    fn executeRankedStatement(self: *DB, a: Allocator, statement: *RankedStatement, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats"), list_stats: ListStats, usage: RankedExecution) !SearchWithCapturedRequestResult {
+        const defer_matches = usage == .defer_matches;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const reader = &statement.reader;
@@ -69699,11 +69706,10 @@ pub const DB = struct {
             break :blk try composition.run(a, combined);
         } else try db_query_search.searchTextQuery(a, selection, term, execution);
         errdefer result.deinit();
-        // Fusion owns its hits and the reduction window copied every key.
-        // The remaining passes use only the immutable text and primary views.
-        // A retained shard can be evaluated again under the same pin.
-        // Keep its original vector view until the owner releases it.
-        if (!statement.retain_lists) statement.releaseVector();
+        // Only the one-shot DB search may drop the catalog lease before
+        // reduction. A reusable statement needs its original vector pins
+        // even when the caller requested a fused result without per-list hits.
+        if (usage == .one_shot) statement.releaseVector();
         try db_query_search.checkSearchRequestDeadline(request);
         if (aggregates.len != 0) {
             if (builtin.is_test) try checkStatementReductionFailure();
@@ -155703,6 +155709,19 @@ fn checkPublishedSource(comptime chunks: bool, comptime lite: bool) !void {
         grouped.limit = 3;
         grouped.read_mode = null;
         {
+            db_query_search.test_grouped_candidate_budget = 1;
+            defer db_query_search.test_grouped_candidate_budget = null;
+            var count = grouped;
+            count.aggregations_json = "";
+            count.count_only = true;
+            count.read_mode = .published;
+            var parents = try db.search(a, count);
+            defer parents.deinit();
+            try std.testing.expectEqual(0, parents.hits.len);
+            try std.testing.expectEqual(3, parents.total_hits);
+            try std.testing.expect(parents.total_hits_relation == .exact);
+        }
+        {
             // Cancel after ranking the parents. No partial result may escape,
             // and the next request must be able to reuse the snapshot.
             const Cancel = struct {
@@ -156844,6 +156863,12 @@ fn checkHybridAggregation(comptime lite: bool) !void {
         // The three-neighbor window includes c, d and b. The two text
         // matches add a and b, so four distinct rows contribute to the sum.
         try std.testing.expectEqual(@as(f64, 112), try std.fmt.parseFloat(f64, old.result.statement_aggregations[0].value_json.?));
+        var repeated = try before.searchComponents(a, &.{&.{}});
+        defer repeated.result.deinit();
+        try std.testing.expectEqual(old.result.hits.len, repeated.result.hits.len);
+        for (old.result.hits, repeated.result.hits) |first, again| try std.testing.expectEqualStrings(first.id, again.id);
+        try std.testing.expectEqual(@as(f64, 112), try std.fmt.parseFloat(f64, repeated.result.statement_aggregations[0].value_json.?));
+
         var scoped_page = try during.search(a, &.{});
         defer scoped_page.result.deinit();
         try std.testing.expectEqual(2, scoped_page.result.hits.len);
