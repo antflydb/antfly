@@ -753,10 +753,12 @@ test "QuePaxa orders scoped restore controls through a linked owner" {
             var prepared = try local.api_internal_batch.parseInternalBatchRequest(a, encoded);
             defer prepared.deinit(a);
             const mutation: mounted.RestoreMutation = .{ .batch = prepared.req, .predecessor = 0 };
+            try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireLocalDecoderVersion(mounted.decoder_version));
             try std.testing.expectError(error.ApplicationDecoderUnavailable, table_host.restore(a, cfg.group, binding.table, mutation, descriptor, .{}));
             try std.testing.expectEqual(0, log.committed);
             try std.testing.expectEqual(0, try sink.appliedIndex(cfg.group));
             peer.config.decoder_version = mounted.decoder_version;
+            try peer.requireLocalDecoderVersion(mounted.decoder_version);
             const begun = try table_host.restore(a, cfg.group, binding.table, mutation, descriptor, .{});
             try std.testing.expectEqual(2, begun);
             var progress: staging.Progress = .{ .scope = scope, .source_generation_proofs_complete = true };

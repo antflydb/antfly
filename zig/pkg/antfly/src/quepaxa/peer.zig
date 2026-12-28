@@ -1667,11 +1667,17 @@ pub fn Peer(comptime Log: type) type {
             return got.message.decoder_version >= required;
         }
 
+        /// The local decoder ceiling is fixed for this process. Waiting for
+        /// remote routes to open cannot change it.
+        pub fn requireLocalDecoderVersion(self: *const Self, required: u16) !void {
+            if (required == 0 or self.config.decoder_version < required) return error.ApplicationDecoderUnavailable;
+        }
+
         /// Capability activation needs the entire protected membership.
         /// Callers still have to commit the activation in this configuration.
         /// An older binary, an unavailable member or a sealed log fails closed.
         pub fn requireDecoderVersion(self: *Self, required: u16) !void {
-            if (required == 0 or self.config.decoder_version < required) return error.ApplicationDecoderUnavailable;
+            try self.requireLocalDecoderVersion(required);
             for (0..n) |voter| {
                 if (!try self.decoderReady(voter, required, .capability)) return error.ApplicationDecoderUnavailable;
             }
@@ -1690,7 +1696,7 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn requireProbeQuorum(self: *Self, required: u16, eligible: []const u64, purpose: ProbePurpose) !void {
-            if (required == 0 or self.config.decoder_version < required) return error.ApplicationDecoderUnavailable;
+            try self.requireLocalDecoderVersion(required);
             const Calls = RemoteCalls(decoderReady);
             var events: [n]Calls.Event = undefined;
             var calls = Calls.init(self.io, &events);
