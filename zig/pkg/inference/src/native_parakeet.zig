@@ -314,14 +314,14 @@ pub const Model = struct {
             }
         };
         try parakeet_arch.validateWeights(config, names, WeightNames.contains);
-        // The decode runs on the encoder's backend under the device gate, a
-        // long transcription's windows encoding in batched forwards and
-        // decoding in one batch. `ANTFLY_PARAKEET_TDT_LANE=1` (Metal) puts
-        // the decoder on a lane of its own beside the next window's encoder
-        // instead: that measured slower from 60 s up (F16 decode: 180 s 478
-        // against 423 ms, 600 s 1,674 against 1,617; see plan-execution.md,
-        // "Parakeet's TDT decode in F16").
-        const device_lane = backend == .metal and config.head == .tdt and platform.env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_LANE", false);
+        // On Metal the decode has a lane of its own (a second runtime and
+        // command queue), so one caller's decode runs beside another's
+        // encoder forward; a long transcription's windows encode in batched
+        // forwards and decode in one batch on the lane. Measured against
+        // decoding on the encoder's backend, it is level on single requests
+        // and 14 and 11% faster with four and eight at once
+        // (plan-execution.md, "Parakeet's TDT decode in F16").
+        const device_lane = backend == .metal and config.head == .tdt;
         // Host tensors of a planned forward live in one planned arena.
         const planned = planEnabled() and !profile_sections;
         const arena: ?*plan_mod.Arena = if (backend == .native and planned) try plan_mod.Arena.create(allocator) else null;
