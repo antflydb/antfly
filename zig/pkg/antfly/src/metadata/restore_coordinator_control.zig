@@ -99,7 +99,7 @@ var diagnostics: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gat
 
 fn applyInner(svc: anytype, alloc: std.mem.Allocator, command_json: []const u8, request: operation.RequestContext, compact: bool) ![]u8 {
     try request.ensureActive();
-    var command = try staging.parseCommand(alloc, command_json);
+    var command = try staging.parseSubmission(alloc, command_json);
     defer command.deinit();
     if (@hasDecl(@TypeOf(svc.*), "prepareRestoreChange")) try svc.prepareRestoreChange(request);
     try metadata_service.ensureQueryPopulationDecoderWithContext(svc, command_json, request);

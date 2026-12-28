@@ -501,6 +501,8 @@ pub const ByteRange = @import("byte_range.zig").ByteRange;
 
 pub const DocStoreOptions = struct {
     directory_key: ?lsm_backend.DirectoryKey = null,
+    /// A writable cold reopen must not initialize a missing envelope or WAL.
+    create_if_missing: bool = true,
     map_size: usize = 256 * 1024 * 1024,
     no_sync: bool = false,
     no_meta_sync: bool = false,
@@ -1963,7 +1965,7 @@ pub const DocStore = struct {
             .directory_key = opts.directory_key,
             .backend = .{
                 .read_only = opts.read_only,
-                .create_if_missing = !opts.read_only,
+                .create_if_missing = opts.create_if_missing and !opts.read_only,
             },
             .wal_enabled = !opts.read_only,
         });

@@ -170,6 +170,10 @@ pub fn isPrivacyFindingsPath(path: []const u8) bool {
     return tablePathWithSuffix(path, "/privacy/findings", false);
 }
 
+pub fn isDependencyImpactPath(path: []const u8) bool {
+    return tablePathWithSuffix(path, "/dependencies/impact", false);
+}
+
 // Match both public table address forms without allocation or percent decoding.
 // Encoded slashes remain one name component; extra/empty segments never match.
 fn tablePathWithSuffix(raw: []const u8, suffix: []const u8, internal: bool) bool {

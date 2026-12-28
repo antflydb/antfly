@@ -30,6 +30,43 @@ const lsm_backend = @import("lsm_backend/mod.zig");
 
 var test_post_publish_failures: std.atomic.Value(u32) = .init(0);
 
+/// Only canonical decimal components emitted by generation writers may
+/// identify a disposable file. Leave similar names to an explicit audit.
+pub fn fileNumber(comptime T: type, digits: []const u8, comptime minimum: T) ?T {
+    if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) return null;
+    for (digits) |byte| if (!std.ascii.isDigit(byte)) return null;
+    const value = std.fmt.parseUnsigned(T, digits, 10) catch return null;
+    return if (value >= minimum) value else null;
+}
+
+pub fn fileGeneration(name: []const u8, prefix: []const u8, suffix: []const u8, comptime minimum: u64) ?u64 {
+    if (name.len <= prefix.len + suffix.len or !std.mem.startsWith(u8, name, prefix) or !std.mem.endsWith(u8, name, suffix)) return null;
+    return fileNumber(u64, name[prefix.len .. name.len - suffix.len], minimum);
+}
+
+/// Before initializing a protected root without CURRENT, check for a durable
+/// authority marker and every WAL generation. Publication can retire wal-1.
+/// Builders can stage empty WALs, but a nonempty one needs recovery before
+/// startup reclamation can decide which files are disposable.
+pub fn needsRecoveryWithoutCurrent(
+    alloc: Allocator,
+    storage: lsm_backend.Storage,
+    root_dir: []const u8,
+    comptime parse_generation: fn ([]const u8) ?u64,
+    comptime authority_name: ?[]const u8,
+) !bool {
+    const names = try storage.listFileNamesAlloc(alloc, root_dir);
+    defer lsm_backend.Storage.freeFileNames(alloc, names);
+    for (names) |name| {
+        if (authority_name) |marker| if (std.mem.eql(u8, name, marker)) return true;
+        if (parse_generation(name) == null) continue;
+        const path = try std.fs.path.join(alloc, &.{ root_dir, name });
+        defer alloc.free(path);
+        if (try storage.fileSize(path) != 0) return true;
+    }
+    return false;
+}
+
 pub fn replaceImmutable(
     alloc: Allocator,
     storage: lsm_backend.Storage,

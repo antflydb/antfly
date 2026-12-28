@@ -17,6 +17,7 @@
 //! mutation fence; no live recapture is permitted after its pinned receipt.
 //! Artifact serialization and hashing run only against the durable seal.
 const std = @import("std");
+const snapshot_files = @import("antfly_runtime_fs").snapshot_files;
 const ledger = @import("online_source.zig");
 const seal = @import("native_backup_seal.zig");
 const backup = @import("native_backup.zig");
@@ -318,7 +319,7 @@ pub fn preparePublication(db: *DB, scope: ledger.Scope, cancellation: Cancellati
     defer backend.close();
     var store = try @import("../docstore.zig").DocStore.openRuntime(alloc, try backend.runtimeStore(alloc, .{ .name = "docs" }));
     defer store.close();
-    const file = try std.Io.Dir.cwd().createFile(io, artifact_path, .{ .read = true, .truncate = true });
+    const file = try snapshot_files.createFile(io, .cwd(), artifact_path, .preserve);
     defer file.close(io);
     const storage = @import("source_artifact_file.zig");
     var archive = try storage.Artifact.init(alloc, io, file, db.core.primary_store_owner.storageMount(), scope.pin(), .create);

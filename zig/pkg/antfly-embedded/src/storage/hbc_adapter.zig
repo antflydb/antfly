@@ -10828,6 +10828,14 @@ pub const HBCIndex = struct {
         self: *HBCIndex,
         options: backend_types.BulkIngestFinishOptions,
     ) !void {
+        try self.finishStreamingReplayAtBoundary(options, null);
+    }
+
+    pub fn finishStreamingReplayAtBoundary(
+        self: *HBCIndex,
+        options: backend_types.BulkIngestFinishOptions,
+        boundary: ?leann_store_mod.ReplayBoundary,
+    ) !void {
         const finishing_outermost = self.write_session_depth == 1 and self.write_session_kind == .streaming_replay;
         const needs_explicit_sync = finishing_outermost and self.writeSessionFinishNeedsExplicitDurableSync();
         try self.finishWriteSessionWithOptions(.streaming_replay, options);
@@ -10842,6 +10850,13 @@ pub const HBCIndex = struct {
         {
             self.experimental_posting_capture_owner = .source_handoff;
         }
+        if (finishing_outermost) if (boundary) |cut| {
+            // The graph must not advertise coverage until the backend
+            // session (including any explicit durability barrier) succeeds.
+            const graph = self.leann orelse return error.InvalidDerivedApplyState;
+            if (needs_explicit_sync) try self.env_owner.sync(true);
+            return graph.syncReplayBoundary(cut);
+        };
         if (needs_explicit_sync) {
             try self.sync(true);
         } else if (finishing_outermost) {
@@ -10913,7 +10928,7 @@ pub const HBCIndex = struct {
         const posting_root = try std.fs.path.join(alloc, &.{ backend.root_dir, "posting-segments" });
         defer alloc.free(posting_root);
         var opened = try posting_segment_store_mod.Store.openScopedWithSegments(alloc, backend.storage, posting_root, backend.read_only, authoritative, scope);
-        if (!backend.read_only) _ = opened.store.reclaimUnreferencedFiles() catch |err| {
+        if (!backend.read_only) _ = opened.store.reclaimStartupFiles() catch |err| {
             std.log.warn("posting startup cleanup deferred root={s} err={s}", .{ posting_root, @errorName(err) });
         };
         return opened;
@@ -10965,11 +10980,12 @@ pub const HBCIndex = struct {
         var options = lsm_options;
         var compatibility_key: ?*lsm_backend.WalProtection = null;
         if (lsm_options.posting_scope) |scope| {
-            if (scope.parent.index_format != .graph) return error.LsmDirectoryIndexProtectionRequired;
+            try scope.parent.requireIndexMetadata();
             if (config.storage_backend == .lsm) {
                 if (options.backend_options.directory_key != null or options.backend_options.wal_protection != null) return error.InvalidArgument;
                 const child = try alloc.create(lsm_backend.WalProtection);
-                child.* = lsm_backend.IndexLsmScope.hbcCompatibility(scope.parent, &scope.name_hash);
+                errdefer alloc.destroy(child);
+                child.* = try lsm_backend.IndexLsmScope.hbcCompatibility(scope.parent, &scope.name_hash);
                 compatibility_key = child;
                 options.backend_options.wal_protection = child;
             }
@@ -13108,6 +13124,23 @@ pub const HBCIndex = struct {
         self.deinitWithBackendDisposition(false);
     }
 
+    /// Drain the optional builder before capturing a final writer extent.
+    /// Called with foreground and worker mutations stopped and no apply or
+    /// backup locks held. Repeated teardown finds no remaining candidate.
+    pub fn finishPostingCheckpointForClose(self: *HBCIndex) void {
+        if (self.joinPostingCheckpointForClose()) {
+            if (self.experimental_posting_write_store) |*posting_store| {
+                _ = self.publishCompletedExperimentalPostingCheckpointBuild(posting_store) catch |err| {
+                    // The committed WAL remains authoritative. Graceful close
+                    // may leave compaction debt, but never converts optional
+                    // cleanup failure into loss of an acknowledged mutation.
+                    std.log.warn("dense posting idle checkpoint publication deferred during close err={s}", .{@errorName(err)});
+                };
+            }
+        }
+        self.discardExperimentalPostingCheckpointBuild();
+    }
+
     /// Test and fault-injection teardown that discards unsynced backend state
     /// instead of performing a graceful close. Production recovery code does
     /// not call this; it exists to exercise the exact interrupted-session
@@ -13128,17 +13161,7 @@ pub const HBCIndex = struct {
             store.deinit();
             self.leann = null;
         }
-        if (!abandon_after_crash and self.joinPostingCheckpointForClose()) {
-            if (self.experimental_posting_write_store) |*posting_store| {
-                _ = self.publishCompletedExperimentalPostingCheckpointBuild(posting_store) catch |err| {
-                    // The committed WAL remains authoritative. Graceful close
-                    // may leave compaction debt, but never converts optional
-                    // cleanup failure into loss of an acknowledged mutation.
-                    std.log.warn("dense posting idle checkpoint publication deferred during close err={s}", .{@errorName(err)});
-                };
-            }
-        }
-        self.discardExperimentalPostingCheckpointBuild();
+        if (abandon_after_crash) self.discardExperimentalPostingCheckpointBuild() else self.finishPostingCheckpointForClose();
         self.clearExperimentalPostingMutationBase();
         self.experimental_posting_reads_enabled.store(false, .release);
         self.clearExperimentalPostingReadGeneration();
@@ -13242,6 +13265,14 @@ pub const HBCIndex = struct {
     pub fn sync(self: *HBCIndex, force: bool) !void {
         if (self.leann) |store| try store.sync();
         try self.env_owner.sync(force);
+    }
+
+    /// Only the streaming window owner may defer a graph flush. Its
+    /// successful outermost finish persists the graph before progress.
+    pub fn syncWithinReplayWindow(self: *HBCIndex) !void {
+        if (self.leann != null and self.write_session_depth == 1 and self.write_session_kind == .streaming_replay)
+            return self.env_owner.syncReplayState();
+        return self.syncReplayState();
     }
 
     pub fn syncReplayState(self: *HBCIndex) !void {
@@ -50973,7 +51004,7 @@ test "enrolled HBC compatibility LSM replays its own encrypted log after a crash
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(109), @splat(41));
     defer parent.deinit();
     parent.index_format = .graph;
-    const scope = posting_segment_store_mod.DirectoryScope.init(&parent, "profiles");
+    const scope = try posting_segment_store_mod.DirectoryScope.init(&parent, "profiles");
     const options: hbc_backend.LsmOptions = .{ .posting_scope = scope, .backend_options = .{ .flush_threshold = 1 << 20 } };
     const cfg: HBCConfig = .{ .dims = 2, .metric = .l2_squared, .storage_backend = .lsm };
     const marker = "secret-patient-vector-measurement";
@@ -50996,7 +51027,7 @@ test "enrolled HBC compatibility LSM replays its own encrypted log after a crash
         try std.testing.expect(std.mem.indexOf(u8, wal, marker) == null);
     }
     try std.testing.expectError(error.LsmWalKeyRequired, HBCIndex.open(a, path.ptr, cfg));
-    const other = posting_segment_store_mod.DirectoryScope.init(&parent, "other");
+    const other = try posting_segment_store_mod.DirectoryScope.init(&parent, "other");
     try std.testing.expectError(error.AuthenticationFailed, HBCIndex.openWithLsmOptions(a, path.ptr, cfg, .{ .posting_scope = other }));
     {
         var cold = try HBCIndex.openWithLsmOptions(a, path.ptr, cfg, options);
@@ -51025,7 +51056,7 @@ test "enrolled large quantized posting directory cold-opens and leases individua
     var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(82), @splat(24));
     owner.index_format = .graph;
     defer owner.deinit();
-    const scope = posting_segment_store_mod.DirectoryScope.init(&owner, "enrolled-leaves");
+    const scope = try posting_segment_store_mod.DirectoryScope.init(&owner, "enrolled-leaves");
     const leaves = 144;
     const dims = 512;
     const count = 6000;
@@ -51171,7 +51202,7 @@ test "enrolled large vector metadata directory leases selected rows and streams 
     var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(89), @splat(51));
     owner.index_format = .graph;
     defer owner.deinit();
-    const scope = posting_segment_store_mod.DirectoryScope.init(&owner, "enrolled-vector-metadata");
+    const scope = try posting_segment_store_mod.DirectoryScope.init(&owner, "enrolled-vector-metadata");
     const rows = 36_864;
     const marker = "confidential-vector-metadata-patient";
     var tp: TestPath = .{};

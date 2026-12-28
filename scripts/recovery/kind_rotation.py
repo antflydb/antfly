@@ -19,10 +19,10 @@
 import json
 import multiprocessing
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
-from recovery.kind import delete_resource, rotation_inventory
+from recovery.kind import ROTATION_STOPS, delete_resource, rotation_inventory
 from recovery.rolling import digest
 from recovery.evidence import unique_fields
 
@@ -42,6 +42,15 @@ _BINDING = "antfly.io/rotation-checkpoint"
 
 
 @dataclass(frozen=True)
+class _Boundary:
+    """Public resource identities observed before starting a fresh worker."""
+
+    checkpoint: str
+    pin: str | None
+    pod_uid: str | None
+
+
+@dataclass(frozen=True)
 class Rotation:
     run: Callable
     kube: list
@@ -52,6 +61,7 @@ class Rotation:
     preparation: dict
     interruption: dict
     replacement: dict
+    prior: _Boundary | None = None
 
     @property
     def name(self):
@@ -217,12 +227,18 @@ class Rotation:
         return uid
 
     def reconcile(self, boundary=lambda _: None, *, inject=False):
-        # A fresh worker receives only the plan. In particular it cannot
-        # reconstruct missing predecessor evidence from the current keys.
+        # Recover the inventory from Kubernetes. The supervisor supplies only
+        # identities to recheck before changing any observed resource.
         claim = self.check_claim()
         pin = claim.get("annotations", {}).get(_BINDING)
         config = self.get("configmap", self.name + "-rotation")
         pod = self.get("pod", self.name)
+        if self.prior is not None and (
+            pin != self.prior.pin
+            or self.load(config)[2] != self.prior.checkpoint
+            or (pod["metadata"]["uid"] if pod else None) != self.prior.pod_uid
+        ):
+            raise RuntimeError("rotation resources changed across worker restart")
         if pin is None:
             # Until the claim independently pins the inventory, compare it
             # with the original pod logs, even after a failed create response.
@@ -232,9 +248,13 @@ class Rotation:
             if config is None:
                 self.checkpoint(record)
                 boundary("checkpointed")
-                config = self.get("configmap", self.name + "-rotation")
+            # Reading the original logs may block. Recheck the immutable
+            # object before pinning its identity on the PVC.
+            config = self.get("configmap", self.name + "-rotation")
             _, _, binding = self.load(config)
-            if binding != digest([config["metadata"]["uid"], record]):
+            if binding != digest([config["metadata"]["uid"], record]) or (
+                self.prior is not None and binding != self.prior.checkpoint
+            ):
                 raise RuntimeError("checkpoint differs from original receipts")
             # A concurrent claim update cannot receive a stale binding.
             self.run(
@@ -263,6 +283,9 @@ class Rotation:
         if pod and pod["spec"]["initContainers"][0]["name"] == "interrupt-rotation":
             uid = self.verify_interruption(pod, before, binding)
             delete_resource(self.run, self.kube, "pods", self.name, uid)
+            # Restart with a partially rewrapped volume and neither pod's
+            # logs. The new worker must recover from the pinned inventory.
+            boundary("interruption_removed")
             pod = None
         if pod is None:
             self.check_binding(binding)
@@ -297,22 +320,18 @@ class Rotation:
     def exercise(self):
         # Spawn instead of forking the parent with its credentials and
         # port-forward descriptors. A crash must happen at each intended cut.
-        for cut, expected in (
-            ("checkpointed", 69),
-            ("pinned", 70),
-            ("deleted", 71),
-            ("rewrapped", 73),
-            ("created", 72),
-        ):
+        stops = []
+        rotation = self
+        for cut, expected in ROTATION_STOPS:
             worker = multiprocessing.get_context("spawn").Process(
-                target=self._worker, args=(cut, expected)
+                target=rotation._worker, args=(cut, expected)
             )
             worker.start()
             worker.join()
             if worker.exitcode != expected:
                 raise RuntimeError(f"rotation worker missed {cut} boundary")
             if cut == "checkpointed":
-                _, before, original = self.load(
+                prepared, before, original = self.load(
                     self.get("configmap", self.name + "-rotation")
                 )
             else:
@@ -320,13 +339,26 @@ class Rotation:
                 # check that the supervisor observed one checkpoint throughout,
                 # even if both the PVC annotation and ConfigMap are replaced.
                 self.check_binding(original)
-            if cut == "rewrapped":
+            if cut in ("checkpointed", "pinned"):
+                uid = prepared
+            elif cut == "rewrapped":
                 # The pod can disappear before the next worker starts. Its UID
                 # and exit status alone cannot establish the intended crash.
-                interrupted = self.verify_interruption(
+                uid = interrupted = self.verify_interruption(
                     self.get("pod", self.name), before, original
                 )
-        prepared, inventory, binding, pod = self.reconcile()
-        if binding != original:
-            raise RuntimeError("rotation checkpoint changed across restart")
-        return interrupted, prepared, inventory, binding, pod
+            elif cut in ("deleted", "interruption_removed"):
+                if self.get("pod", self.name) is not None:
+                    raise RuntimeError("unexpected pod at rotation restart")
+                uid = None
+            stops.append(cut)
+            if cut != "created":
+                pin = None if cut == "checkpointed" else original
+                rotation = replace(self, prior=_Boundary(original, pin, uid))
+
+        # The final worker already created the successor. Reconciliation here
+        # could silently recreate a lost pod and certify a different restart.
+        pod = self.get("pod", self.name)
+        self.check_manifest(pod, self.replacement, original)
+        self.check_binding(original)
+        return interrupted, prepared, before, original, pod, stops

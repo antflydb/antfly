@@ -468,6 +468,8 @@ pub const Config = struct {
     /// total, including dedicated worker reservations, under the aggregate
     /// process ceiling.
     lane_limits: threaded_io_limits.BackendRuntimeLaneLimits = .{},
+    /// Applies only to the owned executor behind BackendRuntime.io().
+    minimum_durable_stack_size: usize = 0,
     /// Optional caller-owned I/O interfaces. These make the production
     /// runtime usable with deterministic `std.Io` implementations without
     /// teaching it about VOPR or any concrete backend. The caller must keep
@@ -478,6 +480,12 @@ pub const Config = struct {
     /// runtimes use this for lifecycle locks and durable metadata without
     /// acquiring a worker executor. It must outlive the runtime.
     filesystem_io: ?Io = null,
+
+    /// The API dispatches blocking catalog work to the durable executor.
+    /// Set its stack budget before starting even the first worker.
+    pub const catalog_server: Config = .{
+        .minimum_durable_stack_size = @import("../runtime_thread_config.zig").catalog_stack_size,
+    };
 };
 
 const IoReceiver = @import("antfly_runtime_abi").io_abi.Receiver;
@@ -722,6 +730,10 @@ pub const OwnerMaintenanceProbe = struct {
 };
 
 fn initIoLane(alloc: Allocator, concurrent_limit: u32) !*IoImpl {
+    return initIoLaneWithStack(alloc, concurrent_limit, 0);
+}
+
+fn initIoLaneWithStack(alloc: Allocator, concurrent_limit: u32, minimum_stack_size: usize) !*IoImpl {
     if (comptime is_hostless) {
         return error.UnsupportedPlatform;
     } else {
@@ -732,6 +744,7 @@ fn initIoLane(alloc: Allocator, concurrent_limit: u32) !*IoImpl {
         // ceiling prevents any lane from converting a transient fan-out spike
         // into an unbounded kernel-thread/stack reservation ratchet.
         io_impl.* = Io.Threaded.init(alloc, .{
+            .stack_size = @max((Io.Threaded.InitOptions{}).stack_size, minimum_stack_size),
             .async_limit = boundedIoAsyncLimit(concurrent_limit),
             .concurrent_limit = .limited(concurrent_limit),
         });
@@ -1099,7 +1112,7 @@ pub const BackendRuntime = struct {
             if (comptime is_hostless) {
                 return error.UnsupportedPlatform;
             } else {
-                const io_impl = try initIoLane(alloc, config.lane_limits.durable_background);
+                const io_impl = try initIoLaneWithStack(alloc, config.lane_limits.durable_background, config.minimum_durable_stack_size);
                 errdefer deinitIoLane(alloc, io_impl);
                 const threaded_jobs = try alloc.create(ThreadedDurableJobLane);
                 errdefer alloc.destroy(threaded_jobs);
@@ -3170,6 +3183,22 @@ test "LSM owner snapshot keeps its prefix boundary during concurrent label growt
     try std.testing.expectEqual(@as(usize, 2), next_snapshot.len);
 }
 
+test "backend runtime catalog server reserves stack only on the durable SQL lane" {
+    if (is_hostless or builtin.single_threaded) return error.SkipZigTest;
+    const default_stack = (Io.Threaded.InitOptions{}).stack_size;
+    const catalog_stack = if (builtin.mode == .debug) @max(default_stack, 32 * 1024 * 1024) else default_stack;
+
+    var handle = try BackendRuntimeHandle.init(std.testing.allocator, .catalog_server);
+    defer handle.deinit();
+    const runtime = handle.ptr();
+    try std.testing.expectEqual(catalog_stack, runtime.io_impl.?.stack_size);
+    try std.testing.expectEqual(Io.Limit.limited(runtime.lane_limits.durable_background), runtime.io_impl.?.concurrent_limit);
+
+    var api = try runtime.acquireApiLane();
+    defer api.release();
+    try std.testing.expectEqual(default_stack, runtime.api_io_impl.load(.acquire).?.stack_size);
+}
+
 test "backend runtime API lane leases expose and release the interface" {
     if (builtin.os.tag == .freestanding) return;
 
@@ -3177,6 +3206,7 @@ test "backend runtime API lane leases expose and release the interface" {
     defer handle.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), handle.ptr().outstandingApiLeases());
+    try std.testing.expectEqual((Io.Threaded.InitOptions{}).stack_size, handle.ptr().io_impl.?.stack_size);
     try std.testing.expect(handle.ptr().api_io_impl.load(.acquire) == null);
     try std.testing.expect(handle.ptr().inference_io_impl.load(.acquire) == null);
     try std.testing.expect(handle.ptr().control_io_impl.load(.acquire) == null);

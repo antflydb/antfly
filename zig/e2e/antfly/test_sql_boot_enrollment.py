@@ -34,6 +34,8 @@ from conftest import (
     StandaloneAntflyServer,
     StatefulAntflyServer,
     internal_service_headers,
+    raise_if_server_process_exited,
+    raise_request_error_with_logs,
     resolve_binary_path,
     setting_authority_header,
 )
@@ -50,6 +52,17 @@ def _close_cleanly(server):
     process.send_signal(signal.SIGTERM)
     assert process.wait(timeout=30) == 0, server.debug_logs()
     server.pause()
+
+
+def _native_shutdown_diagnostics(server):
+    # Keep the evidence for this exit even if startup fills the log tail.
+    # Only surface the typed shutdown fields, never SQL or proof payloads.
+    return re.findall(
+        r"native SQL owner proof incomplete stage=\w+ err=\w+|"
+        r"native SQL shutdown incomplete stage=\w+ generation=\d+ err=\w+ "
+        r"remaining_ms=\d+ admission_closed=\d+ live=\d+ opening=\d+ failed_closes=\d+",
+        server.debug_logs(),
+    )[-2:]
 
 
 def _metadata_runs(server):
@@ -77,16 +90,37 @@ def _single_range_enforced(api, table):
     )
 
 
-def _sql(server, statement, *, api_url=None):
+def _sql(server, statement, *, api_url=None, recovery_probe=False):
     deadline = time.monotonic() + 30
+    # Standalone listener readiness permits a 401 on /status. Wait for the
+    # first crash-reset SELECT on the same process, never replay a mutation.
+    probe = recovery_probe and statement.startswith("SELECT ")
     while True:
-        response = requests.post(
-            (api_url or server.api_url) + "/sql",
-            json={"statement": statement},
-            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-            timeout=30,
-        )
-        result = response.json()
+        try:
+            timeout = 30
+            if probe:
+                raise_if_server_process_exited(server)
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    raise requests.Timeout("SQL crash-recovery probe deadline exceeded")
+            response = requests.post(
+                (api_url or server.api_url) + "/sql",
+                json={"statement": statement},
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                timeout=timeout,
+            )
+            if probe:
+                raise_if_server_process_exited(server)
+            result = response.json()
+        except requests.RequestException as err:
+            if probe and isinstance(err, requests.ConnectionError):
+                raise_if_server_process_exited(server)
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(0.1, remaining))
+                    continue
+            raise_request_error_with_logs(err, server)
+            raise
         read = statement.startswith("SELECT ") and result.get("code") in {
             "40001",
             "53300",
@@ -261,10 +295,19 @@ def test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash():
     server = StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
     auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
 
+    def close_sql_owner():
+        _close_cleanly(server)
+        # Process exit zero can still mean the native shutdown proof failed.
+        assert not _native_shutdown_diagnostics(server)
+
+    def insert(name, value):
+        result = _sql(server, f"INSERT INTO {name} VALUES ({value})")
+        assert result["rows_affected"] == 1
+
     try:
         _sql(server, "CREATE UNLOGGED TABLE first_image (id BIGINT PRIMARY KEY)")
-        _sql(server, "INSERT INTO first_image VALUES (5)")
-        _close_cleanly(server)
+        insert("first_image", 5)
+        close_sql_owner()
         incarnations = {
             match.decode()
             for run in _metadata_runs(server)
@@ -277,40 +320,53 @@ def test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash():
         assert (server.replica_root / "root_signing_identity.v2.checkpoint").is_file()
         proof = _proof(server, incarnation, 1, "proof")
         assert proof["identity"]["pq_key_id"]
-        server.resume()
-        assert _sql(server, "SELECT id FROM first_image")["rows"] == [["5"]]
-        # Observe first-boot enrollment without letting the test install it.
-        enrolled = requests.post(
-            server.api_url + "/store-roots/enrollment-status",
-            json=proof["identity"],
-            auth=auth,
-            timeout=15,
-        )
-        enrolled.raise_for_status()
-        assert enrolled.json() == proof["identity"]
-        _sql(server, "CREATE UNLOGGED TABLE hybrid_image (id BIGINT PRIMARY KEY)")
-        _sql(server, "INSERT INTO hybrid_image VALUES (6)")
-        _close_cleanly(server)
+
+        def check_enrollment():
+            # Observe first-boot enrollment without letting the test install it.
+            status = requests.post(
+                server.api_url + "/store-roots/enrollment-status",
+                json=proof["identity"],
+                auth=auth,
+                timeout=15,
+            )
+            status.raise_for_status()
+            assert status.json() == proof["identity"]
+
+        def clean_restart(first, hybrid):
+            close_sql_owner()
+            server.resume()
+            check_enrollment()
+            for name, value in (("first_image", first), ("hybrid_image", hybrid)):
+                assert _sql(server, f"SELECT id FROM {name}")["rows"] == [
+                    [str(value)]
+                ], name
 
         server.resume()
-        # Confirm the exact administrator pin survived the new reporter.
-        status = requests.post(
-            server.api_url + "/store-roots/enrollment-status",
-            json=proof["identity"],
-            auth=auth,
-            timeout=15,
-        )
-        status.raise_for_status()
-        assert status.json() == proof["identity"]
         assert _sql(server, "SELECT id FROM first_image")["rows"] == [["5"]]
-        assert _sql(server, "SELECT id FROM hybrid_image")["rows"] == [["6"]]
+        check_enrollment()
+        _sql(server, "CREATE UNLOGGED TABLE hybrid_image (id BIGINT PRIMARY KEY)")
+        insert("hybrid_image", 6)
+        clean_restart(5, 6)
+
+        process = server.proc
         server.pause(crash=True)
+        assert process.returncode == -signal.SIGKILL
         server.resume()
-        assert _sql(server, "SELECT id FROM first_image")["rows"] == []
+        assert (
+            _sql(server, "SELECT id FROM first_image", recovery_probe=True)["rows"]
+            == []
+        )
         assert _sql(server, "SELECT id FROM hybrid_image")["rows"] == []
+        check_enrollment()
+
+        # Prove both replacement images can publish a clean drain on this
+        # same root. A second reset or a stale adoption loses the new rows.
+        insert("first_image", 15)
+        insert("hybrid_image", 16)
+        clean_restart(15, 16)
 
         # A new physical root must not inherit the retained enrollment.
-        _close_cleanly(server)
+        close_sql_owner()
         replacement = StandaloneAntflyServer(binary, "127.0.0.1", 0)
         try:
             _close_cleanly(replacement)

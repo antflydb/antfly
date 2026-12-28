@@ -51,7 +51,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Literal
@@ -3148,18 +3148,80 @@ def _env_truthy(name: str) -> bool:
     return os.environ.get(name, "").lower() in {"1", "true", "yes", "on"}
 
 
+def _isolate_owner_workspace(monkeypatch, root):
+    # Keep Python and subprocess scratch alongside the cluster data.
+    monkeypatch.setenv("TMPDIR", str(root))
+    monkeypatch.setattr(tempfile, "tempdir", str(root))
+    for backend in ("RAFT", "QUEPAXA"):
+        for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT", "METADATA"):
+            monkeypatch.delenv(f"ANTFLY_{backend}_{role}_KEYRING", raising=False)
+
+
 @pytest.fixture
 def encrypted_owner_workspace(monkeypatch):
     from encrypted_volumes import encrypted_image
 
     with encrypted_image("cluster-owner", size_gib=8) as root:
-        # Ensure subprocess and Python temporary state share the cluster disk.
-        monkeypatch.setenv("TMPDIR", str(root))
-        monkeypatch.setattr(tempfile, "tempdir", str(root))
-        for backend in ("RAFT", "QUEPAXA"):
-            for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT", "METADATA"):
-                monkeypatch.delenv(f"ANTFLY_{backend}_{role}_KEYRING", raising=False)
+        _isolate_owner_workspace(monkeypatch, root)
         yield root
+
+
+@pytest.fixture
+def protected_index_cluster(request, monkeypatch):
+    """Use one storage policy for splits, merges, and interrupted rejoin."""
+    import test_backup_restore as backups
+    from encrypted_volumes import record_volume_evidence
+
+    engine_only = _env_truthy("ANTFLY_E2E_INDEX_STORAGE_ONLY")
+    if engine_only:
+        if _env_truthy("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"):
+            pytest.fail("storage-only index tests cannot qualify encrypted volumes")
+        root = (
+            request.getfixturevalue("tmp_path").resolve(strict=True) / "protected-index"
+        )
+        root.mkdir(mode=0o700)
+        _isolate_owner_workspace(monkeypatch, root)
+    else:
+        root = request.getfixturevalue("encrypted_owner_workspace")
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+
+    @contextmanager
+    def start(backend, **options):
+        if backend not in ("raft", "quepaxa"):
+            raise ValueError("unknown index recovery backend")
+        cluster = backups.ThreeByThreeBackupCluster(
+            binary,
+            backend=backend,
+            root_parent=root,
+            protect_primary=True,
+            enroll_store_roots=backend == "quepaxa",
+            protect_raft_wal=backend == "raft",
+            protect_raft_transfer=backend == "raft",
+            protect_quepaxa_replica=backend == "quepaxa",
+            **options,
+        )
+        try:
+            if engine_only:
+                # Only this fixture can opt out of the host mount check. Never
+                # infer an exception for unrelated drills from the environment.
+                cluster.index_storage_workspace = root
+                backups._assert_workspace_paths(root, *backups._owner_paths(cluster))
+            else:
+                backups._assert_owner_device(root, cluster)
+            yield cluster
+        finally:
+            cluster.stop()
+        if engine_only:
+            request.node.user_properties.append(("index_storage_only", backend))
+        else:
+            record_volume_evidence(request)
+        if recovery := getattr(cluster, "mixed_index_recovery", None):
+            evidence = dict(recovery, backend=cluster.backend, case=request.node.name)
+            request.node.user_properties.append(
+                ("mixed_index_recovery", json.dumps(evidence, sort_keys=True))
+            )
+
+    return start
 
 
 @pytest.fixture(scope="session")

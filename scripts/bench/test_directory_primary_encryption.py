@@ -284,3 +284,143 @@ def test_fixture_keyrings_start_private_and_never_overwrite_existing_keys(tmp_pa
     with pytest.raises(FileExistsError):
         create_keyring(path, b"replacement")
     assert path.read_bytes() == expected
+
+
+@pytest.mark.parametrize("wrong_pass", [None, "first", "repeat"])
+def test_mixed_directory_reads_distinguish_recovery_and_default_recall(
+    monkeypatch, wrong_pass
+):
+    import base64
+    import sys
+    import directory_primary_encryption as bench
+    from vector_fixture import vector_request
+
+    direction = SimpleNamespace(OUT=0, IN=1)
+    monkeypatch.setitem(
+        sys.modules, "antfly_embedded", SimpleNamespace(GraphDirection=direction)
+    )
+    n, dims = 3, 8
+    calls = []
+
+    def search(query):
+        (name,) = query["indexes"]
+        exact = query.get("search_effort") == 1.0
+        request = vector_request(name, dims, exact=exact)
+        i = next(i for i in range(n) if query == request(i))
+        if name == "profiles":
+            if exact:
+                phase = "first" if len(calls) < n else "repeat"
+                if phase == wrong_pass:
+                    i = (i + 1) % n
+            elif i == 0:
+                i = 1  # A valid approximate miss, unlike an invalid ID.
+        calls.append((name, exact))
+        return {"responses": [{"hits": {"hits": [{"_id": bench.directory_key(i)}]}}]}
+
+    def edges(index, key, edge, which):
+        assert (index, edge) == ("links", "next")
+        i = int(key.removeprefix("key-"))
+        origin = i if which == direction.OUT else (i - 1) % n
+        calls.append(("graph", which))
+        return [
+            {
+                "edge_type": "next",
+                "source_b64": base64.b64encode(bench.directory_key(origin).encode()),
+                "target_b64": base64.b64encode(
+                    bench.directory_key((origin + 1) % n).encode()
+                ),
+            }
+        ]
+
+    db = SimpleNamespace(search=search, edges=edges)
+    if wrong_pass:
+        with pytest.raises(ValueError, match="profiles search failed"):
+            bench.measure_secondary(db, n, n, dims)
+        return
+    metrics = bench.measure_secondary(db, n, n, dims)
+    assert calls == (
+        [("profiles", True)] * (2 * n)
+        + [("terms", False)] * (2 * n)
+        + [("graph", direction.OUT)] * (2 * n)
+        + [("graph", direction.IN)] * (2 * n)
+        + [("profiles", False)] * n
+    )
+    assert metrics["dense_search_effort"] == 1.0
+    assert metrics["default_dense_probes"] == n
+    assert metrics["default_dense_self_hits"] == n - 1
+    for name in ("profiles", "terms", "incoming", "outgoing"):
+        for phase in ("first", "repeat"):
+            assert metrics[f"{phase}_{name}_ms"] > 0
+
+
+@pytest.mark.parametrize(
+    "key", [None, "key-00003", "key-0", "00000", "key-+0000", "other"]
+)
+def test_default_recall_rejects_invalid_hits(key):
+    from directory_primary_encryption import default_dense_self_hits
+
+    db = SimpleNamespace(
+        search=lambda _: {"responses": [{"hits": {"hits": [{"_id": key}]}}]}
+    )
+    with pytest.raises(ValueError, match="invalid dense result identity"):
+        default_dense_self_hits(db, [0], 3, 8)
+
+
+@pytest.mark.parametrize("changed", [None, "library", "cli"])
+def test_pairs_pin_library_and_rewrap_cli(tmp_path, monkeypatch, capsys, changed):
+    import json
+    import sys
+    from contextlib import nullcontext
+    import directory_primary_encryption as bench
+
+    monkeypatch.chdir(tmp_path)
+    library = tmp_path / "library"
+    binary = tmp_path / "cli"
+    library.write_bytes(b"sdk")
+    binary.write_bytes(b"cli")
+    monkeypatch.setenv("ANTFLY_LIBRARY", "library")
+    monkeypatch.setitem(
+        sys.modules,
+        "antfly_embedded._library",
+        SimpleNamespace(find_library=lambda: bench.Path("library")),
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["bench", "--isolate", "--binary", "cli", "--trials", "2"]
+    )
+    calls = []
+
+    def submit(worker, root, managed, args, phase):
+        assert worker is bench.isolated_worker and args.binary == binary.resolve()
+        assert bench.os.environ["ANTFLY_LIBRARY"] == str(library.resolve())
+        calls.append((managed, phase))
+        if changed and phase == "recovery":
+            # A same-content replacement must invalidate this generation too.
+            original = tmp_path / changed
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(original.read_bytes())
+            replacement.replace(original)
+        return SimpleNamespace(result=lambda: {f"{phase}_peak_rss_bytes": 10})
+
+    monkeypatch.setattr(
+        bench,
+        "ProcessPoolExecutor",
+        lambda **kw: nullcontext(SimpleNamespace(submit=submit)),
+    )
+    monkeypatch.setattr(bench, "rewrap", lambda root, cli: 3)
+    if changed:
+        with pytest.raises(ValueError, match="changed during comparison"):
+            bench.main()
+        assert not capsys.readouterr().out
+        return
+    bench.main()
+    reports = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [r["mode"] for r in reports] == ["plain", "managed"]
+    assert calls == [
+        (managed, phase)
+        for managed in (False, True, True, False)
+        for phase in (["build", "read", "recovery"] if managed else ["build", "read"])
+    ]
+    for report in reports:
+        assert report["library_sha256"] == bench.archive_sha256(library)
+        assert report["binary_sha256"] == bench.archive_sha256(binary)
+        assert len(report["trials"]) == 2

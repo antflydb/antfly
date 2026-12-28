@@ -1459,42 +1459,43 @@ pub const Detail = enum(c_int) {
     replication_slot_lease_changed = 1327,
     replication_cutover_authority_lost = 1328,
     invalid_replication_cutover_intent = 1329,
-    incompatible_timeline = 1330,
-    invalid_timeline_owner = 1331,
-    duplicate_timeline_baseline = 1332,
-    duplicate_timeline_vote = 1333,
-    invalid_timeline_position = 1334,
-    missing_timeline_baseline = 1335,
-    missing_timeline_clock = 1336,
-    missing_timeline_decision = 1337,
-    missing_timeline_vote = 1338,
-    stale_timeline_assignment = 1339,
-    stale_timeline_close = 1340,
-    timeline_decision_required = 1341,
-    timeline_sealed = 1342,
-    retained_read_sequence_mismatch = 1343,
-    invalid_timeline_baseline = 1344,
-    invalid_timeline_decision = 1345,
-    invalid_timeline_record = 1346,
-    unsupported_timeline_effect = 1347,
-    timeline_capacity_exceeded = 1348,
-    timeline_drain_required = 1349,
-    statement_floor_pending = 1350,
-    join_worker_owned_locally = 1351,
-    timeline_version_conflict = 1352,
-    timeline_artifact_epoch_changed = 1353,
-    timeline_artifact_scope_changed = 1354,
-    timeline_artifact_invalid_command = 1355,
-    invalid_table_transition_fence = 1356,
-    statement_placement_changed = 1357,
-    native_snapshot_required = 1358,
-    missing_statement_preparation = 1359,
-    missing_metadata_api = 1360,
-    missing_metadata_store = 1361,
-    invalid_sql_backend_response = 1362,
-    query_delivery_failed = 1363,
-    inference_request_too_large = 1364,
-    write_failed = 1365,
+    join_worker_owned_locally = 1330,
+    incompatible_timeline = 1331,
+    invalid_timeline_owner = 1332,
+    duplicate_timeline_baseline = 1333,
+    duplicate_timeline_vote = 1334,
+    invalid_timeline_position = 1335,
+    missing_timeline_baseline = 1336,
+    missing_timeline_clock = 1337,
+    missing_timeline_decision = 1338,
+    missing_timeline_vote = 1339,
+    stale_timeline_assignment = 1340,
+    stale_timeline_close = 1341,
+    timeline_decision_required = 1342,
+    timeline_sealed = 1343,
+    retained_read_sequence_mismatch = 1344,
+    invalid_timeline_baseline = 1345,
+    invalid_timeline_decision = 1346,
+    invalid_timeline_record = 1347,
+    unsupported_timeline_effect = 1348,
+    timeline_capacity_exceeded = 1349,
+    timeline_drain_required = 1350,
+    statement_floor_pending = 1351,
+    join_worker_owned_locally = 1352,
+    timeline_version_conflict = 1353,
+    timeline_artifact_epoch_changed = 1354,
+    timeline_artifact_scope_changed = 1355,
+    timeline_artifact_invalid_command = 1356,
+    invalid_table_transition_fence = 1357,
+    statement_placement_changed = 1358,
+    native_snapshot_required = 1359,
+    missing_statement_preparation = 1360,
+    missing_metadata_api = 1361,
+    missing_metadata_store = 1362,
+    invalid_sql_backend_response = 1363,
+    query_delivery_failed = 1364,
+    inference_request_too_large = 1365,
+    write_failed = 1366,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2651,6 +2652,9 @@ pub fn statusFromError(err: anyerror) Status {
         error.InvalidPrimaryKeyPolicyBinding => status(.conflict, .invalid_primary_key_policy_binding),
         error.BackendRuntimeUnavailable => status(.retryable, .backend_runtime_unavailable),
         error.ApplicationDecoderUnavailable => status(.unavailable, .application_decoder_unavailable),
+        // A join route resolved to this owner. The coordinator must run
+        // the authorized local partition with the same read fence.
+        error.JoinWorkerOwnedLocally => status(.retryable, .join_worker_owned_locally),
         error.NativePrimaryRetired => status(.conflict, .native_primary_retired),
         error.InvalidManagedApplyIdentity => status(.conflict, .invalid_managed_apply_identity),
         error.ManagedRowOutsideRange => status(.conflict, .managed_row_outside_range),
@@ -4161,6 +4165,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .invalid_primary_key_policy_binding => "InvalidPrimaryKeyPolicyBinding",
         .backend_runtime_unavailable => "BackendRuntimeUnavailable",
         .application_decoder_unavailable => "ApplicationDecoderUnavailable",
+        .join_worker_owned_locally => "JoinWorkerOwnedLocally",
         .native_primary_retired => "NativePrimaryRetired",
         .invalid_managed_apply_identity => "InvalidManagedApplyIdentity",
         .managed_row_outside_range => "ManagedRowOutsideRange",
@@ -4804,6 +4809,14 @@ test "decoder admission errors keep their identity across the runtime boundary" 
     const transported = statusFromError(error.ApplicationDecoderUnavailable);
     try std.testing.expectEqual(@backingInt(Code.unavailable), transported.code);
     try std.testing.expectEqual(error.ApplicationDecoderUnavailable, errorFromStatus(transported));
+}
+
+test "a routed local join worker keeps its exact dispatch detail" {
+    const value = statusFromError(error.JoinWorkerOwnedLocally);
+    try std.testing.expectEqual(@backingInt(Code.retryable), value.code);
+    try std.testing.expectEqual(@as(c_int, 1330), value.detail);
+    try std.testing.expectEqual(error.JoinWorkerOwnedLocally, errorFromStatus(value));
+    try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{ .code = @backingInt(Code.internal), .detail = value.detail }));
 }
 
 test "managed point errors preserve conflicts and ambiguous outcomes across callbacks" {

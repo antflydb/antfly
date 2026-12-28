@@ -37,7 +37,7 @@ from pathlib import Path
 import pytest
 import requests
 from conftest import DEFAULT_ANTFLY_BIN, StandaloneAntflyServer, resolve_binary_path
-from helpers import start_http_server, wait_until
+from helpers import start_http_server, wait_until, write_private_fixture
 from replication_coverage import assert_distributed_rejection
 from test_backup_restore import _replication_backends
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
@@ -136,13 +136,9 @@ def shared_inference():
 def _write_secret(root: Path, value: str) -> Path:
     """Replace the projected secret file the way a Kubernetes Secret update does."""
     secrets_path = root / "secrets.json"
-    staged = root / "secrets.json.tmp"
-    staged.write_text(
-        json.dumps({"secrets": [{"key": SECRET_KEY, "value": value}]}),
-        encoding="utf-8",
+    write_private_fixture(
+        secrets_path, {"secrets": [{"key": SECRET_KEY, "value": value}]}
     )
-    staged.chmod(0o600)
-    os.replace(staged, secrets_path)
     return secrets_path
 
 

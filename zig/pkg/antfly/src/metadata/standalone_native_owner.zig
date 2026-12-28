@@ -75,6 +75,11 @@ pub const Registration = struct {
     }
 
     pub fn sign(self: Registration, root: signing.State) !Registration {
+        if (!@import("builtin").is_test) @compileError("Classical reporter requests are historical fixtures only");
+        return self.signRoot(root);
+    }
+
+    fn signRoot(self: Registration, root: signing.State) !Registration {
         if (root.root_incarnation != self.identity.root_incarnation or
             !std.mem.eql(u8, &root.public_key, &self.identity.public_key)) return error.StoreRootEnrollmentChanged;
         var result = self;
@@ -90,7 +95,7 @@ pub const Registration = struct {
         if (pq.root_incarnation != self.identity.root_incarnation) return error.StoreRootEnrollmentChanged;
         var result = self;
         result.reporter_mldsa87 = @splat(0);
-        result = try result.sign(root);
+        result = try result.signRoot(root);
         result.reporter_mldsa87 = try detached.Family.native_reporter.sign(pq, &try result.pqMessage(pq.key_id));
         return result;
     }

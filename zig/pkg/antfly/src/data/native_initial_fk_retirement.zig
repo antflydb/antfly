@@ -23,6 +23,8 @@ const publication = @import("../metadata/fk_generation_publication.zig");
 
 const directory = "native-initial-fk";
 const max_marker_bytes = 4096;
+const signing = local.storage_db_root_signing_identity;
+const max_provision_bytes = max_marker_bytes + @sizeOf(signing.EncodedSignature) + 64;
 
 pub const Marker = struct {
     group_id: u64,
@@ -88,11 +90,41 @@ fn provisionName(buffer: []u8, group: u64) ![]const u8 {
     return std.fmt.bufPrint(buffer, "{x:0>16}.binding", .{group});
 }
 
-pub fn persistProvision(a: std.mem.Allocator, io: std.Io, root: []const u8, marker: Marker, proof: SignedBinding) !void {
-    try requireProvision(marker, proof);
+/// Finalize before publication. Recovery must adopt the exact v2 digest
+/// sent to metadata, even if the original acknowledgement never arrived.
+pub const BindingProof = struct {
+    binding: SignedBinding,
+    signature: signing.EncodedSignature,
+
+    pub fn sign(original: SignedBinding, root: signing.State, pq: *const signing.PqIdentity) !BindingProof {
+        var binding = original;
+        const signature = try binding.signHybrid(root, pq);
+        return .{ .binding = binding, .signature = signing.encodeSignature(&signature) };
+    }
+};
+
+pub fn persistProvision(a: std.mem.Allocator, io: std.Io, root: []const u8, marker: Marker, original: SignedBinding, owner: signing.State, pq: *const signing.PqIdentity) !BindingProof {
+    const proof = try BindingProof.sign(original, owner, pq);
+    try requireProvision(marker, proof.binding);
     var name: [24]u8 = undefined;
     try writeImmutable(a, io, root, try provisionName(&name, marker.group_id), proof);
+    return proof;
 }
+
+pub const ProvisionJournal = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    marker: Marker,
+    owner: *const signing.State,
+    signer: *const signing.PqIdentity,
+    result: ?BindingProof = null,
+
+    pub fn persist(raw: *anyopaque, original: SignedBinding) !void {
+        const self_journal: *@This() = @ptrCast(@alignCast(raw));
+        self_journal.result = try persistProvision(self_journal.alloc, self_journal.io, self_journal.path, self_journal.marker, original, self_journal.owner.*, self_journal.signer);
+    }
+};
 
 fn replacementName(buffer: []u8, group: u64) ![]const u8 {
     return std.fmt.bufPrint(buffer, "{x:0>16}.replacement", .{group});
@@ -135,7 +167,7 @@ pub fn reserveReplacement(a: std.mem.Allocator, io: std.Io, root: []const u8, ma
 }
 
 fn requireProvision(marker: Marker, proof: SignedBinding) !void {
-    try proof.verify();
+    try marker.validate();
     const scope = proof.creation_scope orelse return error.InitialChildPublicationChanged;
     const image = proof.binding;
     if (proof.kind != .initialized or
@@ -155,13 +187,15 @@ fn writeImmutable(a: std.mem.Allocator, io: std.Io, root: []const u8, name: []co
     defer dir.close(io);
     const encoded = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(encoded);
+    const limit = if (@TypeOf(value) == BindingProof) max_provision_bytes else max_marker_bytes;
+    if (encoded.len > limit) return error.InvalidInitialChildPublication;
     var file = try dir.createFileAtomic(io, name, .{ .replace = false });
     defer file.deinit(io);
     try file.file.writeStreamingAll(io, encoded);
     try file.file.sync(io);
     file.link(io) catch |err| switch (err) {
         error.PathAlreadyExists => {
-            const before = try dir.readFileAlloc(io, name, a, .limited(max_marker_bytes));
+            const before = try dir.readFileAlloc(io, name, a, .limited(limit));
             defer a.free(before);
             if (!std.mem.eql(u8, before, encoded)) return error.InitialChildPublicationChanged;
         },
@@ -186,7 +220,7 @@ fn read(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8) !?M
     return parsed.value;
 }
 
-pub fn loadProvision(a: std.mem.Allocator, io: std.Io, root: []const u8, marker: Marker) !?SignedBinding {
+pub fn loadProvision(a: std.mem.Allocator, io: std.Io, root: []const u8, marker: Marker, pq: *const signing.PqIdentity) !?BindingProof {
     const path = try std.fs.path.join(a, &.{ root, directory });
     defer a.free(path);
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -194,19 +228,25 @@ pub fn loadProvision(a: std.mem.Allocator, io: std.Io, root: []const u8, marker:
         else => return err,
     };
     defer dir.close(io);
-    return readProvision(a, io, dir, marker);
+    return readProvision(a, io, dir, marker, pq);
 }
 
-fn readProvision(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, marker: Marker) !?SignedBinding {
+fn readProvision(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, marker: Marker, pq: *const signing.PqIdentity) !?BindingProof {
     var name: [24]u8 = undefined;
-    const bytes = dir.readFileAlloc(io, try provisionName(&name, marker.group_id), a, .limited(max_marker_bytes)) catch |err| switch (err) {
+    const bytes = dir.readFileAlloc(io, try provisionName(&name, marker.group_id), a, .limited(max_provision_bytes)) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
     defer a.free(bytes);
-    const parsed = try std.json.parseFromSlice(SignedBinding, a, bytes, .{});
+    const parsed = try std.json.parseFromSlice(BindingProof, a, bytes, .{});
     defer parsed.deinit();
-    try requireProvision(marker, parsed.value);
+    const proof = &parsed.value;
+    // The runtime pins the signer to both SQL and FK enrollment. Never
+    // accept a verifier from the journal itself.
+    if (proof.binding.identity.root_incarnation != pq.root_incarnation) return error.SqlRelationOwnerChanged;
+    const signature = try signing.decodeSignature(&proof.signature);
+    try proof.binding.verifyPq(&try pq.verifier(), &signature);
+    try requireProvision(marker, proof.binding);
     return parsed.value;
 }
 
@@ -229,9 +269,9 @@ pub const Cursor = struct {
         return null;
     }
 
-    pub fn loadProvision(self: *Cursor, a: std.mem.Allocator, io: std.Io, marker: Marker) !?SignedBinding {
+    pub fn loadProvision(self: *Cursor, a: std.mem.Allocator, io: std.Io, marker: Marker, pq: *const signing.PqIdentity) !?BindingProof {
         const dir = self.recovery.dir orelse return error.InvalidInitialChildPublication;
-        return readProvision(a, io, dir, marker);
+        return readProvision(a, io, dir, marker, pq);
     }
 
     pub fn complete(self: *Cursor, io: std.Io, marker: Marker) !void {
@@ -281,4 +321,72 @@ test "native FK replacement reserves only a missing path and retries the same em
     try std.testing.expectError(error.InitialChildPublicationChanged, reserveReplacement(a, io, root, marker, 9, @splat(11), partial));
     partial.has_user_data = true;
     try std.testing.expectError(error.InitialChildPublicationChanged, reserveReplacement(a, io, root, marker, 9, before, partial));
+}
+
+test "native FK provision recovers the exact hybrid predecessor before metadata acknowledgement" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    const seed: [32]u8 = @splat(7);
+    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const owner: signing.State = .{ .root_incarnation = 11, .seed = seed, .public_key = pair.public_key.toBytes() };
+    const pq_seed: [32]u8 = @splat(42);
+    var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+    const pq: signing.PqIdentity = .{ .root_incarnation = owner.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&pq_pair.public_key.toBytes()) };
+    const original = try SignedBinding.sign(.{
+        .kind = .initialized,
+        .metadata_group_id = 1,
+        .boot_generation = 2,
+        .identity = .{ .metadata_incarnation = @splat('a'), .node_id = 9, .store_id = 11, .root_incarnation = owner.root_incarnation, .public_key = owner.public_key },
+        .reporter_incarnation = 3,
+        .binding = .{ .descriptor = .{ .kind = .unlogged, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = @splat(1), .data_generation = 7 }, .native_instance = @splat(1), .table_id = 7, .shard_id = 172, .range_id = 272, .physical_root_incarnation = std.math.maxInt(u128) - 1, .schema_version = 1, .schema_digest = @splat(5), .catalog_generation = 1, .catalog_fingerprint = @splat(6) },
+        .creation_scope = .{ .plan_id = @splat(5), .plan_digest = @splat(6) },
+    }, owner);
+    const marker: Marker = .{
+        .group_id = 17,
+        .metadata_incarnation = original.identity.metadata_incarnation,
+        .namespace = .{ .table_id = 7, .shard_id = 172, .range_id = 272 },
+        .plan_id = original.creation_scope.?.plan_id,
+        .plan_digest = original.creation_scope.?.plan_digest,
+        .descriptor_fingerprint = try original.binding.descriptor.fingerprint(),
+    };
+    try persist(a, io, root, marker);
+    const sent = try persistProvision(a, io, root, marker, original, owner, &pq);
+    _ = try persistProvision(a, io, root, marker, original, owner, &pq);
+    var cursor: Cursor = .{};
+    defer cursor.deinit();
+    const discovered = (try cursor.next(a, io, root)).?;
+    const recovered = (try cursor.loadProvision(a, io, discovered, &pq)).?;
+    try std.testing.expectEqual(2, recovered.binding.version);
+    try std.testing.expectEqualSlices(u8, &sent.signature, &recovered.signature);
+    var successor = recovered.binding;
+    successor.kind = .adopted;
+    successor.boot_generation += 1;
+    successor.reporter_incarnation += 1;
+    successor.binding.native_instance = @splat(2);
+    successor.previous_binding_digest = try recovered.binding.digest();
+    successor.previous_descriptor_fingerprint = try recovered.binding.binding.descriptor.fingerprint();
+    const adopted = try BindingProof.sign(try SignedBinding.sign(successor, owner), owner, &pq);
+    try @import("../metadata/sql/relation_lifecycle/lifetimes.zig").requireAdoption(sent.binding, adopted.binding);
+
+    const other_seed: [32]u8 = @splat(43);
+    var other_pair = try signing.MLDSA87.KeyPair.generateDeterministic(other_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&other_pair.secret_key));
+    const other: signing.PqIdentity = .{ .root_incarnation = owner.root_incarnation, .seed = other_seed, .key_id = signing.pqKeyId(&other_pair.public_key.toBytes()) };
+    try std.testing.expectError(error.InvalidSqlRelationPersistence, loadProvision(a, io, root, marker, &other));
+    var damaged = sent;
+    damaged.signature[0] = if (damaged.signature[0] == 'A') 'B' else 'A';
+    const bytes = try std.json.Stringify.valueAlloc(a, damaged, .{});
+    defer a.free(bytes);
+    const path = directory ++ "/0000000000000011.binding";
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+    try std.testing.expectError(error.InvalidSqlRelationPersistence, cursor.loadProvision(a, io, discovered, &pq));
+    const bare = try std.json.Stringify.valueAlloc(a, .{ .binding = sent.binding }, .{});
+    defer a.free(bare);
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = bare });
+    try std.testing.expectError(error.MissingField, loadProvision(a, io, root, marker, &pq));
 }

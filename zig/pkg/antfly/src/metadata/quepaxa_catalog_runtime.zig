@@ -510,6 +510,7 @@ pub fn Server(comptime voters: usize) type {
         pub fn runOnlineMergeReconciliation(self: *Self, io: std.Io) void {
             const catalog = &self.host.voter.catalog;
             var reconciliation: @import("quepaxa_online_merge.zig").Reconciler = .{};
+            defer reconciliation.deinit(catalog.peer.alloc);
             var last_error: ?anyerror = null;
             while (!self.stopping.load(.acquire)) {
                 const worked = self.stepOnlineMerge(catalog, &reconciliation) catch |err| retry: {

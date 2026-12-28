@@ -75,10 +75,14 @@ pub fn publicationVersion(command: metadata_storage.TransitionCommand) u16 {
 pub fn membershipFloor(command: metadata_storage.TransitionCommand, required: u16) ?u16 {
     if (required == ProofPolicy.fk_generation.version() and generationVersion(command) == required)
         return if (command == .apply_fk_initial_create) ProofPolicy.native_initial_child.version() else required;
+    // Retirement predates the first complete hybrid enrollment floor.
+    // Check the enrolled SQL decoder on this membership before admission.
+    if (command == .ack_initial_fk_retirement and required == ProofPolicy.initial_fk_retirement.version())
+        return ProofPolicy.sql_binding.version();
     const proof = switch (command) {
-        .ack_initial_fk_retirement => required == ProofPolicy.initial_fk_retirement.version(),
         .ack_relational_index_publication, .complete_relational_index_source, .accept_relational_index_delivery => required == ProofPolicy.index_publication.version(),
-        .apply_schema_validation => required == ProofPolicy.schema_validation.version() or required == protocol.fenced_schema_validation_version,
+        .apply_schema_validation => required == ProofPolicy.schema_validation.version() or
+            required == protocol.fenced_schema_validation_version or required == protocol.consensus_proof_version,
         .apply_fk_initial_create => required == GroupFloor.initial_child.version() or
             required == ProofPolicy.native_initial_child.version() or required == protocol.lost_initial_child_version or
             required == protocol.remote_parent_loss_version or required == protocol.parent_boot_loss_version,
@@ -94,6 +98,9 @@ pub fn requireActivation(active: ?protocol.Activation, expected: protocol.Activa
 }
 
 test "catalog receipt activation binds generation retirement to the same evidence and membership" {
+    const retirement: metadata_storage.TransitionCommand = .{ .ack_initial_fk_retirement = "{}" };
+    try std.testing.expectEqual(@as(?u16, ProofPolicy.sql_binding.version()), membershipFloor(retirement, ProofPolicy.initial_fk_retirement.version()));
+    try std.testing.expect(membershipFloor(retirement, protocol.store_root_enrollment_version) == null);
     const encoded =
         \\{"ack":{"evidence":{"source":{"fk_generation_mldsa87":"signature"}}}}
     ;
@@ -131,4 +138,22 @@ test "catalog receipt activation binds generation retirement to the same evidenc
     try std.testing.expectEqual(@as(?u16, ProofPolicy.native_initial_child.version()), membershipFloor(.{ .apply_fk_initial_create = encoded }, floor));
     try std.testing.expect(membershipFloor(.{ .apply_table_retirement = unrelated }, floor) == null);
     try std.testing.expect(membershipFloor(.{ .apply_schema_validation = encoded }, floor) == null);
+}
+
+test "catalog receipt activation binds QuePaxa schema replay to the consensus proof decoder" {
+    const command: metadata_storage.TransitionCommand = .{ .apply_schema_validation =
+        \\{"adopt_root":{"lineage":{"quepaxa_repl\u0061y":{"proof":{}}},"proposal":{"bootstrap":{"schema_validation_mldsa87":"signature"}}}}
+    };
+    const required = try @import("service.zig").transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, command);
+    try std.testing.expectEqual(protocol.consensus_proof_version, required);
+    const expected: protocol.Activation = .{
+        .version = membershipFloor(command, required) orelse return error.MissingDecoder,
+        .incarnation = @splat(1),
+        .member_count = 3,
+        .membership_fingerprint = @splat(7),
+    };
+    try requireActivation(expected, expected);
+    var previous = expected;
+    previous.version = protocol.fenced_schema_validation_version;
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, requireActivation(previous, expected));
 }

@@ -364,9 +364,9 @@ pub const Config = struct {
         }
     };
 
-    /// A single serving cache can mix decrypted ranges from every table
-    /// and object store. Resolve at node scope before opening any files.
-    pub fn allowsPlaintextLakeCache(config: *const Config) bool {
+    /// Lake and serverless caches can mix decrypted ranges from every
+    /// table and object store. Resolve at node scope before opening files.
+    pub fn allowsPlaintextQueryCache(config: *const Config) bool {
         if (config.lake_cache.keyring_path != null) return false;
         if (config.pgwire) |pg| if (pg.replication_spool) |spool| {
             if (spool.keyring_path != null) return false;
@@ -5231,7 +5231,7 @@ test "common config persistent lake cache defaults overrides and bounds" {
     );
     defer keyed.deinit();
     try std.testing.expectEqualStrings("/keys/cache", keyed.lake_cache.keyring_path.?);
-    try std.testing.expect(!keyed.allowsPlaintextLakeCache());
+    try std.testing.expect(!keyed.allowsPlaintextQueryCache());
     for ([_][]const u8{
         "{\"lake_cache\":{\"max_disk_bytes\":0}}",
         "{\"lake_cache\":{\"max_entries\":-1}}",

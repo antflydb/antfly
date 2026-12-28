@@ -22,6 +22,43 @@ const publication = @import("fk_generation_publication.zig");
 pub const max_replicas_per_group: u64 = 4096;
 pub const encoded_len = 176;
 
+const group_index = "\x00\x00__metadata__:fk_initial_replica:";
+const store_index = "\x00\x00__metadata__:fk_initial_retire:";
+
+pub fn isHistoryKey(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, group_index) or std.mem.startsWith(u8, key, store_index);
+}
+
+/// A canceled or superseded generation stays in both indexes. Its only
+/// remaining transition is the durable acknowledgment of local removal.
+pub fn requireProgress(before: Replica, after: ?Replica) !void {
+    if (!before.canceled) return;
+    const current = after orelse return error.InvalidInitialFkRetirement;
+    var expected = before;
+    expected.acked = expected.acked or current.acked;
+    if (!std.meta.eql(expected, current)) return error.InvalidInitialFkRetirement;
+}
+
+/// Inspect the final transaction image, not the order in which a replay
+/// chunk happened to enumerate its two writes. Rebuild both addresses so
+/// that equal values under unrelated keys cannot certify each other.
+pub fn validateHistoryRow(group: u64, key: []const u8, before: ?[]const u8, after: ?[]const u8, rows: anytype) !void {
+    const old = if (before) |bytes| try Replica.decode(bytes) else null;
+    const current = if (after) |bytes| try Replica.decode(bytes) else null;
+    if (old) |prior| try requireProgress(prior, current);
+    const item = current orelse old orelse return;
+    const by_group = std.mem.startsWith(u8, key, group_index);
+    var buf: [256]u8 = undefined;
+    const canonical = if (by_group) try groupKey(&buf, group, item) else try storeKey(&buf, group, item);
+    if (!std.mem.eql(u8, key, canonical)) return error.InvalidInitialFkRetirement;
+    const other = if (by_group) try storeKey(&buf, group, item) else try groupKey(&buf, group, item);
+    const peer = rows.get(other) catch |err| switch (err) {
+        error.NotFound => return if (current == null) {} else error.InvalidInitialFkRetirement,
+        else => return err,
+    };
+    if (current == null or !std.meta.eql(item, try Replica.decode(peer))) return error.InvalidInitialFkRetirement;
+}
+
 pub const Replica = struct {
     plan_id: publication.Id,
     plan_digest: publication.Digest,
@@ -105,7 +142,7 @@ pub fn groupPrefix(buf: []u8, metadata_group_id: u64, owner_group_id: u64) ![]co
 }
 
 pub fn allGroupsPrefix(buf: []u8, metadata_group_id: u64) ![]const u8 {
-    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:fk_initial_replica:{d}:", .{metadata_group_id});
+    return std.fmt.bufPrint(buf, group_index ++ "{d}:", .{metadata_group_id});
 }
 
 pub fn groupKey(buf: []u8, metadata_group_id: u64, replica: Replica) ![]const u8 {
@@ -119,7 +156,7 @@ pub fn storePrefix(buf: []u8, metadata_group_id: u64, store_id: u64) ![]const u8
 }
 
 pub fn allStoresPrefix(buf: []u8, metadata_group_id: u64) ![]const u8 {
-    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:fk_initial_retire:{d}:", .{metadata_group_id});
+    return std.fmt.bufPrint(buf, store_index ++ "{d}:", .{metadata_group_id});
 }
 
 pub fn storeKey(buf: []u8, metadata_group_id: u64, replica: Replica) ![]const u8 {

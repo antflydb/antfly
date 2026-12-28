@@ -1,0 +1,511 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""A nonvoting gateway must recheck ordinary reads after remote dispatch."""
+
+import base64
+import json
+import os
+import threading
+from concurrent.futures import Future
+from contextlib import ExitStack
+from pathlib import Path
+
+import pytest
+import requests
+from conftest import AUTH_BOOTSTRAP_PASSWORD, DEFAULT_ANTFLY_BIN, resolve_binary_path
+from helpers import wait_until
+from test_auth import AuthApi
+from test_backup_restore import (
+    ThreeByThreeBackupCluster,
+    _create_cluster_table_when_admitted,
+    _encrypted_frozen_cluster,
+    _placement_rosters,
+    _quepaxa_session_keys,
+    _seed_cluster_docs_when_writable,
+)
+from test_context_sources_auth import (
+    _as,
+    _assert_query_withheld,
+    _create_user,
+    _record_revocation,
+)
+from test_managed_raft_upgrade import record_traffic
+
+
+class _RemoteReads:
+    """Change the gateway's own grant once an owner request is on the wire."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pending = None
+        self.traffic = {}
+
+    def observe(self, index, path, body, *, reply_status=None):
+        with self.lock:
+            if self.pending is None:
+                return False
+            match, change, done, expected_reply = self.pending
+            if reply_status != expected_reply or not match(path, body):
+                return False
+            self.pending = None
+        try:
+            change()
+        except Exception as exc:
+            done.set_exception(exc)
+        else:
+            done.set_result((index, path))
+        # Forward the original request or the already completed owner page.
+        return False
+
+    def observe_during(self, match, change, read, *, reply_status=None):
+        done = Future()
+        with self.lock:
+            self.pending = (match, change, done, reply_status)
+        try:
+            response = read()
+        finally:
+            with self.lock:
+                self.pending = None
+        return response, done
+
+    def during(
+        self, match, change, read, owner_status, owner_method, *, at_reply=False
+    ):
+        starts = {index: len(log) for index, log in self.traffic.items()}
+        response, done = self.observe_during(
+            match, change, read, reply_status=owner_status if at_reply else None
+        )
+        assert done.done(), ("no intercepted owner read", response.status_code)
+        index, path = done.result()
+        # Prove an owner actually completed the lookup or page. A proxy
+        # rejection or an unrelated failed RPC is not revocation evidence.
+        assert any(
+            method == owner_method and route == path and status == owner_status
+            for method, route, status, _ in self.traffic[index][starts[index] :]
+        ), (owner_method, path, owner_status)
+        return response
+
+
+@pytest.fixture(params=("raft", "quepaxa"))
+def remote_document_cluster(request, monkeypatch, tmp_path):
+    backend = request.param
+    if backend == "quepaxa" and os.environ.get("ANTFLY_E2E_QUEPAXA") != "1":
+        pytest.skip("set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification")
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if not Path(binary).is_file() or Path(binary).name != "antfly":
+        pytest.skip("requires the packaged antfly CLI")
+
+    reads = _RemoteReads()
+
+    class Cluster(ThreeByThreeBackupCluster):
+        auth_enabled = True
+
+        def _data_command(self, index):
+            proxy, reads.traffic[index] = record_traffic(
+                cleanup,
+                self.data_ports[index],
+                None,
+                deny=lambda path, body: reads.observe(index, path, body),
+                before_reply=lambda path, status, body: reads.observe(
+                    index, path, body, reply_status=status
+                ),
+            )
+            return [*super()._data_command(index), "--api-advertise-url", proxy]
+
+    with ExitStack() as cleanup:
+        if backend == "quepaxa":
+            _quepaxa_session_keys(monkeypatch, tmp_path)
+            cluster = Cluster(
+                binary,
+                backend=backend,
+                root_parent=tmp_path,
+                data_voters=4,
+                protect_quepaxa_replica=True,
+            )
+        else:
+            cluster, _ = _encrypted_frozen_cluster(
+                binary, monkeypatch, tmp_path, data_voters=4, cluster_type=Cluster
+            )
+        cleanup.callback(cluster.stop)
+        yield cluster, reads
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_remote_document_grant_revocation(
+    remote_document_cluster, record_property, request
+):
+    cluster, reads = remote_document_cluster
+    table = "remote_grants"
+    orders = "remote_orders"
+    visible = {"title": "protected gold marker", "tier": "gold"}
+    hidden = {"title": "protected silver marker", "tier": "silver"}
+    with requests.Session() as seed:
+        seed.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(cluster, seed, orders, {"num_shards": 1})
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(
+                orders, shard_count=1, replica_count=3
+            ),
+            timeout_s=90,
+        )
+        _seed_cluster_docs_when_writable(
+            cluster,
+            seed,
+            orders,
+            {
+                "order-a": {"customer_tier": "gold", "body": "shipment"},
+                "order-b": {"customer_tier": "silver", "body": "shipment"},
+            },
+            sync_level="full_text",
+        )
+        _create_cluster_table_when_admitted(cluster, seed, table, {"num_shards": 1})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(
+                table, shard_count=1, replica_count=3
+            ),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        _, groups = topology
+        (group,) = groups
+        owners = _placement_rosters(cluster.last_metadata_snapshots[0], groups)[group]
+        (gateway,) = set(cluster.data_node_ids) - owners
+        _seed_cluster_docs_when_writable(
+            cluster,
+            seed,
+            table,
+            {"doc-a": visible, "doc-b": hidden},
+            sync_level="full_text",
+        )
+
+    # Basic accounts and their derived keys are scoped to the serving listener.
+    api = AuthApi(cluster.data_api_urls[cluster.data_node_ids.index(gateway)], cluster)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    reader = "remote_reader"
+    _create_user(api, reader, [(table, "read"), (orders, "read")])
+    policy = f"/auth/v1/users/{reader}/row-filters/{table}"
+    keys = f"/auth/v1/users/{reader}/api-keys"
+    api.put(policy, {"term": {"tier": "gold"}})
+    prefix = f"/internal/v1/groups/{group}/tables/"
+    documents = f"{api.url}/tables/{table}/documents"
+    # A shuffle profile by itself doesn't establish that a second process
+    # served the right input. Use a non-key equality to force a broadcast
+    # and intercept that table's query on its actual owner.
+    joined = {
+        "full_text_search": {"field": "body", "match": "shipment"},
+        "fields": ["body"],
+        "profile": True,
+        "limit": 5,
+        "join": {
+            "right_table": table,
+            "join_type": "inner",
+            "strategy_hint": "broadcast",
+            "on": {
+                "left_field": "customer_tier",
+                "right_field": "tier",
+                "operator": "eq",
+            },
+            "right_fields": ["title", "tier"],
+        },
+    }
+
+    ranked_query = {
+        "full_text_search": {"field": "title", "match": "marker"},
+        "fields": ["tier", "title"],
+        "highlight": {"fields": ["title"]},
+        "aggregations": {"tiers": {"type": "terms", "field": "tier"}},
+        "profile": True,
+        "limit": 5,
+    }
+
+    def check(surface, *, key=None, expected=200, filtered=True):
+        # Short unfiltered keys still take the GET transport during upgrades.
+        # A credential alone must fence both the body and the absence result.
+        owner_method = "GET" if key is not None and not filtered else "POST"
+        joining = surface in ("join_source", "join_unfiltered")
+        ranked = surface in ("ranked_reply", "ranked_reply_unfiltered")
+        sources = {"doc-a": visible}
+        if not filtered:
+            sources["doc-b"] = hidden
+        start, end = ("none-", "none.") if surface == "empty" else ("doc-", "doc.")
+        token = api.post(keys, {"name": f"remote-{surface}"})
+
+        def replace_filter():
+            api.put(policy, {"term": {"tier": "silver"}})
+            if filtered:
+                api.put(policy, {"term": {"tier": "gold"}})
+            else:
+                api.delete(policy)
+
+        def match(
+            path, body, *, key=key, owner_method=owner_method, ranked_rows=sources
+        ):
+            if not path.startswith(prefix):
+                return False
+            if ranked:
+                # Change the gateway revision only after a successful remote
+                # ranking includes exactly the originally authorized hits.
+                if not path.endswith("/query"):
+                    return False
+                page = json.loads(body)["responses"][0]
+                return sorted(h["_id"] for h in page["hits"]["hits"]) == sorted(
+                    ranked_rows
+                )
+            if joining:
+                return path.endswith("/query") and bool(body)
+            if key is None:
+                if not path.endswith("/documents"):
+                    return False
+                payload = json.loads(body)
+                return (
+                    payload.get("from") == start
+                    and bool(payload.get("filter_query")) == filtered
+                )
+            if owner_method == "GET":
+                return not body and path.partition("?")[0].endswith(f"/documents/{key}")
+            if not path.endswith("/document-read"):
+                return False
+            payload = json.loads(body)
+            return (
+                payload["operation"] == "lookup"
+                and bool(payload.get("credential_filter_json"))
+                and payload["key_base64"]
+                == base64.urlsafe_b64encode(key.encode()).decode().rstrip("=")
+            )
+
+        def fetch(*, as_owner=False, key=key):
+            creds = (
+                {"auth": (reader, reader)}
+                if as_owner
+                else {"headers": {"Authorization": f"Bearer {token['encoded']}"}}
+            )
+            if joining or ranked:
+                target, query = (orders, joined) if joining else (table, ranked_query)
+                return requests.post(
+                    f"{api.url}/tables/{target}/query", json=query, timeout=30, **creds
+                )
+            if key is not None:
+                return requests.get(
+                    f"{documents}/{key}",
+                    params={"fields": "title,tier", "read_consistency": "read_index"},
+                    timeout=30,
+                    **creds,
+                )
+            return requests.post(
+                documents,
+                json={"from": start, "to": end, "fields": ["title", "tier"]},
+                timeout=30,
+                **creds,
+            )
+
+        def allowed(response, *, ranked_rows=sources):
+            assert response.status_code == expected, response.text
+            if filtered:
+                assert hidden["title"] not in response.text
+            if ranked:
+                result = response.json()["responses"][0]
+                hits = result["hits"]["hits"]
+                assert int(result["hits"]["total"]["value"]) == len(ranked_rows)
+                assert sorted(h["_id"] for h in hits) == sorted(ranked_rows)
+                for hit in hits:
+                    source = ranked_rows[hit["_id"]]
+                    assert hit["_source"] == source
+                    snippets = [
+                        part["text"].lower() for part in hit["_highlights"]["title"]
+                    ]
+                    assert any(
+                        source["tier"] in text and "marker" in text for text in snippets
+                    ), snippets
+                buckets = result["aggregations"]["tiers"]["buckets"]
+                assert sorted(
+                    (b["key"], int(b["doc_count"])) for b in buckets
+                ) == sorted((row["tier"], 1) for row in ranked_rows.values())
+            elif joining:
+                result = response.json()["responses"][0]
+                profile = result["profile"]["join"]
+                assert profile["strategy_used"] == "broadcast"
+                want = {"order-a": (visible["tier"], visible["title"])}
+                if not filtered:
+                    want["order-b"] = (hidden["tier"], hidden["title"])
+                hits = result["hits"]["hits"]
+                assert len(hits) == len(want) == int(profile["rows_matched"])
+                assert {
+                    h["_id"]: (
+                        h["_source"][f"{table}.tier"],
+                        h["_source"][f"{table}.title"],
+                    )
+                    for h in hits
+                } == want
+            elif key is not None and expected == 200:
+                assert response.json() == visible
+            elif expected == 404:
+                assert visible["title"] not in response.text
+            else:
+                rows = [json.loads(line) for line in response.text.splitlines() if line]
+                want = [] if surface == "empty" else [{"_id": "doc-a", **visible}]
+                if not filtered:
+                    want.append({"_id": "doc-b", **hidden})
+                assert rows == want
+
+        def denied(response, statuses):
+            assert "X-Antfly-Version" not in response.headers
+            private = (
+                visible["title"],
+                hidden["title"],
+                "doc-a",
+                "doc-b",
+                "doc-missing",
+                "order-a",
+                "order-b",
+                "shipment",
+                '"_id"',
+                '"tier"',
+                '"rows_matched"',
+                '"_score"',
+                '"doc_count"',
+                "gold",
+                "silver",
+            )
+            _assert_query_withheld(response, private, statuses)
+
+        allowed(fetch())
+        replaced = reads.during(
+            match, replace_filter, fetch, expected, owner_method, at_reply=ranked
+        )
+        denied(replaced, (403,))
+        allowed(fetch())
+
+        if surface == "ranked_reply_unfiltered":
+            # Hold the completed two-hit owner page while narrowing the
+            # reader's grant. The same bearer must obtain a fresh, one-hit
+            # owner page, including its snippets and aggregation counts.
+            changed = reads.during(
+                match,
+                lambda: api.put(policy, {"term": {"tier": "silver"}}),
+                fetch,
+                200,
+                "POST",
+                at_reply=True,
+            )
+            denied(changed, (403,))
+            silver = {"doc-b": hidden}
+            restricted = reads.during(
+                lambda path, body: match(path, body, ranked_rows=silver),
+                lambda: None,
+                fetch,
+                200,
+                "POST",
+                at_reply=True,
+            )
+            allowed(restricted, ranked_rows=silver)
+            assert "doc-a" not in restricted.text
+            assert "gold" not in restricted.text.lower()
+            api.delete(policy)
+            restored = reads.during(
+                match, lambda: None, fetch, 200, "POST", at_reply=True
+            )
+            allowed(restored)
+            _record_revocation(request, "ranked-filter", changed, restricted, restored)
+
+        if surface == "get_present":
+            # Leave the new filter active after a successful owner GET.
+            # This same bearer must switch to a filtered lookup on its next
+            # request, including when a previously visible row is absent.
+            changed = reads.during(
+                lambda path, body: bool(body) and match(path, b""),
+                lambda: api.put(policy, {"term": {"tier": "silver"}}),
+                fetch,
+                200,
+                "GET",
+                at_reply=True,
+            )
+            denied(changed, (403,))
+
+            def narrowed(document, status):
+                starts = {i: len(log) for i, log in reads.traffic.items()}
+                response = reads.during(
+                    lambda path, body: match(
+                        path, body, key=document, owner_method="POST"
+                    ),
+                    lambda: None,
+                    lambda: fetch(key=document),
+                    status,
+                    "POST",
+                )
+                # A successful retry cannot excuse an unfiltered attempt.
+                for i, log in reads.traffic.items():
+                    for method, path, _, _ in log[starts[i] :]:
+                        if path.startswith(prefix) and "/document" in path:
+                            assert method == "POST" and path.endswith("/document-read")
+                assert response.status_code == status
+                return response
+
+            absent = narrowed("doc-a", 404)
+            assert "X-Antfly-Version" not in absent.headers
+            assert visible["title"] not in absent.text
+            permitted = narrowed("doc-b", 200)
+            assert permitted.json() == hidden
+            api.delete(policy)
+            restored = reads.during(match, lambda: None, fetch, 200, "GET")
+            allowed(restored)
+            _record_revocation(
+                request, "point-filter", changed, absent, permitted, restored
+            )
+
+        def revoke_key():
+            api.delete(f"{keys}/{token['key_id']}")
+
+        withdrawn = reads.during(
+            match, revoke_key, fetch, expected, owner_method, at_reply=ranked
+        )
+        denied(withdrawn, (401, 403))
+
+        # Authentication must stop the retry before any owner dispatch,
+        # including a different transport or a dropped credential filter.
+        def is_owner_read(path, _body):
+            return path.startswith(prefix) and (
+                "/document" in path or path.endswith("/query")
+            )
+
+        retry, dispatched = reads.observe_during(
+            is_owner_read,
+            lambda: None,
+            fetch,
+        )
+        denied(retry, (401,))
+        assert not dispatched.done(), surface
+        allowed(fetch(as_owner=True))
+        # Both intercepted owner replies matched the same status. Record it
+        # alongside the gateway outcomes only after the fresh owner control.
+        record_property(
+            f"remote_document_grant.{surface}",
+            f"{cluster.data_backend}:{owner_method}:{expected}:{replaced.status_code}:"
+            f"{withdrawn.status_code}:{retry.status_code}",
+        )
+
+    check("ranked_reply")
+    check("present", key="doc-a")
+    check("hidden", key="doc-b", expected=404)
+    check("missing", key="doc-missing", expected=404)
+    check("page")
+    check("empty")
+    check("join_source")
+    api.delete(policy)
+    check("ranked_reply_unfiltered", filtered=False)
+    check("unfiltered", filtered=False)
+    check("get_present", key="doc-a", filtered=False)
+    check("get_missing", key="doc-missing", expected=404, filtered=False)
+    check("join_unfiltered", filtered=False)

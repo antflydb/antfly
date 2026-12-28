@@ -39,14 +39,12 @@ pub const IndexLsmScope = enum {
 
     pub const journal_name = "change_journal";
 
-    pub fn minimumIndexFormat(self: IndexLsmScope) directory_key.IndexFormat {
-        return switch (self) {
-            .change_journal => .primary,
-            .text_catalog, .text_wal, .sparse, .hbc_compatibility, .graph_forward, .graph_reverse => .graph,
-        };
-    }
-
-    pub fn derive(self: IndexLsmScope, parent: *const Protection, index_name: []const u8) Protection {
+    /// Writers and retained-file verifiers must admit the same child stores.
+    /// The primary's fixed journal is the only scope without index enrollment.
+    pub fn deriveEnrolled(self: IndexLsmScope, parent: *const Protection, index_name: []const u8) !Protection {
+        if (self == .change_journal) {
+            if (!std.mem.eql(u8, index_name, journal_name)) return error.InvalidArgument;
+        } else try parent.requireNamedIndex(index_name);
         return switch (self) {
             .change_journal => parent.deriveIndex(index_name, "antfly/directory/change-journal/v1"),
             .text_catalog => parent.deriveIndex(index_name, "antfly/directory/text-main/v1"),
@@ -57,19 +55,13 @@ pub const IndexLsmScope = enum {
             .hbc_compatibility => block: {
                 var name_hash: [32]u8 = undefined;
                 std.crypto.hash.sha2.Sha256.hash(index_name, &name_hash, .{});
-                break :block hbcCompatibility(parent, &name_hash);
+                break :block try hbcCompatibility(parent, &name_hash);
             },
         };
     }
 
-    pub fn deriveEnrolled(self: IndexLsmScope, parent: *const Protection, index_name: []const u8) !Protection {
-        if (index_name.len == 0) return error.InvalidArgument;
-        if (self == .change_journal and !std.mem.eql(u8, index_name, journal_name)) return error.InvalidArgument;
-        if (!parent.index_format.includes(self.minimumIndexFormat())) return error.LsmDirectoryIndexProtectionRequired;
-        return self.derive(parent, index_name);
-    }
-
-    pub fn hbcCompatibility(parent: *const Protection, name_hash: *const [32]u8) Protection {
+    pub fn hbcCompatibility(parent: *const Protection, name_hash: *const [32]u8) !Protection {
+        try parent.requireIndexMetadata();
         return parent.deriveIndex(name_hash, "antfly/directory/hbc-compatibility-lsm/v1");
     }
 };
@@ -132,6 +124,11 @@ pub const Protection = struct {
 
     pub fn requireIndexMetadata(self: *const Protection) !void {
         if (!self.index_format.includes(.graph)) return error.LsmDirectoryIndexProtectionRequired;
+    }
+
+    pub fn requireNamedIndex(self: *const Protection, name: []const u8) !void {
+        if (name.len == 0) return error.InvalidArgument;
+        try self.requireIndexMetadata();
     }
 
     pub fn deriveIndex(self: *const Protection, name: []const u8, comptime purpose: []const u8) Protection {

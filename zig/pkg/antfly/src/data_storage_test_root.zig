@@ -34,6 +34,7 @@ test {
     _ = @import("data/merge_membership_admission.zig");
     _ = @import("data/fk_retirement_worker.zig");
     _ = @import("quepaxa/application_snapshot.zig");
+    _ = @import("replication/file_snapshot_artifact.zig");
 }
 
 test "data storage module tests are reachable" {

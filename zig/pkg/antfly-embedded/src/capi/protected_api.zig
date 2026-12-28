@@ -239,7 +239,9 @@ fn keyDependencies(root: *h.Handle, name: []const u8, secret: []const u8, out: *
         out.* = .{ .ptr = dependencies.ptr, .len = dependencies.len };
         return;
     }
-    const bytes = switch (try catalog.getProtected(root, name)) {
+    const bytes = if (authority.options.offline_key_inventory)
+        try protected.offlineKeyDependencies(std.heap.c_allocator, root, name, secret)
+    else switch (try catalog.getProtected(root, name)) {
         inline else => |t| try t.keyDependenciesJson(std.heap.c_allocator, secret),
     };
     out.* = .{ .ptr = bytes.ptr, .len = bytes.len };
@@ -366,6 +368,8 @@ fn pendingMigrations(root: *h.Handle, secret: []const u8, out: *Buffer) !void {
         file_sha256: ?[]const u8,
         state: enum { copying, cancelling, verified },
         file_id: []const u8,
+        // The offline coordinator pins the exact private stage through close.
+        stage_id: []const u8,
 
         fn less(_: void, x: @This(), y: @This()) bool {
             return x.table_id < y.table_id;
@@ -389,6 +393,7 @@ fn pendingMigrations(root: *h.Handle, secret: []const u8, out: *Buffer) !void {
             .file_sha256 = if (job.file_sha256) |digest| try std.fmt.allocPrint(a, "{x}", .{&digest}) else null,
             .state = if (job.cancelling) .cancelling else if (job.file_sha256 == null) .copying else .verified,
             .file_id = try std.fmt.allocPrint(a, "{x}", .{&entry.value.reservation.file_id}),
+            .stage_id = try std.fmt.allocPrint(a, "{x}", .{&job.stage}),
         });
     }
     std.mem.sort(Item, items.items, {}, Item.less);

@@ -8234,3 +8234,287 @@ def test_offline_artifact_encryption_and_data_key_replacement(tmp_path):
     assert second == run(
         "verify-artifacts", replacement, second["namespace"], successor
     )
+
+
+@pytest.mark.parametrize("local_spool", [False, True])
+def test_workflow_artifact_migration_and_retained_key_recovery(tmp_path, local_spool):
+    from retained_root import check_retained_root
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    source = tmp_path / "plaintext"
+    protected = tmp_path / "protected"
+    replacement = tmp_path / "rekeyed"
+    owner = "sessions/17"
+    first, next_ring = tmp_path / "first.json", tmp_path / "next.json"
+    for path, name in ((first, "first"), (next_ring, "next")):
+        path.touch(mode=0o600)
+        path.write_text(
+            json.dumps(
+                dict(active=name, keys=[dict(id=name, key=os.urandom(32).hex())])
+            )
+        )
+    data = os.urandom(1024 * 1024 + 19)
+    digest = hashlib.sha256(data).hexdigest()
+    relative = Path("sha256") / digest[:2] / digest[2:]
+    (source / relative).parent.mkdir(parents=True)
+    (source / relative).write_bytes(data)
+
+    def storage(*args, reject=False):
+        result = subprocess.run(
+            [binary, "storage", *args], capture_output=True, timeout=45
+        )
+        assert (result.returncode == 0) != reject, (args, result.stderr)
+        assert not list(tmp_path.glob(".antfly-object-copy-*"))
+        if not reject and result.stdout:
+            return json.loads(result.stdout)
+
+    if local_spool:
+        slot = bytes.fromhex(
+            subprocess.check_output(
+                [binary, "storage", "provision-pgwire-spool", source], timeout=30
+            )
+            .decode()
+            .strip()
+        )
+    encrypt = ("encrypt-workflow-artifacts", source, owner, protected, first)
+    storage(*encrypt, "--max-input-bytes", "32", reject=True)
+    assert not protected.exists()
+    original = storage(*encrypt)
+    assert original["logical_bytes"] == len(data)
+    assert data[:64] not in (protected / relative).read_bytes()
+    assert (source / relative).read_bytes() == data
+    namespace = original["namespace"]
+    storage("verify-workflow-artifacts", protected, "sessions/18", first, reject=True)
+    assert original == check_retained_root(
+        binary, protected, namespace, first, "first", workflow_owner=owner
+    )
+    storage("rewrap-workflow-artifacts", protected, owner, namespace, first, next_ring)
+    storage("verify-workflow-artifacts", protected, owner, first, reject=True)
+    changed = storage(
+        "rekey-workflow-artifacts",
+        protected,
+        owner,
+        namespace,
+        next_ring,
+        replacement,
+        next_ring,
+    )
+    assert changed["namespace"] != namespace
+    assert changed["data_key_id"] != original["data_key_id"]
+    if local_spool:
+        identity = Path(".upload-inventory/.spool-identity-v1")
+        before, after = (
+            (path / identity).read_bytes() for path in (protected, replacement)
+        )
+        assert before[4:36] == after[4:36] == slot
+        assert before[36:] != after[36:]
+        assert before[36:].hex() != namespace
+        (replacement / identity).write_bytes(before)
+        storage("verify-workflow-artifacts", replacement, owner, next_ring, reject=True)
+        (replacement / identity).write_bytes(after)
+    current = check_retained_root(
+        binary,
+        protected,
+        namespace,
+        next_ring,
+        "next",
+        workflow_owner=owner,
+        rekeyed=(replacement, changed, next_ring),
+    )
+    assert current["data_key_id"] == original["data_key_id"]
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["offline", "serve"])
+def test_released_workflow_directory_enrollment(
+    tmp_path, pinned_plaintext_writer, restart, monkeypatch
+):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    server = StandaloneAntflyServer(pinned_plaintext_writer, "127.0.0.1", 0)
+    try:
+        name = "workflow_" + os.urandom(8).hex()
+        url = server.api_url + "/tables/" + name
+        response = requests.post(url, json={"num_shards": 1}, timeout=30)
+        response.raise_for_status()
+        job = requests.post(
+            url + "/repair/jobs", json={"target": "index", "advance": False}, timeout=30
+        )
+        assert job.ok, job.text
+        assert job.json()["job_id"]
+        server.pause()
+        root = server.replica_root / "api-repair-jobs"
+        marker = root / "directory.key"
+        assert root.is_dir() and not marker.exists()
+
+        def contains_job():
+            return any(
+                name.encode() in path.read_bytes()
+                for path in root.rglob("*")
+                if path.is_file()
+            )
+
+        # A compressed LSM record need not contain the literal table name.
+        # Confirm durability by asking the released service after a cold restart.
+        server.resume()
+        restored = requests.get(
+            url + "/repair/jobs/" + str(job.json()["job_id"]), timeout=30
+        )
+        assert restored.ok, restored.text
+        assert restored.json()["job_id"] == job.json()["job_id"]
+        assert name in restored.text
+        server.pause()
+        old, new = tmp_path / "old.json", tmp_path / "new.json"
+        for path, key in ((old, "first"), (new, "second")):
+            path.touch(mode=0o600)
+            path.write_text(
+                json.dumps(
+                    {"active": key, "keys": [{"id": key, "key": os.urandom(32).hex()}]}
+                )
+            )
+
+        def storage(*args, reject=False):
+            result = subprocess.run(
+                [binary, "storage", *args], capture_output=True, timeout=60
+            )
+            assert (result.returncode == 0) != reject, (args, result.stderr)
+            if not reject and result.stdout:
+                return json.loads(result.stdout)
+
+        enroll = ("encrypt-standalone-workflows", server.replica_root)
+        # A partial roster cannot be reported as a successful migration.
+        withheld = server.replica_root / "incoming-graph-routes"
+        saved = withheld.rename(server.replica_root / "saved-routes")
+        storage(*enroll, old, reject=True)
+        assert not list(server.replica_root.glob("*/directory.key"))
+        saved.rename(withheld)
+        inventory = storage(*enroll, old)
+        roles = {
+            "api-transaction-sessions": None,
+            "api-research-jobs": "research",
+            "api-restore-jobs": "restore",
+            "api-repair-jobs": "repair",
+            "incoming-graph-routes": "incoming_graph",
+        }
+        assert inventory["stores"].keys() == roles.keys()
+        session = inventory["session_owner"]
+        assert storage(*enroll, old) == inventory
+        encrypt = ("encrypt-workflow-store", root, session, "repair")
+        evidence = storage(*encrypt, old)
+        assert inventory["stores"]["api-repair-jobs"] == evidence
+        assert not contains_job()
+        assert storage(*encrypt, old) == evidence
+        verify = ("verify-directory-key", marker, session)
+        assert storage(*verify, old, "--workflow", "repair") == evidence
+        storage(*verify, old, "--workflow", "research", reject=True)
+        rotate = ("rewrap-standalone-workflows", server.replica_root, old, new)
+        plan = storage(*rotate, "--dry-run")
+        assert plan["dry_run"] and plan["target_key_id"] == "second"
+        assert plan["stores"] == inventory["stores"]
+        identity = server.replica_root / "root_identity.checkpoint"
+        saved_identity = identity.rename(tmp_path / "saved.identity")
+        storage(*rotate, reject=True)
+        storage(*enroll, old, reject=True)
+        assert not identity.exists()
+        saved_identity.rename(identity)
+        late = withheld / "directory.key"
+        saved_key = late.rename(tmp_path / "saved.key")
+        storage(*rotate, reject=True)
+        assert not late.exists()
+        late.write_bytes(marker.read_bytes())
+        storage(*rotate, reject=True)
+        saved_key.replace(late)
+        assert storage(*enroll, old) == inventory
+
+        stage = withheld.with_name(withheld.name + ".restore-stage-1-abc")
+        stage.mkdir()
+        staged_key = stage / "directory.key"
+        staged_key.write_bytes(late.read_bytes())
+        storage(*rotate, "--dry-run", reject=True)
+        storage(*rotate, reject=True)
+        assert staged_key.read_bytes() == late.read_bytes()
+        staged_key.unlink()
+        stage.rmdir()
+        pending = withheld / ".antfly-generation-publication-v2"
+        pending.write_bytes(b"pending")
+        storage(*rotate, reject=True)
+        assert pending.read_bytes() == b"pending"
+        pending.unlink()
+
+        # A damaged optional WAL control must fail before the first rewrap.
+        replay = withheld / "wal" / "replay.index"
+        previous = replay.read_bytes() if replay.exists() else None
+        replay.write_bytes(bytes(84))
+        storage(*rotate, reject=True)
+        if previous is None:
+            replay.unlink()
+        else:
+            replay.write_bytes(previous)
+        assert storage(*enroll, old) == inventory
+
+        # Model interruption after a single durable publication.
+        storage(
+            "rewrap-directory-primary", root, session, old, new, "--workflow", "repair"
+        )
+        partial = storage(*rotate, "--dry-run")["stores"]
+        assert partial["api-repair-jobs"]["wrapping_key_id"] == "second"
+        assert (
+            partial["incoming-graph-routes"]
+            == inventory["stores"]["incoming-graph-routes"]
+        )
+        replacement = storage(*rotate)
+        assert replacement["stores"]["api-repair-jobs"] == partial["api-repair-jobs"]
+        assert storage(*rotate) == replacement
+        assert storage(*enroll, new) == replacement
+        from retained_root import check_workflow_retirement
+
+        check_workflow_retirement(
+            binary, tmp_path, server.replica_root, roles, replacement, new
+        )
+        for member, prior in inventory["stores"].items():
+            current = replacement["stores"][member]
+            assert current["store_id"] == prior["store_id"]
+            assert current["wrapping_key_id"] == "second"
+            assert current["sha256"] != prior["sha256"]
+        storage(*verify, old, "--workflow", "repair", reject=True)
+        rotated = storage(*encrypt, new)
+        assert rotated["store_id"] == evidence["store_id"]
+        assert rotated["wrapping_key_id"] == "second"
+        assert rotated["sha256"] != evidence["sha256"]
+        # Matching key labels do not establish that a recipient can open a store.
+        renamed = tmp_path / "same-id.json"
+        renamed.touch(mode=0o600)
+        fresh = json.loads(new.read_text())
+        fresh["keys"][0]["key"] = os.urandom(32).hex()
+        renamed.write_text(json.dumps(fresh))
+        same_id = ("rewrap-standalone-workflows", server.replica_root, new, renamed)
+        final = storage(*same_id)
+        assert storage(*same_id) == final
+        storage(*verify, new, "--workflow", "repair", reject=True)
+        for member, prior in replacement["stores"].items():
+            current = final["stores"][member]
+            assert current["store_id"] == prior["store_id"]
+            assert current["sha256"] != prior["sha256"]
+        replacement, new = final, renamed
+        artifacts = server.root / "document-artifacts"
+        assert artifacts.is_dir()
+        protected = server.root / "protected-documents"
+        report = storage(
+            "encrypt-workflow-artifacts", artifacts, session, protected, new
+        )
+        assert storage("verify-workflow-artifacts", protected, session, new) == report
+        artifacts.rename(server.root / "original-documents")
+        protected.rename(artifacts)
+        if restart:
+            monkeypatch.setenv("ANTFLY_STANDALONE_WORKFLOW_KEYRING", str(new))
+            server.binary = binary
+            for _ in range(2):
+                server.resume()
+                response = requests.get(
+                    url + "/repair/jobs/" + str(job.json()["job_id"]), timeout=30
+                )
+                assert response.ok, response.text
+                assert response.json()["job_id"] == job.json()["job_id"]
+                assert name in response.text
+                server.pause()
+                assert storage(*enroll, new)["stores"] == replacement["stores"]
+    finally:
+        server.stop()

@@ -545,8 +545,9 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
         _ = try @import("antfly_local_sources").storage_db_native_backup_seal.exportedBytes(alloc, io, root, seal);
     }
     const vector_spool = @import("restore_vector_spool.zig");
+    const protect_primary = protection != null and vector_spool.plaintextPrimary(loaded.value());
     const protect_vectors = protection != null and has_vectors;
-    const protected_name = if (protect_vectors) native_vector_progress_name else native_protected_progress_name;
+    const protected_name = if (protect_primary) "progress-primary.enc" else if (protect_vectors) native_vector_progress_name else native_protected_progress_name;
     const protected_path = try std.fs.path.join(alloc, &.{ root, protected_name });
     defer alloc.free(protected_path);
     const checkpoint_path = if (protection != null) protected_path else try std.fs.path.join(alloc, &.{ root, "progress" });
@@ -561,7 +562,12 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
     // to authenticate the staged prefix under the current policy.
     const encoded = native.readFileAlloc(alloc, io, checkpoint_path, 4096 + spool_mod.overhead) catch |err| switch (err) {
         error.FileNotFound => fresh: {
-            if (protect_vectors) {
+            if (protect_primary) {
+                // No protected cursor attests to any earlier materialization.
+                const files = try std.fs.path.join(alloc, &.{ root, "files" });
+                defer alloc.free(files);
+                try std.Io.Dir.cwd().deleteTree(io, files);
+            } else if (protect_vectors) {
                 const plain_vectors = try std.fs.path.join(alloc, &.{ root, "files", "source-vectors" });
                 defer alloc.free(plain_vectors);
                 try std.Io.Dir.cwd().deleteTree(io, plain_vectors);
@@ -611,13 +617,13 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
             continue;
         }
         if (offset > artifact.size_bytes) return error.InvalidRestoreSourceCheckpoint;
-        if (protect_vectors and source_vector) {
+        if (protect_primary or (protect_vectors and source_vector)) {
             // Finish ordered decoder ranges before switching to a vector's
             // authenticated spool. Each part has its own resumable cursor.
             if (plan.len != 0 or plan.remaining == 0) break;
             checkpoint.file = end;
             if (offset != 0) return error.InvalidRestoreSourceCheckpoint;
-            const tree = try std.fs.path.join(alloc, &.{ root, "files", vector_spool.basename });
+            const tree = try std.fs.path.join(alloc, &.{ root, "files", if (protect_primary) vector_spool.primary_basename else vector_spool.basename });
             defer alloc.free(tree);
             if (vector_cipher == null) vector_cipher = try vector_spool.openTree(alloc, io, tree, scope, protection.?, true);
             const progress = try vector_spool.stepPart(alloc, io, location, source.snapshot_path, tree, artifact, scope, &vector_cipher.?, cancellation, plan.remaining);

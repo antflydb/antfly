@@ -39,6 +39,7 @@ const consensus_handoff = @import("../../replication/handoff.zig");
 const shard_state_store = @import("shard_state_store.zig");
 const data_raft_batch = @import("../raft_batch.zig");
 const apply_snapshot = @import("managed_apply_snapshot.zig");
+const snapshot_files = @import("../../storage/snapshot_files.zig");
 const shard_work = @import("../quepaxa_work.zig");
 const RaftRequest = @import("../../replication/request_identity.zig").RaftRequest;
 const return_outcome = @import("../../replication/return_outcome.zig");
@@ -424,23 +425,36 @@ pub const ApplyStore = struct {
         if (!cfg.read_only and cfg.create_if_missing) try fs_paths.createDirPathPortable(io, root_dir);
         const path = try std.fmt.allocPrint(alloc, "{s}/data-apply-store", .{root_dir});
         errdefer alloc.free(path);
-        if (!cfg.read_only and cfg.create_if_missing) try fs_paths.createDirPathPortable(io, path);
         const groups_root = try std.fmt.allocPrint(alloc, "{s}/data-apply-groups", .{root_dir});
         errdefer alloc.free(groups_root);
         if (!cfg.read_only and cfg.create_if_missing) try fs_paths.createDirPathPortable(io, groups_root);
 
         const managed = if (cfg.managed_keys) |keys| try keys.directory(alloc, null) else null;
         errdefer if (managed) |key| alloc.free(key.owner);
-        // An existing set of groups must retain its original sentinel. In
-        // particular, a missing sentinel envelope does not enroll a new key
-        // over historical plaintext groups or an incompletely restored root.
+        // Existing groups require the original sentinel even if the local
+        // ring was omitted during a restart. Otherwise an incomplete restore
+        // can create a plaintext owner and discard the pending snapshot spool
+        // before any protected group is opened. A plaintext donor with its
+        // existing sentinel can still transfer to a newly enrolled voter.
         const create_root = create: {
-            if (cfg.read_only or !cfg.create_if_missing) break :create false;
-            if (managed == null) break :create true;
-            const groups = try std.Io.Dir.cwd().openDir(io, groups_root, .{ .iterate = true });
-            defer groups.close(io);
-            var entries = groups.iterate();
-            break :create try entries.next(io) == null;
+            if (cfg.read_only) break :create false;
+            if (cfg.create_if_missing) {
+                const groups = try std.Io.Dir.cwd().openDir(io, groups_root, .{ .iterate = true, .follow_symlinks = false });
+                defer groups.close(io);
+                var entries = groups.iterate();
+                if (try entries.next(io) == null) {
+                    try fs_paths.createDirPathPortable(io, path);
+                    break :create true;
+                }
+            }
+            const sentinel = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
+            defer sentinel.close(io);
+            var files = sentinel.iterate();
+            if (try files.next(io) == null) {
+                if (managed != null) return error.LsmDirectoryKeyMissing;
+                return error.InvalidManagedApplyIdentity;
+            }
+            break :create false;
         };
         var backend = try lsm_backend.BackendHandle.open(alloc, path, .{
             .directory_key = managed,
@@ -1589,6 +1603,13 @@ pub const ApplyStore = struct {
 
     const return_receipts = @import("raft_return_receipts.zig");
 
+    /// The raw return adapter installs a clear projection and rewrites
+    /// replay controls. Refuse a protected owner before opening a guard WAL.
+    pub fn requireRaftReturnStaging(self: *const ApplyStore) !void {
+        if (self.native_source_delegate or self.no_sync) return error.WrongHandoffApplication;
+        if (self.managed_keys != null or self.snapshot_authority != null) return error.UnsupportedRaftReturnHost;
+    }
+
     /// Install the authenticated raw image and original receipts as one
     /// unpublished generation. Raft startup separately guards this import.
     pub fn stageRaftReturn(
@@ -1600,8 +1621,8 @@ pub const ApplyStore = struct {
         snapshot: []const u8,
         receipts: []const consensus_handoff.ReplayReceipt,
     ) ![]u8 {
-        if (self.native_source_delegate or self.no_sync or plan.source_application != handoff_application)
-            return error.WrongHandoffApplication;
+        try self.requireRaftReturnStaging();
+        if (plan.source_application != handoff_application) return error.WrongHandoffApplication;
         try plan.verify(authorization, seals, snapshot, receipts);
         try self.installSnapshotInternal(alloc, plan.target_group, plan.cut, snapshot, null, authorization.plan_digest, receipts);
         const staged = try self.latestBatch(plan.target_group) orelse return error.MissingHandoffOrigin;
@@ -2636,7 +2657,7 @@ pub const ApplyStore = struct {
             const materialized = try self.materializeFile(alloc);
             defer alloc.free(materialized.path);
             defer alloc.free(materialized.application_manifest);
-            errdefer std.Io.Dir.cwd().deleteFile(self.owner.runtimeIo(), materialized.path) catch {};
+            errdefer snapshot_files.discardFile(self.owner.runtimeIo(), .cwd(), materialized.path);
             return .{ .artifact = try file_snapshot_artifact.FileSnapshotArtifact.createWithApplicationManifest(
                 alloc,
                 self.owner.runtimeIo(),
@@ -2692,14 +2713,14 @@ pub const ApplyStore = struct {
             } else try std.fmt.allocPrint(alloc, "{s}/group-{d}-{d}.snap", .{ spool_dir, self.group_id, nonce });
             errdefer alloc.free(path);
             var created = false;
-            errdefer if (created) std.Io.Dir.cwd().deleteFile(io, path) catch {};
+            errdefer if (created) snapshot_files.discardFile(io, .cwd(), path);
 
             var size: u64 = 0;
             var native_offset: u64 = 0;
             var manifest: []u8 = &.{};
             errdefer alloc.free(manifest);
             {
-                var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
+                var file = try snapshot_files.create(io, .cwd(), path, .exclusive);
                 defer file.close(io);
                 created = true;
                 var buffer: [64 * 1024]u8 = undefined;
@@ -4782,9 +4803,90 @@ test "data raft apply store migrates a plaintext projection with encrypted snaps
     try std.testing.expect(recipient.batchShard(group).stores.get(group).?.backend.backend.options.wal_protection != null);
 }
 
+test "data raft apply store persists batches across reopen with rotating voter keys and requires its sentinel" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const cfg: ApplyStoreConfig = .{ .root_dir = root, .io = io };
+    try tmp.dir.writeFile(io, .{ .sub_path = "old.json", .data =
+        \\{"active":"old","keys":[{"id":"old","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "rolling.json", .data =
+        \\{"active":"new","keys":[{"id":"old","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"id":"new","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const old = try tmp.dir.realPathFileAlloc(io, "old.json", a);
+    defer a.free(old);
+    const rolling = try tmp.dir.realPathFileAlloc(io, "rolling.json", a);
+    defer a.free(rolling);
+    const transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring = .{ .scope = @splat(0x71), .keyring_path = rolling };
+    const batch = try replication_apply.encodeCommittedEntries(a, &.{.{
+        .term = 3,
+        .index = 14,
+        .entry_type = .normal,
+        .data = @constCast("put:row=projection"),
+    }});
+    defer a.free(batch);
+    {
+        var store = try ApplyStore.initNodeWithSnapshot(a, cfg, old, transfer);
+        defer store.deinit();
+        try store.snapshotBuilder().applyBatch(.{ .group_id = 31, .commit_index = 14, .entries_bytes = batch });
+    }
+
+    // Model an interrupted restore before the root sentinel was copied.
+    try tmp.dir.rename("data-apply-store", tmp.dir, "saved-sentinel", io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "snapshot-spool/pending", .data = "pending" });
+    try std.testing.expectError(error.FileNotFound, ApplyStore.init(a, cfg));
+    try std.testing.expectError(error.FileNotFound, ApplyStore.initNodeWithSnapshot(a, cfg, null, transfer));
+    try std.testing.expectError(error.FileNotFound, ApplyStore.initNodeWithSnapshot(a, cfg, rolling, transfer));
+    try tmp.dir.createDir(io, "data-apply-store", .default_dir);
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, ApplyStore.initNodeWithSnapshot(a, cfg, null, transfer));
+    try std.testing.expectError(error.LsmDirectoryKeyMissing, ApplyStore.initNodeWithSnapshot(a, cfg, rolling, transfer));
+    var recover = cfg;
+    recover.create_if_missing = false;
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, ApplyStore.initNodeWithSnapshot(a, recover, null, transfer));
+    try tmp.dir.deleteDir(io, "data-apply-store");
+    const pending = try tmp.dir.readFileAlloc(io, "snapshot-spool/pending", a, .limited(32));
+    defer a.free(pending);
+    try std.testing.expectEqualStrings("pending", pending);
+    try tmp.dir.rename("saved-sentinel", tmp.dir, "data-apply-store", io);
+
+    // A newly assigned group inherits the replacement key. Existing groups
+    // and the sentinel must still authenticate with the predecessor.
+    {
+        var store = try ApplyStore.initNodeWithSnapshot(a, cfg, rolling, transfer);
+        defer store.deinit();
+        try std.testing.expectEqual(@as(u64, 14), (try store.latestBatch(31)).?.commit_index);
+        try store.snapshotBuilder().applyBatch(.{ .group_id = 95, .commit_index = 14, .entries_bytes = batch });
+    }
+    {
+        var store = try ApplyStore.initNodeWithSnapshot(a, cfg, old, transfer);
+        defer store.deinit();
+        try std.testing.expectEqual(@as(u64, 14), (try store.latestBatch(31)).?.commit_index);
+        try std.testing.expectError(error.Unavailable, store.latestBatch(95));
+    }
+    var store = try ApplyStore.initNodeWithSnapshot(a, cfg, rolling, transfer);
+    defer store.deinit();
+    for ([_]u64{ 31, 95 }) |group| {
+        try std.testing.expectEqual(@as(u64, 14), (try store.latestBatch(group)).?.commit_index);
+        try std.testing.expect(store.batchShard(group).stores.get(group).?.backend.backend.options.wal_protection != null);
+    }
+}
+
 test "data raft apply store managed snapshot seals spool and logical export for an independent recipient" {
     try testManagedSnapshotTransfer(.raft);
     try testManagedSnapshotTransfer(.quepaxa);
+}
+
+fn inspectTestTransfer(backend: @import("../../storage/replica_protection.zig").Backend, options: apply_snapshot.RetainedCheckpoint.Options, cut: u64, bytes: []const u8, witness: []const u8) !apply_snapshot.RetainedCheckpoint {
+    var checkpoint = try apply_snapshot.RetainedCheckpoint.begin(std.testing.allocator, std.testing.io, backend, options);
+    errdefer checkpoint.deinit();
+    var reader: std.Io.Reader = .fixed(bytes);
+    try checkpoint.verifyTransfer(31, cut, 2, &reader, witness, bytes.len);
+    try checkpoint.requireStable(false);
+    return checkpoint;
 }
 
 fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protection.zig").Backend) !void {
@@ -4830,6 +4932,7 @@ fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protectio
     const file = try prepared.materializeFile(a);
     defer a.free(file.path);
     defer a.free(file.application_manifest);
+    try std.testing.expect(snapshot_files.canLink(try std.Io.Dir.cwd().statFile(io, file.path, .{ .follow_symlinks = false })));
     const spooled = try std.Io.Dir.cwd().readFileAlloc(io, file.path, a, .limited(1 << 20));
     defer a.free(spooled);
     try std.testing.expectEqual(file.size, spooled.len);
@@ -4976,8 +5079,11 @@ fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protectio
     try std.testing.expectError(error.InvalidSnapshot, opened.verifiedNativeWitness(a, sealed_false, 2));
 
     // A valid scoped payload alone does not qualify a donor-bound primary.
-    var donor_reader: std.Io.Reader = .fixed(wire);
-    try std.testing.expectError(error.CorruptInput, authority.verifyTransferKeys(a, io, 31, cut, 2, &donor_reader, native_file.application_manifest, wire.len));
+    const audit_options: apply_snapshot.RetainedCheckpoint.Options = .{
+        .journal = recipient_key,
+        .transfer = .{ .keyring = key_path, .scope = authority.scope },
+    };
+    try std.testing.expectError(error.CorruptInput, inspectTestTransfer(backend, audit_options, cut, wire, native_file.application_manifest));
     const donor = try sender.managed_keys.?.directory(a, 31);
     defer a.free(donor.owner);
     // Capture both physical stores under different historical transfer keys.
@@ -5016,36 +5122,36 @@ fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protectio
     defer portable.deinit();
     const proof = try with_native.writeProtectedTo(a, authority, &portable.writer);
     defer a.free(proof);
-    var reader: std.Io.Reader = .fixed(portable.written());
-    try std.testing.expectError(error.CorruptInput, authority.verifyBackendTransferKeys(if (backend == .raft) .quepaxa else .raft, a, io, 31, cut, 2, &reader, proof, portable.written().len));
-    reader = .fixed(portable.written());
-    const keys = try authority.verifyBackendTransferKeys(backend, a, io, 31, cut, 2, &reader, proof, portable.written().len);
-    defer keys.deinit(a);
-    try std.testing.expectEqualStrings("k", keys.payload.key_id);
-    try std.testing.expectEqualStrings("k", keys.witness.?.key_id);
-    const descriptors = keys.descriptors();
+    try std.testing.expectError(error.CorruptInput, inspectTestTransfer(if (backend == .raft) .quepaxa else .raft, audit_options, cut, portable.written(), proof));
+    var verified = try inspectTestTransfer(backend, audit_options, cut, portable.written(), proof);
+    defer verified.deinit();
+    const report = (try verified.report(false)).?;
+    try std.testing.expectEqual(cut, report.index);
+    try std.testing.expectEqualSlices(u8, &std.fmt.bytesToHex(authority.scope, .lower), &report.transfer_scope);
+    try std.testing.expectEqualStrings("k", report.payload_key_id);
+    try std.testing.expectEqualStrings("k", report.witness_key_id.?);
+    const descriptors = report.transfer_dependencies;
     try std.testing.expectEqualStrings(destination.primary.owner, descriptors.primary.?.member);
     try std.testing.expectEqualStrings(destination.frozen.?.owner, descriptors.frozen.?.member);
     try std.testing.expectEqualStrings("antfly/directory-primary-key/v1", descriptors.frozen.?.scope);
     try std.testing.expectEqualStrings("antfly/data-raft/apply-snapshot/v1", descriptors.payload.scope);
     try std.testing.expectEqualStrings(apply_snapshot.Authority.witness_scope, descriptors.witness.?.scope);
-    try std.testing.expect(std.mem.endsWith(u8, descriptors.witness.?.member, &std.fmt.bytesToHex(keys.materialization, .lower)));
-    try std.testing.expectEqualStrings("primary", keys.primary.?.key_id);
-    try std.testing.expectEqualStrings("frozen", keys.frozen.?.key_id);
-    try std.testing.expectEqualStrings(keys.ciphers.payload.envelope_cipher, keys.ciphers.witness.?);
+    try std.testing.expect(std.mem.endsWith(u8, descriptors.witness.?.member, &report.transfer_materialization));
+    try std.testing.expectEqualStrings("primary", report.primary_key_id.?);
+    try std.testing.expectEqualStrings("frozen", report.frozen_key_id.?);
+    try std.testing.expectEqualStrings(report.transfer_ciphers.payload.envelope_cipher, report.transfer_ciphers.witness.?);
     {
-        const suites = keys.ciphers;
+        const suites = report.transfer_ciphers;
         for ([_]@TypeOf(suites.primary.?){ suites.primary.?, suites.frozen.? }) |snapshot| {
             try std.testing.expect(snapshot.runs > 0);
             try std.testing.expectEqual(snapshot.runs, snapshot.aes256_gcm_runs);
         }
     }
-    reader = .fixed(portable.written());
-    try std.testing.expectError(error.CorruptInput, authority.verifyBackendTransferKeys(backend, a, io, 31, cut, 2, &reader, native_file.application_manifest, portable.written().len));
+    try std.testing.expectError(error.CorruptInput, inspectTestTransfer(backend, audit_options, cut, portable.written(), native_file.application_manifest));
     for ([_][]const u8{ active ++ primary_entry ++ "]}", active ++ frozen_entry ++ "]}" }) |incomplete| {
         try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data = incomplete });
-        reader = .fixed(portable.written());
-        try std.testing.expectError(error.Unavailable, authority.verifyBackendTransferKeys(backend, a, io, 31, cut, 2, &reader, proof, portable.written().len));
+        try std.testing.expectError(error.SourceFileChanged, verified.report(false));
+        try std.testing.expectError(error.Unavailable, inspectTestTransfer(backend, audit_options, cut, portable.written(), proof));
     }
 }
 

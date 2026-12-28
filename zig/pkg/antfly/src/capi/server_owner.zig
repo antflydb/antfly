@@ -172,6 +172,7 @@ pub const StorageOwnerContext = struct {
     lite_backend: ?lite_backend.Handle = null,
     lite_file_keyring: ?@import("antfly_local_sources").common_secret_keyring.Keyring = null,
     table_directory_keys: ?TableDirectoryKeys = null,
+    auth_protection: @import("../storage/auth_directory.zig").Protection = .{},
     auth_backend: ?antfly.lsm_backend.BackendHandle = null,
     auth_users_store: ?antfly.storage_backend_erased.Store = null,
     auth_casbin_store: ?antfly.storage_backend_erased.Store = null,
@@ -189,12 +190,24 @@ pub const StorageOwnerContext = struct {
         if (self.lifetime_admission_closed) return error.SqlRelationOwnerChanged;
         self.lifetime_opening = try std.math.add(u64, self.lifetime_opening, 1);
     }
-    fn finishLifetimeOpen(self: *StorageOwnerContext, success: bool) void {
+    const LifetimeStage = enum { prepare, open, configure, restore, publish, replace, unverified_close };
+
+    // The aggregate is part of the drain proof. Also record the first
+    // cause, since teardown can happen much later than the failed open.
+    fn reportIncomplete(stage: LifetimeStage, cause: ?anyerror) void {
+        std.log.warn("native SQL owner proof incomplete stage={s} err={s}", .{
+            @tagName(stage), if (cause) |err| @errorName(err) else "Unconfirmed",
+        });
+    }
+
+    fn finishLifetimeOpen(self: *StorageOwnerContext, success: bool, stage: LifetimeStage, cause: ?anyerror) void {
         self.lock();
-        defer self.mutex.unlock();
         std.debug.assert(self.lifetime_opening > 0);
         self.lifetime_opening -= 1;
+        const first = !success and self.lifetime_failed_closes == 0;
         if (!success) self.lifetime_failed_closes +|= 1;
+        self.mutex.unlock();
+        if (first) reportIncomplete(stage, cause);
     }
     fn registerLifetimeOwner(self: *StorageOwnerContext, handle: *Handle) !void {
         self.lock();
@@ -210,10 +223,11 @@ pub const StorageOwnerContext = struct {
     }
     fn removeLifetimeOwner(self: *StorageOwnerContext, handle: *Handle) void {
         self.lock();
-        defer self.mutex.unlock();
-        if (self.lifetime_owners.fetchRemove(@intFromPtr(handle))) |entry| {
-            if (!entry.value) self.lifetime_failed_closes +|= 1;
-        }
+        const dirty = if (self.lifetime_owners.fetchRemove(@intFromPtr(handle))) |entry| !entry.value else false;
+        const first = dirty and self.lifetime_failed_closes == 0;
+        if (dirty) self.lifetime_failed_closes +|= 1;
+        self.mutex.unlock();
+        if (first) reportIncomplete(.unverified_close, null);
     }
 
     pub fn lock(self: *StorageOwnerContext) void {
@@ -264,6 +278,7 @@ pub const StorageOwnerContext = struct {
         if (self.auth_casbin_store) |*store| store.deinit();
         if (self.auth_users_store) |*store| store.deinit();
         if (self.auth_backend) |*backend| backend.close();
+        self.auth_protection.deinit();
         if (self.lite_backend) |*backend| backend.deinit();
         if (self.lite_file_keyring) |ring| self.alloc.free(ring.path);
         if (self.table_directory_keys) |keys| {
@@ -1258,7 +1273,10 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
     errdefer if (context.lite_backend) |*backend| backend.deinit();
     const auth_storage_path = request.auth_storage_path.slice();
     if (auth_storage_path.len != 0) {
+        context.auth_protection = try @import("../storage/auth_directory.zig").Protection.init(alloc, instance_io, auth_storage_path, if (context.lite_file_keyring) |ring| ring.path else null);
+        errdefer context.auth_protection.deinit();
         context.auth_backend = try antfly.lsm_backend.BackendHandle.open(alloc, auth_storage_path, .{
+            .directory_key = context.auth_protection.key(),
             .storage = context.backend_runtime.ptr().storage(),
         });
         errdefer context.auth_backend.?.close();
@@ -2247,7 +2265,7 @@ fn openMetadataApplyStore(
     out_store.* = null;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const root_dir = request.root_dir.slice();
-    if (root_dir.len == 0) return .invalid_argument;
+    if (root_dir.len == 0 or request.require_protected_borrowed_store > 1) return .invalid_argument;
     const alloc = std.heap.c_allocator;
     const context = asStorageOwnerContext(request.context);
     if (context) |value| value.acquire();
@@ -2260,6 +2278,7 @@ fn openMetadataApplyStore(
         .no_sync = request.no_sync != 0,
         .read_only = request.read_only != 0,
         .borrowed_store = if (system_store) |system| system.store else null,
+        .require_protected_borrowed_store = request.require_protected_borrowed_store != 0,
         .directory_keyring = directory_keyring,
     }) catch |err| {
         alloc.destroy(handle);
@@ -2772,6 +2791,16 @@ pub fn metadataApplyStoreProjection(
                 .catalog_checkpoint => |path| {
                     if (path.len == 0 or path.len > 4096 or std.mem.indexOfScalar(u8, path, 0) != null) break :blk .invalid_argument;
                     const value = handle.store.captureHotStandbyCatalogCheckpoint(a, handle.store.io_impl.io(), group_id, path) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
+                .protected_catalog_checkpoint => |target| {
+                    if (!target.valid()) break :blk .invalid_argument;
+                    const value = handle.store.captureProtectedHotStandbyCatalogCheckpoint(a, handle.store.io_impl.io(), group_id, target.path, target.generation, target.keyring_path) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
+                .export_protected_ha_checkpoint => |target| {
+                    if (!target.valid()) break :blk .invalid_argument;
+                    const value = handle.store.exportProtectedHotStandbyCheckpoint(handle.store.io_impl.io(), target.path, target.generation, target.keyring_path) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
                 .catalog_checkpoint_projection => |checkpoint| {
@@ -3539,12 +3568,12 @@ pub fn metadataApplyStoreProjection(
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
                 .relational_index_source_accept_preflight => |input| {
-                    handle.store.validateRelationalIndexSourceAcceptance(group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
-                    break :blk metadataProjectionJson(alloc, out_json, true);
+                    const preflight = handle.store.validateRelationalIndexSourceAcceptance(group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, preflight);
                 },
                 .relational_index_source_complete_preflight => |input| {
-                    handle.store.validateRelationalIndexSourceCompletion(group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
-                    break :blk metadataProjectionJson(alloc, out_json, true);
+                    const preflight = handle.store.validateRelationalIndexSourceCompletion(group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, preflight);
                 },
                 .relational_index_work => |input| {
                     const value = handle.store.relationalIndexWorkJson(a, group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
@@ -4885,13 +4914,18 @@ pub fn managedFilePrepare(
     return metadataProjectionJson(a, out_receipt, receipt);
 }
 
-fn openManagedFileHandle(request: *const kernel_owner_abi.ManagedFilePrepareRequest, context: *StorageOwnerContext, open_node: managed_file_replica.Node, grant_secret: ?[]const u8, checkpoint_path: ?[]const u8) !*ManagedFileHandle {
+fn openManagedFileHandle(request: *const kernel_owner_abi.ManagedFilePrepareRequest, context: *StorageOwnerContext, open_node: managed_file_replica.Node, grant_secret: ?[]const u8, checkpoint_path: ?[]const u8, incoming: ?[]const u8) !*ManagedFileHandle {
     context.acquire();
     errdefer context.release();
     const io = context.backend_runtime.ptr().filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
     const a = std.heap.c_allocator;
     const ticket = try std.json.parseFromSlice(managed_file_wire.Ticket, a, request.ticket.slice(), .{});
     defer ticket.deinit();
+    const approval = if (incoming) |bytes|
+        try std.json.parseFromSlice(managed_file_replica.IncomingAuthorization, a, bytes, .{ .duplicate_field_behavior = .@"error" })
+    else
+        null;
+    defer if (approval) |parsed| parsed.deinit();
     const handle = try a.create(ManagedFileHandle);
     errdefer a.destroy(handle);
     var node = open_node;
@@ -4901,6 +4935,7 @@ fn openManagedFileHandle(request: *const kernel_owner_abi.ManagedFilePrepareRequ
         .grant_secret = grant_secret,
         .create_if_missing = checkpoint_path == null,
         .checkpoint_path = checkpoint_path,
+        .incoming = if (approval) |*parsed| &parsed.value else null,
     });
     // The mounted providers retain their selected paths. Subsequent proof
     // requests only reload the enrolled signer from the owned replica root.
@@ -4930,9 +4965,25 @@ fn managedFileOpenImpl(request: *const kernel_owner_abi.ManagedFilePrepareReques
     out_owner.* = null;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     if (request.has_selection_generation != 0 or request.selection_generation != 0) return .invalid_argument;
-    const node = managedFileNode(request) orelse return .invalid_argument;
-    const context = asStorageOwnerContext(request.context) orelse return .invalid_argument;
-    out_owner.* = openManagedFileHandle(request, context, node, grant_secret, checkpoint_path) catch |err| return storageOwnerStatusFromError(err);
+    var input = request.*;
+    const Reservation = managed_file_replica.IncomingAuthorization;
+    const limit: usize = if (checkpoint_path != null and grant_secret == null) Reservation.max_reopen_bytes else managed_file_wire.max_ticket_bytes;
+    if (input.ticket.ptr == null or input.ticket.len == 0 or input.ticket.len > limit) return .invalid_argument;
+    const bytes = input.ticket.slice();
+    const incoming: ?[]const u8 = if (std.mem.indexOfScalar(u8, bytes, 0)) |end| auth: {
+        // A private reopen accepts no caller-selected grant. The storage
+        // owner rechecks the complete reservation and the private path.
+        if (checkpoint_path == null or grant_secret != null or end == 0 or end > managed_file_wire.max_ticket_bytes)
+            return .invalid_argument;
+        const approval = bytes[end + 1 ..];
+        if (approval.len == 0 or approval.len > Reservation.max_bytes or std.mem.indexOfScalar(u8, approval, 0) != null)
+            return .invalid_argument;
+        input.ticket = .fromSlice(bytes[0..end]);
+        break :auth approval;
+    } else null;
+    const node = managedFileNode(&input) orelse return .invalid_argument;
+    const context = asStorageOwnerContext(input.context) orelse return .invalid_argument;
+    out_owner.* = openManagedFileHandle(&input, context, node, grant_secret, checkpoint_path, incoming) catch |err| return storageOwnerStatusFromError(err);
     return .ok;
 }
 
@@ -5075,6 +5126,29 @@ fn managedFileStageCheckpointImpl(owner: ?*anyopaque, request: *const kernel_own
         .scope = checkpoint.snapshot_scope,
         .keyring_path = checkpoint.snapshot_keyring.slice(),
     }, inherited_digest) catch |err| return storageOwnerStatusFromError(err);
+    return .ok;
+}
+
+pub fn managedFileImportLearner(request: *const kernel_owner_abi.ManagedFilePrepareRequest, incoming: *const kernel_owner_abi.ManagedFileIncomingRequest) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.has_selection_generation != 0 or request.selection_generation != 0 or
+        !validCheckpointPath(incoming.root) or !validCheckpointPath(incoming.primary_path) or !validCheckpointPath(incoming.snapshot_registry) or
+        incoming.authorization.ptr == null or incoming.authorization.len == 0 or incoming.authorization.len > managed_file_replica.IncomingAuthorization.max_bytes or
+        incoming.sealed_manifest.ptr == null or incoming.sealed_manifest.len == 0 or
+        incoming.sealed_manifest.len > @import("raft_engine").runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes)
+        return .invalid_argument;
+    var node = managedFileNode(request) orelse return .invalid_argument;
+    node.snapshot_registry = .{ .directory = incoming.snapshot_registry.slice() };
+    const context = asStorageOwnerContext(request.context) orelse return .invalid_argument;
+    context.acquire();
+    defer context.release();
+    const io = context.backend_runtime.ptr().filesystemIo() orelse return storageOwnerStatusFromError(error.BackendRuntimeIoUnavailable);
+    const a = std.heap.c_allocator;
+    const ticket = std.json.parseFromSlice(managed_file_wire.Ticket, a, request.ticket.slice(), .{ .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(err);
+    defer ticket.deinit();
+    const authorization = std.json.parseFromSlice(managed_file_replica.IncomingAuthorization, a, incoming.authorization.slice(), .{ .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(err);
+    defer authorization.deinit();
+    node.importIncomingPrimary(a, io, ticket.value, request.operator_secret.slice(), request.field_keyring.slice(), &authorization.value, incoming.root.slice(), incoming.sealed_manifest.slice(), incoming.primary_path.slice()) catch |err| return storageOwnerStatusFromError(err);
     return .ok;
 }
 
@@ -6765,7 +6839,9 @@ fn storageOwnerOpenImpl(
     var lifetime_boot: ?std.json.Parsed(persistence.Boot) = null;
     defer if (lifetime_boot) |*parsed| parsed.deinit();
     var lifetime_open_reserved = false;
-    defer if (lifetime_open_reserved) owner_context.?.finishLifetimeOpen(success);
+    var lifetime_stage: StorageOwnerContext.LifetimeStage = .prepare;
+    var lifetime_cause: ?anyerror = null;
+    defer if (lifetime_open_reserved) owner_context.?.finishLifetimeOpen(success, lifetime_stage, lifetime_cause);
     if (request.sql_persistence_json.len != 0) {
         if (request.sql_persistence_json.len > 2048 or request.sql_persistence_context_json.len == 0 or
             request.sql_persistence_context_json.len > 2048 or request.persistence_boot_json.len == 0 or
@@ -6932,9 +7008,11 @@ fn storageOwnerOpenImpl(
             .indexes_json = request.indexes_json.slice(),
         };
     }
+    lifetime_stage = .open;
     handle.* = .{
         .alloc = alloc,
         .db = db_mod.DB.open(alloc, path, open_options) catch |err| {
+            lifetime_cause = err;
             if (primary != null) return nativePrimaryStatus(err);
             // A descriptor captured before structural reconciliation can outlive
             // the owner that installed a newer durable schema. Reject the stale
@@ -6967,6 +7045,7 @@ fn storageOwnerOpenImpl(
         .storage_owner_target_observer = request.target_observer,
     };
     defer if (!success) handle.db.close();
+    lifetime_stage = .configure;
     if (publish_directory_enrollment) {
         handle.db.sync(true) catch |err| return storageOwnerStatusFromError(err);
         TableDirectoryKeys.publishEnrollment(owner_context.?.table_directory_keys.?.mount.keyring.io, path) catch |err| return storageOwnerStatusFromError(err);
@@ -6998,6 +7077,7 @@ fn storageOwnerOpenImpl(
         if (native_restore_plan) |plan| {
             refreshNativeRestoreCheckpoint(handle, plan) catch |err| return nativePrimaryStatus(err);
         } else if (handle.db.local_execution.restore_staging_required.load(.acquire)) {
+            lifetime_cause = error.RestoreStagingScopeChanged;
             return storageOwnerStatusFromError(error.RestoreStagingScopeChanged);
         }
         if (initial_child_bootstrap) |expected| {
@@ -7013,7 +7093,11 @@ fn storageOwnerOpenImpl(
         }
         if (request.owner_catalog_deferred_out) |out| out.* = 1;
     } else if (restore_bootstrap) |bootstrap| {
-        local_write.configureRestoreOwnerDb(alloc, &handle.db, bootstrap.value, request.restore_cancel_recovery != 0, request.restore_ha_replay != 0) catch |err| return storageOwnerStatusFromError(err);
+        lifetime_stage = .restore;
+        local_write.configureRestoreOwnerDb(alloc, &handle.db, bootstrap.value, request.restore_cancel_recovery != 0, request.restore_ha_replay != 0) catch |err| {
+            lifetime_cause = err;
+            return storageOwnerStatusFromError(err);
+        };
     } else {
         const deferred = local_write.configureStorageKernelOwnerDbAtOpen(
             alloc,
@@ -7028,7 +7112,10 @@ fn storageOwnerOpenImpl(
             if (owner_context) |context| context.inferenceDefaults() else .{},
             &handle.storage_owner_managed_config,
             request.historical_raft_apply,
-        ) catch |err| return storageOwnerStatusFromError(err);
+        ) catch |err| {
+            lifetime_cause = err;
+            return storageOwnerStatusFromError(err);
+        };
         if (request.owner_catalog_deferred_out) |out| out.* = @intFromBool(deferred);
         if (request.missing_graph_index_out) |out| out.* = @intFromBool(handle.storage_owner_managed_config.missing_graph_index);
     }
@@ -7050,6 +7137,7 @@ fn storageOwnerOpenImpl(
     // the DB and release the borrowed context exactly once, as for every
     // earlier failure. (publishHandle's close-on-failure would release the
     // context a second time.)
+    lifetime_stage = .publish;
     if (lifetime_open_reserved) owner_context.?.registerLifetimeOwner(handle) catch |err| return storageOwnerStatusFromError(err);
     defer if (!success and lifetime_open_reserved) owner_context.?.removeLifetimeOwner(handle);
     const owner_id = handleRegistry().register(handle) catch |err| return storageOwnerStatusFromError(err);
@@ -10902,6 +10990,11 @@ const NativeSnapshotProjection = union(enum) {
 
 fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPrepareRequest, state: shard_state_store.GroupStateSnapshotStream, projection: NativeSnapshotProjection, managed: ?snapshot_receiver.Managed, origin: ?[32]u8) !*StorageSnapshot {
     const alloc = std.heap.c_allocator;
+    if (request.replicated_leann > 1 or (request.raft_context != null and request.replicated_leann != 0)) return error.InvalidArgument;
+    // Enrollment and imports explicitly install on QuePaxa, including when
+    // called directly through the kernel. Ordinary installs carry the target
+    // selected by the local state machine, independently of donor format.
+    const replicated_leann = projection == .quepaxa_enrollment or origin != null or request.replicated_leann != 0;
     var namespace: [24]u8 = undefined;
     antfly.capi_dependencies.storage_db_doc_identity.encodeNamespace(&namespace, .{
         .table_id = request.identity_table_id,
@@ -10942,6 +11035,7 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
             .range_start = documents.start,
             .range_end = documents.end,
             .root_generation = request.lsm_root_generation,
+            .replicated_leann = replicated_leann,
         }, &preparation, &staged, managed, .none);
         defer db.close();
         const statement_route = @import("../data/statement_route.zig");
@@ -10989,12 +11083,10 @@ pub fn storageOwnerSnapshotCapture(owner: ?*anyopaque, group_id: u64, through_in
         return storageOwnerStatusFromError(err);
     };
     capture.* = .{ .capture = pinned };
-    if (handle.db.core.primary_store_owner.lsmBackend()) |backend| {
-        if (backend.directoryKeyForRead()) |key| capture.managed_source = .{
-            .primary = key,
-            .frozen = if (pinned.archive != null) handle.db.frozen_directory_key else null,
-        };
-    }
+    if (handle.db.core.primary_store_owner.storageMount().directoryKeyForRead()) |key| capture.managed_source = .{
+        .primary = key,
+        .frozen = if (pinned.archive != null) handle.db.frozen_directory_key else null,
+    };
     out_capture.* = capture;
     return .ok;
 }
@@ -12339,6 +12431,9 @@ pub fn storageOwnerArtifactOperationJson(
                 .{},
             ) catch return .invalid_argument;
             defer parsed.deinit();
+            // Distinguish a replaced owner from a missing document. The
+            // former invalidates the whole page, including subsequent keys.
+            db_mod.types.requireArtifactTableOwner(parsed.value.owner_table_id, handle.db.core.identity_namespace.table_id) catch return .identity_namespace_mismatch;
             if (parsed.value.observe_extraction) |digest| {
                 if (parsed.value.selective()) return .invalid_argument;
                 const sequence = handle.db.observeExtractionReplay(handle.alloc, parsed.value.doc_key, parsed.value.artifact_name, digest) catch |err| return storageOwnerStatusFromError(err);
@@ -12378,6 +12473,7 @@ pub fn storageOwnerArtifactOperationJson(
             ) catch return .invalid_argument;
             defer parsed.deinit();
             if (parsed.value.observe_invocation) |probe| {
+                db_mod.types.requireArtifactTableOwner(parsed.value.request.owner_table_id, handle.db.core.identity_namespace.table_id) catch return .identity_namespace_mismatch;
                 const index = handle.db.observeModelReplay(probe) catch |err| return storageOwnerStatusFromError(err);
                 return storageOwnerArtifactJsonResponse(out_response, .{ .sequence = index });
             }
@@ -12968,6 +13064,12 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
     defer output.deinit();
     var stream: std.json.Stringify = .{ .writer = &output.writer, .options = .{} };
     switch (command.value) {
+        .split_vectors => |request_page| {
+            if (request_page.group == 0 or request_page.group != handle.storage_owner_group_id)
+                return storageOwnerStatusFromError(error.IdentityNamespaceMismatch);
+            const rows = handle.db.splitEmbeddingPage(alloc, request_page) catch |err| return storageOwnerStatusFromError(err);
+            antfly.capi_dependencies.storage_db_relational_integrity_json.write(rows, &stream) catch |err| return storageOwnerStatusFromError(err);
+        },
         .native_retirement_status => |input| {
             const contract = antfly.capi_dependencies.storage_db_relational_transition_contract;
             if (request.request_json.len > contract.max_native_retirement_status_bytes) return .invalid_argument;
@@ -13168,10 +13270,11 @@ pub fn storageOwnerHiddenRestoreJson(owner_ptr: ?*anyopaque, request: *const ker
         if (!std.mem.eql(u8, &native.execution_instance, &input.value.host.execution_instance) or !std.mem.eql(u8, &native.execution_instance, &input.value.boot.instance)) return storageOwnerStatusFromError(error.SqlRelationOwnerChanged);
         input.value.descriptor.requireHost(input.value.host) catch |err| return storageOwnerStatusFromError(err);
         native.beginLifetimeOpen() catch |err| return storageOwnerStatusFromError(err);
-        // This operation closes every ephemeral candidate before returning.
-        // A failed candidate has no row/participant ACK, is discarded, and
-        // cannot count as a clean initialized image or a retained live owner.
-        defer native.finishLifetimeOpen(false);
+        // Both replacement and exact replay close the DB fallibly before
+        // returning a binding. Keep the drain dirty on every failure path.
+        var completed = false;
+        var failure: ?anyerror = null;
+        defer native.finishLifetimeOpen(completed, .replace, failure);
         const prepared_schema = local_write.prepareOwnerSchemaBeforeIndexLoad(native.alloc, input.value.bootstrap.schema_json) catch |err| return storageOwnerStatusFromError(err);
         defer local_write.freeOwnerSchemaBeforeIndexLoad(native.alloc, prepared_schema);
         const binding = db_mod.DB.replaceUnpublishedNativeEmptyImage(native.alloc, request.path.slice(), .{
@@ -13188,9 +13291,13 @@ pub fn storageOwnerHiddenRestoreJson(owner_ptr: ?*anyopaque, request: *const ker
             .start_index_workers = false,
             .start_optional_runtimes = false,
             .start_independent_maintenance = false,
-        }, input.value.bootstrap, input.value.attempt_number, input.value.attempt_digest, input.value.previous_root) catch |err| return storageOwnerStatusFromError(err);
+        }, input.value.bootstrap, input.value.attempt_number, input.value.attempt_digest, input.value.previous_root) catch |err| {
+            failure = err;
+            return storageOwnerStatusFromError(err);
+        };
         const encoded = std.json.Stringify.valueAlloc(owner_buffer_allocator, binding, .{}) catch |err| return storageOwnerStatusFromError(err);
         out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
+        completed = true;
         return .ok;
     }
     if (request.operation == .inspect_native_root) {

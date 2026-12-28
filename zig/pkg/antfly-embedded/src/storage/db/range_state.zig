@@ -138,6 +138,17 @@ pub fn loadRangeAtKey(alloc: Allocator, store: anytype, key: []const u8) !docsto
     defer runtime.deinit();
     var txn = try runtime.store.beginProbe();
     defer txn.abort();
+    return loadRangeAtKeyTxn(alloc, &txn, key);
+}
+
+/// Coverage writers must use the range in their transaction. Split sources
+/// retain moved primary rows, so an input revision alone cannot prove ownership.
+/// Own both bounds since subsequent point reads can invalidate borrowed bytes.
+pub fn loadRangeTxn(alloc: Allocator, txn: anytype) !docstore_mod.ByteRange {
+    return loadRangeAtKeyTxn(alloc, txn, range_key);
+}
+
+fn loadRangeAtKeyTxn(alloc: Allocator, txn: anytype, key: []const u8) !docstore_mod.ByteRange {
     const borrowed = txn.get(key) catch |err| switch (err) {
         error.NotFound => return .{ .start = "", .end = "" },
         else => return err,
@@ -173,6 +184,17 @@ pub fn decodeRangeAlloc(alloc: Allocator, raw: []const u8) !docstore_mod.ByteRan
     errdefer alloc.free(start);
     const end = try alloc.dupe(u8, borrowed.end);
     return .{ .start = start, .end = end };
+}
+
+/// All posting aliases of a document sort within its encoded component.
+/// Translate the cut once per batch, retaining escaped NULs and excluding
+/// every descendant of the upper endpoint.
+pub fn vectorMemberRange(alloc: Allocator, range: docstore_mod.ByteRange) !docstore_mod.ByteRange {
+    const keys = @import("../internal_keys.zig");
+    if (range.start.len == 0 and range.end.len == 0) return .{ .start = "", .end = "" };
+    const lower = try keys.documentRangeLowerAlloc(alloc, range.start);
+    errdefer alloc.free(lower);
+    return .{ .start = lower, .end = (try keys.documentRangeEndAlloc(alloc, range.end)) orelse "" };
 }
 
 pub fn freeRange(alloc: Allocator, byte_range: docstore_mod.ByteRange) void {
@@ -290,7 +312,7 @@ pub fn readSplitImportProgress(txn: anytype, expected: docstore_mod.ByteRange) !
     return .{ .marker = marker, .sequence = sequence };
 }
 
-fn readSplitBootstrapMarker(txn: anytype) !?SplitBootstrapMarker {
+pub fn readSplitBootstrapMarker(txn: anytype) !?SplitBootstrapMarker {
     const borrowed = txn.get(split_bootstrap_marker_key) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,

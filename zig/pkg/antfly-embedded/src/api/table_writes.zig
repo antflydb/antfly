@@ -1604,6 +1604,18 @@ pub fn transactionWritesToBatchWrites(
     return out;
 }
 
+pub fn routedDocumentBatch(table: distributed_txn.TableCommitRequest, sync_level: db_mod.types.SyncLevel) db_mod.types.BatchRequest {
+    return .{
+        .source_producer = table.source_producer,
+        .seed_report = table.seed_report,
+        .commit_requires = table.commit_requires,
+        .writes = transactionWritesAsBatchWrites(table.writes),
+        .deletes = table.deletes,
+        .transforms = table.transforms,
+        .sync_level = sync_level,
+    };
+}
+
 pub fn transactionWritesAsBatchWrites(
     writes: []const db_mod.types.TransactionWrite,
 ) []const db_mod.types.BatchWrite {

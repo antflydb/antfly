@@ -18,7 +18,8 @@ const std = @import("std");
 // Version 2 additionally enforces managed privacy sources and read fences.
 /// v1: artifact sources; v2: privacy serving; v3: opaque index alias catalog state;
 /// v4: lifecycle-scoped alias deletion validators.
-pub const artifact_sources_protocol_version: u16 = 4;
+pub const split_vector_protocol_version: u16 = 5;
+pub const artifact_sources_protocol_version: u16 = split_vector_protocol_version;
 /// The store understands native HBC authority markers, WAL recovery, and the
 /// fail-closed placement contract used during rolling upgrades.
 pub const dense_native_storage_protocol_version: u16 = 1;

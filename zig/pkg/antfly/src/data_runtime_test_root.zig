@@ -34,6 +34,7 @@ test {
     _ = @import("quepaxa/handoff_client.zig");
     _ = @import("quepaxa/results.zig");
     _ = @import("data/quepaxa_table.zig");
+    _ = @import("data/quepaxa_replica.zig");
     _ = @import("data/quepaxa_shards.zig");
     _ = raft_batch;
     _ = runtime_status;
@@ -863,10 +864,12 @@ test "QuePaxa orders scoped restore controls through a linked owner" {
             var prepared = try local.api_internal_batch.parseInternalBatchRequest(a, encoded);
             defer prepared.deinit(a);
             const mutation: mounted.RestoreMutation = .{ .batch = prepared.req, .predecessor = 0 };
+            try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireLocalDecoderVersion(mounted.decoder_version));
             try std.testing.expectError(error.ApplicationDecoderUnavailable, table_host.restore(a, cfg.group, binding.table, mutation, descriptor, .{}));
             try std.testing.expectEqual(0, log.committed);
             try std.testing.expectEqual(0, try sink.appliedIndex(cfg.group));
             peer.config.decoder_version = mounted.decoder_version;
+            try peer.requireLocalDecoderVersion(mounted.decoder_version);
             const begun = try table_host.restore(a, cfg.group, binding.table, mutation, descriptor, .{});
             try std.testing.expectEqual(2, begun);
             var progress: staging.Progress = .{ .scope = scope, .source_generation_proofs_complete = true };
@@ -1587,6 +1590,15 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                     .cut = successor_cut.?,
                     .predecessor = donor,
                     .max_replay_entries = 1,
+                }));
+                try std.testing.expect(!successor_host.groups.contains(successor_group));
+                // A zero-budget inspection cannot apply the remaining seal or
+                // publish this partially replayed voter.
+                try std.testing.expectError(error.ApplyBudgetExhausted, Replica.stageSuccessor(&successor_host, successor_options, .{
+                    .plan = plan,
+                    .cut = successor_cut.?,
+                    .predecessor = donor,
+                    .max_replay_entries = 0,
                 }));
                 try std.testing.expect(!successor_host.groups.contains(successor_group));
                 const prepared = try Replica.stageSuccessor(&successor_host, successor_options, .{
@@ -2352,7 +2364,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
             {
                 const Lost = struct {
                     const port = @import("storage/artifact_publication_dispatch.zig");
-                    fn acquire(_: *anyopaque, _: u64) !?port.WorkToken {
+                    fn acquire(_: *anyopaque, _: u64, _: port.Cancellation) !?port.WorkToken {
                         return error.NotLeader;
                     }
                     fn enqueue(_: *anyopaque, _: u64, _: port.Namespace, _: []const u8) !void {
@@ -2728,8 +2740,6 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
             var crossed_manifest = draft.image();
             crossed_manifest.manifest = "different application provenance";
             try std.testing.expectError(error.ConflictingHandoff, draft.plan.verifyImage(authorization, &.{seal}, crossed_manifest, draft.receipts));
-            const target_root = try std.fs.path.join(a, &.{ root, "returned-native" });
-            defer a.free(target_root);
             const Receiver = struct {
                 const raft_engine = @import("raft_engine");
 
@@ -2766,7 +2776,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                     reopen_after_write,
                 };
 
-                fn stage(target: []const u8, catalog_source: app.public_api.table_catalog.CatalogSource, node: u64, shard_binding: mounted.Binding, signed: *const returns.Draft, approval: Handoff.Authorization, seals: []const Handoff.Receipt, phase: Stage, return_fence: app.metadata_api.CatalogRouteFence, replay_batch: app.db.types.BatchRequest) !void {
+                fn stage(target: []const u8, catalog_source: app.public_api.table_catalog.CatalogSource, node: u64, journal: app.raft.storage.WalReplicaStateConfig, shard_binding: mounted.Binding, signed: *const returns.Draft, approval: Handoff.Authorization, seals: []const Handoff.Receipt, phase: Stage, return_fence: app.metadata_api.CatalogRouteFence, replay_batch: app.db.types.BatchRequest) !void {
                     const io = std.testing.io;
                     var target_apply = try runtime.RaftTableApplyStateMachine.init(a, target, catalog_source, null);
                     var target_bound = linked_owner_fixture.Bound.init(&target_apply.write_source) catch |err| {
@@ -2789,17 +2799,58 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                         const WalState = app.raft.storage.WalReplicaState;
                         var layout = try app.raft.storage.ReplicaPathLayout.initForLocalNode(a, target, signed.plan.target_group, node);
                         defer layout.deinit(a);
+                        if (comptime @hasField(host.DataApplyStore, "snapshot_transfer_configured")) {
+                            if (phase == .reject_publication or phase == .stage_image) {
+                                // Test the fresh and guard-only paths. Neither a
+                                // transfer requirement nor a primary-only owner
+                                // permits the signed clear image to resume.
+                                for ([_]bool{ false, true }) |transfer| {
+                                    target_projection.snapshot_transfer_configured = transfer;
+                                    defer target_projection.snapshot_transfer_configured = false;
+                                    target_bound.owner.raft_directory_keys = !transfer;
+                                    defer target_bound.owner.raft_directory_keys = false;
+                                    try std.testing.expectError(error.UnsupportedRaftReturnHost, target_apply.stageNativeRaftReturn(node, journal, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts));
+                                }
+                                if (phase == .reject_publication)
+                                    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, layout.root_dir, .{}));
+                            }
+                        }
                         if (phase == .reject_publication) {
+                            // The first controller probe can provision a fresh
+                            // WAL, but it cannot admit it before a staged cut.
+                            try std.testing.expectError(error.IncompleteHandoff, WalState.probeNativeReturnStaging(
+                                a,
+                                target,
+                                node,
+                                journal,
+                                signed.plan,
+                                approval.plan_digest,
+                                @import("data/raft_return_writer.zig").nativeApplication(&target_projection),
+                            ));
+                            if (journal.wal.directory_keyring != null)
+                                try std.testing.expectError(error.LsmDirectoryKeyRequired, WalState.init(a, layout, .{}));
                             const source_catalog: *Catalog = @ptrCast(@alignCast(catalog_source.ptr));
                             source_catalog.reject_publication.store(true, .release);
                             defer source_catalog.reject_publication.store(false, .release);
-                            try std.testing.expectError(error.CatalogChanged, target_apply.stageNativeRaftReturn(node, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts));
-                            try std.testing.expectError(error.RaftReplicaSealed, WalState.init(a, layout, .{}));
+                            try std.testing.expectError(error.CatalogChanged, target_apply.stageNativeRaftReturn(node, journal, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts));
+                            try std.testing.expectError(error.RaftReplicaSealed, WalState.init(a, layout, journal));
                             return;
                         }
                         const snapshot_store = @import("raft/storage/snapshot_payload_store.zig");
                         const prepared = try @import("data/native_raft_return.zig").derive(a, signed.plan, approval.plan_digest, signed.image(), signed.receipts);
                         defer prepared.deinit(a);
+                        // Model a crash between publishing the sidecar and
+                        // updating the guarded journal, using the same owner.
+                        const directory: snapshot_store.Directory = .{
+                            .io = io,
+                            .path = layout.snapshot_dir,
+                            .keyring = if (journal.wal.directory_keyring) |keys| .{
+                                .owner = keys.owner,
+                                .keyring_path = keys.keyring_path,
+                                .wrapping_key_id = keys.wrapping_key_id,
+                            } else null,
+                        };
+                        const position: snapshot_store.SnapshotIdentity = .{ .index = signed.plan.cut, .term = prepared.term };
                         if (phase == .stage_image) {
                             // Persist the native image and sidecar, leaving only
                             // the plan guard in the WAL at this restart boundary.
@@ -2826,25 +2877,29 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                             try signed.plan.verifyImage(approval, bundle.metadata.seals, bundle.image, bundle.metadata.receipts);
 
                             try target_apply.write_source.installNativeRaftSnapshotGroupLocal(a, target_projection.handle.?, group, signed.plan.cut, prepared.image.bytes);
-                            _ = try snapshot_store.writeArtifactWithReceipt(a, io, layout.snapshot_dir, signed.plan.cut, prepared.term, prepared.image);
+                            _ = try directory.publish(a, position, prepared.image);
                             return;
                         }
                         if (phase == .resume_checkpoint) {
-                            try std.testing.expectError(error.RaftReplicaSealed, WalState.init(a, layout, .{}));
+                            if (directory.keyring != null) {
+                                try std.testing.expectError(error.LsmDirectoryKeyRequired, target_apply.stageNativeRaftReturn(node, .{}, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts));
+                                try std.testing.expectError(error.UnsupportedSnapshotPayloadVersion, snapshot_store.validateWithReceipt(a, io, layout.snapshot_dir, signed.plan.cut, prepared.term));
+                            }
+                            try std.testing.expectError(error.RaftReplicaSealed, WalState.init(a, layout, journal));
                             try std.testing.expectError(error.IncompleteHandoff, WalState.initReturningImage(
                                 a,
                                 target,
                                 node,
-                                .{},
+                                journal,
                                 signed.plan,
                                 approval.plan_digest,
                                 @import("data/raft_return_writer.zig").nativeApplication(&target_projection),
                             ));
-                            const staged_payload = try snapshot_store.validateWithReceipt(a, io, layout.snapshot_dir, signed.plan.cut, prepared.term);
+                            const staged_payload = try directory.verify(a, position, null);
                             try std.testing.expect(staged_payload.matchesImage(prepared.image.bytes, prepared.image.manifest));
                         }
 
-                        try target_apply.stageNativeRaftReturn(node, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts);
+                        try target_apply.stageNativeRaftReturn(node, journal, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts);
                         const current = (try target_projection.latestBatch(signed.plan.target_group)) orelse return error.MissingHandoffOrigin;
                         try std.testing.expectEqual(signed.plan.cut, current.commit_index);
                         try target_projection.verifyRaftReturnReceipts(group, signed.plan.cut, approval.plan_digest, current.commit_index);
@@ -2876,14 +2931,14 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                             try @import("data/native_raft_return.zig").verifyProjection(a, signed.plan.target_group, signed.plan.cut, approval.plan_digest, bytes);
                         }
 
-                        try std.testing.expectError(error.RaftReplicaSealed, WalState.init(a, layout, .{}));
+                        try std.testing.expectError(error.RaftReplicaSealed, WalState.init(a, layout, journal));
                         const RawAdmission = struct {
                             pub fn verifyRaftReturn(_: @This(), _: u64, _: u64, _: [32]u8, _: u64) !void {
                                 return error.WrongHandoffApplication;
                             }
                         };
-                        try std.testing.expectError(error.ConflictingHandoff, WalState.initReturning(a, target, node, .{}, signed.plan, approval.plan_digest, RawAdmission{}));
-                        const persisted = try snapshot_store.readAlloc(a, io, layout.snapshot_dir, signed.plan.cut, prepared.term);
+                        try std.testing.expectError(error.ConflictingHandoff, WalState.initReturning(a, target, node, journal, signed.plan, approval.plan_digest, RawAdmission{}));
+                        const persisted = try directory.read(a, position);
                         defer a.free(persisted);
                         try std.testing.expectEqualSlices(u8, prepared.image.bytes, persisted);
 
@@ -2902,10 +2957,13 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                     var managed = blk: {
                         var configured = try app.raft.return_admission.NativeAuthorizations.load(a, io, authorization_path);
                         defer configured.deinit();
-                        break :blk try app.raft.ManagedHttpHostService.init(a, .{ .http = .{
-                            .host = .{ .local_node_id = node, .replica_root_dir = target, .replica_state_backend = .wal },
-                            .transport = .{ .snapshot = .{ .root_dir = target } },
-                        } }, .{
+                        break :blk try app.raft.ManagedHttpHostService.init(a, .{
+                            .wal_replica_state = journal,
+                            .http = .{
+                                .host = .{ .local_node_id = node, .replica_root_dir = target, .replica_state_backend = .wal },
+                                .transport = .{ .snapshot = .{ .root_dir = target } },
+                            },
+                        }, .{
                             .http = .{
                                 .listener_disabled = true,
                                 .host = .{
@@ -2934,6 +2992,11 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                         try std.testing.expect(!raft_host.hasReplica(group));
                     }
                     _ = try raft_host.ensureReplica(target_record);
+                    const admitted_state = managed.host.owned_wal_replica_provider.?.stateForGroup(group).?;
+                    try std.testing.expectEqual(journal.wal.directory_keyring != null, admitted_state.managed_wal);
+                    const published_return = try admitted_state.publishedSnapshotReceipt(admitted_state.durable_snapshot);
+                    try std.testing.expectEqual(signed.plan.cut, published_return.identity.index);
+                    try std.testing.expectEqualDeep(published_return, try admitted_state.snapshotDirectory().verify(a, published_return.identity, null));
                     try raft_host.campaignGroup(group);
                     _ = try raft_host.runRound(1, 16);
                     const reader = raft_host.runtime_host.group(group) orelse return error.UnknownGroup;
@@ -3010,11 +3073,24 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                     try std.testing.expectEqual(accepted.accepted_index, try reader.cfg.storage.lastIndex());
                 }
             };
-            // Recreate every destination application and storage handle
-            // before retrying the same stage and after the first new write.
-            for ([_]Receiver.Stage{ .reject_publication, .stage_image, .resume_checkpoint, .open_checkpoint, .reopen_after_write }) |phase| {
-                var receiving = try worker_io.concurrent(Receiver.stage, .{ target_root, catalog, cfg.node, return_binding, &draft, authorization, &.{seal}, phase, full_fence, publish });
-                try receiving.await(worker_io);
+            // Exercise the same approved application image with and without
+            // an independent per-node WAL. Recreate the destination owners
+            // after each interruption and after the first new write.
+            try dir.dir.writeFile(std.testing.io, .{ .sub_path = "return-wal.json", .data =
+                \\{"active":"k","keys":[{"id":"k","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+            });
+            const journal_path = try dir.dir.realPathFileAlloc(std.testing.io, "return-wal.json", a);
+            defer a.free(journal_path);
+            const plain: app.raft.storage.WalReplicaStateConfig = .{};
+            var journal_owner: @import("storage/replica_protection.zig").OwnerBuffer = undefined;
+            const keyed = try plain.forNode(.{ .root_incarnation = 73, .keyring_path = journal_path }, &journal_owner, draft.plan.target_group, cfg.node, .provision);
+            for ([_]app.raft.storage.WalReplicaStateConfig{ plain, keyed }) |journal| {
+                const target_root = try std.fs.path.join(a, &.{ root, if (journal.wal.directory_keyring == null) "returned-native" else "returned-native-keyed" });
+                defer a.free(target_root);
+                for ([_]Receiver.Stage{ .reject_publication, .stage_image, .resume_checkpoint, .open_checkpoint, .reopen_after_write }) |phase| {
+                    var receiving = try worker_io.concurrent(Receiver.stage, .{ target_root, catalog, cfg.node, journal, return_binding, &draft, authorization, &.{seal}, phase, full_fence, publish });
+                    try receiving.await(worker_io);
+                }
             }
             try std.testing.expectError(error.ConfigurationSealed, returning_replica.peer.submit(999, "put:stale=yes", entropy.interface(), 32));
 
@@ -3091,6 +3167,15 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
             try std.testing.expectEqual(seal_cut, (try archive.log.handoffInfo(a)).anchor);
             try std.testing.expectEqual(archived_index, archive.log.compacted_snapshot.?.index);
             try std.testing.expectError(error.ConfigurationSealed, archive.log.readUpperBound());
+            // This archive contains an authenticated plaintext image.
+            // A protected donor cannot release the original recovery files
+            // on the strength of that package.
+            {
+                const policy = archive.native_policy;
+                defer archive.native_policy = policy;
+                archive.native_policy = .require_protected;
+                try std.testing.expectError(error.InvalidApplicationSnapshot, archive.reclaimOriginalRecoveryFiles(a, options.root));
+            }
             try archive.reclaimOriginalRecoveryFiles(a, options.root);
             try archive.reclaimOriginalRecoveryFiles(a, options.root);
             const replica_dir = try std.Io.Dir.cwd().openDir(io, options.root, .{});
@@ -3202,6 +3287,84 @@ test "QuePaxa data voter resumes selected snapshot after interrupted native inst
     const io = worker.io();
     var scenario = try io.concurrent(QuePaxaWorkHandoff.runVoterSnapshotCatchUp, .{ io, dir.dir, root });
     try scenario.await(io);
+}
+
+test "QuePaxa online merge proof adoption stays isolated through proposal and replay" {
+    const a = std.testing.allocator;
+    const sources = @import("antfly_local_sources");
+    const Request = sources.storage_db_selected_root.db.types.BatchRequest;
+    const writes = @import("replication/online_merge_write.zig");
+    const Server = runtime.DataServer;
+    const scope: sources.storage_db_online_source_contract.Scope = .{
+        .fence = .{
+            .transition_id = 97,
+            .role = .merge_source,
+            .owner_group_id = 76,
+            .peer_group_id = 77,
+            .namespace = .{ .table_id = 1, .shard_id = 76, .range_id = 76 },
+            .attempt = 1,
+            .admission_epoch = 1,
+            .catalog_digest = @splat(23),
+        },
+        .receiver_namespace = .{ .table_id = 1, .shard_id = 77, .range_id = 77 },
+        .consumer_epoch = 1,
+        .copy_attempt = .{ .donor_term = 1, .sequence = 1 },
+    };
+    const catalog: sources.storage_db_artifact_inventory.Binding = .{ .epoch = 1, .digest = @splat(7), .semantic_digest = @splat(8), .effect_protocol = 17 };
+    // A zero-length final tail still has imported artifact proofs to adopt.
+    const state: @import("metadata/online_merge.zig").State = .{
+        .version = 2,
+        .revision = 6,
+        .phase = .final_tail,
+        .scope = scope,
+        .artifact_catalog = catalog,
+        .receiver_artifact_catalog = catalog,
+        .certificate = .{
+            .cut = .{ .namespace = scope.fence.namespace, .applied_index = 31, .retained_start = 0 },
+            .objects = 20,
+            .content_bytes = 100,
+            .schema_manifest_digest = @splat(2),
+            .ordered_content_digest = @splat(3),
+            .provenance_required = true,
+        },
+        .final_sequence = 0,
+        .final_applied_index = 34,
+        .final_cut_digest = sources.storage_db_online_source_contract.finalCutDigest(scope, 0, 34),
+    };
+    const request: Request = .{ .merge_proof_adoption = .{
+        .transition_id = scope.fence.transition_id,
+        .attempt = scope.copy_attempt,
+        .source_pin = (try state.sourceIdentity()).pin_digest,
+        .proof_digest = @splat(11),
+        .record_digest = @splat(12),
+    } };
+    const body = try sources.api_internal_batch.encodeBatchRequest(a, request);
+    defer a.free(body);
+    var parsed = try sources.api_internal_batch.parseInternalBatchRequest(a, body);
+    defer parsed.deinit(a);
+    try writes.validate(parsed.req, state, scope.fence.peer_group_id);
+    const floor = try Server.requiredRaftBatchProtocolVersion(a, parsed.req);
+    for ([_]u16{ floor, raft_batch.protocol_version }) |active| {
+        var admitted = try Server.raftBatchRequestForActiveProtocol(parsed.req, active, 999);
+        try std.testing.expectEqual(@as(u64, 0), admitted.timestamp_ns);
+        // The QuePaxa owner negotiates document revisions after admission.
+        admitted.document_version_scheme = parsed.req.admittedDocumentVersionScheme(true);
+        const payload = try Server.encodeAdmittedTableBatch(a, "docs", admitted, active, 999, null);
+        defer a.free(payload);
+        var replay = try raft_batch.decode(a, payload);
+        defer replay.deinit(a);
+        try writes.validate(replay.batch.req, state, scope.fence.peer_group_id);
+        try std.testing.expectEqualDeep(request.merge_proof_adoption, replay.batch.req.merge_proof_adoption);
+    }
+
+    // Never erase an authored timestamp to turn an invalid control into a
+    // valid one. Row writes still receive the proposal timestamp.
+    var invalid = parsed.req;
+    invalid.timestamp_ns = 7;
+    const rejected = try Server.raftBatchRequestForActiveProtocol(invalid, raft_batch.protocol_version, 999);
+    try std.testing.expectError(error.InvalidBatchRequest, Server.encodeAdmittedTableBatch(a, "docs", rejected, raft_batch.protocol_version, 999, null));
+    const row = try Server.raftBatchRequestForActiveProtocol(.{ .writes = &.{.{ .key = "a", .value = "{}" }} }, raft_batch.protocol_version, 999);
+    try std.testing.expectEqual(@as(u64, 999), row.timestamp_ns);
 }
 
 test "QuePaxa online merge rejects a receiver mutation from a previous worker" {
@@ -3770,6 +3933,14 @@ const QuePaxaWorkHandoff = struct {
         lagging.projection.no_sync = true;
         try std.testing.expectError(error.DurableCompactionRequired, Replica.open(lagging.table_host, &network.router, lagging_options));
         lagging.projection.no_sync = false;
+        // A restart with transfer protection cannot install this plaintext
+        // generation even though the donor already completed the download.
+        if (comptime @hasField(ApplyStore, "snapshot_transfer_configured")) {
+            lagging.projection.snapshot_transfer_configured = true;
+            defer lagging.projection.snapshot_transfer_configured = false;
+            try std.testing.expectError(error.InvalidApplicationSnapshot, Replica.open(lagging.table_host, &network.router, lagging_options));
+            try std.testing.expectEqual(old_index, (try lagging.projection.latestBatch(group)).?.commit_index);
+        }
         const Delegate = @import("replication/native_snapshot_delegate.zig").Delegate;
         const Interrupt = struct {
             original: Delegate,
@@ -6198,7 +6369,10 @@ const QuePaxaWorkHandoff = struct {
         // Activate the decoder before taking the token that the producer
         // must keep through publication. Activation itself is an assignment.
         const suspended = if (drain_only) try original.acquireWork(group, .none) else try original.acquireContextWork(group, .none);
-        const producer_before = (try original_port.acquire_work_fn.?(original_port.ptr, group)).?;
+        var draining = std.atomic.Value(bool).init(true);
+        try std.testing.expectError(error.Canceled, original_port.acquireWork(group, .fromAtomic(&draining)));
+        draining.store(false, .release);
+        const producer_before = (try original_port.acquireWork(group, .fromAtomic(&draining))).?;
         try std.testing.expectEqual(suspended.encode(), producer_before);
         // An unowned control job obtains authority when it runs. Queue
         // this result with the producer's current token before the handoff.
@@ -6747,15 +6921,14 @@ const QuePaxaWorkHandoff = struct {
         }
 
         const successor_port = successor_dispatch.server.artifactPublicationPort();
-        const acquire_successor = successor_port.acquire_work_fn.?;
-        try std.testing.expectError(error.NotLeader, acquire_successor(successor_port.ptr, group));
+        try std.testing.expectError(error.NotLeader, successor_port.acquireWork(group, .none));
         network.isolated.store(members[0].node_id, .release);
-        try std.testing.expectError(error.NotLeader, original_port.acquire_work_fn.?(original_port.ptr, group));
-        try std.testing.expectError(error.NotLeader, acquire_successor(successor_port.ptr, group));
+        try std.testing.expectError(error.NotLeader, original_port.acquireWork(group, .none));
+        try std.testing.expectError(error.NotLeader, successor_port.acquireWork(group, .none));
 
         const started = std.Io.Clock.now(.awake, io);
         const replacement = while (true) {
-            const token = acquire_successor(successor_port.ptr, group) catch |err| switch (err) {
+            const token = successor_port.acquireWork(group, .none) catch |err| switch (err) {
                 error.NotLeader => {
                     if (started.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds() > 8000) return error.WorkTakeoverTimedOut;
                     try io.sleep(.fromMilliseconds(100), .awake);
@@ -6847,8 +7020,14 @@ const QuePaxaWorkHandoff = struct {
         try successor.batchOwned(a, fence, binding.table, graph_cleanup, .none, replacement);
         try voters[1].expectRow(io, "{\"count\":2}");
 
-        try std.testing.expect(replacement.equals(try successor.acquireContextWork(group, .none)));
         const context_plan: app.db.types.BatchRequest = .{ .sync_level = .write, .context_dependency = .{ .reads = &.{.{ .key = "00" }} } };
+        // The committed decoder floor survives the handoff, but the new
+        // mount must observe it before accepting a context command.
+        const pre_context = try voters[1].replica.appliedIndex();
+        try std.testing.expectError(error.UnsupportedTableCommand, successor.batchOwned(a, fence, binding.table, context_plan, .none, replacement));
+        try std.testing.expectEqual(pre_context, try voters[1].replica.appliedIndex());
+        try std.testing.expectEqualDeep(replacement, try successor.acquireContextWork(group, .none));
+        try std.testing.expectEqual(pre_context, try voters[1].replica.appliedIndex());
         try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, context_plan, .none));
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, context_plan, .none, suspended));
         try successor.batchOwned(a, fence, binding.table, context_plan, .none, replacement);
@@ -6938,7 +7117,7 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.ShardWorkChanged, original_dispatch.run());
         try std.testing.expect(rejected.abandoned());
 
-        const producer_after = (try successor_port.acquire_work_fn.?(successor_port.ptr, group)).?;
+        const producer_after = (try successor_port.acquireWork(group, .none)).?;
         try std.testing.expectEqual(replacement.encode(), producer_after);
         var accepted: @import("storage/artifact_publication_dispatch.zig").Receipt = .{};
         defer accepted.release();
@@ -7064,14 +7243,25 @@ const QuePaxaWorkHandoff = struct {
 
     fn verifyReturnQuorum(io: std.Io, root: []const u8, catalog: CatalogSource, voters: *[3]Voter, command: []const u8) !void {
         const source = voters[1].replica;
-        var draft = try source.peer.draftRaftReturn(&source.checkpoint, .{
+        const export_mod = @import("replication/return_export.zig");
+        const destination: export_mod.Destination = .{
             .migration = 77,
             .group = group,
             .incarnation = "22222222222222222222222222222222".*,
             .voters = &target_voters,
             .image_source = members[1].node_id,
             .identified_rows = true,
-        }, .{ .entries = 64, .snapshot_bytes = 4 << 20 });
+        };
+        const limits: export_mod.Limits = .{ .entries = 64, .snapshot_bytes = 4 << 20 };
+        {
+            const policy = &source.checkpoint.results.?.observer.native_policy;
+            const previous = policy.*;
+            defer policy.* = previous;
+            policy.* = .require_protected;
+            try std.testing.expectError(error.InvalidApplicationSnapshot, source.peer.draftRaftReturn(&source.checkpoint, destination, limits));
+            try std.testing.expect(source.peer.log.sealed == null);
+        }
+        var draft = try source.peer.draftRaftReturn(&source.checkpoint, destination, limits);
         defer draft.deinit();
         try std.testing.expect(@import("replication/native_snapshot_delegate.zig").isNative(draft.snapshot));
         const auth: Handoff.Authorization = .{ .plan_digest = try draft.plan.digest(), .verification_root = @splat(41) };
@@ -7171,6 +7361,85 @@ const QuePaxaWorkHandoff = struct {
         }
     }
 
+    fn verifyImportWalAdmission(io: std.Io, target: *ReturnedVoter, bundle: replicas.RaftImportBundle) !void {
+        const voter_wal = @import("quepaxa/voter_wal.zig");
+        const replica_wal = @import("quepaxa/replica_wal.zig");
+        const storage = @import("storage/wal_runtime.zig");
+        const Log = @import("quepaxa").ReplicaLog(3, storage.WAL);
+        const Genesis = @import("quepaxa/genesis.zig").Genesis(Log);
+        const cfg = try bundle.plan.nativeLogConfig(Log, target.node, bundle.authorization, bundle.seals, bundle.image);
+        var layout = try app.raft.storage.ReplicaPathLayout.initForLocalNode(a, target.root.?, group, target.node);
+        defer layout.deinit(a);
+        const parent = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(layout.root_dir).?, .{});
+        defer parent.close(io);
+        const name = std.fs.path.basename(layout.root_dir);
+        const dir = try parent.openDir(io, name, .{ .follow_symlinks = false });
+        defer dir.close(io);
+
+        // A completed import may never recreate a missing initial WAL.
+        try dir.rename(voter_wal.wal_name, dir, "held-wal", io);
+        try std.testing.expectError(error.MissingReplicaLog, Replica.stageRaftImport(a, io, target.node, &target.machine, bundle));
+        try std.testing.expectError(error.FileNotFound, dir.access(io, voter_wal.wal_name, .{}));
+        try dir.rename("held-wal", dir, voter_wal.wal_name, io);
+        try dir.writeFile(io, .{ .sub_path = voter_wal.selected_name, .data = "partial" });
+        try std.testing.expectError(error.InvalidVoterWalGeneration, Replica.stageRaftImport(a, io, target.node, &target.machine, bundle));
+        try dir.deleteFile(io, voter_wal.selected_name);
+
+        // Simulate the window after a protected journal was selected but
+        // before the old, still replayable import was reclaimed. Only the
+        // live recovery path may open this generation or inspect its image.
+        var keys = std.testing.tmpDir(.{});
+        defer keys.cleanup();
+        try keys.dir.writeFile(io, .{ .sub_path = "ring.json", .data =
+            \\{"active":"disk","keys":[{"id":"disk","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+        });
+        const ring = try keys.dir.realPathFileAlloc(io, "ring.json", a);
+        defer a.free(ring);
+        const selected = blk: {
+            var claim = try Genesis.open(io, parent, name, cfg, .recover);
+            defer claim.deinit();
+            try std.testing.expect(!claim.pending);
+            const anchor = cfg.snapshot_base.?;
+            const candidate = try voter_wal.Generation.stage(io, claim.dir, anchor, anchor);
+            const stage = try candidate.openDir(io, claim.dir);
+            defer stage.close(io);
+            // Opaque to the import path. The live snapshot installer owns
+            // format and payload authentication on a selected generation.
+            try stage.writeFile(io, .{ .sub_path = voter_wal.snapshot_name, .data = &anchor.hash });
+            const path = try candidate.walPath(a, layout.root_dir);
+            defer a.free(path);
+            var owner: [192]u8 = undefined;
+            var options: storage.WalOptions = .{ .backend = .lsm };
+            try replica_wal.bindJournal(&options, &owner, cfg, .wal, ring, .provision);
+            var journal = try storage.WAL.open(path.ptr, options);
+            defer journal.close();
+            var log = try Log.create(a, &journal, cfg);
+            defer log.deinit();
+            try candidate.publish(io, claim.dir);
+            break :blk candidate;
+        };
+        try std.testing.expectError(error.ReplicaAlreadyParticipated, Replica.stageRaftImport(a, io, target.node, &target.machine, bundle));
+        try std.testing.expectEqualDeep(selected, (try voter_wal.Generation.read(io, dir)).?);
+        {
+            var claim = try Genesis.open(io, parent, name, cfg, .recover);
+            defer claim.deinit();
+            const path = try selected.walPath(a, layout.root_dir);
+            defer a.free(path);
+            try std.testing.expect(try @import("storage/replica_protection.zig").Journal.isEnrolled(io, path, .recover));
+            var owner: [192]u8 = undefined;
+            var options: storage.WalOptions = .{ .backend = .lsm };
+            try replica_wal.bindJournal(&options, &owner, cfg, .wal, ring, .recover);
+            var journal = try storage.WAL.open(path.ptr, options);
+            defer journal.close();
+            var log = try claim.openLog(a, &journal);
+            defer log.deinit();
+            try std.testing.expectEqual(bundle.plan.index, log.committed);
+        }
+        // Restore the fixture for the normal plaintext retry and live write.
+        try dir.deleteFile(io, voter_wal.selected_name);
+        try dir.deleteTree(io, &selected.name());
+    }
+
     fn verifyForwardNativeInstall(io: std.Io, root: []const u8, catalog: CatalogSource, image: @import("replication/return_image.zig").Image, cut: u64) !void {
         const qp = @import("quepaxa");
         const store_wal = @import("storage/wal_runtime.zig");
@@ -7207,6 +7476,23 @@ const QuePaxaWorkHandoff = struct {
             defer projection.deinit();
             target.machine.topology_apply_store = &projection;
             if (pass < 2) {
+                if (comptime @hasField(ApplyStore, "snapshot_transfer_configured")) {
+                    // A valid clear source must neither provision a protected
+                    // recipient nor bypass its policy through an existing origin.
+                    projection.snapshot_transfer_configured = true;
+                    defer projection.snapshot_transfer_configured = false;
+                    try std.testing.expectError(error.InvalidApplicationSnapshot, Replica.stageRaftImport(a, io, target.node, &target.machine, bundle));
+                    if (pass == 0) {
+                        var untouched = try app.raft.storage.ReplicaPathLayout.initForLocalNode(a, target.root.?, group, target.node);
+                        defer untouched.deinit(a);
+                        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, untouched.root_dir, .{}));
+                        try std.testing.expect(try projection.latestBatch(group) == null);
+                    } else {
+                        try projection.verifyNativeRaftImport(group, cut, auth.plan_digest);
+                        try target.expectRow("{\"count\":2}");
+                    }
+                }
+                if (pass == 1) try verifyImportWalAdmission(io, &target, bundle);
                 try Replica.stageRaftImport(a, io, target.node, &target.machine, bundle);
                 try target.expectRow("{\"count\":2}");
                 try std.testing.expectError(error.ConflictingHandoff, projection.verifyNativeRaftImport(group, cut, @splat(0x66)));
@@ -7657,7 +7943,7 @@ const QuePaxaWorkHandoff = struct {
             var projection = try ApplyStore.init(a, .{ .root_dir = self.root.?, .native_source_delegate = true, .context = self.owner.context.handle });
             defer projection.deinit();
             self.machine.topology_apply_store = &projection;
-            try self.machine.stageNativeRaftReturn(node, binding, draft.plan, auth, seals, draft.image(), draft.receipts);
+            try self.machine.stageNativeRaftReturn(node, .{}, binding, draft.plan, auth, seals, draft.image(), draft.receipts);
         }
 
         fn describe(ptr: *anyopaque, record: app.raft.catalog.ReplicaRecord) !raft_engine.runtime.ReplicaDescriptor {

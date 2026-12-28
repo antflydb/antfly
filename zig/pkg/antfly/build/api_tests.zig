@@ -1544,6 +1544,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api http client preserves stale hierarchy cursor conflicts",
             "api http client preserves storage read contention across group read endpoints",
             "typed internal group reads preserve retryable resident storage failures",
+            "typed internal group reads discard a manifest list",
             "typed routed batch preserves forwarding cancellation and identity conflicts",
             "typed internal query workers preserve identity generation validation",
             "remote shard query phases propagate deadline and request cancellation",
@@ -1772,6 +1773,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = api_table_reads_docid_test_mod,
         .filters = &.{
             "typed internal group reads preserve retryable resident storage failures",
+            "typed internal group reads discard a manifest list",
+            "api http client model rotation observes manifest absence",
             "api http client preserves remote storage read contention",
         },
         .test_runner = .{
@@ -2252,6 +2255,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "provisioned table write source runtime status serves cached snapshot during active same-table work",
             "provisioned table write source runtime status still serves unrelated table snapshot while source mutex is busy",
             "provisioned table write source best effort publish does not advertise lock contention as an empty table",
+            "artifact repair shard run request",
             "hosted repair defers work without draining replay on a resumed page",
             "hosted repair observes a real terminal shard without dispatching it",
             "hosted repair dispatch reaches a later shard with document replay parked",

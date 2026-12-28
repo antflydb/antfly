@@ -170,6 +170,74 @@ test "QuePaxa HTTP decoder activation requires every protected voter" {
     try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderVersion(45));
 }
 
+test "QuePaxa HTTP repeats a truncated capability probe within budget but never replays a vote" {
+    const H = transport.http_common;
+    const Link = struct {
+        inner: H.RequestExecutor,
+        calls: usize = 0,
+        lost: usize = 1,
+        mode: enum { deliver, expire, reject } = .deliver,
+        tag: ?@import("quepaxa").wire.Tag = null,
+        first_timeout: u32 = 0,
+
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: H.HttpRequest) !H.HttpResponse {
+            const link: *@This() = @ptrCast(@alignCast(ptr));
+            link.calls += 1;
+            if (link.mode == .reject) return .{ .status = 503 };
+            if (link.mode == .expire) {
+                try std.testing.io.sleep(.fromMilliseconds(3), .awake);
+                return error.UpstreamResponseTruncated;
+            }
+            const tag = try Log.PeerProtocol.tag(req.body);
+            if (link.calls == 1) {
+                link.tag = tag;
+                link.first_timeout = req.timeout_ms.?;
+            } else if (link.calls == 2) {
+                try std.testing.expectEqual(link.tag.?, tag);
+                try std.testing.expect(req.timeout_ms.? <= link.first_timeout);
+            }
+            var response = try link.inner.execute(alloc, req);
+            if (link.calls > link.lost) return response;
+            response.deinit(alloc);
+            return error.UpstreamResponseTruncated;
+        }
+    };
+
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    for (&cluster.peers) |*member| {
+        member.mutex.lockUncancelable(member.io);
+        defer member.mutex.unlock(member.io);
+        member.config.decoder_version = 45;
+    }
+    const peer = &cluster.peers[0];
+    const upstream = peer.transport;
+    var link: Link = .{ .inner = upstream };
+    peer.transport = .{ .ptr = &link, .vtable = &.{ .execute = Link.execute } };
+    defer peer.transport = upstream;
+
+    try peer.requireDecoderVersion(45);
+    try std.testing.expectEqual(3, link.calls); // Two attempts for voter 1, one for voter 2.
+    link = .{ .inner = upstream, .lost = 2 };
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(45));
+    try std.testing.expectEqual(2, link.calls);
+    link = .{ .inner = upstream, .mode = .reject };
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(45));
+    try std.testing.expectEqual(1, link.calls);
+    link = .{ .inner = upstream, .mode = .expire };
+    peer.config.request_timeout_ms = 1;
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(45));
+    try std.testing.expectEqual(1, link.calls);
+
+    peer.config.request_timeout_ms = 2000;
+    link = .{ .inner = upstream };
+    var rng = std.Random.DefaultPrng.init(41);
+    var proposal = try peer.log.proposeWithPayload(1, Log.digest(1, "value"), 1, "value");
+    try std.testing.expectError(error.UpstreamResponseTruncated, peer.vote(1, try proposal.request(1, rng.random())));
+    try std.testing.expectEqual(1, link.calls);
+}
+
 test "QuePaxa HTTP context activation requires fresh capability evidence from every voter" {
     var cluster: Cluster = undefined;
     try cluster.init(group_id);
@@ -184,23 +252,29 @@ test "QuePaxa HTTP context activation requires fresh capability evidence from ev
             peer.config.read_capabilities = mask;
         }
     }.run;
-    const required = table.context_capability;
-    const other = required << 1;
+    const installed = table.linked_storage_capabilities;
     const proposer = &cluster.peers[0];
-    for (&cluster.peers) |*peer| setCapabilities(peer, required | other);
+    for (&cluster.peers) |*peer| setCapabilities(peer, installed);
     try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(0));
-    try proposer.requireAllCapabilities(required | other);
+    try proposer.requireAllCapabilities(installed);
+    const guarded = table.guarded_vector_capability | table.model_rotation_capability | table.ordered_repair_capability;
     for (&cluster.peers) |*peer| {
-        // A voter can support the newest snapshot codec yet lack context apply.
-        setCapabilities(peer, other);
-        try proposer.requireDecoderVersion(table.generation_successor_decoder_version);
-        try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(required | other));
-        setCapabilities(peer, required | other);
-        try proposer.requireAllCapabilities(required);
+        // A voter can support the newest snapshot codec yet lack one apply
+        // capability. Neither a previous success nor a majority is sufficient.
+        for ([_]u64{ table.context_capability, table.model_rotation_capability, table.ordered_repair_capability, table.guarded_vector_capability }) |missing| {
+            const required = if (missing == table.context_capability) installed else guarded;
+            setCapabilities(peer, installed & ~missing);
+            try proposer.requireDecoderVersion(table.generation_successor_decoder_version);
+            try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(required));
+            setCapabilities(peer, installed);
+            try proposer.requireAllCapabilities(required);
+            if (missing == table.context_capability) try proposer.requireAllCapabilities(table.context_capability);
+        }
     }
     cluster.stop(2);
     try proposer.requireDecoderQuorum(table.generation_successor_decoder_version);
-    try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(required));
+    try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(table.context_capability));
+    try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(guarded));
 }
 
 test "QuePaxa HTTP excludes voters preparing to drain from overlapping maintenance" {
@@ -1132,6 +1206,49 @@ fn exerciseColdRead(limit: ?std.Io.Limit) !void {
     try std.testing.expectError(error.QuorumUnavailable, reader.validateRetainedPrefix(&sink, retained, rng.random(), 0, 0));
 }
 
+test "QuePaxa HTTP work discovery keeps one quorum and one apply budget while the writer opens" {
+    const Sink = struct {
+        index: u64 = 0,
+        attempts: usize = 0,
+        captured: ?u64 = null,
+
+        pub fn appliedIndex(self: *@This(), _: u64) !u64 {
+            return self.index;
+        }
+
+        pub fn applyEntry(self: *@This(), entry: anytype) !void {
+            try std.testing.expectEqual(self.index + 1, entry.slot.index);
+            self.attempts += 1;
+            if (self.attempts == 1) return error.RaftApplyWriterUnavailable;
+            if (self.attempts == 2) return error.StorageOwnerAdmissionPending;
+            self.index = entry.slot.index;
+        }
+
+        pub fn open(self: *@This(), index: u64) !void {
+            self.captured = index;
+        }
+    };
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    var rng = std.Random.DefaultPrng.init(512);
+    const reader = &cluster.peers[0];
+    reader.config.batch_read_probes = true;
+    _ = try reader.submit(1, "first", rng.random(), 64);
+    _ = try reader.submit(2, "second", rng.random(), 64);
+    var sink: Sink = .{};
+    try std.testing.expectError(error.RaftApplyWriterUnavailable, reader.readSnapshot(&sink, rng.random(), 2, 64, &sink));
+    sink.attempts = 0;
+    const rounds = reader.read_probes.rounds;
+    try std.testing.expectError(error.ReadApplyBudgetExhausted, reader.readWorkSnapshot(&sink, rng.random(), 1, 64, &sink));
+    try std.testing.expectEqual(rounds + 1, reader.read_probes.rounds);
+    try std.testing.expectEqual(3, sink.attempts);
+    try std.testing.expectEqual(1, sink.index);
+    try std.testing.expectEqual(null, sink.captured);
+    try std.testing.expectEqual(2, try reader.readWorkSnapshot(&sink, rng.random(), 1, 64, &sink));
+    try std.testing.expectEqual(2, sink.captured.?);
+}
+
 test "QuePaxa HTTP follower resumes the same slot after apply admission is deferred" {
     const Sink = struct {
         index: u64 = 0,
@@ -1245,6 +1362,13 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
     };
     const Sink = struct {
         index: u64 = 0,
+        refuse_at: u64 = 1,
+        refusals: usize = 0,
+        failure: anyerror = error.RaftApplyWriterUnavailable,
+
+        pub fn isApplyRetryable(_: *@This(), err: anyerror) bool {
+            return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending;
+        }
 
         pub fn appliedIndex(self: *@This(), group: u64) !u64 {
             try std.testing.expectEqual(group_id, group);
@@ -1255,6 +1379,10 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             try std.testing.expectEqual(self.index + 1, entry.slot.index);
             try std.testing.expectEqual(@as(u128, self.index + 1), entry.content.request);
             try std.testing.expectEqualStrings("payload", entry.content.bytes());
+            if (entry.slot.index == self.refuse_at and self.refusals > 0) {
+                self.refusals -= 1;
+                return self.failure;
+            }
             self.index = entry.slot.index;
         }
     };
@@ -1266,9 +1394,9 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
     for (1..6) |index| try std.testing.expectEqual(@as(u64, index), try donor.submit(index, "payload", rng.random(), 64));
 
     const cfg: FollowerLog.Config = .{ .node = members[2], .group = group_id, .epoch = 1, .members = members, .ordered_membership = true, .application = 48 };
-    const Mode = enum { full, limited, oversized, local_limit, invalid, allocation_pressure, racing_follow };
+    const Mode = enum { full, limited, oversized, local_limit, invalid, allocation_pressure, handoff, tail_handoff, single_handoff, persistent, uncertain, racing_follow };
     const modes: []const Mode = if (operation == .follow)
-        &.{ .full, .limited, .oversized, .local_limit, .invalid, .allocation_pressure }
+        &.{ .full, .limited, .oversized, .local_limit, .invalid, .allocation_pressure, .handoff, .tail_handoff, .single_handoff, .persistent, .uncertain }
     else
         &.{ .full, .limited, .oversized, .local_limit, .invalid, .racing_follow };
     for (modes) |mode| {
@@ -1280,7 +1408,7 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             .inner = cluster.http.executor(),
             .key = cfg.peerKey(donor.config.key),
             .fail_allocation = mode == .allocation_pressure,
-            .limit_response = mode == .local_limit,
+            .limit_response = mode == .local_limit or mode == .single_handoff,
             .range_error = switch (mode) {
                 .oversized => 413,
                 .invalid => 400,
@@ -1303,6 +1431,26 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             },
         };
         var sink: Sink = .{};
+        const before_reads = wal.reads;
+        if (mode == .handoff or mode == .tail_handoff or mode == .single_handoff) {
+            sink.refuse_at = if (mode == .tail_handoff) 5 else 1;
+            sink.refusals = 2;
+        }
+        if (mode == .persistent or mode == .uncertain) {
+            sink.refusals = 4;
+            sink.failure = if (mode == .persistent) error.StorageOwnerAdmissionPending else error.ApplicationRecoveryRequired;
+            if (mode == .persistent) {
+                try std.testing.expectEqual(.unavailable, try follower.followOnce(0, &sink, 12));
+                try std.testing.expectEqual(1, sink.refusals);
+            } else {
+                try std.testing.expectError(error.ApplicationRecoveryRequired, follower.followOnce(0, &sink, 12));
+                try std.testing.expectEqual(3, sink.refusals);
+            }
+            try std.testing.expectEqual(0, sink.index);
+            try std.testing.expectEqual(1, log.committed);
+            try std.testing.expectEqual(1, trace.ranges);
+            continue;
+        }
         if (mode == .racing_follow) trace.racing_follower = &follower;
         if (operation == .strong_read and mode == .invalid) {
             try std.testing.expectError(error.ReadSlotUnavailable, follower.readBarrier(&sink, rng.random(), 5, 0));
@@ -1327,24 +1475,28 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             },
         }
         try std.testing.expectEqual(5, sink.index);
+        try std.testing.expectEqual(0, sink.refusals);
+        // Only the independent follower's slot lacks a retained frame.
+        // A retried local writer handoff still reuses its validated bytes.
+        try std.testing.expectEqual(before_reads + @intFromBool(mode == .racing_follow), wal.reads);
         try std.testing.expectEqual(try donor.log.prefixHash(5), try log.prefixHash(5));
         const ranges: usize = switch (mode) {
-            .full => if (operation == .follow) 2 else 1,
+            .full, .handoff, .tail_handoff => if (operation == .follow) 2 else 1,
             .limited => if (operation == .follow) 4 else 2,
             .oversized => if (operation == .follow) 3 else 2,
-            .local_limit => if (operation == .follow) 6 else 4,
+            .local_limit, .single_handoff => if (operation == .follow) 6 else 4,
             .allocation_pressure => 3,
             .racing_follow => 2,
-            .invalid => unreachable,
+            .invalid, .persistent, .uncertain => unreachable,
         };
         const singles: usize = switch (mode) {
-            .full => 0,
+            .full, .handoff, .tail_handoff => 0,
             .limited => if (operation == .follow) 0 else 1,
             .oversized => 1,
-            .local_limit => 5,
+            .local_limit, .single_handoff => 5,
             .allocation_pressure => 0,
             .racing_follow => 1,
-            .invalid => unreachable,
+            .invalid, .persistent, .uncertain => unreachable,
         };
         try std.testing.expectEqual(ranges, trace.ranges);
         try std.testing.expectEqual(singles, trace.single);
@@ -1551,7 +1703,7 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, crossed_req
         var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
         const dir = try cluster.dir.dir.openDir(io, "writer", .{});
         defer dir.close(io);
-        const observer: Cursor.Observer = .{ .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
+        const observer: Cursor.Observer = .{ .native_policy = .allow_native, .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
         var application = try Cursor.openWithResults(io, dir, writer.log, machine.stateMachine(), .create, observer);
         defer application.deinit();
         const limits: antfly.replication.return_export.Limits = .{ .entries = 1, .snapshot_bytes = 4096 };
@@ -1620,7 +1772,7 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, crossed_req
             var store = try Store.init(a, .{ .root_dir = projection });
             defer store.deinit();
             var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
-            const observer: Cursor.Observer = .{ .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
+            const observer: Cursor.Observer = .{ .native_policy = .allow_native, .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
             var application = try Cursor.openWithResults(io, dir, peer.log, machine.stateMachine(), .create, observer);
             defer application.deinit();
             try std.testing.expectError(error.ConflictingHandoff, peer.attestRaftReturn(migration, &application, snapshot, receipts, key));
@@ -1629,7 +1781,7 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, crossed_req
         var store = try Store.init(a, .{ .root_dir = projection });
         defer store.deinit();
         var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
-        const observer: Cursor.Observer = .{ .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
+        const observer: Cursor.Observer = .{ .native_policy = .allow_native, .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
         var recovered = try Cursor.openWithResults(io, dir, peer.log, machine.stateMachine(), .recover, observer);
         defer recovered.deinit();
         if (scenario == .crossed_image or scenario == .crossed_request) {
@@ -1656,7 +1808,7 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, crossed_req
         {
             var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = voter.root.? });
             defer store.deinit();
-            try storage.WalReplicaState.stageRaftReturn(a, voter.root.?, id, migration, authorization, &seals, snapshot, receipts, &store);
+            try storage.WalReplicaState.stageRaftReturn(a, voter.root.?, id, .{}, migration, authorization, &seals, snapshot, receipts, &store);
         }
         try voter.open(id, migration, authorization.plan_digest, true);
     }
@@ -2204,7 +2356,7 @@ test "QuePaxa HTTP successor disk requires an authorized cut and durable replay 
         }
     };
     var context: u8 = 0;
-    const observer: Cursor.Observer = .{ .ptr = &context, .apply = Observe.apply, .rejection = Observe.rejection };
+    const observer: Cursor.Observer = .{ .native_policy = .allow_native, .ptr = &context, .apply = Observe.apply, .rejection = Observe.rejection };
     var different_cut = config;
     different_cut.parent.?.hash[0] ^= 1;
     try std.testing.expectError(error.InvalidConfiguration, Root.open(io, disk.dir, "voter", config, .provision));
@@ -2679,7 +2831,7 @@ fn exerciseTypedOutcome(compact: bool) !void {
     };
     var watch: Watch = .{};
     const tags = Cursor.TagCodec.fromEnum(enum { conflict });
-    var observer: Cursor.Observer = .{ .ptr = &watch, .apply = Watch.apply, .rejection = Watch.rejection, .compact_tags = if (compact) tags else null };
+    var observer: Cursor.Observer = .{ .native_policy = .allow_native, .ptr = &watch, .apply = Watch.apply, .rejection = Watch.rejection, .compact_tags = if (compact) tags else null };
     var cluster: Cluster = undefined;
     try cluster.initWithApplication(group_id, 48);
     defer cluster.deinit();
@@ -2861,6 +3013,7 @@ test "QuePaxa HTTP retries receipt and checkpoint disk exhaustion without reappl
             const dir = cluster.dir.dir;
             var watch: Watch = .{};
             const observer: Cursor.Observer = .{
+                .native_policy = .allow_native,
                 .ptr = &watch,
                 .apply = Watch.apply,
                 .rejection = Watch.rejection,
@@ -2956,7 +3109,7 @@ fn exerciseTableSnapshot(incarnation: ?[32]u8) !void {
     var target = std.testing.tmpDir(.{});
     defer target.cleanup();
     var app: App = .{ .dir = target.dir };
-    const observer: Cursor.Observer = .{ .ptr = &app, .native_first_application = 48, .apply = App.apply, .rejection = App.rejection };
+    const observer: Cursor.Observer = .{ .native_policy = .allow_native, .ptr = &app, .native_first_application = 48, .apply = App.apply, .rejection = App.rejection };
     const key: [32]u8 = @splat(13);
     const limit = 8192;
     const images: Cursor.SnapshotImages = .{ .index = 2, .projection = "raw at two", .native = "native at two" };
@@ -3163,7 +3316,7 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
     var target = std.testing.tmpDir(.{});
     defer target.cleanup();
     var app: Machine = .{ .dir = target.dir };
-    const observer: Cursor.Observer = .{ .ptr = &app, .apply = Machine.apply, .rejection = Machine.rejection };
+    const observer: Cursor.Observer = .{ .native_policy = .allow_native, .ptr = &app, .apply = Machine.apply, .rejection = Machine.rejection };
     const io = std.testing.io;
     const donor = &cluster.peers[0];
     const receiver = &cluster.peers[1];
@@ -3195,7 +3348,23 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
         const cut = try donor.log.writeCompactedVoter(a, &donor_wal, compaction);
         var compacted = try Log.recoverCompactedVoter(a, &donor_wal, donor.log.config, cut, compaction);
         defer compacted.deinit();
-        try source.confirmCompactedVoting(&compacted);
+        {
+            // Simulate a protected owner with a producer returning a plaintext
+            // artifact. Replacing its cursor must still reject the next export
+            // before writing any bytes to a learner's staging file.
+            const policy = source.results.?.observer.native_policy;
+            source.results.?.observer.native_policy = .require_protected;
+            defer source.results.?.observer.native_policy = policy;
+            var replacement = try source.openCompactedCursor(image_dir.dir, &compacted);
+            defer replacement.deinit();
+            const pin = try replacement.pinNativeSnapshot(a, &compacted, anchor.index, limit);
+            defer pin.deinit();
+            try std.testing.expectError(error.InvalidApplicationSnapshot, pin.materialize(donor.config.key, limit));
+            const learner_file = try image_dir.dir.createFile(io, "learner", .{ .read = true });
+            defer learner_file.close(io);
+            try std.testing.expectError(error.InvalidApplicationSnapshot, pin.writeFile(io, learner_file, donor.config.key, limit));
+            try std.testing.expectEqual(0, try learner_file.length(io));
+        }
         const full_log = donor.log;
         donor.mutex.lockUncancelable(io);
         donor.log = &compacted;
@@ -3240,9 +3409,16 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
         try std.testing.expectError(error.SnapshotRequired, recovered.readUpperBound());
 
         var target_app: Machine = .{ .dir = catchup.dir };
-        const target_observer: Cursor.Observer = .{ .ptr = &target_app, .apply = Machine.apply, .rejection = Machine.rejection };
+        const target_observer: Cursor.Observer = .{ .native_policy = .allow_native, .ptr = &target_app, .apply = Machine.apply, .rejection = Machine.rejection };
         var initializing = try Cursor.openWithResults(io, catchup.dir, &recovered, target_app.machine(), .create, target_observer);
         initializing.deinit();
+        // A valid package from an unprotected predecessor cannot begin a
+        // restore or leave a pending cursor on a protected destination.
+        var protected_target = target_observer;
+        protected_target.native_policy = .require_protected;
+        try std.testing.expectError(error.InvalidApplicationSnapshot, Cursor.restoreNativeSnapshot(io, catchup.dir, &recovered, target_app.machine(), protected_target, downloaded, donor.config.key, limit, offered.snapshot.index, null));
+        var unchanged = try Cursor.openWithResults(io, catchup.dir, &recovered, target_app.machine(), .recover, protected_target);
+        unchanged.deinit();
         try std.testing.expectError(error.InterruptedSnapshot, Cursor.restoreNativeSnapshot(io, catchup.dir, &recovered, target_app.machine(), target_observer, downloaded, donor.config.key, limit, offered.snapshot.index, null));
         try std.testing.expectError(error.ApplicationSnapshotRecoveryRequired, Cursor.openWithResults(io, catchup.dir, &recovered, target_app.machine(), .recover, target_observer));
         try std.testing.expectError(error.SnapshotRequired, recovered.readUpperBound());

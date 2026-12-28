@@ -200,7 +200,9 @@ pub fn encode(alloc: std.mem.Allocator, capture: *capture_mod.Capture, txn: anyt
     while (iterator.next()) |key| {
         if (@import("../../metadata/managed_table_file.zig").isWorkKey(key.*)) continue;
         policies.native_restore = policies.native_restore or root_enrollment.nativeRestorePqRequiredParent(header.group_id, key.*) != null;
-        policies.managed_checkpoint = policies.managed_checkpoint or @import("../../metadata/managed_checkpoint_rollout.zig").isRecordKey(key.*);
+        policies.managed_checkpoint = policies.managed_checkpoint or @import("../../metadata/managed_checkpoint_rollout.zig").isRecordKey(key.*) or
+            @import("../../metadata/managed_successor_archive.zig").isRecordKey(key.*) or
+            @import("../../metadata/managed_checkpoint_change.zig").isRecordKey(key.*);
         try policies.captureFloor(header.group_id, key.*);
         keys[index] = key.*;
         index += 1;

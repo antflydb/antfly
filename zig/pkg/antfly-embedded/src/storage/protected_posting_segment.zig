@@ -36,7 +36,8 @@ pub const Scope = struct {
     parent: *const wal.Protection,
     name_hash: [32]u8,
 
-    pub fn init(parent: *const wal.Protection, name: []const u8) Scope {
+    pub fn init(parent: *const wal.Protection, name: []const u8) !Scope {
+        try parent.requireNamedIndex(name);
         var result: Scope = .{ .parent = parent, .name_hash = undefined };
         std.crypto.hash.sha2.Sha256.hash(name, &result.name_hash, .{});
         return result;

@@ -35,7 +35,7 @@ from recovery import (
 from recovery.key_dependency import require_descriptors
 from recovery import retained_dependencies as retained_model
 from recovery.index_controls import SOURCE_CONTROL_NAMES
-from recovery.key_dependency import cohort_identity, snapshot_identity
+from recovery.key_dependency import cohort_identity, primary_identity, snapshot_identity
 
 
 @pytest.fixture(autouse=True)
@@ -645,6 +645,142 @@ def test_unmarked_physical_primary_still_needs_full_coverage(tmp_path, capsys, l
     assert "requires a covering directory root" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("with_issuer", [False, True])
+def test_missing_voter_volume_reports_unverified_issuer_scope(
+    tmp_path, capsys, with_issuer
+):
+    root = tmp_path / "lost-voter"
+    owner = "antfly/data-sessions/v1/" + "a1" * 16
+    stores = {"api-transaction-sessions": owner}
+    if with_issuer:
+        stores["api-artifact-reprocess-jobs"] = hashlib.sha256(
+            f"antfly/api-workflow/v1/artifact_reprocess/{owner}".encode()
+        ).hexdigest()
+    copies = [
+        dict(
+            ref=name,
+            path=str(root / name / "directory.key"),
+            owner=identity,
+            sha256="ab" * 32,
+            format="directory_key",
+        )
+        for name, identity in stores.items()
+    ]
+    path = tmp_path / "inventory.json"
+    path.write_text(json.dumps(dict(version=1, copies=copies)))
+    with pytest.raises(ValueError, match="artifact reprocess mount"):
+        retention.inventory(path.read_bytes(), mount_pins={}, key_descriptors=True)
+    args = [
+        str(path),
+        "--retiring-key",
+        "old",
+        "--require-key-descriptors",
+        "--directory-envelope-root",
+        str(root),
+    ]
+    assert retention.main(args) == 2
+    captured = capsys.readouterr()
+    assert captured.out, captured.err
+    report = json.loads(captured.out)
+    assert report["status"] == "unverified"
+    assert {c["ref"]: c["status"] for c in report["copies"]} == dict.fromkeys(
+        stores, "unverified"
+    )
+    (coverage,) = report["directory_envelope_coverage"]
+    assert coverage["reason"] == "invalid_directory_envelope_layout"
+
+
+@pytest.mark.parametrize("role", ["data", "metadata", "table", "wal"])
+@pytest.mark.parametrize("account", [False, True])
+def test_missing_default_voter_and_auth_mounts_block_retirement(
+    tmp_path, capsys, role, account
+):
+    from recovery.replica_directories import (
+        raft_catalog_targets,
+        table_directories,
+        transaction_sessions,
+    )
+
+    base = tmp_path.resolve() / "volume"
+    # Table-only and WAL-only cuts have no issuer parent to pin the root
+    # before the account inventory discovers a missing volume.
+    if role in ("metadata", "wal"):
+        root = base / "metadata" / "replicas"
+        targets = raft_catalog_targets(2)
+        if role == "wal":
+            targets = targets[:1]
+    else:
+        root = base / "data" / "replicas"
+        targets = (
+            table_directories("raft", "a1" * 16, 1)
+            if role == "table"
+            else [transaction_sessions("a1" * 16)]
+        )
+    stores = {root / target.path: target.owner for target in targets}
+    roots = [root]
+    if account:
+        auth = base / "metadata" / "auth"
+        roots.append(auth)
+        stores[auth] = "antfly/auth-store/v1/" + "b2" * 16
+    copies = [
+        dict(
+            ref=f"store-{i}",
+            path=str(store / "directory.key"),
+            format="directory_key",
+            sha256="ab" * 32,
+            owner=owner,
+        )
+        for i, (store, owner) in enumerate(stores.items())
+    ]
+    path = tmp_path / "inventory.json"
+    path.write_text(json.dumps(dict(version=1, copies=copies)))
+    args = [
+        str(path),
+        "--retiring-key",
+        "old",
+        "--require-key-descriptors",
+        *(
+            arg
+            for directory in roots
+            for arg in ("--directory-envelope-root", str(directory))
+        ),
+    ]
+    assert retention.main(args) == 2
+    captured = capsys.readouterr()
+    assert captured.out, captured.err
+    report = json.loads(captured.out)
+    assert report["status"] == "unverified"
+    assert {row["ref"]: row["status"] for row in report["copies"]} == {
+        row["ref"]: "unverified" for row in copies
+    }
+    assert {
+        row["path"]: row["reason"] for row in report["directory_envelope_coverage"]
+    } == {str(mount): "invalid_directory_envelope_layout" for mount in roots}
+
+
+def test_reappearing_and_replaced_account_mounts_cannot_satisfy_a_lost_pin(tmp_path):
+    from recovery.metadata_auth import AuthMount
+    from recovery.retained_inventory import pin_inventory_mount
+
+    root = tmp_path.resolve() / "auth"
+    pins = {}
+    assert not pin_inventory_mount(root, pins)
+    with pytest.raises(FileNotFoundError):
+        AuthMount(
+            root, 1, 1, "antfly/auth-store/v1/" + "ab" * 16, "auth"
+        ).check_publication()
+    root.mkdir()
+    assert not pin_inventory_mount(root, pins)
+    assert pins[root] is None
+    fresh = {}
+    assert pin_inventory_mount(root, fresh)
+    previous = root.with_name("previous")
+    root.rename(previous)
+    root.mkdir()
+    assert not pin_inventory_mount(root, fresh)
+    assert fresh[root] is None
+
+
 def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
     entry = dict(
         ref="primary",
@@ -678,6 +814,10 @@ def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
         ("missing_index_owner", 2, "incomplete_directory_envelopes"),
         ("orphan_text_segment", 2, "incomplete_directory_envelopes"),
         ("orphan_repair_graph", 2, "incomplete_directory_envelopes"),
+        ("orphan_split_graph", 2, "incomplete_directory_envelopes"),
+        ("orphan_split_wal", 2, "incomplete_directory_envelopes"),
+        ("invalid_split_root", 2, "invalid_directory_envelope_layout"),
+        ("split_index", 0, None),
         ("repaired_index", 0, None),
         ("omitted_secondary", 2, "incomplete_secondary_inventory"),
         ("nested_wal", 2, "incomplete_directory_envelopes"),
@@ -775,11 +915,17 @@ def test_directory_envelope_coverage(
     orphan = {
         "orphan_text_segment": "indexes/text/segments/1.seg",
         "orphan_repair_graph": ".repair-shadow-123-0/indexes/dense/leann.store",
+        "orphan_split_graph": ".shadow-123/indexes/dense/leann.replica",
+        "orphan_split_wal": ".shadow-123/indexes/body/wal/wal.protection",
     }.get(scenario)
     if orphan:
         member = group / "table-db.restore-stage-1-a" / orphan
         member.parent.mkdir(parents=True)
         member.write_bytes(b"retained without a WAL")
+    if scenario == "split_index":
+        index_owner = primary / ".shadow-123"
+    if scenario == "invalid_split_root":
+        index_owner = primary / ".shadow-123.partial"
     if scenario == "missing_repair_stage":
         index_owner = group / "table-db.restore-stage-1-a" / ".repair-shadow-123-0"
     if scenario == "unknown_repair_root":
@@ -981,6 +1127,11 @@ def test_directory_envelope_coverage(
     )
     report = json.loads(capsys.readouterr().out)
     (coverage,) = report["directory_envelope_coverage"]
+    if scenario == "complete":
+        for row in report["copies"]:
+            if row["format"] == "directory_key":
+                assert row["index_format"] == "graph"
+                assert row["required_wal_cipher"] == "aes256-gcm"
     if scenario == "shared_store_id":
         assert report["reason"] == "conflicting_directory_evidence"
         assert report["status"] == "unverified"
@@ -1074,8 +1225,9 @@ def test_native_reuses_only_unchanged_archive_and_keyring_verification(
     ]
 
 
+@pytest.mark.parametrize("fault", [None, "unknown_profile", "reused_signatures"])
 def test_native_profiles_bind_each_copy_to_its_policy_and_role_keyrings(
-    native_inventory, monkeypatch, capsys
+    native_inventory, monkeypatch, capsys, fault
 ):
     manifest, reports, _, _ = native_inventory
     root = manifest.parent
@@ -1103,15 +1255,30 @@ def test_native_profiles_bind_each_copy_to_its_policy_and_role_keyrings(
     copy.pop("policy")
     previous_pin = _native_policy(root / "previous-policy", 1)
     current_pin = _native_policy(root / "active-policy", 2)
+    previous = dict(
+        copy, ref="previous", recovery_profile="previous", manifest_trust=previous_pin
+    )
+    if fault != "reused_signatures":
+        previous["signature_set"] = "previous.sigset"
+        (root / previous["signature_set"]).write_bytes(b"previous signatures")
+        previous_pin["signature_set_sha256"] = hashlib.sha256(
+            b"previous signatures"
+        ).hexdigest()
     inventory["copies"] = [
-        {
-            **copy,
-            "ref": name,
-            "recovery_profile": name,
-            "manifest_trust": previous_pin if name == "previous" else current_pin,
-        }
-        for name in ("previous", "current", "unknown")
+        previous,
+        dict(
+            copy, ref="current", recovery_profile="current", manifest_trust=current_pin
+        ),
     ]
+    if fault == "unknown_profile":
+        inventory["copies"].append(
+            dict(
+                copy,
+                ref="unknown",
+                recovery_profile="unknown",
+                manifest_trust=current_pin,
+            )
+        )
     manifest.write_text(json.dumps(inventory))
     commands = []
 
@@ -1134,16 +1301,13 @@ def test_native_profiles_bind_each_copy_to_its_policy_and_role_keyrings(
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
     monkeypatch.setattr(retention.subprocess, "run", scan)
-    assert (
-        retention.main(
-            [
-                *native_audit_args(manifest, "archive-recovery"),
-                "--native-recovery-profiles",
-                str(profile_path),
-            ]
-        )
-        == 2
-    )
+    assert retention.main(
+        [
+            *native_audit_args(manifest, "archive-recovery"),
+            "--native-recovery-profiles",
+            str(profile_path),
+        ]
+    ) == (2 if fault else 1)
     assert commands == [
         "previous-policy",
         "previous-catalog",
@@ -1151,9 +1315,14 @@ def test_native_profiles_bind_each_copy_to_its_policy_and_role_keyrings(
         "active-policy",
         "catalog",
     ]
-    result = json.loads(capsys.readouterr().out)["copies"]
+    audit = json.loads(capsys.readouterr().out)
+    result = audit["copies"]
     assert [entry["manifest_policy_generation"] for entry in result[:2]] == [1, 2]
-    assert result[-1]["reason"] == "missing_recovery_configuration"
+    assert [entry["status"] for entry in result[:2]] == ["requires_key"] * 2
+    if fault == "unknown_profile":
+        assert result[-1]["reason"] == "missing_recovery_configuration"
+    elif fault == "reused_signatures":
+        assert audit["reason"] == "conflicting_retained_evidence"
 
 
 @pytest.mark.parametrize(
@@ -1431,6 +1600,8 @@ def _directory_envelope_fields(mode):
         ("aes256-gcm", "complete", 1, "uses_retiring_archive_cipher"),
         ("aes256-gcm", "changed_run", 2, "unverified"),
         ("aes256-gcm", "wrong_order_member", 2, "unverified"),
+        ("aes256-gcm", "missing_run_ids", 2, "unverified"),
+        ("aes256-gcm", "wrong_manifest_digest", 2, "unverified"),
         ("aes256-gcm", "boolean_run_id", 2, "unverified"),
         ("aes256-gcm", "missing_run_evidence", 2, "unverified"),
         ("aes256-gcm", "different_digest", 2, "unverified"),
@@ -1475,7 +1646,17 @@ def test_directory_checkpoint_audits_manifest_and_runs(
                         "format": checkpoint_format,
                         "owner": "primary",
                         "sha256": "ab" * 32,
-                        **({"envelope": envelope.name, **identity} if scope else {}),
+                        **(
+                            {
+                                "envelope": envelope.name,
+                                "manifest_sha256": hashlib.sha256(
+                                    b"manifest"
+                                ).hexdigest(),
+                                **identity,
+                            }
+                            if scope
+                            else {}
+                        ),
                     }
                 ],
             }
@@ -1512,6 +1693,10 @@ def test_directory_checkpoint_audits_manifest_and_runs(
             **identity,
             **_directory_envelope_fields(mode),
         )
+        if mode == "missing_run_ids":
+            del report["run_ids"]
+        if mode == "wrong_manifest_digest":
+            report["manifest_sha256"] = "ff" * 32
         if mode == "wrong_envelope_digest":
             report["envelope_sha256"] = "ff" * 32
         elif mode != "missing_envelope_cipher":
@@ -1540,6 +1725,15 @@ def test_directory_checkpoint_audits_manifest_and_runs(
         assert result["matched_archive_ciphers"] == (
             [retiring] if exit_code == 1 else []
         )
+        assert result["manifest_sha256"] == hashlib.sha256(b"manifest").hexdigest()
+        # Keep the aggregate receipt unchanged. A different manifest
+        # component must independently fail the pinned-file check.
+        document = json.loads(inventory.read_bytes())
+        document["copies"][0]["manifest_sha256"] = "ff" * 32
+        inventory.write_text(json.dumps(document))
+        assert retention.main([*args, "--retiring-key", "key"]) == 2
+        mismatch = json.loads(capsys.readouterr().out)["copies"][0]
+        assert mismatch["reason"] == "digest_mismatch"
     else:
         assert "run_cipher_counts" not in result
         if mode == "missing_envelope_cipher":
@@ -3749,6 +3943,7 @@ PRIMARY_SUITES = {
     ("scenario", "exit_code", "expected"),
     [
         ("uses_old_field_key", 1, "requires_key"),
+        ("authenticated_envelopes", 1, "requires_key"),
         *[
             case
             for name in PRIMARY_SUITES
@@ -3791,6 +3986,25 @@ def test_managed_primary_retirement_checks_file_and_field_wrappers(
         primary_file=dict(wrapping_key_id="new", cipher="aes256-gcm"),
         primary_field=dict(wrapping_key_id="old", cipher="aes256-gcm"),
     )
+    if scenario == "authenticated_envelopes":
+        for role, field in PRIMARY_SUITES.values():
+            report[role][field] = "aes256-gcm"
+        for role in ("primary_file", "primary_field"):
+            scope, kind, member = primary_identity(identity, role)
+            report[role].update(
+                envelope_sha256=("a1" if kind == "file" else "b2") * 32,
+                key_dependency=dict(
+                    version=1,
+                    scope=scope,
+                    member=member,
+                    role=kind,
+                    revision=2 if kind == "file" else 1,
+                    key_reference=report[role]["wrapping_key_id"],
+                    key_version=None,
+                    cipher="aes256-gcm",
+                    recovery="cold_reopen_and_read",
+                ),
+            )
     if scenario == "changed_primary_identity":
         report["file_id"] = "ef" * 16
     if scenario == "missing_field_wrapper":
@@ -3852,6 +4066,12 @@ def test_managed_primary_retirement_checks_file_and_field_wrappers(
                 }
         return
     assert result.get("reason", result["status"]) == expected
+    if scenario == "authenticated_envelopes":
+        require_descriptors(result)
+        for wrapper in result["wrappers"]:
+            assert (
+                wrapper["envelope_sha256"] == report[wrapper["role"]]["envelope_sha256"]
+            )
     if exit_code == 1:
         assert [item["wrapping_key_id"] for item in result["wrappers"]] == [
             "new",
@@ -4216,21 +4436,22 @@ def test_native_primary_archive_checks_inner_keys(
         ]
 
 
-def history_transfer(*, group=42):
+def history_transfer(
+    *, group=42, backend="quepaxa", index=28, scope="ab" * 16, native=None
+):
     cipher = "aes256-gcm"
     store = dict(
         envelope_cipher=cipher, manifest_cipher=cipher, runs=1, aes256_gcm_runs=1
     )
-    scope = "ab" * 16
     materialization = "cd" * 16
-    cut = f"{scope}/group-{group}/index-28"
+    cut = f"{scope}/group-{group}/index-{index}"
 
     def descriptor(role, domain, member):
         return dict(
             version=1,
             revision=1,
             cipher=cipher,
-            key_reference=role,
+            key_reference=(native or role) if role in ("primary", "frozen") else role,
             key_version=None,
             member=member,
             scope=domain,
@@ -4239,12 +4460,12 @@ def history_transfer(*, group=42):
         )
 
     return dict(
-        index=28,
+        index=index,
         transfer_scope=scope,
         transfer_materialization=materialization,
         payload_key_id="payload",
-        primary_key_id="primary",
-        frozen_key_id="frozen",
+        primary_key_id=native or "primary",
+        frozen_key_id=native or "frozen",
         witness_key_id="witness",
         transfer_ciphers=dict(
             payload=dict(envelope_cipher=cipher, cipher=cipher),
@@ -4262,12 +4483,12 @@ def history_transfer(*, group=42):
             primary=descriptor(
                 "primary",
                 "antfly/directory-primary-key/v1",
-                f"quepaxa/native/{cut}/primary",
+                f"{backend}/native/{cut}/primary",
             ),
             frozen=descriptor(
                 "frozen",
                 "antfly/directory-primary-key/v1",
-                f"quepaxa/native/{cut}/frozen",
+                f"{backend}/native/{cut}/frozen",
             ),
         ),
     )
@@ -4531,6 +4752,7 @@ def test_unpinned_handoff_blocks_retirement(sealed_history, monkeypatch):
         "unlisted_compaction",
         "missing_package",
         "changed_package",
+        "stale_package_digest",
         "wrong_scope",
         "wrong_checkpoint",
         "wrong_member",
@@ -4551,6 +4773,17 @@ def test_history_needs_replay_and_stable_journal(
     pin["compacted"] = compacted
     if fault != "missing_package":
         (wal.parent / "quepaxa-handoff-archive.v1").write_bytes(b"snapshot")
+    if fault == "stale_package_digest":
+        # The native replay must agree with preflight even if stat is unchanged.
+        pin_file = retention.pin_inventory_file
+
+        def stale_digest(path, generation, cache):
+            prefix, digest = pin_file(path, generation, cache)
+            if path.name == "quepaxa-handoff-archive.v1":
+                digest = hashlib.sha256(b"replaced").hexdigest()
+            return prefix, digest
+
+        monkeypatch.setattr(retention, "pin_inventory_file", stale_digest)
     if fault == "partial_package":
         (wal.parent / "quepaxa-handoff-archive.v1.partial").write_bytes(b"staging")
     if fault == "unlisted_compaction":
@@ -5313,6 +5546,17 @@ def test_raft_snapshot_transfer_inventory_requires_complete_scopes():
         retention.inventory(json.dumps({"version": 1, "copies": [copy, link]}))
 
 
+def test_retirement_never_reinterprets_a_managed_archive_as_a_plain_stream():
+    args = SimpleNamespace(retiring_keys={"historical-field-key"})
+    stream = dict(format="afe", wrapping_key_id="current")
+    assert (
+        retention.retirement_result(args, stream, stream)["status"]
+        == "verified_other_key"
+    )
+    result = retention.retirement_result(args, {"format": "managed_afe"}, stream)
+    assert result == {"status": "unverified", "reason": "verification_failed"}
+
+
 def test_managed_keys_keep_role_and_cipher_across_local_and_s3_reports():
     tables = [
         dict(
@@ -5432,7 +5676,7 @@ def test_partial_cipher_evidence_stays_with_the_correct_native_primary():
         fleet.local_dependencies(report, True)
 
 
-@pytest.mark.parametrize("fmt", ["artifact_root", "pgwire_spool"])
+@pytest.mark.parametrize("fmt", ["artifact_root", "pgwire_spool", "workflow_artifacts"])
 def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
     root = tmp_path / "root"
     root.mkdir()
@@ -5448,6 +5692,13 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
         namespace="cd" * 32,
         envelope_sha256="ee" * 32,
     )
+    if fmt == "workflow_artifacts":
+        for owner in (None, "", " ", "a\x00b", "é" * 513):
+            with pytest.raises(ValueError, match="workflow session owner"):
+                retention.inventory(
+                    json.dumps(dict(version=1, copies=[dict(copy, owner=owner)]))
+                )
+        copy["owner"] = "sessions/17"
     raw = json.dumps(dict(version=1, copies=[copy]))
     assert retention.inventory(raw) == [copy]
     for field in ("namespace", "envelope_sha256"):
@@ -5481,13 +5732,27 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
         physical_bytes=28,
     )
 
+    if fmt == "workflow_artifacts":
+        del report["owner"]
+        report["key_dependency"] = dict(
+            version=1,
+            role="root_envelope",
+            scope="antfly/artifact-store/root/v1",
+            member="255e0e2fab43d56f75a6521116f63461d01512f3266a3bf82396c42780454fa9",
+            revision=1,
+            key_reference="old",
+            key_version=None,
+            cipher="aes256-gcm",
+            recovery="cold_reopen_and_read",
+        )
+
     def native(argv, timeout):
         assert argv == [
             "antfly",
             "storage",
             command,
             root,
-            copy["namespace"],
+            copy.get("owner", copy["namespace"]),
             ring,
             "--max-input-bytes",
             "35",
@@ -5511,6 +5776,18 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
     fleet.match_local_artifact(copy, row)
     with pytest.raises(ValueError):
         fleet.match_local_artifact(copy, dict(row, namespace="ff" * 32))
+    if fmt == "workflow_artifacts":
+        assert row["owner"] == copy["owner"]
+        with pytest.raises(ValueError):
+            fleet.match_local_artifact(dict(copy, owner="sessions/99"), row)
+        with pytest.raises(ValueError):
+            fleet.match_local_artifact(copy, dict(row, owner="sessions/99"))
+        with monkeypatch.context() as patch:
+            patch.delitem(report, "key_dependency")
+            assert retention.verify(copy, args, {})["status"] == "unverified"
+        with monkeypatch.context() as patch:
+            patch.setitem(report["key_dependency"], "member", "01" * 32)
+            assert retention.verify(copy, args, {})["status"] == "unverified"
     bindings = dict(
         fleet.retained_bindings(
             {"audit": fleet.LOCAL, "inventory": "plan"},
@@ -5534,6 +5811,8 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
         envelope_sha256="ae" * 32,
         expected_sha256="bb" * 32,
     )
+    if fmt == "workflow_artifacts":
+        rewrapped["key_dependency"] = dict(row["key_dependency"], key_reference="new")
     reports = {
         name: (
             {"audit": fleet.LOCAL, "inventory": name},
@@ -5546,6 +5825,23 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
     assert (
         fleet.fleet_status({"unrelated"}, reports, results)["unverified_scopes"] == []
     )
+    # A standalone spool may advance its inventory under the same key.
+    # A workflow tree carrying a spool is still one workflow envelope.
+    # Separate pgwire and workflow envelopes cannot share a data key.
+    with monkeypatch.context() as patch:
+        patch.setitem(rewrapped, "namespace", "da" * 32)
+        if fmt != "pgwire_spool":
+            patch.setitem(rewrapped, "format", "pgwire_spool")
+            patch.delitem(rewrapped, "owner", raising=False)
+            patch.delitem(rewrapped, "key_dependency", raising=False)
+        retained_model.retained_dependencies(rewrapped, True)
+        scopes = {name: {"status": fleet.CLEAR} for name in reports}
+        verdict = fleet.fleet_status({"unrelated"}, reports, scopes)
+        if fmt == "pgwire_spool":
+            assert verdict["unverified_scopes"] == []
+        else:
+            assert set(verdict["unverified_scopes"]) == set(reports)
+            assert verdict["keys"][0]["status"] == fleet.UNVERIFIED
     rewrapped["data_key_id"] = "artifact-data:v1:" + "de" * 32
     verdict = fleet.fleet_status({"unrelated"}, reports, results)
     assert set(verdict["unverified_scopes"]) == set(reports)
@@ -5727,10 +6023,37 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
     assert not retention.current_generations(sources["reader"])
 
 
+def interrupt_staging_after_rename(patch, dest):
+    from recovery import staging as workspace
+
+    sync = workspace.sync_directory
+
+    def stop_after_rename(path):
+        if (dest / "refs").exists():
+            raise OSError("sync interrupted")
+        sync(path)
+
+    patch.setattr(workspace, "sync_directory", stop_after_rename)
+
+
 @pytest.mark.parametrize(
     "case",
     [
         "bounded_copy",
+        "cancel_pending",
+        "cancel_planned",
+        "cancel_published",
+        "cancel_marker_changed",
+        "cancel_terminal_changed",
+        "interrupted_transfer",
+        "interrupted_sync",
+        "interrupted_corrupt",
+        "timeout_manifest",
+        "timeout_blob",
+        "timeout_cancel",
+        "timeout_corrupt",
+        "timeout_after_scan",
+        "invalid_timeout",
         "invalid_budget",
         "resume_partial",
         "resume_corrupt",
@@ -5740,7 +6063,17 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
         "resume_wrong_plan",
         "resume_busy",
         "resume_published",
+        "resume_published_approved",
         "recheck_complete",
+        "recheck_final_sync",
+        "recheck_detached",
+        "recheck_detached_revision",
+        "recheck_detached_receipt",
+        "recheck_detached_signature",
+        "recheck_detached_corrupt",
+        "recheck_detached_keyring",
+        "recheck_detached_extra",
+        "recheck_detached_reference",
         "recheck_corrupt",
         "recheck_missing_blob",
         "recheck_missing_refs",
@@ -5751,6 +6084,11 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
         "recheck_budget",
         "recheck_keyring_change",
         "recheck_signature",
+        *(
+            f"sync_{phase}_{member}"
+            for phase in ("renamed", "released")
+            for member in ("keyring", "blob", "reference", "refs", "root")
+        ),
         "published",
         "retained_ref",
         "stale_inventory",
@@ -5759,6 +6097,8 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
         "changed_ref",
         "existing",
         "bad_signature",
+        "stale_signature_plan",
+        "stale_signature_copy",
         "generation_mismatch",
         "changed_blob",
         "cli_rotated",
@@ -5862,7 +6202,7 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         assert case != "keyring_rotated_during_copy"
         if rechecking:
             checked.append(command[3])
-            if case == "recheck_keyring_change":
+            if case in ("recheck_keyring_change", "recheck_detached_keyring"):
                 (tmp_path / "shards").write_bytes(b"replaced")
             if case == "recheck_signature":
                 raise subprocess.CalledProcessError(1, command)
@@ -5873,7 +6213,7 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             if case == "library_rotated":
                 (tmp_path / "crypto").write_bytes(b"replacement")
         assert timeout > 0
-        if case != "resume_published" and not rechecking:
+        if not rechecking:
             assert not (dest / "refs/daily").exists()
         if command[3] == "verify-manifest":
             assert (
@@ -5925,6 +6265,174 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         str(tmp_path / "shards"),
         *extra,
     ]
+    if case.startswith("stale_signature_"):
+        (inventory.parent / copy["signature_set"]).write_bytes(b"stale!")
+        mode = (
+            ["--dry-run"]
+            if case == "stale_signature_plan"
+            else ["--max-copy-bytes", "1"]
+        )
+        assert staging.main([*arguments, *mode]) == 2
+        assert not capsys.readouterr().out
+        assert not dest.exists()
+        return
+    if case.startswith("cancel_"):
+        cancel = arguments[: arguments.index("--antfly")] + ["--cancel"]
+        if case == "cancel_published":
+            assert staging.main(arguments) == 0
+            receipt = capsys.readouterr().out
+            assert staging.main(cancel) == 2
+            assert not capsys.readouterr().out
+            rechecking = True
+            assert staging.main([*arguments, "--verify-published"]) == 0
+            assert capsys.readouterr().out == receipt
+            return
+        if case == "cancel_planned":
+            assert staging.main([*arguments, "--dry-run"]) == 0
+            plan = capsys.readouterr().out
+            approved = [
+                "--expect-plan-sha256",
+                hashlib.sha256(plan.encode()).hexdigest(),
+            ]
+            arguments.extend(approved)
+        assert staging.main([*arguments, "--max-copy-bytes", "4"]) == 3
+        assert json.loads(capsys.readouterr().out)["status"] == "pending"
+        partial = {p.name: p.read_bytes() for p in (dest / "blobs/sha256").iterdir()}
+        assert sum(map(len, partial.values())) == 4
+        for option, value in (
+            ("--max-copy-bytes", "1"),
+            ("--published-receipt-sha256", "a" * 64),
+            ("--reference-file", str(tmp_path / "other")),
+        ):
+            assert staging.main([*cancel, option, value]) == 2
+            assert not capsys.readouterr().out
+        # No source reads or key material are needed to stop publication.
+        root.rename(tmp_path / "offline")
+        if case == "cancel_planned":
+            assert staging.main(cancel) == 2
+            assert not capsys.readouterr().out
+            cancel.extend(approved)
+        if case in ("cancel_marker_changed", "cancel_terminal_changed"):
+            (marker,) = dest.glob(".antfly-stage-v1-*")
+            terminal = marker / "cancelled"
+            extra = (marker if case == "cancel_marker_changed" else terminal) / "extra"
+            fsync = os.fsync
+
+            def change_marker(fd):
+                fsync(fd)
+                if os.path.samestat(os.fstat(fd), marker.stat()):
+                    extra.write_bytes(b"preserve")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "fsync", change_marker)
+                assert staging.main(cancel) == 2
+                assert not capsys.readouterr().out
+            assert terminal.is_dir() and not (dest / "refs").exists()
+            assert staging.main(cancel) == 2
+            assert not capsys.readouterr().out
+            assert extra.read_bytes() == b"preserve"
+            extra.unlink()
+        assert staging.main(cancel) == 0
+        receipt = capsys.readouterr().out
+        report = json.loads(receipt)
+        assert report["status"] == "cancelled" and report["retained_workspace"] is True
+        assert report["inventory_sha256"] == pin and report["refs"] == ["daily:1"]
+        assert (
+            dest / (".antfly-stage-v1-" + report["plan_sha256"]) / "cancelled"
+        ).is_dir()
+        assert staging.main(cancel) == 0
+        assert capsys.readouterr().out == receipt
+        (tmp_path / "offline").rename(root)
+        for mode in ([], ["--resume"], ["--verify-published"]):
+            assert staging.main([*arguments, *mode]) == 2
+            assert not capsys.readouterr().out
+        assert not (dest / "refs").exists()
+        assert partial == {
+            p.name: p.read_bytes() for p in (dest / "blobs/sha256").iterdir()
+        }
+        assert not checked
+        return
+    if case.startswith("sync_"):
+        from recovery import staging as workspace
+
+        _, phase, member = case.split("_")
+        sync = workspace.sync_directory
+        changed = []
+
+        def change_during_sync(path):
+            sync(path)
+            if path != dest or not (dest / "refs").exists():
+                return
+            marker = list(dest.glob(".antfly-stage-*"))
+            if bool(marker) != (phase == "renamed"):
+                return
+            target = {
+                "keyring": tmp_path / "shards",
+                "blob": next((dest / "blobs/sha256").iterdir()),
+                "reference": dest / "refs/daily",
+                "refs": dest / "refs/late",
+                "root": dest / "late",
+            }[member]
+            previous = target.read_bytes() if target.exists() else None
+            changed.append((target, previous))
+            target.write_bytes(b"x" * len(previous) if previous else b"late")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(workspace, "sync_directory", change_during_sync)
+            assert staging.main(arguments) == 2
+            assert not capsys.readouterr().out
+        assert len(changed) == 1
+        assert (dest / "refs").is_dir()
+        assert bool(list(dest.glob(".antfly-stage-*"))) == (phase == "renamed")
+        # A lost reply after either sync can be resolved by reauthenticating
+        # the exact original selection. No archive bytes need recopying.
+        target, previous = changed[0]
+        if previous is None:
+            target.unlink()
+        else:
+            target.write_bytes(previous)
+        rechecking = True
+        mode = "--resume" if phase == "renamed" else "--verify-published"
+        assert staging.main([*arguments, mode]) == 0
+        assert json.loads(capsys.readouterr().out)["verified_object_count"] == 2
+        assert checked == ["verify-manifest", "verify", "verify"]
+        assert not list(dest.glob(".antfly-stage-*"))
+        return
+    if case == "recheck_final_sync":
+        import errno
+
+        sync = os.fsync
+        failures = []
+
+        def interrupted(fd):
+            if (
+                (dest / "refs").is_dir()
+                and not list(dest.glob(".antfly-stage-*"))
+                and os.path.samestat(os.fstat(fd), dest.stat())
+            ):
+                failures.append(True)
+                raise OSError(errno.EIO, "final directory sync failed")
+            sync(fd)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", interrupted)
+            assert staging.main(arguments) == 2
+            assert not capsys.readouterr().out
+            assert (dest / "refs/daily").read_bytes() == original
+            assert not list(dest.glob(".antfly-stage-*"))
+            assert len(failures) == 1
+            (root / "blobs").rename(tmp_path / "offline")
+            rechecking = True
+            retry = [*arguments, "--verify-published"]
+            assert staging.main(retry) == 2
+            assert not capsys.readouterr().out
+            assert len(failures) == 2
+
+        checked.clear()
+        assert staging.main(retry) == 0
+        assert json.loads(capsys.readouterr().out)["verified_object_count"] == 2
+        assert checked == ["verify-manifest", "verify", "verify"]
+        return
     if case.startswith("recheck_"):
         assert staging.main(arguments) == 0
         receipt = capsys.readouterr().out
@@ -5933,7 +6441,29 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         # metadata and verifier inputs remain mounted.
         (root / "blobs").rename(tmp_path / "offline")
         blob = next((dest / "blobs/sha256").iterdir())
-        if case == "recheck_corrupt":
+        if case.startswith("recheck_detached"):
+            receipt_pin = hashlib.sha256(receipt.encode()).hexdigest()
+            assert (
+                staging.main([*arguments, "--published-receipt-sha256", receipt_pin])
+                == 2
+            )
+            assert not capsys.readouterr().out
+            (inventory.parent / copy["signature_set"]).unlink()
+            root.rename(tmp_path / "detached")
+            if case == "recheck_detached_receipt":
+                receipt_pin = "ab" * 32
+            if case == "recheck_detached_signature":
+                (dest / "attestations/v1/2a" / digest).write_bytes(b"stale!")
+            if case == "recheck_detached_revision":
+                (dest / "refs/daily").write_bytes(
+                    original.replace(b'"generation":2', b'"generation":3')
+                )
+            if case == "recheck_detached_extra":
+                (dest / "refs/other").write_bytes(original)
+            if case == "recheck_detached_reference":
+                arguments.extend(["--reference-file", str(dest / "refs/daily")])
+            arguments.extend(["--published-receipt-sha256", receipt_pin])
+        if case in ("recheck_corrupt", "recheck_detached_corrupt"):
             blob.write_bytes(b"x" * blob.stat().st_size)
         elif case == "recheck_missing_blob":
             blob.unlink()
@@ -5960,11 +6490,87 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         status = staging.main([*arguments, "--verify-published"])
         console = capsys.readouterr()
         assert snapshot() == before
-        if case == "recheck_complete":
+        if case in ("recheck_complete", "recheck_detached"):
             assert status == 0 and console.out == receipt
             assert checked == ["verify-manifest", "verify", "verify"]
         else:
             assert status == 2 and not console.out
+            if case == "recheck_detached_signature":
+                assert not checked
+        return
+    if case == "invalid_timeout":
+
+        def no_copy(*args, **kwargs):
+            pytest.fail("staged bytes with an invalid authentication budget")
+
+        monkeypatch.setattr(staging.NativeStage, "metadata", no_copy)
+        arguments.extend(["--timeout", "0"])
+    if case.startswith("timeout_"):
+        from recovery import staging as workspace
+
+        scanned = []
+        clock = SimpleNamespace(now=0)
+
+        def interrupt(command, timeout):
+            scanned.append(command[3])
+            if case == "timeout_manifest" or len(scanned) == 3:
+                if case == "timeout_after_scan":
+                    clock.now += 900
+                else:
+                    raise subprocess.TimeoutExpired(command, timeout)
+            return verify(command, timeout)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(repository, "native_report", interrupt)
+            patch.setattr(
+                repository, "time", SimpleNamespace(monotonic=lambda: clock.now)
+            )
+            assert staging.main(arguments) == 2
+            assert not capsys.readouterr().out
+        assert scanned == (
+            ["verify-manifest"]
+            if case == "timeout_manifest"
+            else ["verify-manifest", "verify", "verify"]
+        )
+        assert not (dest / "refs").exists()
+        assert (dest / "refs.pending/daily").read_bytes() == original
+        paths = [dest / "blobs/sha256" / donor.name for donor in reports]
+        inodes = [path.stat().st_ino for path in paths]
+        assert [path.read_bytes() for path in paths] == [
+            donor.read_bytes() for donor in reports
+        ]
+
+        def no_read(*args):
+            pytest.fail("retry re-read a complete donor blob")
+
+        monkeypatch.setattr(workspace, "open_pinned", no_read)
+        if case == "timeout_cancel":
+            cancel = arguments[: arguments.index("--antfly")] + ["--cancel"]
+            assert staging.main(cancel) == 0
+            cancelled = capsys.readouterr().out
+            assert json.loads(cancelled)["status"] == "cancelled"
+            assert staging.main(cancel) == 0 and capsys.readouterr().out == cancelled
+        if case == "timeout_corrupt":
+            paths[-1].write_bytes(b"x" * paths[-1].stat().st_size)
+        scanned.clear()
+
+        def record(command, timeout):
+            scanned.append(command[3])
+            return verify(command, timeout)
+
+        monkeypatch.setattr(repository, "native_report", record)
+        status = staging.main([*arguments, "--resume", "--max-copy-bytes", "1"])
+        assert inodes == [path.stat().st_ino for path in paths]
+        assert scanned == (
+            [] if case == "timeout_cancel" else ["verify-manifest", "verify", "verify"]
+        )
+        if case in ("timeout_cancel", "timeout_corrupt"):
+            assert status == 2 and not capsys.readouterr().out
+            assert not (dest / "refs").exists()
+        else:
+            assert status == 0
+            assert json.loads(capsys.readouterr().out)["verified_object_count"] == 2
+            assert (dest / "refs/daily").read_bytes() == original
         return
     if case == "invalid_budget":
         arguments.extend(["--max-copy-bytes", "0"])
@@ -5989,22 +6595,88 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             if copied == 4:
                 arguments.append("--resume")
         case = "published"
-    if case.startswith("resume_"):
+    if case.startswith("interrupted_"):
+        import errno
+        from contextlib import contextmanager
         from recovery import staging as workspace
+
+        # Fail with the catalog already copied and a partial shard on disk.
+        # The first invocation did not opt into cooperative copy budgeting.
+        catalog, shard = reports
+        completed = dest / "blobs/sha256" / catalog.name
+        partial = dest / "blobs/sha256" / shard.name
+        open_source = workspace.open_pinned
+        sync = os.fsync
+        reads = []
+
+        @contextmanager
+        def observe(pins):
+            with open_source(pins) as (reader, size):
+                source = pins[-1][0]
+                reads.append(source)
+                if source == shard and len(reads) == 2 and case != "interrupted_sync":
+                    read = reader.readinto
+
+                    def interrupt(buffer):
+                        if reader.tell():
+                            raise OSError(errno.EIO, "source temporarily unavailable")
+                        return read(buffer[:3])
+
+                    reader.readinto = interrupt
+                yield reader, size
+
+        def fail_sync(fd):
+            if partial.exists() and os.path.samestat(os.fstat(fd), partial.stat()):
+                raise OSError(errno.ENOSPC, "no space during fsync")
+            sync(fd)
+
+        monkeypatch.setattr(workspace, "open_pinned", observe)
+        with monkeypatch.context() as patch:
+            if case == "interrupted_sync":
+                patch.setattr(os, "fsync", fail_sync)
+            assert staging.main(arguments) == 2
+            assert not capsys.readouterr().out
+        assert not (dest / "refs").exists()
+        assert (dest / "refs.pending/daily").read_bytes() == original
+        assert completed.read_bytes() == catalog.read_bytes()
+        assert reads == [catalog, shard]
+        if case == "interrupted_sync":
+            assert partial.read_bytes() == shard.read_bytes()
+        else:
+            assert partial.read_bytes() == shard.read_bytes()[:3]
+        if case == "interrupted_corrupt":
+            partial.write_bytes(b"bad")
+        inodes = [p.stat().st_ino for p in (completed, partial)]
+        arguments.extend(
+            ["--resume", "--max-copy-bytes", str(shard.stat().st_size - 3)]
+        )
+        reads.clear()
+        resumed = staging.main(arguments)
+        assert [p.stat().st_ino for p in (completed, partial)] == inodes
+        assert reads == ([] if case == "interrupted_sync" else [shard])
+        if case == "interrupted_corrupt":
+            assert resumed == 2 and not capsys.readouterr().out
+            assert not (dest / "refs").exists()
+            return
+        assert resumed == 0
+        assert json.loads(capsys.readouterr().out)["verified_object_count"] == 2
+        assert (dest / "refs/daily").read_bytes() == original
+        assert partial.read_bytes() == shard.read_bytes()
+        assert not list(dest.glob(".antfly-stage-*"))
+        return
+    if case.startswith("resume_"):
 
         def stop(*args):
             raise KeyboardInterrupt
 
         with monkeypatch.context() as patch:
-            if case == "resume_published":
-                sync = workspace.sync_directory
-
-                def stop_after_rename(path):
-                    if (dest / "refs").exists():
-                        raise OSError("sync interrupted")
-                    sync(path)
-
-                patch.setattr(workspace, "sync_directory", stop_after_rename)
+            if case.startswith("resume_published"):
+                if case == "resume_published_approved":
+                    assert staging.main([*arguments, "--dry-run"]) == 0
+                    plan = capsys.readouterr().out.encode()
+                    approval = hashlib.sha256(plan).hexdigest()
+                    arguments.extend(["--expect-plan-sha256", approval])
+                interrupt_staging_after_rename(patch, dest)
                 assert staging.main(arguments) == 2
                 assert (dest / "refs/daily").read_bytes() == original
                 capsys.readouterr()
@@ -6017,7 +6689,22 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         blob = next((dest / "blobs/sha256").iterdir())
         inode = blob.stat().st_ino
         data = blob.read_bytes()
-        if case == "resume_partial":
+        if case.startswith("resume_published"):
+            # The donor payloads can disappear after the atomic refs rename.
+            # Do not recopy, cancel, change an approval or trust local bytes.
+            rechecking = True
+            (root / "blobs").rename(tmp_path / "offline")
+            assert staging.main([*arguments[:-1], "--cancel"]) == 2
+            if case == "resume_published_approved":
+                assert staging.main([*arguments, "--max-expanded-bytes", "1024"]) == 2
+            assert not checked and not capsys.readouterr().out
+            blob.write_bytes(b"x" * len(data))
+            assert staging.main(arguments) == 2
+            assert not capsys.readouterr().out and list(dest.glob(".antfly-stage-*"))
+            assert "verify" in checked
+            checked.clear()
+            blob.write_bytes(data)
+        elif case == "resume_partial":
             blob.write_bytes(data[:2])
             (dest / "refs.pending/daily").write_bytes(original[:8])
         elif case == "resume_corrupt":
@@ -6043,6 +6730,9 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             finally:
                 os.close(fd)
     status = staging.main(arguments)
+    if case.startswith("resume_published"):
+        assert checked == ["verify-manifest", "verify", "verify"]
+        case = "resume_published"
     if case in ("resume_partial", "resume_published", "resume_busy"):
         assert blob.stat().st_ino == inode
         assert blob.read_bytes() == data
@@ -6085,6 +6775,223 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             assert not dest.exists()
 
 
+def test_native_staging_preserves_published_copy_on_lost_refs(tmp_path, monkeypatch):
+    from recovery import staging
+
+    root = tmp_path / "stage"
+    stage = staging.NativeStage(root, "selection", False, None)
+    sync = staging.sync_directory
+
+    def lose_refs(path):
+        sync(path)
+        if path == root and (root / "refs").exists():
+            (root / "refs").rename(tmp_path / "detached")
+
+    monkeypatch.setattr(staging, "sync_directory", lose_refs)
+    with pytest.raises(ValueError, match="directory changed"), stage.locked():
+        stage.metadata(stage.refs / "daily", b"approved")
+        stage.metadata("blobs/sha256/object", b"archive")
+        stage.publish(lambda: True)
+    # A lost selection after rename must never trigger fresh-copy cleanup.
+    assert stage.marker.is_dir()
+    assert (root / "blobs/sha256/object").read_bytes() == b"archive"
+    assert (tmp_path / "detached/daily").read_bytes() == b"approved"
+
+
+def test_native_staging_cancellation_lost_reply(tmp_path):
+    import sys
+
+    from recovery.staging import NativeStage
+
+    root = tmp_path / "stage"
+    stage = NativeStage(root, "selection", False, None)
+    with stage.locked():
+        stage.metadata(Path("refs.pending/backup"), b"private")
+        stage.sync()
+        with pytest.raises(BlockingIOError):
+            NativeStage(root, "selection", True, None).cancel(lambda: True)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import sys
+from pathlib import Path
+from recovery.staging import NativeStage
+
+make = os.mkdir
+def crash(name, *args, **kwargs):
+    make(name, *args, **kwargs)
+    if name == "cancelled":
+        os._exit(74)
+
+os.mkdir = crash
+NativeStage(Path(sys.argv[1]), "selection", True, None).cancel(lambda: True)
+""",
+            str(root),
+        ],
+        cwd=Path(__file__).resolve().parent,
+        check=False,
+        timeout=15,
+    )
+    assert result.returncode == 74
+    for _ in range(2):
+        with (
+            pytest.raises(ValueError, match="cancelled"),
+            NativeStage(root, "selection", True, None).locked(),
+        ):
+            pytest.fail("cancelled staging resumed")
+        NativeStage(root, "selection", True, None).cancel(lambda: True)
+        assert (root / "refs.pending/backup").read_bytes() == b"private"
+        assert not (root / "refs").exists()
+
+
+@pytest.mark.parametrize("fault", ["stale", "published", "linked", "extra", "replaced"])
+def test_native_staging_cancellation_checks_private_plan(tmp_path, fault):
+    from recovery.staging import NativeStage
+
+    root = tmp_path / "stage"
+    with NativeStage(root, "selection", False, None).locked():
+        pass
+    retry = NativeStage(root, "selection", True, None)
+    terminal = retry.marker / "cancelled"
+    outside = tmp_path / "other"
+    outside.mkdir(mode=0o700)
+    if fault == "linked":
+        terminal.symlink_to(outside)
+    if fault == "published":
+        # Publication may have committed just before a crash. The private
+        # marker can still exist even though the final name is present.
+        (root / "refs").mkdir(mode=0o700)
+    if fault == "extra":
+        (retry.marker / "unrelated").touch()
+
+    def validate():
+        if fault == "replaced":
+            retry.marker.rename(tmp_path / "prior")
+            retry.marker.mkdir(mode=0o700)
+        return fault != "stale"
+
+    with pytest.raises(ValueError):
+        retry.cancel(validate)
+    assert not list(outside.iterdir())
+    if fault != "linked":
+        assert not terminal.exists()
+
+
+def test_native_staging_resume_requires_durable_workspace(tmp_path, monkeypatch):
+    import errno
+    import sys
+
+    from recovery import staging
+
+    root = tmp_path / "stage"
+    # Simulate a process exit between the two fsyncs during creation.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import sys
+from pathlib import Path
+from recovery import staging
+
+root = Path(sys.argv[1])
+sync = staging.sync_directory
+def crash(path):
+    if path == root.parent:
+        os._exit(75)
+    sync(path)
+
+staging.sync_directory = crash
+with staging.NativeStage(root, "plan", False, None).locked():
+    raise AssertionError("missed crash boundary")
+""",
+            str(root),
+        ],
+        cwd=Path(__file__).resolve().parent,
+        check=False,
+        timeout=15,
+    )
+    assert result.returncode == 75
+    sync = staging.sync_directory
+
+    def unavailable(path):
+        if path == root.parent:
+            raise OSError(errno.EIO, "parent sync failed")
+        sync(path)
+
+    retry = staging.NativeStage(root, "plan", True, None)
+    with monkeypatch.context() as patch:
+        patch.setattr(staging, "sync_directory", unavailable)
+        with pytest.raises(OSError, match="parent sync failed"), retry.locked():
+            pytest.fail("resume allowed writes before the workspace was durable")
+    assert retry.marker.is_dir()
+    assert not (root / "refs").exists()
+
+    resumed = staging.NativeStage(root, "plan", True, None)
+    with resumed.locked():
+        resumed.metadata(resumed.refs / "daily", b"approved")
+        resumed.publish(lambda: True)
+    assert (root / "refs" / "daily").read_bytes() == b"approved"
+    assert not resumed.marker.exists()
+
+
+@pytest.mark.parametrize("metadata", [False, True])
+@pytest.mark.parametrize("short", [False, True])
+def test_native_staging_resumes_partial_first_write(
+    tmp_path, monkeypatch, metadata, short
+):
+    import errno
+    from contextlib import contextmanager
+
+    from recovery import staging
+    from recovery.authority import pin_file
+
+    source = tmp_path / "source"
+    data = b"partial transfer"
+    source.write_bytes(data)
+    pins = pin_file(source)
+    root = tmp_path / "stage"
+    first = staging.NativeStage(root, "plan", False, None)
+    output = first.output
+
+    @contextmanager
+    def interrupted(relative, size):
+        with output(relative, size) as stream:
+            write = stream.write
+
+            def partial(chunk):
+                write(chunk[:3])
+                stream.flush()
+                if short:
+                    return 3
+                raise OSError(errno.ENOSPC, "partial write")
+
+            stream.write = partial
+            yield stream
+
+    monkeypatch.setattr(first, "output", interrupted)
+    with pytest.raises(OSError, match="partial write"), first.locked():
+        if metadata:
+            first.metadata("archive", data)
+        else:
+            first.blob("archive", pins, len(data))
+    assert first.marker.is_dir()
+    assert (root / "archive").read_bytes() == data[:3]
+    resumed = staging.NativeStage(root, "plan", True, len(data) - 3)
+    with resumed.locked():
+        if metadata:
+            resumed.metadata("archive", data)
+            assert resumed.copied == 0
+        else:
+            assert resumed.blob("archive", pins, len(data))
+            assert resumed.copied == len(data) - 3
+    assert (root / "archive").read_bytes() == data
+
+
 def test_native_staging_reuses_bounded_buffer_across_resume(tmp_path, monkeypatch):
     from recovery import staging
     from recovery.authority import pin_file
@@ -6115,6 +7022,69 @@ def test_native_staging_reuses_bounded_buffer_across_resume(tmp_path, monkeypatc
     with retry.locked(), pytest.raises(ValueError, match="metadata differs"):
         retry.metadata("manifest", data[:-1] + b"x")
     assert not (root / "refs").exists()
+
+
+def test_native_staging_resumes_large_unbudgeted_transfer(tmp_path, monkeypatch):
+    import errno
+    from contextlib import contextmanager
+
+    from recovery import staging
+    from recovery.authority import pin_file
+
+    # Exercise the real transfer size and an unaligned interruption. Avoid
+    # materializing the source or the staged copy in the test process.
+    source = tmp_path / "source"
+    size = 16 * staging.TRANSFER_BYTES + 19
+    stop = 9 * staging.TRANSFER_BYTES + 7
+    with source.open("wb") as stream:
+        stream.seek(stop - 2)
+        stream.write(b"boundary")
+        stream.seek(size - 1)
+        stream.write(b"!")
+    pins = pin_file(source)
+    root = tmp_path / "stage"
+    original = staging.open_pinned
+    starts = []
+
+    @contextmanager
+    def tracked(pins):
+        with original(pins) as (reader, info):
+            read = reader.readinto
+            scratch = None
+
+            def bounded(buffer):
+                nonlocal scratch
+                if scratch is None:
+                    starts.append(reader.tell())
+                    scratch = buffer.obj
+                assert buffer.obj is scratch
+                assert len(scratch) == staging.TRANSFER_BYTES
+                if len(starts) == 1:
+                    remaining = stop - reader.tell()
+                    if not remaining:
+                        raise OSError(errno.ETIMEDOUT, "interrupted download")
+                    buffer = buffer[:remaining]
+                return read(buffer)
+
+            reader.readinto = bounded
+            yield reader, info
+
+    monkeypatch.setattr(staging, "open_pinned", tracked)
+    first = staging.NativeStage(root, "plan", False, None)
+    with pytest.raises(TimeoutError), first.locked():
+        first.blob("archive", pins, size)
+    assert (root / "archive").stat().st_size == stop
+    assert not (root / "refs").exists()
+    resumed = staging.NativeStage(root, "plan", True, None)
+    with resumed.locked():
+        assert resumed.blob("archive", pins, size)
+        assert resumed.copied == size - stop
+    assert starts == [0, stop]
+    with source.open("rb") as before, (root / "archive").open("rb") as after:
+        assert (
+            hashlib.file_digest(before, "sha256").digest()
+            == hashlib.file_digest(after, "sha256").digest()
+        )
 
 
 def test_native_generation_digest_merges_sorted_controls_and_blobs():
@@ -6148,6 +7118,8 @@ def test_native_generation_digest_merges_sorted_controls_and_blobs():
     "case",
     [
         "bounded_set",
+        "bounded_approved",
+        "bounded_revised",
         "bounded_changed",
         "shared",
         "separate_keys",
@@ -6155,6 +7127,7 @@ def test_native_generation_digest_merges_sorted_controls_and_blobs():
         "changed_first_blob",
         "changed_pending_ref",
         "second_signature",
+        "reused_signature",
         "duplicate",
         "same_backup_id",
         "mixed_roots",
@@ -6201,6 +7174,13 @@ def test_stage_native_set_publishes_only_complete_selection(
         policy="next-policy",
         manifest_trust=_native_policy(tmp_path / "next-policy", 2),
     )
+    if case != "reused_signature":
+        second["signature_set"] = "weekly.sigset"
+        detached = tmp_path / second["signature_set"]
+        detached.write_bytes(b"weekly signatures")
+        second["manifest_trust"]["signature_set_sha256"] = hashlib.sha256(
+            detached.read_bytes()
+        ).hexdigest()
     if case == "mixed_roots":
         second["path"] = "other"
     if case == "mixed_repository_ids":
@@ -6254,6 +7234,8 @@ def test_stage_native_set_publishes_only_complete_selection(
                     raise subprocess.CalledProcessError(1, command)
                 if case == "changed_first_ref":
                     (root / "refs/daily").write_bytes(b"changed")
+                if case == "changed_published_ref":
+                    (dest / "refs/daily").write_bytes(b"changed")
                 if case == "changed_first_blob":
                     (dest / "blobs/sha256" / next(iter(reports)).name).write_bytes(
                         b"changed"
@@ -6314,6 +7296,46 @@ def test_stage_native_set_publishes_only_complete_selection(
         )
     if case == "ambiguous_reference":
         args.extend(["--reference-file", str(root / "refs/daily")])
+    if case in {
+        "same_backup_id",
+        "duplicate",
+        "mixed_repository_ids",
+        "unknown",
+        "reused_signature",
+    }:
+        assert staging.main([*args, "--dry-run"]) == 2
+        assert not dest.exists() and not capsys.readouterr().out
+    if case in {"bounded_approved", "bounded_revised"}:
+        # Planning never creates a workspace or opens a payload. Planning
+        # and execution must deduplicate the same cross-generation blobs.
+        from recovery import staging as workspace
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                workspace, "open_pinned", lambda _: pytest.fail("payload read")
+            )
+            assert staging.main([*args, "--dry-run"]) == 0
+        proposed = capsys.readouterr().out
+        plan = json.loads(proposed)
+        assert plan["status"] == "planned"
+        assert plan["blob_count"] == len(reports) == 3
+        assert plan["blob_bytes"] == sum(path.stat().st_size for path in reports)
+        assert [g["backup_id"] for g in plan["generations"]] == ["daily", "weekly"]
+        assert not dest.exists() and not verified and not scans
+        approval = [
+            "--expect-plan-sha256",
+            hashlib.sha256(proposed.encode()).hexdigest(),
+        ]
+        for change in (
+            ["--max-expanded-bytes", "100000"],
+            ["--destination", str(tmp_path / "changed")],
+            ["--expect-plan-sha256", "a" * 64],
+        ):
+            assert staging.main([*args, *approval, *change]) == 2
+            assert not capsys.readouterr().out
+            assert not dest.exists() and not (tmp_path / "changed").exists()
+        unpinned = args.copy()
+        args.extend(approval)
     if case.startswith("bounded_"):
         budget = sum(path.stat().st_size for path in reports) - 1
         assert staging.main([*args, "--max-copy-bytes", str(budget)]) == 3
@@ -6322,6 +7344,24 @@ def test_stage_native_set_publishes_only_complete_selection(
         assert progress["copied_blob_bytes"] == budget
         assert not verified and not scans
         assert not (dest / "refs").exists()
+        if case in {"bounded_approved", "bounded_revised"}:
+            assert staging.main([*unpinned, "--resume"]) == 2
+            assert not capsys.readouterr().out
+            assert not (dest / "refs").exists()
+        if case == "bounded_revised":
+            # The second ref changes revision without changing its manifest.
+            ref = root / "refs/weekly"
+            ref.write_bytes(
+                ref.read_bytes().replace(b'"generation":1', b'"generation":2')
+            )
+            before = sum(p.stat().st_size for p in (dest / "blobs/sha256").iterdir())
+            assert staging.main([*args, "--resume"]) == 2
+            assert not capsys.readouterr().out
+            assert not verified and not scans and not (dest / "refs").exists()
+            assert before == sum(
+                p.stat().st_size for p in (dest / "blobs/sha256").iterdir()
+            )
+            return
         if case == "bounded_changed":
             (dest / "refs.pending/daily").write_bytes(b"changed")
             assert staging.main([*args, "--resume"]) == 2
@@ -6340,13 +7380,27 @@ def test_stage_native_set_publishes_only_complete_selection(
         monkeypatch.setattr(workspace, "open_pinned", track_open)
         args.extend(["--resume", "--max-copy-bytes", "1"])
         case = "shared"
-    status = staging.main(args)
+    if case == "separate_keys":
+        # A visible refs set is still unconfirmed until a fresh process
+        # rechecks both generations under their own historical keyrings.
+        with monkeypatch.context() as patch:
+            interrupt_staging_after_rename(patch, dest)
+            assert staging.main(args) == 2
+            assert not capsys.readouterr().out
+        assert verified == ["daily", "weekly"] and len(scans) == len(reports) + 1
+        verified.clear()
+        scans.clear()
+        rechecking = True
+        (root / "blobs").rename(tmp_path / "offline")
+        status = staging.main([*args, "--resume"])
+    else:
+        status = staging.main(args)
     output = capsys.readouterr()
     if "--resume" in args:
         assert source_reads == [new_path]
     if case not in ("shared", "separate_keys"):
         assert status == 2 and not output.out and not dest.exists()
-        if case == "mixed_repository_ids":
+        if case in {"mixed_repository_ids", "reused_signature"}:
             assert not verified and not scans
         if case.startswith("changed_") or case == "second_signature":
             assert verified == ["daily", "weekly"]
@@ -6354,6 +7408,11 @@ def test_stage_native_set_publishes_only_complete_selection(
     assert status == 0, output.err
     report = json.loads(output.out)
     assert report["blob_count"] == len(reports)
+    if "--expect-plan-sha256" in args:
+        for before, after in zip(
+            plan["generations"], report["generations"], strict=True
+        ):
+            assert before.items() <= after.items()
     assert verified == ["daily", "weekly"]
     assert [row["ref"] for row in report["generations"]] == [
         first["ref"],
@@ -6362,20 +7421,39 @@ def test_stage_native_set_publishes_only_complete_selection(
     assert len(scans) == len(reports) + int(case == "separate_keys")
     assert {p.name for p in (dest / "refs").iterdir()} == set(verified)
     for generation, item in enumerate((first, second), 1):
-        assert (
-            dest / "attestations/v1" / str(generation) / item["sha256"]
-        ).read_bytes() == b"signed"
+        installed = dest / "attestations/v1" / str(generation) / item["sha256"]
+        assert installed.read_bytes() == (tmp_path / item["signature_set"]).read_bytes()
 
     if case == "separate_keys":
         # Shared ciphertext must still be authenticated separately under
         # each historical keyring when recovering a lost batch receipt.
-        rechecking = True
-        (root / "blobs").rename(tmp_path / "offline")
         for fault in (None, "second_signature", "changed_first_ref"):
             verified.clear()
             scans.clear()
             case = fault
             status = staging.main([*args, "--verify-published"])
+            rechecked = capsys.readouterr()
+            assert verified == ["daily", "weekly"]
+            if fault is None:
+                assert status == 0 and rechecked.out == output.out
+                assert len(scans) == len(reports) + 1
+            else:
+                assert status == 2 and not rechecked.out
+
+        for signature in {first["signature_set"], second["signature_set"]}:
+            (inventory.parent / signature).unlink()
+        root.rename(tmp_path / "detached")
+        detached = [
+            *args,
+            "--verify-published",
+            "--published-receipt-sha256",
+            hashlib.sha256(output.out.encode()).hexdigest(),
+        ]
+        for fault in (None, "second_signature", "changed_published_ref"):
+            case = fault
+            verified.clear()
+            scans.clear()
+            status = staging.main(detached)
             rechecked = capsys.readouterr()
             assert verified == ["daily", "weekly"]
             if fault is None:
@@ -6888,6 +7966,7 @@ def test_local_checkpoint_mirrors_bind_envelope_and_index_identity(
             )
             item.update(
                 format="directory_index_checkpoint",
+                manifest_sha256=hashlib.sha256(b"manifest").hexdigest(),
                 envelope=str(envelope),
                 envelope_sha256=digest,
                 **identity,
@@ -7186,6 +8265,11 @@ def test_retained_quepaxa_donors_remain_independent_in_fleet(
     assert decision["status"] == fleet.DEPENDENCY, decision
     manifest = decision["dependency_manifest"]
     resources = manifest["scopes"][0]["resources"]
+    for row in resources:
+        assert row["directory_policy"] == {
+            "index_format": "primary",
+            "required_wal_cipher": "aes256-gcm",
+        }
     for key in keys:
         refs = [
             resources[use["resource_index"]]["resource"]["ref"]
@@ -7256,3 +8340,228 @@ def test_native_stage_checks_roster_through_final_validation(
         if not published:
             assert not (root / "refs").exists()
             assert stage.marker.is_dir()
+
+
+@pytest.mark.parametrize("lite", [False, True])
+def test_standalone_inventory_binds_workflow_roles_to_session(lite):
+    root = "/mount/native"
+    owner = "antfly/data-sessions/v1/" + "a1" * 16
+    roles = {
+        "api-restore-jobs": "restore",
+        "api-research-jobs": "research",
+        "incoming-graph-routes": "incoming_graph",
+    }
+    if not lite:
+        roles.update({"api-repair-jobs": "repair", "api-transaction-sessions": None})
+    copies = [
+        dict(
+            ref=name,
+            path=f"{root}/{name}/directory.key",
+            format="directory_key",
+            owner=hashlib.sha256(
+                f"antfly/api-workflow/v1/{role}/{owner}".encode()
+            ).hexdigest()
+            if role
+            else owner,
+            sha256=hashlib.sha256(name.encode()).hexdigest(),
+        )
+        for name, role in roles.items()
+    ]
+    roster = dict(root=root, session_owner=owner, lite=lite)
+    document = dict(version=1, standalone_workflows=[roster], copies=copies)
+    for parse in (retention.inventory, fleet.local_inventory):
+        assert parse(json.dumps(document)) == copies
+        with pytest.raises(ValueError, match="requires key descriptors"):
+            parse(json.dumps(document), key_descriptors=False)
+        for invalid in (
+            dict(standalone_workflows=[]),
+            dict(standalone_workflows=[roster, roster]),
+            dict(standalone_workflows=[dict(roster, lite=1)]),
+            dict(standalone_workflows=[dict(roster, session_owner=owner[:-1] + "2")]),
+            dict(copies=copies[1:]),
+            dict(copies=[*copies, dict(copies[0], ref="duplicate")]),
+            dict(copies=[dict(copies[0], owner=copies[1]["owner"]), *copies[1:]]),
+        ):
+            with pytest.raises(ValueError, match="standalone workflow"):
+                parse(json.dumps(document | invalid))
+
+
+@pytest.mark.parametrize("metadata", [False, True])
+def test_standby_auth_seed_retirement(tmp_path, monkeypatch, metadata):
+    fmt = "metadata_seed" if metadata else "auth_seed"
+    validated = "metadata_validated" if metadata else "credentials_validated"
+    seed = tmp_path / ("standalone-metadata.afe" if metadata else "auth-seed.afe")
+    seed.write_bytes(b"encrypted")
+    ring = tmp_path / "keyring"
+    ring.write_bytes(b"keyring")
+    item = dict(
+        ref="ha",
+        format=fmt,
+        path=seed.name,
+        generation="ha-1",
+        sha256=hashlib.sha256(seed.read_bytes()).hexdigest(),
+    )
+
+    def inventory(row):
+        return retention.inventory(json.dumps({"version": 1, "copies": [row]}))
+
+    assert inventory(item) == [item]
+    for invalid in (None, "", "x\x00y"):
+        with pytest.raises(ValueError):
+            inventory(dict(item, generation=invalid))
+    args = SimpleNamespace(
+        inventory=tmp_path / "inventory",
+        timeout=5,
+        antfly="antfly",
+        auth_seed_keyring=tmp_path / "auth" if metadata else ring,
+        retiring_keys={"seed-key"},
+        max_input_bytes=9,
+    )
+    if metadata:
+        monkeypatch.delenv("ANTFLY_STANDALONE_METADATA_KEYRING", raising=False)
+        assert (
+            retention.verify(item, args, {})["reason"]
+            == "missing_recovery_configuration"
+        )
+        monkeypatch.setenv("ANTFLY_STANDALONE_METADATA_KEYRING", str(ring))
+    dependency = dict(
+        version=1,
+        revision=1,
+        key_reference="seed-key",
+        key_version=None,
+        cipher="aes256-gcm",
+        role="backup_stream",
+        recovery="restore_and_read",
+        scope="antfly/standby/metadata-seed/v1"
+        if metadata
+        else "antfly/standby/auth-seed/v1",
+        member=hashlib.sha256(b"ha-1").hexdigest(),
+    )
+    proof = dict(
+        format=fmt,
+        generation="ha-1",
+        size_bytes=9,
+        payload_bytes=0 if metadata else 3,
+        extra_secret_field="must-not-survive",
+        stream_id="aa" * 16,
+        sha256=item["sha256"],
+        cipher="aes256-gcm",
+        envelope_cipher="aes256-gcm",
+        wrapping_key_id="seed-key",
+        key_dependency=dependency,
+    )
+
+    proof[validated] = True
+    if metadata:
+        proof["manifest_bytes"] = 8
+
+    def verify(command, timeout):
+        assert command == [
+            "antfly",
+            "storage",
+            "verify-metadata-seed" if metadata else "verify-auth-seed",
+            seed,
+            "ha-1",
+            str(ring) if metadata else ring,
+            "--max-input-bytes",
+            "9",
+        ]
+        return proof
+
+    monkeypatch.setattr(retention, "native_report", verify)
+    sources = {}
+    row = retention.verify(item, args, sources)
+    assert row["status"] == "requires_key", row
+    assert "must-not-survive" not in json.dumps(row)
+    assert str(ring) not in json.dumps(row)
+    if metadata:
+        assert row["manifest_bytes"] == 8 and row["payload_bytes"] == 0
+        for field, bad in (
+            ("manifest_bytes", True),
+            ("manifest_bytes", 9),
+            ("payload_bytes", -1),
+            ("payload_bytes", 1),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setitem(proof, field, bad)
+                assert retention.verify(item, args, {})["status"] == "unverified", field
+        with monkeypatch.context() as patch:
+            patch.delitem(proof, "manifest_bytes")
+            assert retention.verify(item, args, {})["status"] == "unverified"
+    assert {path for path, _ in sources["ha"]} == {seed, ring}
+    args.retiring_keys = {"other"}
+    assert retention.verify(item, args, {})["status"] == "verified_other_key"
+    args.retiring_archive_ciphers = ["aes256-gcm"]
+    assert retention.verify(item, args, {})["status"] == "uses_retiring_archive_cipher"
+    for field, bad in (
+        ("generation", "ha-2"),
+        ("size_bytes", 7),
+        ("payload_bytes", True),
+        (validated, 1),
+        (validated, False),
+        ("sha256", "aa" * 32),
+        ("format", "afe"),
+        ("cipher", "unknown"),
+        ("key_dependency", dict(dependency, member="ab" * 32)),
+        ("key_dependency", dict(dependency, role="file")),
+        (
+            "key_dependency",
+            dict(
+                dependency,
+                scope="antfly/standby/auth-seed/v1"
+                if metadata
+                else "antfly/standby/metadata-seed/v1",
+            ),
+        ),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(proof, field, bad)
+            assert retention.verify(item, args, {})["status"] == "unverified", field
+    with monkeypatch.context() as patch:
+        patch.delitem(proof, validated)
+        assert retention.verify(item, args, {})["status"] == "unverified"
+    del proof["key_dependency"]
+    assert retention.verify(item, args, {})["status"] == "unverified"
+
+
+def test_auth_enrollment_binds_owner_to_mounted_generation(tmp_path):
+    import zlib
+    from recovery.evidence import data_root_id
+
+    root = tmp_path.resolve() / "custom"
+    root.mkdir()
+    incarnation = bytes(range(16))
+    prefix = b"AFROOTI1" + (1).to_bytes(4, "little") + incarnation
+    encoded = prefix + zlib.crc32(prefix).to_bytes(4, "little")
+    identity = root / "root_identity.checkpoint"
+    identity.write_bytes(encoded)
+    owner = "antfly/auth-store/v1/" + data_root_id(encoded).hex()
+    item = dict(
+        format="directory_key",
+        ref="account",
+        path=str(root / "directory.key"),
+        sha256="ac" * 32,
+        owner=owner,
+    )
+    raw = json.dumps(dict(version=1, copies=[item]))
+    pins = {}
+    assert retention.inventory(raw, key_descriptors=True, mount_pins=pins) == [item]
+    assert {identity, root, root.parent} <= pins.keys()
+    snapshot = fleet.SnapshotPaths()
+    snapshot.register(tmp_path, item, {})
+    assert snapshot.payloads[identity] == hashlib.sha256(encoded).hexdigest()
+    for parse in (retention.inventory, fleet.local_inventory):
+        with pytest.raises(ValueError):
+            parse(raw, key_descriptors=False)
+        for bad in (
+            "antfly/auth-store/v1/" + "00" * 16,
+            "antfly/auth-store/v1/" + "AB" * 16,
+            owner + "0",
+        ):
+            with pytest.raises(ValueError):
+                parse(raw.replace(owner, bad), key_descriptors=True)
+    with pytest.raises(ValueError, match="data root checkpoint"):
+        retention.inventory(raw.replace(incarnation.hex(), "ab" * 16), mount_pins={})
+    (root / ".antfly-generation-publication-v2").touch()
+    with pytest.raises(ValueError, match="pending auth directory publication"):
+        retention.inventory(raw, mount_pins={})

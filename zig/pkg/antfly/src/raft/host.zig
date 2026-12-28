@@ -46,10 +46,7 @@ test "raft http listener config uses bounded per-connection serving" {
     try std.testing.expectEqual(default_http_listener_max_connection_threads, cfg.max_connection_threads);
 }
 
-pub const ReplicaStateBackend = enum {
-    file_image,
-    wal,
-};
+pub const ReplicaStateBackend = @import("storage/mod.zig").ReplicaStateBackend;
 
 pub const HostConfig = struct {
     local_node_id: u64,
@@ -249,6 +246,7 @@ pub const HostMetrics = struct {
     inbound_message_drains: usize = 0,
     quarantined_inbound_message_drops: usize = 0,
     returned_inbound_proposal_drops: usize = 0,
+    managed_membership_drops: usize = 0,
     pending_inbound_messages: usize = 0,
     pending_inbound_snapshot_bytes: usize = 0,
     inbound_snapshot_admission_denials: usize = 0,
@@ -1307,6 +1305,20 @@ pub const Host = struct {
                     continue;
                 }
             }
+            if (self.controlled_cohort) |replica| {
+                if (replica.membership_slot != null) {
+                    // The log may have changed while this authenticated
+                    // message waited behind earlier appends.
+                    const group = self.runtime_host.group(item.group_id) orelse continue;
+                    replica.requireMembershipInbound(&group.raw_node.raft, item.message) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => {
+                            self.metrics.managed_membership_drops +|= 1;
+                            continue;
+                        },
+                    };
+                }
+            }
             const disposition = self.runtime_host.stepWithDisposition(item.group_id, item.message) catch |err| switch (err) {
                 error.UnknownGroup => null,
                 else => return err,
@@ -1502,6 +1514,39 @@ pub const Host = struct {
         if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         self.runtime_host.proposeConfChangeV2(group_id, conf_change) catch |err| return mapGroupActivityError(err);
         self.notifyProgress();
+    }
+
+    pub const MembershipProposal = struct { term: u64, index: u64 };
+
+    /// Called on the serialized group owner lane. Only the attached slot can
+    /// derive and admit the next change, and an uncertain append is resolved
+    /// by observing the retained prefix before attempting another proposal.
+    pub fn proposeManagedMembership(
+        self: *Host,
+        replica: *@import("../data/managed_replica.zig").Replica,
+        prepared: *const @import("../metadata/managed_checkpoint_successor.zig").Prepared,
+        verified: []const @import("transport/managed_checkpoint_activation.zig").Verified,
+    ) !?MembershipProposal {
+        if (!self.storage_only or self.controlled_cohort != replica) return error.ManagedPrimaryKeyPolicyUnavailable;
+        const slot = replica.membership_slot orelse return error.PlacementNotReady;
+        try slot.requireMounted(&replica.wal, replica.placement);
+        const group_id = slot.owner.group_id;
+        const group = self.runtime_host.group(group_id) orelse return error.UnknownGroup;
+        const engine = &group.raw_node.raft;
+        var change = try slot.beginProposal(self.alloc, prepared, &replica.wal, engine, verified) orelse return null;
+        defer change.deinit(self.alloc);
+        defer slot.endProposal();
+        const start = engine.log.lastIndex();
+        const index = std.math.add(u64, start, 1) catch return error.InvalidCheckpointActivation;
+        const term = engine.status().hard.current_term;
+        defer self.notifyProgress();
+        self.runtime_host.proposeConfChangeV2(group_id, change) catch |err| {
+            if (engine.log.lastIndex() != start) return error.MetadataMutationOutcomeUnknown;
+            return mapGroupActivityError(err);
+        };
+        if (engine.log.lastIndex() != index or engine.pending_conf_index != index or slot.permit != null)
+            return error.MetadataMutationOutcomeUnknown;
+        return .{ .term = term, .index = index };
     }
 
     pub fn raftStatus(self: *Host, group_id: u64) ?raft_engine.core.Status {
@@ -3571,7 +3616,7 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
                 if (mode == .revoke_commit and reads >= 2) return error.StoreRootEnrollmentChanged;
                 if (mode == .replaced) recipient.root_incarnation += 1;
             }
-            const fresh = t.bootstrap_read and role == .recipient;
+            const fresh = t.bootstrap_read and t.cohort == null and role == .recipient;
             const source_identity = self.voterIdentity(0);
             var target_identity = self.voterIdentity(1);
             target_identity.root_incarnation = recipient.root_incarnation;
@@ -3582,8 +3627,6 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
             }
             const intents = try self.metadata.listPlacementIntents(alloc, metadata_group);
             defer self.metadata.freePlacementIntents(alloc, intents);
-            const source_voters = try peer.catalogVoters(intents, t, source_identity);
-            const destination_voters = try peer.catalogVoters(intents, t, target_identity);
             var voters = [_]u64{ 1, 2, 3 };
             const current_voters: []u64 = if (mode == .expanded_configuration) voters[0..] else voters[0..2];
             var status: raft_engine.core.Status = .{
@@ -3602,7 +3645,15 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
                 .checkpoint = try peer.CheckpointCredentials.fromPins(t, .{ source_identity, target_identity }, if (t.cohort != null) 1 else 0, pins, @splat(19), self.paths[if (role == .source) @as(usize, 0) else 1]),
                 .source = source_identity,
                 .recipient = target_identity,
-                .membership = try peer.localMembership(t, role, .{ source_voters, destination_voters }, status, if (fresh) 0 else if (mode == .old_donor and role == .source) 78 else 79, fresh),
+                // A cohort checkpoint is fetched by a live follower. Only
+                // native bootstrap uses a placement-pinned snapshot locator.
+                .membership = if (t.cohort) |digest| cohort: {
+                    if (!std.mem.eql(u8, &digest, &@as([32]u8, @splat(11)))) return error.ManagedSnapshotPeerRejected;
+                    break :cohort try peer.cohortMembership(t, role, &.{ 1, 2 }, status);
+                } else try peer.localMembership(t, role, .{
+                    try peer.catalogVoters(intents, t, source_identity),
+                    try peer.catalogVoters(intents, t, target_identity),
+                }, status, if (fresh) 0 else if (mode == .old_donor and role == .source) 78 else 79, fresh),
                 .root = if (role == .source) self.roots[0] else recipient,
                 .keyring = .{ .scope = @splat(19), .keyring_path = try alloc.dupe(u8, if (mode == .wrong_key and role == .recipient) self.wrong_keys else self.keys) },
                 .io = std.testing.io,
@@ -3904,12 +3955,24 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     try downloader.fetchSnapshot(fetch, target);
     try std.testing.expectEqual(@as(u32, 2), authority.installs.load(.acquire));
     try std.testing.expectEqual(@as(u32, 2), authority.opens.load(.acquire));
+    // The durable store enforces the frame family at the first write.
+    // Test that boundary before exercising the independent HTTP grants.
+    const artifact_store = donor.server.snapshot_store.?;
+    const mislabelled = try peer.checkpointManifest(a, fetch.group_id, fetch.from, meta, ciphertext.len, snapshot_transfer.digest(ciphertext));
+    try std.testing.expectEqual(try peer.artifactGeneration(&id), mislabelled.id);
+    const wrong_id = peer.cohortArtifactId(mislabelled.id);
+    try artifact_store.vtable.begin_chunked_snapshot.?(artifact_store.ptr, mislabelled.manifest, &wrong_id, .signed_cohort);
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, artifact_store.vtable.put_snapshot_chunk.?(artifact_store.ptr, &wrong_id, mislabelled.id, 0, ciphertext));
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, artifact_store.vtable.commit_chunked_snapshot.?(artifact_store.ptr, a, &wrong_id, mislabelled.id, false));
+    const cohort_body = try std.mem.concat(a, u8, &.{ @import("../data/storage/managed_apply_snapshot.zig").transfer_magic, ciphertext });
+    defer a.free(cohort_body);
+    const framed = try peer.checkpointManifest(a, fetch.group_id, fetch.from, meta, cohort_body.len, snapshot_transfer.digest(cohort_body));
     const cohort_offer: @import("transport/managed_cohort.zig").CheckpointOffer = .{
         .leader_term = fetch.term,
         .term = meta.term,
         .index = meta.index,
-        .bytes = ciphertext.len,
-        .generation = try peer.artifactGeneration(&id),
+        .bytes = cohort_body.len,
+        .generation = framed.id,
         .manifest_sha256 = @splat(1),
     };
     const cohort_fetcher = recipient.transport_stack.snapshot_transport;
@@ -3922,21 +3985,20 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     var wrong_route = fetch;
     wrong_route.locator = .{ .snapshot_id = &cohort_id, .uri = cohort_uri, .format = .chunked_manifest_v2 };
     try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, downloader.fetchSnapshot(wrong_route, target));
-    const artifact_store = donor.server.snapshot_store.?;
-    const mislabelled = try peer.checkpointManifest(a, fetch.group_id, fetch.from, meta, ciphertext.len, snapshot_transfer.digest(ciphertext));
-    try std.testing.expectEqual(cohort_offer.generation, mislabelled.id);
-    try artifact_store.vtable.begin_chunked_snapshot.?(artifact_store.ptr, mislabelled.manifest, &cohort_id);
-    try artifact_store.vtable.put_snapshot_chunk.?(artifact_store.ptr, &cohort_id, mislabelled.id, 0, ciphertext);
-    var misplaced = try artifact_store.vtable.commit_chunked_snapshot.?(artifact_store.ptr, a, &cohort_id, mislabelled.id, false);
-    defer if (misplaced) |*value| value.deinit(a);
+    try artifact_store.vtable.begin_chunked_snapshot.?(artifact_store.ptr, framed.manifest, &cohort_id, .signed_cohort);
+    try artifact_store.vtable.put_snapshot_chunk.?(artifact_store.ptr, &cohort_id, framed.id, 0, cohort_body);
+    try std.testing.expect((try artifact_store.vtable.commit_chunked_snapshot.?(artifact_store.ptr, a, &cohort_id, framed.id, false)) == null);
     const probe = try transport.routes.Routes.join(a, base, peer.path);
     defer a.free(probe);
     var cancellation: transport.http_common.RequestCancellation = .{};
+    // An ordinary grant is valid only for the native generation pinned
+    // in the recipient's placement. Even with a substituted cohort, it
+    // cannot authorize a read from the cohort route.
     const ordinary_grant = try recipient_auth.negotiateRead(a, recipient.request_executor, probe, .{
         .group = fetch.group_id,
         .from = fetch.from,
         .to = 2,
-        .generation = cohort_offer.generation,
+        .generation = try peer.artifactGeneration(&id),
         .bootstrap_read = true,
         .bootstrap_term = fetch.term,
     }, 1000, &cancellation);
@@ -3954,7 +4016,9 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     var mismatched_offer = cohort_offer;
     mismatched_offer.bytes += 1;
     try std.testing.expectError(error.SnapshotTransferIdentityMismatch, cohort_fetcher.fetchCohortCheckpoint(base, fetch.group_id, fetch.from, commitment, meta.conf_state.voters, mismatched_offer, target, null));
-    try std.testing.expectError(error.ManagedSnapshotPeerRejected, cohort_fetcher.fetchCohortCheckpoint(base, fetch.group_id, fetch.from, commitment, meta.conf_state.voters, cohort_offer, target, null));
+    var stale_leader = cohort_offer;
+    stale_leader.leader_term += 1;
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, cohort_fetcher.fetchCohortCheckpoint(base, fetch.group_id, fetch.from, commitment, meta.conf_state.voters, stale_leader, target, null));
     try std.testing.expectEqual(@as(u32, 2), authority.installs.load(.acquire));
     try std.testing.expectEqual(@as(u32, 2), authority.opens.load(.acquire));
     try authority.place(0, &.{ 1, 2, 3 }, null);

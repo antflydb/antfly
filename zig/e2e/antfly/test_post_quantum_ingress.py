@@ -34,10 +34,12 @@ from helpers import wait_until
 from recovery_files import assert_voter_no_cleartext, embedded_markers
 from process_lifecycle import metadata_quorum_leader_id
 from test_backup_restore import (
+    PgwireBackupCluster,
     ThreeByThreeBackupCluster,
     _assert_group_local_rows,
     _assert_table_protection,
     _batch_cluster_docs_when_writable,
+    _check_reopened_catalog_account,
     _create_cluster_table_when_admitted,
     _lookup_doc_from_url,
     _seed_cluster_docs_when_writable,
@@ -253,6 +255,7 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
     if not Path(binary).is_file():
         pytest.skip("Set ANTFLY_BIN to a built Antfly server")
     server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    client_binary = os.environ.get("ANTFLY_TLS_CLIENT_BIN", binary)
     success = False
     try:
         with harness.LoopbackPortReservations("127.0.0.1") as ports:
@@ -324,7 +327,7 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
                         "ANTFLY_AGENT_MODE": "1",
                     }
                     cli_env.pop("ANTFLY_TOKEN", None)
-                    command = [binary, "sql", "--statement", "SELECT 4242"]
+                    command = [client_binary, "sql", "--statement", "SELECT 4242"]
                     native = subprocess.run(
                         command, env=cli_env, capture_output=True, text=True, timeout=40
                     )
@@ -908,9 +911,12 @@ def peer_disk(monkeypatch):
         yield None, None
         return
     from encrypted_volumes import encrypted_disk
+    from test_encrypted_volume_recovery import keyring
 
     with encrypted_disk("peer-recovery") as (mount, offline):
         monkeypatch.setenv("TMPDIR", str(mount))
+        auth = keyring(mount.resolve() / "peer-auth.json", "test")
+        monkeypatch.setenv("ANTFLY_AUTH_DIRECTORY_KEYRING", str(auth))
         for backend in ("RAFT", "QUEPAXA"):
             for role in ("PRIMARY", "WAL", "METADATA", "DATA", "DATA_SNAPSHOT"):
                 monkeypatch.delenv(f"ANTFLY_{backend}_{role}_KEYRING", raising=False)
@@ -1014,16 +1020,20 @@ def _remount_peer_cluster(
     assert len(observed) == 3 * (2 + 4 * shards)
     for node in cluster.data_node_ids:
         assert_voter_no_cleartext(cluster.root, node, markers)
-    # QuePaxa shares the WAL ring with the catalog. The rotation helper
-    # rewraps those six additional directories and restarts that quorum.
+    # Rotation restarts the catalog quorum with its successor keys on
+    # both backends. Only the data processes are still stopped here.
+    # A fresh account on any voter must not be able to pass the reopen test.
+    cluster.process_env.pop("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
     _, _, rotated = _rotate_stopped_replica_stores(
-        cluster, inventory, observed, shards=shards
+        cluster, inventory, observed, shards=shards, peer_accounts=True
     )
-    if cluster.backend == "raft":
-        cluster.restart_crashed_nodes(metadata=True, indices=range(3))
+    assert all(proc.poll() is None for proc in cluster.metadata_procs)
+    assert all(proc.poll() is not None for proc in cluster.data_procs)
     offset = data_log.stat().st_size
     cluster.restart_crashed_nodes(metadata=False, indices=range(3))
     assert check_voters(expected) == before
+    for endpoint in (*cluster.metadata_admin_urls, *cluster.data_urls):
+        _check_reopened_catalog_account(endpoint)
     # Reopening read-only state does not establish that the new quorum can
     # still replicate after losing all cached connections and keys.
     fresh = {key: {"value": secrets.token_hex(32)} for key in final}
@@ -1213,6 +1223,8 @@ def test_data_raft_requires_post_quantum_tls(
         cluster = TlsCluster(
             binary,
             root_parent=mount,
+            auth_enabled=bool(mount),
+            shared_bootstrap_admin=bool(mount),
             protect_primary=bool(mount),
             protect_raft_transfer=bool(mount),
             protect_raft_wal=bool(mount),
@@ -1473,6 +1485,11 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
                 for at, flag in enumerate(command):
                     if flag == "--metadata-api":
                         node = self.metadata_admin_urls.index(command[at + 1])
+                        # Give each cold gateway its own first choice. Keep the
+                        # complete control roster for failover while each
+                        # listener is replaced in turn.
+                        if rolling:
+                            node = (node + index) % len(self.control_urls)
                         command[at + 1] = self.control_urls[node]
                 return [
                     *command,
@@ -1561,6 +1578,8 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
             backend="quepaxa",
             protect_primary=True,
             root_parent=mount,
+            auth_enabled=bool(mount),
+            shared_bootstrap_admin=bool(mount),
             protect_quepaxa_replica=bool(mount),
         )
         success = False
@@ -1587,6 +1606,7 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
                 catalog_read,
                 '"GET /metadata/v1/catalog/routing-snapshot ',
                 '"POST /internal/v2/catalog/table-routing-snapshot ',
+                '"POST /internal/v2/catalog/linearizable-table-routing-snapshot ',
             )
             peer_rpc = '"POST /quepaxa/v1/peer '
             if rolling:
@@ -1780,6 +1800,19 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
                     batch = {phase: {"phase": phase}}
                     _seed_cluster_docs_when_writable(cluster, api, table, batch)
                     witnessed.update(batch)
+                    if role == "control":
+                        # The write can succeed through a different gateway.
+                        # Require the restarted process to route and serve the
+                        # new row, then check the actual rotated TLS listener.
+                        assert wait_until(
+                            lambda phase=phase, index=index, row=batch[phase]: (
+                                _lookup_doc_from_url(
+                                    api, cluster.data_api_urls[index], table, phase
+                                )
+                                == row
+                            ),
+                            timeout_s=30,
+                        ), cluster.debug_logs()
                     require_peer_traffic(
                         log,
                         routing_reads if role == "control" else peer_rpc,
@@ -1933,7 +1966,7 @@ def _require_relay_sessions(log, start, *, accepted):
         channels = {}
         for line in rows:
             fields = line.split()
-            if len(fields) != 11 or fields[0] != "relay":
+            if len(fields) != 13 or fields[0] != "relay":
                 continue
             (
                 _,
@@ -1947,6 +1980,8 @@ def _require_relay_sessions(log, start, *, accepted):
                 termination,
                 cipher,
                 upstream_cipher,
+                alpn,
+                upstream_alpn,
             ) = fields
             if (
                 channel not in ("api", "pgwire")
@@ -1958,6 +1993,8 @@ def _require_relay_sessions(log, start, *, accepted):
                 group.upper() == "SECP384R1MLKEM1024"
                 and cipher == "TLS_AES_256_GCM_SHA384"
             ), line
+            expected_alpn = "postgresql" if channel == "pgwire" else "http/1.1"
+            assert alpn == expected_alpn, line
             if accepted:
                 if int(sent) == 0:
                     continue
@@ -1965,6 +2002,7 @@ def _require_relay_sessions(log, start, *, accepted):
                     upstream_tls == tls
                     and upstream_group.upper() == group.upper()
                     and upstream_cipher == cipher
+                    and upstream_alpn == expected_alpn
                 ), line
             else:
                 # A client disconnect or an empty application response is
@@ -1978,18 +2016,27 @@ def _require_relay_sessions(log, start, *, accepted):
     return sessions
 
 
-def _check_relay_minimums(openssl, ca, api, pg):
-    for port, protocol in ((api, "http/1.1"), (pg, "postgresql")):
-        for group, signature in (
-            ("X25519", None),
-            ("X25519MLKEM768", None),
-            ("SecP384r1MLKEM1024", "rsa_pss_rsae_sha256"),
+def _check_relay_minimums(openssl, ca, api, pg, scenario, record):
+    for channel, port, protocol in (
+        ("api", api, "http/1.1"),
+        ("pgwire", pg, "postgresql"),
+    ):
+        for control, group, signature in (
+            ("classical-group", "X25519", None),
+            ("weaker-group", "X25519MLKEM768", None),
+            ("classical-signature", "SecP384r1MLKEM1024", "rsa_pss_rsae_sha256"),
         ):
             rejected = _tls_handshake(
                 openssl, ca, port, protocol, group, sigalgs=signature
             )
             assert rejected.returncode != 0
             assert "handshake failure" in rejected.stderr, rejected.stderr
+            # These probes fail at the edge before any upstream exists.
+            if record is not None:
+                record(
+                    f"relay_frontend.{scenario}.{channel}.{control}",
+                    "handshake failure",
+                )
 
 
 def _check_relay_clients(binary, psql, client, pg_env, ca, accepted, log):
@@ -2052,6 +2099,21 @@ def _held_pg_session(psql, env):
 
 @pytest.mark.e2e_resource("antfly_process")
 def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_property):
+    _strict_tls_relay(tmp_path, record_property, clustered=False)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_CLUSTER_RELAY") != "1",
+    reason="set ANTFLY_E2E_CLUSTER_RELAY=1 to run the six-process relay drill",
+)
+def test_clustered_strict_tls_relay_verifies_both_http_and_pgwire_hops(
+    tmp_path, record_property
+):
+    _strict_tls_relay(tmp_path, record_property, clustered=True)
+
+
+def _strict_tls_relay(tmp_path, record_property, *, clustered):
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
     psql = os.environ.get("ANTFLY_PSQL") or shutil.which("psql")
@@ -2091,9 +2153,27 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
         "openssl_conf = init\n[init]\nssl_conf = conf\n[conf]\nsystem_default = tls\n"
         f"[tls]\nGroups = {group}\nSignatureAlgorithms = mldsa87\n"
     )
-    server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    if clustered:
+        server = PgwireBackupCluster(
+            binary,
+            {"bind_host": "127.0.0.1"},
+            backend="raft",
+            root_parent=tmp_path,
+            shared_bootstrap_admin=True,
+            protect_primary=True,
+            protect_raft_transfer=True,
+            protect_raft_wal=True,
+        )
+    else:
+        server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    client_binary = os.environ.get("ANTFLY_TLS_CLIENT_BIN", binary)
     success = False
     try:
+        # The sidecar forwards both protocols to one loopback process.
+        # Only the two TLS legs in the relay log are measured.
+        api_port = server.data_ports[0] if clustered else server.port
+        pg_port = server.pgwire_ports[0] if clustered else server.pgwire_port
+        record_frontend = record_property if clustered else None
         # Keep the client-facing chain fixed. Exercise both leaves during
         # overlap, then change only upstream trust for the retired-leaf probe.
         for case, upstream_pem, trust, accepted in (
@@ -2122,8 +2202,8 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
                 "ANTFLY_PQ_API_BIND": f"127.0.0.1:{api_up}",
                 "ANTFLY_PQ_PGWIRE_BIND": f"127.0.0.1:{pg_up}",
                 "ANTFLY_PQ_CERT_PEM": str(upstream_pem),
-                "ANTFLY_PQ_API_BACKEND_PORT": str(server.port),
-                "ANTFLY_PQ_PGWIRE_BACKEND_PORT": str(server.pgwire_port),
+                "ANTFLY_PQ_API_BACKEND_PORT": str(api_port),
+                "ANTFLY_PQ_PGWIRE_BACKEND_PORT": str(pg_port),
                 "ANTFLY_PQ_TLS_GROUP": "X25519MLKEM768"
                 if case == "weaker-group"
                 else group,
@@ -2212,7 +2292,13 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
 
                 def check(scenario, trust_bundle, session_log, allow=True):
                     start = _check_relay_clients(
-                        binary, psql, client, pg_env, trust_bundle, allow, session_log
+                        client_binary,
+                        psql,
+                        client,
+                        pg_env,
+                        trust_bundle,
+                        allow,
+                        session_log,
                     )
                     sessions = _require_relay_sessions(
                         session_log, start, accepted=allow
@@ -2246,7 +2332,9 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
                             assert rejected.returncode and not rejected.stdout
 
                 if case == "valid":
-                    _check_relay_minimums(openssl, edge_ca, api, pg)
+                    _check_relay_minimums(
+                        openssl, edge_ca, api, pg, "valid", record_frontend
+                    )
                     rotation = tmp_path / "edge-rotation"
                     rotation.mkdir()
                     next_ca, _, next_pem = _tls_certificate(
@@ -2261,7 +2349,7 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
                     )
                     check("edge-overlap-old", both, log)
                     _check_relay_clients(
-                        binary, psql, client, pg_env, next_ca, False, log
+                        client_binary, psql, client, pg_env, next_ca, False, log
                     )
                     with ExitStack() as active:
                         with _held_pg_session(psql, pg_env) as query:
@@ -2313,13 +2401,32 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
                             check("edge-overlap-new", both, new_log)
                             check("edge-successor-only", next_ca, new_log)
                             _check_relay_clients(
-                                binary, psql, client, pg_env, edge_ca, False, new_log
+                                client_binary,
+                                psql,
+                                client,
+                                pg_env,
+                                edge_ca,
+                                False,
+                                new_log,
                             )
-                            _check_relay_minimums(openssl, next_ca, api, pg)
+                            _check_relay_minimums(
+                                openssl,
+                                next_ca,
+                                api,
+                                pg,
+                                "edge-successor-only",
+                                record_frontend,
+                            )
                             assert relay.poll() is None
                             query()
                         assert relay.wait(timeout=10) == 0
                         check("edge-drained", next_ca, new_log)
+        if clustered:
+            assert len(server.metadata_procs) == len(server.data_procs) == 3
+            assert wait_until(server.all_data_nodes_registered, timeout_s=10), (
+                server.debug_logs()
+            )
+            record_property("relay_cluster", "raft-3x3")
         success = True
     finally:
         server.stop(test_failed=not success)

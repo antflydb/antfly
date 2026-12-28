@@ -596,6 +596,7 @@ pub const PreparedAdoption = struct {
     candidate: ReceiverCandidate,
     adopted: AdoptedProof,
     references: provenance.PreparedDocumentReferences,
+    coverage: []const publication.Coverage = &.{},
     positions: []?publication.Position,
 
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {

@@ -123,6 +123,12 @@ pub const Permission = struct {
         };
     }
 
+    // Request-scoped exclusions cannot be represented by a positive
+    // Casbin grant tuple or a durable API key.
+    pub fn requireGrant(self: Permission) !void {
+        if (self.deny_mutation) return error.InvalidPermissionType;
+    }
+
     pub fn deinit(self: *Permission, alloc: Allocator) void {
         alloc.free(self.resource);
         self.* = undefined;
@@ -266,6 +272,8 @@ pub const CreatedApiKey = struct {
 };
 
 pub const ApiKeyRecord = struct {
+    // Absent only on credentials written before account binding.
+    owner_instance: ?[16]u8 = null,
     key: ApiKey,
     secret_hash: []u8,
     secret_salt: []u8,
@@ -277,6 +285,7 @@ pub const ApiKeyRecord = struct {
         errdefer alloc.free(secret_hash);
         return .{
             .key = key,
+            .owner_instance = self.owner_instance,
             .secret_hash = secret_hash,
             .secret_salt = try alloc.dupe(u8, self.secret_salt),
         };
@@ -316,6 +325,10 @@ pub const ValidatedApiKey = struct {
     }
 };
 
+// Outside the password hash grammar. Never admit this row as a credential.
+// The matching userinstance row fences retries against username reuse.
+pub const deletion_marker = "!antfly-user-delete-v1!";
+
 pub const UserStore = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -326,7 +339,8 @@ pub const UserStore = struct {
         delete_user: *const fn (ptr: *anyopaque, username: []const u8) anyerror!bool,
         load_api_keys: *const fn (ptr: *anyopaque, alloc: Allocator) anyerror![]ApiKeyRecord,
         save_api_key: *const fn (ptr: *anyopaque, alloc: Allocator, record: *const ApiKeyRecord) anyerror!void,
-        delete_api_key: *const fn (ptr: *anyopaque, key_id: []const u8) anyerror!bool,
+        // Commit all withdrawals together. Missing IDs are safe on retry.
+        withdraw_credentials: *const fn (ptr: *anyopaque, username: []const u8, ids: []const []const u8, deleting: ?[16]u8) anyerror!void,
         export_portable_seed: ?*const fn (ptr: *anyopaque, alloc: Allocator, generation: []const u8) anyerror![]u8 = null,
     };
 
@@ -350,8 +364,8 @@ pub const UserStore = struct {
         return try self.vtable.save_api_key(self.ptr, alloc, record);
     }
 
-    pub fn deleteApiKey(self: UserStore, key_id: []const u8) !bool {
-        return try self.vtable.delete_api_key(self.ptr, key_id);
+    pub fn revokeApiKeys(self: UserStore, username: []const u8, ids: []const []const u8) !void {
+        if (ids.len > 0) try self.vtable.withdraw_credentials(self.ptr, username, ids, null);
     }
 
     pub fn exportPortableSeed(self: UserStore, alloc: Allocator, generation: []const u8) ![]u8 {
@@ -398,7 +412,7 @@ pub const MemoryStore = struct {
         .delete_user = deleteUser,
         .load_api_keys = loadApiKeys,
         .save_api_key = saveApiKey,
-        .delete_api_key = deleteApiKey,
+        .withdraw_credentials = withdrawCredentials,
     };
 
     pub fn init(alloc: Allocator) MemoryStore {
@@ -493,6 +507,27 @@ pub const MemoryStore = struct {
         self.api_keys.appendAssumeCapacity(try record.clone(self.alloc));
     }
 
+    fn withdrawCredentials(ptr: *anyopaque, username: []const u8, ids: []const []const u8, deleting: ?[16]u8) !void {
+        const self: *MemoryStore = @ptrCast(@alignCast(ptr));
+        for (self.api_keys.items) |record| {
+            if (std.mem.eql(u8, record.key.username, username)) continue;
+            for (ids) |id| {
+                if (std.mem.eql(u8, record.key.key_id, id)) return error.ApiKeyNotFound;
+            }
+        }
+        if (deleting) |expected| {
+            for (self.users.items) |*user| {
+                if (!std.mem.eql(u8, user.username, username)) continue;
+                if (!std.meta.eql(user.instance_id, expected)) return error.InvalidUserIdentity;
+                const marker = try self.alloc.dupe(u8, deletion_marker);
+                self.alloc.free(user.password_hash);
+                user.password_hash = marker;
+                break;
+            }
+        }
+        for (ids) |id| _ = try deleteApiKey(ptr, id);
+    }
+
     pub fn deleteApiKey(ptr: *anyopaque, key_id: []const u8) !bool {
         const self: *MemoryStore = @ptrCast(@alignCast(ptr));
         var i: usize = 0;
@@ -524,6 +559,12 @@ pub const UserManager = struct {
     /// A bool result keeps errors inside their originating runtime archive.
     personal_grant_revoker: ?struct { ptr: *anyopaque, revoke_fn: *const fn (*anyopaque, [16]u8) bool } = null,
     api_keys: std.StringHashMapUnmanaged(ApiKeyRecord) = .{},
+    // An uncertain delete must stay out of every credential lookup while
+    // remaining retryable by the same owner. Retain only the ID and username.
+    pending_user_deletes: std.StringHashMapUnmanaged([16]u8) = .{},
+    pending_key_deletes: std.StringHashMapUnmanaged(PendingKey) = .{},
+    // Set once by the runtime before it starts admitting requests.
+    auth_mutations: union(enum) { local, seeded, replicated_keys: KeyWithdrawalPublisher } = .local,
     mutation_mutex: std.Io.Mutex = .init,
     // Local role-graph revision for statement admission. It is deliberately
     // not a distributed revocation oracle: already admitted statements have
@@ -581,6 +622,11 @@ pub const UserManager = struct {
         self.mutation_mutex.lockUncancelable(io);
         defer self.mutation_mutex.unlock(io);
         _ = self.document_reads.remove(id);
+    }
+
+    fn lockLocalAuthWrite(self: *UserManager, io: std.Io) !void {
+        if (self.auth_mutations != .local) return error.HAAuthMutationNotReplicated;
+        self.mutation_mutex.lockUncancelable(io);
     }
 
     fn finishAuthorizationWrite(self: *UserManager, io: std.Io) void {
@@ -727,6 +773,9 @@ pub const UserManager = struct {
         lease: *const SeedCaptureLease,
     ) ![]u8 {
         if (lease.manager != self) return error.InvalidAuthSeedCaptureLease;
+        try self.enforcer.requireConfirmed("p2", 0, &.{});
+        if (self.pending_key_deletes.count() != 0) return error.ApiKeyRevocationPending;
+        if (self.pending_user_deletes.count() != 0) return error.UserDeletionPending;
         return try self.store.exportPortableSeed(alloc, generation);
     }
 
@@ -750,16 +799,23 @@ pub const UserManager = struct {
             alloc.free(loaded);
         }
 
-        for (loaded) |*user| {
-            // Upgrade old auth stores before admitting requests. Persisting the
-            // ID makes restart and portable seed restoration preserve identity.
-            if (std.mem.allEqual(u8, &user.instance_id, 0)) {
-                user.instance_id = try newUserInstance(io);
-                try store.saveUser(alloc, user);
+        // Stage released identities in memory. Validate the entire ownership
+        // graph before changing any durable user or key, as seed import does.
+        {
+            var instances: std.AutoHashMapUnmanaged([16]u8, void) = .{};
+            defer instances.deinit(alloc);
+            for (loaded) |user| {
+                const instance = if (std.mem.allEqual(u8, &user.instance_id, 0))
+                    try newUserInstance(io)
+                else
+                    user.instance_id;
+                if (manager.user_instances.contains(user.username) or
+                    (try instances.getOrPut(alloc, instance)).found_existing)
+                    return error.InvalidUserIdentity;
+                try manager.putUserInstance(user.username, instance);
+                try putClonedUserField(alloc, &manager.users, user.username, user.password_hash);
+                try putClonedUserField(alloc, &manager.user_metadata, user.username, if (user.metadata_json.len > 0) user.metadata_json else "{}");
             }
-            try manager.putUserInstance(user.username, user.instance_id);
-            try putClonedUserField(alloc, &manager.users, user.username, user.password_hash);
-            try putClonedUserField(alloc, &manager.user_metadata, user.username, if (user.metadata_json.len > 0) user.metadata_json else "{}");
         }
 
         const loaded_api_keys = try store.loadApiKeys(alloc);
@@ -767,18 +823,41 @@ pub const UserManager = struct {
             for (loaded_api_keys) |*record| record.deinit(alloc);
             alloc.free(loaded_api_keys);
         }
+        // Validate the complete set before upgrading a released store. An
+        // orphan must never become usable when its username is registered.
         for (loaded_api_keys) |record| {
+            for (record.key.permissions) |permission| try permission.requireGrant();
+            const instance = manager.user_instances.get(record.key.username) orelse return error.InvalidApiKeyOwner;
+            if (record.owner_instance) |bound| {
+                if (!std.meta.eql(bound, instance)) return error.InvalidApiKeyOwner;
+            }
             const key = try alloc.dupe(u8, record.key.key_id);
             errdefer alloc.free(key);
             var copy = try record.clone(alloc);
             errdefer copy.deinit(alloc);
-            if (try manager.api_keys.fetchPut(alloc, key, copy)) |old| {
-                alloc.free(key);
-                var replaced = old.value;
-                replaced.deinit(alloc);
-            }
+            if (manager.api_keys.contains(key)) return error.InvalidApiKeyRecord;
+            try manager.api_keys.putNoClobber(alloc, key, copy);
+        }
+        // Publish owners first. On interruption the next open reuses every
+        // persisted identity and binds only keys that still lack an owner.
+        for (loaded) |*user| {
+            if (!std.mem.allEqual(u8, &user.instance_id, 0)) continue;
+            user.instance_id = manager.user_instances.get(user.username).?;
+            try store.saveUser(alloc, user);
+        }
+        var keys = manager.api_keys.valueIterator();
+        while (keys.next()) |record| {
+            if (record.owner_instance != null) continue;
+            record.owner_instance = manager.user_instances.get(record.key.username).?;
+            try store.saveApiKey(alloc, record);
         }
         manager.enforcer.enableAutoSave(true);
+        // The policy store can be separate. Finish interrupted cleanup before
+        // exposing any credentials or allowing a replacement account.
+        for (loaded) |user| {
+            if (std.mem.eql(u8, user.password_hash, deletion_marker))
+                try manager.deleteUser(user.username);
+        }
         return manager;
     }
 
@@ -803,12 +882,21 @@ pub const UserManager = struct {
         var instances_it = self.user_instances.keyIterator();
         while (instances_it.next()) |key| self.alloc.free(key.*);
         self.user_instances.deinit(self.alloc);
+        var retiring = self.pending_user_deletes.keyIterator();
+        while (retiring.next()) |key| self.alloc.free(key.*);
+        self.pending_user_deletes.deinit(self.alloc);
         var api_key_it = self.api_keys.iterator();
         while (api_key_it.next()) |entry| {
             self.alloc.free(entry.key_ptr.*);
             entry.value_ptr.deinit(self.alloc);
         }
         self.api_keys.deinit(self.alloc);
+        var pending = self.pending_key_deletes.iterator();
+        while (pending.next()) |entry| {
+            self.alloc.free(entry.key_ptr.*);
+            self.alloc.free(entry.value_ptr.username);
+        }
+        self.pending_key_deletes.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -841,11 +929,13 @@ pub const UserManager = struct {
     ) !User {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockLocalAuthWrite(io);
         const present = self.users.contains(username);
         const count = self.enforcer.policies.items.len;
         defer self.finishSubjectWrite(io, if (present != self.users.contains(username) or count != self.enforcer.policies.items.len) username else null);
-        if (present) return error.UserExists;
+        if (username.len == 0) return error.InvalidPolicyKey;
+        if (present or self.pending_user_deletes.contains(username)) return error.UserExists;
+        for (initial_policies) |permission| try permission.requireGrant();
 
         var stored = blk: {
             const password_hash = try hashPassword(self.alloc, io, password);
@@ -863,6 +953,8 @@ pub const UserManager = struct {
         };
         errdefer stored.deinit(self.alloc);
 
+        var result = try stored.clone(self.alloc);
+        errdefer result.deinit(self.alloc);
         try self.store.saveUser(self.alloc, &stored);
         errdefer {
             if (self.user_instances.fetchRemove(username)) |removed| self.alloc.free(removed.key);
@@ -899,7 +991,6 @@ pub const UserManager = struct {
             _ = try self.enforcer.addPolicies(policy_fields);
         }
 
-        const result = try stored.clone(self.alloc);
         stored.deinit(self.alloc);
         self.role_revision +|= 1;
         return result;
@@ -978,6 +1069,17 @@ pub const UserManager = struct {
                 } else if (std.mem.eql(u8, rule.ptype, "p2") and fields.len >= 3) {
                     try node.filters.append(a, try RowFilterEntry.initOwned(a, fields[1], fields[2]));
                 }
+            }
+            // Include pending first-time restrictions even when no durable
+            // rule was visible in the pre-write graph.
+            for (manager.enforcer.unconfirmed.items) |rule| {
+                if (!std.mem.eql(u8, rule.ptype, "p2") or !roleName(rule.fields[0])) continue;
+                const entry = try graph.subjects.getOrPut(a, rule.fields[0]);
+                if (!entry.found_existing) {
+                    entry.key_ptr.* = try a.dupe(u8, rule.fields[0]);
+                    entry.value_ptr.* = .{};
+                }
+                entry.value_ptr.invalid = true;
             }
             return graph;
         }
@@ -1159,7 +1261,7 @@ pub const UserManager = struct {
     pub fn updatePassword(self: *UserManager, username: []const u8, new_password: []const u8) !void {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockLocalAuthWrite(io);
         defer self.finishAuthorizationWrite(io);
         const existing = self.users.getPtr(username) orelse return error.UserNotFound;
         const metadata_json = self.user_metadata.get(username) orelse "{}";
@@ -1183,42 +1285,56 @@ pub const UserManager = struct {
     }
 
     pub fn deleteUser(self: *UserManager, username: []const u8) !void {
+        if (username.len == 0) return error.InvalidPolicyKey;
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockLocalAuthWrite(io);
         const present = self.users.contains(username);
         const count = self.enforcer.policies.items.len;
         defer self.finishSubjectWrite(io, if (present != self.users.contains(username) or count != self.enforcer.policies.items.len) username else null);
-        const instance_id = self.user_instances.get(username) orelse return error.UserNotFound;
-        if (self.personal_grant_revoker) |revoker| {
-            if (!revoker.revoke_fn(revoker.ptr, instance_id)) return error.PersonalGrantRevocationFailed;
+        try self.enforcer.requireConfirmed("p2", 0, &.{username});
+        const instance_id = self.user_instances.get(username) orelse
+            self.pending_user_deletes.get(username) orelse return error.UserNotFound;
+        if (present) try self.pending_user_deletes.ensureUnusedCapacity(self.alloc, 1);
+        var owned_key_ids = std.ArrayList([]const u8).empty;
+        defer owned_key_ids.deinit(self.alloc);
+        var pending = self.pending_key_deletes.iterator();
+        while (pending.next()) |entry| {
+            if (std.mem.eql(u8, entry.value_ptr.username, username))
+                try owned_key_ids.append(self.alloc, entry.key_ptr.*);
         }
-        const removed = self.users.fetchRemove(username) orelse return error.UserNotFound;
-        if (self.user_instances.fetchRemove(username)) |instance| self.alloc.free(instance.key);
-        defer {
-            self.alloc.free(removed.key);
-            self.alloc.free(removed.value);
-        }
-        if (self.user_metadata.fetchRemove(username)) |metadata| {
-            self.alloc.free(metadata.key);
-            self.alloc.free(metadata.value);
-        }
-        _ = try self.store.deleteUser(username);
-        self.role_revision +|= 1;
-        var owned_key_ids = std.ArrayList([]u8).empty;
-        defer {
-            for (owned_key_ids.items) |key_id| self.alloc.free(key_id);
-            owned_key_ids.deinit(self.alloc);
-        }
+        const already_pending = owned_key_ids.items.len;
         var api_key_it = self.api_keys.iterator();
         while (api_key_it.next()) |entry| {
-            if (!std.mem.eql(u8, entry.value_ptr.key.username, username)) continue;
-            try owned_key_ids.append(self.alloc, try self.alloc.dupe(u8, entry.key_ptr.*));
+            if (std.mem.eql(u8, entry.value_ptr.key.username, username))
+                try owned_key_ids.append(self.alloc, entry.key_ptr.*);
         }
-        for (owned_key_ids.items) |key_id| try self.deleteApiKeyUnlocked(username, key_id);
+        const active = owned_key_ids.items[already_pending..];
+        try self.pending_key_deletes.ensureUnusedCapacity(self.alloc, @intCast(active.len));
+        if (present) {
+            if (self.personal_grant_revoker) |revoker| {
+                if (!revoker.revoke_fn(revoker.ptr, instance_id)) return error.PersonalGrantRevocationFailed;
+            }
+            const instance = self.user_instances.fetchRemove(username).?;
+            self.pending_user_deletes.putAssumeCapacityNoClobber(instance.key, instance_id);
+            const removed = self.users.fetchRemove(username).?;
+            self.alloc.free(removed.key);
+            self.alloc.free(removed.value);
+            if (self.user_metadata.fetchRemove(username)) |metadata| {
+                self.alloc.free(metadata.key);
+                self.alloc.free(metadata.value);
+            }
+        }
+        // Deny all local authentication even if the store loses the reply.
+        self.role_revision +|= 1;
+        for (active) |key_id| self.stageKeyDeleteAssumeCapacity(key_id);
+        try self.store.vtable.withdraw_credentials(self.store.ptr, username, owned_key_ids.items, instance_id);
+        for (owned_key_ids.items) |key_id| try self.finishKeyDelete(username, key_id);
         _ = try self.enforcer.removeFilteredPolicy(0, &.{username});
         _ = try self.enforcer.removeFilteredGroupingPolicy(0, &.{username});
         _ = try self.enforcer.removeFilteredNamedPolicy("p2", 0, &.{username});
+        _ = try self.store.deleteUser(username);
+        self.alloc.free(self.pending_user_deletes.fetchRemove(username).?.key);
     }
 
     pub fn listUsers(self: *const UserManager) ![][]u8 {
@@ -1246,13 +1362,14 @@ pub const UserManager = struct {
     pub fn addPermissionToSubject(self: *UserManager, subject: []const u8, permission: Permission) !void {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockLocalAuthWrite(io);
         const count = self.enforcer.policies.items.len;
         defer self.finishSubjectWrite(io, if (count != self.enforcer.policies.items.len) subject else null);
         return try self.addPermissionToSubjectUnlocked(subject, permission);
     }
 
     fn addPermissionToSubjectUnlocked(self: *UserManager, subject: []const u8, permission: Permission) !void {
+        try permission.requireGrant();
         _ = try self.enforcer.addPolicy(&.{
             subject,
             permission.resource_type.slice(),
@@ -1265,7 +1382,7 @@ pub const UserManager = struct {
     pub fn addPermissionToUser(self: *UserManager, username: []const u8, permission: Permission) !void {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockLocalAuthWrite(io);
         defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
         try self.addPermissionToSubjectUnlocked(username, permission);
@@ -1289,7 +1406,7 @@ pub const UserManager = struct {
     }
 
     fn lockPolicyEdit(self: *UserManager, io: std.Io, username: []const u8, expected: ?[]const u8) !void {
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockLocalAuthWrite(io);
         errdefer self.mutation_mutex.unlock(io);
         if (expected) |pin| {
             const current = try self.policyStampUnlocked(username);
@@ -1307,6 +1424,7 @@ pub const UserManager = struct {
     }
 
     pub fn removePermissionIfCurrent(self: *UserManager, username: []const u8, resource_name: []const u8, resource_type: ResourceType, expected: ?[]const u8) !void {
+        if (username.len == 0 or resource_name.len == 0) return error.InvalidPolicyKey;
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         try self.lockPolicyEdit(io, username, expected);
@@ -1325,6 +1443,7 @@ pub const UserManager = struct {
     }
 
     pub fn getPermissionsForSubject(self: *const UserManager, username: []const u8) ![]Permission {
+        if (username.len == 0) return error.InvalidPolicyKey;
         const rules = try self.enforcer.getPermissionsForUser(self.alloc, username);
         defer {
             for (rules) |*rule| rule.deinit(self.alloc);
@@ -1474,7 +1593,7 @@ pub const UserManager = struct {
     pub fn addRoleToSubject(self: *UserManager, subject: []const u8, role: []const u8) !void {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockLocalAuthWrite(io);
         const count = self.enforcer.policies.items.len;
         defer self.finishSubjectWrite(io, if (count != self.enforcer.policies.items.len) subject else null);
         return try self.addRoleToSubjectUnlocked(subject, role);
@@ -1489,7 +1608,7 @@ pub const UserManager = struct {
     pub fn addRoleToUser(self: *UserManager, username: []const u8, role: []const u8) !void {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockLocalAuthWrite(io);
         defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
         try self.addRoleToSubjectUnlocked(username, role);
@@ -1498,13 +1617,14 @@ pub const UserManager = struct {
     pub fn removeRoleFromSubject(self: *UserManager, subject: []const u8, role: []const u8) !void {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockLocalAuthWrite(io);
         const count = self.enforcer.policies.items.len;
         defer self.finishSubjectWrite(io, if (count != self.enforcer.policies.items.len) subject else null);
         return try self.removeRoleFromSubjectUnlocked(subject, role);
     }
 
     fn removeRoleFromSubjectUnlocked(self: *UserManager, subject: []const u8, role: []const u8) !void {
+        if (subject.len == 0 or role.len == 0) return error.InvalidRole;
         const removed = try self.enforcer.removeFilteredNamedPolicy("g", 0, &.{ subject, role });
         if (!removed) return error.RoleNotFound;
         self.role_revision +|= 1;
@@ -1529,6 +1649,7 @@ pub const UserManager = struct {
     }
 
     pub fn getRolesForSubject(self: *const UserManager, username: []const u8) ![][]u8 {
+        if (username.len == 0) return error.InvalidRole;
         var queue = std.ArrayList([]const u8).empty;
         defer queue.deinit(self.alloc);
         var visited = std.StringHashMapUnmanaged(void){};
@@ -1562,6 +1683,7 @@ pub const UserManager = struct {
             for (rules) |rule| {
                 if (rule.fields.len < 2) continue;
                 const role = rule.fields[1];
+                if (role.len == 0) return error.InvalidRole;
                 if (visited.contains(role)) continue;
                 const owned_role = try self.alloc.dupe(u8, role);
                 visited.put(self.alloc, owned_role, {}) catch |err| {
@@ -1952,7 +2074,7 @@ pub const UserManager = struct {
     pub fn setSubjectRowFilter(self: *UserManager, subject: []const u8, table: []const u8, filter_json: []const u8) !void {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockLocalAuthWrite(io);
         var changed = false;
         defer self.finishSubjectWrite(io, if (changed) subject else null);
         return try self.setSubjectRowFilterUnlocked(subject, table, filter_json, &changed);
@@ -1961,23 +2083,21 @@ pub const UserManager = struct {
     fn setSubjectRowFilterUnlocked(self: *UserManager, subject: []const u8, table: []const u8, filter_json: []const u8, changed: ?*bool) !void {
         var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, filter_json, .{});
         parsed.deinit();
-        if (changed) |dirty| {
-            for (self.enforcer.policies.items) |rule| {
-                if (rule.fields.len >= 3 and std.mem.eql(u8, rule.ptype, "p2") and
-                    std.mem.eql(u8, rule.fields[0], subject) and std.mem.eql(u8, rule.fields[1], table) and
-                    std.mem.eql(u8, rule.fields[2], filter_json)) return;
-            }
-            dirty.* = true;
-        }
-        _ = try self.enforcer.removeFilteredNamedPolicy("p2", 0, &.{ subject, table });
-        _ = try self.enforcer.addNamedPolicy("p2", &.{ subject, table, filter_json });
+        if (subject.len == 0 or table.len == 0) return error.InvalidPolicyKey;
+        const unresolved = self.enforcer.unconfirmed.items.len;
+        const updated = self.enforcer.setNamedPolicy("p2", &.{ subject, table, filter_json }, 2) catch |err| {
+            if (changed) |dirty| dirty.* = unresolved != self.enforcer.unconfirmed.items.len;
+            return err;
+        };
+        if (!updated) return;
+        if (changed) |dirty| dirty.* = true;
         try self.reachLifecycle(.{ .phase = .row_filter_changed, .username = subject });
     }
 
     pub fn setRowFilter(self: *UserManager, username: []const u8, table: []const u8, filter_json: []const u8) !void {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockLocalAuthWrite(io);
         defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
         try self.setSubjectRowFilterUnlocked(username, table, filter_json, null);
@@ -1986,14 +2106,16 @@ pub const UserManager = struct {
     pub fn removeSubjectRowFilter(self: *UserManager, subject: []const u8, table: []const u8) !void {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockLocalAuthWrite(io);
         const count = self.enforcer.policies.items.len;
-        defer self.finishSubjectWrite(io, if (count != self.enforcer.policies.items.len) subject else null);
+        const unresolved = self.enforcer.unconfirmed.items.len;
+        defer self.finishSubjectWrite(io, if (count != self.enforcer.policies.items.len or unresolved != self.enforcer.unconfirmed.items.len) subject else null);
         return try self.removeSubjectRowFilterUnlocked(subject, table);
     }
 
     fn removeSubjectRowFilterUnlocked(self: *UserManager, subject: []const u8, table: []const u8) !void {
-        const removed = try self.enforcer.removeFilteredNamedPolicy("p2", 0, &.{ subject, table });
+        if (subject.len == 0 or table.len == 0) return error.InvalidPolicyKey;
+        const removed = try self.enforcer.removeNamedSingleton("p2", &.{ subject, table });
         if (!removed) return error.RowFilterNotFound;
         try self.reachLifecycle(.{ .phase = .row_filter_changed, .username = subject });
     }
@@ -2001,13 +2123,14 @@ pub const UserManager = struct {
     pub fn removeRowFilter(self: *UserManager, username: []const u8, table: []const u8) !void {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockLocalAuthWrite(io);
         defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
         try self.removeSubjectRowFilterUnlocked(username, table);
     }
 
     pub fn getSubjectRowFilter(self: *const UserManager, subject: []const u8, table: []const u8) ![]u8 {
+        if (subject.len == 0 or table.len == 0) return error.InvalidPolicyKey;
         const rules = try self.enforcer.getFilteredNamedPolicy(self.alloc, "p2", 0, &.{ subject, table });
         defer {
             for (rules) |*rule| rule.deinit(self.alloc);
@@ -2023,6 +2146,7 @@ pub const UserManager = struct {
     }
 
     pub fn listSubjectRowFilters(self: *const UserManager, subject: []const u8) ![]RowFilterEntry {
+        if (subject.len == 0) return error.InvalidPolicyKey;
         const rules = try self.enforcer.getFilteredNamedPolicy(self.alloc, "p2", 0, &.{subject});
         defer {
             for (rules) |*rule| rule.deinit(self.alloc);
@@ -2086,11 +2210,12 @@ pub const UserManager = struct {
     ) !CreatedApiKey {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockLocalAuthWrite(io);
         defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
 
         for (permissions) |perm| {
+            try perm.requireGrant();
             const allowed = try self.enforce(username, perm.resource_type, perm.resource, perm.type);
             if (!allowed) return error.PrivilegeEscalation;
         }
@@ -2131,9 +2256,14 @@ pub const UserManager = struct {
             errdefer cached_key.deinit(self.alloc);
             const map_key = try self.alloc.dupe(u8, key_id);
             errdefer self.alloc.free(map_key);
-            if (self.api_keys.contains(key_id)) return error.ApiKeyExists;
+            if (self.api_keys.contains(key_id) or self.pending_key_deletes.contains(key_id)) return error.ApiKeyExists;
             try self.api_keys.ensureUnusedCapacity(self.alloc, 1);
-            const record: ApiKeyRecord = .{ .key = cached_key, .secret_hash = secret_hash, .secret_salt = salt };
+            const record: ApiKeyRecord = .{
+                .key = cached_key,
+                .owner_instance = self.user_instances.get(username) orelse return error.UserNotFound,
+                .secret_hash = secret_hash,
+                .secret_salt = salt,
+            };
             try self.store.saveApiKey(self.alloc, &record);
             break :prepared .{ .map_key = map_key, .record = record };
         };
@@ -2624,24 +2754,126 @@ pub const UserManager = struct {
         return try out.toOwnedSlice(self.alloc);
     }
 
-    pub fn deleteApiKey(self: *UserManager, username: []const u8, key_id: []const u8) !void {
-        var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
+    // The HA record contains only public identity fields. Replay must never
+    // withdraw a different incarnation, even if a key ID is reused.
+    const PendingKey = struct { username: []u8, created_at_ns: u64 };
+    pub const KeyWithdrawal = struct {
+        auth_key_withdrawal_v1: [16]u8,
+        key_id: [20]u8,
+        created_at_ns: u64,
+
+        pub const prefix = "{\"auth_key_withdrawal_v1\":";
+        pub const max_bytes = 256;
+
+        pub fn encode(self: KeyWithdrawal, buf: *[max_bytes]u8) ![]const u8 {
+            if (std.mem.allEqual(u8, &self.auth_key_withdrawal_v1, 0)) return error.InvalidKeyWithdrawal;
+            for (self.key_id) |ch| if (!std.ascii.isAlphanumeric(ch)) return error.InvalidKeyWithdrawal;
+            return std.fmt.bufPrint(buf, "{f}", .{std.json.fmt(self, .{})});
+        }
+
+        pub fn decode(a: Allocator, payload: []const u8) !KeyWithdrawal {
+            if (payload.len > max_bytes or !std.mem.startsWith(u8, payload, prefix)) return error.InvalidKeyWithdrawal;
+            const parsed = std.json.parseFromSlice(KeyWithdrawal, a, payload, .{}) catch return error.InvalidKeyWithdrawal;
+            defer parsed.deinit();
+            var buf: [max_bytes]u8 = undefined;
+            if (!std.mem.eql(u8, payload, try parsed.value.encode(&buf))) return error.InvalidKeyWithdrawal;
+            return parsed.value;
+        }
+    };
+
+    // A stable result avoids passing Zig error numbers across runtime archives.
+    pub const KeyWithdrawalPublisher = struct {
+        pub const Result = enum(u8) { applied, unavailable, uncertain };
+        ptr: *anyopaque,
+        publish: *const fn (*anyopaque, KeyWithdrawal) Result,
+        confirm_absent: *const fn (*anyopaque) Result,
+    };
+
+    pub fn prepareKeyWithdrawal(self: *UserManager, username: []const u8, id: []const u8) !KeyWithdrawal {
+        var receiver = try self.io_borrow.receive();
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        if (id.len != 20) return error.ApiKeyNotFound;
+        if (self.pending_key_deletes.contains(id)) return error.KeyWithdrawalOutcomeUnknown;
+        const record = self.api_keys.get(id) orelse return error.ApiKeyNotFound;
+        if (!std.mem.eql(u8, record.key.username, username)) return error.ApiKeyNotFound;
+        return .{
+            .auth_key_withdrawal_v1 = record.owner_instance orelse return error.InvalidApiKeyOwner,
+            .key_id = id[0..20].*,
+            .created_at_ns = record.key.created_at_ns,
+        };
+    }
+
+    pub fn applyKeyWithdrawal(self: *UserManager, withdrawal: KeyWithdrawal) !void {
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        var changed = false;
+        defer if (changed) self.finishAuthorizationWrite(io) else self.mutation_mutex.unlock(io);
+        const id = &withdrawal.key_id;
+        const owner = if (self.api_keys.get(id)) |record|
+            PendingKey{ .username = record.key.username, .created_at_ns = record.key.created_at_ns }
+        else
+            self.pending_key_deletes.get(id) orelse return;
+        const instance = self.user_instances.get(owner.username) orelse return error.InvalidApiKeyOwner;
+        if (!std.meta.eql(instance, withdrawal.auth_key_withdrawal_v1) or owner.created_at_ns != withdrawal.created_at_ns)
+            return error.KeyWithdrawalConflict;
+        changed = true;
+        try self.deleteApiKeyUnlocked(owner.username, id);
+    }
+
+    pub fn deleteApiKey(self: *UserManager, username: []const u8, key_id: []const u8) !void {
+        if (self.auth_mutations == .replicated_keys) {
+            const publisher = self.auth_mutations.replicated_keys;
+            // Never wait for the replication barrier under mutation_mutex.
+            const withdrawal = self.prepareKeyWithdrawal(username, key_id) catch |err| switch (err) {
+                error.ApiKeyNotFound => return switch (publisher.confirm_absent(publisher.ptr)) {
+                    .applied => error.ApiKeyNotFound,
+                    .unavailable => error.KeyWithdrawalUnavailable,
+                    .uncertain => error.KeyWithdrawalOutcomeUnknown,
+                },
+                else => return err,
+            };
+            return switch (publisher.publish(publisher.ptr, withdrawal)) {
+                .applied => {},
+                .unavailable => error.KeyWithdrawalUnavailable,
+                .uncertain => error.KeyWithdrawalOutcomeUnknown,
+            };
+        }
+        var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
+        const io = receiver.io();
+        try self.lockLocalAuthWrite(io);
         defer self.finishAuthorizationWrite(io);
         return try self.deleteApiKeyUnlocked(username, key_id);
     }
 
+    fn stageKeyDeleteAssumeCapacity(self: *UserManager, key_id: []const u8) void {
+        const removed = self.api_keys.fetchRemove(key_id).?;
+        var owned = removed.value;
+        self.pending_key_deletes.putAssumeCapacityNoClobber(removed.key, .{ .username = owned.key.username, .created_at_ns = owned.key.created_at_ns });
+        owned.key.username = &.{};
+        owned.deinit(self.alloc);
+    }
+
     fn deleteApiKeyUnlocked(self: *UserManager, username: []const u8, key_id: []const u8) !void {
-        const record = self.api_keys.get(key_id) orelse return error.ApiKeyNotFound;
-        if (!std.mem.eql(u8, record.key.username, username)) return error.ApiKeyNotFound;
-        const removed = self.api_keys.fetchRemove(key_id) orelse return error.ApiKeyNotFound;
-        defer {
-            self.alloc.free(removed.key);
-            var owned = removed.value;
-            owned.deinit(self.alloc);
+        if (self.pending_key_deletes.get(key_id)) |owner| {
+            if (!std.mem.eql(u8, owner.username, username)) return error.ApiKeyNotFound;
+        } else {
+            const record = self.api_keys.get(key_id) orelse return error.ApiKeyNotFound;
+            if (!std.mem.eql(u8, record.key.username, username)) return error.ApiKeyNotFound;
+            try self.pending_key_deletes.ensureUnusedCapacity(self.alloc, 1);
+            self.stageKeyDeleteAssumeCapacity(key_id);
         }
-        _ = try self.store.deleteApiKey(key_id);
+        // A lost acknowledgement may leave the key absent on retry.
+        try self.store.revokeApiKeys(username, &.{key_id});
+        try self.finishKeyDelete(username, key_id);
+    }
+
+    fn finishKeyDelete(self: *UserManager, username: []const u8, key_id: []const u8) !void {
+        const confirmed = self.pending_key_deletes.fetchRemove(key_id).?;
+        defer self.alloc.free(confirmed.key);
+        defer self.alloc.free(confirmed.value.username);
         try self.reachLifecycle(.{ .phase = .api_key_revoked, .username = username, .key_id = key_id });
     }
 };
@@ -2683,7 +2915,9 @@ fn validatedBootstrapPassword(password: ?[]const u8) ![]const u8 {
 }
 
 pub fn initDefaultEnforcer(alloc: Allocator, adapter: casbin.Adapter) !casbin.Enforcer {
-    return try casbin.Enforcer.init(alloc, try casbin.Model.fromString(alloc, default_rbac_model_text), adapter);
+    var model = try casbin.Model.fromString(alloc, default_rbac_model_text);
+    errdefer model.deinit();
+    return try casbin.Enforcer.init(alloc, model, adapter);
 }
 
 fn normalizeMetadataJson(alloc: Allocator, metadata_json: []const u8) ![]u8 {
@@ -3337,6 +3571,13 @@ test "usermgr permissions and row filters mirror go semantics" {
     try manager.addPermissionToUser("bob", extra);
     try std.testing.expect(try manager.enforce("bob", .table, "docs", .write));
 
+    try std.testing.expectError(error.InvalidPolicyKey, manager.removePermissionFromUser("bob", "", .table));
+    try std.testing.expectError(error.InvalidPolicyKey, manager.getPermissionsForSubject(""));
+    try std.testing.expectError(error.InvalidRole, manager.getRolesForSubject(""));
+    try manager.addRoleToSubject("bob", "role:staff");
+    try std.testing.expectError(error.InvalidRole, manager.removeRoleFromSubject("", "role:staff"));
+    try std.testing.expectError(error.InvalidRole, manager.removeRoleFromSubject("bob", ""));
+    try manager.removeRoleFromSubject("bob", "role:staff");
     const perms = try manager.getPermissionsForUser("bob");
     defer {
         for (perms) |*perm| perm.deinit(alloc);

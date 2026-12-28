@@ -1818,13 +1818,30 @@ def test_generator_rotation_job_rejects_recreated_table(
     job = switch.json()
     job_path = path + f"/reprocess-jobs/{job['job_id']}"
     assert "model_binding" not in job and "model_binding" not in api.get(job_path)
+    # An ordinary range or repair job has no model fingerprint to detect a
+    # replacement. Keep both queued across the same drop and recreation.
+    jobs = [job_path]
+    marker = "original-table-private-cursor"
+    for endpoint, field in (
+        (path + "/reprocess-jobs", "from_key"),
+        (f"/tables/{table}/repair/jobs", "cursor"),
+    ):
+        queued = api.post(endpoint, {"advance": False, field: marker})
+        assert queued["phase"] == "queued" and "owner_table_id" not in queued
+        status = f"{endpoint}/{queued['job_id']}"
+        visible = api.get(status)
+        assert visible[field] == marker and "owner_table_id" not in visible
+        jobs.append(status)
     api.delete_table(table)
     _, _, _, _, _, _, rotate, _, insert = _rotation_generator(api, server, table)
     insert("new", "a")
     server.generator_model = model("b")
     assert rotate("b").status_code == 200
-    stale = api._request("POST", job_path + "/advance", {})
-    assert stale.status_code == 404, stale.text
+    for status in jobs:
+        for method, action in (("GET", ""), ("POST", "/advance"), ("POST", "/cancel")):
+            stale = api._request(method, status + action, {} if action else None)
+            assert stale.status_code == 404
+            assert marker not in stale.text and '"job_id"' not in stale.text
     assert calls() == [model("a")]
 
 

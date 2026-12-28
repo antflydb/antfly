@@ -111,6 +111,13 @@ pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const retry = retryUnapplied;
     pub const retryAtPrefix = retryAtCut;
 
+    pub fn definitionAt(group: anytype, name: []const u8, cut: *Catalog.ReadCut) !api.AdminSnapshot {
+        var mutation = AdapterFor(@TypeOf(group.*)).CatalogMutation.init(group, .{});
+        const result = try mutation.tableDefinitionSnapshot(name);
+        cut.* = mutation.cut.?;
+        return result;
+    }
+
     pub fn journaledAt(group: anytype, request: operation.RequestContext, cut: Catalog.ReadCut, command: storage.TransitionCommand) !Catalog.CommittedReceipt {
         var mutation = AdapterFor(@TypeOf(group.*)).CatalogMutation.init(group, request);
         mutation.cut = cut;
@@ -783,6 +790,13 @@ fn AdapterFor(comptime Group: type) type {
                 return self.group.store.tableByName(a, self.metadata_group_id, name);
             }
 
+            /// Capture the full physical definition and its ownership evidence at
+            /// one applied prefix. Do not spend its lifetime finishing an admin
+            /// snapshot while store reports compete for the next catalog slot.
+            pub fn tableDefinitionSnapshot(self: *@This(), name: []const u8) !api.AdminSnapshot {
+                return captureSnapshot(self.group, self.request, &self.cut, .{ .definition = name });
+            }
+
             pub fn adminSnapshotWithBudget(self: *@This(), limit: RoutingBudget) !api.AdminSnapshot {
                 var request = try self.request.platformDeadline();
                 if (limit.deadline_ns) |end| request.deadline_ns = @min(request.deadline_ns orelse end, end);
@@ -858,6 +872,7 @@ fn AdapterFor(comptime Group: type) type {
                 // Graph and schema admission may activate their own decoder.
                 // The voter rechecks the live membership before publishing it.
                 if (!restore_binding and !@import("catalog_lifecycle.zig").supportsDecoder(required_version) and !Catalog.isProofDecoder(required_version) and !source_payload and required_version != topology_protocol.graph_definition_version and
+                    required_version != topology_protocol.split_vector_bootstrap_version and
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
                     required_version != topology_protocol.graph_publication_journal_version and
                     required_version != topology_protocol.graph_unadmitted_abort_version and
@@ -951,7 +966,9 @@ fn AdapterFor(comptime Group: type) type {
                     if (Catalog.catalogDecoderVersion(activation.?.version) == null) return error.TableTopologyProtocolUpgradeRequired;
                     return cut;
                 }
-                const supported = if (private_relation)
+                const supported = if (Catalog.splitVectorRegistration(command) and required == topology_protocol.split_vector_bootstrap_version)
+                    activation != null and activation.?.satisfies(self.group.topologyActivation(required))
+                else if (private_relation)
                     activation != null and activation.?.satisfies(self.group.topologyActivation(Catalog.restore_topology_version))
                 else if (publication)
                     // Capture, voting and terminal delivery share the publisher
@@ -1407,8 +1424,8 @@ fn AdapterFor(comptime Group: type) type {
             if (bytes.len > @import("fk_generation_publication.zig").max_bytes) return error.CatalogCommandTooLarge;
             const command_decoder = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = bytes });
             // Partition birth can outlive the current catalog quorum. Enable
-            // its parent owner's prefix receipts before accepting a plan that
-            // will need them during recovery.
+            // its parent owner's signed replay assignments before accepting a
+            // plan that will need them during recovery.
             const native_begin = command.action == .begin and command.plan.?.child.sql_persistence != null;
             const requires_quepaxa_prefix = session.group.initial_placement_backend == .quepaxa and
                 command.action == .begin and command.plan.?.partition_birth != null;
@@ -1417,7 +1434,7 @@ fn AdapterFor(comptime Group: type) type {
                 // A clean successor can then recover on a surviving quorum.
                 @max(command_decoder, topology_protocol.native_initial_fk_provision_recovery_version)
             else if (requires_quepaxa_prefix)
-                @max(command_decoder, topology_protocol.quepaxa_schema_replay_version)
+                @max(command_decoder, topology_protocol.consensus_proof_version)
             else
                 command_decoder;
             const operations = @import("../system_catalog/operations.zig");
@@ -1794,7 +1811,15 @@ fn AdapterFor(comptime Group: type) type {
                     const self: *Group = @ptrCast(@alignCast(raw));
                     var session = CatalogMutation.init(self, request);
                     try session.ensureLinearizableReadWithContext(request);
-                    const activated = try session.ensureDecoderActivation(required_version);
+                    // A definite decoder refusal leaves an older voter at
+                    // its prior floor. All other errors stop this enrollment.
+                    const activated = if (comptime required_version == topology_protocol.privacy_version)
+                        session.ensureDecoderActivation(topology_protocol.split_vector_bootstrap_version) catch |err| switch (err) {
+                            error.TableTopologyProtocolUpgradeRequired => try session.ensureDecoderActivation(required_version),
+                            else => return err,
+                        }
+                    else
+                        try session.ensureDecoderActivation(required_version);
                     const cfg = self.peer.log.config;
                     return api.decoderReadinessResult(Result, activated, cfg.group, cfg.incarnation orelse return error.MetadataIncarnationUnavailable);
                 }
@@ -1862,7 +1887,11 @@ fn AdapterFor(comptime Group: type) type {
             try node_operations.preserveLifecycleAndDrainIntent(a, nodes, stores, registration);
             if (registration.store) |record| {
                 const command_version = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .register_store = record });
-                if (command_version > Catalog.table_topology_version) return error.TableTopologyProtocolUpgradeRequired;
+                if (command_version > Catalog.table_topology_version) {
+                    if (command_version != topology_protocol.split_vector_bootstrap_version or
+                        !Catalog.splitVectorRegistration(.{ .register_store = record })) return error.TableTopologyProtocolUpgradeRequired;
+                    try session.requirePopulationDecoder(request, command_version);
+                }
                 const version = try service.requiredStoreRegistrationDecoderVersion(&source, record);
                 try service.validateStoreRegistrationAdmission(&source, stores, record);
                 for (stores) |prior| {
@@ -2057,7 +2086,9 @@ fn AdapterFor(comptime Group: type) type {
             var source = snapshotSource(self, index);
             // Do not trigger repeated registration probes before enrollment.
             if (try self.store.topologyActivation(self.peer.log.config.group)) |active| {
-                const version = if (active.satisfies(self.topologyActivation(ProofPolicy.native_initial_child.version())))
+                const version = if (active.satisfies(self.topologyActivation(topology_protocol.split_vector_bootstrap_version)))
+                    topology_protocol.split_vector_bootstrap_version
+                else if (active.satisfies(self.topologyActivation(ProofPolicy.native_initial_child.version())))
                     ProofPolicy.native_initial_child.version()
                 else
                     ProofPolicy.sql_binding.version();
@@ -2068,9 +2099,15 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         const AdminCapture = struct {
+            const View = union(enum) {
+                full,
+                compact: compact_snapshot.View,
+                definition: []const u8,
+            };
+
             group: *Group,
             budget: RoutingBudget,
-            compact: ?compact_snapshot.View = null,
+            view: View,
             inputs: ?compact_snapshot.Inputs = null,
             result: ?api.AdminSnapshot = null,
 
@@ -2084,10 +2121,31 @@ fn AdapterFor(comptime Group: type) type {
                 capture_budget.cancellation = .none;
                 const source = try activatedSnapshotSource(self.group, index);
                 const a = self.group.peer.alloc;
-                const view = self.compact orelse {
+                if (self.view == .definition) {
+                    try capture_budget.checkpoint();
+                    const table = (try source.store.tableByName(a, cfg.group, self.view.definition)) orelse return error.TableNotFound;
+                    errdefer manager.freeTable(a, table);
+                    const owned_tables = try a.alloc(manager.TableRecord, 1);
+                    errdefer a.free(owned_tables);
+                    owned_tables[0] = table;
+                    try capture_budget.checkpoint();
+                    self.result = .{
+                        .status = source.snapshot_status,
+                        .tables = owned_tables,
+                        .extension_members = try source.listProjectedExtensionMembers(a),
+                        .ranges = &.{},
+                        .stores = &.{},
+                        .placement_intents = &.{},
+                        .split_transitions = &.{},
+                        .merge_transitions = &.{},
+                    };
+                    return;
+                }
+                if (self.view == .full) {
                     self.result = try api.captureSnapshotProjection(a, source, capture_budget);
                     return;
-                };
+                }
+                const view = self.view.compact;
                 try capture_budget.checkpoint();
                 self.result = compact_snapshot.init(view, try source.status());
                 const intents = try source.listProjectedPlacementIntents(a);
@@ -2122,21 +2180,25 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn adminSnapshotAtCut(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut) !api.AdminSnapshot {
-            return captureSnapshot(self, request, cut, null);
+            return captureSnapshot(self, request, cut, .full);
         }
 
         fn compactSnapshot(raw: *anyopaque, request: operation.RequestContext, view: compact_snapshot.View) !api.AdminSnapshot {
             const self: *Group = @ptrCast(@alignCast(raw));
-            return captureSnapshot(self, request, null, view);
+            return captureSnapshot(self, request, null, .{ .compact = view });
         }
 
-        fn captureSnapshot(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut, compact: ?compact_snapshot.View) !api.AdminSnapshot {
-            var capture: AdminCapture = .{ .group = self, .budget = try budget(request), .compact = compact };
+        fn captureSnapshot(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut, view: AdminCapture.View) !api.AdminSnapshot {
+            var capture: AdminCapture = .{ .group = self, .budget = try budget(request), .view = view };
             defer if (capture.inputs) |*inputs| inputs.deinit(self.peer.alloc);
             errdefer if (capture.result) |*owned| freeAdminSnapshot(self, owned);
             const observed = try runRequest(Catalog.ReadCut, self, request, captureCatalog, .{ self, &capture });
             const result = &capture.result.?;
-            if (capture.inputs) |*inputs| {
+            if (view == .definition) {
+                // The point read has no deferred projections. Check the
+                // original cancellation hook now that the mutex is free.
+                try capture.budget.checkpoint();
+            } else if (capture.inputs) |*inputs| {
                 try capture.budget.checkpoint();
                 try inputs.finish(self.peer.alloc, result);
                 try capture.budget.checkpoint();

@@ -52,6 +52,10 @@ def run(argv=None):
     parser.add_argument("--directory-owner")
     parser.add_argument("--directory-keyring", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser(
+        "pending-migrations",
+        help="list authenticated import reservations with file_id and stage_id without opening the sources",
+    )
     inspect = commands.add_parser("inspect")
     inspect.add_argument(
         "--ordinary-table",
@@ -92,8 +96,21 @@ def run(argv=None):
         help="preview the plan or authenticate its saved progress without opening the store",
     )
     action = step.add_mutually_exclusive_group()
-    action.add_argument("--cancel", action="store_true")
+    action.add_argument(
+        "--cancel",
+        action="store_true",
+        help=(
+            "cancel an unpublished copy or a verified retirement before any "
+            "reclaim intent. Review --dry-run --cancel and supply that preview "
+            "via --expect-progress. Cancelled retirements keep the retained file and "
+            "require a fresh checkpoint for future retirement"
+        ),
+    )
     action.add_argument("--reclaim", action="store_true")
+    step.add_argument(
+        "--copy-file-id",
+        help="use file_id from pending-migrations with --cancel for an interrupted unverified migration",
+    )
     args = parser.parse_args(argv)
     mount = {}
     if args.directory_owner is not None or args.directory_keyring is not None:
@@ -107,8 +124,8 @@ def run(argv=None):
             directory_owner=args.directory_owner,
             directory_keyring=args.directory_keyring,
         )
-    migration = False
-    if args.command != "inspect":
+    migration = args.command == "pending-migrations"
+    if args.command in ("advance", "verify"):
         plan_sources = pin_file(args.plan)
         plan = read_document(plan_sources)
         migration = lifecycle._validate(plan) == "migrate"
@@ -119,12 +136,19 @@ def run(argv=None):
         preview=args.command == "advance" and args.dry_run,
     )
     directory = store_pin.directory
-    if args.command != "inspect":
+
+    def check_checkpoint_location():
+        if args.checkpoint.resolve().is_relative_to(directory):
+            raise ValueError("keep lifecycle checkpoints outside the store")
+
+    if args.command in ("advance", "verify"):
         flags = dict(store=store_pin.identity)
         if args.command == "verify":
             flags["verify_phase"] = args.phase
         else:
-            flags.update(cancel=args.cancel, reclaim=args.reclaim)
+            flags.update(
+                cancel=args.cancel, copy_file_id=args.copy_file_id, reclaim=args.reclaim
+            )
             if args.dry_run:
                 pin = lifecycle.CheckpointPin(args.checkpoint)
                 if pin.generation is None:
@@ -139,6 +163,7 @@ def run(argv=None):
                     if not current_generations(plan_sources):
                         raise ValueError("managed plan changed during preview")
                     store_pin.check(preview=True)
+                    check_checkpoint_location()
                     pin.check()
                     return preview
     options, operator, observed = managed_inputs(
@@ -146,7 +171,7 @@ def run(argv=None):
     )
     if mount:
         observed.extend(pin_file(args.directory_keyring))
-    if args.command != "inspect":
+    if args.command in ("advance", "verify"):
         observed.extend(plan_sources)
     secret = read_secret(operator)
 
@@ -154,12 +179,20 @@ def run(argv=None):
         if not current_generations(observed):
             raise ValueError("managed authority changed during operation")
         store_pin.check()
+        if args.command in ("advance", "verify"):
+            # A previous location check may predate a blocking approval read
+            # or the pinning of the checkpoint's actual lock directory.
+            check_checkpoint_location()
 
     def checked(result):
         check()
         return result
 
     check()
+    if args.command == "pending-migrations":
+        with lifecycle.open_offline(directory, mount, options, secret, check) as db:
+            jobs = lifecycle.migration_reservations(db, secret)
+        return checked(dict(pending_migrations=jobs))
     if args.command == "inspect":
         return checked(
             managed.inspect(
@@ -172,8 +205,6 @@ def run(argv=None):
                 check_current=check,
             )
         )
-    if args.checkpoint.resolve().is_relative_to(directory):
-        raise ValueError("keep lifecycle checkpoints outside the store")
     if args.command == "advance" and args.dry_run:
         return lifecycle.advance(
             None,
@@ -207,6 +238,7 @@ def run(argv=None):
         args.checkpoint,
         operator_secret=secret,
         check_current=check,
+        store_pin=store_pin,
         **flags,
     )
 

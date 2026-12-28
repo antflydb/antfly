@@ -174,10 +174,14 @@ pub const ManagedHost = struct {
         try replica.placement.requireStorageOnly();
         const needs_transport = if (replica.voterIds()) |voters| replica.native_writer == null or voters.len > 1 else false;
         if (needs_transport != (transport != null)) return error.InvalidPrimaryKeyPolicyBinding;
+        var controlled_runtime = runtime;
+        // Keep every entry after the authenticated seal until publication
+        // hands the group to its successor owner.
+        if (replica.membership_slot != null) controlled_runtime.applied_log_retained_entries = 0;
         return initStorage(true, alloc, .{ .host = .{
             .metadata_group_id = replica.placement.authority.metadata_group_id,
             .local_node_id = replica.placement.record.local_node_id,
-            .runtime = runtime,
+            .runtime = controlled_runtime,
             .replica_root_dir = root,
             .replica_state_backend = .wal,
         } }, .{ .host = .{
@@ -1276,6 +1280,7 @@ fn prepareHostDeps(
                         .recovered_checkpoint = try replica.recoveredCheckpointReceipt(),
                         .validator_context = replica,
                         .validate_recovered_entry = @import("../data/managed_replica.zig").Replica.validateRecoveredEntry,
+                        .validate_membership = if (replica.membership_slot == null) null else @import("../data/managed_replica.zig").Replica.validateMembershipStartup,
                     } else null,
                     .node_wal = if (data_apply_protection) |keys| keys.node_wal else null,
                     .state = wal_replica_state_cfg,

@@ -83,7 +83,7 @@ pub const Policy = struct {
 pub const RecoveryPolicy = struct {
     const max_retained_policies = 32;
     const max_retained_config_bytes = 64 * 1024;
-    const RetainedEntry = struct {
+    pub const RetainedEntry = struct {
         policy: Policy,
         pin: PolicyPin,
     };
@@ -121,10 +121,22 @@ pub const RecoveryPolicy = struct {
         self.provider.close();
     }
 
-    /// New jobs select the active policy. An existing signed job can resume
-    /// after rotation only with the exact trusted policy pinned at admission.
-    pub fn select(self: *const RecoveryPolicy, pinned: ?PolicyPin) !*const Policy {
-        return selectPolicy(&self.active, self.retained, pinned);
+    /// A borrowed view for restore workers. Keep the owning policy and
+    /// provider alive until the last request finishes.
+    pub const Verification = struct {
+        active: *const RetainedEntry,
+        retained: []const RetainedEntry = &.{},
+        verifier: SlhDsaSha2_256sVerifier,
+
+        /// Fresh admissions use the active policy. Resumed work needs the
+        /// exact repository and signers authenticated at admission.
+        pub fn select(self: Verification, pinned: ?PolicyPin) !*const Policy {
+            return selectPolicy(self.active, self.retained, pinned);
+        }
+    };
+
+    pub fn verification(self: *RecoveryPolicy) Verification {
+        return .{ .active = &self.active, .retained = self.retained, .verifier = self.provider.verifier() };
     }
 
     fn selectPolicy(active: *const RetainedEntry, retained: []const RetainedEntry, pinned: ?PolicyPin) !*const Policy {

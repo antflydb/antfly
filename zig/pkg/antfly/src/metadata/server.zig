@@ -285,8 +285,13 @@ pub const MetadataServer = struct {
                 .list_fn = listMetadataRaftQuarantinesForAdmin,
                 .resume_fn = resumeMetadataRaftQuarantineForAdmin,
             };
+            const protection = @import("../storage/replica_protection.zig");
+            var projection_owner: protection.OwnerBuffer = undefined;
+            var projection: metadata_storage.ApplyStoreConfig = .{ .root_dir = replica_root_dir };
+            try protection.MetadataProjection.inheritCatalog(&projection, &projection_owner, &cfg.http.wal_replica_state.wal);
             const app = try hosted_catalog.Application.create(alloc, api_server_cfg, .{
                 .group = svc.metadata_group_id,
+                .projection_key = projection.directory_keyring,
                 .root = replica_root_dir,
                 .storage = .colocated,
                 .services = .{

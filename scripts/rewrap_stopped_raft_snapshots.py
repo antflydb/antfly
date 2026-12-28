@@ -30,13 +30,19 @@ from recovery.envelope_rotation import (
     authenticate_controls,
 )
 from recovery.evidence import canonical_json_sha256
-from recovery.generations import current_generations
 from recovery.key_dependency import transfer_descriptors
 from recovery.native import native_report
 from recovery.raft_rotation import commitment
 from recovery.retained_bindings import match_raft_snapshot
 from recovery.retained_inventory import directory_envelope_members
-from recovery.stopped_rotation import approved_plan, main, run_locked, runtime_locks
+from recovery.staging import sync_directory
+from recovery.stopped_rotation import (
+    approved_plan,
+    check_rotation_inputs,
+    main,
+    run_locked,
+    runtime_locks,
+)
 
 
 def reconcile(args, root, fd):
@@ -65,16 +71,21 @@ def reconcile(args, root, fd):
         "keep rotation inputs outside voter root",
     )
 
-    def scan():
-        require(
-            os.path.samestat(os.fstat(fd), root.lstat())
-            and current_generations(pins.items()),
-            "rotation inputs changed",
-        )
+    def scan(*, sync_parents=()):
+        check_rotation_inputs(root, fd, pins)
         # The native rewrap command acquires this same lock during each
         # replacement. Release it between scans so the writer can enter.
         with runtime_locks([root / "quepaxa-replica.lock"], "Raft snapshot"):
-            return directory_envelope_members(root, track_payloads=True)[2]
+            # The writer stages even retained names in snapshots/. A lost
+            # reply may leave either directory unsynced. Confirm the rename
+            # under the native lock before accepting the current inventory.
+            base = root / "snapshots"
+            for directory in (base / "retained", base):
+                if directory in sync_parents:
+                    sync_directory(directory)
+            observed = directory_envelope_members(root, track_payloads=True)[2]
+        check_rotation_inputs(root, fd, pins)
+        return observed
 
     digest_cache = {}
 
@@ -196,10 +207,15 @@ def reconcile(args, root, fd):
         if not installed:
             pending.append(ref)
         observed[ref] = receipt
-    require(scan() == generations, "voter changed during preflight")
+    # Even a verification-only retry can return a completed retirement
+    # receipt. Confirm all observed successors before reporting progress
+    # or authorizing the next name in a resumed batch.
+    resumed = generations if len(pending) < len(snapshots) else ()
+    require(scan(sync_parents=resumed) == generations, "voter changed during preflight")
     batch = pending[: args.batch_size] if args.advance else []
     for ref in batch:
         row = snapshots[ref]
+        check_rotation_inputs(root, fd, pins)
         receipt = inspect(row, False, advance=True)
         require(
             commitment(receipt) == commitment(before[ref]),
@@ -231,23 +247,10 @@ def reconcile(args, root, fd):
     pending = pending[len(batch) :]
     if batch:
         require(
-            inventory() == rows and scan() == generations,
+            inventory() == rows
+            and scan(sync_parents=generations if not pending else ()) == generations,
             "voter changed during rotation",
         )
-    if args.advance and not pending:
-        # A previous invocation may have lost its receipt after rename and
-        # before syncing both directories. Repeat the barriers on resume.
-        base = root / "snapshots"
-        for directory in (base / "retained", base):
-            if directory in generations:
-                handle = os.open(
-                    directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-                )
-                try:
-                    os.fsync(handle)
-                finally:
-                    os.close(handle)
-        require(scan() == generations, "changed snapshot publication")
     return dict(
         spec, snapshots=observed, pending=pending, plan_sha256=args.expect_plan_sha256
     )

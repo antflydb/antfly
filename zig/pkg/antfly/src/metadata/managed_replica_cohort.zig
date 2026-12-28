@@ -72,7 +72,7 @@ pub const max_attestation_bytes = 10 * 1024;
 pub const AttestationPort = local.runtime_callback_abi.RequestPort(Scope, local.api_operation.RequestContext, Replica);
 
 pub const max_bytes = 2 * 1024 * 1024;
-const max_replicas = 255;
+pub const max_replicas = 255;
 comptime {
     // Preserve the historical envelope and accommodate every voter.
     if (max_bytes < 256 * 1024 + max_replicas * (@sizeOf(proofs.EncodedSignature) + 256) or
@@ -351,11 +351,17 @@ pub const Cohort = struct {
     }
 };
 
+/// Stream the canonical row when the caller cannot retain its private bytes.
+pub fn durableHasher() std.crypto.hash.Blake3 {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly/managed-durable-replica-cohort/v1");
+    return hash;
+}
+
 /// The durable row is canonically encoded at admission. Bind any later
 /// file reservation to the full signed membership, including its order.
 pub fn durableDigest(bytes: []const u8) [32]u8 {
-    var hash = std.crypto.hash.Blake3.init(.{});
-    hash.update("antfly/managed-durable-replica-cohort/v1");
+    var hash = durableHasher();
     hash.update(bytes);
     var result: [32]u8 = undefined;
     hash.final(&result);

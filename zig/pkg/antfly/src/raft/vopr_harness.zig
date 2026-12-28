@@ -4207,7 +4207,7 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_mode: Encrypt
         defer initial.deinit(a);
         try std.testing.expect(Node.matches(initial.conf_state, cut));
         if (cut == .swapped) {
-            wal.bindPlacement(.{ .node = i + 1, .replica = i + 1, .generation = 0 });
+            wal.bindPlacement(.{ .group_id = group, .node = i + 1, .replica = i + 1, .generation = 0 });
             try std.testing.expect(wal.observed_joint == null);
         }
         if (swapping) {

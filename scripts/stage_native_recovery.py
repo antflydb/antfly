@@ -17,6 +17,7 @@
 """Stage authenticated native repository generations for an isolated restore."""
 
 import argparse
+import errno
 import hashlib
 import json
 import re
@@ -30,9 +31,15 @@ from recovery.authority import (
     read_pinned,
 )
 from recovery.staging import NativeStage
-from recovery.native import generation_digest, publication_reference, publication_seal
+from recovery.native import (
+    check_backup_id,
+    generation_digest,
+    publication_reference,
+    publication_seal,
+    require_distinct_attestations,
+)
 from recovery.manifest_trust import attestation_path
-from recovery.generations import current_generations, recovery_generation
+from recovery.generations import current_generations, path_absent, recovery_generation
 from recovery.evidence import unique_fields
 from recovery.retained_inventory import (
     inventory,
@@ -49,22 +56,62 @@ def canonical(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
 
 
-def publication(root, digest, manifest, reference, observed):
+def receipt_bytes(report):
+    return (json.dumps(report, sort_keys=True) + "\n").encode("ascii")
+
+
+def publication(digest, manifest, read_member):
     backup_id = manifest["backup_id"]
-    if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", backup_id) or backup_id in (
-        ".",
-        "..",
-    ):
-        raise ValueError("invalid backup ID")
-    seal = read_pinned(root / "seals" / digest, observed, 65536)
+    check_backup_id(backup_id)
+    seal = read_member(Path("seals") / digest)
     if seal != publication_seal(digest, len(manifest["blobs"])):
         raise ValueError("incomplete generation")
-    raw = read_pinned(reference or root / "refs" / backup_id, observed, 65536)
+    raw = read_member(Path("refs") / backup_id)
     ref = json.loads(raw, object_pairs_hook=unique_fields)
     revision = {key: ref[key] for key in ("generation", "updated_at_unix_ns")}
     if raw != publication_reference(backup_id, digest, revision):
         raise ValueError("ref does not publish this manifest")
     return raw, seal, revision
+
+
+def preview(args, copies, observed, selection, *, published_root=None):
+    """Inventory a selection without writing or authenticating any payload."""
+    blobs = {}
+    generations = []
+    backup_ids = set()
+    for ref in args.ref:
+        row = copies[ref]
+        backup, _, commitment, revision = copy_generation(
+            args, row, None, observed, blobs, published_root
+        )
+        if backup in backup_ids:
+            raise ValueError("duplicate repository backup ID")
+        backup_ids.add(backup)
+        generations.append(
+            {
+                "ref": ref,
+                "backup_id": backup,
+                "manifest_sha256": row["sha256"],
+                "generation_sha256": commitment,
+                "reference_revision": revision,
+            }
+        )
+    if not current_generations(observed):
+        raise ValueError("recovery inputs changed during planning")
+    return {
+        "version": 1,
+        "status": "planned",
+        "selection_sha256": selection,
+        "inventory_sha256": args.inventory_sha256,
+        "destination_sha256": hashlib.sha256(
+            bytes(args.destination.absolute())
+        ).hexdigest(),
+        "max_input_bytes": args.max_input_bytes,
+        "max_expanded_bytes": args.max_expanded_bytes,
+        "blob_count": len(blobs),
+        "blob_bytes": sum(blobs.values()),
+        "generations": generations,
+    }
 
 
 def stage(args):
@@ -96,6 +143,63 @@ def stage(args):
         != 1
     ):
         raise ValueError("stage each repository independently")
+    destination = args.destination.absolute()
+    plan = hashlib.sha256(
+        canonical(
+            [
+                args.inventory_sha256,
+                refs,
+                str(args.reference_file.absolute()) if args.reference_file else None,
+            ]
+        )
+    ).hexdigest()
+    selection = plan
+    if args.expect_plan_sha256 is not None:
+        if (
+            not re.fullmatch("[0-9a-f]{64}", args.expect_plan_sha256)
+            or args.verify_published
+            or args.dry_run
+        ):
+            raise ValueError("invalid staging plan digest or mode")
+        # Bind the private marker to this approval. A later invocation cannot
+        # drop the approved plan on resume, including after refs publication.
+        plan = hashlib.sha256(
+            canonical([selection, args.expect_plan_sha256])
+        ).hexdigest()
+    if args.cancel:
+        if args.max_copy_bytes is not None or args.published_receipt_sha256 is not None:
+            raise ValueError("cancellation cannot copy or verify a published receipt")
+        # Cancellation only closes the matching private workspace. Recovery
+        # credentials and the donor may already be offline at this boundary.
+        workspace = NativeStage(destination, plan, True, None)
+        workspace.cancel(lambda: current_generations(observed))
+        return {
+            "version": 1,
+            "status": "cancelled",
+            "inventory_sha256": args.inventory_sha256,
+            "plan_sha256": plan,
+            "refs": refs,
+            "retained_workspace": True,
+        }
+    if args.timeout <= 0:
+        raise ValueError("expected positive authentication timeout")
+    require_distinct_attestations(copies.values())
+    if args.antfly is None or args.manifest_openssl_library is None:
+        raise ValueError("missing native recovery verifier")
+    if args.published_receipt_sha256 is not None:
+        if (
+            not args.verify_published
+            or args.reference_file is not None
+            or not re.fullmatch("[0-9a-f]{64}", args.published_receipt_sha256)
+        ):
+            raise ValueError("expected published verification and a receipt digest")
+        # Keep the approved inventory, historical policy and keyrings external.
+        # Only the detached signatures move into the published repository.
+        for copy in copies.values():
+            copy["signature_set"] = str(
+                destination
+                / attestation_path(copy["manifest_trust"]["generation"], copy["sha256"])
+            )
     args.native_profiles = {}
     if args.native_recovery_profiles is not None:
         args.native_profiles, args.native_profiles_generation = load_recovery_profiles(
@@ -113,16 +217,25 @@ def stage(args):
         raise ValueError("missing native recovery configuration")
     for path in authorities:
         observed.extend(pin_file(path))
-    destination = args.destination.absolute()
-    plan = hashlib.sha256(
-        canonical(
-            [
-                args.inventory_sha256,
-                refs,
-                str(args.reference_file.absolute()) if args.reference_file else None,
-            ]
+    if args.dry_run:
+        if not path_absent(destination) or args.max_copy_bytes is not None:
+            raise ValueError("plan a new, unbudgeted destination")
+        return preview(args, copies, observed, selection)
+
+    def check_plan(published_root=None):
+        if args.expect_plan_sha256 is None:
+            return
+        proposed = preview(
+            args, copies, observed, selection, published_root=published_root
         )
-    ).hexdigest()
+        if (
+            hashlib.sha256(receipt_bytes(proposed)).hexdigest()
+            != args.expect_plan_sha256
+        ):
+            raise ValueError("native recovery plan changed")
+
+    if not args.resume:
+        check_plan()
     workspace = NativeStage(
         destination,
         plan,
@@ -131,6 +244,11 @@ def stage(args):
         verify_published=args.verify_published,
     )
     with workspace.locked():
+        if args.resume:
+            # Only the locked workspace can establish that refs already
+            # moved. Compare the same approved plan using the installed
+            # blob lengths in that case. Donor metadata remains mandatory.
+            check_plan(destination if workspace.published else None)
         copied = {}
         prepared = []
         for ref in refs:
@@ -149,6 +267,7 @@ def stage(args):
             prepared.append(result)
         # No trust survives a restart. Authenticate only when the full set
         # is present, so pending batches never rescan earlier archives.
+        workspace.check_references()
         if not current_generations(observed):
             raise ValueError("recovery inputs changed during transfer")
         verified_pins = set()
@@ -159,49 +278,72 @@ def stage(args):
             )
             for ref, item in zip(refs, prepared, strict=True)
         ]
+        report = (
+            results[0]
+            if len(results) == 1
+            else {
+                "version": 1,
+                "status": "staged",
+                "inventory_sha256": args.inventory_sha256,
+                "blob_count": len(copied),
+                "generations": results,
+            }
+        )
+        if (
+            args.published_receipt_sha256 is not None
+            and hashlib.sha256(receipt_bytes(report)).hexdigest()
+            != args.published_receipt_sha256
+        ):
+            raise ValueError("published generation differs from approved receipt")
         workspace.publish(
             lambda: current_generations(observed) and current_generations(verified_pins)
         )
-        if len(results) == 1:
-            return results[0]
-        return {
-            "version": 1,
-            "status": "staged",
-            "inventory_sha256": args.inventory_sha256,
-            "blob_count": len(copied),
-            "generations": results,
-        }
+        return report
 
 
-def copy_generation(args, copy, workspace, observed, copied):
+def copy_generation(args, copy, workspace, observed, copied, published_root=None):
     root = args.inventory.parent / copy["path"]
     digest = copy["sha256"]
-    encoded = read_pinned(
-        root / "manifests" / digest, observed, MAX_REPOSITORY_MANIFEST_BYTES
+    detached = args.published_receipt_sha256 is not None
+    signature_member = Path(
+        attestation_path(copy["manifest_trust"]["generation"], digest)
     )
+
+    def read_member(relative, limit=65536):
+        if detached:
+            return workspace.published_metadata(relative, observed, limit)
+        source = root / relative
+        if relative == signature_member:
+            source = args.inventory.parent / copy["signature_set"]
+        elif relative.parent == Path("refs") and args.reference_file:
+            source = args.reference_file
+        return read_pinned(source, observed, limit)
+
+    manifest_member = Path("manifests") / digest
+    encoded = read_member(manifest_member, MAX_REPOSITORY_MANIFEST_BYTES)
     if hashlib.sha256(encoded).hexdigest() != digest:
         raise ValueError("manifest changed")
     manifest = json.loads(encoded, object_pairs_hook=unique_fields)
     objects = native_objects(manifest)
-    ref, seal, revision = publication(
-        root, digest, manifest, args.reference_file, observed
-    )
-    signature = read_pinned(
-        args.inventory.parent / copy["signature_set"], observed, 65536
-    )
+    ref, seal, revision = publication(digest, manifest, read_member)
+    signature = read_member(signature_member)
+    # Check the inventory commitment even during planning and bounded copies.
+    # The independent verifier still authenticates both signatures before publish.
+    signature_digest = hashlib.sha256(signature).hexdigest()
+    if signature_digest != copy["manifest_trust"]["signature_set_sha256"]:
+        raise ValueError("detached signatures differ from inventory")
     backup_id = manifest["backup_id"]
     manifest_size = len(encoded)
     del manifest
-    unpublished = workspace.metadata(workspace.refs / backup_id, ref)
-    observed.append(recovery_generation(unpublished))
-    workspace.metadata(Path("manifests") / digest, encoded)
+    signature_path = args.destination.absolute() / signature_member
+    if workspace is not None and not detached:
+        workspace.metadata(workspace.refs / backup_id, ref)
+        workspace.metadata(manifest_member, encoded)
+        staged_seal = workspace.metadata(Path("seals") / digest, seal)
+        observed.append(recovery_generation(staged_seal))
+        workspace.metadata(signature_member, signature)
+        observed.append(recovery_generation(signature_path))
     del encoded
-    staged_seal = workspace.metadata(Path("seals") / digest, seal)
-    observed.append(recovery_generation(staged_seal))
-    signature_path = workspace.metadata(
-        attestation_path(copy["manifest_trust"]["generation"], digest), signature
-    )
-    observed.append(recovery_generation(signature_path))
     for obj in objects:
         relative = Path("blobs/sha256") / obj["content_sha256"]
         size = obj["logical_size_bytes"]
@@ -212,30 +354,33 @@ def copy_generation(args, copy, workspace, observed, copied):
         if args.max_input_bytes is not None and size > args.max_input_bytes:
             raise ValueError("archive exceeds configured limit")
         copied[relative] = size
-        if workspace.verify_published:
-            # Check the exact published roster without reopening the donor
-            # blobs. verify_generation authenticates the destination bytes.
+        if workspace is not None and workspace.published:
+            # Both a post-rename retry and a final receipt recheck must
+            # authenticate the installed blobs in place, without recopying.
             with workspace.output(relative, size):
                 pass
             continue
-        pins = pin_file(root / relative)
+        pins = pin_file((published_root or root) / relative)
         observed.extend(pins)
         if pins[0][1][2] != size:
             raise ValueError("invalid object length")
-        if not workspace.blob(relative, pins, size):
+        if workspace is not None and not workspace.blob(relative, pins, size):
             return None
     # Keep only the commitment and identity between passes. Release the
     # decoded manifest and member map before processing another generation.
     publication_files = {
         "refs/" + backup_id: ref,
         "seals/" + digest: seal,
-        str(signature_path.relative_to(workspace.root)): signature,
     }
     members = {
         name: {"size_bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
         for name, raw in publication_files.items()
     }
     members["manifests/" + digest] = {"size_bytes": manifest_size, "sha256": digest}
+    members[str(signature_member)] = {
+        "size_bytes": len(signature),
+        "sha256": signature_digest,
+    }
     commitment = generation_digest(members, blobs=objects)
     return backup_id, signature_path, commitment, revision
 
@@ -253,6 +398,12 @@ def verify_generation(args, copy, destination, verified_pins, blob_reports, prep
         blob_reports,
     )
     if report["status"] != "verified":
+        if report.get("reason") == "verification_timeout":
+            # Keep the private bytes under the original marker. Resume must
+            # authenticate the complete selection before publishing any refs.
+            raise TimeoutError(
+                errno.ETIMEDOUT, "native recovery verification timed out"
+            )
         raise ValueError("unverified recovery inputs")
     verified_pins.update(verified[copy["ref"]])
     return {
@@ -275,6 +426,20 @@ def main(argv=None):
     parser.add_argument("inventory", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Plan unique bytes and pinned generations without writing or authenticating payloads",
+    )
+    parser.add_argument(
+        "--expect-plan-sha256",
+        help="Require the SHA-256 of the approved dry-run output for staging and every retry",
+    )
+    mode.add_argument(
+        "--cancel",
+        action="store_true",
+        help="Permanently stop a private unpublished staging plan and retain its files",
+    )
+    mode.add_argument(
         "--verify-published",
         action="store_true",
         help="Reissue a receipt for an intact published repository without writing it",
@@ -284,6 +449,10 @@ def main(argv=None):
         action="store_true",
         help="Revalidate and continue an interrupted private staging directory",
     )
+    parser.add_argument(
+        "--published-receipt-sha256",
+        help="With --verify-published, check the entire selection against an externally approved staging receipt without the donor repository",
+    )
     parser.add_argument("--inventory-sha256", required=True)
     parser.add_argument(
         "--ref",
@@ -291,9 +460,9 @@ def main(argv=None):
         action="append",
         help="inventory reference (repeat for distinct backup IDs from one repository)",
     )
-    parser.add_argument("--antfly", required=True)
-    for field in ("destination", "manifest-openssl-library"):
-        parser.add_argument("--" + field, type=Path, required=True)
+    parser.add_argument("--antfly")
+    parser.add_argument("--destination", type=Path, required=True)
+    parser.add_argument("--manifest-openssl-library", type=Path)
     for field in (
         "reference-file",
         "archive-keyring",
@@ -302,7 +471,10 @@ def main(argv=None):
     ):
         parser.add_argument("--" + field, type=Path)
     parser.add_argument(
-        "--timeout", type=int, default=900, help="Authentication timeout in seconds"
+        "--timeout",
+        type=int,
+        default=900,
+        help="Authentication timeout per generation in seconds. After timeout, use --resume or --cancel on the private copy",
     )
     parser.add_argument(
         "--max-copy-bytes",
@@ -317,7 +489,7 @@ def main(argv=None):
     except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
         print("Native recovery staging unverified", file=sys.stderr)
         return 2
-    print(json.dumps(report, sort_keys=True))
+    sys.stdout.write(receipt_bytes(report).decode("ascii"))
     return 3 if report["status"] == "pending" else 0
 
 

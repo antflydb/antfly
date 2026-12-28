@@ -414,6 +414,7 @@ pub fn transitionMutatesRelationSource(command: anytype) bool {
         .apply_fk_initial_create,
         .reserve_managed_table,
         .publish_managed_table,
+        .apply_managed_checkpoint_successor,
         .upsert_table,
         .compare_and_replace_table,
         .remove_table,
@@ -494,6 +495,23 @@ pub const StatementSplitStepCheck = struct {
     record: [32]u8,
 };
 
+/// Process-local request only. Never place the keyring locator in the seed
+/// topology, the exported logical catalog or any replication message.
+pub const ProtectedCheckpointTarget = struct {
+    path: []const u8,
+    generation: []const u8,
+    keyring_path: []const u8,
+
+    pub fn valid(self: @This()) bool {
+        return validPath(self.path) and validPath(self.keyring_path) and
+            @import("../../storage/hot_standby/validation.zig").isIdentifier(self.generation);
+    }
+
+    fn validPath(path: []const u8) bool {
+        return path.len > 0 and path.len <= 4096 and std.mem.indexOfScalar(u8, path, 0) == null;
+    }
+};
+
 pub const CatalogProjectionRequest = union(enum) {
     statement_protocol: void,
     // Closed extension-family projections use the existing owned JSON CABI.
@@ -515,6 +533,8 @@ pub const CatalogProjectionRequest = union(enum) {
     catalog_policy_definition: system_catalog.PolicyRead,
     catalog_export: void,
     catalog_checkpoint: []const u8,
+    protected_catalog_checkpoint: ProtectedCheckpointTarget,
+    export_protected_ha_checkpoint: ProtectedCheckpointTarget,
     catalog_checkpoint_projection: @import("../../system_catalog/projection.zig").Export.NativeCheckpoint,
     catalog_export_standalone_portable: void,
     sql_population_lineage: @import("../../system_catalog/server_call.zig").SqlPopulationLineageRequest,

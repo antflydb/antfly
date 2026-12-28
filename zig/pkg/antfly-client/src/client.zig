@@ -759,7 +759,10 @@ pub const AntflyClient = struct {
         const job = resp.data.?.value;
         if (job.job_id.len == 0 or !std.mem.eql(u8, job.backup_id, body.backup_id) or !std.mem.eql(u8, job.scope, "table"))
             return error.InvalidRestoreResponse;
-        try verifyDestinationPolicy(body.destination_primary_key_policy_id, job);
+        if (body.destination_primary_key_policy_id) |policy| {
+            try verifyDestinationPolicy(policy, job);
+            try verifyNativeAdmission(job, options.idempotency_key);
+        }
         return resp;
     }
 
@@ -769,6 +772,54 @@ pub const AntflyClient = struct {
         const policy = expected orelse return;
         const pinned = job.destination_primary_key_policy_id orelse return error.RestoreDestinationKeyPolicyMismatch;
         if (!std.mem.eql(u8, policy, pinned)) return error.RestoreDestinationKeyPolicyMismatch;
+    }
+
+    const native_digests = .{ "native_manifest_sha256", "manifest_mldsa_key_sha256", "manifest_slhdsa_key_sha256" };
+
+    fn validNativeIdentity(value: ?[]const u8) bool {
+        const hex = value orelse return false;
+        return hex.len == 64 and !std.mem.allEqual(u8, hex, '0') and
+            std.mem.indexOfNone(u8, hex, "0123456789abcdef") == null;
+    }
+
+    // A signed table restore must return the exact admission that can be
+    // replayed after failover. Generic jobs and detached historical reads
+    // intentionally have no such requirement.
+    fn verifyNativeAdmission(job: openapi.types.RestoreJob, key: ?[]const u8) !void {
+        if (std.mem.trim(u8, job.job_id, " \r\n\t").len == 0 or
+            std.mem.trim(u8, job.table_name orelse "", " \r\n\t").len == 0) return error.InvalidRestoreResponse;
+        if (key) |expected| {
+            if (!std.mem.eql(u8, expected, job.idempotency_key orelse return error.InvalidRestoreResponse))
+                return error.InvalidRestoreResponse;
+        }
+        if ((job.manifest_policy_generation orelse 0) == 0 or !validNativeIdentity(job.manifest_repository_id))
+            return error.RestoreManifestPolicyMismatch;
+        const empty_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        inline for (native_digests) |name| {
+            const digest = @field(job, name);
+            if (!validNativeIdentity(digest) or std.mem.eql(u8, digest.?, empty_sha256))
+                return error.RestoreManifestPolicyMismatch;
+        }
+    }
+
+    /// Compare each observation with the accepted job, including after a
+    /// worker change. A new attempt may advance without changing admission.
+    pub fn verifyRestoreProgress(initial: openapi.types.RestoreJob, observed: openapi.types.RestoreJob) !void {
+        if (!std.mem.eql(u8, initial.job_id, observed.job_id)) return error.InvalidRestoreResponse;
+        const policy = initial.destination_primary_key_policy_id orelse return;
+        try verifyDestinationPolicy(policy, observed);
+        if (!std.mem.eql(u8, initial.backup_id, observed.backup_id) or
+            !std.mem.eql(u8, initial.scope, observed.scope) or
+            !std.mem.eql(u8, initial.table_name orelse "", observed.table_name orelse "") or
+            !std.mem.eql(u8, initial.idempotency_key orelse "", observed.idempotency_key orelse ""))
+            return error.InvalidRestoreResponse;
+        if (initial.manifest_policy_generation != observed.manifest_policy_generation)
+            return error.RestoreManifestPolicyMismatch;
+        inline for (native_digests ++ .{"manifest_repository_id"}) |name| {
+            const expected = @field(initial, name) orelse return error.RestoreManifestPolicyMismatch;
+            if (!std.mem.eql(u8, expected, @field(observed, name) orelse ""))
+                return error.RestoreManifestPolicyMismatch;
+        }
     }
 
     pub fn clusterBackup(self: *AntflyClient, body: openapi.types.ClusterBackupRequest) !openapi.ApiResponse(openapi.types.ClusterBackupResponse) {

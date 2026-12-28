@@ -227,7 +227,7 @@ def test_data_listener_is_credential_free(monkeypatch):
         check(302)
 
 
-def test_outage_counts_only_interior_rounds(monkeypatch):
+def test_outage_counts_only_interior_rounds(monkeypatch, capsys):
     states = iter(
         [
             "ok",
@@ -247,6 +247,15 @@ def test_outage_counts_only_interior_rounds(monkeypatch):
     result = runner.observe_outage(
         ROOTS, None, None, data_root=ROOTS[0], minimum=0.001, clients=6
     )
+    assert result["data_root"] == ROOTS[0]
+    log = capsys.readouterr()
+    assert ROOTS[0] not in log.out + log.err
+    ready, confirmed, finished = log.out.splitlines()
+    assert ready == "tenant_outage_ready data"
+    assert confirmed == "tenant_outage_confirmed data"
+    assert json.loads(finished.removeprefix("tenant_outage ")) == {
+        k: v for k, v in result.items() if k not in ("data_root", "endpoint")
+    }
     assert result["during_checks"] == [2, 2, 2]
     assert result["verified_pairs"] == [4, 4, 4]
     assert result["verified_tenants"] == [1, 1, 1]

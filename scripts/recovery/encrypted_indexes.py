@@ -15,6 +15,7 @@
 
 """Shared graph recovery probes and physical checks for encrypted indexes."""
 
+import hashlib
 import json
 import stat
 import subprocess
@@ -24,9 +25,17 @@ from pathlib import Path
 
 from .authority import digest_pinned, pin_file
 from .evidence import frozen_checkpoint
-from .generations import current_generations, recovery_generation, root_generation
+from .generations import (
+    current_generations,
+    path_absent,
+    recovery_generation,
+    root_generation,
+)
 from .index_controls import (
+    CONTROL_SEGMENT_KINDS,
+    GENERATION,
     LEANN_FILES,
+    ROOT_POINTER,
     IndexPayloads,
     SecondaryWal,
     checkpoint_members,
@@ -34,6 +43,8 @@ from .index_controls import (
     posting_authority,
     posting_index_name,
     secondary_members,
+    validate_authority_pin,
+    verify_index_parent,
 )
 from .key_dependency import EnvelopeDependency, valid_cipher_count
 
@@ -195,15 +206,20 @@ def _payload_files(lane):
         yield path
 
 
-def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
-    verify = partial(_verify_index_file, binary, primary, owner, ring, name)
-    stores = [
+def index_lsm_stores(primary, name, subdir=""):
+    """Enumerate the live primary and its repair shadows, excluding frozen roots."""
+    return [
         path / subdir
         for path in primary.rglob("indexes/*")
         if path.name == name
         and _index_owner(path, {primary}) == primary
         and ((path / subdir / "wal").is_dir() or (path / subdir / "runs").is_dir())
     ]
+
+
+def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
+    verify = partial(_verify_index_file, binary, primary, owner, ring, name)
+    stores = index_lsm_stores(primary, name, subdir)
     if not stores:
         raise ValueError(f"missing {scope} index store: {primary}")
     verified = set()
@@ -292,6 +308,84 @@ def _require_fields(report, path, **expected):
             raise ValueError(f"index member differs from native {field}: {path}")
 
 
+def _index_inventory(owners, copies, family):
+    """Bind selected stopped members and their envelopes to the same scan."""
+    required = {owner / "directory.key" for owner in owners}
+    if not required:
+        raise ValueError(f"missing {family} primary")
+    parents = {}
+    observed = []
+    members = []
+    for row in copies:
+        if "disposition" in row:
+            continue
+        if row.get("format") != "directory_key":
+            members.append(row)
+            continue
+        key = Path(row["path"])
+        if key not in required:
+            continue
+        if key in parents:
+            raise ValueError(f"duplicate {family} envelope: {key}")
+        if (
+            not isinstance(row.get("owner"), str)
+            or not row["owner"].strip()
+            or (
+                "recovery_profile" in row
+                and (
+                    not isinstance(row["recovery_profile"], str)
+                    or not row["recovery_profile"].strip()
+                )
+            )
+            or key.is_symlink()
+            or not key.is_file()
+        ):
+            raise ValueError(f"invalid {family} envelope: {key}")
+        pins = pin_file(key)
+        if row.get("sha256") != digest_pinned(pins):
+            raise ValueError(f"stale {family} envelope: {key}")
+        observed.extend(pins)
+        parents[key] = row
+    if required - parents.keys():
+        raise ValueError(f"missing retained {family} envelope")
+
+    def require_digest(path, digest):
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError(f"unexpected {family} member type: {path}")
+        pins = pin_file(path)
+        if digest != digest_pinned(pins):
+            raise ValueError(f"stale {family} member digest: {path}")
+        observed.extend(pins)
+
+    def verify(envelope, row, **identity):
+        verify_index_parent(Path(), parents[envelope], row)
+        path = Path(row["path"])
+        _require_fields(row, path, **identity)
+        if row["format"] == "directory_index_checkpoint":
+            # The native verifier authenticates the entire sealed tree. Its
+            # outer digest is not a file hash, so pin the manifest here.
+            require_digest(path / "manifest.bin", row.get("manifest_sha256"))
+        else:
+            require_digest(path, row.get("sha256"))
+        validate_authority_pin(row)
+        if (
+            row["format"] == "directory_index_control"
+            and row.get("kind") == "hbc_posting"
+        ):
+            authority = path.with_name("AUTHORITY")
+            if path_absent(authority):
+                if "authority_sha256" in row:
+                    raise ValueError(f"missing posting authority: {path}")
+                observed.append((authority, None))
+            else:
+                require_digest(authority, row.get("authority_sha256"))
+
+    for member in members:
+        yield verify, member
+    if not current_generations(observed):
+        raise ValueError(f"{family} envelope or member changed during verification")
+
+
 def partition_vector_files(paths, primaries):
     """Assign each physical member to its nearest declared primary exactly once."""
     grouped = {}
@@ -320,8 +414,55 @@ def native_vector_files(primary):
     return partition_vector_files(primary.rglob("*"), {primary}).get(primary, {})
 
 
+def verify_vector_inventory(primaries, copies):
+    """Reconcile active and retained files independently of checkpoint membership."""
+    expected = {}
+    primaries = set(primaries)
+    if not primaries:
+        raise ValueError("missing vector primary")
+    paths = (
+        path
+        for root in primaries
+        if not any(parent in primaries for parent in root.parents)
+        for path in root.rglob("*")
+    )
+    grouped = partition_vector_files(paths, primaries)
+    for primary in primaries:
+        files = grouped.get(primary, {})
+        if not any(
+            row["format"] == "directory_index_control" for row in files.values()
+        ):
+            raise ValueError(f"missing vector checkpoint: {primary}")
+        for path, identity in files.items():
+            if identity["format"] == "directory_index_wal" and not path.stat().st_size:
+                # An empty file has no encrypted frames or committed extent.
+                continue
+            expected[path] = (primary / "directory.key", identity)
+
+    for verify, row in _index_inventory(primaries, copies, "vector"):
+        if (
+            row.get("format")
+            not in (
+                "directory_index_control",
+                "directory_index_wal",
+                "directory_source_control",
+            )
+            and row.get("kind") not in CONTROL_SEGMENT_KINDS.values()
+        ):
+            continue
+        path = Path(row["path"])
+        entry = expected.pop(path, None)
+        if entry is None or Path(row["envelope"]) != entry[0]:
+            raise ValueError(f"unexpected vector member or envelope: {path}")
+        verify(entry[0], row, **entry[1])
+    if expected:
+        raise ValueError(f"missing vector member: {next(iter(expected))}")
+
+
 @_stable_index_scan
-def verify_dense_postings(binary, primary, owner, ring, name, *additional):
+def verify_dense_postings(
+    binary, primary, owner, ring, name, *additional, recovery_notes=None
+):
     """Authenticate all stores and require a checkpoint for each requested index."""
     files = native_vector_files(primary)
 
@@ -341,6 +482,7 @@ def verify_dense_postings(binary, primary, owner, ring, name, *additional):
     unbound = set()
     committed = {}
     active = set()
+    controls = {}
     descriptors = {}
     postings = set()
     for path, identity in files.items():
@@ -352,6 +494,11 @@ def verify_dense_postings(binary, primary, owner, ring, name, *additional):
         )
         if control["control_cipher"] != "aes256-gcm":
             raise ValueError("invalid index control cipher")
+        if recovery_notes is not None:
+            controls[path.parent] = (
+                control["active_extent"],
+                control["sealed_extents"],
+            )
         for member, descriptor in checkpoint_members(path, identity, control):
             if "committed_bytes" in descriptor:
                 committed[member] = descriptor["committed_bytes"]
@@ -430,6 +577,19 @@ def verify_dense_postings(binary, primary, owner, ring, name, *additional):
                 raise ValueError(f"invalid authenticated WAL coverage: {path}")
             if prefix is not None and not report["checkpoint_at_eof"]:
                 unbound.add(path)
+            if path in unbound and recovery_notes is not None:
+                # Diagnostics only. Physical frames never prove a committed
+                # boundary without an authenticated checkpoint.
+                stat = path.stat()
+                current, sealed = controls.get(path.parent, (None, []))
+                recovery_notes[path] = {
+                    "size": stat.st_size,
+                    "inode": stat.st_ino,
+                    "generation": identity["generation"],
+                    "active_extent": current,
+                    "sealed_extents": sealed,
+                    "checkpoint_at_eof": report.get("checkpoint_at_eof"),
+                }
     # Physical verification covers all frames. The writer must still
     # publish the committed cut for an active suffix before retirement.
     return unbound
@@ -445,6 +605,73 @@ def verify_graph_files(binary, primary, owner, ring, name="links"):
         roots.append({store.parent for store in stores})
     if roots[0].isdisjoint(roots[1]):
         raise ValueError("graph directions belong to different generations")
+
+
+def verify_graph_inventory(primaries, copies, name="links"):
+    """Reconcile stopped graph generations, including incomplete repair shadows."""
+    _verify_lsm_inventory(primaries, copies, name, "graph")
+
+
+def verify_sparse_inventory(primaries, copies, name="terms"):
+    """Reconcile live and retained sparse LSMs, including root pointers."""
+    _verify_lsm_inventory(primaries, copies, name, "sparse")
+
+
+def _verify_lsm_inventory(primaries, copies, name, family):
+    primaries = set(primaries)
+    owners = set(primaries)
+    files = {}
+    for primary in primaries:
+        if any(parent in primaries for parent in primary.parents):
+            continue
+        for root in primary.rglob("indexes/*"):
+            if root.name != name:
+                continue
+            if not stat.S_ISDIR(root.lstat().st_mode):
+                raise ValueError(f"unexpected {family} root: {root}")
+            owners.add(_index_owner(root, primaries))
+            for path in root.rglob("*"):
+                if path.is_symlink():
+                    raise ValueError(f"unexpected {family} link: {path}")
+                if not path.is_dir():
+                    files[path] = recovery_generation(path)[1]
+
+    expected = {}
+    directions = {}
+    for owner, path, identity in secondary_members(files, owners):
+        expected[path] = (owner, identity)
+        if identity["format"] in (
+            "directory_manifest_artifact",
+            "directory_index_checkpoint",
+        ):
+            root = (
+                path
+                if identity["format"] == "directory_index_checkpoint"
+                else path.parent
+            )
+            if family == "sparse" and identity.get("lsm_scope") == "sparse":
+                directions.setdefault((owner, root), set()).add("sparse")
+            elif family == "graph" and root.name in ("forward", "reverse"):
+                directions.setdefault((owner, root.parent), set()).add(
+                    identity["lsm_scope"]
+                )
+
+    required = {"sparse"} if family == "sparse" else {"graph_forward", "graph_reverse"}
+    complete = {owner for (owner, _), lanes in directions.items() if lanes == required}
+    if primaries - complete:
+        if family == "sparse":
+            raise ValueError("missing sparse index on a primary")
+        raise ValueError("missing paired graph directions on a primary")
+    for verify, row in _index_inventory(owners, copies, family):
+        if row.get("index_name") != name:
+            continue
+        path = Path(row["path"])
+        entry = expected.pop(path, None)
+        if entry is None or Path(row["envelope"]) != entry[0] / "directory.key":
+            raise ValueError(f"unexpected {family} member or envelope: {path}")
+        verify(entry[0] / "directory.key", row, **entry[1])
+    if expected:
+        raise ValueError(f"missing retained {family} envelope or member")
 
 
 def _text_generations(primaries, name):
@@ -474,100 +701,236 @@ def verify_text_inventory(primaries, copies, name="full_text_index_v0"):
         expected[path] = owner / "directory.key"
     if missing := primaries - found:
         raise ValueError(f"missing text segments: {next(iter(missing))}")
-    # A caller checking live primaries may also discover retained copies.
-    # Require the independently inventoried parent for each of them.
-    retained = {owner / "directory.key" for owner in found - primaries}
-    for row in copies:
-        if "disposition" in row:
-            continue
-        if row.get("format") == "directory_key":
-            retained.discard(Path(row["path"]))
+    for verify, row in _index_inventory(found, copies, "text"):
         if row.get("kind") != "text_segment" or row.get("index_name") != name:
             continue
         path = Path(row["path"])
         envelope = expected.pop(path, None)
         if envelope is None or Path(row["envelope"]) != envelope:
             raise ValueError(f"unexpected text segment or envelope: {path}")
-        _require_fields(
+        verify(
+            envelope,
             row,
-            path,
             format="directory_index_artifact",
             artifact_id=int(path.stem),
         )
-    if retained:
-        raise ValueError("missing retained text envelope")
     if expected:
         raise ValueError(f"missing text segment in inventory: {next(iter(expected))}")
 
 
-def _leann_paths(primary, name, filename):
-    paths = [
-        path
-        for path in primary.rglob("indexes/*/leann.*")
-        if path.name in LEANN_FILES
-        and path.parent.name == name
-        and _index_owner(path, {primary}) == primary
+def _leann_generations(primaries, name):
+    owners = set(primaries)
+    files = {}
+    for primary in primaries:
+        if any(p in primaries for p in primary.parents):
+            continue
+        for index in primary.rglob("indexes/*"):
+            if index.name != name:
+                continue
+            if not stat.S_ISDIR(index.lstat().st_mode):
+                raise ValueError(f"unexpected LEANN index directory: {index}")
+            for path in index.iterdir():
+                if not path.name.startswith(("leann.", ROOT_POINTER, GENERATION)):
+                    continue
+                if not stat.S_ISREG(path.lstat().st_mode) or (
+                    path.name.startswith("leann.") and path.name not in LEANN_FILES
+                ):
+                    raise ValueError(f"unexpected LEANN graph file: {path}")
+                owners.add(_index_owner(path, primaries))
+                files[path] = recovery_generation(path)[1]
+    # The collector owns the placement rules for pointers and generation
+    # manifests, including unfinished publications in retained shadows.
+    yield from secondary_members(files, owners)
+
+
+def _leann_probe(binary, primary, owner, ring, name, path, kind, role=0):
+    report = _verify_index_file(
+        binary,
+        primary,
+        owner,
+        ring,
+        name,
+        "index-artifact",
+        path,
+        kind,
+        str(role),
+        name,
+    )
+    _require_fields(
+        report, path, kind=kind, artifact_id=role, index_cipher="aes256-gcm"
+    )
+    if kind == "index_generation":
+        target = path.parent.relative_to(primary).as_posix().encode()
+        _require_fields(report, path, target_sha256=hashlib.sha256(target).hexdigest())
+    return report
+
+
+def _leann_selected(primary, name, filename, control):
+    """Only the authenticated canonical pointer can select a repair generation."""
+    if not name or Path(name).name != name or name in (".", ".."):
+        raise ValueError("invalid LEANN index name")
+    canonical = primary / "indexes" / name
+    pointer = canonical / ROOT_POINTER
+    for path in (primary, canonical.parent, canonical):
+        if path.is_symlink():
+            raise ValueError(f"linked LEANN index directory: {path}")
+    if path_absent(pointer):
+        return canonical / filename
+    selection = control(pointer, "active_index_root")
+    _require_fields(selection, pointer, native_v2=False)
+    digest = selection.get("target_sha256")
+    # The CLI does not expose decrypted paths. Compare a digest of the
+    # complete primary-relative path, never a basename or a generation age.
+    matches = [
+        shadow / "indexes" / name
+        for shadow in primary.glob(".repair-shadow-*")
+        if hashlib.sha256(f"{shadow.name}/indexes/{name}".encode()).hexdigest()
+        == digest
     ]
-    if primary / "indexes" / name / filename not in paths:
-        raise ValueError(f"missing live LEANN graph: {primary}")
-    for path in paths:
-        if path.name != filename:
-            raise ValueError(f"unexpected LEANN writer role: {path}")
-    return paths
+    if len(matches) != 1:
+        raise ValueError(f"missing authenticated LEANN generation: {pointer}")
+    (selected,) = matches
+    for directory in (selected.parent.parent, selected.parent, selected):
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            raise ValueError(f"invalid LEANN generation directory: {directory}")
+    manifest = selected / GENERATION
+    generation = control(manifest, "index_generation")
+    _require_fields(generation, manifest, target_sha256=digest, native_v2=False)
+    return selected / filename
 
 
-def verify_leann_inventory(primaries, copies, name, *, replicated):
+def verify_active_leann(binary, primary, owner, ring, name, *, replicated):
+    """Authenticate the serving graph without freezing unrelated live files."""
+    filename = "leann.replica" if replicated else "leann.store"
+    pins = [*pin_file(binary), *pin_file(ring)]
+
+    def pin(path):
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError(f"invalid LEANN member: {path}")
+        pins.extend(pin_file(path))
+
+    pin(primary / "directory.key")
+
+    def control(path, kind):
+        pin(path)
+        return _leann_probe(binary, primary, owner, ring, name, path, kind)
+
+    path = _leann_selected(primary, name, filename, control)
+    if path_absent(path):
+        return None
+    if path.parent == primary / "indexes" / name:
+        pins.append((path.with_name(ROOT_POINTER), None))
+    pin(path)
+    _leann_probe(
+        binary, primary, owner, ring, name, path, "leann_graph", LEANN_FILES[filename]
+    )
+    if not current_generations(pins):
+        raise ValueError("active LEANN generation changed during verification")
+    return path
+
+
+def verify_leann_inventory(
+    primaries, copies, name, *, replicated, binary=None, keyring_profiles=None
+):
     """Reconcile live and repair graphs against their owning envelopes."""
     filename = "leann.replica" if replicated else "leann.store"
-    expected = {
-        path: primary / "directory.key"
-        for primary in primaries
-        for path in _leann_paths(primary, name, filename)
-    }
-    if not expected:
+    primaries = set(primaries)
+    if not primaries:
         raise ValueError("no LEANN primary supplied")
-    for row in copies:
-        if "disposition" in row or row.get("index_name") != name:
+    expected = {}
+    owners = set(primaries)
+    expected_controls = {}
+    for owner, path, identity in _leann_generations(primaries, name):
+        owners.add(owner)
+        if identity["kind"] != "leann_graph":
+            expected_controls[path] = (owner / "directory.key", identity["kind"])
+        elif path.name != filename:
+            raise ValueError(f"unexpected LEANN writer role: {path}")
+        else:
+            expected[path] = owner / "directory.key"
+    controls = {}
+    graphs = set(expected)
+    for verify, row in _index_inventory(owners, copies, "LEANN"):
+        if row.get("index_name") != name:
             continue
-        if row.get("kind") != "leann_graph":
+        kind = row.get("kind")
+        if kind not in ("active_index_root", "index_generation", "leann_graph"):
             continue
         path = Path(row["path"])
-        if expected.pop(path, None) != Path(row["envelope"]):
-            raise ValueError(f"unexpected LEANN graph or envelope: {path}")
-        _require_fields(
+        envelope = Path(row["envelope"])
+        if kind == "leann_graph":
+            if expected.pop(path, None) != envelope:
+                raise ValueError(f"unexpected LEANN graph or envelope: {path}")
+        else:
+            if expected_controls.pop(path, None) != (envelope, kind):
+                raise ValueError(f"unexpected LEANN control or envelope: {path}")
+            controls[path] = row
+        verify(
+            envelope,
             row,
-            path,
             format="directory_index_artifact",
-            artifact_id=LEANN_FILES[filename],
+            artifact_id=LEANN_FILES[filename] if kind == "leann_graph" else 0,
         )
+
+    if expected_controls:
+        raise ValueError(
+            f"missing authenticated LEANN control: {next(iter(expected_controls))}"
+        )
+
+    def control(path, kind):
+        row = controls.pop(path, None)
+        if row is None or row["kind"] != kind or binary is None or not keyring_profiles:
+            raise ValueError(f"missing authenticated LEANN control: {path}")
+        root = Path(row["envelope"]).parent
+        ring = keyring_profiles[row["recovery_profile"]]["keyring"]
+        report = _leann_probe(binary, root, row["owner"], ring, name, path, kind)
+        _require_fields(
+            report, path, sha256=row["sha256"], envelope_sha256=row["envelope_sha256"]
+        )
+        return report
+
+    for primary in primaries:
+        selected = _leann_selected(primary, name, filename, control)
+        if selected not in graphs:
+            raise ValueError(f"missing live LEANN graph: {primary}")
     if expected:
         raise ValueError(f"missing LEANN graph in inventory: {next(iter(expected))}")
+    if binary is not None or keyring_profiles is not None:
+        # The live selection consumed only the serving generation's controls.
+        for path, row in list(controls.items()):
+            control(path, row["kind"])
 
 
 @_stable_index_scan
 def verify_leann_files(binary, primary, owner, ring, name, *, replicated):
     """Authenticate each graph against the selected placement's writer role."""
     filename = "leann.replica" if replicated else "leann.store"
-    role = LEANN_FILES[filename]
-    for path in _leann_paths(primary, name, filename):
-        report = _verify_index_file(
+    active = verify_active_leann(
+        binary, primary, owner, ring, name, replicated=replicated
+    )
+    if active is None:
+        raise ValueError(f"missing live LEANN graph: {primary}")
+    for root, path, identity in _leann_generations({primary}, name):
+        if root != primary or path == active:
+            continue
+        if identity["kind"] != "leann_graph":
+            # The live probe already authenticated the selected controls.
+            if path.name == GENERATION and path.parent != active.parent:
+                _leann_probe(
+                    binary, primary, owner, ring, name, path, "index_generation"
+                )
+            continue
+        if path.name != filename:
+            raise ValueError(f"unexpected LEANN writer role: {path}")
+        _leann_probe(
             binary,
             primary,
             owner,
             ring,
             name,
-            "index-artifact",
             path,
             "leann_graph",
-            str(role),
-            name,
-        )
-        _require_fields(
-            report,
-            path,
-            kind="leann_graph",
-            artifact_id=role,
-            index_cipher="aes256-gcm",
+            LEANN_FILES[filename],
         )
 
 

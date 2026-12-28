@@ -82,9 +82,20 @@ pub fn countPrimaryDocuments(
     store: *docstore_mod.DocStore,
     byte_range: types.ByteRange,
 ) !u64 {
+    return countWithArtifacts(alloc, store, byte_range, {});
+}
+
+/// Range publication needs both source and artifact counts from one
+/// snapshot. Callers without artifact counters pay only for source rows.
+pub fn countWithArtifacts(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    byte_range: types.ByteRange,
+    visitor: anytype,
+) !u64 {
     var txn = try store.beginReadTxn();
     defer txn.abort();
-    return try countPrimaryDocumentsFromTxn(alloc, store, &txn, byte_range);
+    return try countPrimaryDocumentsFromTxn(alloc, store, &txn, byte_range, visitor);
 }
 
 fn countPrimaryDocumentsFromTxn(
@@ -92,6 +103,7 @@ fn countPrimaryDocumentsFromTxn(
     store: *docstore_mod.DocStore,
     txn: *docstore_mod.DocStore.Txn,
     byte_range: types.ByteRange,
+    visitor: anytype,
 ) !u64 {
     const lower = try internal_keys.documentRangeLowerAlloc(alloc, byte_range.start);
     defer alloc.free(lower);
@@ -100,16 +112,20 @@ fn countPrimaryDocumentsFromTxn(
 
     const CountState = struct {
         count: u64 = 0,
+        artifacts: @TypeOf(visitor),
 
-        fn scanEntry(ctx: ?*anyopaque, key: []const u8, _: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
+        fn scanEntry(ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
             const state: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-            if (internal_keys.isStoredDocumentRowKey(key)) state.count = std.math.add(u64, state.count, 1) catch
-                return error.RangeDocumentCountOverflow;
+            if (internal_keys.isStoredDocumentRowKey(key)) {
+                state.count = std.math.add(u64, state.count, 1) catch return error.RangeDocumentCountOverflow;
+            } else if (@TypeOf(visitor) != void) {
+                try state.artifacts.observe(key, value);
+            }
             return .@"continue";
         }
     };
 
-    var state = CountState{};
+    var state = CountState{ .artifacts = visitor };
     try store.scanReadTxnWithContext(txn, lower, if (upper) |key| key else "", .{}, &state, CountState.scanEntry);
     return state.count;
 }
@@ -130,7 +146,7 @@ pub fn loadOrCountFromTxn(
     txn: *docstore_mod.DocStore.Txn,
     byte_range: types.ByteRange,
 ) !u64 {
-    return (try loadFromTxn(txn)) orelse try countPrimaryDocumentsFromTxn(alloc, store, txn, byte_range);
+    return (try loadFromTxn(txn)) orelse try countPrimaryDocumentsFromTxn(alloc, store, txn, byte_range, {});
 }
 
 /// Appends the range-local cardinality transition to the caller's atomic

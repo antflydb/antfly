@@ -61,6 +61,55 @@ pub const RelationalReadView = @import("../storage/relational_read_view.zig").Vi
 /// Backpressure-aware byte sink for NDJSON scans. `start` is invoked exactly
 /// once after routing proves the table exists and before the first byte (also
 /// for an empty result). A write error aborts storage iteration immediately.
+/// One response budget across every owner and transport chunk. Keep ordinary
+/// document scans streaming. Typed rows and authorized pages are bounded.
+pub const ScanResponseCapture = struct {
+    alloc: std.mem.Allocator,
+    bytes: std.ArrayListUnmanaged(u8) = .empty,
+    max_bytes: usize,
+
+    pub fn init(alloc: std.mem.Allocator, opts: db_types.ScanOptions) ScanResponseCapture {
+        if (opts.isRelational() or opts.row_policy_principal_proof.len != 0) return initProtected(alloc);
+        return .{ .alloc = alloc, .max_bytes = std.math.maxInt(usize) };
+    }
+
+    /// A credential or filter can require bounded publication even when
+    /// there is no signed row-policy proof on the storage request.
+    pub fn initProtected(alloc: std.mem.Allocator) ScanResponseCapture {
+        return .{ .alloc = alloc, .max_bytes = 16 * 1024 * 1024 };
+    }
+
+    pub fn deinit(self: *ScanResponseCapture) void {
+        self.bytes.deinit(self.alloc);
+    }
+
+    pub fn publish(self: *ScanResponseCapture, downstream: ScanStreamSink) !void {
+        try downstream.start();
+        if (self.bytes.items.len != 0) try downstream.write(self.bytes.items);
+    }
+
+    pub fn append(self: *ScanResponseCapture, bytes: []const u8) !void {
+        // Check before growing or copying, including for oversized first chunks.
+        if (bytes.len > self.max_bytes -| self.bytes.items.len) return error.RelationalRowsOutputBudgetExceeded;
+        try self.bytes.appendSlice(self.alloc, bytes);
+    }
+
+    pub fn finish(self: *ScanResponseCapture) !ScanResponse {
+        return .{ .ndjson = try self.bytes.toOwnedSlice(self.alloc) };
+    }
+
+    pub fn sink(self: *ScanResponseCapture) ScanStreamSink {
+        return .{ .context = self, .start_fn = start, .write_fn = write };
+    }
+
+    fn start(_: ?*anyopaque) anyerror!void {}
+
+    fn write(raw: ?*anyopaque, bytes: []const u8) anyerror!void {
+        const self: *ScanResponseCapture = @ptrCast(@alignCast(raw orelse return error.InvalidArgument));
+        try self.append(bytes);
+    }
+};
+
 pub const ScanStreamSink = @import("../runtime_scan_sink.zig").ScanStreamSink;
 
 pub const ContentHashEntry = struct {
@@ -679,6 +728,7 @@ pub const TableReadSource = struct {
             table_name: []const u8,
             doc_key: []const u8,
             consistency: read_gate.ReadConsistency,
+            opts: db_types.LookupOptions,
         ) anyerror!?db_types.DocumentArtifactManifestList = null,
         document_artifact_manifest_group_local: ?*const fn (
             ptr: *anyopaque,
@@ -708,8 +758,9 @@ pub const TableReadSource = struct {
             table_name: []const u8,
             doc_key: []const u8,
             consistency: read_gate.ReadConsistency,
+            opts: db_types.LookupOptions,
         ) anyerror!?db_types.DocumentArtifactManifestList = null,
-        document_artifact_manifests_group_local_routed: ?*const fn (*anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, u64, []const u8, []const u8, read_gate.ReadConsistency) anyerror!?db_types.DocumentArtifactManifestList = null,
+        document_artifact_manifests_group_local_routed: ?*const fn (*anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, u64, []const u8, []const u8, read_gate.ReadConsistency, db_types.LookupOptions) anyerror!?db_types.DocumentArtifactManifestList = null,
         bind_incoming_graph_routes: ?*const fn (
             ptr: *anyopaque,
             cache: *IncomingGraphRouteCache,
@@ -1100,8 +1151,23 @@ pub const TableReadSource = struct {
         doc_key: []const u8,
         consistency: read_gate.ReadConsistency,
     ) !?db_types.DocumentArtifactManifestList {
+        return self.documentArtifactManifestsControlled(alloc, table_name, doc_key, consistency, .{});
+    }
+
+    pub fn documentArtifactManifestsControlled(
+        self: TableReadSource,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        doc_key: []const u8,
+        consistency: read_gate.ReadConsistency,
+        opts: db_types.LookupOptions,
+    ) !?db_types.DocumentArtifactManifestList {
+        try checkManifestControl(opts);
         const fn_ptr = self.vtable.document_artifact_manifests orelse return null;
-        return try BoundaryAbi.call("document_artifact_manifests", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name, doc_key, consistency });
+        var result = try BoundaryAbi.call("document_artifact_manifests", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name, doc_key, consistency, opts });
+        errdefer if (result) |*list| list.deinit(alloc);
+        try checkManifestControl(opts);
+        return result;
     }
 
     pub fn documentArtifactManifestsGroupLocal(
@@ -1112,12 +1178,29 @@ pub const TableReadSource = struct {
         doc_key: []const u8,
         consistency: read_gate.ReadConsistency,
     ) !?db_types.DocumentArtifactManifestList {
-        if (self.route_fence) |fence| {
+        return self.documentArtifactManifestsGroupLocalControlled(alloc, group_id, table_name, doc_key, consistency, .{});
+    }
+
+    pub fn documentArtifactManifestsGroupLocalControlled(
+        self: TableReadSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        doc_key: []const u8,
+        consistency: read_gate.ReadConsistency,
+        opts: db_types.LookupOptions,
+    ) !?db_types.DocumentArtifactManifestList {
+        try checkManifestControl(opts);
+        var result = if (self.route_fence) |fence| blk: {
             const routed = self.vtable.document_artifact_manifests_group_local_routed orelse return error.CatalogRouteFenceUnsupported;
-            return try BoundaryAbi.call("document_artifact_manifests_group_local_routed", self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, doc_key, consistency });
-        }
-        const fn_ptr = self.vtable.document_artifact_manifests_group_local orelse return null;
-        return try BoundaryAbi.call("document_artifact_manifests_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, doc_key, consistency });
+            break :blk try BoundaryAbi.call("document_artifact_manifests_group_local_routed", self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, doc_key, consistency, opts });
+        } else blk: {
+            const fn_ptr = self.vtable.document_artifact_manifests_group_local orelse return null;
+            break :blk try BoundaryAbi.call("document_artifact_manifests_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, doc_key, consistency, opts });
+        };
+        errdefer if (result) |*list| list.deinit(alloc);
+        try checkManifestControl(opts);
+        return result;
     }
 
     const visuals = @import("page_visuals.zig");

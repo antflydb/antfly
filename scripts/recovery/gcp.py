@@ -32,7 +32,10 @@ def pages(get, path, **params):
     tokens = set()
     while True:
         page = get(path, params)
-        if not isinstance(page, dict):
+        # All bucket and object scans request exactly these two fields.
+        # An empty page is valid, but an error, grouped prefix or unknown
+        # continuation cannot establish the absence of retained generations.
+        if not isinstance(page, dict) or page.keys() - {"items", "nextPageToken"}:
             raise ValueError("invalid GCS inventory page")
         items = page.get("items", [])
         if not isinstance(items, list) or any(
@@ -99,6 +102,18 @@ def metadata_client(token, *, compute):
         deadline = time.monotonic() + timeout
         with response(token, path, params, compute=compute, timeout=timeout) as stream:
             limit = 16 * 1024 * 1024
+            # read1() can return EOF on a truncated fixed-length response.
+            # Even a parseable JSON prefix must not serve as KMS evidence.
+            length = stream.getheader("Content-Length")
+            if stream.getheader("Content-Range") is not None or (
+                length is not None
+                and (
+                    stream.getheader("Transfer-Encoding") is not None
+                    or not NUMBER.fullmatch(length)
+                    or int(length) > limit
+                )
+            ):
+                raise ValueError("invalid Google Cloud metadata framing")
             body = bytearray()
             while True:
                 remaining_seconds(deadline)
@@ -108,8 +123,10 @@ def metadata_client(token, *, compute):
                 body.extend(chunk)
                 if len(body) > limit:
                     raise ValueError("Google Cloud inventory page exceeds limit")
+            if length is not None and len(body) != int(length):
+                raise ValueError("incomplete Google Cloud metadata response")
         payload = json.loads(body, object_pairs_hook=unique_fields)
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or "error" in payload:
             raise ValueError("invalid Google Cloud metadata response")
         remaining_seconds(deadline)
         return payload

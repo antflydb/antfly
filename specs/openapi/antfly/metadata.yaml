@@ -1688,7 +1688,7 @@ components:
       type: object
       additionalProperties: false
       required: [metadata_incarnation, node_id, store_id, root_incarnation, public_key]
-      properties:
+      properties: &storeRootIdentityProperties
         metadata_incarnation: {type: string, pattern: '^[0-9a-f]{32}$'}
         node_id: {type: integer, format: int64, minimum: 1}
         store_id: {type: integer, format: int64, minimum: 1}
@@ -1704,6 +1704,11 @@ components:
           type: string
           pattern: '^[0-9a-f]{64}$'
           description: Fingerprint of the ML-DSA-87 store-root verifier to enroll or observe.
+    StoreRootEnrollmentRequestIdentity:
+      type: object
+      additionalProperties: false
+      required: [metadata_incarnation, node_id, store_id, root_incarnation, public_key, pq_key_id]
+      properties: *storeRootIdentityProperties
     StoreRootMldsa87Binding:
       type: object
       additionalProperties: false
@@ -1716,7 +1721,7 @@ components:
       additionalProperties: false
       required: [identity, signature, mldsa87]
       properties:
-        identity: {$ref: '#/components/schemas/StoreRootEnrollmentIdentity'}
+        identity: {$ref: '#/components/schemas/StoreRootEnrollmentRequestIdentity'}
         signature:
           type: string
           pattern: '^[0-9a-f]{128}$'

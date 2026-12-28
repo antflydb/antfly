@@ -30,7 +30,7 @@ from recovery.drills import (
     verify_denial_diagnostic,
 )
 from recovery.key_dependency import EnvelopeDependency
-from recovery.kind import LITE_REJECTIONS, main
+from recovery.kind import LITE_REJECTIONS, binary_digest, main
 
 
 def require(condition, message):
@@ -38,8 +38,9 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def drill(kubeconfig, cluster, image):
+def drill(kubeconfig, cluster, image, *, expected_binary=None):
     """Rekey a Lite archive and recover to a fresh PVC with independent key mounts."""
+    cli = "/usr/local/bin/antfly"
     namespace = "antfly-cold-" + secrets.token_hex(6)
     kube = ["kubectl", "--kubeconfig", str(kubeconfig), "--context", "kind-" + cluster]
 
@@ -100,12 +101,10 @@ def drill(kubeconfig, cluster, image):
             ),
         )
         kubectl("wait", "--for=condition=Ready", "pod/" + role, "--timeout=150s")
-        return kubectl(
-            "exec", role, "--", "sha256sum", "/usr/local/bin/antfly"
-        ).split()[0]
+        return binary_digest(kubectl("exec", role, "--", "sha256sum", cli).split()[0])
 
     def run(role, *args):
-        return kubectl("exec", role, "--", "antfly", *args)
+        return kubectl("exec", role, "--", cli, *args)
 
     rejections = {}
 
@@ -120,8 +119,9 @@ def drill(kubeconfig, cluster, image):
                 "--",
                 "sh",
                 "-ec",
-                'if antfly "$@"; then exit 1; else test "$?" -eq 1; fi',
+                'if "$@"; then exit 1; else test "$?" -eq 1; fi',
                 "sh",
+                cli,
                 *args,
             ],
             capture_output=True,
@@ -179,6 +179,7 @@ def drill(kubeconfig, cluster, image):
                 ),
             )
         binary = start("exporter", {"vault": False}, ["writer", "original"])
+        require(expected_binary is None or binary == expected_binary, "binary changed")
         marker = secrets.token_hex(32)
         kubectl(
             "exec",
@@ -327,7 +328,7 @@ def drill(kubeconfig, cluster, image):
 
         def inspect(*args):
             return subprocess.run(
-                [*kube, "exec", "reader", "--", "antfly", *args],
+                [*kube, "exec", "reader", "--", cli, *args],
                 capture_output=True,
                 timeout=120,
             )

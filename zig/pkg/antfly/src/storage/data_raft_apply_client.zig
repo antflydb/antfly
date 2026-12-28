@@ -16,6 +16,7 @@
 //! Storage-free consumer for the compiled data-Raft apply/projection owner.
 
 const std = @import("std");
+const snapshot_files = @import("snapshot_files.zig");
 const application = @import("../replication/application.zig");
 const checkpoint = @import("replication_checkpoint");
 const file_snapshot_artifact = @import("../replication/file_snapshot_artifact.zig");
@@ -684,7 +685,7 @@ pub const RaftApplyStore = struct {
             application_manifest: []u8 = &.{},
 
             pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
-                std.Io.Dir.cwd().deleteFile(std.Options.debug_io, self.path) catch {};
+                snapshot_files.discardFile(std.Options.debug_io, .cwd(), self.path);
                 alloc.free(self.path);
                 alloc.free(self.application_manifest);
                 self.* = undefined;
@@ -700,12 +701,12 @@ pub const RaftApplyStore = struct {
             if (result.application_manifest.len > checkpoint.Artifact.max_application_manifest_bytes or
                 (result.application_manifest.len != 0 and result.application_manifest.ptr == null)) return error.InvalidSnapshot;
             const path = alloc.dupe(u8, result.path.slice()) catch |err| {
-                std.Io.Dir.cwd().deleteFile(std.Options.debug_io, result.path.slice()) catch {};
+                snapshot_files.discardFile(std.Options.debug_io, .cwd(), result.path.slice());
                 return err;
             };
             errdefer alloc.free(path);
             const manifest = alloc.dupe(u8, result.application_manifest.slice()) catch |err| {
-                std.Io.Dir.cwd().deleteFile(std.Options.debug_io, result.path.slice()) catch {};
+                snapshot_files.discardFile(std.Options.debug_io, .cwd(), result.path.slice());
                 return err;
             };
             return .{ .path = path, .size = result.size, .application_manifest = manifest };

@@ -398,6 +398,7 @@ pub const StorageRuntimeStatus = types.StorageRuntimeStatus;
 pub const StorageStatus = types.StorageStatus;
 pub const StoreRootEnrollmentIdentity = types.StoreRootEnrollmentIdentity;
 pub const StoreRootEnrollmentRequest = types.StoreRootEnrollmentRequest;
+pub const StoreRootEnrollmentRequestIdentity = types.StoreRootEnrollmentRequestIdentity;
 pub const StoreRootMldsa87Binding = types.StoreRootMldsa87Binding;
 pub const SuccessMessage = types.SuccessMessage;
 pub const SyncLevel = types.SyncLevel;

@@ -237,6 +237,19 @@ pub const Routes = struct {
     pub const raft_mutation_forwards_remaining_header = "X-Antfly-Raft-Mutation-Forwards-Remaining";
     pub const raft_mutation_campaign_allowed_header = "X-Antfly-Raft-Mutation-Campaign-Allowed";
     pub const raft_mutation_outcome_header = "X-Antfly-Raft-Mutation-Outcome";
+    pub const checkpoint_replacement = "/db/v1/raft/checkpoint-policy/replacement";
+    pub const checkpoint_owner = checkpoint_replacement ++ "/owner";
+    pub const checkpoint_owner_max_bytes = 4 * 1024 * 1024;
+
+    /// Preserve the exact JSON for the owner's typed decoder, without
+    /// allocating an intermediate tree for byte arrays and signed data.
+    pub fn checkpointOwnerObject(a: std.mem.Allocator, body: []const u8) bool {
+        if (body.len > checkpoint_owner_max_bytes) return false;
+        const raw = std.mem.trimStart(u8, body, " \t\r\n");
+        if (raw.len == 0 or raw[0] != '{') return false;
+        return std.json.validate(a, raw) catch false;
+    }
+
     pub const raft_mutation_outcome_not_proposed = "not-proposed-v1";
     pub const raft_mutation_outcome_not_applied = "not-applied-v1";
     pub const raft_mutation_outcome_unknown = "unknown-v1";
