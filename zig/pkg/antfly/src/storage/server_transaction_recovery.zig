@@ -499,6 +499,45 @@ fn runRecoveryPageWithConfig(
 
 const initRuntimeStore = driver.initRuntimeStore;
 
+test "transaction recovery gives each coalesced decision its own initial window" {
+    var schedule: driver.DeliverySchedule = .{ .scan_due = 5000 };
+    const first: transactions_mod.TxnId = @splat(1);
+    const next: transactions_mod.TxnId = @splat(2);
+    var batch: [driver.DeliverySchedule.quantum]transactions_mod.TxnId = undefined;
+    try std.testing.expect(schedule.offerAt(first, 0));
+    try std.testing.expectEqual(0, schedule.take(0, &batch));
+    try std.testing.expect(!schedule.offerAt(next, 249));
+    try std.testing.expect(!schedule.offerAt(first, 249));
+    try std.testing.expectEqual(1, schedule.take(250, &batch));
+    try std.testing.expectEqual(first, batch[0]);
+    schedule.finish(250, false);
+    try std.testing.expectEqual(249, schedule.delay(250));
+    schedule.fromScan(next, 400);
+    try std.testing.expectEqual(0, schedule.take(498, &batch));
+    try std.testing.expectEqual(1, schedule.take(499, &batch));
+    try std.testing.expectEqual(next, batch[0]);
+}
+
+test "transaction recovery drains mature decisions under continuous arrivals" {
+    var schedule: driver.DeliverySchedule = .{ .scan_due = 5000 };
+    var batch: [driver.DeliverySchedule.quantum]transactions_mod.TxnId = undefined;
+    const count = 2 * driver.DeliverySchedule.capacity;
+    const ticks = 250 / 25;
+    for (0..count + ticks) |i| {
+        const now: u64 = @as(u64, @intCast(i)) * 25;
+        if (i < count) _ = schedule.offerAt(@splat(@intCast(i)), now);
+        const n = schedule.take(now, &batch);
+        if (i < ticks) {
+            try std.testing.expectEqual(0, n);
+            continue;
+        }
+        try std.testing.expectEqual(1, n);
+        try std.testing.expectEqual(i - ticks, @as(usize, batch[0][0]));
+        schedule.finish(now, false);
+    }
+    try std.testing.expectEqual(0, schedule.count);
+}
+
 test "transaction recovery coalesces decision signals and bounds unresolved delivery delay" {
     var schedule: driver.DeliverySchedule = .{};
     schedule.scan_due = 5000;

@@ -38,8 +38,8 @@ pub const RunSummary = struct {
 };
 
 /// A small advisory FIFO, with no heap allocation or request pointers.
-/// Only the worker touches the deadlines. Dropped hints, including those
-/// lost across restart, are always covered by the normal recovery cursor.
+/// Apply records a per-ID eligibility time under the queue lock. Only the
+/// worker schedules wakes. The durable cursor still covers dropped hints.
 pub const DeliverySchedule = struct {
     const Id = transactions_mod.TxnId;
     pub const capacity = 32;
@@ -48,6 +48,7 @@ pub const DeliverySchedule = struct {
 
     mutex: std.atomic.Mutex = .unlocked,
     ids: [capacity]Id = undefined,
+    eligible_ms: [capacity]u64 = undefined,
     count: usize = 0,
     // Limit a sweep to the IDs present at its start. A full queue of
     // unresolved work must still back off between sweeps.
@@ -57,21 +58,37 @@ pub const DeliverySchedule = struct {
     scan_due: u64 = 0,
     retry_ms: u64 = initial_ms,
 
-    /// Only the first arrival needs a wake. Apply never waits behind
-    /// the maintenance worker or takes a reference to its registration.
+    /// A retry already had its initial window. The worker owns its backoff.
     pub fn offer(self: *@This(), id: Id) bool {
+        return self.enqueue(id, 0);
+    }
+
+    /// A new decision must not inherit an older transaction's nearly expired
+    /// delay. A duplicate must not postpone the original decision either.
+    pub fn offerAt(self: *@This(), id: Id, now: u64) bool {
+        return self.enqueue(id, now +| initial_ms);
+    }
+
+    // Only the first arrival needs a wake. Apply never waits behind the
+    // maintenance worker or takes a reference to its registration.
+    fn enqueue(self: *@This(), id: Id, eligible: u64) bool {
         if (!self.mutex.tryLock()) return false;
         defer self.mutex.unlock();
         if (self.count == capacity) return false;
         for (self.ids[0..self.count]) |prior| if (std.mem.eql(u8, &prior, &id)) return false;
         self.ids[self.count] = id;
+        self.eligible_ms[self.count] = eligible;
         self.count += 1;
         return self.count == 1;
     }
 
+    fn firstDue(self: *const @This(), now: u64) u64 {
+        return if (self.eligible_ms[0] != 0) self.eligible_ms[0] else now +| initial_ms;
+    }
+
     pub fn take(self: *@This(), now: u64, dest: []Id) usize {
         if (!self.mutex.tryLock()) {
-            self.point_due = now +| 1;
+            self.point_due = @max(self.point_due orelse 0, now +| 1);
             return 0;
         }
         defer self.mutex.unlock();
@@ -79,20 +96,26 @@ pub const DeliverySchedule = struct {
             self.point_due = null;
             return 0;
         }
-        if (self.point_due == null) self.point_due = now +| initial_ms;
+        self.point_due = @max(self.point_due orelse self.firstDue(now), self.eligible_ms[0]);
         if (self.point_due.? > now) return 0;
-        if (self.remaining == 0) self.remaining = self.count;
+        // Freeze just the mature FIFO prefix. Further arrivals cannot extend
+        // a sweep or move its wake, including when every record must retry.
+        if (self.remaining == 0) {
+            while (self.remaining < self.count and self.eligible_ms[self.remaining] <= now)
+                self.remaining += 1;
+        }
         const n = @min(self.remaining, dest.len);
         self.remaining -= n;
         @memcpy(dest[0..n], self.ids[0..n]);
         self.count -= n;
         std.mem.copyForwards(Id, self.ids[0..self.count], self.ids[n..][0..self.count]);
-        self.point_due = if (self.remaining > 0) now +| 25 else if (self.count > 0) now +| initial_ms else null;
+        std.mem.copyForwards(u64, self.eligible_ms[0..self.count], self.eligible_ms[n..][0..self.count]);
+        self.point_due = if (self.remaining > 0) now +| 25 else if (self.count > 0) self.firstDue(now) else null;
         return n;
     }
 
     pub fn fromScan(self: *@This(), id: Id, now: u64) void {
-        _ = self.offer(id);
+        _ = self.offerAt(id, now);
         if (self.point_due == null) self.point_due = now +| initial_ms;
     }
 
@@ -375,7 +398,8 @@ pub fn Driver(comptime Policy: type) type {
         pub fn notifyDelivery(runtime: *Self, id: transactions_mod.TxnId) void {
             if (isShutdown(runtime)) return;
             if (comptime @hasDecl(Policy, "deliver")) {
-                if (!runtime.config.timeline_enqueue_only or !runtime.delivery_schedule.offer(id)) return;
+                if (!runtime.config.enabled or !runtime.config.timeline_enqueue_only) return;
+                if (!runtime.delivery_schedule.offerAt(id, runtime.awakeMs())) return;
                 // Registration is stable while this lock is held. During
                 // pause or stop the next start scans durable decisions.
                 if (!runtime.lifecycle_mutex.tryLock()) return;

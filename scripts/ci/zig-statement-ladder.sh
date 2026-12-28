@@ -101,6 +101,8 @@ if [[ "$stage" == release ]]; then
         "maintenance registration signal is independent of coordinator and survives a running pass"
         "db late transaction recovery registration rolls back failed startup and retries"
         "transaction recovery coalesces decision signals and bounds unresolved delivery delay"
+        "transaction recovery gives each coalesced decision its own initial window"
+        "transaction recovery drains mature decisions under continuous arrivals"
         "transaction recovery worker retries a notified coordinator behind the scan cursor on borrowed VoprIo"
         "transaction recovery never sends a timeline abort through a version-only resolver"
         "context host does not retain declarations without cross-table readers"
