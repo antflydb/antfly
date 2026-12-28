@@ -438,6 +438,21 @@ class DataDrill(Drill):
             else:
                 delay = precommit_retry_delay(status, raw)
                 if delay is None:
+                    # Distinguish the public stateless batch receipt from a
+                    # precommit conflict. Never replay or log the response,
+                    # which can contain an internal transaction identifier.
+                    if status == 409 and len(raw) <= 4096:
+                        try:
+                            receipt = json.loads(raw, object_pairs_hook=unique_fields)
+                        except (ValueError, RecursionError):
+                            receipt = None
+                        if (
+                            isinstance(receipt, dict)
+                            and receipt.get("code") == "transaction_outcome_unknown"
+                        ):
+                            raise RuntimeError(
+                                (node, status, "transaction outcome unknown, no replay")
+                            )
                     raise RuntimeError((node, status, "unrecognized write outcome"))
                 print(
                     f"Precommit rejection on voter {node}", file=sys.stderr, flush=True

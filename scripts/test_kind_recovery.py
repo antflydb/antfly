@@ -1077,6 +1077,12 @@ fi
         "missed_stop",
         "lost_interruption",
         "unverified_interruption",
+        "lost_created",
+        "substituted_interruption",
+        "replaced_checkpoint_before_pin",
+        "replaced_checkpoint_during_preflight",
+        "lost_binding_before_delete",
+        "replaced_binding_before_delete",
         "prepare_log_race",
         "prepare_checkpoint_race",
         "interrupt_log_race",
@@ -1222,6 +1228,11 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
                     "" if fault == "missing_interruption" else "\nrotation-interrupted"
                 )
             if args[-1] == "prepare-rotation":
+                if (
+                    fault == "replaced_checkpoint_during_preflight"
+                    and "configmap" in objects
+                ):
+                    objects["configmap"]["metadata"]["uid"] = "replaced"
                 if fault == "prepare_log_race":
                     objects["pod"]["metadata"]["uid"] = "substituted"
                 row = report(2 if fault == "wrong_predecessor" else 1)
@@ -1311,6 +1322,12 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         "missed_stop",
         "lost_interruption",
         "unverified_interruption",
+        "lost_created",
+        "substituted_interruption",
+        "replaced_checkpoint_before_pin",
+        "replaced_checkpoint_during_preflight",
+        "lost_binding_before_delete",
+        "replaced_binding_before_delete",
     ):
         # Exercise the real supervisor while cutting workers at exactly the
         # same durable boundaries, without starting a cluster or subprocess.
@@ -1322,6 +1339,24 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
                 self.cut, self.exitcode = args
 
             def start(self):
+                # Change durable state between the supervisor's previous
+                # observation and a new worker reading the same resources.
+                if fault == "replaced_checkpoint_before_pin" and self.cut == "pinned":
+                    objects["configmap"]["metadata"]["uid"] = "replaced"
+                if self.cut == "deleted":
+                    if fault == "lost_binding_before_delete":
+                        del objects["annotations"]
+                    if fault == "replaced_binding_before_delete":
+                        config = objects["configmap"]
+                        config["metadata"]["uid"] = "replaced"
+                        _, _, pin = self.rotation.load(config)
+                        objects["annotations"] = {"antfly.io/rotation-checkpoint": pin}
+                if (
+                    self.cut == "interruption_removed"
+                    and fault == "substituted_interruption"
+                ):
+                    objects["pod"]["metadata"]["uid"] = "different"
+
                 def stop(step):
                     assert step == self.cut
                     interrupt(step)
@@ -1348,6 +1383,8 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
                     objects["annotations"] = {"antfly.io/rotation-checkpoint": pin}
                 if fault == "lost_interruption" and self.cut == "rewrapped":
                     del objects["pod"]
+                if fault == "lost_created" and self.cut == "created":
+                    del objects["pod"]
 
         monkeypatch.setattr(multiprocessing.get_context("spawn"), "Process", Worker)
     else:
@@ -1359,6 +1396,20 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         with pytest.raises((ValueError, RuntimeError)):
             drill.restart_rotation(3, targets)
         assert not drill.restarts
+        if fault == "lost_created":
+            assert events.count("create-pod") == 2
+            assert "connect" not in events
+        if fault == "substituted_interruption":
+            assert events.count("delete") == 1
+            assert events.count("create-pod") == 1
+        if fault in (
+            "replaced_checkpoint_before_pin",
+            "replaced_checkpoint_during_preflight",
+        ):
+            assert "pin" not in events
+        if fault in ("lost_binding_before_delete", "replaced_binding_before_delete"):
+            assert events.count("pin") == 1
+            assert "delete" not in events
         if fault == "unexpected_after_delete":
             assert events[-1] == "deleted"
             assert "create-pod" not in events
@@ -2116,6 +2167,39 @@ def test_kind_precommit_retry_requires_a_definite_rejection(
         with pytest.raises(TimeoutError if expected == "timeout" else RuntimeError):
             drill.write(4)
         assert len(writes) == 1 and not drill.docs and clock == [2]
+
+
+@pytest.mark.parametrize(
+    "receipt,reason",
+    [
+        (
+            b'{"code":"transaction_outcome_unknown","retryable":false,"transaction_id":"private"}',
+            "no replay",
+        ),
+        (b'{"code":"transaction_outcome_unknown","retryable":true}', "no replay"),
+        (b'{"code":"conflict","code":"transaction_outcome_unknown"}', "unrecognized"),
+        (b"private", "unrecognized"),
+    ],
+)
+def test_kind_ambiguous_batch_never_replays_or_logs_receipts(
+    monkeypatch, receipt, reason
+):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.shards = 3
+    drill.docs = {}
+    writes = []
+
+    def respond(node, suffix, mutation, *, request_deadline):
+        writes.append((node, suffix))
+        return 409, receipt
+
+    monkeypatch.setattr(drill, "call", respond)
+    with pytest.raises(RuntimeError, match=reason) as error:
+        drill.write(4)
+    assert "private" not in str(error.value)
+    assert writes == [(4, "/batch")] and not drill.docs
 
 
 def test_kind_verification_read_uses_remaining_deadline(monkeypatch):
