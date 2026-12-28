@@ -108331,7 +108331,7 @@ fn testCaptureManagedRotation(a: std.mem.Allocator, scratch: std.mem.Allocator, 
     const group = request.metadata_group;
     const bytes = try store.managedRaftBootstrapTicketJson(scratch, group, request);
     const boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, bytes, .{});
-    const template = try boot.file.entry.localCaptureIntent(a, input);
+    const template = try boot.file.entry.localCaptureIntent(a, input, request.reporter);
     try std.testing.expect(template.local_capture and template.cut_index == 0);
     // A newly sealed manifest at the same index cannot replace the current
     // selection. Advance the completed Raft frontier with an empty entry.

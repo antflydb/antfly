@@ -14997,7 +14997,7 @@ pub const DataServer = struct {
         defer target.ticket.deinit();
         const entry = target.ticket.value.file.entry;
         const plan = entry.plan;
-        const template = try entry.localCaptureIntent(a, input);
+        const template = try entry.localCaptureIntent(a, input, target.request.reporter);
         if (template.cut_index != 0) {
             const state = entry.rotation.?;
             return .{
@@ -15091,6 +15091,12 @@ pub const DataServer = struct {
         const now = self.backgroundMonotonicNs();
         if (now < self.managed_file_next_at_ns) return;
         self.managed_file_next_at_ns = now +| 5 * std.time.ns_per_s;
+        // A slow rotation must still yield to the rest of the control loop.
+        // On timeout, resume the page after the last attempted group.
+        const previous_cursor = self.managed_file_sweep.after;
+        defer if (self.managed_file_sweep.after != null and self.managed_file_sweep.after != previous_cursor) {
+            self.managed_file_next_at_ns = self.backgroundMonotonicNs() +| 250 * std.time.ns_per_ms;
+        };
         const identity = try self.schemaRecoveryIdentity();
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
@@ -15106,12 +15112,13 @@ pub const DataServer = struct {
             .metadata_incarnation = identity.metadata_incarnation,
         };
         try self.managed_file_sweep.run(self.alloc, io, node, authority, try self.reporterIncarnation(), provisioning, .{ .ptr = self, .call = callManagedFileCatalog }, .{
-            .deadline_ns = now +| std.time.ns_per_s,
-            .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
-            .cancellation = .fromAtomic(&self.background_jobs_shutdown),
+            .discovery_deadline_ns = now +| std.time.ns_per_s,
+            .context = .{
+                .deadline_ns = self.managed_file_next_at_ns,
+                .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
+                .cancellation = .fromAtomic(&self.background_jobs_shutdown),
+            },
         });
-        if (self.managed_file_sweep.after != null)
-            self.managed_file_next_at_ns = now +| 250 * std.time.ns_per_ms;
     }
 
     const checkpoint_artifact = @import("managed_checkpoint_artifact.zig");

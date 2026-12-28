@@ -783,9 +783,29 @@ pub const ManagedFileSweep = struct {
     after: ?u64 = null,
     const page_size = 4;
 
+    pub const Round = struct {
+        context: RequestContext = .{},
+        discovery_deadline_ns: ?u64 = null,
+
+        fn discovery(self: Round) RequestContext {
+            var request = self.context;
+            if (self.discovery_deadline_ns) |limit|
+                request.deadline_ns = @min(request.deadline_ns orelse limit, limit);
+            return request;
+        }
+
+        fn work(self: Round, item: managed_file.WorkItem, recovering: bool) RequestContext {
+            // Capture verification can involve a durable local rewrite. Only
+            // an active rotation or its fenced recovery gets the rest of the
+            // round. The readiness proof has its own shorter lifetime.
+            return if (item.rotation_work != null or recovering) self.context else self.discovery();
+        }
+    };
+
     /// Consume one page. Visit failing reservations again on the next sweep
     /// so one unavailable key or replica cannot starve the following groups.
-    pub fn run(self: *@This(), a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, reporter: u64, provisioning: ManagedFileProvisioning, catalog: ManagedFileCatalog, context: RequestContext) !void {
+    pub fn run(self: *@This(), a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, reporter: u64, provisioning: ManagedFileProvisioning, catalog: ManagedFileCatalog, round: Round) !void {
+        const context = round.discovery();
         try context.ensureActive();
         const request = try node.managedFileWorkRequest(a, io, authority, reporter, self.after, page_size);
         const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_file_work_page = request });
@@ -796,10 +816,10 @@ pub const ManagedFileSweep = struct {
         try page.value.validate(request);
 
         for (page.value.items) |item| {
-            try context.ensureActive();
+            try round.context.ensureActive();
             const needs_recovery = if (provisioning.needs_recovery_fn) |needed| needed(provisioning.ptr, item.range_group, reporter) else false;
             if (item.installed_reporter != reporter or item.rotation_work != null or needs_recovery) {
-                process(a, io, node, authority, reporter, item, provisioning, catalog, context) catch |err| switch (err) {
+                process(a, io, node, authority, reporter, item, provisioning, catalog, round.work(item, needs_recovery)) catch |err| switch (err) {
                     error.Canceled, error.Cancelled => return err,
                     error.DeadlineExceeded => {
                         self.after = item.range_group;
@@ -814,6 +834,7 @@ pub const ManagedFileSweep = struct {
     }
 
     fn process(a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, reporter: u64, item: managed_file.WorkItem, provisioning: ManagedFileProvisioning, catalog: ManagedFileCatalog, context: RequestContext) !void {
+        try context.ensureActive();
         const request = try node.managedRaftBootstrapRequest(a, io, authority, item.range_group, reporter);
         const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_raft_bootstrap_ticket = request });
         defer a.free(bytes);
@@ -844,6 +865,28 @@ pub const ManagedFileSweep = struct {
         if (status.value.phase != .installed or !std.mem.eql(u8, &status.value.file_id, &item.file_id)) return error.MetadataMutationOutcomeUnknown;
     }
 };
+
+test "managed table file authenticated reads reserve time for rotation without renewing the round" {
+    var stopped = std.atomic.Value(bool).init(false);
+    var round: ManagedFileSweep.Round = .{
+        .context = .{ .deadline_ns = std.math.maxInt(u64), .cancellation = .fromAtomic(&stopped) },
+        .discovery_deadline_ns = 0,
+    };
+    var item: managed_file.WorkItem = .{ .range_group = 1, .table_id = 2, .file_id = @splat(3), .installed_reporter = null };
+    try std.testing.expectError(error.DeadlineExceeded, round.discovery().ensureActive());
+    try std.testing.expectError(error.DeadlineExceeded, round.work(item, false).ensureActive());
+    try round.work(item, true).ensureActive();
+    item.rotation_work = 1;
+    try round.work(item, false).ensureActive();
+    const executing = round.work(item, false);
+    stopped.store(true, .release);
+    try std.testing.expectError(error.Canceled, executing.ensureActive());
+    stopped.store(false, .release);
+    round.discovery_deadline_ns = std.math.maxInt(u64);
+    round.context.deadline_ns = 0;
+    try std.testing.expectError(error.DeadlineExceeded, round.discovery().ensureActive());
+    try std.testing.expectError(error.DeadlineExceeded, round.work(item, false).ensureActive());
+}
 
 fn prepareReservedFile(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, provisioning: ManagedFileProvisioning, generation: ?u64) !?managed_file.Acknowledgment {
     if (!linked) return prepareManagedFileWithKeyring(a, io, node, ticket, provisioning.operator_secret, provisioning.field_keyring_path, generation);

@@ -1100,10 +1100,10 @@ pub const Entry = struct {
 
     /// Bind a local capture to the next exact reservation and authenticated
     /// predecessor. Cut coordinates and the manifest are filled after capture.
-    pub fn localCaptureIntent(self: Entry, a: std.mem.Allocator, request: LocalRotationRequest) !Rotation {
+    pub fn localCaptureIntent(self: Entry, a: std.mem.Allocator, request: LocalRotationRequest, reporter: u64) !Rotation {
         try request.validate();
         const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
-        if (self.plan.identity.store_id != request.store_id) return error.StoreRootEnrollmentChanged;
+        if (reporter == 0 or self.plan.identity.store_id != request.store_id) return error.StoreRootEnrollmentChanged;
         const digest = try Rotation.wrappingDigest(request.file_key_id, request.field_key_id);
         const refs = try RotationWrappingKeyRefs.init(request.file_key_id, request.field_key_id);
         var predecessor = self.previous_selection;
@@ -1116,6 +1116,13 @@ pub const Entry = struct {
                 request.sequence != head.request.sequence + 1) return error.StoreRootEnrollmentChanged;
             if (head.completion == .selected) predecessor = head;
         } else if (request.sequence != 1) return error.StoreRootEnrollmentChanged;
+        // A verified bootstrap ticket binds the current reporter to this
+        // root before provisioning necessarily refreshes its installation.
+        // A first capture would fail requiresLiveInstallation at apply.
+        // Wait before pinning a checkpoint. An authorized retry above and
+        // a successor anchored to a selection have their own durable proof.
+        if (predecessor == null and installed.root.reporter_incarnation != reporter)
+            return error.ReadUnavailable;
         return .{
             .sequence = request.sequence,
             .predecessor_sha256 = if (predecessor) |selected| try selected.selectionDigest(a) else installed.rotationPredecessorDigest(),
@@ -1494,6 +1501,27 @@ test "managed table file acknowledgment authenticates the physical owner and cur
         const group = cohort_plan.group.metadata_group_id;
         const reporter = hybrid.root.reporter_incarnation;
         const generation = hybrid.root.root_generation;
+        {
+            var fresh: Entry = .{ .plan = cohort_plan, .installed = hybrid };
+            const local_request: LocalRotationRequest = .{
+                .store_id = cohort_plan.identity.store_id,
+                .sequence = 1,
+                .file_key_id = "disk-next",
+                .field_key_id = "fields-next",
+            };
+            const reopened = if (reporter == 1) @as(u64, 2) else 1;
+            try std.testing.expectError(error.ReadUnavailable, fresh.localCaptureIntent(a, local_request, reopened));
+            var wrong_store = local_request;
+            wrong_store.store_id = if (local_request.store_id == 1) 2 else 1;
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, fresh.localCaptureIntent(a, wrong_store, reopened));
+            var captured = try fresh.localCaptureIntent(a, local_request, reporter);
+            try std.testing.expectEqual(0, captured.cut_index);
+            captured.cut_index = 3;
+            captured.cut_term = 2;
+            captured.manifest_sha256 = @splat(4);
+            fresh.rotation = .{ .request = captured };
+            try std.testing.expectEqualDeep(captured, try fresh.localCaptureIntent(a, local_request, reopened));
+        }
         {
             const installation = hybrid;
             const intent: RotationCommand = .{ .plan = cohort_plan, .rotation = .{
