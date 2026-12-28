@@ -3498,3 +3498,80 @@ including the protected WAL commitment test. The three Raft storage
 cases covered the source seal, staged return and replay across leader
 loss. The native transfer still uses an approved clear application image.
 Cross-engine encrypted restores use a rewrapped portable archive.
+
+### December 28 UTC released plaintext upgrades and managed joins
+
+[The local recovery runner](../../scripts/recovery/local_transport.py) used
+the pinned v0.3.12 writer `158465942293` and stripped Debug CLI
+`ce1e61f45a96` on macOS arm64. The five reports identify both executables
+by SHA-256. All 14 cases passed without skips.
+
+| Focus | Cases | Result |
+|---|---|---|
+| `released-raft-verifiers` | 4 | Document and relational tables survived metadata-first and data-first upgrades on encrypted APFS in 424.05 s. |
+| `released-indexed-upgrade` | 4 | Both table kinds recovered with indexes under Raft and QuePaxa on encrypted APFS in 458.62 s. |
+| `released-standby-upgrade` | 1 | The released verifier stayed valid across standby promotion and an encrypted APFS remount. |
+| `released-directory-upgrade` | 4 | The auth and workflow stores upgraded offline and during startup. |
+| `released-auth-upgrade` | 1 | The released auth store reopened after upgrade. |
+
+The same CLI passed another PostgreSQL 18.7 pgcrypto comparison in
+92.04 seconds. The comparison does not explain the earlier intermittent
+internal errors.
+
+At `4bd18a7ab1`, the [planner tests](../../zig/pkg/antfly-embedded/src/sql/relation_access.zig)
+exercise typed parameters, a repeated binding, both sides of a self-join,
+a protected scalar with a public SQL type and out-of-range keys. The
+filtered stripped Debug `sql-test` passed 58 of 58 build steps. The
+managed Raft test ran four cases including the authorization and
+decryption counters for computed join inputs. The larger clustered SQL
+run on the earlier CLI is separate evidence.
+
+At `d8deef55a5` and `d3d1d4ebb0` the metadata policy and index proof
+recovery targets passed 54 of 54 steps and 119 tests. The focused schema
+publication target passed 84 of 84 steps. These are local fixture checks.
+A retained production history needs its original activation and signer
+records.
+
+### December 28 UTC migration stages and retained key dependencies
+
+The [SDK migration contract](../../zig/CAPI.md) at `a69a2d7606` exposes
+the authenticated staging directory ID separately from the file ID.
+The worker holds the observed candidate, installed file or confirmed
+absence through close. A cancellation retry checks the same reservation.
+With stripped Debug library `69764706bd0a`, Go passed seven protected
+storage tests, Rust and TypeScript each passed five, and the Python
+migration, fleet and packaged restore selection passed 495 tests.
+
+The [rotation coordinator](../../scripts/recovery/lifecycle.py) at
+`35eade4dea` checks the signed predecessor and physical generation at
+cutover and before releasing the fleet. A completed operation can still
+be reported after independent reclamation. The focused rotation,
+rewrap and retry selection passed 109 tests with the same library.
+
+The [managed dependency manifest](../../scripts/recovery/key_dependency.py)
+at `85fb3622e0` ties a primary binding to the table kind, name and policy
+and records each generation's file ID and two envelope digests. At
+`63bf7c9e8d` the TLS verifier also rejects missing identities represented
+by all-zero and empty-input hashes. Ten local suites covering dependency
+inventory, transport, retention, rolling recovery, GCP and AWS passed
+4,551 tests and 323 subtests in 774.49 seconds with that library and CLI
+`ce1e61f45a96`. Cloud roles, deployed proxy routes and retained production
+copies still require independent qualification.
+
+### December 28 UTC fixed storage envelopes and released proof checks
+
+At `b783bf3a4c`, [the storage envelope](../../zig/pkg/antfly-embedded/src/common/secret_record.zig)
+uses one compile-time payload length for each owner. Invalid lengths clear
+the output and make no unwrap calls. Directory, lake, snapshot, backup,
+artifact and restore-spool reads share the same encoded size calculation.
+Reading a released credential follows its existing credential policy.
+The stripped Debug common secrets, backup preflight, restore owner and
+Raft storage targets passed 127 of 127 steps on macOS arm64. All 295
+tests passed with zero skips or leaks.
+
+The [released root](../../zig/e2e/antfly/test_released_root_proofs.py)
+and [archive](../../zig/e2e/antfly/test_released_enrollment_archive.py)
+fixtures plus read-only status checks passed five selected cases on
+CLI `ce1e61f45a96` in 3.98 seconds. They covered both orders of the
+initial-child and foreign-key receipts and both hybrid successors. This
+selection uses frozen v0.3.12 fixtures.
