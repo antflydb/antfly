@@ -512,7 +512,12 @@ pub fn acceptDecisionHandoff(port: DecisionHandoff, alloc: std.mem.Allocator, gr
     const id = try input.validate(group, table);
     _ = try remainingDeadlineTimeoutMs(deadline);
     const instant = try port.submit(port.ptr, alloc, table, input.coordinator.fence, id, input.version, input.groups, deadline, .none);
-    _ = try remainingDeadlineTimeoutMs(deadline);
+    // A timeout here means the owner accepted the work. Distinguish it
+    // from admission failure without returning sensitive participant data.
+    _ = remainingDeadlineTimeoutMs(deadline) catch |err| {
+        if (StatementWriteTimer.trace) std.debug.print("statement_handoff side=owner stage=receipt group={} cause={s}\n", .{ group, @errorName(err) });
+        return err;
+    };
     var receipt: HandoffReceipt = .{ .request_digest = participantRequestDigest(body), .logical = undefined };
     std.mem.writeInt(u128, &receipt.logical, instant, .big);
     _ = try receipt.decode(body);
@@ -8276,7 +8281,10 @@ fn tryDecisionHandoff(alloc: std.mem.Allocator, options: ExecuteOptions, partici
     for (participants, 0..) |participant, i| groups[i] = participant.group_id;
     const deadline = @min(context.deadline_ns orelse cap, options.external_deadline_ns orelse cap, cap);
     const roster = groups[0..participants.len];
-    const accepted = port.submit(port.ptr, alloc, first.table_name, fence, id, version, roster, deadline, options.post_commit_cancellation) catch null;
+    const accepted = port.submit(port.ptr, alloc, first.table_name, fence, id, version, roster, deadline, options.post_commit_cancellation) catch |err| failed: {
+        if (StatementWriteTimer.trace) std.debug.print("statement_handoff side=coordinator stage=submit group={} cause={s}\n", .{ first.group_id, @errorName(err) });
+        break :failed null;
+    };
     // Verification establishes the floor even if the caller lost time
     // after the acknowledgement. A late proof cannot defer delivery.
     if (accepted) |instant| {

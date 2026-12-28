@@ -12806,24 +12806,35 @@ pub const DataServer = struct {
     }
 
     fn submitCommittedDecision(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, id: [16]u8, version: u64, groups: []const u64, deadline: u64, cancellation: antfly.db.types.CancellationToken) !u128 {
+        const started = if (trace_statement_rounds) platform_time.monotonicNs() else 0;
+        const Trace = struct {
+            fn failure(group: u64, since: u64, comptime phase: []const u8, err: anyerror) anyerror {
+                if (trace_statement_rounds) std.debug.print("statement_handoff side=owner stage={s} group={} elapsed_ns={} cause={s}\n", .{
+                    phase, group, platform_time.monotonicNs() -| since, @errorName(err),
+                });
+                return err;
+            }
+        };
         try cancellation.check();
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         if (!owner.hasDurableTimelineRecovery()) return error.ReadUnavailable;
         const group = fence.route.group_id;
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
-        const observed = try readStatementParticipantOwner(ptr, alloc, group, table, id, fence, deadline, cancellation, .decision);
+        const observed = readStatementParticipantOwner(ptr, alloc, group, table, id, fence, deadline, cancellation, .decision) catch |err|
+            return Trace.failure(group, started, "observation", err);
         if (self.kernel_owner_source != owner) return error.InvalidTimelineOwner;
         const decision = observed.participant;
-        const instant = try committedDecisionInstant(decision, group, version, groups);
+        const instant = committedDecisionInstant(decision, group, version, groups) catch |err|
+            return Trace.failure(group, started, "validation", err);
         const incarnation = try observed.recoveryIncarnation(timeline.lineage, null);
         if (platform_time.monotonicNs() >= deadline) return error.Timeout;
         try cancellation.check();
         // A concurrent hint can be an earlier phase or an older term.
         // It cannot acknowledge this foreground handoff.
-        self.scheduleTimelineRecovery(table, id, timeline.lineage, incarnation, decision, 0) catch |err| switch (err) {
-            error.TimelineHintActive => return error.ResourceBudgetExceeded,
-            else => return err,
+        self.scheduleTimelineRecovery(table, id, timeline.lineage, incarnation, decision, 0) catch |err| {
+            const failure = Trace.failure(group, started, "enqueue", err);
+            return if (failure == error.TimelineHintActive) error.ResourceBudgetExceeded else failure;
         };
         return instant;
     }
