@@ -13882,8 +13882,22 @@ pub const IndexManager = struct {
         }
     };
 
+    /// A fresh document embedding consumer may find its table-owned source
+    /// already present. Report the independently scanned source cardinality
+    /// only when this construction consumed that source synchronously.
+    pub const RetainedDenseBackfill = struct {
+        count: ?u64 = null,
+        account: *const fn (*docstore_mod.DocStore, *IndexManager, []const u8, []const hbc_mod.BatchInsertItem) anyerror!void,
+    };
+
+    pub const CatalogBackfill = union(enum) {
+        deferred,
+        ordinary,
+        retained_external: *RetainedDenseBackfill,
+    };
+
     pub fn add(self: *IndexManager, store: anytype, cfg: types.IndexConfig) !void {
-        try self.addWithOptions(store, cfg, true, null, null, null);
+        try self.addWithOptions(store, cfg, .ordinary, null, null, null);
     }
 
     pub fn addWithAtomicMutation(
@@ -13891,8 +13905,9 @@ pub const IndexManager = struct {
         store: anytype,
         cfg: types.IndexConfig,
         admission: ?AtomicCatalogMutation,
+        backfill: CatalogBackfill,
     ) !void {
-        try self.addWithOptions(store, cfg, true, admission, null, null);
+        try self.addWithOptions(store, cfg, backfill, admission, null, null);
     }
 
     /// Managed admission deliberately leaves corpus reconstruction to the
@@ -13905,7 +13920,7 @@ pub const IndexManager = struct {
         cfg: types.IndexConfig,
         admission: ?AtomicCatalogMutation,
     ) !void {
-        try self.addWithOptions(store, cfg, false, admission, null, null);
+        try self.addWithOptions(store, cfg, .deferred, admission, null, null);
     }
 
     /// A certified integrity-only promotion reuses the open physical graph and
@@ -13940,7 +13955,7 @@ pub const IndexManager = struct {
     /// Construct the new graph privately, then publish ownership transfer,
     /// old retirement and cleanup debt in the same transaction as admission.
     pub fn replaceGraphWithAtomicMutation(self: *IndexManager, store: anytype, old: []const u8, cfg: types.IndexConfig, admission: ?AtomicCatalogMutation, prepared: ?*?DetachedIndex) !void {
-        try self.addWithOptions(store, cfg, true, admission, old, prepared);
+        try self.addWithOptions(store, cfg, .ordinary, admission, old, prepared);
     }
 
     fn requireGraphAdmission(self: *IndexManager, store: anytype, cfg: types.IndexConfig, graph: GraphConfig, opening_projection: bool) !bool {
@@ -14356,7 +14371,7 @@ pub const IndexManager = struct {
         self: *IndexManager,
         store: anytype,
         cfg: types.IndexConfig,
-        allow_backfill: bool,
+        backfill: CatalogBackfill,
         admission: ?AtomicCatalogMutation,
         replaces: ?[]const u8,
         prepared: ?*?DetachedIndex,
@@ -14415,6 +14430,14 @@ pub const IndexManager = struct {
         var fresh_native_generation_committed = false;
         errdefer if (!fresh_native_generation_committed) if (fresh_native_generation) |*generation| {
             self.discardFreshDenseNativeGeneration(stored_cfg, generation);
+            if (backfill == .retained_external) {
+                // Mapping and outcome pages commit before pointer publication.
+                // Fresh admission repeats this cleanup if the store was down.
+                self.deleteDenseIndexMetadata(store, stored_cfg.name) catch |err| {
+                    std.log.warn("unpublished dense metadata cleanup deferred index={s} err={s}", .{ stored_cfg.name, @errorName(err) });
+                };
+                self.clearAppliedSequenceAfterCatalogRemoval(store, stored_cfg.name);
+            }
         };
 
         // Only the unpublished construction entry receives native-transition
@@ -14443,7 +14466,7 @@ pub const IndexManager = struct {
             try self.openConfiguredIndexWithAuthorization(
                 store,
                 stored_cfg,
-                allow_backfill and fresh_native_generation == null,
+                backfill != .deferred and fresh_native_generation == null,
                 false,
                 fresh_native_generation != null,
             );
@@ -14456,7 +14479,7 @@ pub const IndexManager = struct {
                 try self.completeFreshDenseNativeGeneration(
                     store,
                     stored_cfg,
-                    allow_backfill,
+                    backfill,
                     generation,
                 );
             }
@@ -14504,7 +14527,10 @@ pub const IndexManager = struct {
             self.clearAppliedSequenceAfterCatalogRemoval(store, old);
             self.invalidateIndexRootForName(old, old_path);
             if (status) |removal| removal.commit(self);
-        } else try self.persistCatalogWithAtomicMutation(store, admission);
+        } else {
+            const scanned = if (backfill == .retained_external) backfill.retained_external.count else null;
+            try self.persistCatalogWithAtomicMutation(store, admission, if (scanned) |value| .{ .name = stored_cfg.name, .value = value } else null);
+        }
         admission_committed = true;
         if (replaces == null) self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
         fresh_native_generation_committed = true;
@@ -20251,6 +20277,14 @@ pub const IndexManager = struct {
         const legacy_prefix = try legacyDenseIndexMetadataPrefixAlloc(self.alloc, index_name);
         defer self.alloc.free(legacy_prefix);
         try self.deleteKeysWithPrefix(store, legacy_prefix);
+
+        // A private construction can leave local outcomes before the catalog
+        // transaction. A retry may even supply the same coverage generation.
+        // Catalog absence and the retirement fence give this name to the new
+        // owner. Ordered publication uses its own epoch-keyed namespace.
+        const outcomes = try internal_keys.derivedCoverageOutcomePrefixAlloc(self.alloc, index_name);
+        defer self.alloc.free(outcomes);
+        try self.deleteKeysWithPrefix(store, outcomes);
     }
 
     fn derivedEmbeddingBaseMatchesChunk(self: *IndexManager, key: []const u8, chunk_name: []const u8) !bool {
@@ -20260,6 +20294,10 @@ pub const IndexManager = struct {
     }
 
     fn deleteKeysWithPrefix(self: *IndexManager, store: anytype, prefix: []const u8) !void {
+        if (comptime @TypeOf(store) == *docstore_mod.DocStore) {
+            while (!try self.deleteKeysWithPrefixPage(store, prefix)) {}
+            return;
+        }
         const entries = try store.scanPrefix(self.alloc, prefix);
         defer docstore_mod.DocStore.freeResults(self.alloc, entries);
         if (entries.len == 0) return;
@@ -25323,7 +25361,7 @@ pub const IndexManager = struct {
         self: *IndexManager,
         store: *docstore_mod.DocStore,
         cfg: types.IndexConfig,
-        allow_backfill: bool,
+        backfill: CatalogBackfill,
         generation: *const FreshDenseNativeGeneration,
     ) !void {
         const entry = self.denseIndex(cfg.name) orelse return error.IndexNotFound;
@@ -25334,7 +25372,7 @@ pub const IndexManager = struct {
             .{ .validate_payloads = true, .flatten = true },
         );
         var ready_sequence: u64 = 0;
-        if (!allow_backfill and entry.index.stats().active_count == 0) {
+        if (backfill == .deferred and entry.index.stats().active_count == 0) {
             // Managed creation deliberately publishes at the empty posting
             // boundary and leaves corpus reconstruction to its durable outbox.
             // Bootstrap the matching vector authority directly when possible;
@@ -25342,20 +25380,39 @@ pub const IndexManager = struct {
             // index owns incompatible table-wide projection state.
             _ = try self.tryPrepareFreshDenseVectorCaptureBase(entry, ready_sequence);
         }
-        if (allow_backfill and entry.index.stats().active_count == 0) {
+        if (backfill != .deferred and entry.index.stats().active_count == 0) {
             var source_txn = try store.beginReadTxnWithBlockCacheAdmission(.transient);
             defer source_txn.abort();
             ready_sequence = try store.lastReplaySequenceFromTxn(&source_txn, 0);
-            try self.prepareFreshDenseVectorCaptureBase(entry, ready_sequence);
+            // Plain external _embeddings live under the document and index
+            // name. Named, chunked and generated sources have their own
+            // replay/repair contract.
+            const retained = if (backfill == .retained_external and entry.external and
+                entry.chunk_name == null and entry.embedding_name == null and entry.embedding_names.len == 0)
+                backfill.retained_external
+            else
+                null;
+            if (retained != null) {
+                // Reuse an exact base and its WAL where possible. If the base
+                // lags, first restore the postings. Comparing a retained
+                // source to the fresh empty posting set would reject it.
+                // The capture commit fences any uncaptured mutations before
+                // the stable-tip rebuild and cardinality check below.
+                _ = try self.tryPrepareFreshDenseVectorCaptureBase(entry, ready_sequence);
+            } else try self.prepareFreshDenseVectorCaptureBase(entry, ready_sequence);
             const lease = (try self.beginDensePostingSidecarCaptureLeaseByNameWithOptions(cfg.name, .{
                 .full_snapshot_exact_vector_sequence = ready_sequence,
             })) orelse
                 return error.PostingWalMutationStoreUnavailable;
             var capture_active = true;
             errdefer if (capture_active) self.cancelDensePostingSidecarCaptureLeaseByName(cfg.name, lease) catch {};
-            try self.backfillDenseIndexFromSnapshot(store, entry, &source_txn, ready_sequence);
+            const scanned_count = try self.backfillDenseIndexFromSnapshot(store, entry, &source_txn, ready_sequence, retained);
             try self.recordDensePostingCaptureMutationSequence(cfg.name, lease, ready_sequence);
-            try self.finishDensePostingSidecarCaptureLeaseByName(cfg.name, lease, ready_sequence);
+            if (retained) |source| {
+                if (entry.index.stats().active_count != scanned_count) return error.VectorBlockPublishedGenerationNotReady;
+                try self.finishDensePostingSidecarCaptureLeaseByNameFromRead(cfg.name, lease, ready_sequence, &source_txn);
+                source.count = scanned_count;
+            } else try self.finishDensePostingSidecarCaptureLeaseByName(cfg.name, lease, ready_sequence);
             capture_active = false;
             try self.saveDenseBackfillAppliedSequence(store, cfg, ready_sequence);
         }
@@ -27409,13 +27466,14 @@ pub const IndexManager = struct {
     }
 
     fn persistCatalog(self: *IndexManager, store: anytype) !void {
-        try self.persistCatalogWithAtomicMutation(store, null);
+        try self.persistCatalogWithAtomicMutation(store, null, null);
     }
 
     fn persistCatalogWithAtomicMutation(
         self: *IndexManager,
         store: anytype,
         atomic_mutation: ?AtomicCatalogMutation,
+        dense_target: ?struct { name: []const u8, value: u64 },
     ) !void {
         const data = try serializeCatalog(self.alloc, self);
         defer self.alloc.free(data);
@@ -27425,6 +27483,7 @@ pub const IndexManager = struct {
         errdefer txn.abort();
         try @import("../relational/integrity/topology.zig").requireUnfencedOrUnchanged(&txn, index_catalog_key, data);
         try txn.put(index_catalog_key, data);
+        if (dense_target) |target| try @import("../dense_artifact_counters.zig").stageScannedTarget(self.alloc, &txn, target.name, target.value);
         if (atomic_mutation) |mutation| switch (mutation) {
             .batch => |batch| {
                 for (batch.puts) |write| try txn.put(write.key, write.value);
@@ -30855,7 +30914,7 @@ pub const IndexManager = struct {
         var source_txn = try store.beginReadTxnWithBlockCacheAdmission(.transient);
         defer source_txn.abort();
         const snapshot_sequence = try store.lastReplaySequenceFromTxn(&source_txn, 0);
-        try self.backfillDenseIndexFromSnapshot(store, entry, &source_txn, snapshot_sequence);
+        _ = try self.backfillDenseIndexFromSnapshot(store, entry, &source_txn, snapshot_sequence, null);
         return snapshot_sequence;
     }
 
@@ -30865,9 +30924,12 @@ pub const IndexManager = struct {
         entry: *DenseIndex,
         source_txn: *docstore_mod.DocStore.Txn,
         snapshot_sequence: u64,
-    ) !void {
+        retained_source: ?*const RetainedDenseBackfill,
+    ) !u64 {
+        const retained = retained_source != null;
         if (try store.lastReplaySequenceFromTxn(source_txn, 0) != snapshot_sequence)
             return error.DenseBackfillSnapshotSequenceMismatch;
+        var source_count: u64 = 0;
         var schema_views = SchemaViewSet{ .manager = self };
         defer schema_views.deinit();
         var runtime_store = try initRuntimeStore(self.alloc, store);
@@ -30910,19 +30972,34 @@ pub const IndexManager = struct {
             var metadata_presence_memo = DenseVectorMetadataPresenceMemo{};
             defer metadata_presence_memo.deinit(self.alloc);
             var mapping_batch = try runtime_store.store.beginBatch();
-            errdefer mapping_batch.abort();
+            var mappings_committed = false;
+            errdefer if (!mappings_committed) mapping_batch.abort();
 
             for (page.items) |doc| {
-                if (!visibleBaseDocumentRowKey(self, doc.key)) continue;
-                const raw_key = (try internal_keys.decodeStoredDocumentRowKeyAlloc(self.alloc, doc.key)) orelse continue;
+                // Read the same family and dimensions as the exact-vector
+                // publisher. The page already contains the hydrated artifact
+                // bytes for both primary and table-owned vector storage.
+                const raw_key = if (retained) artifact: {
+                    if (!internal_keys.matchesEmbeddingArtifactName(doc.key, entry.config.name)) continue;
+                    if ((try enrichment_artifact_codec.decodeHeader(doc.value)).kind != .dense_embedding or
+                        try enrichment_artifact_codec.decodeDenseEmbeddingDims(doc.value) != entry.dims) continue;
+                    break :artifact (try internal_keys.decodeDocumentComponentAlloc(self.alloc, doc.key)) orelse continue;
+                } else field: {
+                    if (!visibleBaseDocumentRowKey(self, doc.key)) continue;
+                    break :field (try internal_keys.decodeStoredDocumentRowKeyAlloc(self.alloc, doc.key)) orelse continue;
+                };
                 defer self.alloc.free(raw_key);
                 if (!self.keyInRange(raw_key)) continue;
                 try items.ensureUnusedCapacity(self.alloc, 1);
                 try pending_mappings.ensureUnusedCapacity(self.alloc, 1);
-                const vector_values = (try self.extractDenseVectorFromStoredAlloc(self.alloc, doc.key, doc.value, entry.field_name, entry.dims, &schema_views)) orelse continue;
+                const vector_values = if (retained)
+                    try enrichment_artifact_codec.decodeDenseEmbeddingAlloc(self.alloc, doc.value)
+                else
+                    (try self.extractDenseVectorFromStoredAlloc(self.alloc, doc.key, doc.value, entry.field_name, entry.dims, &schema_views)) orelse continue;
                 errdefer self.alloc.free(vector_values);
+                source_count += 1;
 
-                if (entry.embedding_names.len == 0) {
+                if (!retained and entry.embedding_names.len == 0) {
                     try self.writeDenseEmbeddingArtifactTxn(
                         &mapping_batch,
                         raw_key,
@@ -30958,6 +31035,10 @@ pub const IndexManager = struct {
             if (items.items.len > 0) {
                 try self.insertDenseItems(entry, items.items);
                 try self.commitDenseVectorMappingsWithRollback(&mapping_batch, &mapping_batch, entry, entry.config.name, pending_mappings.items);
+                mappings_committed = true;
+                // The coverage writer opens its own batch. Release the mapping
+                // transaction first, while this generation is still private.
+                if (retained_source) |source| try source.account(store, self, entry.config.name, items.items);
             } else {
                 mapping_batch.abort();
             }
@@ -30967,6 +31048,7 @@ pub const IndexManager = struct {
             lower_exclusive = true;
             if (page.reached_end) break;
         }
+        return source_count;
     }
 
     fn backfillSparseIndex(self: *IndexManager, store: *docstore_mod.DocStore, entry: *SparseIndex, resume_from: ?[]const u8) !void {
@@ -44301,7 +44383,7 @@ test "fresh dense admission reclaims a certified generation orphaned before cata
         orphan_path = try alloc.dupe(u8, generation.index_path);
         errdefer alloc.free(orphan_path);
         try constructing.openConfiguredIndexWithAuthorization(&store, stored_cfg, false, false, true);
-        try constructing.completeFreshDenseNativeGeneration(&store, stored_cfg, false, &generation);
+        try constructing.completeFreshDenseNativeGeneration(&store, stored_cfg, .deferred, &generation);
         try std.testing.expect(try constructing.activeIndexRootPointerUsesNativeV2(cfg.name));
         // Deliberately omit logical catalog persistence and marker cleanup.
         // This is the durable state left by a crash immediately before the

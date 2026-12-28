@@ -910,8 +910,9 @@ pub const DBCore = struct {
         self: *DBCore,
         cfg: types.IndexConfig,
         admission: ?index_manager_mod.IndexManager.AtomicCatalogMutation,
+        backfill: index_manager_mod.IndexManager.CatalogBackfill,
     ) !u64 {
-        try self.index_manager.addWithAtomicMutation(self.store, cfg, admission);
+        try self.index_manager.addWithAtomicMutation(self.store, cfg, admission, backfill);
         const applied = if (try self.index_manager.requiresEnrichmentReplay(cfg.name))
             0
         else

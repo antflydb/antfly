@@ -44108,8 +44108,13 @@ pub const DB = struct {
             break;
         }
         if (prepared) |candidate| try candidate.finish(self, cfg);
+        var retained = index_manager_mod.IndexManager.RetainedDenseBackfill{ .account = accountRetainedDensePage };
+        const backfill: index_manager_mod.IndexManager.CatalogBackfill = if (cfg.kind == .dense_vector and external_artifacts_exist)
+            .{ .retained_external = &retained }
+        else
+            .ordinary;
         var applied = if (replaces) |old| try self.core.replaceGraphIndex(old, cfg, admission_write, if (prepared) |candidate| &candidate.entry else null) else switch (admission_mode) {
-            .ordinary => try self.core.addIndex(cfg, admission_write),
+            .ordinary => try self.core.addIndex(cfg, admission_write, backfill),
             .managed => try self.core.addManagedIndex(cfg, admission_write),
         };
         catalog_committed = true;
@@ -44128,7 +44133,9 @@ pub const DB = struct {
                 post_commit_error = err;
             };
         }
-        if (post_commit_error == null) {
+        // A synchronous retained backfill published its verified target with
+        // the catalog. Activation recovery can now trust that boundary.
+        if (post_commit_error == null and retained.count == null) {
             self.initializeDenseArtifactTargetCounterForAdmission(cfg, disposition) catch |err| {
                 post_commit_error = err;
             };
@@ -50724,6 +50731,21 @@ pub const DB = struct {
         return std.mem.readInt(u64, raw[0..8], .little);
     }
 
+    /// The previous consumer's cleanup retired its document markers. Rebuild
+    /// them for this incarnation in bounded pages alongside its postings.
+    /// The shared writer preserves ordered authority and owned-range checks.
+    fn accountRetainedDensePage(
+        store: *docstore_mod.DocStore,
+        manager: *index_manager_mod.IndexManager,
+        index_name: []const u8,
+        items: []const hbc_mod.BatchInsertItem,
+    ) !void {
+        const outcomes = try manager.alloc.alloc(DerivedCoverageDocOutcome, items.len);
+        defer manager.alloc.free(outcomes);
+        for (items, outcomes) |item, *outcome| outcome.* = .{ .doc_key = item.metadata, .outcome = .produced };
+        try setDerivedCoverageOutcomes(manager.alloc, store, manager, index_name, outcomes);
+    }
+
     fn initializeDenseArtifactTargetCounterForAdmission(
         self: *DB,
         cfg: types.IndexConfig,
@@ -50740,22 +50762,20 @@ pub const DB = struct {
         // bootstrap delta. Initializing it to zero would falsely certify that
         // those durable artifacts did not exist and let replay advance past
         // them without populating the new generation.
-        // Table-owned sources can predate even an ordinary ANN admission,
-        // including after its last consumer was dropped. Bootstrap them too.
         if (disposition == .managed_rebuild or try self.externalCoverageHasStoredArtifacts(cfg)) {
             try self.deleteDenseArtifactCounterMetadata(cfg.name);
             return;
         }
 
-        // Empty-source and ordinary admissions have no pre-admission artifact
-        // window to discover. Reset the name-scoped counter so debris from an
-        // interrupted deletion cannot become coverage evidence for a
-        // recreated generation.
+        // Replace both name-scoped records. No previous incarnation's
+        // bootstrap delta can apply to the new source snapshot.
         const key = try denseArtifactTargetCounterKeyAlloc(self.alloc, cfg.name);
         defer self.alloc.free(key);
+        const bootstrap = try denseArtifactCounterBootstrapKeyAlloc(self.alloc, cfg.name);
+        defer self.alloc.free(bootstrap);
         var value: [8]u8 = undefined;
         std.mem.writeInt(u64, &value, 0, .little);
-        try self.core.store.putBatch(&.{.{ .key = key, .value = &value }}, &.{});
+        try self.core.store.putBatch(&.{.{ .key = key, .value = &value }}, &.{bootstrap});
     }
 
     fn deleteDenseArtifactCounterMetadata(self: *DB, index_name: []const u8) !void {
@@ -137178,6 +137198,221 @@ test "db document _embeddings external vector coverage survives updates deletes 
             try ExpectCoverage.run(&reopened, 1, 0, sparse);
         }
     }
+}
+
+test "db external dense recreation binds retained embeddings before native publication" {
+    const t = std.testing;
+    const a = t.allocator;
+    var keys = t.tmpDir(.{});
+    defer keys.cleanup();
+    try keys.dir.writeFile(t.io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const key_path = try keys.dir.realPathFileAlloc(t.io, "ring", a);
+    defer a.free(key_path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = t.io, .path = key_path };
+    const cfg: types.IndexConfig = .{ .name = "profiles", .kind = .dense_vector, .config_json = "{\"field\":\"profiles\",\"dims\":3,\"external\":true}" };
+    const Check = struct {
+        fn hits(db: *DB, name: []const u8, physical: usize, visible: []const []const u8) !void {
+            const stats = try db.runtimeStatusStatsConsistent(t.allocator);
+            defer types.freeDBStats(t.allocator, stats);
+            for (stats.indexes) |index| {
+                if (!std.mem.eql(u8, index.name, name)) continue;
+                errdefer std.debug.print("reopened dense index {s} documents={d} produced={any} target={any}\n", .{ name, index.doc_count, index.coverage_produced_count, index.publication_target_count });
+                try t.expect(index.coverage_summary_ready and index.publication_target_ready);
+                try t.expectEqual(physical, index.doc_count);
+                try t.expectEqual(physical, index.coverage_produced_count);
+                try t.expectEqual(physical, index.publication_target_count);
+                break;
+            } else return error.IndexNotFound;
+            // An embedding with no source row contributes to exact and ANN
+            // coverage. Both ordinary and ID-only reads require a live row.
+            for ([_]bool{ false, true }) |include_stored| {
+                var result = try db.search(t.allocator, .{
+                    .index_name = name,
+                    .query = .{ .dense_knn = .{ .vector = &.{ 1, 0, 0 }, .k = 8 } },
+                    .limit = 8,
+                    .search_effort = 1.0,
+                    .include_stored = include_stored,
+                });
+                defer result.deinit();
+                errdefer std.debug.print("recreated dense search index={s} include_stored={} hits={d}\n", .{ name, include_stored, result.hits.len });
+                try t.expectEqual(visible.len, result.hits.len);
+                for (visible, result.hits) |id, hit| try t.expectEqualStrings(id, hit.id);
+            }
+        }
+    };
+    for ([_]bool{ false, true }) |cold| {
+        var dir = try TestDirectory.init("external-recreation");
+        defer dir.cleanup();
+        var options = OpenOptions{ .ttl_cleanup = .{ .enabled = false } };
+        options.primary_backend.lsm.directory_key = .{ .io = t.io, .provider = ring.provider(), .owner = "external-recreation", .index_format = @import("../../common/directory_key.zig").IndexFormat.current };
+        var db = try DB.open(a, dir.path(), options);
+        var opened = true;
+        defer if (opened) db.close();
+        try db.addIndex(cfg);
+        if (!cold) try db.addIndex(.{ .name = "sibling", .kind = .dense_vector, .config_json = cfg.config_json });
+        try db.batch(.{ .writes = &.{.{ .key = "current", .value = if (cold)
+            "{\"title\":\"current\",\"_embeddings\":{\"profiles\":[1,0,0]}}"
+        else
+            "{\"title\":\"current\",\"_embeddings\":{\"profiles\":[1,0,0],\"sibling\":[0,0,1]}}" }}, .sync_level = .full_index });
+        try db.runUntilIdle();
+        try Check.hits(&db, cfg.name, 1, &.{"current"});
+        if (cold) {
+            db.close();
+            opened = false;
+            db = try DB.open(a, dir.path(), options);
+            opened = true;
+            try Check.hits(&db, cfg.name, 1, &.{"current"});
+        }
+        const key = try expectedDocumentEmbeddingArtifactKeyAlloc(a, "current", cfg.name);
+        defer a.free(key);
+        const before = try db.core.store.get(a, key);
+        defer a.free(before);
+        const incarnation = try db.core.index_manager.denseIndexIncarnationByName(cfg.name);
+        // A serving reader may still own the old exact blocks and WAL when
+        // the canonical consumer is retired and replaced.
+        const pinned = db.core.index_manager.testVectorBlockSnapshot() orelse return error.MissingVectorBlockGeneration;
+        var pinned_open = true;
+        defer if (pinned_open) pinned.release();
+        const pinned_sequence = pinned.opened.store.covered_source_sequence;
+        var reader = @import("../vector_block_store.zig").ExactReadBuffer{};
+        defer reader.deinit(a);
+        const key_hash = @import("antfly_vectorindex").vector_block.keyHash(key);
+        const pinned_value = try reader.get(&pinned.opened, a, key, key_hash, pinned_sequence, null);
+        try t.expect(pinned_value == .vector);
+        try t.expect(try db.deleteIndex(cfg.name));
+        if (!cold) {
+            // The shared authority advances while this consumer is absent.
+            // A same-named application field must not become its source.
+            try db.batch(.{ .writes = &.{
+                .{ .key = "gap", .value = "{\"title\":\"gap\",\"_embeddings\":{\"profiles\":[0.8,0.6,0]}}" },
+                .{ .key = "vector-only", .value = "{\"_embeddings\":{\"profiles\":[0,1,0]}}" },
+                .{ .key = "unrelated", .value = "{\"profiles\":[1,0,0]}" },
+            }, .sync_level = .full_index });
+            try Check.hits(&db, "sibling", 1, &.{"current"});
+        }
+        var pages: usize = 0;
+        while (try db.advanceGeneratedArtifactCleanupPage(cfg.name) != .idle) : (pages += 1) {
+            try t.expect(pages < 10_000);
+            try t.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try db.addIndex(cfg);
+        try t.expect(incarnation != try db.core.index_manager.denseIndexIncarnationByName(cfg.name));
+        const physical: usize = if (cold) 1 else 3;
+        const visible: []const []const u8 = if (cold) &.{"current"} else &.{ "current", "gap" };
+        errdefer std.debug.print("external recreation cold={} expected={d}\n", .{ cold, physical });
+        try t.expectEqual(@as(?u64, physical), try DB.loadDenseArtifactTargetCounter(a, db.core.store, cfg.name));
+        try t.expect(db.core.index_manager.vectorBlockReadyForDenseIndex(cfg.name));
+        const after = try db.core.store.get(a, key);
+        defer a.free(after);
+        try t.expectEqualSlices(u8, before, after);
+        try db.runUntilIdle();
+        try Check.hits(&db, cfg.name, physical, visible);
+        if (!cold) {
+            const new_snapshot = db.core.index_manager.testVectorBlockSnapshot() orelse return error.MissingVectorBlockGeneration;
+            defer new_snapshot.release();
+            const vector_key = try expectedDocumentEmbeddingArtifactKeyAlloc(a, "vector-only", cfg.name);
+            defer a.free(vector_key);
+            const hash = @import("antfly_vectorindex").vector_block.keyHash(vector_key);
+            var probe = @import("../vector_block_store.zig").ExactReadBuffer{};
+            defer probe.deinit(a);
+            const value = try probe.get(&new_snapshot.opened, a, vector_key, hash, new_snapshot.opened.store.covered_source_sequence, null);
+            try t.expect(value == .vector);
+            var data: [3]f32 = undefined;
+            try t.expectEqualSlices(f32, &.{ 0, 1, 0 }, try value.vector.decodeExactInto(&data));
+        }
+        const retained = try reader.get(&pinned.opened, a, key, key_hash, pinned_sequence, pinned_value.vector.revision);
+        try t.expect(retained == .vector);
+        var decoded: [3]f32 = undefined;
+        try t.expectEqualSlices(f32, &.{ 1, 0, 0 }, try retained.vector.decodeExactInto(&decoded));
+        pinned.release();
+        pinned_open = false;
+        db.close();
+        opened = false;
+        var reopened = try DB.open(a, dir.path(), options);
+        defer reopened.close();
+        try Check.hits(&reopened, cfg.name, physical, visible);
+        if (!cold) try Check.hits(&reopened, "sibling", 1, &.{"current"});
+        try reopened.batch(.{ .deletes = &.{"current"}, .sync_level = .full_index });
+        try reopened.runUntilIdle();
+        try Check.hits(&reopened, cfg.name, physical - 1, visible[1..]);
+    }
+}
+
+test "db external dense recreation fences interrupted coverage across retry" {
+    const t = std.testing;
+    const a = t.allocator;
+    var dir = try TestDirectory.init("external-retry");
+    defer dir.cleanup();
+    const options: OpenOptions = .{
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    const cfg: types.IndexConfig = .{
+        .name = "profiles",
+        .kind = .dense_vector,
+        .coverage_generation = 41,
+        .config_json = "{\"field\":\"profiles\",\"dims\":3,\"external\":true}",
+    };
+    const generation = internal_keys.derivedCoverageGenerationForConfig(cfg.coverage_generation, cfg.config_json);
+    const old_payload = try expectedDocumentEmbeddingArtifactKeyAlloc(a, "old", cfg.name);
+    defer a.free(old_payload);
+    const stale_marker = try internal_keys.derivedCoverageOutcomeKeyAlloc(a, cfg.name, generation, "old");
+    defer a.free(stale_marker);
+    {
+        var db = try DB.open(a, dir.path(), options);
+        defer db.close();
+        try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"title\":\"live\",\"_embeddings\":{\"profiles\":[1,0,0]}}" }} });
+        const manager = db.core.index_manager;
+        const Interrupt = struct {
+            fn account(store: *docstore_mod.DocStore, owner: *index_manager_mod.IndexManager, name: []const u8, items: []const hbc_mod.BatchInsertItem) !void {
+                try DB.accountRetainedDensePage(store, owner, name, items);
+                return error.TestCoverageInterrupted;
+            }
+        };
+        var interrupted = index_manager_mod.IndexManager.RetainedDenseBackfill{ .account = Interrupt.account };
+        try t.expectError(error.TestCoverageInterrupted, manager.addWithAtomicMutation(db.core.store, cfg, null, .{ .retained_external = &interrupted }));
+        try t.expect(interrupted.count == null);
+        try t.expect(!manager.has(cfg.name));
+        try t.expect((try manager.captureActiveIndexRootPointer(cfg.name)) == null);
+        const marker = try internal_keys.derivedCoverageOutcomeKeyAlloc(a, cfg.name, generation, "doc");
+        defer a.free(marker);
+        try t.expectError(error.NotFound, db.core.store.get(a, marker));
+
+        // A different dimension belongs to a different projection. Simulate
+        // loss of the process after an old page committed and before cleanup.
+        const old = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(a, null, &.{ 0, 1 });
+        defer a.free(old);
+        try db.core.store.putBatch(&.{
+            .{ .key = old_payload, .value = old },
+            .{ .key = stale_marker, .value = "produced" },
+        }, &.{});
+    }
+    {
+        var db = try DB.open(a, dir.path(), options);
+        defer db.close();
+        const bootstrap = try DB.denseArtifactCounterBootstrapKeyAlloc(a, cfg.name);
+        defer a.free(bootstrap);
+        var previous: [DB.dense_artifact_counter_bootstrap_encoded_len]u8 = undefined;
+        DB.encodeDenseArtifactCounterBootstrap(.{ .repair_id = 17, .attempt_id = 38, .delta = 7 }, &previous);
+        try db.core.store.put(bootstrap, &previous);
+        DB.test_fail_index_activation_after_catalog_commit = true;
+        defer DB.test_fail_index_activation_after_catalog_commit = false;
+        const installed = try db.installIndexWhileEnrichmentQuiesced(cfg, .ordinary);
+        try t.expect((installed.post_commit_error orelse return error.TestUnexpectedResult) == error.TestPostCommitIndexActivation);
+        try t.expectError(error.NotFound, db.core.store.get(a, bootstrap));
+        try t.expectEqual(@as(?u64, 1), try DB.loadDenseArtifactTargetCounter(a, db.core.store, cfg.name));
+    }
+    var db = try DB.open(a, dir.path(), options);
+    defer db.close();
+    try t.expectError(error.NotFound, db.core.store.get(a, stale_marker));
+    const counts = try loadDerivedCoverageCounters(a, db.core.store, cfg.name, generation, null, db.async_context);
+    try t.expectEqual(@as(?u64, 1), counts.produced);
+    try t.expectEqual(@as(?u64, 1), try counts.artifactCount());
+    try t.expectEqual(@as(u64, 1), db.core.index_manager.denseIndex(cfg.name).?.index.stats().active_count);
 }
 
 test "db document _embeddings external indexes ignore source vector fields and isolate sibling mutations" {

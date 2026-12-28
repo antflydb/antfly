@@ -722,10 +722,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try S.ownerField(self, "core").*.store.putBatchWithReplayWithOptions(null, &.{}, deletes[0..], null, .{ .durability = .ride_along });
         }
 
-        pub fn denseArtifactCounterBootstrapKeyAlloc(alloc: Allocator, index_name: []const u8) ![]u8 {
-            return try std.fmt.allocPrint(alloc, "{s}{s}", .{ dense_artifact_counter_bootstrap_prefix, index_name });
-        }
-
+        pub const denseArtifactCounterBootstrapKeyAlloc = dense_counters.denseArtifactCounterBootstrapKeyAlloc;
         pub const denseArtifactNameForEntry = dense_counters.denseArtifactNameForEntry;
         pub const denseArtifactTargetCounterKeyAlloc = dense_counters.denseArtifactTargetCounterKeyAlloc;
 
@@ -739,7 +736,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub const dense_artifact_counter_bootstrap_magic = "AFDCB001";
 
-        pub const dense_artifact_counter_bootstrap_prefix = "\x00\x00__metadata__:dense_artifact_counter_bootstrap:";
+        pub const dense_artifact_counter_bootstrap_prefix = dense_counters.dense_artifact_counter_bootstrap_prefix;
 
         pub const dense_artifact_target_counter_prefix = dense_counters.dense_artifact_target_counter_prefix;
 
