@@ -108,9 +108,57 @@ pub fn TimestampBatch(comptime decode: fn (std.json.Value) ?i128) type {
     return Batch(i128, decode, .skip, true);
 }
 
+/// Reuse only successful scalar projections within a visible page. Keep
+/// short, owned byte keys and column offsets. A hash alone cannot prove
+/// equality, and the caller can reuse input and scratch after each row.
+const BodyDictionary = struct {
+    const Matcher = @import("graph_exec.zig").PreparedPatternFilter;
+    const max_bytes = 128;
+    const Entry = struct { bytes: [max_bytes]u8, len: usize, slot: usize };
+
+    positive: ?*const Matcher,
+    negative: ?*const Matcher,
+    eligible: bool,
+    entries: [4]Entry = undefined,
+    count: usize = 0,
+    bypass: bool = false,
+
+    // Cumulative only within this scan. Report counts, never body bytes.
+    hits: u64 = 0,
+    saturated_pages: u64 = 0,
+
+    fn clear(self: *@This()) void {
+        for (self.entries[0..self.count]) |*entry| @memset(entry.bytes[0..entry.len], 0);
+        self.count = 0;
+        self.bypass = false;
+    }
+
+    fn forRow(self: *@This(), filters: *const Matcher.RowFilters, len: usize) ?*@This() {
+        if (!self.eligible or self.bypass or len > max_bytes or
+            self.positive != filters.positive or self.negative != filters.negative) return null;
+        return self;
+    }
+
+    fn remember(self: *@This(), raw: []const u8, slot: usize) void {
+        if (self.count == self.entries.len) {
+            // Stop comparing once the page exceeds the small dictionary.
+            self.bypass = true;
+            self.saturated_pages +|= 1;
+            return;
+        }
+        const entry = &self.entries[self.count];
+        @memcpy(entry.bytes[0..raw.len], raw);
+        entry.len = raw.len;
+        entry.slot = slot;
+        self.count += 1;
+    }
+};
+
 /// One typed column per distinct field of an already visible page.
-/// The plan and columns live in the statement arena. No row data or
-/// borrowed views survive project(), so callers can reset row scratch.
+/// The plan and columns live in the statement arena. No borrowed row
+/// views survive project(), so callers can reset row scratch. As with
+/// the selector's paths, the bound predicate plans stay immutable until
+/// deinit. Use reset at the end of each page before overwriting columns.
 fn Batch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?Scalar, comptime arrays: ArrayPolicy, comptime reuse_date: bool) type {
     return struct {
         pub const capacity = 64;
@@ -120,6 +168,7 @@ fn Batch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?Scalar, co
         slots: []const usize,
         columns: [][capacity]?Scalar,
         workspace: View.PreparationWorkspace,
+        dictionary: if (reuse_date) BodyDictionary else void,
         used: usize = 0,
 
         pub fn init(a: Allocator, arena: Allocator, requests: anytype, filters: anytype) !?@This() {
@@ -149,9 +198,15 @@ fn Batch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?Scalar, co
                 path.* = .{ .parts = parts };
             }
             const selector = try filters.projectionWithPaths(arena, paths) orelse return null;
+            const scalar = ScalarObject.eligible(selector);
             return .{
                 .selector = selector,
-                .scalar_object = ScalarObject.eligible(selector),
+                .scalar_object = scalar,
+                .dictionary = if (comptime reuse_date) .{
+                    .positive = filters.positive,
+                    .negative = filters.negative,
+                    .eligible = scalar and filters.canReuseBody(),
+                } else {},
                 .paths = paths,
                 .slots = slots,
                 .columns = try arena.alloc([capacity]?Scalar, fields.count()),
@@ -159,7 +214,13 @@ fn Batch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?Scalar, co
             };
         }
 
+        pub fn reset(self: *@This()) void {
+            if (comptime reuse_date) self.dictionary.clear();
+            self.used = 0;
+        }
+
         pub fn deinit(self: *@This()) void {
+            self.reset();
             self.workspace.deinit();
         }
 
@@ -168,13 +229,27 @@ fn Batch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?Scalar, co
         pub fn project(self: *@This(), filters: anytype, scratch: Allocator, id: []const u8, stored: []const u8) !?bool {
             const raw = std.mem.trim(u8, stored, " \r\n\t");
             if (raw.len == 0 or raw[0] != '{') return null;
+            const dictionary: ?*BodyDictionary = if (comptime reuse_date) self.dictionary.forRow(filters, raw.len) else null;
+            if (dictionary) |page| {
+                for (page.entries[0..page.count]) |*entry| {
+                    if (!std.mem.eql(u8, raw, entry.bytes[0..entry.len])) continue;
+                    std.debug.assert(entry.slot < self.used and self.used < capacity);
+                    for (self.columns) |*column| column[self.used] = column[entry.slot];
+                    self.used += 1;
+                    page.hits +|= 1;
+                    return true;
+                }
+            }
             var view = View.init(scratch, raw);
             view.parse_numbers = true;
             // Bound speculative work on nested or wide documents. Even
             // exhaustion of the local buffer retries ordinary preparation.
             var object: ScalarObject = undefined;
-            if (self.scalar_object and raw.len <= 4096 and (object.prepare(&view, self.selector) catch false))
-                return self.collect(filters, scratch, id, &view);
+            if (self.scalar_object and raw.len <= 4096 and (object.prepare(&view, self.selector) catch false)) {
+                const matched = try self.collect(filters, scratch, id, &view);
+                if (matched == true) if (dictionary) |page| page.remember(raw, self.used - 1);
+                return matched;
+            }
             var scanner = std.json.Scanner.initCompleteInput(scratch, raw);
             defer scanner.deinit();
             view.prepareProjectionValueWithWorkspace(self.selector, .all, .object_only, .{ .defer_fanout = true }, &scanner, raw, &self.workspace) catch |err| switch (err) {
@@ -254,7 +329,7 @@ test "time series projected scalar rows agree with stored predicates on unique p
     try std.testing.expectEqual(batch.slots[0], batch.slots[1]);
     var bytes: [256]u8 = undefined;
     for (0..3 * Rows.capacity) |i| {
-        if (i % Rows.capacity == 0) batch.used = 0;
+        if (i % Rows.capacity == 0) batch.reset();
         const before = batch.used;
         const id: []const u8 = if (i % 11 == 0) "skip" else "ok";
         const kind: []const u8 = if (i % 7 == 0) "drop" else "keep";
@@ -528,5 +603,91 @@ test "time series projected scalar numeric columns agree across a late array dec
     try std.testing.expectEqualSlices(?f64, &.{ 3, -2.5 }, fast.columns[1][0..fast.used]);
     for (ordinary.columns, fast.columns) |*want, *got| {
         try std.testing.expectEqualSlices(?f64, want[0..ordinary.used], got[0..fast.used]);
+    }
+}
+
+test "time series projected timestamp reuse owns page keys and bypasses high cardinality" {
+    const Probe = struct {
+        threadlocal var calls: usize = 0;
+        fn decode(value: std.json.Value) ?i128 {
+            calls += 1;
+            return @import("../../../datetime.zig").rangeNanoseconds(value);
+        }
+    };
+    Probe.calls = 0;
+    const Matcher = @import("graph_exec.zig").PreparedPatternFilter;
+    const Rows = TimestampBatch(Probe.decode);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var include = try Matcher.init(a,
+        \\{"term":{"path":"/other","value":"keep"}}
+    );
+    defer include.deinit();
+    var exclude = try Matcher.init(a,
+        \\{"term":{"path":"/other","value":"drop"}}
+    );
+    defer exclude.deinit();
+    const filters = try Matcher.RowFilters.init(aa, &include, &exclude);
+    const requests = [_]struct { field: []const u8 }{ .{ .field = "at" }, .{ .field = "missing" } };
+    var batch = (try Rows.init(a, aa, &requests, &filters)).?;
+    defer batch.deinit();
+
+    const first = "{\"at\":1,\"other\":\"keep\"}";
+    var bytes = first.*;
+    for ("121") |digit| {
+        bytes[6] = digit;
+        try std.testing.expect((try batch.project(&filters, std.testing.failing_allocator, "a", &bytes)).?);
+    }
+    try std.testing.expectEqual(2, Probe.calls);
+    try std.testing.expectEqualSlices(?i128, &.{ 1, 2, 1 }, batch.columns[0][0..batch.used]);
+    try std.testing.expectEqualSlices(?i128, &.{ null, null, null }, batch.columns[1][0..batch.used]);
+
+    const inverse = try Matcher.RowFilters.init(aa, null, &include);
+    try std.testing.expect(!(try batch.project(&inverse, aa, "b", first)).?);
+    try std.testing.expect(!(try batch.project(&filters, aa, "c",
+        \\{"at":1,"other":["keep","drop"]}
+    )).?);
+    try std.testing.expect(try batch.project(&filters, aa, "d", first ++ " false") == null);
+    try std.testing.expectEqual(3, batch.used);
+    try std.testing.expectEqual(2, batch.dictionary.count);
+
+    // Discard all prior typed slots at the same boundary as drain().
+    batch.reset();
+    for ("123451") |digit| {
+        bytes[6] = digit;
+        try std.testing.expect((try batch.project(&filters, aa, "e", &bytes)).?);
+    }
+    try std.testing.expect(batch.dictionary.bypass);
+    try std.testing.expectEqual(8, Probe.calls);
+    batch.reset();
+    for (0..2) |_| try std.testing.expect((try batch.project(&filters, aa, "f", first)).?);
+    try std.testing.expectEqual(9, Probe.calls);
+    try std.testing.expectEqual(2, batch.dictionary.hits);
+    try std.testing.expectEqual(1, batch.dictionary.saturated_pages);
+}
+
+test "time series projected timestamps never reuse a key-dependent inclusion or exclusion" {
+    const Matcher = @import("graph_exec.zig").PreparedPatternFilter;
+    const Rows = TimestampBatch(@import("../../../datetime.zig").rangeNanoseconds);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var keyed = try Matcher.init(a,
+        \\{"bool":{"must":[{"conjuncts":[{"bool":{"must_not":[{"disjuncts":[{"bool":{"should":[{"doc_id":["b"]}]}}]}]}}]}]}}
+    );
+    defer keyed.deinit();
+    const requests = [_]struct { field: []const u8 }{.{ .field = "at" }};
+    const row = "{\"at\":1}";
+    for ([_]bool{ false, true }) |negative| {
+        const filters = if (negative) try Matcher.RowFilters.init(aa, null, &keyed) else try Matcher.RowFilters.init(aa, &keyed, null);
+        var batch = (try Rows.init(a, aa, &requests, &filters)).?;
+        defer batch.deinit();
+        try std.testing.expect(!batch.dictionary.eligible);
+        try std.testing.expect((try batch.project(&filters, aa, if (negative) "b" else "a", row)).?);
+        try std.testing.expect(!(try batch.project(&filters, aa, if (negative) "a" else "b", row)).?);
+        try std.testing.expectEqual(1, batch.used);
     }
 }

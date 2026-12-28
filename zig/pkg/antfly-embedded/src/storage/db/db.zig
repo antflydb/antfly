@@ -68654,8 +68654,8 @@ pub const DB = struct {
                             if (!collector.scratch.reset(.{ .retain_with_limit = 256 * 1024 })) _ = collector.scratch.reset(.free_all);
                         }
                         const doc = value orelse return error.CatalogGenerationChanged;
-                        // The page is visible and authorized. Only typed
-                        // timestamps survive the per-row scratch reset.
+                        // The page is visible and authorized. A repeat can
+                        // reuse typed values only after this row's checks.
                         if (collector.batch) |*projected| {
                             if (try projected.project(collector.fold.?, &collector.predicates, temp, id, doc)) |matched| {
                                 if (matched) try collector.countRow();
@@ -68734,6 +68734,10 @@ pub const DB = struct {
                 span.statement_id = trace.statement_id;
                 span.shard = trace.shard;
                 span.rows = collector.visited;
+                if (collector.batch) |*projected| {
+                    collector.phases.projection_reused_rows = projected.rows.dictionary.hits;
+                    collector.phases.projection_saturated_pages = projected.rows.dictionary.saturated_pages;
+                }
                 collector.phases.finish(platform_time.monotonicNs() -| span.start_ns, collector.directory.opened, collector.directory.seeks);
                 span.scan = &collector.phases;
                 span.finish(null);

@@ -8089,7 +8089,7 @@ pub const ExactDateHistograms = struct {
                     if (value) |ns| try fold.add(bin, ns);
                 }
             }
-            self.rows.used = 0;
+            self.rows.reset();
         }
     };
 
@@ -8300,6 +8300,32 @@ test "time series projected batches decline unsupported paths and scalar roots b
     try std.testing.expectEqual(0, batch.rows.used);
     try scalar.collect(arena.allocator(), "a", "0");
     try std.testing.expectEqual(1, (try scalar.finish())[0][0].count);
+}
+
+test "time series projected batches check cancellation and owner order on repeated timestamps" {
+    const Matcher = @import("query/graph_exec.zig").PreparedPatternFilter;
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const filters = try Matcher.RowFilters.init(aa, null, null);
+    var stop = std.atomic.Value(bool).init(false);
+    var fold = try ExactDateHistograms.init(aa, &.{.{ .name = "h", .type = "date_histogram", .field = "at", .fixed_interval = "1h", .min_doc_count = 1 }}, .{ .worker_stop = &stop });
+    var batch = (try ExactDateHistograms.ProjectedBatch.init(a, &fold, &filters)).?;
+    defer batch.deinit();
+    const row = "{\"at\":0}";
+    try std.testing.expect((try batch.project(&fold, &filters, aa, "a", row)).?);
+    stop.store(true, .release);
+    try std.testing.expectError(error.Cancelled, batch.project(&fold, &filters, aa, "b", row));
+    try std.testing.expectEqual(1, batch.rows.used);
+    stop.store(false, .release);
+    try std.testing.expect((try batch.project(&fold, &filters, aa, "b", row)).?);
+    try std.testing.expectEqual(1, batch.rows.dictionary.hits);
+    try batch.drain(&fold);
+    try std.testing.expectEqual(0, batch.rows.dictionary.count);
+    try std.testing.expectEqual(2, (try fold.finish())[0][0].count);
+    try std.testing.expect((try batch.project(&fold, &filters, aa, "c", row)).?);
+    try std.testing.expectError(error.StatementScanRequired, batch.project(&fold, &filters, aa, "c", row));
 }
 
 test "time series primary histogram reduction keeps ordered boundaries even for missing dates" {

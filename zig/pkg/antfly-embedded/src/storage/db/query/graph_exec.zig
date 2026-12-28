@@ -2604,6 +2604,14 @@ pub const PreparedPatternFilter = struct {
             return plans;
         }
 
+        /// A key selector anywhere in either predicate can distinguish
+        /// identical bodies, even if another clause reads a stored field.
+        pub fn canReuseBody(self: *const RowFilters) bool {
+            if (self.positive) |plan| if (!plan.compiled.canReuseBody()) return false;
+            if (self.negative) |plan| if (!plan.compiled.canReuseBody()) return false;
+            return true;
+        }
+
         /// Extend both predicate selectors with the fields consumed by a
         /// downstream row operator. Borrowed field names live for the scan.
         pub fn projectionWithPaths(self: *const RowFilters, arena: Allocator, columns: []const @import("json_projection_plan.zig").Path) !?*const @import("json_projection_plan.zig").Selector {
@@ -3432,6 +3440,27 @@ pub const CompiledPatternFilter = union(enum) {
             else => {},
         }
         return false;
+    }
+
+    fn canReuseBody(self: CompiledPatternFilter) bool {
+        switch (self) {
+            .match_all, .match_none => return true,
+            // Logical matchers carry their own per-document work budget.
+            .doc_id, .logical_value => return false,
+            .field_matcher => |field| return switch (field.predicate) {
+                .term, .terms, .exists, .date_range => true,
+                else => false,
+            },
+            .conjuncts, .disjuncts => |children| {
+                for (children) |child| if (!child.canReuseBody()) return false;
+            },
+            .bool_query => |b| {
+                for ([_][]const CompiledPatternFilter{ b.must, b.should, b.must_not }) |children| {
+                    for (children) |child| if (!child.canReuseBody()) return false;
+                }
+            },
+        }
+        return true;
     }
 
     pub fn needsStoredDoc(self: CompiledPatternFilter) bool {

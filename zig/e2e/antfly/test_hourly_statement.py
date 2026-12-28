@@ -1886,6 +1886,8 @@ def slow_operation_summary(stream, *, pair_commit=False):
                         "pages",
                         "directory_opens",
                         "directory_seeks",
+                        "projection_reused_rows",
+                        "projection_saturated_pages",
                         *SCAN_DURATIONS,
                     )
                     if type(scan.get(name)) is int and 0 <= scan[name] < 2**64
@@ -2029,6 +2031,8 @@ def test_scan_diagnostics_keep_one_complete_operation():
         pages=8,
         directory_opens=1,
         directory_seeks=3,
+        projection_reused_rows=27,
+        projection_saturated_pages=2,
         directory_ns=200,
         visibility_and_load_ns=300,
         filter_and_fold_ns=400,
@@ -2180,6 +2184,11 @@ def check_operation_logs(path, table_name, shards):
                 # Older comparison binaries only reported page and scope counts.
                 if "directory_seeks" in phases:
                     assert 0 <= phases["directory_seeks"] <= record["rows_scanned"]
+                if "projection_reused_rows" in phases:
+                    assert (
+                        0 <= phases["projection_reused_rows"] <= record["rows_scanned"]
+                    )
+                    assert 0 <= phases["projection_saturated_pages"] <= phases["pages"]
                 assert (
                     0
                     <= phases["directory_opens"]
