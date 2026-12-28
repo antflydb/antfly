@@ -10347,6 +10347,12 @@ fn reshape2dOwnedWithCleanup(
 
     const reshaped = (try cb.reshape2d(tensor, rows, cols)) orelse return error.ReshapeFailed;
     defer freeTensorWithCleanup(cb, reshaped, cleanup);
+    // A planned step copies the rows on the device: the host round trip
+    // ends a plan segment (a Gemma 4 assistant's normed queries, whose
+    // clone the Metal backend declines, broke every draft layer's segment).
+    if (decode_context) |dc| if (dc.plain_kv != null or dc.plain_kv_batch != null) {
+        return try cb.sliceRows2D(allocator, reshaped, 0, rows, cols);
+    };
     return try cloneTensorMaterialized(cb, allocator, reshaped);
 }
 
