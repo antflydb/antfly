@@ -8756,6 +8756,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "catchUpIndex rechecks cancellation ",
             "catchUpIndex refuses to open an apply window after its deadline",
             "algebraic storage accounting reuses transaction reads for updates",
+            "algebraic index rebuilds materialized expression cache from aggregate materialization",
             "execution separates queue and disjoint page costs across repair yields",
             "history preflight pairs the latest completion with its own attempts",
             "worker IO counters measure span deltas across wrap",

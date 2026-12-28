@@ -18574,7 +18574,8 @@ fn collectProvisionedAlgebraicDistributedPartials(
             );
             break :blk db_owner.?.db();
         };
-        if (!(try algebraicIndexFreshEnoughForRequest(alloc, group_req, db))) return null;
+        // Coverage is checked in the transaction that supplies each
+        // expression. A separate live probe cannot certify that snapshot.
         var parsed = try parseAlgebraicPartialsRequest(alloc, body);
         defer parsed.deinit(alloc);
         const shard_partials = collectAlgebraicPartialsFromDbForRequest(alloc, db, parsed) catch |err| switch (err) {

@@ -867,6 +867,54 @@ pub const DocStore = struct {
             return self.forkRead();
         }
 
+        /// Compatibility view for read operators that take a store and open
+        /// independent cursors or probes. Every open forks this native read.
+        /// Keep this transaction at a stable address until the view is closed
+        /// and end all child reads before closing the view.
+        pub fn borrowStatementStore(self: *Txn) !DocStore {
+            const parent = if (self.read) |*handle| handle else return error.ReadSnapshotForkUnsupported;
+            const owner = self.portable_import_reader_owner orelse return error.ReadSnapshotForkUnsupported;
+            if (parent.vtable.fork_read == null or owner.backendCapabilities().read_snapshots != .snapshot)
+                return error.ReadSnapshotForkUnsupported;
+            const View = struct {
+                fn releaseView(_: Allocator, _: *anyopaque) void {}
+                fn viewCapabilities(_: *anyopaque) backend_types.Capabilities {
+                    return .{ .write_batches = .none };
+                }
+                fn forkView(_: Allocator, ptr: *anyopaque) anyerror!backend_erased.ReadTxn {
+                    const source: *backend_erased.ReadTxn = @ptrCast(@alignCast(ptr));
+                    return source.forkRead();
+                }
+                fn denyWrite(_: Allocator, _: *anyopaque) anyerror!backend_erased.WriteTxn {
+                    return error.ReadOnly;
+                }
+                fn denyBatch(_: Allocator, _: *anyopaque) anyerror!backend_erased.Batch {
+                    return error.ReadOnly;
+                }
+                // The erased probe and current-scan fallbacks use begin_read.
+                const operations: backend_erased.Store.VTable = .{
+                    .deinit = releaseView,
+                    .capabilities = viewCapabilities,
+                    .begin_read = forkView,
+                    .begin_write = denyWrite,
+                    .begin_batch = denyBatch,
+                };
+            };
+            return .{
+                .alloc = self.alloc,
+                .native_relation_pin = owner.native_relation_pin,
+                .row_heap_active = .init(owner.row_heap_active.load(.acquire)),
+                .payload_store = if (self.payload_session) |session| session.store else null,
+                .payload_capture_inline = if (self.payload_session) |session| session.capture_inline else false,
+                .payload_migration_allowance = if (self.payload_session) |session| session.migration_allowance else null,
+                .runtime_store = .{ .allocator = self.alloc, .ptr = parent, .vtable = &View.operations },
+                .owns_runtime_store = false,
+                .owned_lsm_backend = null,
+                .replay_index_state = .init(replay_index_unknown),
+                .next_replay_sequence_cached = .init(0),
+            };
+        }
+
         pub const CursorAdapter = backend_erased.Cursor;
         pub const ReadAdapter = backend_adapter.ReadTxn(Txn, CursorAdapter, .{
             .abort = Txn.abort,

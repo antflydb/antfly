@@ -46,6 +46,7 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
         "time series pinned replay preserves contributions and progress on unreadable prior facts"
+        "algebraic index rebuilds materialized expression cache from aggregate materialization"
         "time series pinned scalar coverage follows structural path facts across reopen and replay"
         "time series pinned numeric coverage survives replay and declines lossy generations"
         "time series pinned numeric minimum drops signed zero support on replay"

@@ -384,29 +384,77 @@ pub fn collectAlgebraicPartialsFromDbForRequest(
     request: ParsedAlgebraicPartialsRequest,
 ) ![]db_mod.algebraic.distributed.Partial {
     if (comptime storage_engine.enabled) return storage_engine.call("queryCollectAlgebraicPartialsFromDbForRequest", .{ alloc, db, request });
+    var lease = try db.beginQueryReadLease();
+    var capturing = true;
+    defer if (capturing) lease.release();
+    var policy = try lease.retainPolicy();
+    defer policy.release();
+    const target = db.core.nextDerivedSequence();
     const generation = try db.currentIdentityReadGenerationForRequest(request.identity_read_generation);
-    const entry = if (request.index_name) |index_name|
-        db.core.index_manager.servingAlgebraicIndex(index_name) orelse return error.UnsupportedQueryRequest
-    else
-        db.core.index_manager.servingAlgebraicIndex(null) orelse return error.UnsupportedQueryRequest;
-    if (entry.index.hasErrors() or !entry.index.plannerLifecycleReady()) return error.UnsupportedQueryRequest;
-    if (!(try algebraicIndexFreshEnoughForName(alloc, request.index_name, db))) return error.UnsupportedQueryRequest;
+    const catalog = &db.core.index_manager.catalog_mutex;
+    catalog.lockShared();
+    defer if (capturing) catalog.unlockShared();
+    const entry = db.core.index_manager.algebraicIndex(request.index_name) orelse return error.UnsupportedQueryRequest;
+    if (db.core.index_manager.repairUnavailableAssumeCatalog(entry.config.name)) return error.UnsupportedQueryRequest;
+    const live = db.executor.appliedSequence(entry.config.name);
+    var txn = try db.core.store.beginReadTxn();
+    defer txn.abort();
+    if (try db.core.store.lastReplaySequenceFromTxn(&txn, 0) != target or
+        try algebraicCoverageAtCut(&txn, entry, live, target) != target) return error.UnsupportedQueryRequest;
+
+    // Retain the physical namespace, including dynamically promoted sketches.
+    // Neither planning nor execution may borrow the mutable catalog past here.
+    const name = try alloc.dupe(u8, entry.index.name);
+    defer alloc.free(name);
+    const namespace = try alloc.dupe(u8, entry.index.storage_namespace);
+    defer alloc.free(namespace);
+    const config = try entry.index.partialReaderConfigAlloc(alloc);
+    defer alloc.free(config);
+    const ready = entry.index.projection_config_ready;
+    capturing = false;
+    catalog.unlockShared();
+    lease.release();
+
+    try policy.checkCurrent();
+    var store = txn.borrowStatementStore() catch |err| switch (err) {
+        error.ReadSnapshotForkUnsupported => return error.UnsupportedQueryRequest,
+    };
+    defer store.close();
+    var index = try db_mod.algebraic.index.Index.openWithStorageNamespace(alloc, name, namespace, config);
+    defer index.close();
+    index.projection_config_ready = ready;
+    const partials = collectAlgebraicPartialsAtCut(alloc, &store, &index, request, generation) catch |err| switch (err) {
+        error.ReadSnapshotForkUnsupported => return error.UnsupportedQueryRequest,
+        else => return err,
+    };
+    errdefer db_mod.algebraic.distributed.freePartials(alloc, partials);
+    try policy.checkCurrent();
+    return partials;
+}
+
+fn collectAlgebraicPartialsAtCut(
+    alloc: std.mem.Allocator,
+    store: *@import("docstore.zig").DocStore,
+    index: *db_mod.algebraic.index.Index,
+    request: ParsedAlgebraicPartialsRequest,
+    generation: u64,
+) ![]db_mod.algebraic.distributed.Partial {
     if (request.tensor_program) |*program| {
         const access_path_values = try algebraicTensorAccessPathValuesAlloc(alloc, request.tensor_access_paths);
         defer if (access_path_values.len > 0) alloc.free(access_path_values);
         var view = try program.asProgramAlloc(alloc);
         defer view.deinit(alloc);
-        if (try entry.index.scanDistributedPartialsForTensorProgramAtGeneration(db.core.store, access_path_values, view.program, generation)) |partials| {
+        if (try index.scanDistributedPartialsForTensorProgramAtGeneration(store, access_path_values, view.program, generation)) |partials| {
             return partials;
         }
-        const exprs = try algebraicTensorProgramOutputExpressionsForIndexAlloc(alloc, entry.index, request.tensor_access_paths, program);
+        const exprs = try algebraicTensorProgramOutputExpressionsForIndexAlloc(alloc, index, request.tensor_access_paths, program);
         defer if (exprs.len > 0) alloc.free(exprs);
-        return try entry.index.scanDistributedPartialsForExpressions(db.core.store, exprs);
+        return try index.scanDistributedPartialsForExpressions(store, exprs);
     }
     try validateAlgebraicPartialsAccessPaths(alloc, request.tensor_access_paths, request.tensor_exprs);
     const exprs = try parsedAlgebraicTensorExpressionsAlloc(alloc, request.tensor_exprs);
     defer if (exprs.len > 0) alloc.free(exprs);
-    return try entry.index.scanDistributedPartialsForExpressions(db.core.store, exprs);
+    return try index.scanDistributedPartialsForExpressions(store, exprs);
 }
 
 pub fn algebraicTensorProgramOutputExpressionsForIndexAlloc(

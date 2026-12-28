@@ -4873,6 +4873,15 @@ pub const Index = struct {
         return try partials.toOwnedSlice(self.alloc);
     }
 
+    /// Static config alone misses HLLs promoted by adaptive maintenance.
+    pub fn partialReaderConfigAlloc(self: *const Index, alloc: Allocator) ![]u8 {
+        var registry = self.lockHllRegistry();
+        defer registry.deinit();
+        var cfg = self.config();
+        cfg.hll_cardinalities = registry.items;
+        return std.json.Stringify.valueAlloc(alloc, cfg, .{});
+    }
+
     pub fn scanDistributedPartialsForExpressions(self: *Index, store: *docstore_mod.DocStore, exprs: []const ir.TensorExpr) ![]distributed_mod.Partial {
         if (exprs.len == 0) return try self.alloc.alloc(distributed_mod.Partial, 0);
 
@@ -4938,12 +4947,10 @@ pub const Index = struct {
         self.distributed_partial_validation_proven_count += 1;
         const refs = if (program.outputs.len > 0) program.outputs else &[_]ir.TensorProgramRef{program.output};
         var partials = std.ArrayListUnmanaged(distributed_mod.Partial).empty;
-        errdefer {
-            for (partials.items) |partial| {
-                self.alloc.free(@constCast(partial.canonical_axis));
-                if (partial.metric.len > 0) self.alloc.free(@constCast(partial.metric));
-                self.alloc.free(@constCast(partial.value));
-            }
+        // An unsupported later output returns null after earlier outputs
+        // appended rows. toOwnedSlice empties the list on successful transfer.
+        defer {
+            for (partials.items) |partial| partial.deinit(self.alloc);
             partials.deinit(self.alloc);
         }
         var handled_any = false;
@@ -25934,6 +25941,13 @@ test "algebraic index rebuilds materialized expression cache from aggregate mate
     }
     try std.testing.expect(saw_expression_partial);
 
+    // Capture before a later replay changes the non-temporal aggregate.
+    var statement = try store.beginReadTxn();
+    defer statement.abort();
+    var pinned = try statement.borrowStatementStore();
+    defer pinned.close();
+    try std.testing.expectError(error.ReadOnly, pinned.beginWriteTxn());
+
     const incremental = [_]derived_types.DerivedDocument{
         .{ .key = "o4", .action = .upsert, .cleaned_value = "{\"customer\":\"alice\",\"created_at\":\"2026-05-01T12:00:00Z\",\"amount\":2}" },
     };
@@ -25942,6 +25956,15 @@ test "algebraic index rebuilds materialized expression cache from aggregate mate
     const rebuilt_alice_raw = (try idx.materializedExpressionRawValueAlloc(&store, expr, alice_axes, null, .sum)).?;
     defer alloc.free(rebuilt_alice_raw);
     try std.testing.expectEqualStrings("17", rebuilt_alice_raw);
+    const pinned_partials = try idx.scanDistributedPartialsForExpressions(&pinned, &.{ expr, expr });
+    defer distributed_mod.freePartials(alloc, pinned_partials);
+    var old_totals: usize = 0;
+    for (pinned_partials) |partial| {
+        if (!std.mem.eql(u8, partial.canonical_axis, alice_axes)) continue;
+        try std.testing.expectEqualStrings("15", partial.value);
+        old_totals += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), old_totals);
     try std.testing.expectEqual(@as(usize, 2), try idx.rebuildMaterializedExpressionFromMaterialization(&store, day_expr, "orders_by_day"));
     const rebuilt_day_raw = (try idx.materializedExpressionRawValueAlloc(&store, day_expr, empty_axes, may_first, .count)).?;
     defer alloc.free(rebuilt_day_raw);
