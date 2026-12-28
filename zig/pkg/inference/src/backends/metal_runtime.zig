@@ -23116,7 +23116,7 @@ pub extern fn antfly_metal_decode_runtime_grouped_routed_projection(
 ) c_int;
 pub extern fn antfly_metal_decode_runtime_route_select_device(
     runtime: ?*RawMetalDecodeRuntime,
-    biased_sigmoid: c_int,
+    selector: c_int,
     logits_handle: ?*anyopaque,
     logits_offset: usize,
     bias_handle: ?*anyopaque,
@@ -28243,6 +28243,7 @@ pub fn decoderRuntimeMoeRouteReduceDevice(
 pub fn decoderRuntimeRouteSelectDevice(
     self: anytype,
     scoring: @import("../ops/ops.zig").RouteScoring,
+    bf16_logits: bool,
     logits: MetalTensor,
     bias: ?MetalTensor,
     expert_scale: ?MetalTensor,
@@ -28256,9 +28257,10 @@ pub fn decoderRuntimeRouteSelectDevice(
 ) bool {
     const runtime = self.raw_decode_runtime orelse return false;
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (bf16_logits and scoring != .softmax) return false;
     return antfly_metal_decode_runtime_route_select_device(
         runtime,
-        @intFromBool(scoring == .biased_sigmoid),
+        if (scoring == .biased_sigmoid) 1 else if (bf16_logits) 2 else 0,
         logits.deviceHandle(),
         logits.deviceByteOffset(),
         if (bias) |b| b.deviceHandle() else null,

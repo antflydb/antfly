@@ -1940,7 +1940,8 @@ pub fn a4bScheduleSelectRoutes(ctx: *anyopaque, request: *const ops.MoeSelectRou
     const runtime = self.gemma4.a4b_runtime orelse return null;
     const config = runtime.config;
     if (request.layer_index >= config.geometry.moe_layer_count or request.total == 0 or request.total > max_a4b_prefill_rows or
-        request.num_experts != config.geometry.expert_count or request.top_k != config.geometry.top_k) return null;
+        request.num_experts != config.geometry.expert_count or request.top_k != config.geometry.top_k or
+        request.scoring != .softmax or request.bf16_logits) return null;
     const routes = try checkedMul(request.total, request.top_k);
     var ids = try allocDeviceBuffer(self, try checkedMul(routes, @sizeOf(u32)));
     errdefer discardUnpublishedDeviceBuffer(self, &ids);

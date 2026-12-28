@@ -1980,6 +1980,7 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> routed_shared_row_gemv_q4_0_pipeline;
     id<MTLComputePipelineState> route_select_softmax_pipeline;
     id<MTLComputePipelineState> route_select_biased_sigmoid_pipeline;
+    id<MTLComputePipelineState> route_select_softmax_bf16_logits_pipeline;
     id<MTLComputePipelineState> route_reduce_pipeline;
     id<MTLComputePipelineState> route_group_count_pipeline;
     id<MTLComputePipelineState> route_group_layout_pipeline;
@@ -20814,7 +20815,12 @@ static NSString *antfly_metal_shader_source(void) {
            "        if (other > score || (other == score && other_id < id)) { score = other; id = other_id; }\n"
            "    }\n"
            "}\n"
-           "template<bool BiasedSigmoid> __attribute__((always_inline)) inline void antfly_route_select_row(device const float *logits, device const float *bias, device const float *expert_scale, device uint *ids, device float *weights, uint row, uint experts, uint top_k, float logit_scale, float route_scale, uint lane) {\n"
+           "// Round to the nearest BF16 value, ties to even (finite inputs).\n"
+           "__attribute__((always_inline)) inline float antfly_route_bf16_value(float x) {\n"
+           "    uint u = as_type<uint>(x); u += 0x7fffu + ((u >> 16) & 1u); u &= 0xffff0000u;\n"
+           "    return as_type<float>(u);\n"
+           "}\n"
+           "template<bool BiasedSigmoid, bool Bf16Logits> __attribute__((always_inline)) inline void antfly_route_select_row(device const float *logits, device const float *bias, device const float *expert_scale, device uint *ids, device float *weights, uint row, uint experts, uint top_k, float logit_scale, float route_scale, uint lane) {\n"
            "    device const float *l = logits + (ulong)row * experts;\n"
            "    uint chosen[8]; float chosen_score[8];\n"
            "    for (uint slot = 0u; slot < top_k; ++slot) {\n"
@@ -20823,7 +20829,7 @@ static NSString *antfly_metal_shader_source(void) {
            "            bool taken = false;\n"
            "            for (uint p = 0u; p < slot; ++p) taken = taken || chosen[p] == e;\n"
            "            if (taken) continue;\n"
-           "            const float s = BiasedSigmoid ? 1.0f / (1.0f + exp(-l[e])) + bias[e] : l[e] * logit_scale;\n"
+           "            const float s = BiasedSigmoid ? 1.0f / (1.0f + exp(-l[e])) + bias[e] : (Bf16Logits ? antfly_route_bf16_value(l[e]) : l[e]) * logit_scale;\n"
            "            if (s > best || (s == best && e < best_id)) { best = s; best_id = e; }\n"
            "        }\n"
            "        antfly_route_best(best, best_id);\n"
@@ -20859,11 +20865,15 @@ static NSString *antfly_metal_shader_source(void) {
            "#undef thread_uint\n"
            "kernel void antfly_route_select_softmax(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]], device const float *expert_scale [[buffer(2)]], device uint *ids [[buffer(3)]], device float *weights [[buffer(4)]], constant antfly_route_select_params &p [[buffer(5)]], uint row [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {\n"
            "    if (row >= p.rows || p.top_k == 0u || p.top_k > 8u || p.top_k > p.experts) return;\n"
-           "    antfly_route_select_row<false>(logits, bias, p.has_scale != 0u ? expert_scale : nullptr, ids, weights, row, p.experts, p.top_k, p.logit_scale, p.route_scale, uint(lane));\n"
+           "    antfly_route_select_row<false, false>(logits, bias, p.has_scale != 0u ? expert_scale : nullptr, ids, weights, row, p.experts, p.top_k, p.logit_scale, p.route_scale, uint(lane));\n"
            "}\n"
            "kernel void antfly_route_select_biased_sigmoid(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]], device const float *expert_scale [[buffer(2)]], device uint *ids [[buffer(3)]], device float *weights [[buffer(4)]], constant antfly_route_select_params &p [[buffer(5)]], uint row [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {\n"
            "    if (row >= p.rows || p.top_k == 0u || p.top_k > 8u || p.top_k > p.experts) return;\n"
-           "    antfly_route_select_row<true>(logits, bias, p.has_scale != 0u ? expert_scale : nullptr, ids, weights, row, p.experts, p.top_k, p.logit_scale, p.route_scale, uint(lane));\n"
+           "    antfly_route_select_row<true, false>(logits, bias, p.has_scale != 0u ? expert_scale : nullptr, ids, weights, row, p.experts, p.top_k, p.logit_scale, p.route_scale, uint(lane));\n"
+           "}\n"
+           "kernel void antfly_route_select_softmax_bf16_logits(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]], device const float *expert_scale [[buffer(2)]], device uint *ids [[buffer(3)]], device float *weights [[buffer(4)]], constant antfly_route_select_params &p [[buffer(5)]], uint row [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {\n"
+           "    if (row >= p.rows || p.top_k == 0u || p.top_k > 8u || p.top_k > p.experts) return;\n"
+           "    antfly_route_select_row<false, true>(logits, bias, p.has_scale != 0u ? expert_scale : nullptr, ids, weights, row, p.experts, p.top_k, p.logit_scale, p.route_scale, uint(lane));\n"
            "}\n"
            "kernel void antfly_route_reduce(device const float *route_output [[buffer(0)]], device const float *weights [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_route_reduce_params &p [[buffer(3)]], device const uint *ids [[buffer(4)]], device const float *expert_scale [[buffer(5)]], uint index [[thread_position_in_grid]]) {\n"
            "    antfly_route_reduce_value(route_output, weights, ids, p.has_scale != 0u ? expert_scale : nullptr, output, p.rows, p.top_k, p.dim, index);\n"
@@ -59815,20 +59825,23 @@ static id<MTLComputePipelineState> antfly_metal_routing_pipeline(antfly_metal_de
     return *slot;
 }
 
-// Top-k routes of each logits row (`lib/tile` `route_select`): softmax or
-// biased-sigmoid scoring, the optional per-expert scale folded into the
-// weights.
+// Top-k routes of each logits row (`lib/tile` `route_select`): `selector`
+// 0 softmax, 1 biased-sigmoid, 2 softmax over BF16-valued logits; the
+// optional per-expert scale folded into the weights.
 int antfly_metal_decode_runtime_route_select_device(
-    antfly_metal_decode_runtime *runtime, int biased_sigmoid, void *logits_handle, size_t logits_offset,
+    antfly_metal_decode_runtime *runtime, int selector, void *logits_handle, size_t logits_offset,
     void *bias_handle, size_t bias_offset, void *scale_handle, size_t scale_offset,
     void *ids_handle, size_t ids_offset, void *weights_handle, size_t weights_offset,
     size_t rows, size_t experts, size_t top_k, float logit_scale, float route_scale
 ) {
     if (runtime == NULL || logits_handle == NULL || ids_handle == NULL || weights_handle == NULL) return -1;
-    if (biased_sigmoid && bias_handle == NULL) return -1;
+    if (selector < 0 || selector > 2) return -1;
+    if (selector == 1 && bias_handle == NULL) return -1;
     if (rows == 0 || rows > UINT32_MAX || experts == 0 || experts > UINT32_MAX || top_k == 0 || top_k > 8 || top_k > experts) return -2;
-    id<MTLComputePipelineState> pipeline = biased_sigmoid
+    id<MTLComputePipelineState> pipeline = selector == 1
         ? antfly_metal_routing_pipeline(runtime, &runtime->route_select_biased_sigmoid_pipeline, @"antfly_route_select_biased_sigmoid")
+        : selector == 2
+        ? antfly_metal_routing_pipeline(runtime, &runtime->route_select_softmax_bf16_logits_pipeline, @"antfly_route_select_softmax_bf16_logits")
         : antfly_metal_routing_pipeline(runtime, &runtime->route_select_softmax_pipeline, @"antfly_route_select_softmax");
     if (pipeline == nil || pipeline.threadExecutionWidth != 32u) return -3;
     @autoreleasepool {

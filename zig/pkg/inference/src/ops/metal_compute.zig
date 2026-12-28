@@ -8965,6 +8965,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // No Metal selector reads logits as BF16 values: the caller rounds.
         if (request.bf16_logits) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (request.bf16_logits or request.scoring != .softmax) return self.selectRoutesTensorPlain(request);
         _ = self.deviceRoutedA4bConfig(request.layer_index, request.total, request.num_experts, request.top_k) orelse
             return self.selectRoutesTensorPlain(request);
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
@@ -9019,7 +9020,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// `route_select`): softmax or biased-sigmoid scoring, any expert count.
     fn selectRoutesTensorPlain(self: *MetalCompute, request: *const ops.MoeSelectRoutesTensorRequest) !?ops.MoeRoutes {
         if (request.top_k == 0 or request.top_k > 8 or request.top_k > request.num_experts or
-            (request.scoring == .biased_sigmoid and request.route_bias == null))
+            (request.scoring == .biased_sigmoid and request.route_bias == null) or
+            (request.bf16_logits and request.scoring != .softmax))
         {
             deviceRouteDecline("select", "plain-shape");
             return null;
@@ -9048,7 +9050,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var weights_live = true;
         defer if (weights_live) self.retireTemporaryWorkspaceValue(&weights);
         const frame_owned = try self.beginDeviceRouteFrame();
-        const selected = metal_runtime.decoderRuntimeRouteSelectDevice(self.provider_impl, request.scoring, logits, bias, null, ids, weights, request.total, request.num_experts, request.top_k, request.router_logit_scale, request.route_scale);
+        const selected = metal_runtime.decoderRuntimeRouteSelectDevice(self.provider_impl, request.scoring, request.bf16_logits, logits, bias, null, ids, weights, request.total, request.num_experts, request.top_k, request.router_logit_scale, request.route_scale);
         try self.endDeviceRouteFrame(frame_owned);
         if (!selected) {
             deviceRouteDecline("select", "plain-selector");

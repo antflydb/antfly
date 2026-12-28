@@ -1231,9 +1231,9 @@ pub const MoeSelectRoutesTensorRequest = struct {
     scoring: RouteScoring = .softmax,
     route_bias: ?CT = null,
     route_scale: f32 = 1.0,
-    /// Score each logit as its BF16 value, as a BF16 runtime's router
-    /// publishes its logits. Softmax scoring only; a backend that cannot
-    /// read them rounded declines.
+    /// Score each logit at its BF16 value (round to nearest even) before
+    /// `router_logit_scale`, as a BF16 runtime's router publishes its
+    /// logits. Softmax only.
     bf16_logits: bool = false,
 };
 

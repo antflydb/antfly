@@ -12321,7 +12321,12 @@ static __device__ __forceinline__ void antfly_route_best(thread_float &score, th
         if (other > score || (other == score && other_id < id)) { score = other; id = other_id; }
     }
 }
-template<bool BiasedSigmoid> static __device__ __forceinline__ void antfly_route_select_row(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int row, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale, unsigned int lane) {
+// Round to the nearest BF16 value, ties to even (finite inputs).
+static __device__ __forceinline__ float antfly_route_bf16_value(float x) {
+    unsigned int u = __float_as_uint(x); u += 0x7fffu + ((u >> 16) & 1u); u &= 0xffff0000u;
+    return __uint_as_float(u);
+}
+template<bool BiasedSigmoid, bool Bf16Logits> static __device__ __forceinline__ void antfly_route_select_row(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int row, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale, unsigned int lane) {
     const float *l = logits + (unsigned long long)row * experts;
     unsigned int chosen[8]; float chosen_score[8];
     for (unsigned int slot = 0u; slot < top_k; ++slot) {
@@ -12330,7 +12335,7 @@ template<bool BiasedSigmoid> static __device__ __forceinline__ void antfly_route
             bool taken = false;
             for (unsigned int p = 0u; p < slot; ++p) taken = taken || chosen[p] == e;
             if (taken) continue;
-            const float s = BiasedSigmoid ? 1.0f / (1.0f + exp(-l[e])) + bias[e] : l[e] * logit_scale;
+            const float s = BiasedSigmoid ? 1.0f / (1.0f + exp(-l[e])) + bias[e] : (Bf16Logits ? antfly_route_bf16_value(l[e]) : l[e]) * logit_scale;
             if (s > best || (s == best && e < best_id)) { best = s; best_id = e; }
         }
         antfly_route_best(best, best_id);
@@ -12366,11 +12371,15 @@ static __device__ __forceinline__ void antfly_route_reduce_value(const float *ro
 #undef thread_uint
 extern "C" __global__ void antfly_route_select_softmax(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int rows, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale) {
     if (blockIdx.x >= rows || top_k == 0u || top_k > 8u || top_k > experts) return;
-    antfly_route_select_row<false>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
+    antfly_route_select_row<false, false>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
 }
 extern "C" __global__ void antfly_route_select_biased_sigmoid(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int rows, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale) {
     if (blockIdx.x >= rows || top_k == 0u || top_k > 8u || top_k > experts) return;
-    antfly_route_select_row<true>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
+    antfly_route_select_row<true, false>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
+}
+extern "C" __global__ void antfly_route_select_softmax_bf16_logits(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int rows, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale) {
+    if (blockIdx.x >= rows || top_k == 0u || top_k > 8u || top_k > experts) return;
+    antfly_route_select_row<false, true>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
 }
 extern "C" __global__ void antfly_route_reduce(const float *route_output, const float *weights, float *output, unsigned int rows, unsigned int top_k, unsigned int dim) {
     antfly_route_reduce_value(route_output, weights, nullptr, nullptr, output, rows, top_k, dim, blockIdx.x * blockDim.x + threadIdx.x);
