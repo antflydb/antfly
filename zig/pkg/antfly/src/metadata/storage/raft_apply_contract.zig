@@ -450,17 +450,28 @@ pub const TableIndexMutationValidation = @import("index_mutation_validation.zig"
 /// about whether a prospective learner has prior application history.
 pub const StatementOwnerStatus = enum { verified, invalid, enrollment_required };
 
+/// One monotone metadata format shared by Raft and QuePaxa. The numeric
+/// values are durable incarnation extension tags. Unreleased archive and
+/// pre-freeze formats (5, 7–9) have no replay path.
+pub const StatementFormat = enum(u16) {
+    none = 0,
+    timeline = 6,
+    frozen_split = 10,
+    mounted = 11,
+    parents = 12,
+    mounted_split = 13,
+
+    pub fn covers(self: @This(), level: @This()) bool {
+        return @backingInt(self) >= @backingInt(level);
+    }
+};
+
 pub const StatementProtocolObservation = struct {
     state: enum { empty, unidentified, initialized },
     checkpoint: ?u64,
     incarnation: ?[32]u8,
-    activated: bool,
-    // Durable decoder requirements survive retirement of the last table.
-    requires_timeline: bool = false,
-    requires_split: bool = false,
-    requires_mounted: bool = false,
-    requires_parents: bool = false,
-    requires_mounted_split: bool = false,
+    // The decoder requirement survives retirement of the last table.
+    format: StatementFormat,
 };
 
 pub const PendingStatementPage = struct { after: u64, table: ?u64 };

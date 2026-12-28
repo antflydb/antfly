@@ -457,9 +457,9 @@ pub fn Group(comptime Peer: type) type {
             // An executable with activation disabled must not reopen a
             // timeline-bearing projection merely because it can replay rows.
             const floor = try self.store.statementProtocol(cfg.group, .{});
-            if ((floor.requires_timeline and self.peer.config.decoder_version < topology_protocol.quepaxa_statement_activation_version) or
-                (floor.requires_parents and self.peer.config.decoder_version < topology_protocol.quepaxa_statement_parents_version) or
-                (floor.requires_mounted_split and self.peer.config.decoder_version < topology_protocol.quepaxa_mounted_split_version))
+            if ((floor.format != .none and self.peer.config.decoder_version < topology_protocol.quepaxa_statement_activation_version) or
+                (floor.format.covers(.parents) and self.peer.config.decoder_version < topology_protocol.quepaxa_statement_parents_version) or
+                (floor.format == .mounted_split and self.peer.config.decoder_version < topology_protocol.quepaxa_mounted_split_version))
                 return error.ApplicationDecoderUnavailable;
         }
 

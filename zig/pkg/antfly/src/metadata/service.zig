@@ -24052,7 +24052,7 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
         const protocol = MetadataHttpService.TimelineActivation;
         for (0..8) |_| try svc.runRound();
         const idle = try store.statementProtocol(group, .{});
-        try std.testing.expect(!idle.activated and !idle.requires_timeline);
+        try std.testing.expect(idle.format == .none);
         const incarnation = idle.incarnation orelse return error.MissingMetadataIncarnation;
 
         // Table 99 does not exist yet. Even a rejected PREPARE requires a
@@ -24078,7 +24078,7 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
         }
         const receipt = try svc.proposeTransitionCommandAndWaitApplied(prepare);
         const prepared = try store.statementProtocol(group, .{});
-        try std.testing.expect(prepared.activated and prepared.requires_timeline);
+        try std.testing.expect(prepared.format != .none);
         try std.testing.expect(prepared.checkpoint.? >= receipt.index);
         try std.testing.expect(try store.getStatementPreparationWithBudget(a, group, docs_id, .{}) == null);
         // Alias retry receipts are part of the durable definition but not
@@ -24095,7 +24095,7 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
             .table = .{ .table_id = docs_id, .name = "docs", .min_ranges = 1, .requires_statement_timeline = true, .indexes_json = indexes },
             .ranges = &.{.{ .group_id = 100, .range_id = 100, .table_id = docs_id, .start_key = "" }},
         } } });
-        try std.testing.expect((try store.statementProtocol(group, .{})).requires_timeline);
+        try std.testing.expect((try store.statementProtocol(group, .{})).format != .none);
         const seed: [32]u8 = @splat(5);
         const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
         const key = pair.public_key.toBytes();
@@ -24429,7 +24429,7 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
         try std.testing.expectEqual(starting.generation + 2, released.generation);
         try std.testing.expect(!released.active());
         try std.testing.expect(try store.decidedStatementSplit(a, group, 99, .{}) == null);
-        try std.testing.expect((try store.statementProtocol(group, .{})).requires_timeline);
+        try std.testing.expect((try store.statementProtocol(group, .{})).format != .none);
         return;
     }
     const observed = try svc.observeTableTopologyProtocolReadyWithContext(.{}, metadata_topology_protocol.relation_publication_version);

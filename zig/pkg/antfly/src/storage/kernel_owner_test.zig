@@ -7320,7 +7320,7 @@ test "selected owner readiness compiled timeline preparation survives store repl
         try std.testing.expect(reopened.frontier_admission.activated.load(.acquire));
     } else try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, reopened.snapshotBuilder().proposalAdmission(group));
     const observed = try reopened.statementProtocol(group, .{});
-    try std.testing.expect(observed.activated and observed.requires_timeline);
+    try std.testing.expect(observed.format != .none);
     try std.testing.expectEqualDeep(incarnation, observed.incarnation.?);
     const recovered = try reopened.getStatementPreparationWithBudget(a, group, 9, .{}) orelse return error.MissingStatementPreparation;
     defer a.free(recovered);
