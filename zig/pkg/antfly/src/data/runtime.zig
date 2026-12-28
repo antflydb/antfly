@@ -53014,6 +53014,9 @@ const RemoteMetadataSource = struct {
     join_planning_refresh_mutex: std.atomic.Mutex = .unlocked,
 
     cached_routing_snapshot: ?*RoutingGeneration = null,
+    // The owned snapshot may have reconstructed a missing wire token.
+    // Only carry descriptors across refreshes confirmed at both ends.
+    cached_routing_confirmed: bool = false,
     cached_routing_snapshot_at_ms: u64 = 0,
     authoritative_routing_generation: ?*antfly.public_api.table_catalog.RoutingGeneration = null,
     applied_points: [16]?*AppliedPoint = @splat(null),
@@ -53579,6 +53582,7 @@ const RemoteMetadataSource = struct {
         if (self.control_read_generation) |peers| self.forwarding_hint_generation = peers;
         self.control_read_generation = null;
         self.cached_routing_snapshot = null;
+        self.cached_routing_confirmed = false;
         self.cached_head = null;
         self.cached_head_at_ms = 0;
         self.cached_snapshot_at_ms = 0;
@@ -55819,6 +55823,7 @@ const RemoteMetadataSource = struct {
                 last_err = normalizeCatalogRoutingSnapshotError(err);
                 continue;
             };
+            var confirmed_token = false;
             const snapshot = switch (protocol) {
                 .compact_v2 => compact: {
                     var parsed = (if (linearizable)
@@ -55858,6 +55863,10 @@ const RemoteMetadataSource = struct {
                         continue;
                     };
                     defer parsed.deinit();
+                    // The owned copy below reconstructs a change token for
+                    // older peers. Only an actual matching wire token can
+                    // renew a generation and its physical descriptor slots.
+                    confirmed_token = parsed.value.change_token.eql(antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(parsed.value));
                     break :compact self.ownedRoutingSnapshotWithBudget(
                         parsed.value.metadata_group_id,
                         parsed.value.metadata_incarnation,
@@ -55902,7 +55911,7 @@ const RemoteMetadataSource = struct {
                 freeRoutingSnapshotOwned(self.alloc, &owned);
                 return normalizeCatalogRoutingSnapshotError(err);
             };
-            if (!linearizable) self.publishRoutingSnapshotWithBudget(snapshot, routing_invalidation_generation, routing_budget) catch |err| {
+            if (!linearizable) self.publishRoutingSnapshotWithBudget(snapshot, routing_invalidation_generation, routing_budget, confirmed_token) catch |err| {
                 var owned = snapshot;
                 freeRoutingSnapshotOwned(self.alloc, &owned);
                 try routing_budget.checkpoint();
@@ -55936,7 +55945,54 @@ const RemoteMetadataSource = struct {
         invalidation_generation: u64,
         deadline_ns: ?u64,
     ) !void {
-        return self.publishRoutingSnapshotWithBudget(snapshot, invalidation_generation, self.catalogSource().budget(deadline_ns));
+        return self.publishRoutingSnapshotWithBudget(snapshot, invalidation_generation, self.catalogSource().budget(deadline_ns), true);
+    }
+
+    // Called only after a fresh fetch. Avoid replacing a generation (and
+    // dropping its physical descriptors) just because its TTL elapsed.
+    // Compare the immutable projections outside the cache lock. The caller
+    // rechecks the invalidation ticket and pointer before renewing the TTL.
+    fn matchingRoutingGeneration(
+        self: *RemoteMetadataSource,
+        snapshot: antfly.metadata_api.CatalogRoutingSnapshot,
+        invalidation_generation: u64,
+        budget: antfly.public_api.table_catalog.RoutingBudget,
+    ) !?*RoutingGeneration {
+        const Token = antfly.metadata_api.CatalogRoutingChangeToken;
+        const token = Token.fromSnapshot(snapshot);
+        if (token.metadata_group_id == 0 or token.revision == 0 or !token.eql(snapshot.change_token)) return null;
+        const incarnation = token.metadata_incarnation orelse return null;
+        if (!antfly.metadata.incarnation.isValid(incarnation)) return null;
+        const current = blk: {
+            try self.lockRoutingBudget(&self.cache_mutex, budget);
+            defer self.cache_mutex.unlock();
+            if (self.snapshot_invalidation_generation != invalidation_generation) return error.MetadataSnapshotHeadMismatch;
+            if (!self.cached_routing_confirmed) return null;
+            const entry = self.cached_routing_snapshot orelse return null;
+            if (self.metadata_group_id != token.metadata_group_id or !std.meta.eql(self.metadata_incarnation, token.metadata_incarnation)) return null;
+            const prior = entry.indexed.snapshot.value;
+            if (!token.eql(prior.change_token) or !token.eql(Token.fromSnapshot(prior))) return null;
+            entry.retain();
+            break :blk entry;
+        };
+        var matched = false;
+        defer if (!matched) current.release();
+        const previous = current.indexed.snapshot.value;
+        if (previous.tables.len != snapshot.tables.len or previous.ranges.len != snapshot.ranges.len) return null;
+        const records = @import("../metadata/table_manager.zig");
+        for (previous.tables, snapshot.tables, 0..) |old, fresh, i| {
+            try budget.checkpointIndex(i);
+            if (!records.tableDefinitionsEqual(old, fresh) or
+                old.routing_has_dag != fresh.routing_has_dag or
+                !std.meta.eql(old.routing_storage_binding, fresh.routing_storage_binding) or
+                !std.mem.eql(u8, old.query_indexes_json, fresh.query_indexes_json)) return null;
+        }
+        for (previous.ranges, snapshot.ranges, 0..) |old, fresh, i| {
+            try budget.checkpointIndex(i);
+            if (!records.rangeRecordsEqual(old, fresh)) return null;
+        }
+        matched = true;
+        return current;
     }
 
     fn publishRoutingSnapshotWithBudget(
@@ -55944,8 +56000,10 @@ const RemoteMetadataSource = struct {
         snapshot: antfly.metadata_api.CatalogRoutingSnapshot,
         invalidation_generation: u64,
         budget: antfly.public_api.table_catalog.RoutingBudget,
+        confirmed_token: bool,
     ) !void {
-        const entry = try RoutingGeneration.create(self.alloc, snapshot, budget);
+        const retained = if (confirmed_token) try self.matchingRoutingGeneration(snapshot, invalidation_generation, budget) else null;
+        const entry = retained orelse try RoutingGeneration.create(self.alloc, snapshot, budget);
         var published = false;
         defer if (!published) entry.release();
         var retired: ?*RoutingGeneration = null;
@@ -55957,7 +56015,9 @@ const RemoteMetadataSource = struct {
                 return error.CatalogRoutingSnapshotTimeout;
             }
         }
-        if (self.snapshot_invalidation_generation != invalidation_generation) {
+        if (self.snapshot_invalidation_generation != invalidation_generation or
+            (retained != null and self.cached_routing_snapshot != entry))
+        {
             self.cache_mutex.unlock();
             return error.MetadataSnapshotHeadMismatch;
         }
@@ -55969,6 +56029,7 @@ const RemoteMetadataSource = struct {
         }
         retired = self.cached_routing_snapshot;
         self.cached_routing_snapshot = entry;
+        self.cached_routing_confirmed = confirmed_token;
         self.cached_routing_snapshot_at_ms = now_ms;
         published = true;
         self.cache_mutex.unlock();
@@ -82150,6 +82211,221 @@ fn consumerTests() type {
             try std.testing.expect(new_shard.group_present);
             try std.testing.expectEqual(@as(usize, 0), stub.legacy_eventual_reads);
             try std.testing.expectEqual(@as(usize, 3), stub.legacy_authoritative_reads);
+        }
+
+        test "remote routing point reads retain a warm descriptor across a confirmed TTL refresh" {
+            const a = std.testing.allocator;
+            const Fixture = struct {
+                ns: u64 = std.time.ns_per_s,
+                revision: u64 = 9,
+                routes: usize = 0,
+                points: usize = 0,
+                confirm: bool = true,
+
+                fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    return .{ .nanoseconds = self.ns };
+                }
+
+                fn expire(self: *@This()) void {
+                    self.ns += (metadata_snapshot_cache_ttl_ms + 1) * std.time.ns_per_ms;
+                }
+
+                fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (std.mem.endsWith(u8, request.uri, "/capabilities"))
+                        return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, antfly.metadata_api.MetadataCapabilities{}, .{}) };
+                    const physical = std.mem.endsWith(u8, request.uri, "/table-routing-snapshot");
+                    if (physical) {
+                        self.points += 1;
+                    } else {
+                        try std.testing.expect(std.mem.endsWith(u8, request.uri, "/routing-snapshot"));
+                        self.routes += 1;
+                    }
+                    const Table = antfly.metadata.table_manager.TableRecord;
+                    const identity: antfly.metadata_api.MetadataClusterIncarnation = @splat('1');
+                    var tables = [_]Table{.{
+                        .table_id = 7,
+                        .name = "docs",
+                        .requires_statement_timeline = true,
+                        .statement_timeline = try Table.StatementTimeline.derive(identity, 7, 1),
+                        .schema_json = if (!physical) "" else if (self.revision == 9) "{\"v\":1}" else "{\"v\":2}",
+                    }};
+                    var ranges = [_]antfly.metadata.table_manager.RangeRecord{
+                        .{ .table_id = 7, .group_id = 71, .range_id = 71, .doc_identity_shard_id = 71, .start_key = "", .end_key = "m" },
+                        .{ .table_id = 7, .group_id = 72, .range_id = 72, .doc_identity_shard_id = 72, .start_key = "m" },
+                    };
+                    var snapshot = antfly.metadata_api.CatalogRoutingSnapshot{
+                        .metadata_group_id = 1,
+                        .metadata_incarnation = identity,
+                        .catalog_revision = self.revision,
+                        .tables = &tables,
+                        .ranges = &ranges,
+                    };
+                    if (self.confirm) snapshot.change_token = antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(snapshot);
+                    return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, snapshot, .{}) };
+                }
+            };
+            var fixture = Fixture{};
+            var vtable = std.testing.io.vtable.*;
+            vtable.now = Fixture.now;
+            const io: std.Io = .{ .userdata = &fixture, .vtable = &vtable };
+            var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{"http://metadata.test"}, &.{.{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } }}, io);
+            defer source.deinit();
+            const catalog = source.catalogSource();
+            const budget = catalog.budget(null);
+            const acquire = catalog.vtable.acquire_routing_generation.?;
+            const capture = antfly.public_api.table_catalog.captureStatementDescriptors;
+            const initial = try acquire(catalog.ptr, budget, false);
+            defer initial.release();
+            const first = try initial.indexed.fenceForGroup(7, 71, budget);
+            var cold = (try capture(a, catalog, "docs", budget, &first)).?;
+            defer cold.deinit(a);
+            try std.testing.expect(!cold.borrowedDescriptor());
+            fixture.expire();
+            const renewed = try acquire(catalog.ptr, budget, false);
+            defer renewed.release();
+            try std.testing.expect(renewed == initial);
+            const second = try renewed.indexed.fenceForGroup(7, 72, budget);
+            var held = (try capture(a, catalog, "docs", budget, &second)).?;
+            defer held.deinit(a);
+            try std.testing.expect(held.borrowedDescriptor());
+            const hit = try acquire(catalog.ptr, budget, false);
+            defer hit.release();
+            try std.testing.expect(hit == renewed);
+            try std.testing.expectEqual(2, fixture.routes);
+            try std.testing.expectEqual(1, fixture.points);
+
+            fixture.revision += 1;
+            fixture.expire();
+            const next = try acquire(catalog.ptr, budget, false);
+            defer next.release();
+            try std.testing.expect(next != initial);
+            const changed = try next.indexed.fenceForGroup(7, 71, budget);
+            var fresh = (try capture(a, catalog, "docs", budget, &changed)).?;
+            defer fresh.deinit(a);
+            try std.testing.expect(!fresh.borrowedDescriptor());
+            try std.testing.expectEqualStrings("{\"v\":2}", fresh.snapshot.value.tables[0].schema_json);
+            try std.testing.expectEqual(2, fixture.points);
+            fixture.confirm = false;
+            fixture.expire();
+            const unproven = try acquire(catalog.ptr, budget, false);
+            defer unproven.release();
+            try std.testing.expect(unproven != next);
+            fixture.confirm = true;
+            fixture.expire();
+            const proven = try acquire(catalog.ptr, budget, false);
+            defer proven.release();
+            try std.testing.expect(proven != unproven);
+            source.invalidateCache();
+            const replaced = try acquire(catalog.ptr, budget, false);
+            defer replaced.release();
+            try std.testing.expect(replaced != proven);
+            try std.testing.expectEqual(6, fixture.routes);
+            try std.testing.expectEqualStrings("{\"v\":1}", held.snapshot.value.tables[0].schema_json);
+        }
+
+        test "remote routing point reads reject conflicting TTL proofs and relinquish interrupted renewals" {
+            const Token = antfly.metadata_api.CatalogRoutingChangeToken;
+            const Table = antfly.metadata.table_manager.TableRecord;
+            const Race = struct {
+                source: *RemoteMetadataSource,
+                held: *RemoteMetadataSource.RoutingGeneration,
+                action: enum { cancel, expire, invalidate },
+                ns: u64 = std.time.ns_per_s,
+                fired: bool = false,
+
+                fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    return .{ .nanoseconds = self.ns };
+                }
+
+                fn interrupt(raw: *const anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+                    // The cache and test each hold a lease. Interrupt the
+                    // unlocked comparison after it takes the third one.
+                    if (self.fired or self.held.refs.load(.acquire) != 3) return;
+                    self.fired = true;
+                    switch (self.action) {
+                        .cancel => return error.Canceled,
+                        .expire => self.ns += std.time.ns_per_s,
+                        .invalidate => self.source.invalidateCache(),
+                    }
+                }
+            };
+            var race = Race{ .source = undefined, .held = undefined, .action = .cancel };
+            var vtable = std.testing.io.vtable.*;
+            vtable.now = Race.now;
+            const io: std.Io = .{ .userdata = &race, .vtable = &vtable };
+            var source = try RemoteMetadataSource.initBase(std.testing.allocator, &.{"http://metadata.test"}, &.{}, &.{}, io);
+            defer source.deinit();
+            race.source = &source;
+            const identity: antfly.metadata_api.MetadataClusterIncarnation = @splat('1');
+            try source.acceptMetadataIdentity(1, identity);
+            var tables = [_]Table{.{
+                .table_id = 7,
+                .name = "docs",
+                .requires_statement_timeline = true,
+                .statement_timeline = try Table.StatementTimeline.derive(identity, 7, 1),
+            }};
+            var ranges = [_]antfly.metadata.table_manager.RangeRecord{.{ .table_id = 7, .group_id = 71, .range_id = 71, .start_key = "" }};
+            var initial = antfly.metadata_api.CatalogRoutingSnapshot{
+                .metadata_group_id = 1,
+                .metadata_incarnation = identity,
+                .catalog_revision = 9,
+                .tables = &tables,
+                .ranges = &ranges,
+            };
+            initial.change_token = Token.fromSnapshot(initial);
+            const ticket = source.snapshot_invalidation_generation;
+            try source.publishRoutingSnapshot(initial, ticket, null);
+            const held = source.cached_routing_snapshot.?;
+            held.retain();
+            defer held.release();
+            race.held = held;
+            const stored = held.indexed.snapshot.value;
+            for (0..7) |case| {
+                var candidate = stored;
+                tables[0] = stored.tables[0];
+                ranges[0] = stored.ranges[0];
+                candidate.tables = &tables;
+                candidate.ranges = &ranges;
+                switch (case) {
+                    0 => candidate.metadata_incarnation = @as(antfly.metadata_api.MetadataClusterIncarnation, @splat('2')),
+                    1 => candidate.metadata_group_id += 1,
+                    2 => candidate.catalog_revision = 0,
+                    3 => tables[0].statement_timeline = try Table.StatementTimeline.derive(identity, 7, 2),
+                    4 => tables[0].routing_storage_binding = @as([32]u8, @splat(1)),
+                    5 => ranges[0].doc_identity_shard_id = 99,
+                    6 => ranges[0].end_key = "m",
+                    else => unreachable,
+                }
+                candidate.change_token = Token.fromSnapshot(candidate);
+                const result = try source.matchingRoutingGeneration(candidate, ticket, source.catalogSource().budget(null));
+                defer if (result) |value| value.release();
+                try std.testing.expect(result == null);
+            }
+            const before = source.cached_routing_snapshot_at_ms;
+            race.ns += (metadata_snapshot_cache_ttl_ms + 1) * std.time.ns_per_ms;
+            for ([_]anyerror{ error.Canceled, error.CatalogRoutingSnapshotTimeout, error.MetadataSnapshotHeadMismatch }, 0..) |expected, i| {
+                race.action = switch (i) {
+                    0 => .cancel,
+                    1 => .expire,
+                    else => .invalidate,
+                };
+                race.fired = false;
+                var budget = source.catalogSource().budget(race.ns + std.time.ns_per_s);
+                budget.cancellation = .{ .ptr = &race, .check_fn = Race.interrupt };
+                try std.testing.expectError(expected, source.publishRoutingSnapshotWithBudget(stored, ticket, budget, true));
+                try std.testing.expect(race.fired);
+                if (race.action == .invalidate) {
+                    try std.testing.expect(source.cached_routing_snapshot == null);
+                    try std.testing.expectEqual(1, held.refs.load(.acquire));
+                } else {
+                    try std.testing.expectEqual(before, source.cached_routing_snapshot_at_ms);
+                    try std.testing.expectEqual(2, held.refs.load(.acquire));
+                }
+            }
         }
 
         test "remote graph routing reuses fenced generations and refreshes changed revisions" {
