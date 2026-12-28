@@ -92909,6 +92909,57 @@ test "metadata durable job state and transaction sessions retain distinct comman
     try std.testing.expectEqualStrings("documents/frame-check", decoded_job.compare_and_set_job_state.key);
 }
 
+test "metadata session apply retains exact concurrent outcomes through snapshot and cold reopen" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/issuer", .{tmp.sub_path});
+    defer a.free(source_path);
+    const target_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/receiver", .{tmp.sub_path});
+    defer a.free(target_path);
+    const group = MetadataReplayTest.group_id;
+    const records = transaction_session_record;
+    const frame = try records.encode(a, .{ .changes = &.{.{ .key = "session", .expected = null, .value = "begun" }} });
+    defer a.free(frame);
+    const command = try encodeTransitionCommand(a, .{ .apply_transaction_sessions = frame });
+    defer a.free(command);
+    const Check = struct {
+        fn outcomes(store: *ApplyStore) !void {
+            var txn = try store.openSessionRead(a, group);
+            defer txn.abort();
+            try std.testing.expect(try records.readApplyResult(&txn, a, group, 2, 1));
+            try std.testing.expect(!try records.readApplyResult(&txn, a, group, 2, 2));
+            try std.testing.expectError(error.SessionApplyResultUnavailable, records.readApplyResult(&txn, a, group, 1, 1));
+            try std.testing.expectEqual(@as(u64, 1), try records.readEpoch(&txn, a, group));
+        }
+    };
+    {
+        var source = try ApplyStore.init(a, .{ .root_dir = source_path });
+        defer source.deinit();
+        // Both issuers compared the same absence. The local writer and the
+        // remote caller can only inspect the projection after the whole batch.
+        var batch = try MetadataReplayTest.apply(&source, group, &.{
+            .{ .term = 2, .index = 1, .data = command },
+            .{ .term = 2, .index = 2, .data = command },
+        });
+        defer batch.deinit();
+        try Check.outcomes(&source);
+        var txn = try source.store.beginReadTxn();
+        defer txn.abort();
+        const snapshot = try source.buildMetadataSnapshotTxn(a, &txn, group, null);
+        defer a.free(snapshot);
+        var target = try ApplyStore.init(a, .{ .root_dir = target_path });
+        defer target.deinit();
+        try ApplyStore.installSnapshotFromRaft(&target, a, group, 2, snapshot);
+        try Check.outcomes(&target);
+    }
+    for ([_][]const u8{ source_path, target_path }) |path| {
+        var reopened = try ApplyStore.init(a, .{ .root_dir = path });
+        defer reopened.deinit();
+        try Check.outcomes(&reopened);
+    }
+}
+
 test "resolver curation namespace propagation snapshot registry retains document jobs and scheduling" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

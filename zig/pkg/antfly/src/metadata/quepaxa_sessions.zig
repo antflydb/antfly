@@ -92,8 +92,8 @@ pub fn host(group: anytype) Host {
                 try context.ensureActive();
                 var txn = try catalog.store.openSessionRead(a, receipt.group);
                 defer txn.abort();
-                // A later mutation can replace the single result slot. In
-                // that case the caller must resolve an unknown outcome.
+                // Only the exact decision in the retained window proves the
+                // result. Eviction leaves the submission outcome unknown.
                 return records.readApplyResult(&txn, a, receipt.group, catalog.peer.log.config.epoch, receipt.index);
             }
             return error.PrefixChanged;

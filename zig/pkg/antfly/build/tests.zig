@@ -1090,6 +1090,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&b.addRunArtifact(graph_authority_tests).step);
     const cypher_metadata_merge_filters = &.{
         "metadata durable job state and transaction sessions retain distinct command frames",
+        "metadata session apply retains exact concurrent outcomes",
+        "replicated session results survive a concurrent apply",
         "resolver curation namespace propagation snapshot registry retains document jobs and scheduling",
         "metadata durable job state snapshot retains scheduling quotas and group isolation",
     };

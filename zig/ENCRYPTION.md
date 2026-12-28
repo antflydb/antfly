@@ -13630,10 +13630,18 @@ generation for the transaction. Opening the local snapshot rechecks this
 assignment. A conditional write checks the same token against the exact
 catalog prefix used for submission. An empty commit performs its own quorum
 check. Returning work to the original node cannot revive a previous token.
-The configuration epoch and committed index identify the result of a
-conditional write. If a later result has replaced that slot, the caller
-must resolve the unknown outcome. Activation must cover the current
-membership and the transaction session decoder, including compact frames.
+Activation must cover the current membership and the transaction session
+decoder, including compact frames.
+
+Raft and QuePaxa keep the last 64 session comparisons per metadata group.
+Each result binds the log index to its Raft term or QuePaxa configuration
+epoch. A local writer and a forwarded request can both apply before either
+reads its result. The projection records successes and rejections in the
+same transaction as the session changes. Other catalog operations leave
+the window intact. It takes at most 1,088 bytes of values plus the existing
+17-byte latest result per group. If the exact position has expired, the
+caller must reconcile the unknown outcome using its transaction receipt.
+The window does not change the lifetime of that receipt.
 
 The session adapter applies request deadlines to quorum reads, publication
 and receipt observation. It joins cancelled work before returning the
