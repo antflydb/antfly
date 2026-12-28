@@ -6352,6 +6352,26 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("state.owner_table_id=null", report)
         self.assertLess(check, report.index("Stringify.valueAlloc("))
 
+    def test_job_dispatch_carries_the_running_owners_table_id(self):
+        server = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        binding = ".owner_table_id=running_state.owner_table_id"
+        repair = function_flow(server, "runTableRepairJobPass")
+        # Cancellation can pause a physical index. Check it alongside the
+        # ordinary repair request, before the options for either call.
+        calls = repair.split("source.repairArtifactIssuesControlled(")[1:]
+        self.assertGreaterEqual(len(calls), 2)
+        for call in calls:
+            self.assertIn(binding, call[: call.index("},.")])
+        advance = function_flow(server, "advanceDocumentArtifactReprocessJobState")
+        request = advance.index(
+            "constreq=db_mod.types.DocumentArtifactTableReprocessRequest{"
+        )
+        submit = advance.index("source.reprocessDocumentArtifactRange(", request)
+        self.assertIn(binding, advance[request:submit])
+        self.assertIn(
+            "artifact_name,req)", advance[submit : advance.index("catch", submit)]
+        )
+
     def test_deferred_artifact_work_keeps_the_scanned_table_identity(self):
         api = ROOT / "antfly/src/api"
         writes = (api / "table_writes.zig").read_text()
@@ -6365,6 +6385,22 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         page = function_flow(owner, "reprocessDocumentArtifactRangeGroupLocal")
         self.assertIn(".owner_table_id=request.owner_table_id", page)
         self.assertIn("request.owner_table_id,probe)", page)
+        # A replacement invalidates the whole page. Recording one missing
+        # document would allow the job to continue with the next key.
+        mismatch = "owner_table_id!=nullanderr==error.DocIdentityNamespaceMismatch"
+        detached = page.index("request." + mismatch + ")returnerror.NotFound")
+        self.assertLess(
+            detached, page.index("appendReplayFailure(alloc,&failures,key,")
+        )
+        probe = function_flow(owner, "awaitInvocationReplay")
+        self.assertIn(
+            "encodeStorageKernelArtifactInvocationProbe(alloc,artifact_name,owner_table_id,probe)",
+            probe,
+        )
+        self.assertLess(
+            probe.index(mismatch + "))returnerr"),
+            probe.index("returnerror.RaftBatchWriteOutcomeUnknown"),
+        )
         replay = function_flow(owner, "replayArtifactDocument")
         self.assertIn("replay.extractionProbe(", replay)
         self.assertIn("replay.owner_table_id,pending)", replay)
