@@ -1856,6 +1856,33 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 28 gateway recovery and cross-shard reads
+
+Both engines passed the [catalog discovery scenarios](../../e2e/antfly/test_metadata_mutation_discovery.py)
+on the same stripped Debug server. One case returns HTTP 503 before
+admission, permits delivery after fresh discovery, then substitutes a second
+503 for the committed reply. The gateway reports an unknown outcome. After a
+cold restart without the voter that replied, both surviving gateways observe
+schema version 1. The proxy records any additional delivery.
+
+In a separate Raft timing check, a gateway submitted an extension enable
+request with only one metadata voter listening. The second voter began
+restarting 600 ms later. All 12 repetitions completed in 3.15 to 3.70
+seconds within the original five-second budget. QuePaxa waits for a majority
+before reporting readiness. Both engines passed the [ordinary cold extension
+lifecycle](../../e2e/antfly/test_replication_recovery.py).
+
+The [context tests](../../e2e/antfly/test_context_sources.py) use a document
+outside the first range of a three-shard table. The coordinator sends the
+empty-key control read to the document's captured group. A gateway can
+select another voter for a read-index request while work ownership changes.
+The receiving voter still verifies the route and read barrier. Both engines
+passed live and cold-majority checks, including the
+[artifact replacement cases](../../e2e/antfly/test_distributed_artifact_replay.py).
+The [managed SQL test](../../e2e/antfly/test_managed_enrollment.py) also
+kept the issuing session alive across a metadata handoff and a full lease
+interval before checking revocation.
+
 ### December 28 checkpoint repair and backup admission
 
 The [catalog recovery cases](../../e2e/antfly/test_system_catalog.py)
