@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! Compile this provider and its consumer independently: Zig error integers
-//! must differ while the checked callback preserves model-chunk failures.
+//! must differ while the checked callback preserves the failure identity.
 const std = @import("std");
 const builtin = @import("builtin");
 const callback = @import("runtime_callback_abi.zig");
@@ -25,7 +25,34 @@ const Descriptor = extern struct {
     fail: *const anyopaque,
     raw_code: *const fn (u8) callconv(.c) u16,
 };
+const statement_base = 32;
+const statement_failures = [_]anyerror{
+    error.NotLeader,
+    error.ShardWorkChanged,
+    error.ReadUnavailable,
+    error.StorageReadTemporarilyUnavailable,
+    error.InvalidTableTransitionFence,
+    error.StatementPlacementChanged,
+    error.NativeSnapshotRequired,
+    error.MissingStatementPreparation,
+    error.MissingMetadataApi,
+    error.MissingMetadataStore,
+    error.InvalidSqlBackendResponse,
+    error.QueryDeliveryFailed,
+    error.InferenceRequestTooLarge,
+    error.WriteFailed,
+    error.GraphWorkBudgetExceeded,
+    error.Unauthorized,
+    error.Forbidden,
+    error.Cancelled,
+    error.Canceled,
+    error.QueryCanceled,
+    error.DeadlineExceeded,
+};
+
 fn fail(index: u8) anyerror!u64 {
+    if (index >= statement_base and index < statement_base + statement_failures.len)
+        return statement_failures[index - statement_base];
     return switch (index) {
         0 => error.StaleChunkContinuation,
         1 => error.IncompleteChunkCoverage,
@@ -88,6 +115,18 @@ test "storage descriptor pressure and IO failures cross independent native error
     var distinct = false;
     for ([_][]const u8{ "InputOutput", "ProcessFdQuotaExceeded", "SystemFdQuotaExceeded", "PersistentDescriptorAdmissionExhausted", "StorageDescriptorPressure" }, 11..) |name, index| {
         const expected = @import("storage_engine_errors").fromName(name);
+        const code: u8 = @intCast(index);
+        distinct = distinct or provider.raw_code(code) != @intFromError(expected);
+        try std.testing.expectError(expected, Boundary.call("fail", provider.dispatch, method, .{code}));
+    }
+    try std.testing.expect(distinct);
+}
+
+test "statement visibility and delivery failures survive independently compiled callback domains" {
+    const provider = antfly_test_chunk_error_provider_v1();
+    const method: @FieldType(Methods, "fail") = @ptrCast(@alignCast(provider.fail));
+    var distinct = false;
+    for (statement_failures, statement_base..) |expected, index| {
         const code: u8 = @intCast(index);
         distinct = distinct or provider.raw_code(code) != @intFromError(expected);
         try std.testing.expectError(expected, Boundary.call("fail", provider.dispatch, method, .{code}));
