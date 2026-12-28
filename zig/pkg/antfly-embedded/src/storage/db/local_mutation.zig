@@ -390,9 +390,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const applyCommittedBatchToShadow = commit.applyCommittedBatchToShadow;
         pub const applyCommittedBatchToShadowOrdered = commit.applyCommittedBatchToShadowOrdered;
         pub const applyDerivedBacklogPressureContext = materialization.applyDerivedBacklogPressureContext;
-        pub const applyDerivedBatchContextProfiled = materialization.applyDerivedBatchContextProfiled;
-        pub const applyDerivedBatchProfiled = materialization.applyDerivedBatchProfiled;
-        pub const applyDerivedBatchTargetsContextProfiled = materialization.applyDerivedBatchTargetsContextProfiled;
         pub const applyDerivedBatchToIndexContext = materialization.applyDerivedBatchToIndexContext;
         pub const applyDerivedBatchToIndexContextProfiled = materialization.applyDerivedBatchToIndexContextProfiled;
         pub const InlineTextPublication = materialization.InlineTextPublication;
@@ -594,7 +591,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const hierarchyNavigationBlockValueAlloc = materialization.hierarchyNavigationBlockValueAlloc;
         pub const hierarchyNavigationDigestIsValid = materialization.hierarchyNavigationDigestIsValid;
         pub const hierarchyNavigationSummaryValueAlloc = materialization.hierarchyNavigationSummaryValueAlloc;
-        pub const indexNameInSlice = materialization.indexNameInSlice;
         pub const indexPendingArtifactWrites = materialization.indexPendingArtifactWrites;
         pub const injectGraphEndpointResolutions = materialization.injectGraphEndpointResolutions;
         pub const isMergeArtifactKey = materialization.isMergeArtifactKey;

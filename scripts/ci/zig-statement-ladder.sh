@@ -234,6 +234,9 @@ for required in \
     "statement repair no worker overlapping context and DB drains cannot replay an old graph delete last" \
     "statement repair no worker postcommit visibility cannot replay an old graph delete last" \
     "statement repair no worker full index projects each inline hour once and drains a write gap" \
+    "statement repair no worker producer publication preserves earlier text insertions" \
+    "statement repair no worker graph source TTL rejects untrusted checkpoints at the journal tip" \
+    "statement repair no worker ordered vector publication cannot skip a pending delete" \
     "statement repair no worker full index cannot jump over a pending text insertion" \
     "statement repair split preserves the complete replay suffix at parent manifest publication" \
     "statement repair split cannot seal a failed standalone copy even after reopening" \

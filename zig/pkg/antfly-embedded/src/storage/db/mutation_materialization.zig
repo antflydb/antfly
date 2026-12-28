@@ -368,10 +368,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const profileDelta = S.profileDelta;
         const recordProfileNs = S.recordProfileNs;
         const replayRecordHasTargetHint = S.replayRecordHasTargetHint;
-        const saveAppliedSequencesBatchContext = S.saveAppliedSequencesBatchContext;
         const shouldDeferBacklogPressureForExternalDenseBulk = S.shouldDeferBacklogPressureForExternalDenseBulk;
         const syncLevelParticipatesInDerivedBacklogPressure = S.syncLevelParticipatesInDerivedBacklogPressure;
-        const truncateReplayJournalIfSafeContext = S.truncateReplayJournalIfSafeContext;
         pub const DenseArtifactCounterBootstrap = struct {
             repair_id: u128,
             attempt_id: u128,
@@ -3135,72 +3133,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             ctx.executor.prioritizeBacklog(@min(sequence, throttle_target));
         }
 
-        pub fn applyDerivedBatchContextProfiled(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, profile: ?*BatchProfile) !void {
-            try applyDerivedBatchTargetsContextProfiled(ctx, batch, &.{}, profile);
-        }
-
-        pub fn applyDerivedBatchProfiled(self: anytype, batch: derived_types.DerivedBatch, profile: ?*BatchProfile) !void {
-            var ctx = self.batchContext();
-            try applyDerivedBatchContextProfiled(&ctx, batch, profile);
-            if (S.ownerField(self, "text_merge_runtime").*) |runtime| {
-                runtime.notify();
-            }
-            if (S.ownerField(self, "sparse_compaction_runtime").*) |runtime| runtime.notify();
-        }
-
-        pub fn applyDerivedBatchTargetsContextProfiled(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, index_names: []const []const u8, profile: ?*BatchProfile) !void {
-            const managed_indexes = try ctx.index_manager.managedIndexes(ctx.alloc);
-            defer {
-                for (managed_indexes) |index_ref| ctx.alloc.free(@constCast(index_ref.name));
-                ctx.alloc.free(managed_indexes);
-            }
-            var updates = std.ArrayListUnmanaged(apply_state.AppliedSequenceUpdate).empty;
-            defer updates.deinit(ctx.alloc);
-            for (managed_indexes) |index_ref| {
-                if (index_names.len != 0 and !indexNameInSlice(index_ref.name, index_names)) continue;
-                const advances = try batchAdvancesManagedIndexApplyState(ctx.index_manager, batch, index_ref);
-                {
-                    const async_ctx = AsyncContext{
-                        .shared_artifact_repair_issue_mutex = if (ctx.async_context) |owner| owner.artifactRepairIssueMutex() else null,
-                        .apply_exclusive_held = ctx.apply_exclusive_held,
-                        .alloc = ctx.alloc,
-                        .io = ctx.io,
-                        .store = ctx.store,
-                        .index_manager = ctx.index_manager,
-                        .apply_mutex = ctx.apply_mutex,
-                        .snapshot_replay_admission = ctx.snapshot_replay_admission,
-                        .dense_bulk_session_scope = ctx.dense_bulk_session_scope,
-                        .text_merge_runtime = if (ctx.async_context) |active| active.text_merge_runtime else null,
-                    };
-                    if (!advances) {
-                        try clearPublishedAssetArtifactRepairIssuesContext(ctx.async_context orelse &async_ctx, index_ref.name, batch.changed_artifact_keys, batch.sequence);
-                        continue;
-                    }
-                    try applyDerivedBatchToIndexContextProfiled(&async_ctx, batch, index_ref, profile, false, null);
-                    const index_sync_start_ns = monotonicTimeNs();
-                    try ctx.index_manager.syncReplayStateByName(ctx.store, index_ref.name);
-                    if (profile) |active_profile| recordProfileNs(profile, &active_profile.index_sync_ns, index_sync_start_ns);
-                    try updates.append(ctx.alloc, .{
-                        .index_name = index_ref.name,
-                        .sequence = batch.sequence,
-                    });
-                }
-            }
-            const applied_sequence_start_ns = monotonicTimeNs();
-            // Reached from a synchronous-ack caller when no background
-            // workers are running (DB.open with start_index_workers=false),
-            // as well as from the executor's own worker threads. Keep this
-            // commit durable rather than guess which call stack got here;
-            // only the unambiguously background entry points (replay
-            // catch-up, the applied-sequence coalescer's non-forced flush)
-            // defer their flush.
-            try saveAppliedSequencesBatchContext(ctx, updates.items, false);
-            if (profile) |active_profile| recordProfileNs(profile, &active_profile.applied_sequence_save_ns, applied_sequence_start_ns);
-            const truncate_start_ns = monotonicTimeNs();
-            try truncateReplayJournalIfSafeContext(ctx);
-            if (profile) |active_profile| recordProfileNs(profile, &active_profile.replay_journal_truncate_ns, truncate_start_ns);
-        }
-
         /// WS4 phase 2: a prepared full_text inline publication, built by
         /// `prepareInlineTextPublication` and attached as a
         /// `commit_participant.Participant` so its segment, seal and
@@ -4588,10 +4520,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         var applied_chunk = false;
                         var merge_permit: ?text_merge_runtime_mod.TextMergeRuntime.ProducerPermit = null;
                         if (ctx.text_merge_runtime) |runtime| {
-                            merge_permit = if (ctx.apply_exclusive_held)
-                                try runtime.acquireProducerPermitAssumeApply(index_ref.name, planned.estimate.segment_count, planned.estimate.byte_count)
-                            else
-                                try runtime.acquireProducerPermit(index_ref.name, planned.estimate.segment_count, planned.estimate.byte_count);
+                            merge_permit = try runtime.acquireProducerPermit(index_ref.name, planned.estimate.segment_count, planned.estimate.byte_count);
                         }
                         defer if (merge_permit) |*permit| permit.release();
 

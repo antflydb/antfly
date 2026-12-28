@@ -42132,6 +42132,7 @@ pub const DB = struct {
         self.executor.commitBacklogAdmission(sequence, &backlog);
         self.core.unlockApply();
         apply_held = false;
+        mutation.release();
         releaseReplicationMutationShared(&replication_mutation);
         // Ordered publications append source-change replay just like local
         // producer commits. Wake every downstream stage at the durable local
@@ -42150,12 +42151,7 @@ pub const DB = struct {
         // completion verify next; do not leave them to the producer cadence.
         self.artifact_producer_scheduler.wake();
         self.independent_maintenance.notify();
-        if (self.executor.hasWorkers()) self.executor.forceSequence(sequence) else {
-            prepared_value.batch.sequence = sequence;
-            try self.lockApplyForPortableRuntime();
-            defer self.core.unlockApply();
-            try applyDerivedBatchInlineAssumeApply(&batch_ctx, prepared_value.batch);
-        }
+        try projectCommittedPrefix(&batch_ctx, sequence, false);
     }
 
     /// Read a private activation checkpoint after the caller has established
@@ -48736,7 +48732,9 @@ pub const DB = struct {
     /// and exact lease tenure before any artifact or replay record is committed.
     pub fn publishPreparedGeneratedBatch(self: *DB, derived_batch: enrichment_runtime_mod.GeneratedRecordBatch, promotions: []const enrichment_runtime_mod.GeneratedArtifactPromotion, deletes: []const []const u8, guards: []const enrichment_runtime_mod.GeneratedSourceGuard, fence: ?enrichment_runtime_mod.GeneratedWriteFence) !enrichment_runtime_mod.GeneratedRecordCommit {
         if (self.enrichment_append_context == null) try self.reconfigureEnrichmentRuntimePaused(.{ .enable_without_producers = true });
-        return appendGeneratedBatchFromEnrichment(self.enrichment_append_context orelse return error.EnrichmentWaitCanceled, derived_batch, promotions, deletes, guards, fence);
+        // The Lite publication port still owns the writer gate. Its normal
+        // derived drain follows outside the gate, as for detached resolution.
+        return appendGeneratedBatchWithProjection(self.enrichment_append_context orelse return error.EnrichmentWaitCanceled, derived_batch, promotions, deletes, guards, fence, true);
     }
 
     pub fn derivedAsyncAppendDerivedBatchRecord(self: *DB, derived_batch: derived_types.DerivedBatch) !u64 {
@@ -78748,14 +78746,17 @@ fn attemptGraphTtlExpiry(ttl_ctx: *TtlCleanupContext, candidate: GraphTtlCandida
             error.InvalidDerivedApplyState => null,
             else => return err,
         }) orelse break :blk tip;
-        if (progress.applied_sequence >= tip) break :blk 0;
+        // Even an equal cursor must belong to this loaded projection.
+        // A future cursor is not evidence for this primary incarnation.
+        if (progress.status != .clean or
+            progress.config_hash != types.indexConfigHash(graph_entry.config) or
+            !ctx.index_manager.indexLoadComplete(candidate.index_name) or
+            progress.applied_sequence > tip)
+            break :blk tip;
+        if (progress.applied_sequence == tip) break :blk 0;
         // Unrelated consumers can advance the journal without advancing
-        // this graph. Only accept a sealed cursor and a certified negative
-        // hint at the same cut. Missing or incomplete evidence is debt.
-        if (progress.status == .clean and
-            progress.config_hash == types.indexConfigHash(graph_entry.config) and
-            ctx.index_manager.indexLoadComplete(candidate.index_name) and
-            try docstore_mod.DocStore.replayHintRecordBetweenAtCut(&cut, .graph, progress.applied_sequence, tip) == false)
+        // this graph. Only a certified negative at the same cut is safe.
+        if (try docstore_mod.DocStore.replayHintRecordBetweenAtCut(&cut, .graph, progress.applied_sequence, tip) == false)
             break :blk 0;
         break :blk tip;
     };
@@ -80636,7 +80637,7 @@ fn appendDerivedBatchFromEnrichment(ctx_ptr: *anyopaque, batch: derived_types.De
     const ctx: *EnrichmentAppendContext = @ptrCast(@alignCast(ctx_ptr));
     if (ctx.read_only) return error.ReadOnly;
     var batch_ctx = ctx.batchContext();
-    return appendDerivedBatchFromEnrichmentWithProducerFence(ctx, &batch_ctx, batch, true);
+    return appendDerivedBatchFromEnrichmentWithProducerFence(ctx, &batch_ctx, batch, true, false);
 }
 
 fn requireResolutionSchedulingHintsOnly(batch: derived_types.DerivedBatch) !void {
@@ -80649,9 +80650,9 @@ fn requireResolutionSchedulingHintsOnly(batch: derived_types.DerivedBatch) !void
     }
 }
 
-fn appendDerivedBatchFromEnrichmentWithProducerFence(ctx: *EnrichmentAppendContext, batch_ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, producer: bool) !u64 {
+fn appendDerivedBatchFromEnrichmentWithProducerFence(ctx: *EnrichmentAppendContext, batch_ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, producer: bool, defer_projection: bool) !u64 {
     const sequence = try appendDerivedBatchRecordContextWithProducerFence(batch_ctx, batch, producer);
-    return finishEnrichmentAppend(ctx, batch_ctx, batch, sequence);
+    return finishEnrichmentAppend(ctx, batch_ctx, sequence, defer_projection);
 }
 
 // Replicate accepted vectors with their original guarded write. The
@@ -80729,21 +80730,12 @@ fn publishContextAssetFromEnrichment(ptr: *anyopaque, asset: enrichment_runtime_
         .changed_artifact_keys = &.{asset.source.artifact_key},
     };
     const sequence = try appendDerivedBatchRecordContextWithAdmissions(&batch_ctx, batch, .{ .asset = asset });
-    _ = try finishEnrichmentAppend(ctx, &batch_ctx, batch, sequence);
+    _ = try finishEnrichmentAppend(ctx, &batch_ctx, sequence, false);
 }
 
-fn finishEnrichmentAppend(ctx: *EnrichmentAppendContext, batch_ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, sequence: u64) !u64 {
+fn finishEnrichmentAppend(ctx: *EnrichmentAppendContext, batch_ctx: *const BatchExecutionContext, sequence: u64, defer_projection: bool) !u64 {
     notifyResolverReplayRuntimesForCatalog(ctx.index_manager, ctx.resolution_runtime, ctx.promotion_runtime, sequence);
-    if (ctx.executor.hasWorkers()) {
-        ctx.executor.forceSequence(sequence);
-        return sequence;
-    }
-
-    var applied_batch = batch;
-    applied_batch.sequence = sequence;
-    try lockApplyForPortableRuntimeContext(batch_ctx);
-    defer batch_ctx.apply_mutex.unlockExclusive();
-    try applyDerivedBatchInlineAssumeApply(batch_ctx, applied_batch);
+    try projectCommittedPrefix(batch_ctx, sequence, defer_projection);
     return sequence;
 }
 
@@ -80983,7 +80975,7 @@ fn appendResolutionRecordWithProjection(
         if (scheduling_hints) try requireResolutionSchedulingHintsOnly(write.batch);
         var current = ctx.batchContext();
         if (defer_projection) return appendDerivedBatchRecordContextWithProducerFence(&current, write.batch, !scheduling_hints);
-        return appendDerivedBatchFromEnrichmentWithProducerFence(ctx, &current, write.batch, !scheduling_hints);
+        return appendDerivedBatchFromEnrichmentWithProducerFence(ctx, &current, write.batch, !scheduling_hints, false);
     }
 
     var batch_ctx = ctx.batchContext();
@@ -81069,16 +81061,7 @@ fn appendResolutionRecordWithProjection(
     // Detached publication owns the live writer gate only for durable effects.
     // Its caller's next derived drain builds projections outside that gate.
     if (defer_projection) return sequence;
-    if (ctx.executor.hasWorkers()) {
-        ctx.executor.forceSequence(sequence);
-        return sequence;
-    }
-
-    var applied_batch = write.batch;
-    applied_batch.sequence = sequence;
-    try lockApplyForPortableRuntimeContext(&batch_ctx);
-    defer batch_ctx.apply_mutex.unlockExclusive();
-    try applyDerivedBatchInlineAssumeApply(&batch_ctx, applied_batch);
+    try projectCommittedPrefix(&batch_ctx, sequence, false);
     return sequence;
 }
 
@@ -81470,15 +81453,26 @@ fn appendGeneratedBatchFromEnrichment(
     source_guards: []const enrichment_runtime_mod.GeneratedSourceGuard,
     fence: ?enrichment_runtime_mod.GeneratedWriteFence,
 ) !enrichment_runtime_mod.GeneratedRecordCommit {
-    const ctx: *EnrichmentAppendContext = @ptrCast(@alignCast(ctx_ptr));
+    return appendGeneratedBatchWithProjection(@ptrCast(@alignCast(ctx_ptr)), batch, artifact_promotions, artifact_delete_keys, source_guards, fence, false);
+}
+
+fn appendGeneratedBatchWithProjection(
+    ctx: *EnrichmentAppendContext,
+    batch: derived_types.DerivedBatch,
+    artifact_promotions: []const enrichment_runtime_mod.GeneratedArtifactPromotion,
+    artifact_delete_keys: []const []const u8,
+    source_guards: []const enrichment_runtime_mod.GeneratedSourceGuard,
+    fence: ?enrichment_runtime_mod.GeneratedWriteFence,
+    defer_projection: bool,
+) !enrichment_runtime_mod.GeneratedRecordCommit {
     if (ctx.read_only) return error.ReadOnly;
     if (batch.local_chunks != null and (source_guards.len != 1 or source_guards[0].local_chunks == null or
         batch.changed_artifact_keys.len == 0 or artifact_promotions.len != 0 or artifact_delete_keys.len != 0))
         return error.InvalidGeneratedSourceGuard;
-    if (artifact_promotions.len == 0 and artifact_delete_keys.len == 0 and source_guards.len == 0 and fence == null)
-        return .{ .sequence = try appendDerivedBatchFromEnrichment(ctx_ptr, batch) };
-
     var batch_ctx = ctx.batchContext();
+    if (artifact_promotions.len == 0 and artifact_delete_keys.len == 0 and source_guards.len == 0 and fence == null)
+        return .{ .sequence = try appendDerivedBatchFromEnrichmentWithProducerFence(ctx, &batch_ctx, batch, true, defer_projection) };
+
     var replication_mutation = acquireReplicationMutationSharedContext(&batch_ctx);
     defer if (replication_mutation) |*lease| lease.release();
     try enforceReplicationWriteGateContext(&batch_ctx);
@@ -81798,16 +81792,7 @@ fn appendGeneratedBatchFromEnrichment(
         DB.drainGeneratedContextNotices(batch_ctx.index_manager);
     };
     notifyResolverReplayRuntimesForCatalog(ctx.index_manager, ctx.resolution_runtime, ctx.promotion_runtime, sequence);
-    if (ctx.executor.hasWorkers()) {
-        ctx.executor.forceSequence(sequence);
-        return .{ .sequence = sequence, .promoted_artifact_bytes = promoted_artifact_bytes };
-    }
-
-    var applied_batch = replay_batch;
-    applied_batch.sequence = sequence;
-    try lockApplyForPortableRuntimeContext(&batch_ctx);
-    defer batch_ctx.apply_mutex.unlockExclusive();
-    try applyDerivedBatchInlineAssumeApply(&batch_ctx, applied_batch);
+    try projectCommittedPrefix(&batch_ctx, sequence, defer_projection);
     return .{ .sequence = sequence, .promoted_artifact_bytes = promoted_artifact_bytes };
 }
 
@@ -82009,25 +81994,17 @@ fn notifyDerivedExecutorSequence(ctx_ptr: *anyopaque, sequence: u64) void {
     executor.notifySequence(sequence);
 }
 
-fn applyDerivedBatch(self: *DB, batch: derived_types.DerivedBatch) !void {
-    try applyDerivedBatchProfiled(self, batch, null);
+/// Called only after releasing primary, graph and snapshot mutation leases.
+/// Workerless producers share the caller replay owner with ordinary waits.
+/// Replaying the journal honors per-record hints and cannot advance a
+/// checkpoint across an older write that still needs projection.
+fn projectCommittedPrefix(ctx: *const BatchExecutionContext, sequence: u64, defer_projection: bool) !void {
+    if (ctx.executor.hasWorkers()) {
+        ctx.executor.forceSequence(sequence);
+    } else if (!defer_projection) {
+        try replayPendingDerivedBatchesContext(ctx, sequence, &.{});
+    }
 }
-
-const applyDerivedBatchProfiled = local_mutation.applyDerivedBatchProfiled;
-
-fn applyDerivedBatchInlineAssumeApply(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch) !void {
-    var owned = ctx.*;
-    owned.apply_exclusive_held = true;
-    try applyDerivedBatchContext(&owned, batch);
-}
-
-fn applyDerivedBatchContext(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch) !void {
-    try applyDerivedBatchContextProfiled(ctx, batch, null);
-}
-
-const applyDerivedBatchContextProfiled = local_mutation.applyDerivedBatchContextProfiled;
-
-const indexNameInSlice = local_mutation.indexNameInSlice;
 
 const saveAppliedSequencesBatchContext = local_mutation.saveAppliedSequencesBatchContext;
 
@@ -174392,6 +174369,201 @@ test "statement repair no worker full index projects each inline hour once and d
     try std.testing.expect(persisted.temporal != null and persisted.temporal.?.delta_after == null);
     try T.expectMaterialized(&persisted);
     try T.expectExact(&persisted);
+}
+
+test "statement repair no worker producer publication preserves earlier text insertions" {
+    for ([_]enum { simple, generated, resolution, detached }{ .simple, .generated, .resolution, .detached }) |path| {
+        const a = std.testing.allocator;
+        var directory = try TestDirectory.init("producer-prefix");
+        defer directory.cleanup();
+        const opts: OpenOptions = .{
+            .primary_backend = .{ .lsm = .{ .flush_threshold = 1 } },
+            .start_index_workers = false,
+            .start_optional_runtime_workers = false,
+            .enrichment = .{ .enable_without_producers = true },
+            .ttl_cleanup = .{ .enabled = false },
+        };
+        const beta = "{\"title\":\"beta\"}";
+        {
+            var db = try DB.open(a, directory.path(), opts);
+            defer db.close();
+            try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"title\"}" });
+            const stale = try internal_keys.embeddingArtifactKeyForDocumentAlloc(a, "doc:stale", "visual_v1");
+            defer a.free(stale);
+            if (path == .generated) try db.core.store.putBatch(&.{.{ .key = stale, .value = "retired" }}, &.{});
+            try db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = beta }}, .sync_level = .full_index });
+            try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"alpha\"}" }}, .sync_level = .write });
+            const gap = db.core.nextDerivedSequence();
+            const applied = try db.core.loadAppliedSequence(a, "text");
+            try std.testing.expect(!db.executor.hasWorkers());
+            try std.testing.expect(applied < gap);
+            try std.testing.expectEqual(gap, try db.managedIndexReplayTargetSequence(a, "text", .full_text, applied));
+
+            const ctx = db.enrichment_append_context orelse return error.TestExpectedEnrichmentRuntime;
+            const batch: derived_types.DerivedBatch = .{ .documents = &.{.{
+                .key = "doc:b",
+                .cleaned_value = beta,
+                .targets = &.{.{ .kind = .full_text, .index_name = "text" }},
+            }} };
+            const sequence = switch (path) {
+                .simple => try appendDerivedBatchFromEnrichment(ctx, batch),
+                // A generated delete and an explicit hint force their distinct commit paths.
+                .generated => (try appendGeneratedBatchFromEnrichment(ctx, batch, &.{}, &.{stale}, &.{}, null)).sequence,
+                .resolution => try appendResolutionRecord(ctx, .{ .batch = batch, .target_hints = &.{.full_text} }),
+                .detached => (try db.publishPreparedGeneratedBatch(batch, &.{}, &.{}, &.{}, null)).sequence,
+            };
+            try std.testing.expect(sequence > gap);
+            if (path == .detached) {
+                // The caller must be able to return the live writer gate first.
+                try std.testing.expectEqual(applied, try db.core.loadAppliedSequence(a, "text"));
+                try db.runDerivedUntilWithVisibilityWait(sequence, .{});
+            }
+            try std.testing.expectEqual(sequence, try db.core.loadAppliedSequence(a, "text"));
+            try expectStatementRepairText(&db, a, false);
+        }
+        var reopened = try DB.open(a, directory.path(), opts);
+        defer reopened.close();
+        try expectStatementRepairText(&reopened, a, false);
+    }
+}
+
+test "statement repair no worker graph source TTL rejects untrusted checkpoints at the journal tip" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("source-graph-ttl-proof");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "relations_v1", .kind = .asset, .field = "relations", .content_type = "application/json" });
+    try db.addIndex(.{ .name = "relations_graph", .kind = .graph, .config_json =
+        \\{"ttl":{"duration":"1h"},"sources":[{"artifact":"relations_v1"}]}
+    });
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value =
+        \\{"relations":{"type":"mentions","target":{"document_id":"doc:b"},"weight":2}}
+    }}, .sync_level = .enrichments });
+    try db.runUntilIdle();
+    const rows = try db.core.store.scanPrefix(a, &internal_keys.graph_edge_expiration_index_prefix);
+    defer docstore_mod.DocStore.freeResults(a, rows);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    const due = (try graph_edge_ttl_expiration.decodeDue(rows[0].value)).source;
+    const prior = try db.core.loadAppliedSequence(a, "relations_graph");
+    try std.testing.expectEqual(db.core.nextDerivedSequence(), prior);
+    try std.testing.expect(!db.executor.hasWorkers());
+    var manual_clock = platform_clock.ManualClock{};
+    manual_clock.setRealtimeNs(due.deadline_ns + 1);
+    var ttl = TtlCleanupContext{ .batch = db.batchContext(), .grace_period_ns = 0, .clock = manual_clock.clock() };
+    const key = try internal_keys.graphEdgeTtlTombstoneKeyAlloc(a, due.edge_key, due.index_name, due.generation, due.state_key);
+    defer a.free(key);
+    const valid = try apply_state.loadProjectionCheckpoint(a, db.core.store, due.index_name);
+    try std.testing.expectEqual(prior, valid.applied_sequence);
+    try std.testing.expectEqual(.clean, valid.status);
+    for ([_]enum { wrong_config, rebuilding, future }{ .wrong_config, .rebuilding, .future }) |reason| {
+        var damaged = valid;
+        switch (reason) {
+            .wrong_config => damaged.config_hash ^= 1,
+            .rebuilding => damaged.status = .rebuilding,
+            .future => damaged.applied_sequence += 1,
+        }
+        try apply_state.saveProjectionCheckpoint(db.core.store, due.index_name, damaged);
+        var pending: u64 = 0;
+        try std.testing.expect(!try attemptGraphTtlExpiry(&ttl, due, &pending));
+        try std.testing.expectEqual(prior, pending);
+        try std.testing.expectError(error.NotFound, db.core.store.get(a, key));
+    }
+    try apply_state.saveProjectionCheckpoint(db.core.store, due.index_name, valid);
+    try std.testing.expect(try expireGraphTtlCandidateContext(&ttl, due));
+    const raw = try db.core.store.get(a, key);
+    defer a.free(raw);
+    try std.testing.expectEqual(due.deadline_ns, (try graph_edge_ttl_tombstone.Tombstone.decode(raw)).deadline_ns);
+}
+
+test "statement repair no worker ordered vector publication cannot skip a pending delete" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("ordered-vector-prefix");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    defer db.close();
+    try db.setSchemaJson(a, "{}");
+    try db.addIndex(.{ .name = "vectors", .kind = .dense_vector, .config_json =
+        \\{"field":"body","dims":2,"embedding_name":"vectors","generator":{"kind":"dense_embedding","source_field":"body","embedding_name":"vectors"}}
+    });
+    var catalog = try db.artifactInventoryCommand(a);
+    defer catalog.catalogs.deinit(a);
+    catalog.binding.effect_protocol = 15;
+    try db.applyOrderedCommittedMutation(.{ .artifact_catalog = catalog }, .{ .term = 1, .index = 1 }, false);
+    var activation: @import("artifact_publication.zig").Command = .{
+        .mode = .activate,
+        .namespace = catalog.namespace,
+        .authority_epoch = catalog.binding.epoch,
+        .catalog_digest = catalog.binding.digest,
+        .producer_name = "",
+        .producer_generation = 0,
+        .sources = &.{},
+        .mutations = &.{},
+        .publication_digest = @splat(0),
+    };
+    activation.publication_digest = activation.digest();
+    try db.applyOrderedCommittedMutation(.{ .artifact_publication = activation }, .{ .term = 1, .index = 2 }, false);
+    try db.applyOrderedCommittedMutation(.{
+        .document_version_scheme = .revision_v1,
+        .writes = &.{
+            .{ .key = "doc:a", .value = "{\"body\":\"alpha\"}" },
+            .{ .key = "doc:b", .value = "{\"body\":\"beta\"}" },
+        },
+        .timestamp_ns = 100,
+    }, .{ .term = 1, .index = 3 }, false);
+
+    const Authored = struct {
+        fn publish(owner: *DB, key: []const u8, ordered_index: u64) !void {
+            const alloc = std.testing.allocator;
+            const input = @import("artifact_producer_input.zig");
+            const stored = try internal_keys.documentKeyAlloc(alloc, key);
+            defer alloc.free(stored);
+            const output = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, key, "vectors");
+            defer alloc.free(output);
+            var token = blk: {
+                var plan = try owner.core.index_manager.acquireWritePlanSnapshot();
+                defer plan.release();
+                var request = for (plan.plan().generated_templates) |template| {
+                    if (template.kind == .dense_embedding) break template;
+                } else return error.TestExpectedVectorProducer;
+                request.doc_key = key;
+                var read = try owner.core.store.beginReadTxn();
+                defer read.abort();
+                break :blk (try input.capture(alloc, &read, owner.root_incarnation, request, plan.plan(), stored, try read.get(stored), null)) orelse return error.TestExpectedVectorProducer;
+            };
+            defer token.deinit();
+            const payload = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 1, &.{ 1, 2 });
+            defer alloc.free(payload);
+            const command = token.command(&.{.{ .family = .base_vector, .key = output, .value = payload, .source_index = 0 }});
+            try owner.applyOrderedCommittedMutation(.{ .artifact_publication = command }, .{ .term = 1, .index = ordered_index }, false);
+            var read = try owner.core.store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expect(try token.accepted(&read));
+        }
+    };
+    try Authored.publish(&db, "doc:a", 4);
+    try std.testing.expect(!db.executor.hasWorkers());
+    try std.testing.expectEqual(@as(u64, 1), db.core.index_manager.denseIndex("vectors").?.index.stats().active_count);
+    try db.applyOrderedCommittedMutation(.{
+        .document_version_scheme = .revision_v1,
+        .deletes = &.{"doc:a"},
+        .timestamp_ns = 200,
+        .sync_level = .write,
+    }, .{ .term = 1, .index = 5 }, false);
+    const gap = db.core.nextDerivedSequence();
+    try std.testing.expect(try db.core.loadAppliedSequence(a, "vectors") < gap);
+    try std.testing.expectEqual(@as(u64, 1), db.core.index_manager.denseIndex("vectors").?.index.stats().active_count);
+
+    // Verify the raw physical membership before search or close can repair it.
+    try Authored.publish(&db, "doc:b", 6);
+    try std.testing.expect(try db.core.loadAppliedSequence(a, "vectors") > gap);
+    try std.testing.expectEqual(@as(u64, 1), db.core.index_manager.denseIndex("vectors").?.index.stats().active_count);
 }
 
 test "statement repair no worker full index cannot jump over a pending text insertion" {
