@@ -31,6 +31,15 @@ test {
     _ = @import("page_arena.zig");
 }
 
+// Filtered SQL builds can exclude the execution paths that normally
+// instantiate the access planners. Keep their test inventories visible.
+comptime {
+    if (@import("builtin").is_test) {
+        _ = @import("index_access.zig");
+        _ = @import("relation_access.zig");
+    }
+}
+
 pub const resource_limits = @import("resource_limits.zig");
 pub const tenant_retrieval = @import("tenant_retrieval.zig");
 

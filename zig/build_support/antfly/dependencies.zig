@@ -488,17 +488,25 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     b.step("system-catalog-graph-test", "Test immutable graph catalog table bindings")
         .dependOn(&run_graph_catalog_tests.step);
     run_sql_tests.step.dependOn(&run_graph_catalog_tests.step);
+    const reconciliation_filters: []const []const u8 = &.{"relation_reconciliation.test."};
     const relation_reconciliation_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/system_catalog/relation_reconciliation.zig"),
         .target = target,
         .optimize = optimize,
-    }), .filters = selectTestFilters(b, &.{"relation_reconciliation.test."}) });
+    }), .filters = reconciliation_filters });
     relation_reconciliation_tests.root_module.addImport("antfly_platform", platform_mod);
     relation_reconciliation_tests.root_module.addImport("cypher", cypher_mod);
-    const run_relation_reconciliation_tests = b.addRunArtifact(relation_reconciliation_tests);
+    // The SQL target always needs the catalog prerequisite, even when a
+    // caller selects a single planner test. Scope the standalone selector
+    // to its own run so both targets still reject misspelled filters.
+    const run_relation_reconciliation_tests = antfly_tests_build.addFilteredTestRunArtifactWithRuntimeFilters(
+        b,
+        relation_reconciliation_tests,
+        selectTestFilters(b, reconciliation_filters),
+    );
     b.step("system-catalog-reconciliation-test", "Test resumable, fenced relation ownership reconciliation")
         .dependOn(&run_relation_reconciliation_tests.step);
-    run_sql_tests.step.dependOn(&run_relation_reconciliation_tests.step);
+    run_sql_tests.step.dependOn(&b.addRunArtifact(relation_reconciliation_tests).step);
     const pgwire_test_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/pgwire_test_root.zig"),
         .target = target,
