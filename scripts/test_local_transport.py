@@ -3084,6 +3084,12 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
         (
             local.RAFT_DERIVED_FOCUS,
             "shuffle_join_rechecks_right_row_grants[encrypted-raft]",
+            "shuffle-left",
+            [403, 200, 200],
+        ),
+        (
+            local.RAFT_DERIVED_FOCUS,
+            "shuffle_join_rechecks_right_row_grants[encrypted-raft]",
             "shuffle-key",
             [403, 401],
         ),
@@ -3205,6 +3211,7 @@ def test_query_revocation_evidence(tmp_path, focus, scenario, step, statuses):
         "misplaced",
         "unknown",
         "missing-value",
+        "unblocked-left",
         "403",
         "200:401",
         "403:403",
@@ -3230,6 +3237,9 @@ def test_query_revocation_binds_retry_to_request(tmp_path, change):
         marker.set("name", "query_revocation.unknown")
     elif change == "missing-value":
         del marker.attrib["value"]
+    elif change == "unblocked-left":
+        left = props.find("property[@name='query_revocation.shuffle-left']")
+        left.set("value", f"{test}:200:200:200")
     else:
         marker.set("value", f"{test}:{change}")
     ET.ElementTree(suite).write(path)

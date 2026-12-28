@@ -5638,12 +5638,17 @@ def test_shuffle_join_rechecks_right_row_grants(
         "1000-first": {"tier": "gold", "title": secrets.token_hex(24)},
         "f000-last": {"tier": "silver", "title": secrets.token_hex(24)},
     }
-    # Keep the same ranked left input above the durable shuffle threshold
-    # throughout. Only the right-hand reader's policy changes.
+    # Whichever side loses access, the second line must rerank an
+    # independently readable table. Only the buffered join uses both.
+    for customer in customers.values():
+        customer["body"] = "shipment"
+    # The non-projected lane restriction retains 72 rows, above the
+    # 64-row shuffle threshold, evenly split between the two customers.
     orders = {
         f"{i * 819:04x}-order": {
             "customer": "1000-first" if i % 2 else "f000-last",
             "body": "shipment",
+            "lane": "hidden" if i % 20 < 2 else "open",
         }
         for i in range(80)
     }
@@ -5671,7 +5676,7 @@ def test_shuffle_join_rechecks_right_row_grants(
 
     joined = {key: customers[order["customer"]] for key, order in orders.items()}
 
-    def check(user, tier=None):
+    def check(user, tier=None, *, lane=None):
         _as(ingress, user, user)
 
         def read():
@@ -5685,9 +5690,9 @@ def test_shuffle_join_rechecks_right_row_grants(
 
         result = _wait_until(read)
         assert result is not None
-        check_join(result, tier)
+        check_join(result, tier, lane)
 
-    def check_join(result, tier):
+    def check_join(result, tier, lane):
         response = result.json()["responses"][0]
         profile = response["profile"]["join"]
         assert profile["distributed_execution"] is True
@@ -5699,7 +5704,8 @@ def test_shuffle_join_rechecks_right_row_grants(
         expected = {
             key: (customer["tier"], customer["title"])
             for key, customer in joined.items()
-            if tier is None or customer["tier"] == tier
+            if (tier is None or customer["tier"] == tier)
+            and (lane is None or orders[key]["lane"] == lane)
         }
         hits = response["hits"]["hits"]
         assert len(hits) == len(expected) == int(profile["rows_matched"])
@@ -5710,6 +5716,10 @@ def test_shuffle_join_rechecks_right_row_grants(
             )
             for hit in hits
         } == expected
+        if lane is not None:
+            for key, order in orders.items():
+                if order["lane"] != lane:
+                    assert key not in result.text
         for customer in customers.values():
             if tier is not None and customer["tier"] != tier:
                 assert customer["title"] not in result.text
@@ -5721,13 +5731,11 @@ def test_shuffle_join_rechecks_right_row_grants(
     token = ingress.post(credentials, {"name": "shuffle"})
     server = inference_reranker_server
 
-    def buffered():
-        # The first line has already buffered the joined rows when the
-        # second line calls the model with just the public order body.
+    def buffered(*, rerank_right=False):
         lines = [
             {"table": "join_orders", **query},
             {
-                "table": "join_orders",
+                "table": "join_customers" if rerank_right else "join_orders",
                 "full_text_search": query["full_text_search"],
                 "fields": ["body"],
                 "profile": True,
@@ -5750,13 +5758,14 @@ def test_shuffle_join_rechecks_right_row_grants(
             timeout=30,
         )
 
-    def check_buffered(tier):
-        result = buffered()
+    def check_buffered(tier, *, lane=None, rerank_right=False):
+        result = buffered(rerank_right=rerank_right)
         assert result.status_code == 200, result.text
-        check_join(result, tier)
+        check_join(result, tier, lane)
         _, ranked = result.json()["responses"]
         assert ranked["profile"]["reranker"]["documents_reranked"] > 0
         assert ranked["hits"]["hits"][0]["_source"]["body"] == "shipment"
+        return result
 
     private = (
         '"worker_attempts"',
@@ -5767,7 +5776,7 @@ def test_shuffle_join_rechecks_right_row_grants(
         *(customer["title"] for customer in customers.values()),
     )
 
-    def deny_during_reply(change, statuses):
+    def deny_during_reply(change, statuses, *, rerank_right=False):
         changed = threading.Event()
 
         def interrupt():
@@ -5777,12 +5786,29 @@ def test_shuffle_join_rechecks_right_row_grants(
 
         server.before_reply = interrupt
         try:
-            blocked = buffered()
+            blocked = buffered(rerank_right=rerank_right)
         finally:
             server.before_reply = None
         assert changed.is_set(), blocked.status_code
         _assert_query_withheld(blocked, private, statuses)
         return blocked
+
+    # Keep the same bearer and both table grants. Change only the left
+    # row policy while the unrelated customer rerank is awaiting a reply.
+    left = "/auth/v1/users/join_reader/row-filters/join_orders"
+    check_buffered(None, rerank_right=True)
+    revoked = deny_during_reply(
+        lambda: ingress.put(left, {"term": {"lane": "open"}}),
+        (403,),
+        rerank_right=True,
+    )
+    narrowed = check_buffered(None, lane="open", rerank_right=True)
+    check("join_reader", lane="open")
+    check("join_control")
+    _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    ingress.delete(left)
+    restored = check_buffered(None, rerank_right=True)
+    _record_revocation(request, "shuffle-left", revoked, narrowed, restored)
 
     def replace_and_restore():
         ingress.put(policy, {"term": {"tier": "silver"}})

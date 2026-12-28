@@ -1317,15 +1317,21 @@ def issuer_measurements(case, name):
 def query_revocation_steps(test):
     """Pin the release boundaries exercised by each query fixture.
 
-    A 200 is valid only for an already committed stream whose final event
-    was checked in the client. A withdrawn credential must retry with 401.
+    A 200 records a checked response or a committed stream whose final event
+    the client verified. A withdrawn credential must retry with 401.
     """
     name, _, variant = test.partition("[")
     variant = variant.removesuffix("]")
     denied = ("403",)
     withdrawn = ("401:401", "403:401")
     if name == "test_shuffle_join_rechecks_right_row_grants":
-        return {"shuffle-regrant": denied, "shuffle-key": withdrawn}
+        return {
+            # The withheld join precedes fresh reads of the narrowed and
+            # restored row sets under the same credential.
+            "shuffle-left": ("403:200:200",),
+            "shuffle-regrant": denied,
+            "shuffle-key": withdrawn,
+        }
     if name == "test_generated_graph_and_ranked_index_recheck_source_grants":
         return {
             "text-walk": denied,
