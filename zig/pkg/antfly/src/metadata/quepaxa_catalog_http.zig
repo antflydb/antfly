@@ -1030,6 +1030,12 @@ fn AdapterFor(comptime Group: type) type {
                     if (submitted) |observed| observed.* = true;
                 };
                 return runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeAfterObserved, .{ self.group, self.catalog_worker, cut, id, command, &dispatched }) catch |err| {
+                    // An unreachable voter can prevent the all-member decoder
+                    // check during encoding. Only a pre-dispatch failure proves
+                    // this activation was not proposed. A later quorum loss
+                    // can hide a committed change and remains ambiguous.
+                    if (command == .activate_topology_protocol and !dispatched and err == error.QuorumUnavailable)
+                        return error.MetadataMutationNotApplied;
                     const mapped = observedProposalError(err, dispatched);
                     if (command == .apply_transaction_sessions and mapped == error.MetadataMutationOutcomeUnknown) {
                         std.log.debug("transaction session proposal outcome unknown at catalog prefix={} err={s}", .{ cut.index, @errorName(err) });
@@ -1434,7 +1440,9 @@ fn AdapterFor(comptime Group: type) type {
                 if (command.action == .begin and session.group.initial_placement_backend != null) {
                     runRequest(void, session.group, request, Group.ensureHiddenFkPlacementReady, .{session.group}) catch |err| switch (err) {
                         error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
-                        error.PrefixChanged => {
+                        // Enrollment alone can commit here. The original
+                        // child reservation has not reached proposal.
+                        error.PrefixChanged, error.QuorumUnavailable => {
                             if (attempt + 1 < max_attempts) continue;
                             return error.MetadataMutationNotApplied;
                         },
@@ -1457,6 +1465,10 @@ fn AdapterFor(comptime Group: type) type {
                     const ready = ready: {
                         runRequest(void, session.group, request, Group.ensureUnpublishedFkCancelReady, .{session.group}) catch |err| switch (err) {
                             error.ApplicationDecoderUnavailable => break :ready false,
+                            error.QuorumUnavailable => {
+                                if (attempt + 1 < max_attempts) continue;
+                                return error.MetadataMutationNotApplied;
+                            },
                             error.PrefixChanged => {
                                 if (attempt + 1 < max_attempts) continue;
                                 break :ready false;

@@ -754,6 +754,15 @@ the catalog gate, which also verifies the activation generation. Both
 queues fall back to fresh probes on ticket exhaustion. Frozen prefix
 validation always issues a separate probe.
 
+For ordinary batched reads, the first exchange contacts every voter.
+The next exchange starts with the remote voters that answered for the
+previous majority. The remaining calls start on the first failure or
+after 4 ms or one eighth of the peer timeout, whichever comes first.
+Each exchange still creates a fresh nonce and requires a majority of
+authenticated replies. The hint
+contains only voter positions and clears when the quorum fails. This
+avoids canceling a redundant HTTP request on every healthy TLS connection.
+
 The [queued read model](../../specs/tla/QuePaxaReadBatch.tla) adds three
 reader tickets to the three-voter, two-slot read model. It permits a
 waiter to observe a newer completed batch, a failed quorum to invalidate

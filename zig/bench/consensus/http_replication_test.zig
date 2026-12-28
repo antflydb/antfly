@@ -163,11 +163,21 @@ test "QuePaxa HTTP decoder activation requires every protected voter" {
     setVersion(&cluster.peers[1], 45);
     setVersion(&cluster.peers[2], 43);
     try cluster.peers[0].requireDecoderVersion(43);
+    try std.testing.expectEqual(.incompatible, try cluster.peers[0].decoderSupport(45));
     try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderVersion(45));
     setVersion(&cluster.peers[2], 45);
+    try std.testing.expectEqual(.supported, try cluster.peers[0].decoderSupport(45));
     try cluster.peers[0].requireDecoderVersion(45);
-    cluster.stop(2);
+    cluster.stop(1);
+    try std.testing.expectEqual(.unavailable, try cluster.peers[0].decoderSupport(45));
     try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderVersion(45));
+    // A known incompatibility is conclusive even when a different
+    // member cannot be reached. The result must not depend on voter order.
+    setVersion(&cluster.peers[2], 43);
+    try std.testing.expectEqual(.incompatible, try cluster.peers[0].decoderSupport(45));
+    setVersion(&cluster.peers[2], 45);
+    setVersion(&cluster.peers[0], 43);
+    try std.testing.expectEqual(.incompatible, try cluster.peers[2].decoderSupport(45));
 }
 
 test "QuePaxa HTTP context activation requires fresh capability evidence from every voter" {
@@ -1013,6 +1023,81 @@ test "QuePaxa HTTP batches waiting reads without reusing an in-flight or complet
     try std.testing.expectEqual(0, try proven.await(io));
     try std.testing.expectError(error.QuorumUnavailable, queued.await(io));
     try std.testing.expectEqual(6, peer.read_probes.rounds);
+}
+
+test "QuePaxa HTTP read probes replace a stalled or failed preferred voter and join each losing call" {
+    const Http = transport.http_common;
+    const Gate = struct {
+        inner: Http.RequestExecutor,
+        target: []const u8,
+        stall: bool = true,
+        entered: std.Io.Event = .unset,
+        canceled: std.Io.Event = .unset,
+
+        fn concurrent(_: *const anyopaque) bool {
+            return true;
+        }
+
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: Http.HttpRequest) !Http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const io = std.testing.io;
+            if (std.mem.eql(u8, request.uri, self.target)) {
+                self.entered.set(io);
+                if (!self.stall) return error.ConnectionRefused;
+                // waitTimeout can report Timeout on a spurious wakeup,
+                // including while the group is being canceled. Wait in a
+                // cancellable sleep so only actual cancellation sets proof.
+                io.sleep(.fromSeconds(5), .awake) catch |err| {
+                    self.canceled.set(io);
+                    return err;
+                };
+                return error.StalledProbeExpired;
+            }
+            const end = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) });
+            while (!self.entered.isSet()) {
+                self.entered.waitTimeout(io, .{ .deadline = end }) catch |err| switch (err) {
+                    error.Canceled => return err,
+                    error.Timeout => if (end.compare(.lte, std.Io.Clock.Timestamp.now(io, .awake))) return err,
+                };
+            }
+            return self.inner.execute(alloc, request);
+        }
+    };
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    const peer = &cluster.peers[0];
+    peer.config.batch_read_probes = true;
+    var rng = std.Random.DefaultPrng.init(124);
+    var sink = struct {
+        pub fn appliedIndex(_: *@This(), _: u64) !u64 {
+            return 0;
+        }
+        pub fn applyEntry(_: *@This(), _: Log.Entry) !void {
+            return error.UnexpectedApplication;
+        }
+    }{};
+    try std.testing.expectEqual(0, try peer.readBarrier(&sink, rng.random(), 0, 0));
+    const first = std.mem.indexOfScalar(bool, &peer.read_probes.preferred, true) orelse return error.MissingPreferredPeer;
+    try std.testing.expect(first == 1 or first == 2);
+    const second = 3 - first;
+    var gate = Gate{ .inner = peer.transport, .target = peer.config.endpoints[first] };
+    peer.transport = .{ .ptr = &gate, .vtable = &.{ .execute = Gate.execute, .supports_concurrent_requests = Gate.concurrent } };
+    defer peer.transport = gate.inner;
+    try std.testing.expectEqual(0, try peer.readBarrier(&sink, rng.random(), 0, 0));
+    if (!gate.entered.isSet()) return error.PreferredProbeSkipped;
+    if (!gate.canceled.isSet()) return error.StalledProbeNotCanceled;
+    try std.testing.expectEqual(@as(?usize, second), std.mem.indexOfScalar(bool, &peer.read_probes.preferred, true));
+    try std.testing.expectEqual(false, peer.read_probes.preferred[first]);
+    gate.target = peer.config.endpoints[second];
+    gate.stall = false;
+    gate.entered.reset();
+    try std.testing.expectEqual(0, try peer.readBarrier(&sink, rng.random(), 0, 0));
+    if (!gate.entered.isSet()) return error.ReplacementProbeSkipped;
+    try std.testing.expectEqual(@as(?usize, first), std.mem.indexOfScalar(bool, &peer.read_probes.preferred, true));
+    // A failed member still blocks a request that needs all voters.
+    for (&cluster.peers) |*voter| voter.config.read_capabilities = 1;
+    try std.testing.expectError(error.ReadCapabilityUnavailable, peer.requireAllCapabilities(1));
 }
 
 test "QuePaxa HTTP read quorum recovers an unannounced write before serving a cold shard" {

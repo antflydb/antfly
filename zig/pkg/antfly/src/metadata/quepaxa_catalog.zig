@@ -1229,11 +1229,18 @@ pub fn Group(comptime Peer: type) type {
         /// Enroll the complete voter set before admitting public restore work.
         /// Its committed proof survives a voter loss within this configuration.
         pub fn ensureRestorePlacementReady(self: *Self) !void {
-            try self.activateRestorePlacement(restore_placement_key, restore_placement_decoder_version);
-            self.activateRestorePlacement(restore_cancel_placement_key, restore_cancel_placement_decoder_version) catch |err| switch (err) {
-                error.ApplicationDecoderUnavailable => {},
-                else => return err,
-            };
+            const cut = try self.readCut();
+            const enrolled = try self.enrollDecoderCapabilityAt(cut, restore_placement_key, restore_placement_decoder_version);
+            // Cancellation has a separate decoder and is checked again on
+            // each canceling placement. Missing version evidence must not
+            // revoke the committed placement proof. After submission every
+            // error, including an unknown commit outcome, still propagates.
+            _ = try self.enrollDecoderAt(
+                if (enrolled) try self.readCut() else cut,
+                restore_cancel_placement_key,
+                restore_cancel_placement_decoder_version,
+                .opportunistic,
+            );
         }
 
         pub fn enrollRaftRestorePlacementAt(self: *Self, cut: ReadCut) !bool {
@@ -1269,17 +1276,27 @@ pub fn Group(comptime Peer: type) type {
             _ = try self.enrollDecoderCapabilityAt(try self.readCut(), online_merge_work_decoder_key, topology_protocol.quepaxa_online_merge_work_version);
         }
 
-        fn activateRestorePlacement(self: *Self, key: []const u8, version: u16) !void {
-            _ = try self.enrollDecoderCapabilityAt(try self.readCut(), key, version);
-        }
-
         pub fn ensureUnpublishedFkCancelReady(self: *Self) !void {
             const version = topology_protocol.quepaxa_unpublished_fk_cancel_version;
             if (try self.decoderCapabilityReady(unpublished_fk_cancel_decoder_key, version)) return;
             _ = try self.enrollDecoderCapabilityAt(try self.readCut(), unpublished_fk_cancel_decoder_key, version);
         }
 
+        // An unreachable voter cannot prove the cluster needs an upgrade.
+        // Both forms of initial enrollment require all voters to answer.
+        fn requireNewDecoder(self: *Self, version: u16) !void {
+            switch (try self.peer.decoderSupport(version)) {
+                .supported => {},
+                .incompatible => return error.ApplicationDecoderUnavailable,
+                .unavailable => return error.QuorumUnavailable,
+            }
+        }
+
         fn enrollDecoderCapabilityAt(self: *Self, cut: ReadCut, key: []const u8, version: u16) !bool {
+            return self.enrollDecoderAt(cut, key, version, .required);
+        }
+
+        fn enrollDecoderAt(self: *Self, cut: ReadCut, key: []const u8, version: u16, need: enum { required, opportunistic }) !bool {
             const cfg = self.peer.log.config;
             const a = self.peer.alloc;
             const expected = self.decoderCapability(version);
@@ -1287,11 +1304,14 @@ pub fn Group(comptime Peer: type) type {
             defer if (previous) |bytes| a.free(bytes);
             if (previous) |bytes| {
                 if (std.mem.eql(u8, bytes, &expected)) {
-                    try self.peer.requireDecoderQuorum(version);
+                    if (need == .required) try self.peer.requireDecoderQuorum(version);
                     return false;
                 }
             }
-            try self.peer.requireDecoderVersion(version);
+            switch (need) {
+                .required => try self.requireNewDecoder(version),
+                .opportunistic => if (try self.peer.decoderSupport(version) != .supported) return false,
+            }
             const previous_digest = if (previous) |bytes| jobs.digest(bytes) else undefined;
             const index = try self.commitObservedAfter(cut, .{ .compare_and_set_job_state = .{
                 .key = key,
@@ -1345,7 +1365,7 @@ pub fn Group(comptime Peer: type) type {
                 if (activation.version > table_topology_version) {
                     const decoder = catalogDecoderVersion(activation.version) orelse return error.ApplicationDecoderUnavailable;
                     if (prefix == null or !std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
-                    try self.peer.requireDecoderVersion(decoder);
+                    try self.requireNewDecoder(decoder);
                 }
             }
             if (try preparedCatalogDecoder(self.peer.alloc, command)) |decoder| {
