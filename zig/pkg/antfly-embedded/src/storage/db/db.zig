@@ -137868,6 +137868,27 @@ test "db range cardinality encrypted parent reopens before the last skipped spli
     });
 }
 
+fn expectGeneratedSplitParentStatus(db: *DB) !void {
+    const t = std.testing;
+    const stats = try db.runtimeStatusStatsConsistent(t.allocator);
+    defer types.freeDBStats(t.allocator, stats);
+    // The moved source and its payload remain physically present. Both
+    // the source ledger and the serving index must describe the left cut.
+    try t.expectEqual(2, stats.source_doc_count);
+    try t.expectEqual(1, stats.indexes.len);
+    const index = stats.indexes[0];
+    try t.expectEqualStrings("generated", index.name);
+    try t.expect(index.coverage_identity_ready and index.coverage_summary_ready);
+    try t.expectEqual(1, index.coverage_produced_count);
+    try t.expectEqual(1, index.coverage_skipped_count);
+    try t.expectEqual(0, index.coverage_terminal_failed_count);
+    try t.expectEqual(index.replay_target_sequence, index.replay_applied_sequence);
+    try t.expect(!index.replay_catch_up_required and !index.catch_up_active);
+    try t.expect(index.publication_target_ready and index.serving_snapshot_ready);
+    try t.expectEqual(1, index.publication_target_count);
+    try t.expectEqual(index.publication_target_count, index.doc_count);
+}
+
 fn testProgressiveDenseSplitSurplus(
     role: enum { local, follower, assigned, assigned_issue, caught_up, preexisting },
     cold_parent: ?lsm_backend_mod.DirectoryKey,
@@ -138141,10 +138162,12 @@ fn testProgressiveDenseSplitSurplus(
             try t.expect((try db.advanceIndexRepairIntent(a, repair, .{})).repaired);
         }
         try t.expectEqual(1, try DB.denseReplaySourceCount(manager.denseIndex(cfg.name).?));
+        if (role == .caught_up) try expectGeneratedSplitParentStatus(&db);
         try t.expectEqual(requests, embedder.snapshot().total_requests);
     }
     var reopened = try DB.open(a, directory.path(), options);
     defer reopened.close();
+    if (role == .caught_up) try expectGeneratedSplitParentStatus(&reopened);
     try t.expectEqual(1, try DB.denseReplaySourceCount(reopened.core.index_manager.denseIndex(cfg.name).?));
     var result = try reopened.search(a, .{
         .index_name = cfg.name,
