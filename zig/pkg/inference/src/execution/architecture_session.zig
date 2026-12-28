@@ -26,6 +26,7 @@ const host_weights = @import("../models/host_weights.zig");
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const glide_mod = @import("../models/glide.zig");
+const built = @import("../architectures/built.zig");
 const glide_encoder = @import("../architectures/glide_encoder.zig");
 const glide_decoder = @import("../architectures/glide_decoder.zig");
 
@@ -3589,6 +3590,7 @@ pub fn nativeMatrixScratchCandidate(session: Session, inputs: @import("prepared_
     defer domain.release();
     const owner: *const ArchSession = @ptrCast(@alignCast(session.ptr));
     if (owner.arch_config != .modern_bert) return null;
+    if (comptime !built.hasAny(&.{ .modern_bert, .gliner })) return built.notBuilt(.modern_bert);
     const cfg = owner.arch_config.modern_bert;
     const laya = cfg.laya orelse return null;
     const host = switch (inputs) {
@@ -3635,6 +3637,7 @@ pub fn nativeMatrixScratchMatches(session: Session, geometry: ops.kernel_descrip
     const data = nativeWeightPreparationModelData(session) orelse return false;
     const owner: *ArchSession = @ptrCast(@alignCast(session.ptr));
     if (owner.arch_config != .modern_bert) return false;
+    if (comptime !built.hasAny(&.{ .modern_bert, .gliner })) return built.notBuilt(.modern_bert);
     const cfg = owner.arch_config.modern_bert;
     const laya = cfg.laya orelse return false;
     // Matrix demand is row independent; positive execution was established
@@ -3710,6 +3713,7 @@ pub fn nativeMatrixScratchCallMatches(session: Session, call: *NativeMatrixScrat
     if (session.vtable != &arch_vtable or nativeWeightPreparationModelData(session) == null or session.ptr != @as(*anyopaque, @ptrCast(call.owner))) return false;
     if (!try nativePackedMatrixReady(session, geometry)) return false;
     if (call.workload) |*workload| {
+        if (comptime !built.hasAny(&.{ .modern_bert, .gliner })) return built.notBuilt(.modern_bert);
         if (call.owner.laya_trunk_cache != workload.cache or !std.meta.eql(call.owner.arch_config.modern_bert, workload.config)) return false;
         try workload.validateBeforeExecution();
     }
@@ -3747,6 +3751,7 @@ pub fn nativePackedMatrixReady(session: Session, geometry: ops.kernel_descriptor
     const data = nativeWeightPreparationModelData(session) orelse return false;
     const owner: *ArchSession = @ptrCast(@alignCast(session.ptr));
     if (owner.arch_config != .modern_bert) return false;
+    if (comptime !built.hasAny(&.{ .modern_bert, .gliner })) return built.notBuilt(.modern_bert);
     const cfg = owner.arch_config.modern_bert;
     const laya = cfg.laya orelse return false;
     if (!laya.packing.enabled()) return false;
@@ -5097,6 +5102,7 @@ fn archExecutionCapabilities(raw: *anyopaque) @import("../backends/session.zig")
         return .{ .text_batch_rows = if (eligible) 4 else 1, .text_batch_tokens = if (eligible) 8192 else 0, .text_batch_padded_tokens = if (eligible) 8192 else 0 };
     }
     if (self.arch_config != .gpt) return .{};
+    if (comptime !built.has(.gpt)) return .{};
     const cfg = self.arch_config.gpt;
     const compute = self.backend_data.cuda.compute;
     const eager = cfg.family == .gemma and cfg.usesGemma4Channels() and !cfg.usesMoe() and !cfg.gemma4_mtp_assistant and
@@ -7824,6 +7830,7 @@ fn prepareWhisperPackedProjections(session: Session, control: ?InferenceExecutio
     const model = session.model_lifetime orelse return;
     const pin = model.retainAdmissionDomain(policy.controller) orelse return;
     defer pin.release();
+    if (comptime !built.has(.whisper)) return built.notBuilt(.whisper);
     const config = owner.arch_config.whisper;
     var receiver = try getComputeBackendWithControl(session, owner.allocator, control);
     defer receiver.deinit();
@@ -8374,6 +8381,7 @@ fn archRunLayaDecisions(ptr: *anyopaque, inputs: []const Tensor, allocator: std.
     var cb = try makeComputeBackend(self, allocator, null);
     cb.execution_control = control;
     defer cb.deinit();
+    if (comptime !built.hasAny(&.{ .modern_bert, .gliner })) return built.notBuilt(.modern_bert);
     return try @import("../ops/metal/families/laya.zig").run(&cb, allocator, self.arch_config.modern_bert, bi.input_ids, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], control, true);
 }
 
@@ -8764,6 +8772,7 @@ fn runGlideReadout(
     const logits = if (head.config.joint) blk: {
         if (self.arch_config != .gpt) return error.UnsupportedGlideBackbone;
         if (try runPlannedJoint(self, cb, allocator, head, input_ids, attention_mask, .{ batch, seq_len, rows }, readout_index)) |planned| break :blk planned;
+        if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
         break :blk try glide_decoder.jointLogits(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, seq_len, readout_index, head.readout);
     } else blk: {
         const hidden_rows = try glideReadoutRows(self, cb, allocator, input_ids, attention_mask, .{ batch, seq_len, real_tokens }, readout_index, images[0..image_count], false);
@@ -8823,6 +8832,7 @@ fn runPlannedJoint(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.m
             f.allocator.free(result);
         }
     };
+    if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
     const forward = Forward{ .config = self.arch_config.gpt, .allocator = allocator, .ids = input_ids, .mask = attention_mask, .batch = batch, .seq_len = seq_len, .markers = readout_index, .readout = head.readout };
     return runPlannedDecoder(self, cb, allocator, plan_mod.key("decider-joint", &.{ batch, seq_len, rows }), Forward, forward);
 }
@@ -8873,6 +8883,7 @@ fn glideReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.
     const batch, const seq_len, _ = shape;
     if (images.len > 0) {
         if (self.arch_config != .gpt or cb.kind() != .cuda or !self.glide_head.?.config.midloop) return error.UnsupportedGlideImages;
+        if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
         return glide_decoder.imageFeatureRows(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, readout_index, images, last_ffn_input, self.glide_head.?.config.midloop);
     }
     switch (self.arch_config) {
@@ -9058,6 +9069,7 @@ fn eagerHostRecurrentLayout(raw: *anyopaque) !?@import("recurrent_state_admissio
     if (comptime !build_options.enable_cuda) return null;
     const self: *ArchSession = @ptrCast(@alignCast(raw));
     if (self.backend_type != .cuda or self.arch_config != .gpt or self.task != .generic) return null;
+    if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
     const cfg = self.arch_config.gpt;
     if (!cfg.isQwen35() or !cfg.qwen35_has_linear_attention or !cfg.recurrent_device_only_state or cfg.qwen35_linear_key_head_dim != 128 or cfg.qwen35_linear_value_head_dim != 128 or cfg.qwen35_linear_conv_kernel_dim != 4) return null;
     const layout = @import("recurrent_state_admission.zig").Layout{ .key_heads = @intCast(cfg.qwen35_linear_num_key_heads), .value_heads = @intCast(cfg.qwen35_linear_num_value_heads) };
@@ -10853,6 +10865,7 @@ fn archRunGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").S
         for (glide_decoder.image_names) |name| {
             const image = inputs.named(name) orelse break;
             if (self.backend_type != .cuda or self.arch_config != .gpt) return error.UnsupportedGlideImages;
+            if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
             const cfg = self.arch_config.gpt;
             const grid = try glide_decoder.imageGeometry(cfg, image.dtype, image.shape);
             const rows = grid.patchCount();
@@ -11081,6 +11094,7 @@ fn glideRunGeometry(self: *const ArchSession, batch: usize, sequence: usize) !@i
         // Each linear layer retains its own state and side weights through the
         // end of the forward. The 27B checkpoint has 48 such layers, each
         // with 48 recurrent heads. Leave room for staging and vendor scratch.
+        if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
         const cfg = self.arch_config.gpt;
         var state_bytes: usize = 0;
         if (cfg.qwen35_has_linear_attention) {
@@ -22897,6 +22911,7 @@ pub fn createSessionFromManifestWithCudaOptions(
     cuda_options: CudaLoadOptions,
 ) !Session {
     if (manifest.isDiffusionGemmaGguf()) {
+        if (comptime !built.has(.diffusion_gemma)) return built.notBuilt(.diffusion_gemma);
         if (jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
         const resident = @import("../architectures/diffusion_gemma_session.zig");
         if (comptime build_options.enable_metal) {
@@ -22909,11 +22924,13 @@ pub fn createSessionFromManifestWithCudaOptions(
     }
 
     if (manifest.isQwen4()) {
+        if (comptime !built.has(.qwen4)) return built.notBuilt(.qwen4);
         if (backend != .cuda or !manifest.hasQwen4CudaWeights() or jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
         return @import("../architectures/qwen4_session.zig").Runtime.load(allocator, manifest);
     }
     if (manifest.isInkling2()) {
+        if (comptime !built.has(.inkling2)) return built.notBuilt(.inkling2);
         if (jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
         const ops_session = @import("../architectures/inkling2_ops_session.zig");
         if (ops_session.requested() and !manifest.usesGgufWeights() and (backend == .metal or backend == .cuda)) {

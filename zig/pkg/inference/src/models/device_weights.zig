@@ -18,6 +18,7 @@
 //! the final session. No serving or session implementation dependency.
 const backend_factory = @import("../backends/compute_factory.zig");
 const std = @import("std");
+const built = @import("../architectures/built.zig");
 const backend_compatibility = @import("backend_compatibility.zig");
 const host_weights = @import("host_weights.zig");
 const build_options = @import("build_options");
@@ -843,6 +844,7 @@ fn prepareMetalReaderPageSources(
     cache: *runtime.tier.cache.SharedCache,
 ) !usize {
     if (!manifest.isLightOnOcr3() or arch != .gpt) return 0;
+    if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
     const cfg = arch.gpt;
     const store = source orelse return 0;
     if (store.kind() != .safetensors or !cfg.hasQwen35VisionArchitectureContract() or !cfg.weight_tying or

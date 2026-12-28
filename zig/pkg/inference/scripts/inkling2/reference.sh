@@ -20,10 +20,10 @@
 # gemma4/cuda_reference/server.sh and depth_bench.py; on a shared CUDA host
 # run each command under `flock ~/gpu-timing.lock`, on a Mac under its lock.
 #
-#   reference.sh ids <vllm|llama|none>         # greedy ids of inkling2-ops against a reference, two prompts
+#   reference.sh ids <vllm|llama|none>         # greedy ids of `inkling2 generate` against a reference, two prompts
 #   reference.sh depth <ours|vllm|llama> <paragraphs csv> <tokens> <reps> [tag]
 #
-# BACKEND is inkling2-ops' backend (default cuda; metal on a Mac). On a Mac
+# BACKEND is `inkling2 generate`'s backend (default cuda; metal on a Mac). On a Mac
 # set LLAMA_BIN to the Metal llama.cpp build; vLLM is CUDA only here.
 #
 # `depth` starts one server, runs depth_bench.py against it and stops it:
@@ -31,7 +31,8 @@
 # compare arms run back to back and read the `others=` column. Thinking
 # effort is 0 on every arm (the effort our CLI renders by default).
 #
-# ANTFLY_BIN is antfly-inference-dev. MODEL is the checkpoint directory
+# ANTFLY_BIN is antfly-inference-dev (a `-Ddev-architectures=inkling2` build
+# is enough for `ids`; `depth ours` serves, so it needs the default build). MODEL is the checkpoint directory
 # (default the shared model store), GGUF the llama.cpp file. CTX is the
 # reference server's context in tokens (default 140000): vLLM sizes its KV
 # pool for it at start and llama-server allocates it. VLLM_SHARE is vLLM's
@@ -59,7 +60,7 @@ case $cmd in
     # not fit a 36 GB Mac.
     prompts=("What is the capital of France?" "Describe a lighthouse in two sentences.")
     for n in 1 2; do
-      "${ANTFLY_BIN:?set ANTFLY_BIN}" inkling2-ops "$M" "${prompts[$((n - 1))]}" --backend "${BACKEND:-cuda}" --max-tokens 64 > "$WORK/ids-ours-$n.txt" 2>&1
+      "${ANTFLY_BIN:?set ANTFLY_BIN}" inkling2 generate --model "$M" "${prompts[$((n - 1))]}" --backend "${BACKEND:-cuda}" --max-tokens 64 > "$WORK/ids-ours-$n.txt" 2>&1
       grep -a -E "^inkling2-ops:|^text:" "$WORK/ids-ours-$n.txt" | cut -c1-300
     done
     case $ref_kind in

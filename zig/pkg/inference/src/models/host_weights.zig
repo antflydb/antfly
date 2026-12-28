@@ -1980,7 +1980,7 @@ pub fn prepare(allocator: std.mem.Allocator, model_path: []const u8, loaded_mode
     const source = (try store.weightSource()) orelse return error.NoDenseWeightSource;
     const is_gliner_span_modern = mf.gliner_architecture == .span and mf.gliner_span_encoder_family == .modern_bert;
 
-    const prefix = switch (arch_config) {
+    const prefix: []const u8 = switch (arch_config) {
         .bert => |cfg| cfg.effectivePrefix(),
         .modern_bert => if (is_gliner_span_modern) "encoder" else "",
         .gliner_modern_bert => "",

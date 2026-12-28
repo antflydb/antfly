@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `inkling2-ops <model dir> <prompt> [--backend metal|cuda] [--max-tokens N]
+//! `antfly-inference-dev inkling2 generate --model <dir> <prompt> [--backend metal|cuda] [--max-tokens N]
 //! [--plan]`: greedy Inkling 2 decode through `architectures/inkling2_ops.zig`,
 //! one token per step (the prompt too). `--plan` runs each step through a
 //! recorded `PlanCompute` forward instead of dispatching every call directly,
@@ -87,7 +87,7 @@ pub fn open(allocator: std.mem.Allocator, io: std.Io, backend: Backend) !Opened 
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     if (args.len < 2) {
-        std.debug.print("usage: inkling2-ops <model dir> <prompt> [--backend metal|cuda] [--max-tokens N] [--plan] [--image PATH]... [--append-rows N] [--repeat N]\n", .{});
+        std.debug.print("usage: antfly-inference-dev inkling2 generate --model <dir> <prompt> [--backend metal|cuda] [--max-tokens N] [--plan] [--image PATH]... [--append-rows N] [--repeat N]\n", .{});
         return error.InvalidArguments;
     }
     const dir = args[0];

@@ -251,8 +251,6 @@ pub fn runFromIterator(
         return try (if (engine.enabled) engine.runCommand(.rerank, init, try collectArgs(alloc, args), "") else inference.native_rerank.main(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "decisions")) {
         return try (if (engine.enabled) engine.runCommand(.decisions, init, try collectArgs(alloc, args), "") else inference.native_decide.main(alloc, io, try collectArgs(alloc, args), false));
-    } else if (std.mem.eql(u8, command, "a4b-pack")) {
-        return try (if (engine.enabled) engine.runCommand(.a4b_pack, init, try collectArgs(alloc, args), "") else inference.native_a4b_pack.main(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "quant-kernel-codegen")) {
         return try (if (engine.enabled) engine.runCommand(.quant_kernel_codegen, init, try collectArgs(alloc, args), "") else inference.native_quant_kernel_codegen.main(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "bench-cuda")) {
@@ -1290,7 +1288,6 @@ fn printUsage() void {
         \\  embed       Run text/image/audio embedding
         \\  rerank      Run native text reranking
         \\  decisions   Run structured choice decisions from a JSON request
-        \\  a4b-pack    Create a pre-sharded Gemma 4 A4B CUDA expert pack
         \\  quant-kernel-codegen Verify or rewrite generated quant kernel sources
         \\  metal-info  Inspect Metal build and device availability
         \\  bench-cuda  Benchmark CUDA kernel shapes

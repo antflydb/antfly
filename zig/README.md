@@ -495,3 +495,8 @@ implementations. All first-party code uses Apache-2.0.
 The inference package can still compile `antfly-inference-dev` for backend
 qualification and benchmark scripts. This direct-command development tool is
 not a public CLI or a release archive product. End-user instructions use `antfly`.
+Model-specific measurement commands live only there, as
+`antfly-inference-dev <architecture> <subcommand> --model <dir>` (for example
+`inkling2 generate`, `gliner extract`, `gpt pack`). `-Ddev-architectures=a,b`
+builds it with only those architecture families, which compiles one model's
+code instead of all of them; tests and other artifacts ignore the option.

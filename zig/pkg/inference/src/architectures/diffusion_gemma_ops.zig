@@ -560,7 +560,7 @@ pub const Planned = struct {
     const LayerResult = struct { hidden: CT, key: CT, value: CT, kept: usize };
 
     /// One decoder-side layer over a canvas outside any plan, for the
-    /// `diffusiongemma-ops --bisect-layers` comparison with the resident
+    /// `diffusion_gemma generate --bisect-layers` comparison with the resident
     /// layer on the same input rows.
     /// One encoder-side layer over `rows` prompt rows from an empty prefix,
     /// outside any plan, for `--bisect-layers`.
@@ -885,7 +885,7 @@ fn injectMedia(f: *const ComputeBackend, allocator: std.mem.Allocator, embedding
 }
 
 /// A duck-typed `block_diffusion.TextRequest` over the planned forward, for
-/// the `diffusiongemma-ops` CLI: the same block loop and host sampler, with
+/// the `diffusion_gemma generate` dev command: the same block loop and host sampler, with
 /// the prompt, committed blocks and refinement passes planned.
 pub const OpsTextRequest = struct {
     allocator: std.mem.Allocator,

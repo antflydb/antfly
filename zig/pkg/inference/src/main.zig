@@ -310,6 +310,24 @@ pub fn runFromArgs(
         return;
     }
 
+    if (try inference.dev.run(allocator, init.io, usage_name, args)) return;
+    if (std.mem.eql(u8, args[0], "gguf-merge")) return inference.native_gguf_merge.main(allocator, init.io, args[1..]);
+    if (comptime inference.dev.all_architectures) return runCommand(init, allocator, usage_name, args);
+    if (std.mem.eql(u8, args[0], "version")) return printVersion(usage_name);
+    // A -Ddev-architectures build carries only the architecture subcommands:
+    // the task commands go through the server's model manager, which
+    // reaches every architecture.
+    if (!std.mem.eql(u8, args[0], "--help") and !std.mem.eql(u8, args[0], "-h") and !std.mem.eql(u8, args[0], "help"))
+        print("unknown command for a -Ddev-architectures build: {s}\n", .{args[0]});
+    inference.dev.printUsage(usage_name);
+}
+
+fn runCommand(
+    init: std.process.Init,
+    allocator: std.mem.Allocator,
+    usage_name: []const u8,
+    args: []const []const u8,
+) !void {
     const command = args[0];
     const command_args = args[1..];
     if (std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "-h") or std.mem.eql(u8, command, "help")) {
@@ -334,8 +352,6 @@ pub fn runFromArgs(
         try inference.native_rerank.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "generate")) {
         try inference.native_generate.main(allocator, init.io, command_args);
-    } else if (std.mem.eql(u8, command, "a4b-pack")) {
-        try inference.native_a4b_pack.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "chat")) {
         try inference.native_chat.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "compile-artifact")) {
@@ -350,14 +366,6 @@ pub fn runFromArgs(
         try inference.native_run_artifact.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "transcribe")) {
         try inference.native_transcribe.main(allocator, init.io, command_args);
-    } else if (std.mem.eql(u8, command, "qwen4-ops")) {
-        try inference.native_qwen4_ops.main(allocator, init.io, command_args);
-    } else if (std.mem.eql(u8, command, "gguf-merge")) {
-        try inference.native_gguf_merge.main(allocator, init.io, command_args);
-    } else if (std.mem.eql(u8, command, "inkling2-ops")) {
-        try inference.native_inkling2_ops.main(allocator, init.io, command_args);
-    } else if (std.mem.eql(u8, command, "diffusiongemma-ops")) {
-        try inference.native_diffusiongemma_ops.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "diarize")) {
         try inference.native_nemotron3_diarization.diarizeMain(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "shots")) {
@@ -861,6 +869,14 @@ pub fn printVersion(usage_name: []const u8) void {
 }
 
 fn printUsage(usage_name: []const u8) void {
+    if (comptime !inference.dev.all_architectures) return inference.dev.printUsage(usage_name);
+    printTaskUsage(usage_name);
+    print("\n", .{});
+    inference.dev.printUsage(usage_name);
+    print("  gguf-merge <first-shard.gguf> <output.gguf>  Merge a split GGUF checkpoint into one file\n", .{});
+}
+
+fn printTaskUsage(usage_name: []const u8) void {
     print(
         \\Usage: {s} <command> [options]
         \\
@@ -871,7 +887,6 @@ fn printUsage(usage_name: []const u8) void {
         \\  classify  Run native text classification from the command line
         \\  rerank    Run native text reranking from the command line
         \\  generate  Run native text generation from the command line
-        \\  a4b-pack  Create a pre-sharded Gemma 4 A4B CUDA expert pack
         \\  chat      Interactive chat with a local model (pulls known models on first use)
         \\  compile-artifact Compile one or more traced generation artifacts
         \\  export    Convert a model artifact to ONNX, GGUF, or safetensors

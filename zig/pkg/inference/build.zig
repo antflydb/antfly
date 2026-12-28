@@ -248,6 +248,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = link_libc,
             .skip_openapi = skip_openapi,
             .enable_native_quant_dispatch_stats = enable_native_quant_dispatch_stats,
+            .dev_architectures = b.option([]const u8, "dev-architectures", "Development only: comma-separated architecture families compiled into antfly-inference-dev (default all; tests ignore it)") orelse "all",
         },
     };
     const runtime_graph = runtime_build.create(runtime_config);

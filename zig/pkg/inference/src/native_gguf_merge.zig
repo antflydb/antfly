@@ -21,7 +21,7 @@ const std = @import("std");
 const gguf = @import("gguf/root.zig");
 
 const usage =
-    \\usage: antfly-inference gguf-merge <first-shard.gguf> <output.gguf>
+    \\usage: antfly-inference-dev gguf-merge <first-shard.gguf> <output.gguf>
     \\
     \\Merges a split GGUF checkpoint, given the path to its first shard
     \\("<name>-00001-of-000NN.gguf"), into a single valid GGUF file at

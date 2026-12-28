@@ -53,7 +53,7 @@ fn parse(args: []const []const u8) !Options {
 
 fn usage() void {
     std.debug.print(
-        \\Usage: antfly-inference a4b-pack <model-dir> [--output <dir>] [--shards <1..8>] [--verify]
+        \\Usage: antfly-inference-dev gpt pack --model <dir> [--output <dir>] [--shards <1..8>] [--verify]
         \\
         \\Creates a versioned, pre-sharded CUDA expert pack. The output is
         \\<model-dir>/a4b-cuda-pack-v2 unless --output is specified. Creation

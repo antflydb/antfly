@@ -1641,7 +1641,7 @@ test "Inkling ops schedule leaves the stack full" {
 /// each op runs once over `rows` rows of seeded inputs on the released
 /// weights and once per row, and the rows' outputs are compared bit for
 /// bit (BF16 outputs read back through an exact identity projection).
-/// Prints one line per op; `inkling2-ops --check-ops N`.
+/// Prints one line per op; `inkling2 generate --check-ops N`.
 pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, rows: u32) !void {
     const text = model.text;
     const hidden: u32 = text.hidden_size;

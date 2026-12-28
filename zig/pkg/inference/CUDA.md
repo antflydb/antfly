@@ -1076,7 +1076,7 @@ prior loader. `pipeline` fails closed on pinned-staging/worker/host-allocation
 problems, while `auto` falls back to `legacy` only in those same cases.
 
 `ANTFLY_A4B_PREPARED_PACK` (auto, off, required) controls whether an offline-built balanced expert pack
-(`antfly-inference-dev a4b-pack`) is used instead of the canonical GGUF. The
+(`antfly-inference-dev gpt pack --model <dir>`) is used instead of the canonical GGUF. The
 default `auto` policy uses `$MODEL/a4b-cuda-pack-v2` when present; an absent
 pack uses the canonical GGUF normally, and a stale, malformed, or
 geometry-mismatched optional pack emits a warning before falling back to the

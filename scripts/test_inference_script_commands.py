@@ -127,6 +127,28 @@ class InferenceScriptCommandsTests(unittest.TestCase):
                         all(call[: len(prefix)] == prefix for call in calls), calls
                     )
 
+    def test_inkling2_reference_ids_uses_the_architecture_subcommand(self):
+        runtime = self.directory / "antfly-inference-dev"
+        shutil.copyfile(self.runtime, runtime)
+        runtime.chmod(0o755)
+        calls = self.run_script(
+            "zig/pkg/inference/scripts/inkling2/reference.sh",
+            "ids",
+            "none",
+            env={
+                "ANTFLY_BIN": str(runtime),
+                "MODEL": "/models/inkling",
+                "BACKEND": "metal",
+                "WORK": str(self.directory / "work"),
+            },
+        )
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertEqual(
+                call[:4], ["inkling2", "generate", "--model", "/models/inkling"]
+            )
+            self.assertEqual(call[-4:], ["--backend", "metal", "--max-tokens", "64"])
+
     def test_gate_accepts_a_unified_cli_override(self):
         runtime = self.directory / "antfly"
         shutil.copyfile(self.runtime, runtime)

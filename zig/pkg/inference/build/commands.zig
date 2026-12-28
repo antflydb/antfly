@@ -31,6 +31,9 @@ pub fn addCommands(ctx: Context, install_default: bool) *std.Build.Step.Compile 
         .dest_sub_path = "antfly-inference-dev",
     });
     if (install_default) b.getInstallStep().dependOn(&install_exe.step);
+    // `-Ddev-architectures=inkling2,...` narrows this binary to those
+    // architectures' subcommands; see src/dev/root.zig.
+    ctx.step("dev-cli", "Install only antfly-inference-dev (honors -Ddev-architectures)").dependOn(&install_exe.step);
 
     const run_exe = ctx.addRunArtifact(exe);
     run_exe.step.dependOn(&install_exe.step);

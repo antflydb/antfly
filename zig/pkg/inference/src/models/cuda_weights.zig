@@ -17,6 +17,7 @@
 //! upload ordering and rollback before a session publishes a stable compute
 //! owner. Architecture execution and serving remain outside this boundary.
 const std = @import("std");
+const built = @import("../architectures/built.zig");
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const backend_factory = @import("../backends/compute_factory.zig");
@@ -505,6 +506,7 @@ fn whisperReducedByDefault(config: anytype) bool {
 fn resolveSeq2seqPolicy(architecture: ArchConfig, initial: seq2seq_policy.Seq2seq) seq2seq_policy.Seq2seq {
     var policy = initial;
     if (architecture != .whisper) return policy;
+    if (comptime !built.has(.whisper)) return policy;
     // Whisper takes the reduced route (F16 weights, the row-pair decoder
     // GEMV, F16 tensor-core encoder attention and a half cross cache) unless
     // a switch says otherwise: `ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16=0` (or the
@@ -970,7 +972,10 @@ pub fn prepareWithOptions(
             cfg.num_attention_heads != 32 or cfg.effectiveKVHeads() != 8 or cfg.headDim() != 128 or
             cfg.intermediate_size != 9728 or cfg.usesMoe()) return error.UnsupportedCudaArchitecture;
     }
-    if ((required_profile_override == .causal_transformer or model_manifest.memorilla_profile != null) and architecture_profile == .causal_transformer and
+    if (comptime !built.has(.gpt)) {
+        if ((required_profile_override == .causal_transformer or model_manifest.memorilla_profile != null) and architecture_profile == .causal_transformer)
+            return built.notBuilt(.gpt);
+    } else if ((required_profile_override == .causal_transformer or model_manifest.memorilla_profile != null) and architecture_profile == .causal_transformer and
         !cudaQwen3GenerationEligible(host_weights_owner.architecture.gpt, &model_manifest)) return error.UnsupportedCudaArchitecture;
     const cuda_profile = required_profile_override orelse architecture_profile;
     var gliner_precision = requested_gliner_precision;
@@ -1360,6 +1365,7 @@ pub fn prepareWithOptions(
         runtime.tier.memory.Limits{};
     if (cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1) {
         if (cuda_compute.gemma4.native_plan) |plan| {
+            if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
             generation_budget = runtime.tier.memory.maxCompositeLimits(generation_budget, try plan.generationBudgetFloor(host_weights_owner.architecture.gpt, cuda_compute.ctx.device_allocations.snapshot().live, runtime.tier.memory.defaultLimitsForBackend(.gpu)));
         }
     }

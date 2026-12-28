@@ -160,6 +160,9 @@ pub const native_rerank = @import("native_rerank.zig");
 pub const native_transcribe = @import("native_transcribe.zig");
 pub const native_qwen4_ops = @import("native_qwen4_ops.zig");
 pub const native_gguf_merge = @import("native_gguf_merge.zig");
+/// antfly-inference-dev architecture subcommands; nothing in serving or the
+/// `antfly` CLI references it.
+pub const dev = @import("dev/root.zig");
 pub const native_inkling2_ops = @import("native_inkling2_ops.zig");
 pub const native_diffusiongemma_ops = @import("native_diffusiongemma_ops.zig");
 pub const native_parakeet = @import("native_parakeet.zig");
