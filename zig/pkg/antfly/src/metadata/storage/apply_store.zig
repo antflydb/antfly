@@ -43864,15 +43864,17 @@ pub const ApplyStore = struct {
         if (try stagingGet(txn, try nativeReturnCutoverKey(&buf, group, shard)) != null) return null;
         const origin = try stagingGet(txn, try placementGenesisKeyForGroup(&buf, group, shard)) orelse return null;
         const genesis = (try initial_placement.Genesis.decode(a, origin)).value;
-        if (genesis.group_id != shard or genesis.table_id != table_id or genesis.fk_reservation != null or genesis.restore_reservation != null) return null;
+        if (genesis.group_id != shard or genesis.table_id != table_id or genesis.fk_reservation != null) return null;
         const raw_range = try stagingGet(txn, try rangeKeyForGroup(&buf, group, shard));
-        if (hidden) |reservation| {
+        const public_range: ?metadata.RangeRecord = if (hidden) |reservation| blk: {
             if (raw_range != null or !std.meta.eql(genesis.split_reservation, @as(?initial_placement.SplitReservation, reservation)) or
                 try stagingGet(txn, try quepaxaSplitPublicationKey(&buf, group, shard)) != null) return null;
-        } else {
+            break :blk null;
+        } else blk: {
             const range = try decodeRangeRecord(a, raw_range orelse return null);
             if (range.table_id != table_id or range.group_id != shard or (genesis.split_reservation != null and range.range_id != shard)) return null;
-        }
+            break :blk range;
+        };
         const table = try decodeTableRecord(a, (try stagingGet(txn, try tableKeyForGroup(&buf, group, table_id))) orelse return null);
         if (table.table_id != table_id) return null;
         const identity = @import("../../replication/quepaxa_table_identity.zig");
@@ -43880,7 +43882,16 @@ pub const ApplyStore = struct {
             try stagingGet(txn, try quepaxaSuccessorActiveKey(&buf, group, shard, 1));
         const active = if (head) |bytes| try successor_plan.ReadyCut.decode(a, bytes) else null;
         if (hidden != null and active != null) return null;
-        const application = if (genesis.split_reservation) |proof| blk: {
+        const binding: SuccessorIdentity = if (genesis.restore_reservation != null) blk: {
+            // Both activation and cold recovery require a current, public
+            // owner. Never follow a historical redirect for a serving mount.
+            const range = public_range orelse return null;
+            const restored = releasedRestoreIdentity(a, txn, group, incarnation, genesis, .{ .table = table, .range = range }) catch |err| switch (err) {
+                error.RestoreSourceProofMissing => return null,
+                else => return err,
+            };
+            break :blk restored orelse return null;
+        } else if (genesis.split_reservation) |proof| blk: {
             if (hidden == null) {
                 const raw = try stagingGet(txn, try quepaxaSplitPublicationKey(&buf, group, shard)) orelse return null;
                 const publication = try quepaxa_split_cutover.Command.decode(a, raw);
@@ -43889,8 +43900,8 @@ pub const ApplyStore = struct {
                 if (!scope.matchesDestination(group, table_id, shard, proof) or
                     !std.meta.eql(scope.metadata_incarnation, incarnation)) return null;
             }
-            break :blk try identity.splitDestination(group, incarnation, table_id, table.name, proof, shard);
-        } else try identity.routed(group, incarnation, table_id, table.name);
+            break :blk .{ .application = try identity.splitDestination(group, incarnation, table_id, table.name, proof, shard) };
+        } else .{ .application = try identity.routed(group, incarnation, table_id, table.name) };
         const epoch = if (active) |cut| cut.predecessor_epoch + 1 else 1;
         if (try stagingGet(txn, try quepaxaSuccessorPlanKey(&buf, group, shard, epoch)) != null) return null;
         const serving = if (active) |cut| blk: {
@@ -43899,14 +43910,14 @@ pub const ApplyStore = struct {
             const next = successor_plan.Serving{ .plan = plan, .ready = cut };
             try next.validate();
             if (plan.metadata_group != group or plan.group != shard or plan.table_id != table_id or
-                plan.application != application or !std.meta.eql(plan.metadata_incarnation, incarnation) or
-                !std.meta.eql(plan.split_reservation, genesis.split_reservation) or plan.fk_reservation != null or plan.restore_origin != null) return null;
+                !binding.matches(plan) or !std.meta.eql(plan.metadata_incarnation, incarnation) or
+                !std.meta.eql(plan.split_reservation, genesis.split_reservation) or plan.fk_reservation != null) return null;
             break :blk next.genesis();
         } else genesis;
         var nodes: [255]u64 = undefined;
         if (serving.members.len > nodes.len) return null;
         for (serving.members, 0..) |member, i| nodes[i] = member.node_id;
-        return .{ .serving = serving, .config = try statement_activation.QuePaxaConfig.init(epoch, application, nodes[0..serving.members.len]) };
+        return .{ .serving = serving, .config = try statement_activation.QuePaxaConfig.init(epoch, binding.application, nodes[0..serving.members.len]) };
     }
 
     fn statementVoterMatchesTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, incarnation: [32]u8, placement: raft_reconciler.PlacementIntent, current: metadata_table_manager.StoreRecord, binding: VoterBinding) !bool {
@@ -67699,11 +67710,16 @@ pub const ApplyStore = struct {
             scope.target_namespace.table_id != genesis.table_id) return null;
         if (live) |current| {
             const range = current.range;
+            // A mounted split narrows the parent's upper bound in place.
+            // Its application remains bound to the original owner scope.
+            const split_parent = current.table.statement_timeline != null and range.split_attempt_epoch != 0 and
+                range.end_key != null and keyStrictlyInsideRange(range.end_key.?, original.start_key, original.end_key);
             if (current.table.table_id != genesis.table_id or current.table.sql_persistence != null or
+                !current.table.requires_statement_timeline or !restored.target.table.requires_statement_timeline or
                 !std.mem.eql(u8, current.table.name, restored.target.table.name) or
                 range.table_id != genesis.table_id or range.group_id != genesis.group_id or range.range_id != original.range_id or
                 !std.mem.eql(u8, range.start_key, original.start_key) or
-                !std.mem.eql(u8, range.end_key orelse "", original.end_key orelse "") or
+                (!split_parent and !std.mem.eql(u8, range.end_key orelse "", original.end_key orelse "")) or
                 metadata_table_manager.rangeDocIdentityShardId(range) != scope.target_namespace.shard_id or
                 metadata_table_manager.rangeDocIdentityRangeId(range) != scope.target_namespace.range_id) return null;
         }
@@ -78625,6 +78641,109 @@ fn validateQuePaxaPlacementSnapshot(
             if (!next.matchesSuccessorPlacement(placement)) return error.InvalidMetadataSnapshot;
         } else if (!genesis.value.matchesPlacement(placement)) return error.InvalidMetadataSnapshot;
     }
+}
+
+test "metadata raft apply store statement frontier mounts only the published restore and its exact successor" {
+    // Use only committed rows, as a fresh reader of a catalog snapshot would.
+    const Reader = struct {
+        values: std.StringHashMapUnmanaged([]const u8) = .empty,
+        alloc: std.mem.Allocator,
+
+        fn put(self: *@This(), key: []const u8, value: []const u8) !void {
+            try self.values.put(self.alloc, try self.alloc.dupe(u8, key), value);
+        }
+
+        fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
+            return self.values.get(key) orelse error.NotFound;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var reader: Reader = .{ .alloc = a };
+    const group = group_ids.main_metadata_group_id;
+    const incarnation: [32]u8 = @splat('7');
+    const table: metadata.TableRecord = .{ .table_id = 8, .name = "docs", .schema_json = "{}", .requires_statement_timeline = true };
+    const range: metadata.RangeRecord = .{ .table_id = 8, .group_id = 701, .range_id = 701, .doc_identity_shard_id = 701, .doc_identity_range_id = 701, .start_key = "" };
+    const target: restore_staging.Target = .{
+        .source_table_id = 7,
+        .table = table,
+        .ranges = &.{range},
+        .source_artifacts = &.{.{
+            .target_group_id = 701,
+            .source_namespace = .{ .table_id = 7, .shard_id = 601, .range_id = 601 },
+            .format = .portable,
+            .snapshot_path = "snapshot/docs.afb2",
+            .artifact_size_bytes = 100,
+            .artifact_sha256 = @splat(2),
+        }},
+    };
+    const plan: restore_staging.Plan = .{ .id = @splat(1), .expected_incarnation = incarnation, .cohort_digest = @splat(3), .targets = &.{target} };
+    const digest = try plan.digest(a);
+    const identity = @import("../../replication/quepaxa_table_identity.zig");
+    const origin = try identity.RestoreOrigin.fromScope(try restore_staging.ownerScope(a, plan, digest, target, range));
+    const application = try origin.applicationId(group, incarnation, table.table_id, table.name);
+    const genesis: initial_placement.Genesis = .{
+        .table_id = 8,
+        .group_id = 701,
+        .restore_reservation = origin.reservation,
+        .members = &.{
+            .{ .node_id = 1, .store_id = 101, .root_incarnation = 201, .root_public_key = @splat(1) },
+            .{ .node_id = 2, .store_id = 102, .root_incarnation = 202, .root_public_key = @splat(2) },
+            .{ .node_id = 3, .store_id = 103, .root_incarnation = 203, .root_public_key = @splat(3) },
+        },
+    };
+    var key: [256]u8 = undefined;
+    try reader.put(try metadataIncarnationKeyForGroup(&key, group), &incarnation);
+    try reader.put(try placementGenesisKeyForGroup(&key, group, 701), try std.json.Stringify.valueAlloc(a, genesis, .{}));
+    try reader.put(try tableKeyForGroup(&key, group, 8), try encodeTableRecord(a, table));
+    try reader.put(try rangeKeyForGroup(&key, group, 701), try encodeRangeRecord(a, range));
+    try reader.put(try restore_staging.jobKey(&key, group, plan.id), try std.json.Stringify.valueAlloc(a, restore_staging.Job{ .plan = plan, .plan_digest = digest }, .{}));
+    try reader.put(try restore_staging.identityKey(&key, group, .table, 8), &plan.id);
+    try reader.put(try restore_staging.identityKey(&key, group, .group, 701), &plan.id);
+    try reader.put(try restore_staging.progressKey(&key, group, plan.id), try std.json.Stringify.valueAlloc(a, restore_staging.Progress{}, .{}));
+    try std.testing.expect(try ApplyStore.statementMountTxn(a, &reader, group, incarnation, 8, 701, null) == null);
+    try reader.put(try restore_staging.progressKey(&key, group, plan.id), try std.json.Stringify.valueAlloc(a, restore_staging.Progress{ .state = .published, .revision = 3, .completed_owners = 1 }, .{}));
+    try std.testing.expect(try ApplyStore.statementMountTxn(a, &reader, group, @splat('8'), 8, 701, null) == null);
+    const initial = (try ApplyStore.statementMountTxn(a, &reader, group, incarnation, 8, 701, null)).?;
+    try std.testing.expectEqual(try statement_activation.QuePaxaConfig.init(1, application, &.{ 1, 2, 3 }), initial.config);
+
+    // A split may narrow only the activated parent's upper bound. Neither
+    // that change nor a new voter set changes the physical restore origin.
+    var left = range;
+    left.split_attempt_epoch = 1;
+    left.end_key = "m";
+    try reader.put(try rangeKeyForGroup(&key, group, 701), try encodeRangeRecord(a, left));
+    try std.testing.expect(try ApplyStore.statementMountTxn(a, &reader, group, incarnation, 8, 701, null) == null);
+    var active = table;
+    active.statement_timeline = .{ .lineage = @splat(9), .activation_epoch = 1 };
+    try reader.put(try tableKeyForGroup(&key, group, 8), try encodeTableRecord(a, active));
+    var successor: successor_plan.Plan = .{
+        .metadata_group = group,
+        .metadata_incarnation = incarnation,
+        .table_id = 8,
+        .group = 701,
+        .application = application,
+        .predecessor_epoch = 1,
+        .predecessor = genesis.members,
+        .successor = &.{ genesis.members[0], genesis.members[1], .{ .node_id = 4, .store_id = 104, .root_incarnation = 204, .root_public_key = @splat(4) } },
+        .restore_origin = origin,
+    };
+    const cut: successor_plan.ReadyCut.Cut = .{ .index = 4, .hash = @splat(8) };
+    try reader.put(try quepaxaSuccessorPlanKey(&key, group, 701, 1), try std.json.Stringify.valueAlloc(a, successor, .{}));
+    try std.testing.expect(try ApplyStore.statementMountTxn(a, &reader, group, incarnation, 8, 701, null) == null);
+    try reader.put(try quepaxaSuccessorHeadKey(&key, group, 701), try std.json.Stringify.valueAlloc(a, try successor_plan.ReadyCut.init(successor, cut), .{}));
+    const next = (try ApplyStore.statementMountTxn(a, &reader, group, incarnation, 8, 701, null)).?;
+    try std.testing.expectEqual(try statement_activation.QuePaxaConfig.init(2, application, &.{ 1, 2, 4 }), next.config);
+    try std.testing.expect(reader.values.remove(try restore_staging.identityKey(&key, group, .group, 701)));
+    try std.testing.expect(try ApplyStore.statementMountTxn(a, &reader, group, incarnation, 8, 701, null) == null);
+    try reader.put(try restore_staging.identityKey(&key, group, .group, 701), &plan.id);
+    // Even a self-consistent ready cut with the right numeric application
+    // cannot substitute a different original snapshot.
+    successor.restore_origin.?.scope_digest[0] ^= 1;
+    try reader.put(try quepaxaSuccessorPlanKey(&key, group, 701, 1), try std.json.Stringify.valueAlloc(a, successor, .{}));
+    try reader.put(try quepaxaSuccessorHeadKey(&key, group, 701), try std.json.Stringify.valueAlloc(a, try successor_plan.ReadyCut.init(successor, cut), .{}));
+    try std.testing.expect(try ApplyStore.statementMountTxn(a, &reader, group, incarnation, 8, 701, null) == null);
 }
 
 test "metadata raft apply store statement frontier requires the split publication on first public daughter snapshot" {

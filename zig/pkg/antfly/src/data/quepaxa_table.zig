@@ -192,6 +192,16 @@ pub const RestoreBinding = struct {
         return candidate;
     }
 
+    // A published restore keeps its application and physical namespace
+    // through later route changes. Never substitute a routed table root.
+    fn requireNamespace(self: RestoreBinding, group: u64, table: u64, shard: u64, range: u64) !void {
+        if (group != self.target.shard_id or !self.target.eql(.{
+            .table_id = table,
+            .shard_id = shard,
+            .range_id = range,
+        })) return error.IdentityNamespaceMismatch;
+    }
+
     pub fn origin(self: RestoreBinding) Origin {
         return .{ .reservation = self.reservation, .scope_digest = self.scope_digest, .target = self.target };
     }
@@ -2014,8 +2024,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const fence = read.fence;
             try read.cancellation.check();
             try fence.admission_cancellation.check();
-            if (self.binding.native_first or self.binding.restore_binding != null or
-                self.binding.fk_reservation != null or self.apply.kernel_owner_source != read.owner or
+            // Statement discovery has an authoritative catalog fence.
+            // Private restore commands have no route through this API.
+            if (self.binding.restore_binding) |restore_owner| {
+                const ns = fence.route.identity_namespace;
+                try restore_owner.requireNamespace(fence.route.group_id, fence.table_id, ns.shard_id, ns.range_id);
+            }
+            if (self.binding.native_first or self.binding.fk_reservation != null or self.apply.kernel_owner_source != read.owner or
                 fence.route.execution != .replicated or fence.route.group_id != self.peer.log.config.group or
                 fence.table_id != self.binding.table_id or fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
@@ -2103,8 +2118,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 checkpoint.configuration != cfg.epoch or checkpoint.member.node != cfg.node or
                 cfg.group != group or cfg.application != try binding.applicationId() or !cfg.ordered_membership or
                 !std.meta.eql(cfg.incarnation orelse return error.InvalidTimelineOwner, binding.metadata_incarnation) or
-                binding.native_first or binding.restore_binding != null or binding.fk_reservation != null)
+                binding.native_first or binding.fk_reservation != null)
                 return error.InvalidTimelineOwner;
+            // applicationId above includes the original reservation and
+            // scope digest. Only a public parent can carry that origin.
+            if (binding.restore_binding) |restore_owner| {
+                if (binding.split_binding != null or !self.publicServing()) return error.InvalidTimelineOwner;
+                try restore_owner.origin().validateFor(binding.table_id, group);
+            }
             const config = try Activation.QuePaxaConfig.init(cfg.epoch, cfg.application, &cfg.members);
             if (!std.meta.eql(checkpoint.statement_config orelse return error.InvalidTimelineOwner, config) or applied.cut.index == 0)
                 return error.InvalidTimelineOwner;
@@ -5832,11 +5853,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // A published restore keeps its physical namespace through
             // later routing changes, including splits and merges.
             if (self.binding.restore_binding) |binding| {
-                if (!binding.target.eql(.{
-                    .table_id = fence.table_id,
-                    .shard_id = fence.route.identity_namespace.shard_id,
-                    .range_id = fence.route.identity_namespace.range_id,
-                })) return error.IdentityNamespaceMismatch;
+                const ns = fence.route.identity_namespace;
+                try binding.requireNamespace(fence.route.group_id, fence.table_id, ns.shard_id, ns.range_id);
             }
             const online_merge = if (control) |private| private.* == .merge else false;
             const materialized_refresh = if (control) |private|
@@ -6559,6 +6577,11 @@ test "QuePaxa restore binding admits only its paired frozen population" {
     const pair = try @import("../storage/frozen_transfer_fixture.zig").paired(.{ .table_id = 42, .shard_id = 13, .range_id = 1 });
     const live = try RestoreBinding.fromScope(pair.live.scope);
     const historical = try RestoreBinding.fromScope(pair.historical.scope);
+    try live.requireNamespace(13, 42, 13, 1);
+    try std.testing.expectError(error.IdentityNamespaceMismatch, live.requireNamespace(14, 42, 13, 1));
+    try std.testing.expectError(error.IdentityNamespaceMismatch, live.requireNamespace(13, 43, 13, 1));
+    try std.testing.expectError(error.IdentityNamespaceMismatch, live.requireNamespace(13, 42, 14, 1));
+    try std.testing.expectError(error.IdentityNamespaceMismatch, live.requireNamespace(13, 42, 13, 2));
     try std.testing.expectEqualDeep(live, try live.forOwner(pair.live.scope));
     try std.testing.expectEqualDeep(historical, try live.forOwner(pair.historical.scope));
     try std.testing.expectError(error.RestoreStagingScopeChanged, historical.forOwner(pair.live.scope));

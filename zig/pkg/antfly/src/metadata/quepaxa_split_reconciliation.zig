@@ -29,8 +29,14 @@ const jobs = @import("job_state.zig");
 const PlacementIntent = @import("../raft/reconciler.zig").PlacementIntent;
 
 const Assignment = struct {
+    const Restore = struct {
+        table: []const u8,
+        origin: @import("../replication/quepaxa_table_identity.zig").RestoreOrigin,
+    };
+
     genesis: placement.Genesis,
     source_epoch: ?u64 = null,
+    restore: ?Restore = null,
 
     fn readiness(self: Assignment, cut: ReadCut) cutover.Readiness {
         return .{
@@ -364,12 +370,21 @@ pub fn admittedAssignment(a: std.mem.Allocator, store: anytype, group: u64, shar
             raw = try store.quepaxaReplicaAdmissionJson(a, group, request);
         }
         if (try std.json.parseFromSliceLeaky(?placement.Admission, a, raw, .{})) |admission| {
-            if (request.restore and !(admission.restore_owner orelse continue).published) continue;
+            var current: Assignment = .{ .genesis = admission.genesis };
+            if (request.restore) {
+                const owner = admission.restore_owner orelse continue;
+                if (!owner.published) continue;
+                const origin = try @import("../replication/quepaxa_table_identity.zig").RestoreOrigin.fromScope(owner.scope);
+                if (!std.meta.eql(origin.reservation, admission.genesis.restore_reservation orelse continue)) continue;
+                if (admission.successor) |next| if (!std.meta.eql(origin, next.plan.restore_origin orelse continue)) continue;
+                current.restore = .{ .table = owner.table_name, .origin = origin };
+            }
             if (admission.successor) |successor| {
                 if (reservation != null or !admission.genesis.matchesSuccessorPlacement(intent)) continue;
-                return .{ .genesis = admission.genesis, .source_epoch = successor.ready.predecessor_epoch + 1 };
+                current.source_epoch = successor.ready.predecessor_epoch + 1;
+                return current;
             }
-            if (admission.genesis.matchesPlacement(intent)) return .{ .genesis = admission.genesis };
+            if (admission.genesis.matchesPlacement(intent)) return current;
         }
     }
     return null;
@@ -454,10 +469,15 @@ fn statementVoters(a: std.mem.Allocator, store: anytype, table: []const u8, moun
     const epoch = current.source_epoch orelse 1;
     if (genesis.group_id != shard or genesis.table_id != scope.table_id or
         !placement.supportsHostedVoterCount(genesis.members.len) or
-        genesis.fk_reservation != null or genesis.restore_reservation != null or
+        genesis.fk_reservation != null or
         epoch != scope.epochFor(role) or (hidden != null and !std.meta.eql(hidden, genesis.split_reservation))) return null;
     try genesis.validate();
-    const application = if (genesis.split_reservation) |proof|
+    const application = if (genesis.restore_reservation != null) blk: {
+        const restored = current.restore orelse return null;
+        if (hidden != null or !std.mem.eql(u8, restored.table, table)) return null;
+        try restored.origin.validateFor(scope.table_id, shard);
+        break :blk try restored.origin.applicationId(group, scope.metadata_incarnation, scope.table_id, table);
+    } else if (genesis.split_reservation) |proof|
         try identity.splitDestination(group, scope.metadata_incarnation, scope.table_id, table, proof, shard)
     else
         try identity.routed(group, scope.metadata_incarnation, scope.table_id, table);
@@ -575,6 +595,7 @@ test "metadata raft apply store statement frontier collects both enrolled QuePax
         pq: [3]signing.PqIdentity = undefined,
         shifted: bool = false,
         withdrawn: bool = false,
+        restored: ?placement.RestoreOwner = null,
         timeout_first: bool = false,
         bounded_timeouts: usize = 0,
         calls: usize = 0,
@@ -595,6 +616,14 @@ test "metadata raft apply store statement frontier collects both enrolled QuePax
 
         pub fn quepaxaReplicaAdmissionJson(self: *@This(), alloc: std.mem.Allocator, group: u64, req: placement.AdmissionRequest) ![]u8 {
             const intents = try self.listShardPlacementIntents(alloc, group, req.group_id);
+            if (req.group_id == 17) if (self.restored) |owner| {
+                if (!req.restore) return alloc.dupe(u8, "null");
+                return std.json.Stringify.valueAlloc(alloc, placement.Admission{
+                    .genesis = .{ .table_id = 9, .group_id = 17, .members = &self.members, .restore_reservation = .{ .plan_id = owner.scope.plan_id, .plan_digest = owner.scope.plan_digest } },
+                    .intent = intents[@intCast(req.node_id - 1)],
+                    .restore_owner = owner,
+                }, .{});
+            };
             const proof = if (req.group_id == 17) origin else req.split orelse return error.InvalidInitialPlacement;
             return std.json.Stringify.valueAlloc(alloc, placement.Admission{
                 .genesis = .{ .table_id = 9, .group_id = req.group_id, .members = &self.members, .split_reservation = proof },
@@ -643,13 +672,14 @@ test "metadata raft apply store statement frontier collects both enrolled QuePax
         fixture.pq[i] = .{ .root_incarnation = node, .seed = seed, .key_id = signing.pqKeyId(&public) };
     }
     const reservation: placement.SplitReservation = .{ .source_group_id = 17, .transition_id = 5, .attempt_epoch = 1 };
+    const incarnation: [32]u8 = @splat('7');
     const mounted: cutover.Mounted = .{
-        .scope = .{ .metadata_group = 1, .metadata_incarnation = @splat(7), .table_id = 9, .reservation = reservation, .destination_group = 18, .sequence = 43 },
+        .scope = .{ .metadata_group = 1, .metadata_incarnation = incarnation, .table_id = 9, .reservation = reservation, .destination_group = 18, .sequence = 43 },
         .decision = @splat(8),
         .source = .{ .index = 11, .digest = @splat(14) },
         .destination = .{ .index = 4, .digest = @splat(15) },
-        .source_config = try Config.init(1, try identity.splitDestination(1, @splat(7), 9, "rows", Fixture.origin, 17), &Fixture.nodes),
-        .destination_config = try Config.init(1, try identity.splitDestination(1, @splat(7), 9, "rows", reservation, 18), &Fixture.nodes),
+        .source_config = try Config.init(1, try identity.splitDestination(1, incarnation, 9, "rows", Fixture.origin, 17), &Fixture.nodes),
+        .destination_config = try Config.init(1, try identity.splitDestination(1, incarnation, 9, "rows", reservation, 18), &Fixture.nodes),
     };
     const context: operation.RequestContext = .{ .deadline_ns = std.math.maxInt(u64) };
     try std.testing.expectError(error.InvalidTableTransitionFence, collectStatementCutover(a, &fixture, &fixture, mounted, .{}));
@@ -694,6 +724,36 @@ test "metadata raft apply store statement frontier collects both enrolled QuePax
             try receipt.verify(mounted.scope, role, quorum.cut, member);
         }
     }
+
+    // A staged restore cannot sign as a source before publication. Once
+    // public it must still reproduce the application in the installed cut.
+    fixture.timeout_first = false;
+    fixture.calls = 0;
+    fixture.restored = .{
+        .table_name = "rows",
+        .published = false,
+        .scope = .{
+            .plan_id = @splat(1),
+            .plan_digest = @splat(2),
+            .source_artifact_digest = @splat(3),
+            .source_descriptor_digest = @splat(4),
+            .source_namespace = .{ .table_id = 8, .shard_id = 15, .range_id = 15 },
+            .target_namespace = .{ .table_id = 9, .shard_id = 17, .range_id = 17 },
+            .target_schema_digest = @splat(5),
+        },
+    };
+    const restored = try identity.RestoreOrigin.fromScope(fixture.restored.?.scope);
+    var restored_mount = mounted;
+    restored_mount.source_config = try Config.init(1, try restored.applicationId(1, incarnation, 9, "rows"), &Fixture.nodes);
+    try std.testing.expect(try collectStatementCutover(a, &fixture, &fixture, restored_mount, context) == null);
+    fixture.restored.?.published = true;
+    try std.testing.expect(try collectStatementCutover(a, &fixture, &fixture, mounted, context) == null);
+    try std.testing.expectEqual(0, fixture.calls);
+    const restored_bytes = (try collectStatementCutover(a, &fixture, &fixture, restored_mount, context)).?;
+    defer a.free(restored_bytes);
+    const restored_command = try cutover.Command.decode(a, restored_bytes);
+    defer restored_command.deinit();
+    try restored_mount.validate(restored_command.value);
 }
 
 test "metadata raft apply store statement frontier budgets cutover probes within one deadline" {
