@@ -619,6 +619,36 @@ def assert_sha_crypt_interoperability(antfly, reference, psycopg, password):
 
 
 def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, key):
+    # The return type and arity are portable. The value is local to the
+    # SQL provider, which may differ from the reference server's OpenSSL.
+    for conn in (reference, antfly):
+        for binary in (False, True):
+            cursor = conn.execute("SELECT fips_mode()", prepare=True, binary=binary)
+            assert cursor.description[0].type_code == 16
+            (enabled,) = cursor.fetchone()
+            assert isinstance(enabled, bool)
+            if conn is antfly:
+                assert enabled is False
+        with pytest.raises(psycopg.Error) as failure:
+            conn.execute("SELECT fips_mode(true)")
+        assert failure.value.sqlstate == "42883"
+
+    for bits in (224, 256, 384, 512):
+        statement = (
+            f"SELECT sha{bits}(%s::bytea), pg_catalog.sha{bits}(%s::bytea), "
+            f"digest(%s::bytea, 'sha{bits}')"
+        )
+        for payload in (b"", bytes(range(256)) * 33, None):
+            params = (payload,) * 3
+            expected = reference.execute(statement, params).fetchone()
+            assert expected[0] == expected[1] == expected[2]
+            if payload is not None:
+                assert len(expected[0]) == bits // 8
+            for binary in (False, True):
+                cursor = antfly.execute(statement, params, prepare=True, binary=binary)
+                assert [column.type_code for column in cursor.description] == [17] * 3
+                assert cursor.fetchone() == expected
+
     for data, hmac_key, kind in (
         (text, key * 8, "text"),
         (bytes(range(256)) * 32, bytes(range(255)), "bytea"),
@@ -686,9 +716,13 @@ def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, ke
             )
             params = (data, algorithm, data, hmac_key, algorithm)
             expected = reference.execute(statement, params).fetchone()
-            assert (
-                antfly.execute(statement, params, prepare=True).fetchone() == expected
-            )
+            case = f"digest/hmac {kind} size={len(data)} algorithm={algorithm}"
+            try:
+                received = antfly.execute(statement, params, prepare=True).fetchone()
+            except psycopg.Error as error:
+                error.add_note(case)
+                raise
+            assert received == expected, case
 
     for query in (
         "SELECT digest('abc', 'sha256'), hmac('abc', 'key', 'sha256')",
@@ -711,6 +745,8 @@ def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, ke
         assert len(first) == len(second) == 32
         assert first != second
         for query, state in (
+            ("SELECT sha256('abc'::text)", "42883"),
+            ("SELECT pg_catalog.sha512('a','b')", "42883"),
             ("SELECT digest('value', 'unsupported')", "22023"),
             ("SELECT digest('abc', 'SSL3-SHA-1')", "22023"),
             ("SELECT digest('abc', 'RSA-SHA512-224')", "22023"),

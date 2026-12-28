@@ -884,11 +884,16 @@ pub const Function = enum {
     term_coverage,
     encode,
     decode,
+    fips_mode,
+    sha224,
+    sha256,
+    sha384,
+    sha512,
 
     pub fn volatility(self: Function) Volatility {
         if (@import("advisory_effects.zig").function(@tagName(self)) != null) return .@"volatile";
         return switch (self) {
-            .@"$routine", .ai_decide, .ai_choice, .ai_score, .ai_probability, .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .pgp_pub_encrypt, .pgp_pub_encrypt_bytea, .gen_random_bytes, .gen_salt, .gen_random_uuid, .uuidv7, .nextval, .currval, .lastval, .setval, .pg_current_xact_id => .@"volatile",
+            .@"$routine", .ai_decide, .ai_choice, .ai_score, .ai_probability, .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .pgp_pub_encrypt, .pgp_pub_encrypt_bytea, .gen_random_bytes, .gen_salt, .fips_mode, .gen_random_uuid, .uuidv7, .nextval, .currval, .lastval, .setval, .pg_current_xact_id => .@"volatile",
             .now, .transaction_timestamp, .@"$current_timestamp", .@"$current_date", .@"$current_user", .auth_attribute, .current_setting, .date_part, .extract, .date_trunc, .to_jsonb, .jsonb_build_object, .concat, .concat_ws, .current_schemas, .col_description, .pg_get_serial_sequence, .has_schema_privilege, .pg_current_wal_lsn => .stable,
             else => .immutable,
         };
@@ -901,6 +906,19 @@ const PgpSignature = struct {
     input: ast.ColumnType,
     result: ast.ColumnType,
 };
+
+// The core PostgreSQL SHA-2 functions have a single bytea overload.
+// Use the same bounded implementation as pgcrypto.digest without
+// exposing digest's text overload to these names.
+fn byteaDigest(function: Function) ?@import("pgcrypto_hash.zig").Algorithm {
+    return switch (function) {
+        .sha224 => .sha224,
+        .sha256 => .sha256,
+        .sha384 => .sha384,
+        .sha512 => .sha512,
+        else => null,
+    };
+}
 
 fn rawCipher(function: Function) bool {
     return switch (function) {
@@ -3766,7 +3784,7 @@ fn functionId(name: []const u8) !Function {
     if (std.mem.eql(u8, name, "antfly\x00json_patch")) return .@"$document_patch";
     if (std.mem.startsWith(u8, name, "pg_catalog\x00")) {
         const builtin = try functionId(name[11..]);
-        if (pgpSignature(builtin) != null or rawCipher(builtin) or builtin == .crypt or builtin == .gen_salt or builtin == .digest or builtin == .hmac or builtin == .gen_random_bytes or std.mem.startsWith(u8, @tagName(builtin), "$") or std.mem.startsWith(u8, @tagName(builtin), "ai_")) return error.UnsupportedSqlShape;
+        if (pgpSignature(builtin) != null or rawCipher(builtin) or builtin == .crypt or builtin == .gen_salt or builtin == .digest or builtin == .hmac or builtin == .gen_random_bytes or builtin == .fips_mode or std.mem.startsWith(u8, @tagName(builtin), "$") or std.mem.startsWith(u8, @tagName(builtin), "ai_")) return error.UnsupportedSqlShape;
         return builtin;
     }
     if (std.mem.eql(u8, name, "$regex_operator")) return .regexp_like;
@@ -4234,7 +4252,8 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         .digest, .crypt => 2,
         .hmac, .encrypt, .decrypt => 3,
         .encrypt_iv, .decrypt_iv => 4,
-        .gen_random_bytes => 1,
+        .gen_random_bytes, .sha224, .sha256, .sha384, .sha512 => 1,
+        .fips_mode => 0,
         else => null,
     };
     if (crypto_arity) |arity| {
@@ -4242,7 +4261,8 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         return;
     }
     const valid = switch (function) {
-        .digest, .hmac, .gen_random_bytes, .encrypt, .decrypt, .encrypt_iv, .decrypt_iv, .crypt, .gen_salt => unreachable,
+        .sha224, .sha256, .sha384, .sha512 => unreachable,
+        .digest, .hmac, .gen_random_bytes, .fips_mode, .encrypt, .decrypt, .encrypt_iv, .decrypt_iv, .crypt, .gen_salt => unreachable,
         .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea, .pgp_pub_encrypt, .pgp_pub_encrypt_bytea => unreachable,
         .cosine_similarity, .term_coverage => count == 2,
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_advisory_unlock_all, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared => unreachable,
@@ -4732,10 +4752,11 @@ const Binder = struct {
                     }
                 }
                 const pgp = pgpSignature(function);
-                const binary_input = function == .convert_from or function == .encode or function == .armor or function == .pgp_key_id;
+                const fixed_digest = byteaDigest(function) != null;
+                const binary_input = fixed_digest or function == .convert_from or function == .encode or function == .armor or function == .pgp_key_id;
                 if (pgp != null or binary_input or function == .decode or function == .convert_to or function == .dearmor) {
                     const first: ast.ColumnType = if (pgp) |sig| sig.input else if (binary_input) .bytea else .string;
-                    const result: ast.ColumnType = if (pgp) |sig| sig.result else if (binary_input) .string else .bytea;
+                    const result: ast.ColumnType = if (pgp) |sig| sig.result else if (binary_input and !fixed_digest) .string else .bytea;
                     var nullable = false;
                     for (call.args, 0..) |arg, i| {
                         const input = try self.infer(arg, depth + 1);
@@ -4748,6 +4769,7 @@ const Binder = struct {
                     }
                     break :blk .{ .kind = result, .nullable = nullable };
                 }
+                if (function == .fips_mode) break :blk .{ .kind = .boolean, .element_type = .boolean, .nullable = false };
                 if (function == .gen_random_uuid) break :blk .{ .kind = .uuid, .element_type = .uuid, .nullable = false };
                 if (function == .uuidv7) {
                     if (call.args.len == 1) {
@@ -5594,6 +5616,7 @@ const Binder = struct {
             const nested_constructor = function == .@"$array" and self.arrayChildren(call.args);
             for (call.args, args, 0..) |arg, *out, i| {
                 const desired: ?ast.ColumnType = switch (function) {
+                    .sha224, .sha256, .sha384, .sha512 => .bytea,
                     .pgp_pub_encrypt => if (i == 1) .bytea else .string,
                     .pgp_pub_encrypt_bytea => if (i < 2) .bytea else .string,
                     .pgp_key_id, .encode, .convert_from, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea, .pgp_sym_encrypt_bytea => if (i == 0) .bytea else .string,
@@ -6987,7 +7010,8 @@ const Evaluator = struct {
                     owned.* = .{ .bytes = bytes[0..n] };
                     break :blk Datum.typedBytes(owned);
                 }
-                if (call.function == .digest or call.function == .hmac or call.function == .gen_random_bytes) {
+                const fixed_digest = byteaDigest(call.function);
+                if (fixed_digest != null or call.function == .digest or call.function == .hmac or call.function == .gen_random_bytes) {
                     const codec = @import("pgcrypto_hash.zig");
                     var inputs: [3]Datum = undefined;
                     var any_null = false;
@@ -6997,7 +7021,7 @@ const Evaluator = struct {
                     }
                     if (any_null) break :blk .{};
                     const random = call.function == .gen_random_bytes;
-                    const algorithm: ?codec.Algorithm = if (random) null else selected: {
+                    const algorithm: ?codec.Algorithm = if (random) null else fixed_digest orelse selected: {
                         const name = inputs[call.args.len - 1].value;
                         if (name != .string) return error.SqlTypeMismatch;
                         break :selected try codec.Algorithm.parse(name.string);
@@ -7015,7 +7039,7 @@ const Evaluator = struct {
                         self.alloc.free(bytes);
                     }
                     if (algorithm) |selected| {
-                        const data = try cryptoBytes(inputs[0]);
+                        const data = if (fixed_digest != null) inputs[0].bytes() orelse return error.SqlTypeMismatch else try cryptoBytes(inputs[0]);
                         const key = if (call.function == .hmac) try cryptoBytes(inputs[1]) else null;
                         try selected.compute(bytes, data, key, self.workOwner());
                     } else {
@@ -7129,6 +7153,10 @@ const Evaluator = struct {
                     owned.* = .{ .bytes = output };
                     break :blk Datum.typedBytes(owned);
                 }
+                // pgcrypto 1.4 reports the SQL provider's mode. Antfly uses
+                // native Zig primitives without a FIPS provider. A host TLS
+                // setting cannot enable FIPS mode for these value functions.
+                if (call.function == .fips_mode) break :blk Datum.json(.{ .bool = false });
                 if (call.function == .gen_random_uuid) {
                     const io = self.limits.execution_io orelse return error.SqlEntropyUnavailable;
                     const bytes = try @import("uuid_functions.zig").generate4(io);
@@ -12292,6 +12320,57 @@ test "SQL document view deferred read failures obey CASE COALESCE and actual loa
     }
     // Allocation/cancellation/IO/authorization can never become row data.
     for ([_]anyerror{ error.OutOfMemory, error.QueryCanceled, error.Forbidden, error.StorageBusy }) |cause| try std.testing.expect(ReadFailure.fromError(cause) == null);
+}
+
+test "pgcrypto digest and core SHA-2 share bounded bytea results" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    for ([_]struct { sql: []const u8, expected: []const u8 }{
+        .{ .sql = "sha224('\\x0001ff807f'::bytea)", .expected = "a08e70ce6ddb3402a79921f938fb20a6660c39e2e0cd92a9c6d22f4e" },
+        .{ .sql = "pg_catalog.sha256('\\x0001ff807f')", .expected = "a7bdecc019b926fd25ab897060a618043e23421448d44e161dbf676fff82e8dc" },
+        .{ .sql = "sha384('\\x0001ff807f')", .expected = "7ab266fcdd79d43769931276c593bc6be94265017b6d640d6d74ed9b722e1789e9640ff1eeee23d0506947538a3bafba" },
+        .{ .sql = "pg_catalog.sha512('\\x0001ff807f'::bytea)", .expected = "9ab88408e822a945451f3671c0ba3080527f1dd968941cd4e90cf17047edb1658e87b7ea416c2ae10ab1a46fbbf6bedbcdcb76bb0036f8d44208df33d72ede0c" },
+    }) |case| {
+        var compiled = try @import("compiler.zig").compileScalar(a, case.sql, .{});
+        defer compiled.deinit();
+        var program = try bind(a, compiled.expression, &.{}, &.{}, .{});
+        defer program.deinit();
+        try std.testing.expectEqual(ast.ColumnType.bytea, program.output_type.kind.?);
+        var expected: [64]u8 = undefined;
+        const bytes = try std.fmt.hexToBytes(expected[0 .. case.expected.len / 2], case.expected);
+        const result = try program.evaluate(allocator, &.{}, &.{}, .{});
+        try std.testing.expectEqualSlices(u8, bytes, result.bytes().?);
+        try std.testing.expectError(error.SqlProgramLimitExceeded, program.evaluate(allocator, &.{}, &.{}, .{ .output_bytes = 0 }));
+    }
+    var nullable = try @import("compiler.zig").compileScalar(a, "sha256(NULL)", .{});
+    defer nullable.deinit();
+    var strict = try bind(a, nullable.expression, &.{}, &.{}, .{});
+    defer strict.deinit();
+    try std.testing.expect((try strict.evaluate(allocator, &.{}, &.{}, .{})).sql_null);
+    for ([_][]const u8{ "sha224()", "sha256('abc'::text)", "sha384(42)", "sha512('abc','sha512')" }) |query| {
+        var invalid = try @import("compiler.zig").compileScalar(a, query, .{});
+        defer invalid.deinit();
+        try std.testing.expectError(error.SqlUndefinedFunction, bind(a, invalid.expression, &.{}, &.{}, .{}));
+    }
+}
+
+test "pgcrypto fips_mode reports the native SQL provider as a volatile boolean" {
+    const a = std.testing.allocator;
+    var compiled = try @import("compiler.zig").compileScalar(a, "fips_mode()", .{});
+    defer compiled.deinit();
+    var program = try bind(a, compiled.expression, &.{}, &.{}, .{});
+    defer program.deinit();
+    try std.testing.expectEqual(ast.ColumnType.boolean, program.output_type.kind.?);
+    try std.testing.expectEqual(arrays.ElementType.boolean, program.output_type.element_type.?);
+    try std.testing.expect(!program.output_type.nullable);
+    try std.testing.expectEqual(Volatility.@"volatile", Function.fips_mode.volatility());
+    try std.testing.expect(program.constant_pool == null);
+    const result = try program.evaluate(a, &.{}, &.{}, .{});
+    try std.testing.expect(!result.sql_null and !result.value.bool);
+    try std.testing.expectError(error.SqlUndefinedFunction, validateFunctionArity(.fips_mode, 1));
+    try std.testing.expectError(error.UnsupportedSqlShape, functionId("pg_catalog\x00fips_mode"));
 }
 
 test "pgcrypto bcrypt SQL observes strict NULLs, volatility and entropy" {
