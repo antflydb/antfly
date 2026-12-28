@@ -197,6 +197,12 @@ const Sink = struct {
         if (self.checkpoint) |cp| return cp.appliedIndex(id);
         return self.machine.appliedIndex(id);
     }
+
+    pub fn isApplyRetryable(self: *Sink, err: anyerror) bool {
+        const cp = self.checkpoint orelse return false;
+        return cp.isApplyRetryable(err);
+    }
+
     pub fn supportsCommandResults(self: *Sink) bool {
         return if (self.checkpoint) |cp| cp.supportsCommandResults() else false;
     }

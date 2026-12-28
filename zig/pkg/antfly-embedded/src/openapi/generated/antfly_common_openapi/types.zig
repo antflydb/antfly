@@ -2510,6 +2510,8 @@ pub const PgwireConfig = struct {
     max_retained_bytes: ?i64 = null,
     /// Maximum time in milliseconds to wait for a transaction slot, also bounded by the statement timeout.
     transaction_wait_timeout_ms: ?i64 = null,
+    /// Maximum idle time in milliseconds between pgwire messages. Transactions also have a separate idle limit.
+    idle_timeout_ms: ?i64 = null,
     /// Maximum time in milliseconds between messages while a transaction holds a slot, including failed transactions and implicit extended-query cycles. The ordinary connection idle timeout also applies.
     idle_transaction_timeout_ms: ?i64 = null,
     /// Acknowledges that a TLS proxy or authenticated private transport protects a non-loopback listener. Does not enable native TLS.
@@ -2530,6 +2532,7 @@ pub const PgwireConfig = struct {
         .{ "max_session_bytes", "max_session_bytes", true },
         .{ "max_retained_bytes", "max_retained_bytes", true },
         .{ "transaction_wait_timeout_ms", "transaction_wait_timeout_ms", true },
+        .{ "idle_timeout_ms", "idle_timeout_ms", true },
         .{ "idle_transaction_timeout_ms", "idle_transaction_timeout_ms", true },
         .{ "externally_protected_transport", "externally_protected_transport", true },
         .{ "replication_publication", "replication_publication", true },
@@ -2580,6 +2583,10 @@ pub const PgwireConfig = struct {
         }
         if (self.transaction_wait_timeout_ms) |value| {
             try jw.objectField("transaction_wait_timeout_ms");
+            try jw.write(value);
+        }
+        if (self.idle_timeout_ms) |value| {
+            try jw.objectField("idle_timeout_ms");
             try jw.write(value);
         }
         if (self.idle_transaction_timeout_ms) |value| {

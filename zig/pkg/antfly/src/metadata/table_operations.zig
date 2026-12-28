@@ -61,7 +61,7 @@ pub const Source = struct {
 
     pub const VTable = struct {
         create_table: *const fn (*anyopaque, std.mem.Allocator, []const u8, tables_api.CreateTableRequest) anyerror!void,
-        create_table_with_context: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, []const u8, tables_api.CreateTableRequest) anyerror!void = null,
+        create_table_with_context: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, []const u8, tables_api.CreateTableRequest) anyerror!?@import("topology_protocol.zig").CreateReceipt = null,
         replace_definition: *const fn (*anyopaque, table_manager.TableRecord, table_manager.TableRecord) anyerror!void,
         replace_definition_stamped: ?*const fn (*anyopaque, table_manager.TableRecord, table_manager.TableRecord) anyerror!metadata_api.CatalogMutationStamp = null,
         replace_definition_with_context: ?*const fn (*anyopaque, operation.RequestContext, table_manager.TableRecord, table_manager.TableRecord) anyerror!?metadata_api.CatalogMutationStamp = null,
@@ -89,10 +89,15 @@ pub const Operations = struct {
     source: Source,
 
     pub fn create(self: Operations, alloc: std.mem.Allocator, ctx: operation.RequestContext, table_name: []const u8, request: tables_api.CreateTableRequest) !void {
+        _ = try self.createWithReceipt(alloc, ctx, table_name, request);
+    }
+
+    pub fn createWithReceipt(self: Operations, alloc: std.mem.Allocator, ctx: operation.RequestContext, table_name: []const u8, request: tables_api.CreateTableRequest) !?@import("topology_protocol.zig").CreateReceipt {
         try validateNameAndContext(ctx, table_name);
         if (self.source.vtable.create_table_with_context) |create_fn|
             return try create_fn(self.source.ptr, alloc, ctx, table_name, request);
         try self.source.vtable.create_table(self.source.ptr, alloc, table_name, request);
+        return null;
     }
 
     pub fn replaceDefinition(self: Operations, ctx: operation.RequestContext, table_name: []const u8, expected: table_manager.TableRecord, replacement: table_manager.TableRecord) !void {
@@ -280,9 +285,10 @@ test "metadata table operations preserve deadlines through contextual sources" {
         fn unsupportedCreate(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: tables_api.CreateTableRequest) !void {
             return error.TestUnexpectedResult;
         }
-        fn createWithContext(ptr: *anyopaque, _: std.mem.Allocator, ctx: operation.RequestContext, _: []const u8, _: tables_api.CreateTableRequest) !void {
+        fn createWithContext(ptr: *anyopaque, _: std.mem.Allocator, ctx: operation.RequestContext, _: []const u8, _: tables_api.CreateTableRequest) !?@import("topology_protocol.zig").CreateReceipt {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.observed_deadline_ns = ctx.deadline_ns;
+            return .{ .table_id = 41, .fence = .{ .transition = 3 } };
         }
         fn unsupportedReplace(_: *anyopaque, _: table_manager.TableRecord, _: table_manager.TableRecord) !void {
             return error.UnsupportedOperation;
@@ -336,6 +342,8 @@ test "metadata table operations preserve deadlines through contextual sources" {
         .request_merge = Fake.unsupportedMerge,
         .reseed_exact_cutover = Fake.unsupportedReseed,
     } } };
-    try ops.create(std.testing.allocator, .{ .deadline_ns = std.math.maxInt(u64) }, "docs", .{});
+    const created = try ops.createWithReceipt(std.testing.allocator, .{ .deadline_ns = std.math.maxInt(u64) }, "docs", .{});
+    try std.testing.expectEqual(@as(u64, 41), created.?.table_id);
+    try std.testing.expectEqual(@as(u64, 3), created.?.fence.transition);
     try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), source.observed_deadline_ns);
 }

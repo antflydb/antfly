@@ -12348,6 +12348,25 @@ pub const DB = struct {
 
     pub const SchemaOwnerCatalogPolicy = enum { unprotected, readable, deferred };
 
+    /// A seal waits for the local projection to finish. Reinstalling a catalog
+    /// would change the frozen cut, but the replica can drain intents already
+    /// admitted against its durable catalog. The topology slot is exclusive
+    /// with schema, index, child-generation and range transitions.
+    pub fn backupAllowsReplicaRepair(self: *DB) !bool {
+        if (!self.core.tryLockApplyShared()) return false;
+        defer self.core.unlockApplyShared();
+        var read = try self.core.store.beginProbeTxn();
+        defer read.abort();
+        const fence = (try @import("relational/integrity/topology.zig").current(&read)) orelse return false;
+        if (fence.role != .backup_snapshot) return false;
+        if (!fence.namespace.eql(self.core.identity_namespace)) return error.IdentityNamespaceMismatch;
+        _ = read.get(row_policy_bundle_mod.candidate_key) catch |err| switch (err) {
+            error.NotFound => return true,
+            else => return err,
+        };
+        return false;
+    }
+
     /// Catalog hints cannot install a successor or reconcile indexes through a
     /// validation or index job. Exact predecessor reads may use the durable runtime;
     /// installation remains unpublished until coordinated release. Historical
@@ -19793,31 +19812,16 @@ pub const DB = struct {
     /// bounded source pass, producer receipts and native checkpoint agree, a
     /// shadow rebuild would only duplicate already published artifacts.
     fn artifactSourceRecoveryIsServiceable(self: *DB, alloc: Allocator, intent: index_repair_state.IndexRepairIntent) !bool {
+        // Producer receipts describe durable inputs. An unchanged chunk or
+        // resolution can satisfy them without emitting any new index work.
+        // A fresh text or graph generation must finish its snapshot and
+        // catch-up even when the empty canonical worker has a clean cursor.
         if ((intent.kind != .full_text and intent.kind != .graph) or
-            intent.work_class != .initial_build or
-            (intent.trigger != .replay_artifact_unavailable and intent.trigger != .catalog_admission) or
-            intent.source_replay_state == .pending or !initialBuildCanRetireBeforeActivation(intent) or
+            intent.work_class != .initial_build or intent.trigger != .replay_artifact_unavailable or
+            intent.source_replay_state != .complete or !initialBuildCanRetireBeforeActivation(intent) or
             intent.root_generation != self.core.root_generation or intent.group_id != self.localRepairGroupId()) return false;
-        // An existing chunk or unit can predate the new consumer. Reusing its
-        // fingerprint settles the producer without emitting a text upsert.
-        // A current journal cursor and complete producer counts therefore
-        // cannot certify a newly admitted text projection. Its bounded
-        // snapshot and catch-up owner must publish the initial generation.
-        if (intent.kind == .full_text and intent.trigger == .catalog_admission) return false;
-        var minimum_replay = intent.target_sequence;
-        if (intent.trigger == .replay_artifact_unavailable) {
-            if (intent.source_replay_state != .complete) return false;
-            if (intent.kind == .full_text and !try self.receiptReplayTextQueryable(alloc, intent)) return false;
-        }
-        if (intent.trigger == .catalog_admission) {
-            const key = try internal_keys.managedIndexAdmissionKeyAlloc(alloc, intent.index_name);
-            defer alloc.free(key);
-            const raw = self.core.store.get(alloc, key) catch |err| if (err == error.NotFound) return false else return err;
-            defer alloc.free(raw);
-            const marker = try decodeManagedIndexAdmissionMarker(raw);
-            if (marker.disposition != .managed_rebuild or marker.config_hash != intent.config_hash) return false;
-            minimum_replay = @max(minimum_replay, marker.replay_target_sequence);
-        }
+        if (intent.kind == .full_text and !try self.receiptReplayTextQueryable(alloc, intent)) return false;
+        const minimum_replay = intent.target_sequence;
         if (intent.candidate_relative_path) |candidate| {
             if (try self.core.index_manager.isRepairCandidateActive(intent.index_name, candidate)) return false;
         }
@@ -19869,9 +19873,8 @@ pub const DB = struct {
     /// a transient error here can only have hit *post*-commit bookkeeping
     /// (`recoverCommittedIndexAdmission`'s comment on
     /// `runUntilIdleWithReplayDrainOptions` has the long version). There is
-    /// no corpus to rebuild and -- unlike `artifactSourceRecoveryIsServiceable`'s
-    /// managed_rebuild case above -- no artifact-source replay to wait on:
-    /// this index has no admission debt at all beyond the unfinished
+    /// no corpus to rebuild and no artifact-source replay to wait on.
+    /// This index has no admission debt beyond the unfinished
     /// bookkeeping. Routing it into a shadow rebuild instead of retiring it
     /// here would use this intent's own (now-stale, captured-at-admission)
     /// `target_sequence` as the candidate's backfill floor, silently
@@ -23399,7 +23402,12 @@ pub const DB = struct {
     // still take the verify-only path and cannot build a replacement index.
     fn replicaRepairSourcesComplete(self: *DB, alloc: Allocator, intent: index_repair_state.IndexRepairIntent) !bool {
         switch (intent.kind) {
-            .full_text, .graph => if (intent.trigger != .catalog_admission) return false,
+            .full_text => if (intent.trigger != .catalog_admission) return false,
+            // A replica can discover missing source coverage during replay
+            // before the ordered graph publications arrive. Once complete,
+            // those publications are the same proof as for a new index.
+            // Only initial builds of the matching generation qualify below.
+            .graph => if (intent.trigger != .catalog_admission and intent.trigger != .replay_artifact_unavailable) return false,
             .dense_vector, .sparse_vector => {
                 if (intent.source_replay_state != .pending) return false;
                 if (intent.trigger != .catalog_admission and intent.trigger != .replay_artifact_unavailable) return false;
@@ -23419,8 +23427,10 @@ pub const DB = struct {
             // The parser binds an inline asset to the same single named
             // source as a separately declared producer. Both require a
             // complete producer ledger before this replica can project.
-            if (graph.artifact_sources.len == 0 or
-                graph.ttl_duration_ns != 0 or graph.edge_type_configs.len == 0) return false;
+            // Extraction relations can supply their own edge types. With no
+            // declarations they use ordinary adjacency. A declared constraint
+            // or field still requires the topology or row projection path.
+            if (graph.artifact_sources.len == 0 or graph.ttl_duration_ns != 0) return false;
             for (graph.edge_type_configs) |edge| {
                 if (edge.topology != .graph or edge.field_name != null) return false;
             }
@@ -24186,7 +24196,10 @@ pub const DB = struct {
                 defer current.deinit(alloc);
                 current_trigger = current.intent.trigger;
             }
-            if (err == error.RepairSourceCoverageIncomplete and !effective_options.replica_local_only and
+            // A replica may rebuild from authored vectors, but only the
+            // producer owner may schedule regeneration of missing artifacts.
+            if (err == error.RepairSourceCoverageIncomplete and
+                !effective_options.replica_local_only and
                 entry.intent.kind == .dense_vector and
                 self.enrichment_runtime != null and
                 (current_trigger == .operator_generation_rebuild or
@@ -31030,7 +31043,12 @@ pub const DB = struct {
             var repair_state = repair_state_value;
             defer repair_state.deinit(self.alloc);
             for (repair_state.entries.items) |entry| {
-                if (@import("cypher").dependencies.contains(selected_indexes, entry.intent.index_name)) return error.NativeBackupRepairStateNotQuiescent;
+                const intent = entry.intent;
+                if (!@import("cypher").dependencies.contains(selected_indexes, intent.index_name)) continue;
+                if (types.write_stall_trace.enabled()) std.log.info("antfly_stall_repair backup=blocked group={d} kind={s} trigger={s} class={s} phase={s} automation={s} replay={s} candidate={} revision={d}", .{
+                    intent.group_id, @tagName(intent.kind), @tagName(intent.trigger), @tagName(intent.work_class), @tagName(intent.phase), @tagName(intent.automation), @tagName(intent.source_replay_state), intent.candidate_relative_path != null, intent.revision,
+                });
+                return error.NativeBackupRepairStateNotQuiescent;
             }
         } else |err| switch (err) {
             error.FileNotFound, error.DurableIndexRepairStateUnavailable => {},
@@ -49372,7 +49390,7 @@ pub const DB = struct {
         return self.independentMaintenanceNowNs();
     }
 
-    fn advanceArtifactProducerBudgetedPage(ptr: *anyopaque) !bool {
+    fn advanceArtifactProducerBudgetedPage(ptr: *anyopaque, mode: @import("artifact_producer_scheduler.zig").Scheduler.Mode) !bool {
         const self: *DB = @ptrCast(@alignCast(ptr));
         var budget = if (self.core.index_manager.resource_manager) |manager|
             resource_manager_mod.BudgetedAllocator.init(manager, .relational_preparation_working_set, self.alloc, 1)
@@ -49380,7 +49398,7 @@ pub const DB = struct {
             null;
         defer if (budget) |*value| value.deinit();
         const scratch = if (budget) |*value| value.allocator() else self.alloc;
-        return self.advanceArtifactProducerWorkPageWithAllocator(scratch) catch |err| {
+        return self.advanceArtifactProducerWorkPageWithAllocator(scratch, mode) catch |err| {
             if (err == error.OutOfMemory) if (budget) |*value| if (value.denied()) return error.ResourceBudgetExceeded;
             return err;
         };
@@ -49599,8 +49617,9 @@ pub const DB = struct {
         return try @import("artifact_publication.zig").authority(&read) != null;
     }
 
-    fn advanceArtifactProducerWorkPageWithAllocator(self: *DB, scratch: Allocator) !bool {
+    fn advanceArtifactProducerWorkPageWithAllocator(self: *DB, scratch: Allocator, mode: @import("artifact_producer_scheduler.zig").Scheduler.Mode) !bool {
         if (!try self.hasOrderedArtifactAuthority()) {
+            if (mode == .readiness) return false;
             // A consumer admitted after its producer published needs the same
             // bounded receipt recovery as startup. Wait for active replay;
             // audit each catalog generation only after its producer is idle.
@@ -49617,7 +49636,14 @@ pub const DB = struct {
         }
         var plan = try self.core.index_manager.acquireWritePlanSnapshot();
         defer plan.release();
-        const readiness_progress = try self.advanceArtifactProducerReadiness(scratch, plan.plan());
+        const readiness_progress = self.advanceArtifactProducerReadiness(scratch, plan.plan()) catch |err| {
+            if (err == error.WriterLocked) self.artifact_producer_scheduler.interruptedReadiness(mode);
+            return err;
+        };
+        if (mode == .readiness) return readiness_progress;
+        // Publishing the next completion can fail on a follower. That must
+        // back off only the producer, not a productive local witness scan.
+        errdefer if (readiness_progress) self.artifact_producer_scheduler.resumeReadiness();
         var durable_round: ?u64 = null;
         const obligations = @import("artifact_producer_obligations.zig");
         var page = blk: {
@@ -53775,10 +53801,10 @@ pub const DB = struct {
 
     const projectionCheckpointStatusName = status_projection.projectionCheckpointStatusName;
 
-    fn artifactSourceTargetSequence(self: *DB, alloc: Allocator, artifact_name: []const u8, published_sequence: u64, aggregate_target_sequence: u64) !u64 {
+    fn artifactSourceTargetSequence(read: *docstore_mod.DocStore.Txn, alloc: Allocator, artifact_name: []const u8, published_sequence: u64, aggregate_target_sequence: u64) !u64 {
         const key = try internal_keys.artifactSourceRevisionKeyAlloc(alloc, artifact_name);
         defer alloc.free(key);
-        const raw = self.core.store.get(alloc, key) catch |err| switch (err) {
+        const raw = read.get(key) catch |err| switch (err) {
             // Old stores and imported replay tails predate source markers.
             // Attribute their aggregate debt conservatively to every source;
             // this may delay a per-source ready signal but can never produce a
@@ -53786,7 +53812,6 @@ pub const DB = struct {
             error.NotFound => return @max(published_sequence, aggregate_target_sequence),
             else => return err,
         };
-        defer alloc.free(raw);
         if (raw.len != @sizeOf(u64)) return error.InvalidArtifactSourceRevision;
         return @max(published_sequence, std.mem.readInt(u64, raw[0..8], .big));
     }
@@ -53827,53 +53852,56 @@ pub const DB = struct {
         defer if (names.len > 0) alloc.free(names);
         if (names.len == 0) return;
 
+        errdefer for (names) |name| alloc.free(name);
         const statuses = try alloc.alloc(types.IndexSourceReplayStatus, names.len);
-        var initialized: usize = 0;
-        errdefer {
-            for (statuses[0..initialized]) |status| alloc.free(status.artifact_name);
-            for (names[initialized..]) |name| alloc.free(name);
-            alloc.free(statuses);
+        errdefer alloc.free(statuses);
+        const repair_summary_ready = try self.artifactRepairSummaryReady(alloc);
+        for (statuses, names) |*status, name| {
+            const repair = try self.artifactRepairSummarySourceSnapshot(alloc, index_name, name, repair_summary_ready);
+            status.* = .{
+                .artifact_name = name,
+                .published_sequence = published_sequence,
+                .failed = repair.ready and repair.count != 0,
+                .repair_issue_count = repair.count,
+                .repair_summary_ready = repair.ready,
+            };
         }
+        try self.refreshIndexSourceProgress(alloc, item, statuses, aggregate_target_sequence);
+        item.source_replay = statuses;
+    }
+
+    // Receiver-local witness settlement can leave every replay sequence
+    // unchanged. Even a cached overlay must sample the producer proof under
+    // the same apply guard as the target. Never advance the observed replay
+    // prefix or discard independent source failures from the cached sample.
+    fn refreshIndexSourceProgress(self: *DB, alloc: Allocator, item: *const types.DBIndexStats, statuses: []types.IndexSourceReplayStatus, aggregate_target_sequence: u64) !void {
+        if (statuses.len == 0) return;
+        const index_name = item.name;
         var producer_plan = try self.core.index_manager.acquireWritePlanSnapshot();
         defer producer_plan.release();
         var producer_read = try self.core.store.beginReadTxn();
         defer producer_read.abort();
         const legacy = try @import("artifact_publication.zig").authority(&producer_read) == null;
-        const repair_summary_ready = try self.artifactRepairSummaryReady(alloc);
         const input_count = try range_cardinality.loadOrProveEmptyFromTxn(&producer_read);
         const inputs_empty = input_count != null and input_count.? == 0;
-        for (names) |name| {
-            const source_repair = try self.artifactRepairSummarySourceSnapshot(
-                alloc,
-                index_name,
-                name,
-                repair_summary_ready,
-            );
-            const local_scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(alloc, index_name, name, producer_plan.plan());
-            defer alloc.free(local_scope);
+        for (statuses) |*source| {
+            const name = source.artifact_name;
             const legacy_complete = if (legacy) blk: {
+                const local_scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(alloc, index_name, name, producer_plan.plan());
+                defer alloc.free(local_scope);
                 const generation = self.core.index_manager.coverageGenerationForIndex(index_name) orelse break :blk false;
                 const counts = try DerivedCoverageCounters.load(alloc, &producer_read, if (item.kind == .dense_vector or item.kind == .sparse_vector) index_name else local_scope, generation);
                 // Fresh empty stores have no cardinality record until their
                 // first primary mutation. Prove that case at the SAME source
                 // cut; a missing counter in a populated legacy store stays
                 // unknown, and ordered producers still require their registry.
-                const total = counts.source_total orelse (try range_cardinality.loadOrProveEmptyFromTxn(&producer_read)) orelse break :blk false;
+                const total = counts.source_total orelse input_count orelse break :blk false;
                 break :blk if (total == 0) true else counts.produced != null and counts.skipped != null and counts.terminal_failed == 0 and
                     counts.produced.? +| counts.skipped.? == total;
             } else false;
-            statuses[initialized] = .{
-                .artifact_name = name,
-                .published_sequence = published_sequence,
-                .target_sequence = try self.artifactSourceTargetSequence(alloc, name, published_sequence, aggregate_target_sequence),
-                .failed = source_repair.ready and source_repair.count != 0,
-                .repair_issue_count = source_repair.count,
-                .repair_summary_ready = source_repair.ready,
-                .producer_complete = legacy_complete or try @import("artifact_producer_readiness.zig").sourceComplete(alloc, &producer_read, producer_plan.plan(), self.root_incarnation, name, inputs_empty),
-            };
-            initialized += 1;
+            source.target_sequence = try artifactSourceTargetSequence(&producer_read, alloc, name, source.published_sequence, aggregate_target_sequence);
+            source.producer_complete = legacy_complete or try @import("artifact_producer_readiness.zig").sourceComplete(alloc, &producer_read, producer_plan.plan(), self.root_incarnation, name, inputs_empty);
         }
-        item.source_replay = statuses;
     }
 
     fn applyProjectionCheckpointStats(item: *types.DBIndexStats, checkpoint: apply_state.ProjectionCheckpoint, target_sequence: u64) void {
@@ -54917,14 +54945,7 @@ pub const DB = struct {
                     self.samplePostingFrontierLocked(item);
                 }
             }
-            for (item.source_replay) |*source| {
-                source.target_sequence = try self.artifactSourceTargetSequence(
-                    stats_alloc,
-                    source.artifact_name,
-                    source.published_sequence,
-                    item.replay_target_sequence,
-                );
-            }
+            try self.refreshIndexSourceProgress(stats_alloc, item, item.source_replay, item.replay_target_sequence);
         }
         runtime_stats.doc_count = visible_doc_count;
         runtime_stats.text_merge = if (self.text_merge_runtime) |runtime| runtime.statsAssumeApplyLockHeld() else self.core.index_manager.textMergeStatsSnapshot();
@@ -107030,6 +107051,13 @@ test "ordered artifact inventory replica cannot substitute local vector counters
 }
 
 test "db query repair gate projects inline graph sources only after ordered activation and enrollment" {
+    inline for (.{ true, false }) |declared_types| {
+        try expectReplicaGraphSources(.catalog_admission, declared_types);
+        try expectReplicaGraphSources(.replay_artifact_unavailable, declared_types);
+    }
+}
+
+fn expectReplicaGraphSources(trigger: index_repair_state.Trigger, comptime declared_types: bool) !void {
     const alloc = std.testing.allocator;
     var directory = try TestDirectory.init("graph-follower");
     defer directory.cleanup();
@@ -107041,30 +107069,34 @@ test "db query repair gate projects inline graph sources only after ordered acti
         .start_optional_runtimes = false,
     });
     defer db.close();
+    // Source knowledge recipes take the edge type from each relation and
+    // omit edge_types. Both forms require the same activation evidence.
+    const edges = if (declared_types) "\"edge_types\":[{\"name\":\"uses\"}]," else "";
+    const config = "{" ++ edges ++
+        \\  "source":{"artifact":"relations","path":"$.relations[*]","format":"extraction_relation"},
+        \\  "artifact":{"name":"relations","kind":"asset","source":{"type":"field","value":"relations"},"content_type":"application/json"}
+        \\}
+    ;
     try db.addIndex(.{
         .name = "knowledge",
         .kind = .graph,
         .coverage_generation = 13,
-        .config_json =
-        \\{
-        \\  "edge_types":[{"name":"uses"}],
-        \\  "source":{"artifact":"relations","path":"$.relations[*]","format":"extraction_relation"},
-        \\  "artifact":{"name":"relations","kind":"asset","source":{"type":"field","value":"relations"},"content_type":"application/json"}
-        \\}
-        ,
+        .config_json = config,
     });
     const cfg = db.core.index_manager.get("knowledge") orelse return error.TestUnexpectedResult;
-    const id = try db.createGenerationRepairIntentAtTarget(alloc, cfg.*, .catalog_admission, 0, 0, null, null, .pending, .initial_build);
+    const id = try db.createGenerationRepairIntentAtTarget(alloc, cfg.*, trigger, 0, 0, null, null, .pending, .initial_build);
     var owner: u8 = 0;
-    const result = try db.advanceIndexRepairIntent(alloc, id, .{
+    const options: types.ArtifactRepairRunOptions = .{
         .replica_local_only = true,
         .owner_epoch = 3,
         .activation_check = .{ .ptr = &owner, .is_current_owner = struct {
-            fn current(_: *anyopaque) !bool {
-                return true;
+            fn current(ptr: *anyopaque) !bool {
+                const active: *u8 = @ptrCast(ptr);
+                return active.* == 0;
             }
         }.current },
-    });
+    };
+    const result = try db.advanceIndexRepairIntent(alloc, id, options);
     try std.testing.expect(result.deferred and !result.repaired);
     var entry = try db.loadIndexRepairEntryById(alloc, id);
     defer entry.deinit(alloc);
@@ -107117,6 +107149,47 @@ test "db query repair gate projects inline graph sources only after ordered acti
         _ = try readiness.advance(alloc, db.core.store, db.root_incarnation, plan.plan());
     }
     try std.testing.expect(try db.replicaRepairSourcesComplete(alloc, entry.intent));
+    var invalid = entry.intent;
+    invalid.work_class = .repair;
+    try std.testing.expect(!try db.replicaRepairSourcesComplete(alloc, invalid));
+    invalid = entry.intent;
+    invalid.config_hash ^= 1;
+    try std.testing.expect(!try db.replicaRepairSourcesComplete(alloc, invalid));
+    owner = 1;
+    const fenced = try db.advanceIndexRepairIntent(alloc, id, options);
+    try std.testing.expect(fenced.deferred and !fenced.attempted);
+    owner = 0;
+    const advanced = try db.advanceIndexRepairIntent(alloc, id, options);
+    try std.testing.expect(advanced.checkpoint_advanced and advanced.deferred);
+    var complete = try db.loadIndexRepairEntryById(alloc, id);
+    defer complete.deinit(alloc);
+    try std.testing.expectEqual(index_repair_state.SourceReplayState.complete, complete.intent.source_replay_state);
+    try std.testing.expectEqual(@as(u64, 0), complete.intent.source_replay_reprocessed);
+    // A returning voter can have a clean canonical cursor and every
+    // producer receipt while the replacement graph is still empty. Model
+    // the durable admission marker left by a build over a nonempty cut.
+    // Only receipt recovery may reuse the already published projection.
+    if (trigger == .catalog_admission) {
+        const marker_key = try internal_keys.managedIndexAdmissionKeyAlloc(alloc, "knowledge");
+        defer alloc.free(marker_key);
+        const marker = DB.encodeManagedIndexAdmissionMarker(.{
+            .config_hash = complete.intent.config_hash,
+            .source_doc_count = 1,
+            .identity_generation = 1,
+            .replay_target_sequence = complete.intent.target_sequence,
+        });
+        try db.core.store.put(marker_key, &marker);
+        try db.core.saveProjectionCheckpoint("knowledge", .{
+            .applied_sequence = complete.intent.target_sequence,
+            .config_hash = complete.intent.config_hash,
+            .generation = 1,
+            .status = .clean,
+        });
+        var recovery = complete.intent;
+        recovery.trigger = .replay_artifact_unavailable;
+        try std.testing.expectEqual(true, try db.artifactSourceRecoveryIsServiceable(alloc, recovery));
+        try std.testing.expectEqual(false, try db.managedAdmissionGenerationIsServiceable(alloc, complete.intent));
+    }
     // New source debt must fence the next quantum even if the catalog
     // generation and authority have not changed.
     {
@@ -107125,7 +107198,9 @@ test "db query repair gate projects inline graph sources only after ordered acti
         try readiness.mark(alloc, &txn, active, "unsettled");
         try txn.commit();
     }
-    try std.testing.expect(!try db.replicaRepairSourcesComplete(alloc, entry.intent));
+    try std.testing.expect(!try db.replicaRepairSourcesComplete(alloc, complete.intent));
+    const deferred = try db.advanceIndexRepairIntent(alloc, id, options);
+    try std.testing.expect(deferred.deferred and !deferred.attempted);
 }
 
 test "db query repair gate rejects a resident graph awaiting validation" {
@@ -140607,6 +140682,18 @@ test "db dense shadow activation rejects surplus candidate coverage" {
         return error.TestUnexpectedResult;
 
     const CoverageHook = struct {
+        fn advance(replica: *DB, id: u128) !DB.IndexRepairAdvanceResult {
+            // Catch-up and activation can yield a resumable candidate. Only
+            // advance through busy turns, never an actual coverage decision.
+            for (0..8) |_| {
+                const step = try replica.advanceIndexRepairIntent(std.testing.allocator, id, .{});
+                if (!step.busy) return step;
+                try std.testing.expect(!step.repaired and !step.terminal and !step.deferred);
+                try std.testing.expectEqual(@as(u64, 0), step.next_retry_at_ms);
+            }
+            return error.RepairActivationDidNotConverge;
+        }
+
         fn afterSnapshot(_: *anyopaque, hooked_db: *DB, index_name: []const u8, _: u64) !void {
             const key = try DB.denseArtifactTargetCounterKeyAlloc(hooked_db.alloc, index_name);
             defer hooked_db.alloc.free(key);
@@ -140620,13 +140707,23 @@ test "db dense shadow activation rejects surplus candidate coverage" {
         .ptr = &hook_context,
         .after_snapshot_build = CoverageHook.afterSnapshot,
     };
-    const outcome = try db.advanceIndexRepairIntent(alloc, repair_id, .{});
+    // Force one yield below the activation reserve. Neither a yield nor a
+    // retry deadline is evidence that surplus coverage has been rejected.
+    const yielded = try db.advanceIndexRepairIntent(alloc, repair_id, .{ .max_activation_pause_ms = 1 });
+    try std.testing.expect(yielded.busy and !yielded.repaired and !yielded.terminal);
+    const outcome = try CoverageHook.advance(&db, repair_id);
     db.shadow_index_repair_hook = null;
     try std.testing.expect(outcome.attempted);
     try std.testing.expect(outcome.deferred);
     try std.testing.expect(!outcome.terminal);
     try std.testing.expect(!outcome.repaired);
     try std.testing.expect(try db.hasPendingIndexRepairIntents(alloc));
+    {
+        var rejected = try db.loadIndexRepairEntryById(alloc, repair_id);
+        defer rejected.deinit(alloc);
+        try std.testing.expectEqualStrings("RepairSourceCoverageIncomplete", rejected.intent.last_error orelse "");
+        try std.testing.expect(rejected.intent.candidate_relative_path != null);
+    }
 
     // Restore the deliberately altered source metadata. The failed candidate
     // must not have replaced the previous healthy two-vector generation.
@@ -140648,7 +140745,7 @@ test "db dense shadow activation rejects surplus candidate coverage" {
 
     // Coverage failure makes this snapshot candidate insufficient. The next
     // turn discards it; the following turn rebuilds from authoritative source.
-    const reset = try db.advanceIndexRepairIntent(alloc, repair_id, .{});
+    const reset = try CoverageHook.advance(&db, repair_id);
     try std.testing.expect(reset.attempted);
     try std.testing.expect(reset.deferred);
     var reset_entry = try db.loadIndexRepairEntryById(alloc, repair_id);
@@ -140658,7 +140755,7 @@ test "db dense shadow activation rejects surplus candidate coverage" {
     try std.testing.expectEqual(@as(u32, 0), reset_entry.intent.failure_streak);
     reset_entry.deinit(alloc);
 
-    const recovered = try db.advanceIndexRepairIntent(alloc, repair_id, .{});
+    const recovered = try CoverageHook.advance(&db, repair_id);
     try std.testing.expect(recovered.attempted);
     try std.testing.expect(recovered.repaired);
     try std.testing.expect(!try db.hasPendingIndexRepairIntents(alloc));
@@ -188499,8 +188596,11 @@ test "source vector sealed backup retains exact payloads across writes and porta
     try std.testing.expect(identity.backup_seal_supported);
     const fence: @import("relational/integrity/topology.zig").Fence = .{ .role = .backup_snapshot, .transition_id = 900, .attempt = 1, .peer_group_id = 1, .owner_group_id = 1, .admission_epoch = identity.next_epoch, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest };
     try source.applyRelationalTopologyControl(.{ .fence = fence, .action = .begin }, null);
+    try std.testing.expect(try source.backupAllowsReplicaRepair());
+    try std.testing.expectEqual(.deferred, try source.schemaOwnerCatalogPolicyMode("", true, true));
     const handle = try source.sealBackupCohort("vectors", fence, .none);
     try source.applyRelationalTopologyControl(.{ .fence = fence, .action = .release }, null);
+    try std.testing.expect(!try source.backupAllowsReplicaRepair());
     try source.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"text\":\"after\",\"_embeddings\":{\"model\":[0,1,0]}}" }}, .sync_level = .full_index });
     try source.sync(true);
     try source.sync(true);
@@ -193510,7 +193610,22 @@ test "scalar text asset chunks asynchronous mixed parents settle publication" {
     try db.addIndex(.{ .name = "units_text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"content_units\",\"field\":\"text\"}]}" });
     try db.addIndex(.{ .name = "chunks_text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"content_chunks\",\"field\":\"text\"}]}" });
     try db.batch(.{ .writes = &.{ .{ .key = "text", .value = "{\"content\":{\"text\":\"launch at 04:12\"}}" }, .{ .key = "image", .value = "{\"content\":{\"resource\":{\"uri\":\"image\"}}}" } }, .sync_level = .write });
+    var cached = try db.runtimeStatusStatsConsistent(a);
+    defer types.freeDBStats(a, cached);
+    var pending: usize = 0;
+    for (cached.indexes) |index| {
+        for (index.source_replay) |source| {
+            if (!source.producer_complete) pending += 1;
+        }
+    }
+    try std.testing.expect(pending != 0);
     try db.runEnrichmentUntil(db.core.nextEnrichmentSequence());
+    // A notification can refresh a cached observation without a fresh replay
+    // sequence. The previous producer debt must not stick to the new sample.
+    try db.overlayRuntimeStatusConsistent(a, &cached);
+    for (cached.indexes) |index| {
+        for (index.source_replay) |source| try std.testing.expect(source.producer_complete);
+    }
     for ([_][]const u8{ "units_text", "chunks_text" }) |index| {
         var status = types.DBIndexStats{ .name = try a.dupe(u8, index), .kind = .full_text };
         defer types.freeDBIndexStatsItem(a, status);
@@ -197062,23 +197177,68 @@ fn protectedModelBackfillProbe(document_count: usize, dimensions: u32, chunk_siz
     try std.testing.expectEqual(privacy_before_reopen, probe.privacy_calls.load(.acquire));
 }
 
+// A checked build can take several minutes to cross the vector bootstrap
+// boundary. Only a new high-water mark in published documents buys time.
+// Queries, duplicate pages and oscillating counts cannot hide a stalled owner.
+const ProtectedBackfillWatch = struct {
+    const stall_ns = 120 * std.time.ns_per_s;
+    const limit_ns = 4 * stall_ns;
+    started_ns: u64,
+    advanced_ns: u64,
+    published: u64 = 0,
+
+    fn init(now_ns: u64) @This() {
+        return .{ .started_ns = now_ns, .advanced_ns = now_ns };
+    }
+
+    fn expired(self: *@This(), now_ns: u64, published: u64) bool {
+        if (now_ns -| self.started_ns >= limit_ns or now_ns -| self.advanced_ns >= stall_ns) return true;
+        if (published > self.published) {
+            self.published = published;
+            self.advanced_ns = now_ns;
+        }
+        return false;
+    }
+};
+
+test "privacy protected backfill watch requires new coverage and bounds total wait" {
+    const second = std.time.ns_per_s;
+    var watch = ProtectedBackfillWatch.init(0);
+    try std.testing.expect(!watch.expired(90 * second, 32));
+    try std.testing.expect(!watch.expired(150 * second, 0));
+    try std.testing.expect(!watch.expired(200 * second, 32));
+    try std.testing.expect(watch.expired(210 * second, 32));
+    watch = ProtectedBackfillWatch.init(0);
+    for (1..6) |i| try std.testing.expect(!watch.expired(i * 90 * second, i));
+    try std.testing.expect(watch.expired(ProtectedBackfillWatch.limit_ns, 6));
+}
+
 // Status/inspection/search only: no explicit replay or maintenance driver may
 // make this owner complete. This exercises the real bootstrap/debounce policy.
 fn waitForProtectedBackfillWithoutDrain(a: Allocator, db: *DB, name: []const u8, document: []const u8, count: usize, keep_a_serving: bool) !void {
-    const deadline = monotonicTimeNs() + 120 * std.time.ns_per_s;
+    var watch = ProtectedBackfillWatch.init(monotonicTimeNs());
     var next_a_check_ns: u64 = 0;
     var availability_queries: usize = 0;
     var availability_query_ns: u64 = 0;
     while (true) {
         var covered = false;
+        var published: u64 = 0;
         const stats = try db.stats(a);
         defer types.freeDBStats(a, stats);
         for (stats.indexes) |index| if (std.mem.eql(u8, index.name, name)) {
+            published = @min(index.doc_count, index.coverage_produced_count, count);
             covered = index.doc_count == count and index.coverage_produced_count == count and index.coverage_terminal_failed_count == 0;
         };
         db.core.index_manager.catalog_mutex.lockShared();
         const native_ready = db.core.index_manager.vectorBlockReadyForDenseIndex(name);
         db.core.index_manager.catalog_mutex.unlockShared();
+        const now_ns = monotonicTimeNs();
+        if (watch.expired(now_ns, published)) {
+            const diagnostic = try std.json.Stringify.valueAlloc(a, .{ .indexes = stats.indexes, .enrichment = stats.enrichment }, .{});
+            defer a.free(diagnostic);
+            std.debug.print("PROTECTED-BACKFILL timeout index={s} covered={} native_ready={} peak={} stalled_ms={} availability_queries={d} query_wall_ms={d} state={s}\n", .{ name, covered, native_ready, watch.published, (now_ns -| watch.advanced_ns) / std.time.ns_per_ms, availability_queries, availability_query_ns / std.time.ns_per_ms, diagnostic });
+            return error.ProtectedBackfillTimedOut;
+        }
         if (covered and native_ready) {
             if (db.getDocumentArtifactManifest(a, document, name) catch |err| switch (err) {
                 error.StorageReadTemporarilyUnavailable => null,
@@ -197141,12 +197301,6 @@ fn waitForProtectedBackfillWithoutDrain(a: Allocator, db: *DB, name: []const u8,
             // Bound observation to 10% of wall time even when exact fallback
             // searches are slow under the checked Debug allocator.
             next_a_check_ns = monotonicTimeNs() +| @max(std.time.ns_per_s, query_ns *| 9);
-        }
-        if (monotonicTimeNs() >= deadline) {
-            const diagnostic = try std.json.Stringify.valueAlloc(a, .{ .indexes = stats.indexes, .enrichment = stats.enrichment }, .{});
-            defer a.free(diagnostic);
-            std.debug.print("PROTECTED-BACKFILL timeout index={s} covered={} native_ready={} availability_queries={d} query_wall_ms={d} state={s}\n", .{ name, covered, native_ready, availability_queries, availability_query_ns / std.time.ns_per_ms, diagnostic });
-            return error.ProtectedBackfillTimedOut;
         }
         sleepNs(100 * std.time.ns_per_ms);
     }

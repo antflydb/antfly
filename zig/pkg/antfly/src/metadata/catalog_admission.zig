@@ -165,6 +165,9 @@ test "catalog admission separates worker scopes from ordinary metadata requests"
     try expect(classify(.GET, "/healthz", "") == .probe);
     try expect(classify(.GET, "/internal/v1/restore-progress", "") == .internal);
     try expect(classify(.POST, "/db/v1/tables/docs", "") == .application);
+    try expect(classify(.POST, "/db/v1/sql", "") == .application);
+    try expect(classify(.POST, "/db/v1/sql/prepared/abc/execute", "") == .application);
+    try expect(classify(.POST, "/db/v1/sql/operations/status", "").worker == .rewrite);
     try expect(classify(.PUT, "/internal/v1/tables/docs/privacy", "").worker == .privacy);
     try expect(classify(.POST, "/internal/v1/tables/docs/privacy/scans", "").worker == .privacy);
     try expect(classify(.GET, "/db/v1/tables/docs/privacy", "") == .application);

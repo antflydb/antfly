@@ -343,7 +343,7 @@ pub const AdminSource = struct {
         preflight_table_mutation_authority: ?*const fn (ptr: *anyopaque) anyerror!void = null,
         recover_table_mutation_authority: ?*const fn (ptr: *anyopaque, remaining_ms: u32) anyerror!void = null,
         create_table: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: tables_api.CreateTableRequest) anyerror!void = null,
-        create_table_with_context: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, req: tables_api.CreateTableRequest) anyerror!void = null,
+        create_table_with_context: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, req: tables_api.CreateTableRequest) anyerror!?@import("topology_protocol.zig").CreateReceipt = null,
         replace_table_definition: ?*const fn (ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) anyerror!void = null,
         replace_table_definition_stamped: ?*const fn (ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) anyerror!metadata_api.CatalogMutationStamp = null,
         replace_table_definition_stamped_with_context: ?*const fn (*anyopaque, operation.RequestContext, metadata_table_manager.TableRecord, metadata_table_manager.TableRecord) anyerror!metadata_api.CatalogMutationStamp = null,
@@ -520,11 +520,12 @@ pub const AdminSource = struct {
         return try fn_ptr(self.ptr, alloc, table_name, req);
     }
 
-    pub fn createTableWithContext(self: AdminSource, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, req: tables_api.CreateTableRequest) !void {
+    pub fn createTableWithContext(self: AdminSource, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, req: tables_api.CreateTableRequest) !?@import("topology_protocol.zig").CreateReceipt {
         if (self.vtable.create_table_with_context) |create|
             return try create(self.ptr, alloc, request, table_name, req);
         try request.ensureActive();
-        return try self.createTable(alloc, table_name, req);
+        try self.createTable(alloc, table_name, req);
+        return null;
     }
 
     pub fn replaceTableDefinition(self: AdminSource, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {
@@ -1187,7 +1188,7 @@ pub const AdminSource = struct {
         table_name: []const u8,
         req: SplitRequest,
     ) !void {
-        var snapshot = try svc.adminSnapshot();
+        var snapshot = svc.adminSnapshot() catch |err| return metadata_authority.beforeTopologyIntent(err);
         defer svc.freeAdminSnapshot(&snapshot);
         const intent = (try prepareSplitIntent(&snapshot, table_name, req)) orelse return;
 
@@ -1202,7 +1203,7 @@ pub const AdminSource = struct {
         table_name: []const u8,
         req: MergeRequest,
     ) !void {
-        var snapshot = try svc.adminSnapshot();
+        var snapshot = svc.adminSnapshot() catch |err| return metadata_authority.beforeTopologyIntent(err);
         defer svc.freeAdminSnapshot(&snapshot);
         const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
         try group_ids.requireDataGroupId(req.donor_group_id);
@@ -2997,7 +2998,11 @@ pub const MetadataHttpServer = struct {
             error.StoreReportBaseMismatch => ctx.status(409).text("store report generation changed; send a full report"),
             error.ResourceTemporarilyUnavailable => ctx.status(503).text("report admission capacity exhausted"),
             error.RuntimeStatusProtocolUnavailable => ctx.status(503).text("runtime status protocol is not ready"),
-            error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown => ctx.status(503).text("store report outcome unavailable"),
+            error.MetadataMutationNotApplied => metadataMutationError(ctx, err),
+            error.MetadataMutationOutcomeUnknown => blk: {
+                try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_unknown);
+                break :blk ctx.status(503).text("store report outcome unavailable");
+            },
             error.CatalogCommandTooLarge, error.MetadataTopologyCommandTooLarge => ctx.status(413).text("report command exceeds budget"),
             error.ActiveNodeFinalizeRejected => ctx.status(409).text("node is not ready to finalize"),
             error.RelationalTopologyProtocolUpgradeRequired => ctx.status(409).text("upgrade every table-serving data runtime to the current relational topology protocol before registration or constrained split/merge"),
@@ -3146,7 +3151,7 @@ pub const MetadataHttpServer = struct {
         return self.source.createTable(alloc, table_name, request);
     }
 
-    fn createTableOperationWithContext(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, create_request: tables_api.CreateTableRequest) !void {
+    fn createTableOperationWithContext(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, create_request: tables_api.CreateTableRequest) !?@import("topology_protocol.zig").CreateReceipt {
         const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
         return self.source.createTableWithContext(alloc, request, table_name, create_request);
     }
@@ -3324,6 +3329,8 @@ pub const MetadataHttpServer = struct {
         ) catch return ctx.status(400).text("invalid forwarded table mutation");
         defer forwarded.deinit();
         const expected_version = if (forwarded.value.expected_table_id != null) routes.Routes.bound_drop_protocol_version else routes.Routes.table_mutation_protocol_version;
+        if (forwarded.value.creation_fence != null and forwarded.value.expected_table_id == null)
+            return ctx.status(400).text("missing drop identity");
         if (forwarded.value.expected_table_id) |id| {
             if (id == 0 or forwarded.value.kind != .drop_table) return ctx.status(400).text("invalid drop identity");
         }
@@ -3371,7 +3378,11 @@ pub const MetadataHttpServer = struct {
                 forwarded.value.table_name,
                 create_request.?,
             ),
-            .drop_table => try self.executeMetadataDropTable(ctx, forwarded_request, .{ .name = forwarded.value.table_name, .expected_table_id = forwarded.value.expected_table_id }),
+            .drop_table => try self.executeMetadataDropTable(ctx, forwarded_request, .{
+                .name = forwarded.value.table_name,
+                .expected_table_id = forwarded.value.expected_table_id,
+                .creation_fence = forwarded.value.creation_fence,
+            }),
         };
         if (response.status.code >= 200 and response.status.code < 300) {
             try response.headers.set(
@@ -3406,7 +3417,7 @@ pub const MetadataHttpServer = struct {
         table_name: []const u8,
         request: tables_api.CreateTableRequest,
     ) !httpx.Response {
-        self.tableOperations().create(ctx.allocator, request_context, table_name, request) catch |err| switch (err) {
+        const creation = self.tableOperations().createWithReceipt(ctx.allocator, request_context, table_name, request) catch |err| switch (err) {
             error.TableAlreadyExists => return ctx.status(409).text("table already exists"),
             error.InvalidCreateTableRequest, error.UnsupportedCreateTableRequest, error.InvalidArgument => return ctx.status(400).text("invalid create table request"),
             error.ManagedPrimaryKeyPolicyUnavailable => return ctx.status(501).text("managed primary key policies are unavailable on this server"),
@@ -3424,6 +3435,12 @@ pub const MetadataHttpServer = struct {
             },
             else => return metadataMutationError(ctx, err),
         };
+        if (creation) |receipt| {
+            if (receipt.fence != .transition) return error.MetadataMutationOutcomeUnknown;
+            // HTTPx takes its own copy. Allow two decimal u64s and framing.
+            var encoded: [44]u8 = undefined;
+            try ctx.setHeader(routes.Routes.table_creation_receipt_header, try std.fmt.bufPrint(&encoded, "v1:{d}:{d}", .{ receipt.table_id, receipt.fence.transition }));
+        }
         return ctx.status(201).text("created");
     }
 
@@ -3741,6 +3758,11 @@ pub const MetadataHttpServer = struct {
                 error.TableNotFound, error.RangeNotFound => ctx.status(404).text("not found"),
                 error.DocIdentityNamespaceMismatch => ctx.status(409).text("doc identity namespace mismatch"),
                 error.SplitInProgress, error.ConflictingSplitTransition => ctx.status(409).text("split already in progress"),
+                error.SplitQuorumEnrollmentRequired => blk: {
+                    try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
+                    try ctx.setHeader(http_common.metadata_mutation_not_admitted_header, "true");
+                    break :blk ctx.status(409).text("split requires store root enrollment for a voter quorum");
+                },
                 error.UnsupportedOperation => ctx.status(405).text("unsupported operation"),
                 error.Canceled, error.DeadlineExceeded => metadataReadError(ctx, err),
                 else => ctx.status(400).text("invalid split request"),
@@ -8418,6 +8440,12 @@ test "metadata http server maps source split merge doc identity conflicts" {
             try std.testing.expectEqual(failure == error.NotLeader, response.headers.get(http_common.metadata_mutation_not_admitted_header) != null);
         }
     }
+    source.failure = error.SplitQuorumEnrollmentRequired;
+    var unenrolled = try server.executeTypedHandlerWithBodyForTest(.POST, "/internal/v1/tables/docs/split", &table_params, "{\"split_key\":\"doc:m\"}", MetadataHttpServer.metadataRequestTableSplit);
+    defer unenrolled.deinit();
+    try std.testing.expectEqual(@as(u16, 409), unenrolled.status.code);
+    try std.testing.expectEqualStrings(routes.Routes.raft_mutation_outcome_not_proposed, unenrolled.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+    try std.testing.expectEqualStrings("true", unenrolled.headers.get(http_common.metadata_mutation_not_admitted_header).?);
 }
 
 test "metadata merge request validation rejects incompatible doc identity namespaces" {
@@ -8928,6 +8956,23 @@ test "table topology mutation non-application response never claims non-admissio
     try std.testing.expectEqual(@as(u16, 503), response.status.code);
     try std.testing.expectEqualStrings(routes.Routes.raft_mutation_outcome_not_applied, response.headers.get(routes.Routes.raft_mutation_outcome_header).?);
     try std.testing.expect(response.headers.get(http_common.metadata_mutation_not_admitted_header) == null);
+}
+
+test "store report conflicts preserve non-application and unknown outcomes separately" {
+    for ([_]anyerror{ error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown }) |err| {
+        var request = try httpx.Request.init(std.testing.allocator, .POST, "/internal/v1/nodes/1000/status/update");
+        defer request.deinit();
+        var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try MetadataHttpServer.nodeMutationError(&ctx, err);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        try std.testing.expectEqualStrings(
+            if (err == error.MetadataMutationNotApplied) routes.Routes.raft_mutation_outcome_not_applied else routes.Routes.raft_mutation_outcome_unknown,
+            response.headers.get(routes.Routes.raft_mutation_outcome_header).?,
+        );
+        try std.testing.expect(response.headers.get(http_common.metadata_mutation_not_admitted_header) == null);
+    }
 }
 
 test "metadata mutation pre-admission responses prove proposal was not admitted" {

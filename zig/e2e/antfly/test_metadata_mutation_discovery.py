@@ -30,7 +30,7 @@ from conftest import (
     internal_service_headers,
     setting_authority_header,
 )
-from helpers import execute_distributed_sql, wait_until
+from helpers import execute_distributed_sql, retryable_catalog_rebind, wait_until
 from replication_coverage import assert_catalog_outcome
 from test_graph import _add_taxonomy_to_hosted_table
 from test_system_catalog import _committed_sql_catalog_receipt
@@ -68,6 +68,8 @@ def metadata_transport_fault(monkeypatch, request):
     drop_sequence = mode == "sequence_reply"
     drop_schema = mode == "schema_reply"
     drop_table = mode == "drop_reply"
+    drop_create = mode in ("create_reply", "create_unconfirmed")
+    table_reply = drop_create or drop_schema or drop_table
     withheld_outcome = (
         "sql_sequence_outcome"
         if drop_sequence
@@ -87,9 +89,7 @@ def metadata_transport_fault(monkeypatch, request):
             with fault_lock:
                 stall = (
                     enabled.is_set()
-                    and not (
-                        prepared_action or drop_sequence or drop_schema or drop_table
-                    )
+                    and not (prepared_action or drop_sequence or table_reply)
                     and (stall_all or not observed.is_set())
                     and self.command == "GET"
                     and self.path == fault_path
@@ -107,18 +107,24 @@ def metadata_transport_fault(monkeypatch, request):
             # progress even when catalog requests have ordinary network latency.
             if (
                 enabled.is_set()
-                and not (drop_sequence or drop_schema or drop_table)
+                and not (drop_sequence or table_reply)
                 and self.path.startswith("/internal/v2/catalog/")
             ):
                 time.sleep(0.05)
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             call = (
                 json.loads(body)
-                if (prepared_action or drop_sequence)
-                and enabled.is_set()
+                if (prepared_action or drop_sequence or drop_create)
+                and (enabled.is_set() or (drop_create and observed.is_set()))
                 and self.command == "POST"
                 and self.path == "/internal/v1/system-catalog"
                 else {}
+            )
+            create = call.get("mutate", {}).get("mutation", {})
+            create_request = (
+                drop_create
+                and create.get("kind") == "table"
+                and create.get("action") == "create"
             )
             schema_request = (
                 drop_schema
@@ -144,7 +150,8 @@ def metadata_transport_fault(monkeypatch, request):
             ) == LOST_REPLY_SEQUENCE and "create" in sequence.get("operation", {})
             with fault_lock:
                 if committed_reply and (
-                    schema_request
+                    create_request
+                    or schema_request
                     or drop_request
                     or target_create
                     or mutation == committed_reply[0].mutation
@@ -154,6 +161,12 @@ def metadata_transport_fault(monkeypatch, request):
                     withheld_outcome is not None
                     and bool(committed_reply)
                     and call.get(withheld_outcome) == committed_reply[0].mutation
+                ) or (
+                    mode == "create_unconfirmed"
+                    and enabled.is_set()
+                    and bool(committed_reply)
+                    and call.get("resolve", {}).get("table")
+                    == committed_reply[0].mutation["mutate"]["mutation"]["name"]
                 )
             if block_outcome:
                 # Prevent the initiating API from confirming this command.
@@ -172,7 +185,7 @@ def metadata_transport_fault(monkeypatch, request):
                 },
                 timeout=10,
             ) as response:
-                if (schema_request or drop_request) and response.ok:
+                if (create_request or schema_request or drop_request) and response.ok:
                     with fault_lock:
                         if not committed_reply:
                             committed_reply.append(
@@ -352,6 +365,54 @@ def test_catalog_mutations_do_not_wait_for_diagnostic_status(
 
 
 @backups.both_replication_backends
+@pytest.mark.parametrize(
+    "metadata_transport_fault,confirmed",
+    [
+        pytest.param("create_reply", True, id="create_reply"),
+        pytest.param("create_unconfirmed", False, id="create_unconfirmed"),
+    ],
+    indirect=["metadata_transport_fault"],
+)
+def test_create_commit_lost_reply_is_observed_without_redelivery(
+    metadata_transport_fault, three_by_three_backup_cluster, replicated_api, confirmed
+):
+    cluster = three_by_three_backup_cluster
+    enabled, dropped, blocked, replies = metadata_transport_fault
+    api = replicated_api
+    table = "create_lost_reply"
+    enabled.set()
+    # Issue exactly one request. The gateway can prove the outcome with the
+    # private storage name that it generated before proposing the mutation.
+    response = api._request("POST", f"/tables/{table}", {"num_shards": 1})
+    assert dropped.is_set(), (response.status_code, response.text, cluster.debug_logs())
+    if confirmed:
+        assert response.status_code in (200, 201, 202), response.text
+    else:
+        assert blocked.is_set(), response.text
+        assert_catalog_outcome(response, "unknown-v1")
+        enabled.clear()
+    receipt = replies[0]
+    assert not receipt.replayed
+    resource = receipt.success["resource"]
+    assert resource["name"] == table
+    assert resource["storage_name"] == receipt.mutation["mutate"]["physical_name"]
+    assert resource["id"] > 0
+    topology = wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=1), timeout_s=90
+    )
+    assert topology and topology[0] == resource["id"], cluster.debug_logs()
+    lost = cluster.metadata_admin_urls.index(receipt.upstream)
+    survivors = tuple(i for i in range(len(cluster.metadata_procs)) if i != lost)
+    cluster.restart_cold_majority(metadata=True, voters=survivors)
+    assert wait_until(
+        lambda: cluster.refresh_table_identity(table, api.s), timeout_s=60
+    )
+    assert cluster.table_ids[table] == resource["id"]
+    assert api._request("GET", f"/tables/{table}").status_code == 200
+    assert not receipt.replayed
+
+
+@backups.both_replication_backends
 @pytest.mark.parametrize("metadata_transport_fault", ["drop_reply"], indirect=True)
 def test_lost_drop_reply_cannot_retire_a_same_name_successor(
     metadata_transport_fault, three_by_three_backup_cluster, replicated_api
@@ -394,13 +455,36 @@ def test_lost_drop_reply_cannot_retire_a_same_name_successor(
     )
     assert replacement and replacement[0] != initial[0], cluster.debug_logs()
 
-    # Simulate delayed delivery of the first binding at the catalog. A
-    # preflight refusal from a non-owner is insufficient evidence.
-    def rejected():
-        for origin in cluster.metadata_admin_urls:
+    # Physical names can change too. Exercise the ID guard against an
+    # existing name, and the two restore guards against a matching ID.
+    def replacement_name():
+        return next(
+            (
+                record["name"]
+                for snapshot in cluster.metadata_snapshots()
+                if snapshot is not None
+                for record in snapshot["tables"]
+                if int(record["table_id"]) == replacement[0]
+            ),
+            None,
+        )
+
+    current = wait_until(replacement_name, timeout_s=30)
+    assert current, cluster.debug_logs()
+    wrong_id = {**original.mutation, "table_name": current}
+    same_id = {**wrong_id, "expected_table_id": replacement[0]}
+    stale = [original.mutation, wrong_id]
+    for kind in ("catalog", "transition"):
+        stale.append({**same_id, "creation_fence": {kind: (1 << 63) - 1}})
+
+    # A preflight refusal from a non-owner is insufficient evidence.
+    def rejected(mutation):
+        for voter, origin in enumerate(cluster.metadata_admin_urls):
+            if cluster.metadata_procs[voter].poll() is not None:
+                continue
             result = requests.post(
                 origin + TABLE_MUTATION,
-                json=original.mutation,
+                json=mutation,
                 headers={
                     **internal_service_headers(),
                     "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
@@ -421,12 +505,24 @@ def test_lost_drop_reply_cannot_retire_a_same_name_successor(
             return True
         return False
 
-    assert wait_until(rejected, timeout_s=30), cluster.debug_logs()
-    cluster.restart_cold_majority(metadata=True)
+    for mutation in stale:
+        assert wait_until(lambda mutation=mutation: rejected(mutation), timeout_s=30), (
+            cluster.debug_logs()
+        )
+    # Recover without the server that returned the lost receipt. Its
+    # in-memory request history cannot protect the successor on this quorum.
+    stopped = cluster.metadata_admin_urls.index(original.upstream)
+    survivors = tuple(i for i in range(len(cluster.metadata_procs)) if i != stopped)
+    cluster.restart_cold_majority(metadata=True, voters=survivors)
+    for mutation in stale:
+        assert wait_until(lambda mutation=mutation: rejected(mutation), timeout_s=60), (
+            cluster.debug_logs()
+        )
     assert wait_until(
         lambda: cluster.refresh_table_identity(table, api.s), timeout_s=60
     )
     assert cluster.table_ids[table] == replacement[0]
+    cluster.assert_processes_alive(offline_metadata=stopped)
     assert not original.replayed
 
 
@@ -701,7 +797,11 @@ def test_sequence_prepare_reuses_durable_decoder_without_a_metadata_quorum(
     cluster = three_by_three_backup_cluster
     with requests.Session() as session:
         execute_distributed_sql(
-            cluster, session, cluster.data_api_urls[0], "CREATE SEQUENCE warmup"
+            cluster,
+            session,
+            cluster.data_api_urls[0],
+            "CREATE SEQUENCE warmup",
+            reprepare_sequence=True,
         )
 
         diagnostics = (
@@ -781,6 +881,32 @@ def test_sequence_prepare_reuses_durable_decoder_without_a_metadata_quorum(
         assert local_commits() == initial_commits + 1
 
 
+def test_sequence_reprepare_requires_an_idle_catalog_conflict_without_a_receipt():
+    refused = {
+        "code": "40001",
+        "message": (
+            "The table or policy definition changed before the statement could complete. "
+            "Prepare the statement again against the current schema and policies."
+        ),
+        "transaction_status": "idle",
+        "retryable": True,
+    }
+    assert retryable_catalog_rebind(refused)
+    for change in (
+        {"code": "40003"},
+        {"message": "The retained read snapshot is no longer available."},
+        {"retryable": False},
+        {"transaction_status": "active"},
+        {"transaction_id": "opaque"},
+        {"catalog_receipt": {"state": "unknown"}},
+        {"ddl_receipt": {}},
+        {"admission_outcome": "accepted"},
+        {"mutation_outcome": "committed_pending"},
+        {"rows_affected": 0},
+    ):
+        assert not retryable_catalog_rebind(refused | change)
+
+
 @backups.both_replication_backends
 @pytest.mark.parametrize("metadata_transport_fault", ["sequence_reply"], indirect=True)
 def test_sequence_receipt_recovers_lost_reply_on_cold_metadata_quorum(
@@ -790,7 +916,9 @@ def test_sequence_receipt_recovers_lost_reply_on_cold_metadata_quorum(
     enabled, dropped, exact_outcome, sequence_reply = metadata_transport_fault
     writer, observer = cluster.data_api_urls[:2]
     with requests.Session() as session:
-        execute_distributed_sql(cluster, session, writer, "CREATE SEQUENCE warmup")
+        execute_distributed_sql(
+            cluster, session, writer, "CREATE SEQUENCE warmup", reprepare_sequence=True
+        )
         enabled.set()
         response = session.post(
             writer + "/sql",
@@ -826,7 +954,11 @@ def test_sequence_receipt_recovers_lost_reply_on_cold_metadata_quorum(
         )
         assert int(recovered["catalog_revision"]) == original.success["revision"]
         fresh = execute_distributed_sql(
-            cluster, session, observer, "CREATE SEQUENCE after_lost_reply"
+            cluster,
+            session,
+            observer,
+            "CREATE SEQUENCE after_lost_reply",
+            reprepare_sequence=True,
         )["catalog_receipt"]
         assert (
             fresh["state"] == "committed"

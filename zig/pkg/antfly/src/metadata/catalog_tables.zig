@@ -36,12 +36,16 @@ pub fn Callbacks(comptime Session: type, comptime projection: Projection) type {
             if (projection == .assist) convergence.afterCommit(svc, name);
         }
 
-        pub fn create(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, spec: tables_api.CreateTableRequest) !void {
+        pub fn createWithReceipt(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, spec: tables_api.CreateTableRequest) !?@import("topology_protocol.zig").CreateReceipt {
             return createWithContext(ptr, a, .{}, table, spec);
         }
 
-        pub fn createWithContext(ptr: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, table: []const u8, spec: tables_api.CreateTableRequest) !void {
-            return Call.invoke(ptr, request, table_topology_mutations.create, .{ a, request, table, spec });
+        pub fn create(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, spec: tables_api.CreateTableRequest) !void {
+            _ = try createWithContext(ptr, a, .{}, table, spec);
+        }
+
+        pub fn createWithContext(ptr: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, table: []const u8, spec: tables_api.CreateTableRequest) !?@import("topology_protocol.zig").CreateReceipt {
+            return try Call.invoke(ptr, request, table_topology_mutations.createWithReceipt, .{ a, request, table, spec });
         }
 
         pub fn replace(ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {

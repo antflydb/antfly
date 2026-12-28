@@ -34,7 +34,7 @@ from typing import NamedTuple
 from urllib.parse import quote, urlsplit
 
 from hosted_agent_recovery import MetadataCluster, server_command
-from voter_resources import sample_voters
+from voter_resources import APPEND_SYNC_TRACE, sample_voters
 from history_recovery import (
     audit_history_transfer,
     check_history,
@@ -343,6 +343,24 @@ def definite_write_rejection(status, body):
     if code == "transaction_precommit_aborted" and problem.get("status") == "aborted":
         return "precommit"
     return None
+
+
+def unknown_stateless_conflict(status, body):
+    """Require the server to forbid replay of an unkeyed, uncertain write."""
+    if status != 409:
+        return False
+    if body == b"write outcome unknown":
+        return True
+    try:
+        problem = json.loads(body)
+    except ValueError:
+        return False
+    return (
+        isinstance(problem, dict)
+        and problem.get("code") == "transaction_outcome_unknown"
+        and problem.get("retryable") is False
+        and problem.get("status") is None
+    )
 
 
 def check_counter_history(histories):
@@ -1180,6 +1198,7 @@ def measure_public_voter_crash(
     *,
     indexed,
     voters=None,
+    sync_logs=None,
     payload_bytes=0,
 ):
     """Measure a writer kill during public traffic without replaying unknown writes."""
@@ -1250,14 +1269,7 @@ def measure_public_voter_crash(
                     # Transport loss and uncertain outcomes are checked by key
                     # on the recovered quorum instead of submitting them again.
                     if outage_started and (
-                        status in (503, 504)
-                        or (
-                            status == 409
-                            and (
-                                body == b"write outcome unknown"
-                                or b'"code":"transaction_outcome_unknown"' in body
-                            )
-                        )
+                        status in (503, 504) or unknown_stateless_conflict(status, body)
                     ):
                         return False, retries
                     raise AssertionError((status, body, key))
@@ -1325,7 +1337,7 @@ def measure_public_voter_crash(
                 ready_to_crash.notify()
 
     with (
-        sample_voters(voters) as resources,
+        sample_voters(voters, sync_logs=sync_logs) as resources,
         ThreadPoolExecutor(max_workers=clients) as pool,
     ):
         futures = [pool.submit(client, index) for index in range(clients)]
@@ -1593,6 +1605,7 @@ def measure_public_mixed_rows(
     catalog_crash=None,
     catalog_cluster=None,
     voters=None,
+    sync_logs=None,
 ):
     table_path = "/db/v1/tables/placed"
     batch_url = writer + table_path + "/batch"
@@ -1780,7 +1793,7 @@ def measure_public_mixed_rows(
 
     first_index = quepaxa_applied_index(checkpoint) if checkpoint else None
     with (
-        sample_voters(voters) as resources,
+        sample_voters(voters, sync_logs=sync_logs) as resources,
         ThreadPoolExecutor(max_workers=clients + catalog_workers) as pool,
     ):
         futures = [
@@ -2555,6 +2568,22 @@ class NativeFkRecoveryFaults:
         faults = self
 
         class Handler(BaseHTTPRequestHandler):
+            # The data nodes poll these endpoints continuously. A fresh pair
+            # of loopback connections per poll can exhaust the host's ports
+            # before the fault under test. Keep a private upstream per client.
+            protocol_version = "HTTP/1.1"
+
+            def handle(self):
+                self.connection.settimeout(15)
+                with closing(
+                    http.client.HTTPConnection(target.hostname, target.port, timeout=15)
+                ) as self.upstream:
+                    try:
+                        super().handle()
+                    except (BrokenPipeError, ConnectionResetError):
+                        # A data voter can die while waiting for another call.
+                        pass
+
             def log_message(self, *_):
                 pass
 
@@ -2595,15 +2624,15 @@ class NativeFkRecoveryFaults:
                     if key.lower() not in ("host", "connection")
                 }
                 try:
-                    with closing(
-                        http.client.HTTPConnection(
-                            target.hostname, target.port, timeout=15
-                        )
-                    ) as upstream:
-                        upstream.request(
-                            self.command, self.path, body=body, headers=headers
-                        )
-                        response = upstream.getresponse()
+                    upstream = self.upstream
+                    # The previous reply was read in full. Discard a socket
+                    # closed by a voter restart before sending anything new.
+                    if upstream.sock and select.select([upstream.sock], [], [], 0)[0]:
+                        upstream.close()
+                    upstream.request(
+                        self.command, self.path, body=body, headers=headers
+                    )
+                    with upstream.getresponse() as response:
                         payload = response.read()
                         self.send_response(response.status)
                         for key, value in response.getheaders():
@@ -2617,6 +2646,7 @@ class NativeFkRecoveryFaults:
                         self.end_headers()
                         self.wfile.write(payload)
                 except (OSError, http.client.HTTPException):
+                    # The voter might have accepted a mutation. Never replay it.
                     self.close_connection = True
 
             do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = forward
@@ -5338,6 +5368,21 @@ SNAPSHOT_VOLUME_BYTES = 2 * 1024**3
 LINUX_SCRATCH_RESERVE_BYTES = 512 * 1024
 
 
+def assert_storage_error_transport(path, offset):
+    # Healthy peers can finish a write even when the blocked voter's
+    # background worker loses its typed error at the runtime boundary.
+    assert path.stat().st_size >= offset, f"Voter log truncated: {path}"
+    with path.open("rb") as log:
+        log.seek(offset)
+        for line in log:
+            if (
+                b"runtime boundary unclassified" in line
+                or b"untransportable error" in line
+                or b"RuntimeBoundaryFailure" in line
+            ):
+                raise AssertionError((path, line[:512]))
+
+
 @contextmanager
 def isolated_full_disk_volume(home, *, size_bytes=SCRATCH_VOLUME_BYTES):
     """Mount a bounded scratch filesystem for one voter."""
@@ -5625,8 +5670,7 @@ def assert_initial_placement(
     mixed_resources=False,
     public_read_history_writers=0,
     public_read_history_lost_replies=False,
-    wal_disk_full=False,
-    wal_disk_full_scope="wal",
+    disk_full_scope=None,
     mixed_row_lifecycle=False,
     mixed_contended=False,
     mixed_catalog_creates=0,
@@ -6024,8 +6068,8 @@ def assert_initial_placement(
         home = cluster.root / f"data-{node_id}"
         home.mkdir(exist_ok=True)
         logs[node_id] = (
-            cluster.root / "data-100-process.log"
-            if wal_disk_full and node_id == 100
+            cluster.root / f"data-{node_id}-process.log"
+            if disk_full_scope
             else home / "process.log"
         )
         executable = binary
@@ -6353,7 +6397,12 @@ def assert_initial_placement(
                         pool, survivors[0], 27, release_replies
                     )
                     dropped.append(task)
-                    assert status in (409, 503, 504), (status, body[:300])
+                    # The proxy discarded the reply, but the upstream
+                    # response must still give a direct caller safe advice.
+                    # A generic conflict does not describe an uncertain vote.
+                    assert status in (503, 504) or unknown_stateless_conflict(
+                        status, body
+                    ), (status, body[:300])
                     isolated_rejection = definite_write_rejection(status, body)
                 blocked_read_statuses = list(
                     pool.map(lambda voter: observe(voter, unavailable=True), ids)
@@ -6468,8 +6517,10 @@ def assert_initial_placement(
             flush=True,
         )
 
-    def assert_public_wal_disk_full(stores, group):
-        full, writer, stopped = ids
+    def assert_public_data_disk_full(stores, group, writer):
+        # Leave the healthy writer running when remounting the follower.
+        # With Raft it must be the current leader for the first write.
+        full, stopped = (voter for voter in ids if voter != writer)
         home = cluster.root / f"data-{full}"
         batch_path = "/db/v1/tables/placed/batch"
         read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
@@ -6479,8 +6530,9 @@ def assert_initial_placement(
             "wal": group_dir / f"node-{full}" / "wal",
             "projection": group_dir / "table-db",
             "voter": home,
-        }[wal_disk_full_scope]
-        projection_only = wal_disk_full_scope == "projection"
+        }[disk_full_scope]
+        projection_only = disk_full_scope == "projection"
+        assert projection_only or quepaxa_data
         processes[full].kill()
         processes[full].wait(timeout=15)
         fault_resources.enter_context(
@@ -6490,6 +6542,42 @@ def assert_initial_placement(
         )
         start_data(full)
         stores = await_data_restarts(stores, (full,), read_path)
+        full_process = processes[full]
+        endpoint = stores[writer]["api_url"]
+        full_endpoint = stores[full]["api_url"]
+
+        def read_document(gateway, path, timeout):
+            if path == local_read_path:
+                service_headers = {
+                    "X-Antfly-Trusted-Principal": service_token(cluster.credentials),
+                }
+                return json_request(
+                    gateway + path, "GET", headers=service_headers, timeout=timeout
+                )
+            return json_request(gateway + path, "GET", timeout=timeout)
+
+        def await_document(gateway, path, deadline):
+            last_read = None
+            while True:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, (gateway, path, last_read)
+                assert full_process.poll() is None and processes[full] is full_process
+                try:
+                    status, body = read_document(gateway, path, min(12, remaining))
+                except TimeoutError:
+                    last_read = "timeout"
+                    continue
+                if status == 200:
+                    return json.loads(body)
+                last_read = (status, body[:500])
+                assert status in (503, 504), (gateway, path, last_read)
+                time.sleep(0.1)
+
+        # A routed read alone can succeed even if the remounted replica
+        # has yet to open its local index and apply the seed.
+        if projection_only:
+            seed = await_document(full_endpoint, local_read_path, time.monotonic() + 60)
+            assert seed["count"] == 1, seed
         for voter in ids:
             assert_mixed_document(stores[voter]["api_url"], "first", 1, False)
         processes[stopped].kill()
@@ -6514,19 +6602,10 @@ def assert_initial_placement(
             ],
             "sync_level": "write",
         }
-        headers = {"Idempotency-Key": f"{group}:full-disk"}
-        endpoint = stores[writer]["api_url"]
-        full_endpoint = stores[full]["api_url"]
-
-        def read_document(gateway, path, timeout):
-            if path == local_read_path:
-                service_headers = {
-                    "X-Antfly-Trusted-Principal": service_token(cluster.credentials),
-                }
-                return json_request(
-                    gateway + path, "GET", headers=service_headers, timeout=timeout
-                )
-            return json_request(gateway + path, "GET", timeout=timeout)
+        # Ordinary Raft tables do not accept identified writes. Both
+        # engines must recover the acknowledged increment. Only replay
+        # non-idempotent mutations when the fixture has a durable key.
+        headers = {"Idempotency-Key": f"{group}:full-disk"} if quepaxa_data else None
 
         def expect_unavailable_write(status, body):
             assert status in (409, 503, 504), (status, body)
@@ -6538,6 +6617,7 @@ def assert_initial_placement(
         )
         write_status = status
         read_statuses = []
+        projection_read_ms = None
         routed_read_status = None
         failed_direct_write = None
         if projection_only:
@@ -6547,18 +6627,15 @@ def assert_initial_placement(
             )
             # The public gateway can still route to the healthy projection.
             # A direct group read must wait for the full voter's own apply.
+            started = time.monotonic_ns()
             status, body = read_document(full_endpoint, local_read_path, 12)
+            projection_read_ms = round((time.monotonic_ns() - started) / 1e6, 3)
             assert status in (503, 504), (status, body[:500])
             read_statuses.append(status)
             routed_read_status, body = read_document(full_endpoint, read_path, 12)
-            if routed_read_status == 200:
-                document = json.loads(body)
-                assert document["count"] == 2 and document["payload"] == payload
-            else:
-                assert routed_read_status in (503, 504), (
-                    routed_read_status,
-                    body[:500],
-                )
+            assert routed_read_status == 200, (routed_read_status, body[:500])
+            document = json.loads(body)
+            assert document["count"] == 2 and document["payload"] == payload
         else:
             expect_unavailable_write(status, body)
             for gateway in (endpoint, full_endpoint):
@@ -6590,22 +6667,23 @@ def assert_initial_placement(
         assert processes[full].poll() is None
         start_data(stopped)
         healthy = await_data_restarts(stores, (stopped,))
-        deadline = time.monotonic() + 60
-        while True:
-            remaining = deadline - time.monotonic()
-            assert remaining > 0, (status, body)
-            status, body = json_request(
-                endpoint + batch_path,
-                "POST",
-                increment,
-                headers=headers,
-                timeout=remaining,
-            )
-            if status == 201:
-                assert json.loads(body)["status"] == "committed", body
-                break
-            expect_unavailable_write(status, body)
-            time.sleep(0.1)
+        if headers is not None:
+            deadline = time.monotonic() + 60
+            while True:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, (status, body)
+                status, body = json_request(
+                    endpoint + batch_path,
+                    "POST",
+                    increment,
+                    headers=headers,
+                    timeout=remaining,
+                )
+                if status == 201:
+                    assert json.loads(body)["status"] == "committed", body
+                    break
+                expect_unavailable_write(status, body)
+                time.sleep(0.1)
 
         def expect_recovered_row(gateway, count=2):
             assert_mixed_document(gateway, "first", count, False, cold=True)
@@ -6623,21 +6701,21 @@ def assert_initial_placement(
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             assert processes[full].poll() is None
-            with logs[full].open("rb") as log:
-                log.seek(full_log_offset)
-                recovery_log = log.read()
-                assert reopened.encode() not in recovery_log, (
-                    "WAL reopened under pressure"
-                )
-                assert reopening_failed.encode() not in recovery_log, (
-                    "WAL replay attempted under pressure"
-                )
+            if quepaxa_data:
+                with logs[full].open("rb") as log:
+                    log.seek(full_log_offset)
+                    recovery_log = log.read()
+                    assert reopened.encode() not in recovery_log, (
+                        "WAL reopened under pressure"
+                    )
+                    assert reopening_failed.encode() not in recovery_log, (
+                        "WAL replay attempted under pressure"
+                    )
             time.sleep(0.1)
         reserved_bytes = filler.stat().st_size
         available_bytes_under_pressure = shutil.disk_usage(pressure_volume).free
         processes[writer].kill()
         processes[writer].wait(timeout=15)
-        full_process = processes[full]
         space_restored_at = time.monotonic()
         restore_scratch_volume_space(filler)
 
@@ -6648,30 +6726,21 @@ def assert_initial_placement(
             (full_endpoint, local_read_path if projection_only else read_path),
             (healthy[stopped]["api_url"], read_path),
         ):
-            while True:
-                remaining = deadline - time.monotonic()
-                assert remaining > 0, (gateway, status, body)
-                assert full_process.poll() is None and processes[full] is full_process
-                try:
-                    status, body = read_document(
-                        gateway, lookup_path, min(12, remaining)
-                    )
-                except TimeoutError:
-                    continue
-                if status == 200:
-                    document = json.loads(body)
-                    assert document["count"] == 2 and document["payload"] == payload
-                    break
-                assert status in (503, 504), (gateway, status, body)
-                time.sleep(0.1)
-        assert (reopened in logs[full].read_text()) == (not projection_only)
-        status, body = json_request(
-            full_endpoint + batch_path, "POST", increment, headers=headers, timeout=35
-        )
-        assert status == 201 and json.loads(body)["status"] == "committed", (
-            status,
-            body,
-        )
+            document = await_document(gateway, lookup_path, deadline)
+            assert document["count"] == 2 and document["payload"] == payload
+        if headers is not None:
+            assert (reopened in logs[full].read_text()) == (not projection_only)
+            status, body = json_request(
+                full_endpoint + batch_path,
+                "POST",
+                increment,
+                headers=headers,
+                timeout=35,
+            )
+            assert status == 201 and json.loads(body)["status"] == "committed", (
+                status,
+                body,
+            )
         expect_recovered_row(full_endpoint)
 
         fresh_increment = {
@@ -6683,7 +6752,11 @@ def assert_initial_placement(
             ],
             "sync_level": "write",
         }
-        live_headers = {"Idempotency-Key": f"{group}:after-live-wal-reopen"}
+        live_headers = (
+            {"Idempotency-Key": f"{group}:after-live-wal-reopen"}
+            if quepaxa_data
+            else None
+        )
         status, body = json_request(
             full_endpoint + batch_path,
             "POST",
@@ -6708,6 +6781,8 @@ def assert_initial_placement(
                 (increment, headers),
                 (fresh_increment, live_headers),
             ):
+                if batch_headers is None:
+                    continue
                 status, body = json_request(
                     gateway + batch_path,
                     "POST",
@@ -6735,18 +6810,22 @@ def assert_initial_placement(
         assert_scan_and_query(
             restarted[full]["api_url"], restarted[stopped]["api_url"], 4
         )
+        assert_storage_error_transport(logs[full], full_log_offset)
         print(
             json.dumps(
                 {
-                    "phase": "quepaxa_wal_disk_full_recovery",
-                    "pressure_scope": wal_disk_full_scope,
+                    "phase": "data_disk_full_recovery",
+                    "engine": metadata_backend,
+                    "replayed_identified_writes": headers is not None,
+                    "pressure_scope": disk_full_scope,
                     "isolated_volume_bytes_written": reserved_bytes,
                     "available_bytes_under_pressure": available_bytes_under_pressure,
                     "write_status_during_pressure": write_status,
-                    "unavailable_write_status": None
-                    if projection_only
-                    else write_status,
+                    "unavailable_write_status": (
+                        None if projection_only else write_status
+                    ),
                     "unavailable_read_statuses": read_statuses,
+                    "full_projection_read_ms": projection_read_ms,
                     "routed_read_status_during_projection_pressure": routed_read_status,
                     "unavailable_full_voter_write_status": failed_direct_write,
                     "live_recovered_voters": [full, stopped],
@@ -6760,9 +6839,13 @@ def assert_initial_placement(
             flush=True,
         )
 
-    def measured_voters():
-        if mixed_resources:
-            return {"metadata": cluster.processes, "data": processes}
+    def voter_sampling():
+        if not mixed_resources:
+            return {}
+        options = {"voters": {"metadata": cluster.processes, "data": processes}}
+        if os.getenv(APPEND_SYNC_TRACE) == "1":
+            options["sync_logs"] = {"metadata": cluster.logs, "data": logs}
+        return options
 
     def assert_public_voter_crash(stores, writer_id, group):
         survivor_ids = tuple(voter for voter in ids if voter != writer_id)
@@ -6773,7 +6856,7 @@ def assert_initial_placement(
             endpoints,
             processes[writer_id],
             *mixed_rows,
-            voters=measured_voters(),
+            **voter_sampling(),
             indexed=indexed,
             payload_bytes=crash_payload_bytes,
         )
@@ -12396,8 +12479,10 @@ def assert_initial_placement(
                         assert (
                             status == 201 and json.loads(body)["status"] == "committed"
                         ), (status, body)
-                        if wal_disk_full:
-                            assert_public_wal_disk_full(stores, next(iter(groups)))
+                        if disk_full_scope:
+                            assert_public_data_disk_full(
+                                stores, next(iter(groups)), ids[1]
+                            )
                             return intents
                         if public_read_history_writers:
                             assert_public_read_history(stores, 100)
@@ -12431,7 +12516,7 @@ def assert_initial_placement(
                                 catalog_kind=mixed_catalog_kind,
                                 catalog_crash=mixed_catalog_crash,
                                 catalog_cluster=cluster,
-                                voters=measured_voters(),
+                                **voter_sampling(),
                                 write_admission_limit=write_admission_limit,
                                 read_concurrency=read_concurrency,
                             )
@@ -12604,6 +12689,9 @@ def assert_initial_placement(
                         status,
                         body,
                     )
+                    if disk_full_scope:
+                        assert_public_data_disk_full(stores, next(iter(groups)), leader)
+                        return intents
                     if public_read_history_writers:
                         assert_public_read_history(stores, leader)
                         return intents
@@ -12631,7 +12719,7 @@ def assert_initial_placement(
                             catalog_kind=mixed_catalog_kind,
                             catalog_crash=mixed_catalog_crash,
                             catalog_cluster=cluster,
-                            voters=measured_voters(),
+                            **voter_sampling(),
                             write_admission_limit=write_admission_limit,
                             read_concurrency=read_concurrency,
                         )
@@ -13518,6 +13606,7 @@ def exercise_catalog_disk_full(
         status, body, _ = submit(full, fresh)
         success_receipt(status, body)
         check_table(stopped, fresh, "committed by the restored majority")
+        assert_storage_error_transport(cluster.logs[full], offset)
         print(
             json.dumps(
                 {
@@ -14781,14 +14870,9 @@ if __name__ == "__main__":
         help="Exhaust isolated filesystems for a QuePaxa metadata voter and its application store.",
     )
     parser.add_argument(
-        "--quepaxa-wal-disk-full",
-        action="store_true",
-        help="Exhaust an isolated filesystem mounted for one QuePaxa data voter.",
-    )
-    parser.add_argument(
-        "--quepaxa-wal-disk-full-scope",
-        choices=("wal", "projection", "voter"),
-        help="Put the WAL, table store, or full voter on the scratch volume (default: wal).",
+        "--data-disk-full",
+        choices=("projection", "wal", "voter"),
+        help="Exhaust a data voter's application store on either engine, or its WAL or entire root on QuePaxa.",
     )
     parser.add_argument(
         "--crash-payload-bytes",
@@ -15072,14 +15156,12 @@ if __name__ == "__main__":
             "--quepaxa-catalog-disk-full requires macOS or Linux, an empty --root, and a "
             "dedicated QuePaxa metadata workload."
         )
-    if args.quepaxa_wal_disk_full_scope and not args.quepaxa_wal_disk_full:
-        parser.error("--quepaxa-wal-disk-full-scope requires --quepaxa-wal-disk-full")
-    if args.quepaxa_wal_disk_full and (
+    if args.data_disk_full and (
         sys.platform not in ("darwin", "linux")
         or args.root is None
         or args.data_binary is None
-        or args.metadata_backend != "quepaxa"
-        or not args.quepaxa_data
+        or (args.metadata_backend == "quepaxa") != args.quepaxa_data
+        or (not args.quepaxa_data and args.data_disk_full != "projection")
         or matching_backend_scenario
         or args.mixed_rows
         or args.five_voter_data
@@ -15089,8 +15171,9 @@ if __name__ == "__main__":
         or args.sql_sequence
     ):
         parser.error(
-            "--quepaxa-wal-disk-full requires macOS or Linux, an empty --root, and a dedicated "
-            "three-voter workload with QuePaxa metadata and data."
+            "--data-disk-full requires macOS or Linux, an empty --root, --data-binary, "
+            "and a dedicated three-voter workload with matching engines. "
+            "Only projection pressure is supported on Raft."
         )
     if args.five_voter_data and (
         args.metadata_backend != "quepaxa"
@@ -15109,6 +15192,7 @@ if __name__ == "__main__":
         if not (
             args.mixed_rows
             or matching_backend_scenario
+            or args.data_disk_full
             or args.restore_coordinator
             or args.metadata_catalog_lost_reply
         ):
@@ -15292,7 +15376,7 @@ if __name__ == "__main__":
                 "be repeated safely."
             )
             raise SystemExit(0)
-        if args.mixed_rows or matching_backend_scenario or args.quepaxa_wal_disk_full:
+        if args.mixed_rows or matching_backend_scenario or args.data_disk_full:
             five_voter_modes = {
                 "five-live": "automatic",
                 "five-outage": "outage",
@@ -15361,8 +15445,7 @@ if __name__ == "__main__":
                 public_read_history_writers=args.public_read_history_writers
                 or int(args.public_read_history),
                 public_read_history_lost_replies=args.public_read_history_lost_replies,
-                wal_disk_full=args.quepaxa_wal_disk_full,
-                wal_disk_full_scope=args.quepaxa_wal_disk_full_scope or "wal",
+                disk_full_scope=args.data_disk_full,
                 previous_replacement_metadata_binary=args.replacement_previous_metadata_binary.resolve()
                 if args.replacement_previous_metadata_binary
                 else None,
@@ -15420,7 +15503,7 @@ if __name__ == "__main__":
                 args.mixed_rows
                 or args.voter_rejoin
                 or args.voter_replacement
-                or args.quepaxa_wal_disk_full
+                or args.data_disk_full
                 or args.public_read_history
             ):
                 raise SystemExit(0)

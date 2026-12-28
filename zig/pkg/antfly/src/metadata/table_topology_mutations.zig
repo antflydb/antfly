@@ -143,6 +143,18 @@ pub fn create(
     table_name: []const u8,
     req: tables_api.CreateTableRequest,
 ) !void {
+    _ = try createWithReceipt(svc, alloc, request, table_name, req);
+}
+
+/// The ID belongs to the command verified under the table mutation lock.
+/// A later name lookup can observe a subsequent incarnation.
+pub fn createWithReceipt(
+    svc: anytype,
+    alloc: std.mem.Allocator,
+    request: operation.RequestContext,
+    table_name: []const u8,
+    req: tables_api.CreateTableRequest,
+) !topology_protocol.CreateReceipt {
     try request.ensureActive();
     // Schema-derived algebraic definitions are a public transport shape, not a
     // durable catalog shape. Normalize at the transport-neutral admission
@@ -192,6 +204,9 @@ pub fn create(
         table.table_id = try svc.resolveTableCreateIdentity(table.table_id);
     }
     const transition_generation = try svc.captureTableCreateGeneration(alloc, table.table_id);
+    // Apply advances this exact generation once when it inserts the table,
+    // including object tables with no ranges.
+    const created_generation = std.math.add(u64, transition_generation, 1) catch return error.TableTransitionGenerationExhausted;
     var identity_bytes: [8]u8 = undefined;
     std.mem.writeInt(u64, &identity_bytes, table.table_id, .little);
     const storage_generation = if (table.table_id == original_table_id) transition_generation else std.hash.Wyhash.hash(transition_generation, &identity_bytes);
@@ -223,6 +238,7 @@ pub fn create(
     };
     unlockTableCatalogMutation(svc, table_name);
     catalog_locked = false;
+    return .{ .table_id = table.table_id, .fence = .{ .transition = created_generation } };
 }
 
 /// Atomically publishes a backup manifest as one fresh physical table
@@ -335,6 +351,15 @@ pub fn drop(
     };
     defer admission.deinit(alloc);
     target.check(admission.table_id) catch return error.TableDropBindingChanged;
+    // Read a scoped reservation's revision after capturing its transition.
+    // Any later replacement also fails the transition CAS at application.
+    const revision = if (target.creation_fence != null and target.creation_fence.? == .catalog) blk: {
+        if (comptime !@hasDecl(@typeInfo(@TypeOf(svc)).pointer.child, "projectedStore"))
+            return error.TableTopologyProtocolUpgradeRequired;
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        break :blk (try store.systemCatalogMeta(alloc, svc.metadata_group_id)).revision;
+    } else null;
+    try target.checkCreation(admission.expected_transition_generation, revision);
 
     _ = try transition_commit.apply(svc, request, .{
         .apply_table_topology = .{ .drop = .{

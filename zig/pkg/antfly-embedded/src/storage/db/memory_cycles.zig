@@ -474,25 +474,6 @@ test "ordinal transition recall agrees with individual searches for every cohort
     }
 }
 
-// Only bind mallinfo2 where the target libc exports it. Its arena
-// reservation includes the free list. Large mmaps are a separate total.
-const have_mallinfo = builtin.os.tag == .linux and builtin.link_libc and builtin.abi.isGnu() and std.c.versionCheck(.{ .major = 2, .minor = 33, .patch = 0 });
-const Glibc = if (have_mallinfo) struct {
-    const Info = extern struct {
-        arena: usize,
-        ordblks: usize,
-        smblks: usize,
-        hblks: usize,
-        hblkhd: usize,
-        usmblks: usize,
-        fsmblks: usize,
-        uordblks: usize,
-        fordblks: usize,
-        keepcost: usize,
-    };
-    extern "c" fn mallinfo2() Info;
-} else struct {};
-
 const WalNode = @import("../vector_wal_view.zig").Node;
 
 fn countNodes(root: ?*const WalNode) usize {
@@ -597,11 +578,6 @@ const Sample = struct {
         if (proc.malloc_available) {
             self.malloc_used = proc.malloc_allocated_bytes;
             self.malloc_reserved = proc.malloc_zone_bytes;
-        }
-        if (comptime have_mallinfo) {
-            const info = Glibc.mallinfo2();
-            self.malloc_used = info.uordblks + info.hblkhd;
-            self.malloc_reserved = info.arena + info.hblkhd;
         }
         if (c.census) |ledger| {
             if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_ORIGINS")) try ledger.owners(c, self.phase, self.cycle);

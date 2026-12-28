@@ -4053,7 +4053,11 @@ pub fn metadataApplyStoreProjection(
             const Input = struct { current: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord, term: u64 = 0, index: u64 = 0 };
             var parsed = std.json.parseFromSlice(Input, alloc, request.key.slice(), .{}) catch |err| break :blk storageOwnerStatusFromError(err);
             defer parsed.deinit();
-            const value = (if (request.arg0 == 1) handle.store.tableDefinitionReplacementRejected(alloc, request.group_id, parsed.value.term, parsed.value.index, parsed.value.current, parsed.value.replacement) else handle.store.resolverNamespaceReplacementMatches(alloc, request.group_id, parsed.value.current, parsed.value.replacement)) catch |err| break :blk storageOwnerStatusFromError(err);
+            if (request.arg0 == 1) {
+                const outcome = handle.store.tableDefinitionReplacementOutcome(alloc, request.group_id, parsed.value.term, parsed.value.index, parsed.value.current, parsed.value.replacement) catch |err| break :blk storageOwnerStatusFromError(err);
+                break :blk metadataProjectionJson(alloc, out_json, outcome);
+            }
+            const value = handle.store.resolverNamespaceReplacementMatches(alloc, request.group_id, parsed.value.current, parsed.value.replacement) catch |err| break :blk storageOwnerStatusFromError(err);
             break :blk metadataProjectionJson(alloc, out_json, value);
         },
         .catalog_cursor => blk: {
@@ -4431,40 +4435,26 @@ fn metadataSessionReadPrefixPage(read: *MetadataSessionRead, prefix: []const u8,
     defer scope.close();
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(read.alloc);
-    var entry = try cursor.seekAtOrAfter(if (after.len == 0) prefix else after);
-    if (entry != null and after.len != 0 and std.mem.eql(u8, entry.?.key, after)) entry = try cursor.next();
-    const session_record = @import("../metadata/transaction_session_record.zig");
-    var checked_generation = false;
-    var cache_generation: ?u64 = null;
-    var count: usize = 0;
-    while (entry) |row| {
-        if (!std.mem.startsWith(u8, row.key, prefix)) break;
-        const value = scope.getRange(row.key, 0, length) catch |err| switch (err) {
-            error.EndOfStream, error.NotFound => &.{},
-            error.Unsupported => cached: {
-                if (!checked_generation) {
-                    cache_generation = try session_record.cachedPrefixGeneration(&scope, read.alloc, read.group);
-                    checked_generation = true;
-                }
-                const generation = cache_generation orelse break :cached &.{};
-                const cached = session_record.cachedRangeForGeneration(&scope, read.alloc, read.group, row.key[read.prefix.len..], 0, length, generation) catch |cache_err| switch (cache_err) {
-                    error.EndOfStream => null,
-                    else => return cache_err,
-                };
-                break :cached cached orelse &.{};
-            },
-            else => return err,
-        };
-        var lengths: [4]u8 = undefined;
-        std.mem.writeInt(u16, lengths[0..2], @intCast(row.key.len), .little);
-        std.mem.writeInt(u16, lengths[2..4], @intCast(value.len), .little);
-        try bytes.appendSlice(read.alloc, &lengths);
-        try bytes.appendSlice(read.alloc, row.key);
-        try bytes.appendSlice(read.alloc, value);
-        count += 1;
-        if (count == 64) break;
-        entry = try cursor.next();
-    }
+    const Encoder = struct {
+        alloc: std.mem.Allocator,
+        output: *std.ArrayList(u8),
+
+        pub fn add(self: @This(), key: []const u8, value: []const u8) !void {
+            var lengths: [4]u8 = undefined;
+            std.mem.writeInt(u16, lengths[0..2], std.math.cast(u16, key.len) orelse return error.InvalidTransactionSessionRecord, .little);
+            std.mem.writeInt(u16, lengths[2..4], @intCast(value.len), .little);
+            try self.output.appendSlice(self.alloc, &lengths);
+            try self.output.appendSlice(self.alloc, key);
+            try self.output.appendSlice(self.alloc, value);
+        }
+    };
+    const page: @import("../metadata/transaction_session_record.zig").PrefixPage = .{
+        .group = read.group,
+        .prefix = prefix,
+        .after = if (after.len == 0) null else after,
+        .length = length,
+    };
+    try page.visit(read.alloc, &cursor, &scope, Encoder{ .alloc = read.alloc, .output = &bytes });
     const owned = try bytes.toOwnedSlice(read.alloc);
     out.* = .{ .ptr = if (owned.len == 0) null else owned.ptr, .len = @intCast(owned.len) };
 }
@@ -7026,7 +7016,11 @@ pub fn storageOwnerReconcile(
     const inspect = request.version == kernel_owner_abi.inspect_reconcile_version;
     if (inspect and (request.repair_only != 1 or request.advance_index_repair != 0 or
         request.schema_json.len == 0 or request.target_index_name.len != 0)) return .invalid_argument;
-    if (!staged and !inspect and request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const backup_repair = request.version == kernel_owner_abi.backup_repair_version;
+    if (backup_repair and (request.repair_only != 1 or request.advance_index_repair != 1 or
+        request.repair_controls.replica_local_only != 1 or request.repair_controls.activation_allowed == null or
+        request.schema_json.len != 0 or request.indexes_json.len != 0)) return .invalid_argument;
+    if (!staged and !inspect and !backup_repair and request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     out_result.* = .{};
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
@@ -7041,6 +7035,13 @@ pub fn storageOwnerReconcile(
         }
     }
     var controls = OwnerRepairControls{ .wire = request.repair_controls };
+    if (backup_repair) {
+        out_result.state = .busy;
+        if (!(handle.db.backupAllowsReplicaRepair() catch |err| return storageOwnerStatusFromError(err))) return .ok;
+        if (handle.db.restoreRuntimeRepairNeeded() catch |err| return storageOwnerStatusFromError(err)) return .ok;
+        if (OwnerRepairControls.cancelled(&controls) or OwnerRepairControls.yieldRequested(&controls) or
+            !(OwnerRepairControls.activationAllowed(&controls) catch |err| return storageOwnerStatusFromError(err))) return .ok;
+    }
     const reconciled = if (request.repair_only != 0)
         local_write.repairStorageKernelOwnerDb(handle.alloc, &handle.db, if (request.target_index_name.slice().len == 0) null else request.target_index_name.slice(), request.advance_index_repair != 0, controls.options()) catch |err| return storageOwnerStatusFromError(err)
     else

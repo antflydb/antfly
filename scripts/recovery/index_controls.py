@@ -715,6 +715,18 @@ def directory_scope_members(roots, base, copies, *, tree_formats=()):
     return scopes
 
 
+def generation_target(primary, index, name):
+    """Match the relative path bound by the active index and generation receipts."""
+    parts = index.relative_to(primary).parts
+    if (
+        len(parts) == 3
+        and parts[0].startswith(".repair-shadow-")
+        and parts[1:] == ("indexes", name)
+    ):
+        return hashlib.sha256("/".join(parts).encode()).hexdigest()
+    return None
+
+
 class PublishedRoots:
     """Match each encrypted locator to audited data under its own primary."""
 
@@ -770,10 +782,8 @@ class PublishedRoots:
                 self.pointers.append((primary, name, digest, native))
                 return
             if (
-                len(parts) != 4
-                or not parts[0].startswith(".repair-shadow-")
-                or parts[1:] != ("indexes", name, GENERATION)
-                or hashlib.sha256("/".join(parts[:3]).encode()).hexdigest() != digest
+                path.name != GENERATION
+                or generation_target(primary, path.parent, name) != digest
             ):
                 raise ValueError("invalid active index generation receipt")
             self.manifests[primary, name, digest] = (parts[0], native)

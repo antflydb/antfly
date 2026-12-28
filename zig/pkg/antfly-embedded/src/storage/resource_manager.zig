@@ -2298,7 +2298,7 @@ pub const ResourceManager = struct {
         const proc = @import("antfly_platform").process_memory;
         const sample = proc.fileCachePressure(self.lifetimes.io_signal) orelse return null;
         if (sample.limit != 0) return sample;
-        const memory = proc.snapshot();
+        const memory = proc.pressureSnapshot();
         if (!memory.available) return null;
         lockAtomic(&self.mutex);
         const soft = self.memory.budget.soft_limit_bytes;
@@ -2350,7 +2350,7 @@ pub const ResourceManager = struct {
         self.rss_next_ns = now +| std.time.ns_per_s;
         const anonymous = injected_anon orelse blk: {
             if (builtin.os.tag != .linux) return ledger.skip(.unavailable);
-            const proc = @import("antfly_platform").process_memory.snapshot();
+            const proc = @import("antfly_platform").process_memory.pressureSnapshot();
             if (!proc.available or proc.anonymous_bytes == 0) return ledger.skip(.unavailable);
             break :blk proc.anonymous_bytes;
         };
