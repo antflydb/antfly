@@ -174832,6 +174832,62 @@ test "statement repair no worker producer publication preserves earlier text ins
     }
 }
 
+test "statement repair rejects a future progress cursor before asynchronous graph appends" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |workers| {
+        var directory = try TestDirectory.init("future-graph-progress");
+        defer directory.cleanup();
+        var db = try DB.open(a, directory.path(), .{
+            .start_index_workers = workers,
+            .start_optional_runtimes = false,
+            .start_independent_maintenance = false,
+            .ttl_cleanup = .{ .enabled = false },
+        });
+        defer db.close();
+        try db.addIndex(.{ .name = "g", .kind = .graph, .config_json = "{}" });
+        try std.testing.expectEqual(workers, db.executor.hasWorkers());
+        {
+            if (workers) try std.testing.expect(try db.executor.pauseWorker("g"));
+            defer if (workers) db.executor.resumeWorker("g");
+            const tip = db.core.nextDerivedSequence();
+            const trusted = try apply_state.loadProjectionCheckpoint(a, db.core.store, "g");
+            var damaged = trusted;
+            damaged.applied_sequence = tip + 1;
+            damaged.config_hash = types.indexConfigHash(db.core.index_manager.get("g").?.*);
+            try apply_state.saveProjectionCheckpoint(db.core.store, "g", damaged);
+
+            // A failed reservation advances the allocator only. Neither the
+            // next reservation nor an unrelated text barrier can hide debt.
+            for ([_]types.SyncLevel{ .write, .enrichments, .full_text }) |level| {
+                try std.testing.expectError(error.ArtifactRepairRequired, db.batch(.{ .graph_writes = &.{
+                    .{ .index_name = "g", .source = "rejected", .target = "no", .edge_type = "links" },
+                }, .sync_level = level }));
+                try std.testing.expectEqual(tip, db.core.nextDerivedSequence());
+                try std.testing.expectEqualDeep(damaged, try apply_state.loadProjectionCheckpoint(a, db.core.store, "g"));
+            }
+            try apply_state.saveProjectionCheckpoint(db.core.store, "g", trusted);
+
+            // Both writes must return without the paused consumer. The
+            // second sees real backlog, which is different from a future tip.
+            try db.batch(.{ .graph_writes = &.{
+                .{ .index_name = "g", .source = "first", .target = "one", .edge_type = "links" },
+            }, .sync_level = .write });
+            try db.batch(.{ .graph_writes = &.{
+                .{ .index_name = "g", .source = "second", .target = "two", .edge_type = "links" },
+            }, .sync_level = .enrichments });
+            try std.testing.expect(db.core.nextDerivedSequence() > tip);
+            try std.testing.expectEqual(trusted.applied_sequence, try db.core.loadAppliedSequence(a, "g"));
+        }
+        try db.runDerivedUntil(db.core.nextDerivedSequence());
+        const graph = &(db.core.index_manager.graphIndex("g") orelse return error.IndexNotFound).index;
+        for ([_][]const u8{ "rejected", "first", "second" }, [_]usize{ 0, 1, 1 }) |source, count| {
+            const edges = try graph.getEdges(a, source, "links", .out);
+            defer graph_mod.GraphIndex.freeEdges(a, edges);
+            try std.testing.expectEqual(count, edges.len);
+        }
+    }
+}
+
 test "statement repair no worker graph suffix cannot certify an untrusted checkpoint" {
     const a = std.testing.allocator;
     for ([_]enum { rebuilding, wrong_config, future }{ .rebuilding, .wrong_config, .future }) |reason| {

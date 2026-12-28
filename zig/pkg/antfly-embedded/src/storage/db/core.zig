@@ -1168,6 +1168,50 @@ pub const DBCore = struct {
         return null;
     }
 
+    /// A previously reserved append can be abandoned. Compare to committed
+    /// progress, never to the new reservation or its predecessor. Borrow the
+    /// batch point probe before taking any per-index publication guards.
+    /// A lagging worker, missing progress or a pending repair does not make
+    /// an asynchronous primary write wait for visibility.
+    pub fn checkReplayAppendCursors(
+        self: *DBCore,
+        probe: *docstore_mod.DocStore.Txn,
+        names: []const []const u8,
+        identities: []const types.IndexTargetVisibility,
+    ) !void {
+        // When the catalog can identify every consumer, use its broader
+        // generated-source set and avoid dense lookups for other kinds.
+        const count = if (identities.len != 0) identities.len else names.len;
+        var highest: u64 = 0;
+        for (0..count) |i| {
+            const name = if (identities.len != 0) identities[i].index_name else names[i];
+            if (identities.len == 0 or identities[i].kind == .dense_vector) {
+                // Never sample mutable HBC lifecycle metadata during worker
+                // publication. A native WAL's retained posting generation is
+                // authoritative even when the generic progress mirror lags.
+                if (self.index_manager.denseIndex(name)) |entry| {
+                    if (entry.index.experimentalPostingWalAuthoritative()) {
+                        const applied = entry.index.experimentalPostingDurableAppliedSequence() orelse continue;
+                        highest = @max(highest, applied);
+                        continue;
+                    }
+                }
+            }
+            const progress = apply_state.loadProgressTxn(probe, name) catch |err| switch (err) {
+                error.InvalidDerivedApplyState => continue,
+                else => return err,
+            };
+            if (progress) |record| highest = @max(highest, record.applied_sequence);
+        }
+        if (highest == 0 or highest <= self.store.lastReplaySequence(0)) return;
+        // A group commit may have published before its completion callback
+        // updated the cache. Confirm against a fresh point view after all
+        // progress reads, including any newer native dense generation.
+        var fresh = try self.store.beginProbeTxn();
+        defer fresh.abort();
+        if (highest > try self.store.lastReplaySequenceFromTxn(&fresh, 0)) return error.ArtifactRepairRequired;
+    }
+
     /// A numeric high-water mark cannot prove a suffix belongs to this
     /// projection. Keep ordinary suffix replay separate from the explicit
     /// checkpoint replacements used for repair, restore and split install.

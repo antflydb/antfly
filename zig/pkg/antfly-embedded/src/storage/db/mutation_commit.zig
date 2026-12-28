@@ -4179,6 +4179,19 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // call, which takes the same per-index guard
             // (mutation_materialization.zig's `applyDerivedBatchToIndexContextProfiled`).
             const inline_executor_has_workers = S.ownerField(self, "executor").*.hasWorkers();
+            // A future cursor can become apparently valid when this append
+            // lands, even if nobody waits for the index. Workerless full_index
+            // already checks every selected cursor at its ordered replay cut.
+            if (append_derived_replay and opts.restore_staging == null and opts.dag_source_preview == null and
+                (inline_executor_has_workers or effective_req.sync_level != .full_index) and
+                (sync_targets.all_indexes.len != 0 or sync_targets.target_identities.len != 0))
+            {
+                try S.ownerField(self, "core").*.checkReplayAppendCursors(
+                    try batchProbe(&batch_probe, self),
+                    sync_targets.all_indexes,
+                    sync_targets.target_identities,
+                );
+            }
             const replay_synchronous_prefix = append_derived_replay and !inline_executor_has_workers and
                 syncLevelRequiresDerivedVisibility(effective_req.sync_level) and try needsSynchronousReplay(
                 self,

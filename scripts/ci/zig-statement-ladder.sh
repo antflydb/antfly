@@ -250,6 +250,7 @@ for required in \
     "statement repair no worker full index projects each inline hour once and drains a write gap" \
     "statement repair no worker producer publication preserves earlier text insertions" \
     "statement repair no worker graph suffix cannot certify an untrusted checkpoint" \
+    "statement repair rejects a future progress cursor before asynchronous graph appends" \
     "statement repair no worker graph source TTL rejects untrusted checkpoints at the journal tip" \
     "statement repair no worker ordered vector publication cannot skip a pending delete" \
     "statement repair no worker full index cannot jump over a pending text insertion" \
