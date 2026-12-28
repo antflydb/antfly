@@ -39,6 +39,23 @@ pub const Result = struct {
     settlement: ?intent.Settlement = null,
     reconciliation: ?intent.Reconciliation = null,
     deferred_error: ?anyerror = null,
+
+    /// Another worker may finish the operation between selecting a root
+    /// and loading its authorized state. Idle alone proves nothing. Accept
+    /// only the exact evidence the original intent could have installed.
+    pub fn forPending(self: Result, pending: intent.State) Result {
+        if (self.status != .idle or self.deferred_error != null) return self;
+        if (self.settlement) |receipt| {
+            if (self.reconciliation != null) return self;
+            pending.verifySettlement(receipt) catch return self;
+            return .{ .status = .settled, .settlement = receipt };
+        }
+        if (self.reconciliation) |observed| {
+            pending.verifyReconciliation(observed) catch return self;
+            return .{ .status = .reconciled, .reconciliation = observed };
+        }
+        return self;
+    }
 };
 fn same(a: anytype, b: @TypeOf(a)) bool {
     return std.mem.eql(u8, &a, &b);

@@ -131,8 +131,49 @@ fn prepare(svc: *fixture.Service, policy: *Policy, a: A) !void {
     policy.denied = false;
     try driver.prepare(svc, policy, a, svc.id, testNamespace(), payload, Request{});
 }
+fn concurrentSettlement() !void {
+    const intent = control.root_intent;
+    const initial = try intent.State.init(19, 2, 10, .{ .command = "{}", .fence = "{\"root\":7}", .table = "docs" });
+    const sending = try initial.begin(@splat(1));
+    const accepted = try sending.accept(sending.actor, .{ .term = 1, .index = 19 });
+    const completed: driver.Result = .{ .status = .idle, .settlement = .{
+        .sequence = accepted.sequence,
+        .request_digest = accepted.digest,
+        .actor = accepted.actor,
+        .receipt = accepted.receipt.?,
+        .proof = @splat(2),
+        .effect = .{ .rejected = 1 },
+    } };
+    // A rejection is still a settlement. Preserve it for the caller.
+    const hit = completed.forPending(accepted);
+    try std.testing.expectEqual(.settled, hit.status);
+    try std.testing.expectEqualDeep(completed.settlement, hit.settlement);
+    try std.testing.expectEqual(.idle, completed.forPending(initial).status);
+    try std.testing.expectEqual(.idle, completed.forPending(sending).status);
+    var different = completed;
+    different.settlement.?.receipt.index += 1;
+    try std.testing.expectEqual(.idle, different.forPending(accepted).status);
+    different = completed;
+    different.settlement.?.request_digest[0] ^= 1;
+    try std.testing.expectEqual(.idle, different.forPending(accepted).status);
+    var observed: driver.Result = .{ .status = .idle, .reconciliation = .{
+        .sequence = sending.sequence,
+        .request_digest = sending.digest,
+        .actor = sending.actor,
+        .proof = @splat(3),
+        .effect = .{ .progress = .{ .enrolled = .{ .consumer_epoch = 3, .start = 2 } } },
+    } };
+    try std.testing.expectEqual(.reconciled, observed.forPending(sending).status);
+    try std.testing.expectEqual(.idle, observed.forPending(accepted).status);
+    observed.reconciliation.?.original_receipt = accepted.receipt;
+    try std.testing.expectEqual(.reconciled, observed.forPending(accepted).status);
+    observed.reconciliation.?.actor[0] ^= 1;
+    try std.testing.expectEqual(.idle, observed.forPending(accepted).status);
+}
+
 pub fn run() !void {
     const a = std.testing.allocator;
+    try concurrentSettlement();
     const Case = enum { known, unknown_accepted, ambiguous, lose_begin_ack, lose_acceptance_ack, lose_settlement_ack, superseded, rejected, cancelled_after_native };
     inline for (std.meta.tags(Case)) |case| {
         var tmp = std.testing.tmpDir(.{});
