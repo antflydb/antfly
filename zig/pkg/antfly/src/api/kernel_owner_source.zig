@@ -206,11 +206,12 @@ test "retained read client search cohort keeps one pin when its completed prefix
         fn observe(raw: *anyopaque, group: u64, prior: ?Proof) !Proof {
             const self = get(raw);
             try std.testing.expectEqual(self.route.route.group_id, group);
-            try std.testing.expectEqual(1, self.pins);
-            // The second call validates the retained reader after the short
-            // fence has closed. It must carry the refreshed proof.
-            try std.testing.expectEqual(@min(self.checks, 1), self.fences_closed);
-            const expected = if (self.checks == 0) initial else self.latest;
+            // Both captures start at the original proof. Validation after
+            // fence release must carry the reader's own refreshed proof.
+            const captures: usize = if (self.mode == .completed) 2 else 1;
+            try std.testing.expectEqual(@min(self.checks + 1, captures), self.pins);
+            try std.testing.expectEqual(@intFromBool(self.checks >= captures), self.fences_closed);
+            const expected = if (self.checks < captures) initial else self.latest;
             try std.testing.expectEqual(expected, prior orelse return error.MissingPriorPrefix);
             self.checks += 1;
             if (self.checks == 2 and (self.mode == .busy or self.mode == .busy_remount)) return error.PublishedPrefixBusy;
@@ -263,7 +264,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
         }, .{ .ptr = &probe, .vtable = &.{ .wait_read_safe = undefined, .published_prefix = Probe.observe } });
         var entry: Source.Entry = .{
             .group_id = 21,
-            .table_name = @constCast("docs"),
+            .table_name = if (mode == .completed) @constCast("physical") else @constCast("docs"),
             .generation = 7,
             .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 },
             .schema_json = &.{},
@@ -275,24 +276,38 @@ test "retained read client search cohort keeps one pin when its completed prefix
             .active_users = 1,
         };
         const result = capture: {
-            const held = try a.create(Source.RetainedStatementFence);
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const held = try arena.allocator().create(Source.RetainedStatementFence);
+            var lease = Source.Lease{ .source = &source, .entry = &entry };
+            const name = try lease.shareStatement("docs");
             held.* = .{
-                .alloc = a,
+                .alloc = arena.allocator(),
                 .source = &source,
-                .owner = .{ .source = &source, .entry = &entry },
+                .owner = lease,
                 .native = .{ .ptr = &probe, .vtable = &.{ .validate = Probe.validate, .open = undefined, .release = Probe.closeFence, .capture_ranked = Probe.capture } },
                 .route = route,
                 .group = 21,
-                .table = a.dupe(u8, "docs") catch |err| {
-                    a.destroy(held);
-                    return err;
-                },
+                .table = name,
                 .published = true,
                 .frozen_proof = Probe.initial,
             };
             defer Source.RetainedStatementFence.release(held);
             try held.validateCapture();
-            break :capture Source.RetainedStatementFence.captureRanked(held, a, .{ .table = "docs", .table_id = 7, .schema_version = null, .request = .{} });
+            const input: Native.RankedInput = .{ .table = "docs", .table_id = 7, .schema_version = null, .request = .{} };
+            if (mode == .completed) {
+                // Two pins, one registry user. The sibling releases before
+                // the gate and the surviving reader outlives its arena.
+                const sibling = try Source.RetainedStatementFence.captureRanked(held, a, input);
+                defer sibling.deinit();
+                try std.testing.expectEqual(1, entry.active_users);
+                const surviving = try Source.RetainedStatementFence.captureRanked(held, a, input);
+                errdefer surviving.deinit();
+                try std.testing.expectEqual(1, entry.active_users);
+                try std.testing.expectEqual(3, lease.readers.?.refs.load(.acquire));
+                break :capture surviving;
+            }
+            break :capture Source.RetainedStatementFence.captureRanked(held, a, input);
         };
         if (mode != .behind and mode != .remount) {
             const reader = try result;
@@ -307,15 +322,15 @@ test "retained read client search cohort keeps one pin when its completed prefix
             }
             const busy = mode == .busy or mode == .busy_remount;
             try std.testing.expectEqual(@as(usize, if (busy) 2 else 1), probe.route_checks);
-            try std.testing.expectEqual(@as(usize, if (busy) 3 else if (mode == .catalog_moved) 1 else 2), probe.checks);
+            try std.testing.expectEqual(@as(usize, if (busy or mode == .completed) 3 else if (mode == .catalog_moved) 1 else 2), probe.checks);
         } else {
             try std.testing.expectError(if (mode == .behind) error.ReadUnavailable else error.NotLeader, result);
             try std.testing.expectEqual(1, probe.checks);
             try std.testing.expectEqual(0, probe.route_checks);
         }
-        try std.testing.expectEqual(1, probe.pins);
+        try std.testing.expectEqual(@as(usize, if (mode == .completed) 2 else 1), probe.pins);
         try std.testing.expectEqual(1, probe.fences_closed);
-        try std.testing.expectEqual(1, probe.releases);
+        try std.testing.expectEqual(probe.pins, probe.releases);
         try std.testing.expectEqual(0, entry.active_users);
     }
 }
@@ -2657,6 +2672,28 @@ pub const ProvisionedKernelOwnerSource = struct {
         exclusive: bool = false,
         apply_only: bool = false,
         active: bool = true,
+        readers: ?*StatementReaders = null,
+
+        /// A statement and its native pins share one registry acquisition.
+        /// This small allocation can outlive the admission arena. It owns no
+        /// native gate, request controls or route, only the read lease's name
+        /// and a count of references to the same immutable owner.
+        const StatementReaders = struct {
+            refs: std.atomic.Value(usize) = .init(1),
+            table: []const u8,
+        };
+
+        fn shareStatement(self: *Lease, table: []const u8) ![]const u8 {
+            std.debug.assert(self.active and !self.exclusive and !self.apply_only and self.readers == null);
+            const a = self.source.alloc;
+            const readers = try a.create(StatementReaders);
+            errdefer a.destroy(readers);
+            // Entries keep their name until all active users release. Keep
+            // aliases, if any, separate from the physical name.
+            readers.* = .{ .table = if (std.mem.eql(u8, self.entry.table_name, table)) self.entry.table_name else try a.dupe(u8, table) };
+            self.readers = readers;
+            return readers.table;
+        }
 
         fn owner(self: *Lease) *client.Owner {
             return &self.entry.owner;
@@ -2665,6 +2702,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         /// Extend an already-admitted read capability without entering the
         /// owner admission queue again while its statement fence is held.
         fn cloneRead(self: *Lease) Lease {
+            if (self.readers) |readers| {
+                std.debug.assert(self.active and !self.exclusive and !self.apply_only);
+                const previous = readers.refs.fetchAdd(1, .monotonic);
+                std.debug.assert(previous != 0);
+                return self.*;
+            }
             lock(&self.source.mutex.state);
             defer self.source.mutex.unlock();
             std.debug.assert(self.active and !self.exclusive);
@@ -2749,8 +2792,14 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         pub fn deinit(self: *Lease) void {
             if (!self.active) return;
-            self.source.release(self.entry, self.exclusive, self.apply_only);
             self.active = false;
+            if (self.readers) |readers| {
+                if (readers.refs.fetchSub(1, .acq_rel) != 1) return;
+                const a = self.source.alloc;
+                if (readers.table.ptr != self.entry.table_name.ptr) a.free(readers.table);
+                a.destroy(readers);
+            }
+            self.source.release(self.entry, self.exclusive, self.apply_only);
         }
     };
 
@@ -14014,7 +14063,6 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (comptime FenceTrace.enabled) {
                 if (self.trace) |*completed| completed.emit();
             }
-            self.alloc.free(self.table);
             self.alloc.destroy(self);
         }
         fn open(ptr: *anyopaque, alloc: std.mem.Allocator, from: []const u8, to: []const u8, opts: db_types.ScanOptions) !table_read_source.RelationalReadView {
@@ -14087,8 +14135,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             try self.validateCapture();
             var owner = self.owner.cloneRead();
             errdefer owner.deinit();
-            const name = try alloc.dupe(u8, self.table);
-            errdefer alloc.free(name);
+            const name = owner.readers.?.table;
             var route = self.route;
             route.admission_cancellation = .none;
             route.admission_deadline_ns = null;
@@ -14224,7 +14271,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         native: Read,
         route: metadata_api.CatalogRouteFence,
         group: u64,
-        table: []u8,
+        table: []const u8,
         cancellation: ?db_types.CancellationToken,
         deadline_ns: ?u64,
         authority: RoutedStatementSnapshot.Authority,
@@ -14328,7 +14375,6 @@ pub const ProvisionedKernelOwnerSource = struct {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.native.deinit();
             self.owner.deinit();
-            self.alloc.free(self.table);
             self.alloc.destroy(self);
         }
     };
@@ -14722,8 +14768,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (trace) |*t| t.enter(.retain);
         const retained = try alloc.create(RetainedStatementFence);
         errdefer alloc.destroy(retained);
-        retained.* = .{ .alloc = alloc, .source = self, .owner = owner, .native = native, .route = route, .group = group, .table = try alloc.dupe(u8, table) };
-        errdefer alloc.free(retained.table);
+        const name = try owner.shareStatement(table);
+        retained.* = .{ .alloc = alloc, .source = self, .owner = owner, .native = native, .route = route, .group = group, .table = name };
         if (trace) |*t| t.enter(.proof);
         if (route.route.execution == .native_local) {
             const descriptor = owner.entry.sql_persistence orelse return error.SqlRelationOwnerChanged;
