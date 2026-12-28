@@ -44,12 +44,12 @@ root incarnation. A split checks that a majority on each side can load
 its enrolled signing keys before finalizing the source. Regenerate
 classical-only development receipts before attempting a cutover.
 
-The target for new durable proofs is a mandatory ML-DSA-87 signature,
-including the post-quantum component of every hybrid proof. Classical-only
-issuance must be removed before claiming that guarantee across all proof
-families. Where asymmetric key wrapping is needed, target ML-KEM-1024.
-Local symmetric key wrapping and provider-managed KMS operations have
-separate policies.
+New durable proof formats require an ML-DSA-87 signature, including
+the post-quantum component of every hybrid proof. Encrypted native
+primary backup manifests also require SLH-DSA-SHA2-256s. Retain the
+original enrollment for historical proof verification. Where asymmetric
+key wrapping is needed, use ML-KEM-1024. Local symmetric key wrapping
+and provider-managed KMS operations have separate policies.
 
 The [native client default](lib/httpx/src/tls/client_compat.zig),
 `hybrid_on_tls`, requires TLS 1.3 and a hybrid group on TLS connections.
@@ -3291,13 +3291,13 @@ The stripped Debug CLI `8e15385819ce` passed all five cases locally with
 OpenSSL 3.5.9. Both coordinators completed the dual-signature drill. The
 metadata case reconciled both retained generations with local recovery
 receipts and confirmed that only the original generation still depended
-on the retiring key. The native lifecycle cases covered unsigned recovery
-and signed recovery with a cold worker. Provider checks used local fixtures.
+on the retiring key. That earlier package predates mandatory signing for
+encrypted native primary backups. Provider checks used local fixtures.
 
 Run these checks from `zig/` with the packaged CLI, OpenSSL 3.5 or later
 and its matching shared library. Set `ANTFLY_PQ_OPENSSL` to the executable
 and `ANTFLY_PQ_OPENSSL_LIBRARY` to the absolute libcrypto path. Require
-all five cases to pass without skips.
+all seven cases to pass without skips.
 
 ```sh
 ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly --extra lake \
@@ -3433,9 +3433,10 @@ pre-compromise inventory. Keep archives with no surviving evidence
 outside the automatic recovery path. Test that a forged historical
 manifest cannot become trusted by being signed under a successor key.
 
-The repository implementation can enforce a locally supplied manifest
-policy on ref publication, snapshot resolution and incremental-base
-reuse. The detached v1 signature set contains one ML-DSA-87 signature
+An encrypted native primary publisher requires a locally supplied
+manifest policy before it captures a shard. Recovery checks an independently
+enrolled policy before admitting the job. Ordinary repository readers
+retain the policy specified for their artifact family. The detached v1 signature set contains one ML-DSA-87 signature
 and one SLH-DSA-SHA2-256s signature. Both sign the same fixed statement
 with the context `antfly-backup-manifest-v1`. The ML-DSA verifier shares
 key and signature decoding with store-root proofs. It takes the key from
@@ -3464,19 +3465,17 @@ This host configuration is supplied independently of the repository.
 It selects the verifier policy and a separate endpoint and bearer
 credential file for each signer.
 
-Set `ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING=1` in the trusted
-launch policy on every metadata and data backup coordinator. Keep this
-setting separate from the signer configuration. If the signer configuration
-is omitted at startup, the server can still serve other requests, but a
-native backup returns `503` before collecting shard data or publishing
-a ref. Use the same launch policy when replacing a coordinator.
+Provision both signer endpoints on every metadata and data coordinator
+that can publish an encrypted native primary backup. If the configuration
+is absent, the server continues serving other requests. A native primary
+backup returns `503` before collecting shard data or publishing a ref.
+There is no switch to publish this format without signatures.
 
 To fence a restored signer configuration during rotation, set
 `ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY` to the absolute path to
 the [version 2 publication policy](#canonical-encrypted-formats) on each
 coordinator. Provision this file
-independently of the signer configuration. The setting requires signing
-and binds fresh native backups to the exact repository ID, policy
+independently of the signer configuration. The setting binds fresh native backups to the exact repository ID, policy
 generation and both verifier fingerprints. A coordinator with a stale
 configuration serves ordinary reads and rejects a new backup before
 contacting shard owners or either signer. During rotation, qualify the
@@ -3524,23 +3523,23 @@ For hosted recovery, set
 `ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY` and
 `ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY` to absolute paths on
 each process eligible to admit or resume native restore work. Enrollment
-checks the verifier and keys at startup. Once metadata activates
-decoder 354, signed restore jobs persist the exact recovery policy
-generation and both key fingerprints with the manifest digest. The
-worker pauses while the matching policy is unavailable and can resume
-from its retained manifest after the mutable repository ref is removed.
-Keep the matching policy available until its admitted jobs finish.
-Starting with decoder 356, the first new signed restore admission
-records a group-wide signature requirement in the same Raft transaction.
-Fresh native restore jobs require manifest verification after that commit,
-including after the verifier configuration is removed. Raft snapshots carry
-the requirement, and voters that have recorded it reject snapshots that omit
-it. Previously admitted restores continue under their original policy.
-After upgrading a group that already used signed restores, admit a signed
-restore on the new decoder before relying on the durable requirement. A
-new recovery cluster seeded from metadata that predates that admission
-cannot infer the later policy. Provision its trusted active verifier policy
-independently before allowing restore traffic.
+checks the verifier and keys at startup. A fresh admission requires this
+policy even on a new cluster with no previous restores. Without it the
+coordinator returns `503` before acquiring a repository lease.
+
+Upgrade metadata voters to decoder 356 or newer. The first admission
+persists the group signature requirement in the same Raft transaction
+as the job. Each job records the manifest digest, repository ID, policy
+generation and fingerprints of both verifier keys. Standby replay and
+snapshot recovery require that binding. Progress cannot create a job
+or reverse completion. An idempotent retry can still observe its durable
+result after the mutable repository ref is gone.
+
+Keep the matching verifier policy until all jobs admitted under it finish.
+A worker pauses if its pinned policy is unavailable. During rotation,
+provision the successor as active and keep the predecessor in the retained
+policy list for those jobs. A newly seeded recovery cluster also requires
+an independently supplied active verifier.
 
 The macOS arm64 package with SHA-256 prefix `b68bd3438052` passed both
 the hosted metadata restart and signed cold-worker drills. After the
@@ -4543,9 +4542,8 @@ minimum. Seed import checks that the declared policies match the records.
 The signed native manifest requirement adds a fifth policy bit.
 Effects carrying this requirement use `AFR0` through `AFR9` and `AFRa`
 through `AFRf`. Checkpoints use `AFMCHK17` through `AFMCHK32`. Upgrade
-standby readers before activating it. Standby replay preserves progress
-for previously admitted unsigned jobs and enforces the new requirement
-on fresh jobs. Native restore records must match the admitted voter
+standby readers before activating it. Standby replay requires a pinned
+manifest policy from the first encrypted native restore admission. Native restore records must match the admitted voter
 enrollment and archive binding during snapshot recovery, seed import
 and replay. Historical snapshots retain verifier and plan digests.
 Recovery can cross-check those references but cannot verify discarded
@@ -4650,8 +4648,9 @@ activation and lets the owner publish the recovered generation.
 
 For logical replication, upgrade all metadata voters and the data owners that
 can sign subscription bootstrap proofs and transaction receipts. Enroll
-each eligible physical root’s Ed25519 key before enrolling its ML-DSA-87
-verifier.
+each new physical root’s Ed25519 and ML-DSA-87 verifiers together in
+one administrator-authorized request. A physical root already enrolled
+by a released version can add its first ML-DSA-87 verifier once.
 Every coordinator requires hybrid proofs for subscription bootstrap and
 routed snapshot pages. Enroll replacement roots before routing work to
 them. Keep the verifier enrollments referenced by retained metadata and
@@ -18152,7 +18151,7 @@ retained archives still recover under their enrolled historical verification
 policy.
 
 The [proof domain fixture](../scripts/ci/proof_domains.json) pins the
-65 ML-DSA-87 contexts and both domain strings for each of the 18 store-root
+70 ML-DSA-87 contexts and both domain strings for each of the 18 store-root
 families. CI checks these independently of signing and verification round
 trips. The [v0.3.12 vectors](pkg/antfly/src/metadata/testdata/v0.3.12/README.md)
 capture initial-child and initial-FK signatures and store-root enrollments
@@ -18166,8 +18165,10 @@ for both roots and rejects swapped keys. A second test replays the FK
 enrollment and ACK with a cold reopen between batches. It verifies the
 historical signature and checks that a missing cancellation leaves both
 retirement indexes empty. These tests use v0.3.12 encoders with released
-test inputs and current catalogs. Historical archive qualification still
-needs a retained log and its original catalog and activation policy.
+test inputs and current catalogs. A separate fixture includes the released
+pending and completed cancellation snapshots, the committed acknowledgment
+and a cold reopen. Production archive qualification still needs a retained
+log and its original catalog and activation policy.
 
 Hosted initial-child receipts and managed-table rotation cutover,
 selection and cancellation use one [owner signer](pkg/antfly/src/metadata/owner_root_attestation.zig).
