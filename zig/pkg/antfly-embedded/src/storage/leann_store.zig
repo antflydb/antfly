@@ -415,7 +415,9 @@ pub const LeannStore = struct {
         const state = self.replicated orelse return error.NotReplicated;
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
-        return try state.plan(alloc);
+        const planned = try state.plan(alloc) orelse return null;
+        if (planned.invalidated_removal) self.dirty = true;
+        return planned;
     }
 
     /// Replicated mode: applies the record committed at `raft_index`.
