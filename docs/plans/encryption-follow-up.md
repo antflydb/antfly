@@ -17,14 +17,15 @@ selects 68 encrypted replica cases. This record combines focused reruns.
 | Scenario | Verified behavior | Evidence |
 |---|---|---|
 | Mixed LEANN replacement | Generated and external indexes retained ownership across chained voter replacement. Rotating the wrapping key kept the predecessor dependency visible. | [Replacement and buffer loss](../../zig/e2e/antfly/test_backup_restore.py) on `98a17de3b49a` |
-| Interrupted rejoin | Raft and QuePaxa served from two cold majorities with a returning voter and no further embedding calls. | [Rejoin](../../zig/e2e/antfly/test_encrypted_mixed_rejoin.py) on `afa57497c2ff` |
+| Interrupted rejoin | Raft and QuePaxa served from two cold majorities after voter 6 changed keys. Five further QuePaxa runs passed. | [Rejoin](../../zig/e2e/antfly/test_encrypted_mixed_rejoin.py) on `a70c67526852` |
+| Packaged signed restore | All six client variants preserved the original document version across cold recovery and reuse of the old table name. | [Signed SDK recovery](#december-28-utc-cold-rejoin-signed-sdk-recovery-and-standby) on `242a44a92a32` |
 | QuePaxa recovery | Same-generation quorum loss, per-shard roster verification and all five voters reopening passed in 55 seconds. | [Three restore cases](../../zig/e2e/antfly/test_backup_restore.py) on `fbd96d0bebe2` |
 | Managed checkpoint replacement | Both Raft and QuePaxa replaced a voter, reopened twice and retained four rows and the revoked field grant. | [Four physical roots on an encrypted volume](../../zig/e2e/antfly/test_managed_checkpoint_replacement.py) on `16f4e28430b5` |
 | Remote grants | Both backends denied withdrawn document, graph and shuffled join permissions. | [Remote reads](../../zig/e2e/antfly/test_remote_document_revocation.py) on `98a17de3b49a` and [graph and joins](../../zig/e2e/antfly/test_context_sources_auth.py) on `afa57497c2ff` |
 | Derived data | Readers lost protected vector access during summarization and retained the expected policy on standby promotion. | [Summary and promotion reruns](#december-27-vector-grants-rewrap-and-merge-checks) on `2cef84ac806a` |
 | Managed columns | Both role layouts, a 256-row sparse join, failover and prepared reads after revocation passed in 793 seconds. | [Managed SQL on the checkpoint build](#december-27-managed-sql-on-the-checkpoint-build) on `16f4e28430b5` |
 | File lifecycle | Stopping a migration verifies the published prefix. Cancelling a verified retirement preserves the files and excludes reclaim under the cancelled receipts. | [Migration](../../scripts/managed_fleet.py) at `003695ad2a` and [retirement](../operations/managed-retirement.md) at `d889e35706` |
-| Standby authorization | The encrypted metadata seed, context vectors, artifact sources and ranked graph grants passed together on a second host. One local withdrawal returned an uncertain acknowledgement. | [Standby and receipt evidence](#december-27-standby-and-receipt-evidence) on `d2abce32926e` |
+| Standby authorization | The encrypted metadata seed, context vectors, artifact sources and ranked graph grants passed together. A later APFS remount preserved a row withdrawal for an existing bearer. | [Standby and receipt evidence](#december-27-standby-and-receipt-evidence) on `d2abce32926e` and [row withdrawal](#december-28-utc-cold-rejoin-signed-sdk-recovery-and-standby) on `242a44a92a32` |
 | Cluster admission and recovery | Voters must finish replay before contributing to readiness. An interrupted recovery discards scratch references while retaining observations of external files and permissions. | [Catalog merge and recovery retries](#december-27-catalog-merge-and-recovery-retries) |
 
 ## Local correctness and architecture
@@ -3628,3 +3629,59 @@ roles. The artifact HTTP, agent generation, retrieval, managed relation
 and pgcrypto targets passed 349 tests over 90 stripped Debug build steps.
 The packaged SDK scenario has a separate exact-version assertion after
 a cold voter restart and table name reuse.
+
+### December 28 UTC cold rejoin, signed SDK recovery and standby
+
+The two macOS arm64 builds below used stripped Debug. Local recovery used
+disposable encrypted APFS volumes.
+
+| CLI SHA-256 | Verification |
+| --- | --- |
+| `242a44a92a3224f2920b8ab76801cb9cd840c1145de0b746e9bc75d10e438bf1` | The [packaged restore](../../scripts/recovery/sdk_packages.py) passed in 418 seconds. Go, Python, Rust, Node ESM, Node CommonJS and the Zig CLI exercised encrypted backup, signed admission and replay. The cold document, replacement and fresh SDK restores kept the original value and exact version. |
+| `a70c675268522a7c6a8a787ec1b8943f7212682dced3a777ee97772df2b034fc` | The [mixed rejoin](../../zig/e2e/antfly/test_encrypted_mixed_rejoin.py) passed on Raft and QuePaxa in 79 seconds. Five additional independent QuePaxa runs passed in 26 to 32 seconds each. The read-only embedded search also passed with library `2bc037f408e1`. |
+
+- At `4213b76897` a new ordinary Raft write with no supplied timestamp
+  takes its version before the proposal digest. Replay and restore keep
+  recorded timestamps. This does not rewrite existing documents or old log
+  entries. Three proposal, replay and startup tests and ten restore CLI
+  checks passed.
+- A returning voter previously waited for a second deletion when the
+  committed LEANN graph removal preceded vector replay. At `3297d32a82`
+  replicated state format 4 records this order with one byte per pending
+  key. The new writer invalidates the evidence on an intervening write or
+  a proposal to restore the vector. An absent graph key alone cannot settle
+  a deletion. The released plaintext reader remains available. Both
+  [cold majorities](../../zig/e2e/antfly/test_encrypted_mixed_rejoin.py)
+  read voter 6 after its key change. All three voters reopened with two
+  generated postings and three external postings without re-embedding.
+- On `242a44a92a32`, the [Raft checkpoint](../../zig/e2e/antfly/test_backup_restore.py)
+  tests passed in 172 seconds for the replacement voter and 148 seconds
+  for the offline voter. QuePaxa passed checkpoint and full-history replacement
+  together in 72 seconds after `b36f265edf`. The initial empty transaction
+  can retry a read admission refusal only after rollback. Thirteen checks
+  covered setup, unknown outcomes and abort failures. COPY and COMMIT are
+  never replayed by this retry.
+- After a remount, the [standby case](../../zig/e2e/antfly/test_standby.py)
+  at `e587978c92` passed in 331 seconds on `242a44a92a32`.
+  A bearer kept its table grants while losing access to one source row.
+  Both owners returned 404 for that row and its dependency report and 403
+  for the hybrid query. The visible sibling row and public highlighted
+  result remained readable. All 948 local runner tests passed.
+
+### December 28 UTC retained storage and fleet decisions
+
+- At `9779a2e9c4` the storage suite checks rotated WALs and posting
+  authority before opening a protected index without CURRENT. The LEANN
+  and protected storage targets passed 90 tests. The focused database
+  build passed all 71 steps, including both directions of read-only text
+  and vector visibility, native staging and interrupted generation cleanup.
+- At `2139c972ef` and `0460f59b0f`, 786 inventory and lifecycle tests
+  passed with CLI `242a44a92a32` and embedded library `69764706bd0a`.
+  Omitting retained LEANN manifests or replacing a pinned predecessor
+  during the final inventory read blocks completion.
+- At `edf10a58d2`, 2,590 offline transport, retirement, GCS and AWS
+  tests and 323 subtests passed. Reports for the same deployment, run and
+  TLS connection must agree on the identity of the leaf, issuer and
+  process build even when the observations arrive in separate plans.
+  These results establish no live cloud identity, hosted TLS negotiation
+  or permission to retire provider keys.
