@@ -3998,3 +3998,69 @@ the SQL enrollment case with two graceful stops and a crash. A clean
 rerun alone cannot establish the cause of the earlier missing row. A
 subsequent isolated run observed a refused connection on the first
 post-crash read. Both pre-crash image checks passed in that run.
+
+### December 28 UTC merged catalog, encrypted membership and cold reads
+
+The [main merge](https://github.com/antflydb/antfly/commit/0c76603006)
+includes `febf5f8972`. Guarded vector writes, model rotation and ordered
+repair use separate capability bits. An admission that needs several
+features asks every voter for the combined set. The storage test manifest
+includes ordered asset submissions at `a96c6ce643`.
+
+| Stripped Debug on macOS arm64 | Evidence |
+|---|---|
+| CLI `2768f24dc149` before the merge | The [managed range case](../../zig/e2e/antfly/test_managed_enrollment.py) passed in 713 seconds. All four [tenant transfers](../../zig/e2e/antfly/test_tenant_failover.py) checked destination grant epochs on each ingress and passed in 367 seconds. |
+| Same CLI, selected [replica recovery cases](../../zig/e2e/antfly/test_backup_restore.py) | Eight generated or chunked replacements, four generated or chunked volume losses, two LEANN volume losses, two session expiry cases and two chained document replacements passed across Raft and QuePaxa. The two [direct merge cases](../../zig/e2e/antfly/test_encrypted_direct_merge.py) also passed. |
+| CLI `df96ddab9f53` after the merge | The [SQL enrollment case](../../zig/e2e/antfly/test_sql_boot_enrollment.py) passed four isolated runs and again during the 19-case checkpoint verifier run. It checks the native shutdown result as well as the rows after a second clean stop and a crash. The [symmetric pgcrypto comparison](../../zig/e2e/antfly/test_pgcrypto.py) passed against PostgreSQL 18.7 in 44 seconds, including encoding aliases and invalid names. |
+| Library `85bcb9494b0d` and CLI `df96ddab9f53` | The six [encrypted vector tests](../../py/packages/embedded/tests/test_directory_vector_wal_encryption.py) and all 268 [vector inventory tests](../../scripts/test_collect_vector_inventory.py) passed at `69c165ae02`. During identical-name recreation, an existing reader saw its original row and the independently keyed archive kept its own row and unchanged envelope. The writer and a fresh reader saw both current rows. |
+
+The CLI and library built together in 105 steps. The linker warned that
+the Debug library exceeded the compact unwind table's frame size limit.
+All 176 public exports passed the boundary check. The new build includes
+the [SQL owner recovery change](https://github.com/antflydb/antfly/commit/3265bd2d1f).
+The repeated reads above cover the previously failing sequence. They do
+not establish a failure rate for other shutdown timings.
+
+An encrypted issuer can create a job directory on a voter after initial
+enrollment. At `9496d02912` the [retained inventory](../../scripts/recovery/retained_inventory.py)
+ties that directory to its data session or catalog projection, including
+its recovery profile. Removing an entire volume returns a structured
+`unverified` audit. Remounting a different directory during the audit
+cannot turn that result into permission to retire a key. Rotation still
+requires a mounted store. The inventory and stopped rotation selection
+passed 1,768 tests, followed by 11 targeted missing and replaced mount
+cases including table-only and journal-only configurations.
+
+### December 28 UTC split recovery, protected jobs and peer TLS
+
+- Before `ad4c3c9ac6`, an old admission or target timer could clear a
+  split repair even while the parent retained two physical vectors for
+  one committed source. A second check could also preserve a queryable
+  prefix instead of finishing a proved replacement. The [storage
+  checks](../../zig/pkg/antfly-embedded/src/storage/db/db.zig) now cover
+  interrupted activation, delayed discovery, a second cut with no
+  surviving vectors and a change of work owner. The DB and enrichment
+  selection passed 68 test executions across five runners in 82 build
+  steps. Some cases run on more than one runner.
+- On `df96ddab9f53`, the two [mixed split reruns](../../zig/e2e/antfly/test_encrypted_mixed_split.py)
+  that previously showed excess physical vectors passed in 176 seconds.
+  These used the initial repair change. The checks for an all-skipped
+  second cut and a pending activation were added later.
+- At `44be0a8bff` all four Raft and QuePaxa document and relational
+  [volume loss cases](../../zig/e2e/antfly/test_backup_restore.py)
+  passed in 413 seconds on encrypted APFS. A recovered voter can serve
+  rows before its sparse WAL control is published. The drill waits for
+  the outgoing voter's controls before killing it. The stopped audit
+  still authenticates every file and committed length.
+- At `be7e9de228` the [issuer](../../zig/pkg/antfly/src/api/artifact_reprocess_jobs.zig)
+  and model rotation runners passed 42 test executions. A new voter
+  defers allocation until first use. A voter with a job directory must
+  reopen the existing store and check its owner, records and next job
+  ID before serving. Another 14 tests covered hosted catalog keys,
+  remote mutation delivery, delegation, retirement and SQL boot proofs.
+  The architecture suite passed 268 tests in 137 seconds.
+- On `df96ddab9f53`, [hierarchy and vector authorization](../../zig/e2e/antfly/test_context_sources_auth.py)
+  passed all three prior failures, including one and three shards.
+  The six [peer TLS cases](../../zig/e2e/antfly/test_post_quantum_ingress.py)
+  passed in 418 seconds on loopback. This covers local Raft and QuePaxa
+  processes. Hosted client, proxy, provider and KMS evidence is separate.
