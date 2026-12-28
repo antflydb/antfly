@@ -2605,7 +2605,7 @@ fn groupedParents(comptime Owner: type, comptime chunks: bool, mode: ParentReduc
     };
     var stage: []const u8 = "prepare owner plan";
     errdefer std.debug.print("grouped owner stage={s}\n", .{stage});
-    var held: ?Owner.Pins = if (!unit and chunks) blk: {
+    var held: ?Owner.Pins = if (chunks) blk: {
         const plan = (try routes.ownerRankedShardRequest(a, req)) orelse return error.MissingParentPlan;
         stage = "acquire routed pins";
         break :blk try Owner.acquire(&coordinator, a, plan, false);
@@ -2680,6 +2680,42 @@ fn groupedParents(comptime Owner: type, comptime chunks: bool, mode: ParentReduc
         try std.testing.expectEqual(@as(i64, 3), metadata.value.object.get("bg_doc_count").?.integer);
     }
     try std.testing.expectEqual(if (bare or mode == .split or mode == .all_units) @as(usize, 2) else 1, result.hits.len);
+    if (held) |*pinned| {
+        var observed: query_api.QueryResponseMeta = .{};
+        defer observed.deinit(a);
+        stage = "routed reduction";
+        var routed_page = try routes.executeRankedCohort(a, &ids, req, pinned, &observed);
+        defer routed_page.deinit();
+        try std.testing.expectEqual(result.total_hits, routed_page.total_hits);
+        try std.testing.expectEqual(result.total_hits_relation, routed_page.total_hits_relation);
+        try std.testing.expectEqual(result.hits.len, routed_page.hits.len);
+        for (result.hits, routed_page.hits) |expected_row, hit| {
+            try std.testing.expectEqualStrings(expected_row.id, hit.id);
+            if (expected_row.stored_data) |bytes| {
+                try std.testing.expectEqualStrings(bytes, hit.stored_data.?);
+            } else try std.testing.expect(hit.stored_data == null);
+            if (bare) try expectUnitRow(hit, mode);
+            try std.testing.expectEqual(expected_row.chunk_hits.len, hit.chunk_hits.len);
+            for (expected_row.chunk_hits, hit.chunk_hits) |expected, actual| try std.testing.expectEqualStrings(expected.id, actual.id);
+        }
+        if (reduce_units) {
+            const metric = observed.aggregation_results[0];
+            if (mode == .unit_numeric) {
+                try std.testing.expectEqualStrings("600", metric.value_json.?);
+            } else {
+                try std.testing.expectEqual(1, metric.buckets.len);
+                try std.testing.expectEqual(if (mode == .overlap) @as(i64, 1) else 2, metric.buckets[0].count);
+            }
+        }
+        try std.testing.expectEqual(meta.aggregation_results.len, observed.aggregation_results.len);
+        if (mode == .sum) try std.testing.expectEqualStrings("9", observed.aggregation_results[0].value_json.?);
+        if (mode == .labels) {
+            const stats = try std.json.parseFromSlice(std.json.Value, a, observed.aggregation_results[0].metadata_json.?, .{});
+            defer stats.deinit();
+            try std.testing.expectEqual(@as(i64, 3), stats.value.object.get("fg_doc_count").?.integer);
+            try std.testing.expectEqual(@as(i64, 3), stats.value.object.get("bg_doc_count").?.integer);
+        }
+    }
     if (mode == .split) {
         for (result.hits) |row| {
             try std.testing.expectEqual(2, row.chunk_hits.len);
@@ -2699,28 +2735,6 @@ fn groupedParents(comptime Owner: type, comptime chunks: bool, mode: ParentReduc
         return;
     }
     const winner = result.hits[0];
-    if (held) |*pinned| {
-        var observed: query_api.QueryResponseMeta = .{};
-        defer observed.deinit(a);
-        stage = "routed reduction";
-        var routed_page = try routes.executeRankedCohort(a, &ids, req, pinned, &observed);
-        defer routed_page.deinit();
-        try std.testing.expectEqual(result.total_hits, routed_page.total_hits);
-        try std.testing.expectEqual(1, routed_page.hits.len);
-        const hit = routed_page.hits[0];
-        try std.testing.expectEqualStrings(winner.id, hit.id);
-        try std.testing.expectEqualStrings(winner.stored_data.?, hit.stored_data.?);
-        try std.testing.expectEqual(winner.chunk_hits.len, hit.chunk_hits.len);
-        for (winner.chunk_hits, hit.chunk_hits) |expected, actual| try std.testing.expectEqualStrings(expected.id, actual.id);
-        try std.testing.expectEqual(meta.aggregation_results.len, observed.aggregation_results.len);
-        if (mode == .sum) try std.testing.expectEqualStrings("9", observed.aggregation_results[0].value_json.?);
-        if (mode == .labels) {
-            const stats = try std.json.parseFromSlice(std.json.Value, a, observed.aggregation_results[0].metadata_json.?, .{});
-            defer stats.deinit();
-            try std.testing.expectEqual(@as(i64, 3), stats.value.object.get("fg_doc_count").?.integer);
-            try std.testing.expectEqual(@as(i64, 3), stats.value.object.get("bg_doc_count").?.integer);
-        }
-    }
     try std.testing.expect(std.mem.indexOf(u8, winner.stored_data.?, if (unit) "launch" else "amber") != null);
     if (unit and winner.chunk_hits.len != 2) return error.UnexpectedPassageCount;
     if (unit and std.mem.eql(u8, winner.chunk_hits[0].id, winner.chunk_hits[1].id)) return error.DuplicatePassage;

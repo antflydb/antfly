@@ -718,7 +718,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 104 distinguishes missing enrollment during owner proof validation.
 /// Version 105 passes the recipient LEANN mode to native snapshot repair
 /// and adds bounded split vector capture on the leased donor.
-pub const descriptor_version: u32 = 105;
+/// Version 106 resolves grouped unit evidence on the captured ranked reader.
+pub const descriptor_version: u32 = 106;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

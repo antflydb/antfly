@@ -142,6 +142,7 @@ pub fn errorStatus(err: anyerror) u16 {
 pub const Request = struct {
     operation: enum { admit, capture, validate, snapshot, open, open_snapshot, open_frozen, next, normalize, range_proofs, close, cancel, renew_snapshot, graph_page, graph_snapshot, graph_invoke, admit_graph, graph_open, ranked_prepare, ranked_pin, ranked_stats, ranked_search, ranked_temporal, ranked_validate, ranked_align, ranked_placement, ranked_background, ranked_fence, ranked_bind_scope, ranked_graph_keys },
     ranked_scope: ?owner_mod.Owner.RankedScope = null,
+    ranked_units: ?owner_mod.Owner.UnitBatch = null,
     ranked_graph_keys: ?[]const []const u8 = null,
     ranked_body: ?[]const u8 = null,
     ranked_capture: ?registry.Token = null,
@@ -386,6 +387,7 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
     if ((input.operation == .open_frozen) != (input.frozen != null)) return error.InvalidRetainedReadQuery;
     if (input.operation != .open and input.required_sql_indexes.len != 0) return error.InvalidRetainedReadQuery;
     if (input.operation != .ranked_temporal and input.temporal_shards != null) return error.InvalidRetainedReadQuery;
+    if (input.ranked_units != null and (input.operation != .ranked_search or input.connection == 0)) return error.InvalidRetainedReadQuery;
     // Reuse the existing body slot to preserve the strict legacy wire shape.
     // A null background body requests the pinned analyzer recipe.
     const local_pin = try localPublishedPin(input);
@@ -511,7 +513,10 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
                 .ranked_temporal => owner.rankedTemporal(scope, token, budget.allocator(), input.temporal_shards),
                 .ranked_background => owner.rankedBackground(scope, token, budget.allocator(), input.ranked_body),
                 .ranked_stats => owner.rankedStats(scope, token, budget.allocator(), input.ranked_component.?),
-                .ranked_search => owner.rankedSearch(scope, token, budget.allocator(), input.ranked_lists.?),
+                .ranked_search => if (input.ranked_units) |batch|
+                    owner.rankedUnits(scope, token, input.connection, budget.allocator(), input.ranked_lists.?, batch)
+                else
+                    owner.rankedSearch(scope, token, budget.allocator(), input.ranked_lists.?),
                 else => unreachable,
             }) catch |err| {
                 if (budget.exhausted) return error.RetainedReadPageTooLarge;

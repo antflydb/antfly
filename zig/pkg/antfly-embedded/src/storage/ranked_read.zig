@@ -20,6 +20,7 @@ const std = @import("std");
 const types = @import("db/types.zig");
 const callbacks = @import("../runtime_callback_abi.zig");
 const Allocator = std.mem.Allocator;
+const artifact_ids = @import("db/artifact_ids.zig");
 
 pub const Read = struct {
     pub const TraceContext = @import("db/operation_trace.zig").Context;
@@ -65,6 +66,60 @@ pub const Read = struct {
     }
 
     pub const Stats = @FieldType(types.SearchRequest, "distributed_text_stats");
+    // The coordinator chooses groups from the scored prefixes. Neither a
+    // foreign document ordinal nor caller-selected fields cross this boundary.
+    pub const UnitKey = struct {
+        id: []const u8,
+        envelope: []const u8,
+
+        fn check(self: UnitKey, a: Allocator, ref: types.ArtifactRef) !void {
+            if (ref.kind != .asset or ref.unit_id == null or ref.source != null) return error.InvalidChunkArtifact;
+            const canonical = try artifact_ids.artifactPublicIdAlloc(a, ref);
+            defer a.free(canonical);
+            if (!std.mem.eql(u8, self.id, canonical)) return error.InvalidChunkArtifact;
+            const parsed = try std.json.parseFromSlice(struct { _hierarchy_unit_revision_token: []const u8 }, a, self.envelope, .{});
+            defer parsed.deinit();
+            if (parsed.value._hierarchy_unit_revision_token.len == 0) return error.InvalidChunkArtifact;
+        }
+
+        fn open(self: UnitKey, a: Allocator) !types.SearchHit {
+            var hit = types.SearchHit{ .id = try a.dupe(u8, self.id) };
+            errdefer hit.deinit(a);
+            hit.artifact_ref = try artifact_ids.decodeArtifactPublicIdAlloc(a, self.id) orelse return error.InvalidChunkArtifact;
+            try self.check(a, hit.artifact_ref.?);
+            hit.stored_data = try a.dupe(u8, self.envelope);
+            return hit;
+        }
+    };
+
+    pub const UnitEvidence = struct {
+        // The payload and its matching passages can have different owners.
+        // ID-only hits still need an affirmative generation check.
+        hydrated: bool,
+        stored_data: ?[]u8,
+        chunk_hits: []types.ChunkHit,
+    };
+
+    pub fn freeUnits(a: Allocator, rows: []UnitEvidence) void {
+        for (rows) |row| {
+            if (row.stored_data) |bytes| a.free(bytes);
+            for (row.chunk_hits) |*chunk| chunk.deinit(a);
+            a.free(row.chunk_hits);
+        }
+        a.free(rows);
+    }
+
+    pub fn unitKeys(a: Allocator, selected: []const types.SearchHit) ![]UnitKey {
+        if (selected.len == 0 or selected.len > types.max_canonical_hierarchy_groups) return error.QueryCandidateBudgetExceeded;
+        const keys = try a.alloc(UnitKey, selected.len);
+        errdefer a.free(keys);
+        for (keys, selected) |*key, hit| {
+            key.* = .{ .id = hit.id, .envelope = hit.stored_data orelse return error.InvalidChunkArtifact };
+            try key.check(a, hit.artifact_ref orelse return error.InvalidChunkArtifact);
+        }
+        return keys;
+    }
+
     pub const Placement = @import("read_consistency.zig").ReadSafetyBarrier.Placement;
     pub fn retainedPlacement(self: Read) !?Placement {
         const lookup = self.vtable.retained_placement orelse return null;
@@ -87,6 +142,7 @@ pub const Read = struct {
         /// only after releasing the capture fence, within admission's budget.
         validate_admission: ?*const fn (*anyopaque, u64, bool) anyerror!void = null,
         check_primary_interval: ?*const fn (*anyopaque) anyerror!void = null,
+        units: ?*const fn (*anyopaque, Allocator, []const Stats, []const UnitKey, bool) anyerror![]UnitEvidence = null,
     };
     const Abi = callbacks.Boundary(VTable);
 
@@ -151,6 +207,18 @@ pub const Read = struct {
             return error.CatalogGenerationChanged;
         return result;
     }
+    pub fn units(self: Read, a: Allocator, lists: []const Stats, selected: []const types.SearchHit, expand: bool) ![]UnitEvidence {
+        const keys = try unitKeys(a, selected);
+        defer a.free(keys);
+        return self.resolveUnits(a, lists, keys, expand);
+    }
+
+    pub fn resolveUnits(self: Read, a: Allocator, lists: []const Stats, keys: []const UnitKey, expand: bool) ![]UnitEvidence {
+        const resolve = self.vtable.units orelse return error.UnsupportedQueryRequest;
+        if (lists.len != 1 or keys.len == 0 or keys.len > types.max_canonical_hierarchy_groups) return error.InvalidQueryRequest;
+        return Abi.call("units", self.boundary_dispatch, resolve, .{ self.ptr, a, lists, keys, expand });
+    }
+
     pub fn deinit(self: Read) void {
         Abi.call("release", self.boundary_dispatch, self.vtable.release, .{self.ptr}) catch unreachable;
     }
@@ -162,6 +230,7 @@ pub const Read = struct {
             pin: DB.RankedStatement,
             primary_admission: @TypeOf(fence.primary.admission),
             primary_epoch: u64,
+            units_selected: bool = false,
 
             fn checkPrimaryInterval(raw: *anyopaque) !void {
                 const owner = from(raw);
@@ -209,7 +278,10 @@ pub const Read = struct {
                 defer pin.routed_reduction = false;
                 var page = try pin.searchShard(alloc, lists);
                 errdefer page.result.deinit();
-                if (page.request.hierarchy_grouped_matches and page.request.hierarchy_group_level == .source) {
+                if (page.request.hierarchy_group_level == .unit) {
+                    if (page.result.hits.len > types.max_canonical_hierarchy_total_matches) return error.QueryCandidateBudgetExceeded;
+                    from(raw).units_selected = true;
+                } else if (page.request.hierarchy_grouped_matches) {
                     // Source parents have disjoint owners. With common
                     // statistics and ordering every global winner must be
                     // in its owner's prefix. Expand from that same pin.
@@ -219,6 +291,34 @@ pub const Read = struct {
                     try pin.validateCurrent();
                 }
                 return page.result;
+            }
+            fn resolve(raw: *anyopaque, alloc: Allocator, lists: []const Stats, keys: []const UnitKey, expand: bool) ![]UnitEvidence {
+                if (comptime !@hasDecl(DB.RankedStatement, "resolveShardUnit")) return error.UnsupportedQueryRequest;
+                const owner = from(raw);
+                if (!owner.units_selected) return error.UnsupportedQueryRequest;
+                const pin = &owner.pin;
+                const req = pin.reader.request;
+                if (expand and (!req.hierarchy_grouped_matches or keys.len > req.limit or
+                    keys.len * req.max_chunks_per_parent > types.max_canonical_hierarchy_total_matches))
+                    return error.QueryCandidateBudgetExceeded;
+                try pin.validateCurrent();
+                const rows = try alloc.alloc(UnitEvidence, keys.len);
+                @memset(rows, .{ .hydrated = false, .stored_data = null, .chunk_hits = &.{} });
+                errdefer freeUnits(alloc, rows);
+                for (keys, rows) |key, *row| {
+                    var hit = try key.open(alloc);
+                    defer hit.deinit(alloc);
+                    row.hydrated = try pin.resolveShardUnit(alloc, &hit, lists, expand);
+                    if (row.hydrated) {
+                        row.stored_data = hit.stored_data;
+                        hit.stored_data = null;
+                    }
+                    if (hit.chunk_hits.len > (if (expand) req.max_chunks_per_parent else 0)) return error.QueryCandidateBudgetExceeded;
+                    row.chunk_hits = hit.chunk_hits;
+                    hit.chunk_hits = &.{};
+                }
+                try pin.validateCurrent();
+                return rows;
             }
             fn background(raw: *anyopaque, alloc: Allocator, candidates: ?[]const u8) ![]u8 {
                 return from(raw).pin.backgroundCounts(alloc, candidates);
@@ -250,7 +350,7 @@ pub const Read = struct {
         return .{
             .ptr = owner,
             .reserved = if (@hasDecl(DB.RankedStatement, "canAlign")) owner.pin.canAlign() else false,
-            .vtable = &.{ .authorize_graph_keys = Owner.authorize, .bind_scope = Owner.bind, .align_reserved = Owner.advance, .validate = Owner.check, .check_primary_interval = Owner.checkPrimaryInterval, .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .temporal = Owner.temporal, .background = Owner.background, .release = Owner.release },
+            .vtable = &.{ .authorize_graph_keys = Owner.authorize, .bind_scope = Owner.bind, .align_reserved = Owner.advance, .validate = Owner.check, .check_primary_interval = Owner.checkPrimaryInterval, .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .units = Owner.resolve, .temporal = Owner.temporal, .background = Owner.background, .release = Owner.release },
             .read_revision = owner.pin.revision(),
             .target_revision = target,
             .schema_version = schema,

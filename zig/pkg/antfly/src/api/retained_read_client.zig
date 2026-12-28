@@ -171,6 +171,8 @@ pub const Client = struct {
     /// not authorize an unfenced remote search as a ranked pin.
     pub const Ranked = struct {
         const sc = @import("search_cohort.zig");
+        const Read = @import("antfly_local_sources").storage_statement_read_fence.RankedRead;
+        const Owner = @import("retained_read_owner.zig").Owner;
         const Stats = @FieldType(types.SearchRequest, "distributed_text_stats");
         pub const Component = struct { field: ?[]const u8, stats: Stats };
         client: *Client,
@@ -184,6 +186,7 @@ pub const Client = struct {
         graph_keys_supported: bool = false,
         graph_keys_started: bool = false,
         window_capability: u64 = 0,
+        unit_offset: usize = 0,
         reserved: bool = false,
         cancelled: ?@import("antfly_cancellation").CancellationToken = null,
 
@@ -422,6 +425,70 @@ pub const Client = struct {
             if (self.cancelled) |token| try token.check();
             return a.dupe(u8, response.body);
         }
+        pub fn units(self: *@This(), a: std.mem.Allocator, lists: []const Stats, selected: []const types.SearchHit, expand: bool) ![]Read.UnitEvidence {
+            if (!self.pinned or self.scope_pending or lists.len != 1) return error.RetainedReadSequenceMismatch;
+            const c = self.client;
+            const keys = try Read.unitKeys(a, selected);
+            defer a.free(keys);
+            const batch = Owner.UnitBatch{ .offset = self.unit_offset, .expand = expand, .keys = keys };
+            errdefer c.poisoned.store(true, .release);
+            var response = try self.invoke(a, .{ .operation = .ranked_search, .schema_version = c.schema_version, .token = c.token, .connection = c.connection, .ranked_lists = lists, .ranked_units = batch });
+            defer response.deinit(a);
+            var budget: @import("antfly_local_sources").sql_memory_budget = .{ .backing = a, .limit = rpc.max_response_bytes };
+            const parsed = std.json.parseFromSlice(Owner.UnitReply, budget.allocator(), response.body, .{}) catch |err| {
+                if (budget.exhausted) return error.RetainedReadPageTooLarge;
+                if (err == error.OutOfMemory) return err;
+                return error.InvalidRetainedReadResponse;
+            };
+            defer parsed.deinit();
+            const reply = parsed.value;
+            if (!std.meta.eql(c.token, reply.token) or reply.read_revision != self.proof.read_revision or reply.target_revision != self.proof.target_revision or
+                reply.batch.offset != batch.offset or reply.batch.expand != expand or reply.batch.keys.len != keys.len or reply.rows.len != keys.len)
+                return error.InvalidRetainedReadResponse;
+            const rows = try a.alloc(Read.UnitEvidence, keys.len);
+            @memset(rows, .{ .hydrated = false, .stored_data = null, .chunk_hits = &.{} });
+            errdefer Read.freeUnits(a, rows);
+            var remaining: usize = if (expand) types.max_canonical_hierarchy_total_matches else 0;
+            for (keys, reply.batch.keys, selected, reply.rows, rows) |key, echoed, hit, row, *out| {
+                if (self.cancelled) |token| try token.check();
+                if (!std.mem.eql(u8, key.id, echoed.id) or !std.mem.eql(u8, key.envelope, echoed.envelope) or
+                    (!row.hydrated and row.stored_data != null) or row.chunk_hits.len > @min(remaining, types.max_canonical_hierarchy_matches_per_group))
+                    return error.InvalidRetainedReadResponse;
+                remaining -= row.chunk_hits.len;
+                out.hydrated = row.hydrated;
+                if (row.stored_data) |bytes| out.stored_data = try a.dupe(u8, bytes);
+                const chunks = try a.alloc(types.ChunkHit, row.chunk_hits.len);
+                var used: usize = 0;
+                errdefer {
+                    for (chunks[0..used]) |*chunk| chunk.deinit(a);
+                    a.free(chunks);
+                }
+                for (chunks, row.chunk_hits) |*chunk, src| {
+                    const ref = src.artifact_ref orelse return error.InvalidRetainedReadResponse;
+                    const unit = hit.artifact_ref.?;
+                    if (ref.kind != .chunk or !std.mem.eql(u8, ref.document_id, unit.document_id)) return error.InvalidRetainedReadResponse;
+                    // The owner also verifies payload-bound units via _parent_unit_key.
+                    // An explicit unit in the chunk key must agree with the winner.
+                    if (ref.unit_id) |id| {
+                        if (!std.mem.eql(u8, id, unit.unit_id.?)) return error.InvalidRetainedReadResponse;
+                    }
+                    const canonical = @import("antfly_local_sources").storage_db_artifact_ids.artifactPublicIdAlloc(a, ref) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                        return error.InvalidRetainedReadResponse;
+                    };
+                    defer a.free(canonical);
+                    if (!std.mem.eql(u8, canonical, src.id)) return error.InvalidRetainedReadResponse;
+                    chunk.* = try src.clone(a);
+                    used += 1;
+                }
+                out.chunk_hits = chunks;
+            }
+            if (self.cancelled) |token| try token.check();
+            if (time.monotonicNs() >= c.deadline_ns) return error.DeadlineExceeded;
+            self.unit_offset += keys.len;
+            return rows;
+        }
+
         pub fn search(self: *@This(), a: std.mem.Allocator, lists: []const Stats) !types.SearchResult {
             if (!self.pinned or self.scope_pending) return error.RetainedReadSequenceMismatch;
             const c = self.client;
@@ -1141,6 +1208,87 @@ fn consumerTests() type {
             }
             try ranked.acceptCapabilities(window | published, true, false);
             try std.testing.expect(ranked.local_pin_supported);
+        }
+
+        test "retained read client search cohort binds unit passages to the ordered winner batch" {
+            const Owner = @import("retained_read_owner.zig").Owner;
+            const Peer = struct {
+                mode: enum { payload_bound, unit_bound, wrong_unit, wrong_id, missing_chunk_id, wrong_key, wrong_revision, reordered, oversized },
+                fn execute(raw: *anyopaque, a: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    const input = try std.json.parseFromSlice(rpc.Request, a, request.body, .{});
+                    defer input.deinit();
+                    try std.testing.expect(input.value.operation == .ranked_search and input.value.connection == 1);
+                    const batch = input.value.ranked_units.?;
+                    try std.testing.expect(batch.expand and batch.offset == 0);
+                    var first = batch.keys[0];
+                    if (self.mode == .wrong_key) first.envelope = "wrong";
+                    var child = types.ChunkHit{
+                        .id = @constCast("af1:chunk:ZA:Yw:1"),
+                        .score = 2,
+                        .stored_data = @constCast("{\"text\":\"match\"}"),
+                        .artifact_ref = .{ .kind = .chunk, .document_id = @constCast("d"), .name = @constCast("c"), .chunk_id = 1 },
+                    };
+                    switch (self.mode) {
+                        .unit_bound, .wrong_unit, .wrong_id => {
+                            // Keep the sibling's public ID internally consistent.
+                            // The wrong-ID case instead names a different window.
+                            child.artifact_ref.?.window_index = 3;
+                            child.artifact_ref.?.unit_id = if (self.mode == .wrong_unit) @constCast("q") else @constCast("p");
+                            child.id = switch (self.mode) {
+                                .wrong_unit => @constCast("af1:chunk:ZA:Yw:1:window:3:unit:cQ"),
+                                .wrong_id => @constCast("af1:chunk:ZA:Yw:1:window:4:unit:cA"),
+                                else => @constCast("af1:chunk:ZA:Yw:1:window:3:unit:cA"),
+                            };
+                        },
+                        .missing_chunk_id => child.artifact_ref.?.chunk_id = null,
+                        else => {},
+                    }
+                    var chunks: [types.max_canonical_hierarchy_matches_per_group + 1]types.ChunkHit = undefined;
+                    @memset(&chunks, child);
+                    const reply = Owner.UnitReply{
+                        .token = input.value.token.?,
+                        .read_revision = if (self.mode == .wrong_revision) 7 else 6,
+                        .target_revision = 7,
+                        .batch = .{ .offset = if (self.mode == .reordered) 1 else 0, .expand = true, .keys = &.{first} },
+                        .rows = &.{.{ .hydrated = false, .stored_data = null, .chunk_hits = if (self.mode == .oversized) &chunks else chunks[0..1] }},
+                    };
+                    const body = try std.json.Stringify.valueAlloc(a, reply, .{});
+                    errdefer a.free(body);
+                    const headers = try a.alloc(http.Header, 1);
+                    errdefer a.free(headers);
+                    const name = try a.dupe(u8, metadata.catalog_route_fence_ack_header);
+                    errdefer a.free(name);
+                    headers[0] = .{ .name = name, .value = try a.dupe(u8, metadata.catalog_route_fence_ack_value) };
+                    return .{ .status = 200, .body = body, .headers = headers };
+                }
+            };
+            const a = std.testing.allocator;
+            const hit = types.SearchHit{
+                .id = @constCast("af1:asset:ZA:dQ:unit:cA"),
+                .stored_data = @constCast("{\"_hierarchy_unit_revision_token\":\"proof\"}"),
+                .artifact_ref = .{ .kind = .asset, .document_id = @constCast("d"), .name = @constCast("u"), .unit_id = @constCast("p") },
+            };
+            for (std.meta.tags(@FieldType(Peer, "mode"))) |mode| {
+                var peer = Peer{ .mode = mode };
+                var client: Client = .{ .alloc = a, .executor = .{ .ptr = &peer, .vtable = &.{ .execute = Peer.execute } }, .uri = @constCast("http://peer"), .route = @constCast("route"), .schema_version = 5, .deadline_ns = std.math.maxInt(u64), .token = .{ .incarnation = 7, .sequence = 2, .slot = 0 }, .connection = 1 };
+                var remote = Client.Ranked{ .client = &client, .proof = .{ .table_id = 2, .group_id = 3, .topology_epoch = 4, .schema_version = 5, .read_revision = 6, .target_revision = 7, .identity_generation = 9 }, .pinned = true };
+                if (mode == .payload_bound or mode == .unit_bound) {
+                    const rows = try remote.units(a, &.{&.{}}, &.{hit}, true);
+                    defer @import("antfly_local_sources").storage_statement_read_fence.RankedRead.freeUnits(a, rows);
+                    try std.testing.expect(!rows[0].hydrated);
+                    try std.testing.expectEqualStrings("{\"text\":\"match\"}", rows[0].chunk_hits[0].stored_data.?);
+                    const ref = rows[0].chunk_hits[0].artifact_ref.?;
+                    if (mode == .unit_bound) {
+                        try std.testing.expectEqualStrings("p", ref.unit_id.?);
+                        try std.testing.expectEqual(3, ref.window_index.?);
+                    } else try std.testing.expect(ref.unit_id == null);
+                    try std.testing.expectEqual(1, remote.unit_offset);
+                } else {
+                    try std.testing.expectError(error.InvalidRetainedReadResponse, remote.units(a, &.{&.{}}, &.{hit}, true));
+                    try std.testing.expectError(error.RetainedReadRestartRequired, remote.units(a, &.{&.{}}, &.{hit}, true));
+                }
+            }
         }
 
         test "retained read client rejects graph decisions from another pin or with a missing key" {

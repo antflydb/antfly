@@ -69510,21 +69510,46 @@ pub const DB = struct {
             return reader.db.executeRankedStatement(a, statement, per_list[0], &.{}, .defer_matches);
         }
 
-        /// Resolve the source in this owner's ordinal namespace. A unit
-        /// outside its top prefix can still contribute a winning passage.
-        pub fn expandShardUnit(statement: *@This(), a: Allocator, hit: *types.SearchHit, per_list: ListStats) !void {
+        /// A posting and its unit row can have different owners. Only a
+        /// visible local parent may contribute passages. If there is no
+        /// local parent, the unit row still needs the selected fingerprint.
+        const UnitParent = enum { absent, excluded, visible };
+
+        fn unitParent(statement: *@This(), a: Allocator, hit: *types.SearchHit) !UnitParent {
+            try statement.beginScopeUse();
             const reader = &statement.reader;
-            if (reader.request.hierarchy_group_level != .unit or !reader.passages) return error.UnsupportedQueryRequest;
+            if (reader.request.hierarchy_group_level != .unit) return error.UnsupportedQueryRequest;
             const ref = hit.artifact_ref orelse return error.InvalidChunkArtifact;
-            const ordinal = try doc_identity.lookupLiveOrdinalTxn(a, &reader.txn, ref.document_id) orelse return;
+            const ordinal = try doc_identity.lookupLiveOrdinalTxn(a, &reader.txn, ref.document_id) orelse return .absent;
             const component = try statement.textScope(try statement.scopedRequest(false), 0);
             if (component.resolved_doc_filter) |raw| {
                 const scope: *const doc_set.ResolvedDocFilter = @ptrCast(@alignCast(raw));
                 if (scope.hasLegacy() or scope.include == .doc_keys or scope.exclude == .doc_keys) return error.UnsupportedQueryRequest;
-                if (!scope.include.containsOrdinal(ordinal) or scope.exclude.containsOrdinal(ordinal)) return;
+                if (!scope.include.containsOrdinal(ordinal) or scope.exclude.containsOrdinal(ordinal)) return .excluded;
             }
             hit.doc_ordinal = ordinal;
-            try statement.expandShardWinner(a, hit, per_list);
+            return .visible;
+        }
+
+        pub fn expandShardUnit(statement: *@This(), a: Allocator, hit: *types.SearchHit, per_list: ListStats) !void {
+            if (!statement.reader.passages) return error.UnsupportedQueryRequest;
+            if (try statement.unitParent(a, hit) == .visible) try statement.expandShardWinner(a, hit, per_list);
+        }
+
+        pub fn resolveShardUnit(statement: *@This(), a: Allocator, hit: *types.SearchHit, per_list: ListStats, expand: bool) !bool {
+            var req = statement.reader.request;
+            if (expand and (!req.hierarchy_grouped_matches or !statement.reader.passages)) return error.UnsupportedQueryRequest;
+            switch (try statement.unitParent(a, hit)) {
+                .excluded => return false,
+                .absent => {},
+                .visible => if (expand) try statement.expandShardWinner(a, hit, per_list),
+            }
+            // The coordinator verifies passage completeness after combining
+            // all owners. A payload-only owner has no local passages.
+            req.hierarchy_grouped_matches = false;
+            const found = try statement.reader.hydrateUnit(a, hit, req);
+            try statement.validateCurrent();
+            return found;
         }
 
         /// Reduce one payload per distinct unit. Keep the original

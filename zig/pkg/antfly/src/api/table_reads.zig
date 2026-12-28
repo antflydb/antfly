@@ -6752,8 +6752,8 @@ pub const ProvisionedTableReadSource = struct {
             if (!local.remote_statement_fences_safe and (!local.standalone_statement_owner or
                 (span.group_ids.len < 2 and !req.hasDistributedFloor() and !statementRelations(req)))) return null;
         }
-        if (req.hierarchy_group_level == .unit or
-            (req.hierarchy_grouped_matches and (req.order_by.len != 0 or req.field_projection_json.len != 0 or req.dense_queries.len != 0)) or
+        if (((req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit) and
+            (req.order_by.len != 0 or req.field_projection_json.len != 0 or req.dense_queries.len != 0)) or
             (req.relation_aggregations_json.len != 0 and !statementRelations(req)) or
             (req.field_projection_json.len != 0 and req.return_mode != .parent and req.return_mode != .member) or
             req.include_stored != (req.include_all_fields or req.fields.len != 0 or statementNeedsSource(req))) return null;
@@ -6870,10 +6870,11 @@ pub const ProvisionedTableReadSource = struct {
     ) !query_api.QueryResponse {
         var req = request;
         req.defer_stored_projection = statementNeedsSource(req);
-        if (!req.defer_stored_projection and req.aggregations_json.len == 0 and !statement_fusion.enabled(req) and !statementRelations(req))
+        if (req.hierarchy_group_level != .unit and !req.defer_stored_projection and req.aggregations_json.len == 0 and
+            !statement_fusion.enabled(req) and !statementRelations(req))
             return executeRankedPage(self, alloc, alloc, table, req, groups, pins, start_ns, delivery);
 
-        // Scalar projections, reductions and fusion retain whole shard windows.
+        // Unit evidence, projections, reductions and fusion span multiple owners.
         // Limit their combined working set independently of row count. Pins
         // and the returned response have separate, longer lifetimes.
         var budget = RankedWorkspace{ .backing = alloc, .limit = 64 << 20 };
@@ -12591,7 +12592,8 @@ fn statementRetrievalInput(req: db_mod.types.SearchRequest) db_mod.types.SearchR
 }
 
 pub fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
-    if (req.dense_queries.len != 0 or req.relation_aggregations_json.len != 0) return planRankedShard(a, req, true);
+    if (req.dense_queries.len != 0 or req.relation_aggregations_json.len != 0 or req.hierarchy_group_level == .unit)
+        return planRankedShard(a, req, true);
     if (req.aggregations_json.len == 0 or primaryReduction(req) or try temporalReduction(a, req)) return rankedShardRequest(a, req);
     const requests = try query_api.parseAggregationRequestsJson(a, req.aggregations_json);
     defer query_api.freeAggregationRequests(a, requests);
@@ -12637,7 +12639,8 @@ fn prepareInlineAuthority(a: std.mem.Allocator, req: *db_mod.types.SearchRequest
 // the owner planner cannot execute its predicate. Never fall through to
 // a per-group read. Explicit retained snapshots own their original cover.
 fn requiresStatementCount(active: bool, req: db_mod.types.SearchRequest) bool {
-    if (!tables_api.liveDocumentStatement(active, req) or (!req.count_only and req.limit != 0) or
+    // Unit IDs can overlap across shards. Summing local counts is unsound.
+    if (!tables_api.liveDocumentStatement(active, req) or req.hierarchy_group_level == .unit or (!req.count_only and req.limit != 0) or
         req.aggregations_json.len != 0 or req.relation_aggregations_json.len != 0 or
         req.dense != null or req.sparse != null or req.dense_queries.len != 0 or req.sparse_queries.len != 0) return false;
     return local_query_contract.primaryStatementRows(req) or queryNeedsDistributedTextStats(req);
@@ -12796,6 +12799,19 @@ fn planShard(alloc: std.mem.Allocator, coordinator: db_mod.types.SearchRequest, 
             shard.aggregations_json = "";
             return shard;
         }
+        if (req.hierarchy_group_level == .unit) {
+            // Keep the group and passage budgets on the wire. The pinned
+            // reader widens selection only, without fetching unit bodies.
+            const shapes = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
+            defer query_api.freeAggregationRequests(alloc, shapes);
+            if (!aggregation_contract.supportsStatementRows(shapes) or
+                (req.fields.len != 0 and !db_mod.document_query.spanProjectionSupported(req.fields))) return null;
+            shard.count_only = false;
+            shard.include_stored = true;
+            shard.include_all_fields = true;
+            shard.fields = &.{};
+            return shard;
+        }
         if (comptime control_only_storage_sources) return null;
         if (!db_mod.DB.RankedStatement.supportsReductionPage(req)) return null;
         const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
@@ -12804,8 +12820,7 @@ fn planShard(alloc: std.mem.Allocator, coordinator: db_mod.types.SearchRequest, 
         // Keep the original group budget through admission. Only the
         // parent collection inside the pinned reader may widen it. The
         // aggregate plan identifies any required primary background.
-        const grouped = req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit;
-        if (req.hierarchy_group_level == .unit and !db_mod.aggregations.supportsStatementRows(requests)) return null;
+        const grouped = req.hierarchy_grouped_matches;
         if (!grouped) shard.limit = aggregationFullResultBudget();
         const numeric = !grouped and db_mod.aggregations.NumericMetric.supports(requests);
         shard.include_stored = !numeric;
@@ -12999,6 +13014,13 @@ const RoutedRankedPin = struct {
         return switch (self.owner) {
             .local => |read| read.temporalReduceTraced(a, shards, context),
             .remote => |*read| read.temporalReduce(a, shards),
+        };
+    }
+
+    fn units(self: *@This(), a: std.mem.Allocator, lists: []const Native.Stats, selected: []const db_mod.types.SearchHit, expand: bool) ![]Native.UnitEvidence {
+        return switch (self.owner) {
+            .local => |read| read.units(a, lists, selected, expand),
+            .remote => |*read| read.units(a, lists, selected, expand),
         };
     }
 
@@ -13755,6 +13777,72 @@ fn mergeStatementCounts(a: std.mem.Allocator, results: []const db_mod.types.Sear
     return .{ .alloc = a, .hits = &.{}, .total_hits = total };
 }
 
+/// A scored prefix carries a private revision envelope, never a unit body.
+/// Resolve the distinct winners on the same pins. Postings, matching passages
+/// and the body can be on different owners. Keep each envelope until every
+/// owner has checked it, even for an ID-only result.
+fn resolveRoutedUnits(
+    a: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    readers: anytype,
+    lists: []const RoutedRankedPin.Native.Stats,
+    merged: *db_mod.types.SearchResult,
+) !void {
+    const Native = RoutedRankedPin.Native;
+    const types = db_mod.types;
+    const aggregate = req.aggregations_json.len != 0;
+    if (aggregate and (merged.total_hits_relation != .exact or merged.hits.len != merged.total_hits))
+        return error.QueryCandidateBudgetExceeded;
+    const start: usize = if (aggregate) @min(req.offset, merged.hits.len) else 0;
+    const end = @min(merged.hits.len, start +| @as(usize, if (req.count_only) 0 else req.limit));
+    const Payload = struct { found: bool = false, bytes: ?[]u8 = null };
+    var batch: [types.max_canonical_hierarchy_groups]Payload = undefined;
+    var pos: usize = 0;
+    while (pos < merged.hits.len) {
+        const expand = req.hierarchy_grouped_matches and pos >= start and pos < end;
+        const boundary = if (pos < start) start else if (pos < end) end else merged.hits.len;
+        const count = @min(batch.len, boundary - pos, if (expand)
+            types.max_canonical_hierarchy_total_matches / @max(1, req.max_chunks_per_parent)
+        else
+            batch.len);
+        if (count == 0) return error.QueryCandidateBudgetExceeded;
+        const selected = merged.hits[pos..][0..count];
+        const payloads = batch[0..count];
+        @memset(payloads, .{});
+        defer for (payloads) |payload| if (payload.bytes) |bytes| a.free(bytes);
+        for (readers) |*entry| {
+            try checkQueryDeadline(req);
+            const evidence = try entry.value.units(a, lists, selected, expand);
+            defer Native.freeUnits(a, evidence);
+            if (evidence.len != count) return error.InvalidRemoteResponse;
+            for (selected, payloads, evidence) |*hit, *payload, *row| {
+                if ((row.stored_data != null) != (row.hydrated and (aggregate or req.include_stored)) or
+                    row.chunk_hits.len > (if (expand) req.max_chunks_per_parent else 0))
+                    return error.InvalidRemoteResponse;
+                if (row.chunk_hits.len != 0)
+                    try query_api.mergeHierarchyUnitChunks(a, hit, row.chunk_hits, req.max_chunks_per_parent);
+                if (!row.hydrated) continue;
+                if (payload.found) {
+                    if (payload.bytes) |prior| {
+                        if (!std.mem.eql(u8, prior, row.stored_data.?)) return error.CatalogGenerationChanged;
+                    }
+                    continue;
+                }
+                payload.* = .{ .found = true, .bytes = row.stored_data };
+                row.stored_data = null;
+            }
+        }
+        for (selected, payloads) |*hit, *payload| {
+            if (!payload.found or (expand and hit.chunk_hits.len == 0)) return error.IndexRebuilding;
+            a.free(hit.stored_data orelse return error.InvalidChunkArtifact);
+            hit.stored_data = payload.bytes;
+            payload.bytes = null;
+            hit.finalized_source = null;
+        }
+        pos += count;
+    }
+}
+
 fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, out: *query_api.QueryResponseMeta, requested_limit: u32, relation: ?StatementRelations) !db_mod.types.SearchResult {
     // Winner expansion, projection and cancellation can still fail after
     // reduction. Publish the owned metadata only with a complete page.
@@ -13788,8 +13876,7 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
         if (try scanPinnedHistograms(statement_id, io_impl, alloc, req, group_ids, readers, requested_limit, &transfer, if (mixed) |*fold| fold else null, if (temporal) meta.aggregation_execution else "scan", out)) |result| return result;
     }
     const routed_pins = @TypeOf(readers[0].value) == RoutedRankedPin;
-    if (routed_pins and req.hierarchy_group_level == .unit)
-        return error.UnsupportedQueryRequest;
+    const units = req.hierarchy_group_level == .unit;
     // Merge only corresponding lists across shards. Two logical lists can
     // target the same field, even on indexes with different analyzers.
     const Stats = []const distributed_stats_mod.TextFieldStats;
@@ -13857,11 +13944,15 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
         if (!std.mem.eql(u8, results[0].read_projection orelse "", results[i].read_projection orelse ""))
             return error.CatalogGenerationChanged;
         if (aggregate and !fuse_lists) try aggregation_plan.requireCompleteAggregationFullResult(page.request, results[i], "ranked shard");
-        const page_budget = if (aggregate and req.hierarchy_grouped_matches) aggregationFullResultBudget() else page.request.limit;
+        const page_budget = if (aggregate and (req.hierarchy_grouped_matches or units)) aggregationFullResultBudget() else page.request.limit;
         if (routed_pins and !fuse_lists and results[i].hits.len > page_budget) return error.InvalidRemoteResponse;
         if (results[i].hits.len > candidate_limit - total) return error.QueryCandidateBudgetExceeded;
+        // A unit can have postings on several owners, but each owner's
+        // selected prefix must still contain distinct identities.
+        if (routed_pins and units) owners.clearRetainingCapacity();
         if (routed_pins) for (results[i].hits) |hit| {
             try checkQueryDeadline(req);
+            if (units and hit.chunk_hits.len != 0) return error.InvalidRemoteResponse;
             if ((try owners.getOrPut(alloc, hit.id)).found_existing) return error.CatalogGenerationChanged;
         };
         total += results[i].hits.len;
@@ -13885,10 +13976,13 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
             try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, if (full_rows) 0 else req.offset, if (full_rows) @intCast(@max(1, total)) else req.limit, null);
     };
     errdefer merged.deinit();
+    if (comptime routed_pins) {
+        if (units) try resolveRoutedUnits(alloc, req, readers, terms, &merged);
+    }
     if (routed_pins or (aggregate and (fuse_lists or relation != null))) {
         if (aggregate) {
             if (!aggregation_contract.supportsStatementDomain(requests, routed_pins and queryNeedsDistributedTextStats(req))) return error.UnsupportedQueryRequest;
-            if (!fuse_lists and (merged.total_hits_relation != .exact or merged.hits.len != total or merged.total_hits != total))
+            if (!fuse_lists and (merged.total_hits_relation != .exact or merged.hits.len != merged.total_hits or (!units and merged.hits.len != total)))
                 return error.QueryCandidateBudgetExceeded;
             const domain = if (fuse_lists)
                 db_mod.types.SearchResult{ .alloc = alloc, .hits = domain_rows.items, .total_hits = @intCast(domain_rows.items.len), .total_hits_relation = .exact }

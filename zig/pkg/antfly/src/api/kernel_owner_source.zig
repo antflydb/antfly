@@ -14569,7 +14569,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             route.admission_deadline_io = null;
             const retained = try alloc.create(RoutedRankedRead);
             retained.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = route, .group = self.group, .table = name, .cancellation = input.request.cancellation, .deadline_ns = input.request.execution_deadline_ns, .authority = authority };
-            return native.wrapLocal(retained, &.{ .authorize_graph_keys = RoutedRankedRead.authorize, .bind_scope = RoutedRankedRead.bind, .retained_placement = RoutedRankedRead.retainedPlacement, .align_reserved = RoutedRankedRead.advance, .validate = RoutedRankedRead.validate, .validate_admission = RoutedRankedRead.validateAdmission, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .background = RoutedRankedRead.background, .release = RoutedRankedRead.close });
+            return native.wrapLocal(retained, &.{ .authorize_graph_keys = RoutedRankedRead.authorize, .bind_scope = RoutedRankedRead.bind, .retained_placement = RoutedRankedRead.retainedPlacement, .align_reserved = RoutedRankedRead.advance, .validate = RoutedRankedRead.validate, .validate_admission = RoutedRankedRead.validateAdmission, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .units = RoutedRankedRead.units, .temporal = RoutedRankedRead.temporal, .background = RoutedRankedRead.background, .release = RoutedRankedRead.close });
         }
 
         fn snapshotAuthority(self: *@This()) !RoutedStatementSnapshot.Authority {
@@ -14790,6 +14790,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             const result = try self.native.temporalReduceTraced(a, shards, context);
             errdefer a.free(result);
             try RoutedStatementSnapshot.checkPosition(self, a, opts, .prefix);
+            return result;
+        }
+        fn units(raw: *anyopaque, a: std.mem.Allocator, lists: []const Read.Stats, keys: []const Read.UnitKey, expand: bool) ![]Read.UnitEvidence {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try validate(raw);
+            const result = try self.native.resolveUnits(a, lists, keys, expand);
+            errdefer Read.freeUnits(a, result);
+            try validate(raw);
             return result;
         }
         fn search(raw: *anyopaque, a: std.mem.Allocator, lists: []const Read.Stats) !db_types.SearchResult {

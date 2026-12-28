@@ -2320,7 +2320,7 @@ pub fn liveDocumentStatement(active: bool, req: db_mod.types.SearchRequest) bool
     return active and req.document_authority_mode == .none and req.read_mode != .snapshot and
         req.remote_snapshot == null and req.native_query_cut == null and req.lake_read == null and
         req.graph_queries.len == 0 and req.graph_retrievers.len == 0 and req.graph_metric_queries.len == 0 and
-        req.graph_metric_rerank == null and req.hierarchy_children == null and req.hierarchy_group_level != .unit;
+        req.graph_metric_rerank == null and req.hierarchy_children == null;
 }
 
 pub fn activePrimaryRows(active: bool, req: db_mod.types.SearchRequest) bool {
