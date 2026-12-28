@@ -34,6 +34,48 @@ from conftest import finish_create_table
 from helpers import wait_until
 
 
+def store_root_proof(command):
+    # This runs before the workload. Preserve the reason a fresh owner was
+    # unavailable without logging a proof, path, key or command arguments.
+    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    if result.returncode:
+        code = "unclassified"
+        try:
+            detail = json.loads(result.stderr)["error"]["code"]
+            if isinstance(detail, str) and re.fullmatch(
+                r"[A-Z][A-Za-z0-9_]{0,79}", detail
+            ):
+                code = detail
+        except (KeyError, TypeError, ValueError):
+            pass
+        raise AssertionError(
+            f"store-root proof failed before enrollment: exit={result.returncode} code={code}"
+        )
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize(
+    ("stderr", "code"),
+    [
+        ('{"error":{"code":"FileNotFound","message":"private"}}', "FileNotFound"),
+        ("private", "unclassified"),
+        ('{"error":{"code":"bad/private"}}', "unclassified"),
+    ],
+)
+def test_store_root_failure_preserves_only_the_status(monkeypatch, stderr, code):
+    calls = []
+
+    def fail(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 1, stdout="private", stderr=stderr)
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    with pytest.raises(AssertionError, match=f"exit=1 code={code}$") as failure:
+        store_root_proof(["private"])
+    assert "private" not in str(failure.value)
+    assert calls == [["private"]]
+
+
 def enroll_local_owner(api):
     # The Raft fixture registers a store, but registration alone is not
     # administrative approval of its signing identity. Use the same ceremony
@@ -62,12 +104,8 @@ def enroll_local_owner(api):
         "--store-id",
         "2",
     ]
-    proof = subprocess.run(
-        command, check=True, capture_output=True, text=True, timeout=15
-    )
-    _enroll_store_root_once(
-        requests, base + ANTFLY_PUBLIC_API_ROOT, json.loads(proof.stdout)
-    )
+    proof = store_root_proof(command)
+    _enroll_store_root_once(requests, base + ANTFLY_PUBLIC_API_ROOT, proof)
 
 
 def pending_primary_rows(api, name, docs, deadline):
