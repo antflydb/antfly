@@ -433,7 +433,8 @@ pub fn validateFinalizeSplit(split_state: ?SplitState) KeyOwnershipError!void {
 }
 
 pub fn validateRollbackSplit(split_state: ?SplitState) KeyOwnershipError!void {
-    if (split_state == null) return error.SplitInProgress;
+    const state = split_state orelse return error.SplitInProgress;
+    if (state.phase == .finalizing) return error.SplitInProgress;
 }
 
 pub const ShardManager = struct {
@@ -448,9 +449,15 @@ pub const ShardManager = struct {
     owned_orig_end: []u8,
     owned_range_start: []u8,
     owned_range_end: []u8,
+    // A DB always uses encoded primary keys, including an empty retained
+    // half. Standalone shard stores may still use raw keys.
+    encoded_primary: bool = false,
 
     pub fn init(alloc: Allocator, store: anytype, byte_range: ByteRange) !ShardManager {
-        const runtime_store = try initRuntimeStore(alloc, store);
+        var runtime_store = try initRuntimeStore(alloc, store);
+        errdefer runtime_store.deinit();
+        const start = try alloc.dupe(u8, byte_range.start);
+        errdefer alloc.free(start);
         var mgr = ShardManager{
             .alloc = alloc,
             .store = runtime_store.store,
@@ -460,15 +467,21 @@ pub const ShardManager = struct {
             .delta_seq = 0,
             .owned_split_key = &.{},
             .owned_orig_end = &.{},
-            .owned_range_start = try alloc.dupe(u8, byte_range.start),
+            .owned_range_start = start,
             .owned_range_end = try alloc.dupe(u8, byte_range.end),
         };
+        errdefer {
+            alloc.free(mgr.owned_range_end);
+            alloc.free(mgr.owned_split_key);
+            alloc.free(mgr.owned_orig_end);
+        }
         mgr.byte_range.start = mgr.owned_range_start;
         mgr.byte_range.end = mgr.owned_range_end;
 
-        // Try to load persisted split state
-        mgr.loadSplitState() catch {};
-        mgr.loadDeltaSeq() catch {};
+        // Never re-prepare a child from a pruned parent if the durable
+        // decision is temporarily unreadable. Delta numbering is durable too.
+        try mgr.loadSplitState();
+        try mgr.loadDeltaSeq();
         return mgr;
     }
 
@@ -482,10 +495,13 @@ pub const ShardManager = struct {
     }
 
     fn loadSplitState(self: *ShardManager) !void {
-        const data = storeGetAlloc(self, split_state_key) catch return;
+        const data = storeGetAlloc(self, split_state_key) catch |err| switch (err) {
+            error.NotFound => return,
+            else => return err,
+        };
         defer self.alloc.free(data);
 
-        const state = decodeSplitState(data) orelse return;
+        const state = decodeSplitState(data) orelse return error.CorruptSplitState;
         if (state.phase == .none) return;
 
         self.owned_split_key = try self.alloc.dupe(u8, state.split_key);
@@ -500,9 +516,10 @@ pub const ShardManager = struct {
 
         // If we were in splitting phase, range was already narrowed
         if (state.phase == .splitting or state.phase == .finalizing) {
+            const end = try self.alloc.dupe(u8, state.split_key);
             self.alloc.free(self.owned_range_end);
-            self.owned_range_end = try self.alloc.dupe(u8, state.split_key);
-            self.byte_range.end = self.owned_range_end;
+            self.owned_range_end = end;
+            self.byte_range.end = end;
         }
     }
 
@@ -581,6 +598,9 @@ pub const ShardManager = struct {
     }
 
     pub fn setSplitState(self: *ShardManager, state: ?SplitState) !void {
+        if (self.split_state) |current| {
+            if (current.phase == .finalizing) return error.SplitInProgress;
+        }
         if (state == null) {
             try self.clearSplitState();
             return;
@@ -674,6 +694,32 @@ pub const ShardManager = struct {
         try self.persistSplitState();
     }
 
+    /// Persist the DB's point of no return before any file can be pruned.
+    /// Recovery can resume finalization even when no right-side row remains.
+    pub fn sealSplitRange(self: *ShardManager) !void {
+        const range_state = @import("db/range_state.zig");
+        var next = self.split_state orelse return error.SplitInProgress;
+        switch (next.phase) {
+            .prepare, .splitting, .finalizing => {},
+            else => return error.SplitInProgress,
+        }
+        next.phase = .finalizing;
+        const end = try self.alloc.dupe(u8, next.split_key);
+        errdefer self.alloc.free(end);
+        const encoded = try encodeSplitStateAlloc(self.alloc, &next);
+        defer self.alloc.free(encoded);
+        const bounds = try range_state.encodeRangeAlloc(self.alloc, .{ .start = self.byte_range.start, .end = end });
+        defer self.alloc.free(bounds);
+        try storePutBatch(self, &.{
+            .{ .key = split_state_key, .value = encoded },
+            .{ .key = range_state.range_key, .value = bounds },
+        }, &.{});
+        self.alloc.free(self.owned_range_end);
+        self.owned_range_end = end;
+        self.byte_range.end = end;
+        self.split_state = next;
+    }
+
     /// Phase 3: Physically reclaim the right-hand range, then clear state.
     pub fn finalizeSplit(self: *ShardManager) !void {
         try validateFinalizeSplit(self.split_state);
@@ -720,6 +766,7 @@ pub const ShardManager = struct {
     }
 
     fn storeUsesInternalUserKeys(self: *ShardManager) !bool {
+        if (self.encoded_primary) return true;
         const prefix = [_]u8{internal_keys.user_namespace};
         const keys = try self.storeScanPrefix(self.alloc, prefix[0..]);
         defer backend_scan.freeResults(self.alloc, keys);
@@ -735,6 +782,7 @@ pub const ShardManager = struct {
     fn physicalRangeUpperBoundAlloc(self: *ShardManager, key: []const u8) !?[]u8 {
         if (key.len == 0) return null;
         if (!(try self.storeUsesInternalUserKeys())) return try self.alloc.dupe(u8, key);
+        if (key.len == 0) return try self.alloc.dupe(u8, &.{internal_keys.user_namespace + 1});
         return try internal_keys.documentRangeEndAlloc(self.alloc, key);
     }
 

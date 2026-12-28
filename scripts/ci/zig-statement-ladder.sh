@@ -219,6 +219,7 @@ for required in \
     "db split prepare and finalize work with durable lsm primary backend" \
     "statement repair drains the text producer before stopping merge capacity" \
     "statement repair split rejects missing and stale registrations at an unchanged source tip" \
+    "statement repair split leaves an empty encoded parent at the committed tip after an abandoned reservation" \
     "statement repair split preserves the complete replay suffix at parent manifest publication" \
     "statement repair split checks the durable replay lane without background workers" \
     "statement repair manual visibility requires coverage of the requested suffix" \

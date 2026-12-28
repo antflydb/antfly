@@ -29547,6 +29547,13 @@ pub const DB = struct {
         defer guard.deinit();
 
         try self.requireSupportedRelationalTopology();
+        if (self.core.splitState()) |intent| {
+            // After range publication only finalizeSplit may resume. In
+            // particular, re-preparing the private destination could replace
+            // its only copy with an image from an already pruned parent.
+            if (intent.phase != .prepare) return error.SplitInProgress;
+            if (!std.mem.eql(u8, intent.split_key, split_key)) return error.KeyOutOfRange;
+        }
         if (!byteRangesEqual(self.core.byteRange(), curr_range)) return error.KeyOutOfRange;
         if (!curr_range.contains(split_key)) return error.KeyOutOfRange;
         // Shared FK guards and private metadata intents cannot move owners
@@ -84741,8 +84748,14 @@ fn prepareSplitDestination(self: *DB, byte_range: types.ByteRange, dest_dir: []c
     try clearSystemMetadataFromSplitDestination(self.alloc, dest_store);
     try copyIdentityMetadataToStore(self.alloc, self.core.store, dest_store);
     if (!page_split_built) try copyDerivedCoverageMetadataToStore(self.alloc, self.core.store, dest_store);
-    const replay_floor = self.core.nextDerivedAppendSequence();
-    try ensureReplayFloor(dest_store, replay_floor);
+    // A reservation can be abandoned. Seed the child's consumers only
+    // through the committed source journal in this drained split.
+    const committed_tip = blk: {
+        var read = try self.core.store.beginReadTxn();
+        defer read.abort();
+        break :blk try self.core.store.lastReplaySequenceFromTxn(&read, 0);
+    };
+    try ensureReplayFloor(dest_store, try std.math.add(u64, committed_tip, 1));
 
     const split_doc_frontier = if (page_split_built)
         try collectSplitFrontierDocKeys(self.alloc, dest_store, byte_range.start, byte_range.end)
@@ -84781,7 +84794,7 @@ fn prepareSplitDestination(self: *DB, byte_range: types.ByteRange, dest_dir: []c
 
     const configs = try self.core.listIndexes(self.alloc);
     defer types.freeIndexConfigs(self.alloc, configs);
-    try registerSplitDestinationIndexesDirect(self.alloc, dest_store, &dest_indexes, configs, replay_floor -| 1);
+    try registerSplitDestinationIndexesDirect(self.alloc, dest_store, &dest_indexes, configs, committed_tip);
     const collect_skip_doc_keys = true;
     var split_handoffs = try self.core.collectSplitIndexHandoffs(
         &dest_indexes,
@@ -85791,7 +85804,6 @@ fn finalizeSplitLocked(self: *DB, new_range: types.ByteRange) !void {
     // secondary generation. Drain every post-commit ticket and fail closed if
     // any shadow index needs replay repair.
     try waitForSplitShadowDrainLocked(self, true);
-    const replay_floor = self.core.nextDerivedAppendSequence();
     // On a live handle, restore precommit ownership before releasing the apply
     // lock. If restoration fails, the durable marker keeps subsequent reads
     // closed until writable reopen can finish it.
@@ -85822,17 +85834,12 @@ fn finalizeSplitLocked(self: *DB, new_range: types.ByteRange) !void {
     const split_lower = try documentRangeLowerAlloc(self.alloc, split_state.split_key);
     defer self.alloc.free(split_lower);
     try markSplitOffDocumentArtifactChildRangesLocked(self, split_state, split_lower);
-    try finalizePrimarySplitPreservingMetadata(self, split_lower, new_range);
-    try ensureReplayFloor(self.core.store, replay_floor);
+    // Commit ownership first. Both a failed rewrite and an interrupted
+    // cleanup are forward-only from here. All pruning is repeatable.
+    try self.core.sealSplitRange();
+    try finalizePrimarySplitPreservingMetadata(self, split_lower, self.core.byteRange());
     try self.core.pruneSplitRangeFromPrimaryIndexes(split_state.split_key, split_state.original_range_end);
     try self.rebaseManagedIndexAppliedSequencesIfNeeded();
-
-    if (split_state.phase == .prepare) {
-        try self.core.completeSplitTransition(split_state.new_shard_id, split_state.split_key);
-    } else if (split_state.phase != .splitting and split_state.phase != .finalizing) {
-        return error.SplitInProgress;
-    }
-
     try self.core.finalizeSplitState();
     try self.core.store.delete(graph_split_retire_cursor_key);
     try self.core.store.sync(true);
@@ -173621,6 +173628,46 @@ test "statement repair split rejects missing and stale registrations at an uncha
     ready.deinit();
 }
 
+test "statement repair split leaves an empty encoded parent at the committed tip after an abandoned reservation" {
+    const a = std.testing.allocator;
+    var parent = try TestDirectory.init("split-empty-parent");
+    defer parent.cleanup();
+    var child = try TestDirectory.init("split-reservation-child");
+    defer child.cleanup();
+    const opts: OpenOptions = .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    var tip: u64 = undefined;
+    {
+        var db = try DB.open(a, parent.path(), opts);
+        defer db.close();
+        try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"title\"}" });
+        try db.batch(.{ .writes = &.{.{ .key = "doc:m", .value = "{\"title\":\"right\"}" }} });
+        try db.waitForCurrentSyncLevel(.full_index);
+        tip = db.core.nextDerivedSequence();
+        try std.testing.expect(tip > 0);
+        const reserved = db.core.store.reserveNextReplaySequence(1);
+        try std.testing.expect(reserved > tip);
+        try db.split(db.getRange(), "doc:m", "", child.path(), false);
+        try std.testing.expectEqual(tip, db.core.nextDerivedSequence());
+        try std.testing.expect(db.core.nextDerivedAppendSequence() > reserved);
+    }
+    for ([_]bool{ false, true }) |right| {
+        var db = try DB.open(a, if (right) child.path() else parent.path(), opts);
+        defer db.close();
+        try std.testing.expect(db.core.splitState() == null);
+        try std.testing.expectEqualStrings("doc:m", if (right) db.getRange().start else db.getRange().end);
+        try std.testing.expectEqual(tip, db.core.nextDerivedSequence());
+        try std.testing.expectEqual(tip, try db.core.loadAppliedSequence(a, "text"));
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqual(tip, try db.core.store.lastReplaySequenceFromTxn(&read, 0));
+        _ = try read.get(&internal_keys.identity_next_ordinal_key);
+    }
+}
+
 test "statement repair split preserves the complete replay suffix at parent manifest publication" {
     const a = std.testing.allocator;
     const moved = try internal_keys.documentKeyAlloc(a, "doc:m");
@@ -173663,6 +173710,7 @@ test "statement repair split preserves the complete replay suffix at parent mani
             _ = try old.get(moved);
             // Stop at the durable manifest cut. No floor repair, range
             // publication or in-memory metadata restoration may be required.
+            try db.core.sealSplitRange();
             try std.testing.expect(try tryFinalizePrimarySplitFast(&db, lower));
             var cut = try db.core.store.beginReadTxn();
             defer cut.abort();
@@ -173677,6 +173725,17 @@ test "statement repair split preserves the complete replay suffix at parent mani
         defer db.close();
         const intent = db.core.splitState() orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings("doc:m", intent.split_key);
+        try std.testing.expectEqual(shard_mod.SplitPhase.finalizing, intent.phase);
+        try std.testing.expectEqualStrings("doc:m", db.getRange().end);
+        try std.testing.expectError(error.SplitInProgress, db.clearSplitState());
+        try std.testing.expectError(error.SplitInProgress, db.split(.{ .start = "", .end = "" }, "doc:m", "", child.path(), false));
+        {
+            var right = try DB.open(a, child.path(), opts);
+            defer right.close();
+            const doc = (try right.get(a, "doc:m")) orelse return error.TestUnexpectedResult;
+            defer a.free(doc);
+            try std.testing.expectEqualStrings("{\"title\":\"zeta\"}", doc);
+        }
         try std.testing.expectEqual(tip, db.core.nextDerivedSequence());
         try std.testing.expectEqual(tip + 1, db.core.nextDerivedAppendSequence());
         try db.finalizeSplit(.{ .start = "", .end = "doc:m" });

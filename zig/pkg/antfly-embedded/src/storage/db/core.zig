@@ -897,6 +897,11 @@ pub const DBCore = struct {
         try range_state_mod.saveRange(self.store, self.shard_manager.getByteRange());
     }
 
+    pub fn sealSplitRange(self: *DBCore) !void {
+        try self.shard_manager.sealSplitRange();
+        self.refreshIndexRange();
+    }
+
     pub fn finalizeSplitState(self: *DBCore) !void {
         try self.shard_manager.finalizeSplit();
         self.refreshIndexRange();
@@ -3734,6 +3739,7 @@ pub fn openCoreResourcesFromPrimaryStore(
     const persisted_range = try range_state_mod.loadRange(alloc, store);
     defer range_state_mod.freeRange(alloc, persisted_range);
     shard_manager.* = try shard_mod.ShardManager.init(alloc, store, persisted_range);
+    shard_manager.encoded_primary = true;
     errdefer shard_manager.deinit();
     const identity_namespace = try doc_identity.loadOrInitNamespaceWithPolicy(
         store,
