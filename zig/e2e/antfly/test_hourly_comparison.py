@@ -2517,6 +2517,7 @@ def test_reader_clocks_keep_delayed_validation_in_target_and_drain(monkeypatch):
     targets = p99_observations(
         dict(
             latency_by_route={key: clients["normal"]},
+            read_samples_ns={key: dict(client=[finished], admission=[None])},
             latency_by_client=clients,
             reader_clocks=clocks,
         )
@@ -3162,63 +3163,18 @@ def test_admission_by_intent_requires_both_intents_and_every_issued_profile():
 
 
 def p99_observations(report):
-    """Use the same native admission evidence with or without verbose logging."""
-    routes = report["latency_by_route"]
-    clients = report.get("latency_by_client", {}).get("attempts", {})
-    native = report.get("native_phases", {})
-    acquire = native.get("milliseconds", {}).get("admission_elapsed", {})
-    if not (native.get("complete") == native.get("samples") == report.get("completed")):
-        # A missing slow admission could otherwise make an incomplete sample pass.
-        acquire = {"samples": native.get("complete", 0)}
-
-    # A 202 may be confirmed at the primary, but a later ready index
-    # status alone cannot prove coverage of that particular replacement.
-    # Preserve those raw latencies in the report without qualifying them.
-    confirmed = {}
-    if report.get("replacement_sync") == "full_index":
-        receipts = report.get("receipts", ())
-        confirmed["samples"] = sum(
-            r.get("status") == "committed" and "confirmed_ns" in r for r in receipts
-        )
-        if (
-            confirmed["samples"]
-            == len(receipts)
-            == report["batches"]
-            == report.get("requested")
-        ):
-            confirmed["p99_ms"] = report["write_p99_ms"]
-
-    # Unclassified successes stay in normal end-to-end timings but
-    # cannot silently disappear from the route-specific target.
-    materialized = routes.get("normal/materialized_temporal", {})
-    normal = report.get("latency_by_client", {}).get("normal", {})
-    if normal.get("other_count", 0):
-        materialized = {"count": materialized.get("count", 0)}
-
-    def observation(limit, metric):
-        value = metric.get("p99_ms")
-        # Fast errors must not qualify a client even when its p99 is low.
-        valid = value is not None and not metric.get("failures")
-        return {
-            "target_below_ms": limit,
-            "p99_ms": value,
-            "samples": metric.get("samples", metric.get("count", 0)),
-            "below_target": value < limit if valid else None,
-        }
-
-    return {
-        "acquisition": observation(20, acquire),
-        "normal": observation(CLIENT_TARGET_MS["normal"], clients.get("normal", {})),
-        "materialized": observation(CLIENT_TARGET_MS["normal"], materialized),
-        "exact": observation(CLIENT_TARGET_MS["forced"], clients.get("forced", {})),
-        "confirmed_commit": observation(250, confirmed),
-    }
+    return comparison_runner()["p99_observations"](report)
 
 
 def test_target_observations_require_complete_native_acquisition():
     report = {
         "latency_by_route": {},
         "completed": 2,
+        "read_samples_ns": {
+            "normal/materialized_temporal": dict(
+                client=[30_000_000, 40_000_000], admission=[1, 19_999_999]
+            )
+        },
         "write_p99_ms": None,
         "batches": 0,
         "read_phases": {"milliseconds": {"acquire": {"samples": 1, "p99_ms": 999}}},
@@ -3228,7 +3184,17 @@ def test_target_observations_require_complete_native_acquisition():
             "milliseconds": {"admission_elapsed": {"samples": 2, "p99_ms": 19.99}},
         },
     }
-    assert p99_observations(report)["acquisition"]["below_target"] is True
+    measured = p99_observations(report)["acquisition"]
+    assert measured["below_target"] is True
+    assert measured["p99_ns"] == 19_999_999
+    # Native measurements remain valid without terminal logs. The broad
+    # request histogram is deliberately rounded down at a different precision.
+    del report["read_phases"]
+    assert p99_observations(report)["acquisition"] == measured
+    clock = report["native_phases"]["milliseconds"]["admission_elapsed"]
+    clock["samples"] = 1
+    assert p99_observations(report)["acquisition"]["below_target"] is None
+    clock["samples"] = 2
     # Failed statements have client timings but no successful native profile.
     report["completed"] = 3
     assert p99_observations(report)["acquisition"]["below_target"] is None
@@ -3251,21 +3217,40 @@ def test_target_observations_keep_route_and_confirmation_boundaries():
                 "normal/materialized_temporal": {"count": 20, "p99_ms": 49},
                 "forced/scan_missing_temporal_index": {"count": 30, "p99_ms": 200},
             },
+            "read_samples_ns": {
+                "normal/scan": dict(client=[240_000_000] * 100, admission=[None] * 100),
+                "normal/materialized_temporal": dict(
+                    client=[49_000_001] * 20, admission=[None] * 20
+                ),
+                "forced/scan_missing_temporal_index": dict(
+                    client=[200_000_000] * 30, admission=[None] * 30
+                ),
+            },
             "batches": 10,
             "replacement_sync": "full_index",
             "requested": 10,
             "ack_p99_ms": 50,
-            "write_p99_ms": 260,
-            "receipts": [{"status": "committed", "confirmed_ns": 260_000_000}] * 10,
+            "write_p99_ms": 50,  # A stale summary cannot attest to client receipts.
+            "receipts": [
+                dict(
+                    batch=i + 1,
+                    status="committed",
+                    ack_ns=50_000_000,
+                    confirmed_ns=260_000_001,
+                )
+                for i in range(10)
+            ],
         }
     )
     assert metrics["acquisition"]["below_target"] is None
     assert metrics["materialized"]["samples"] == 20
+    assert metrics["materialized"]["p99_ns"] == 49_000_001
     assert metrics["materialized"]["below_target"]
     assert metrics["normal"]["samples"] == 120
     assert metrics["normal"]["below_target"] is False
     assert metrics["exact"]["samples"] == 30
     assert metrics["exact"]["below_target"] is False
+    assert metrics["confirmed_commit"]["p99_ns"] == 260_000_001
     assert not metrics["confirmed_commit"]["below_target"]
 
 
@@ -3278,6 +3263,12 @@ def test_targets_cannot_pass_on_failed_reads_or_partial_indexed_writes():
             }
         ),
         latency_by_route={"normal/materialized_temporal": {"count": 98, "p99_ms": 10}},
+        read_samples_ns={
+            "normal/materialized_temporal": dict(
+                client=[10_000_000] * 98, admission=[None] * 98
+            ),
+            "normal/failed": dict(client=[45_000_000] * 2, admission=[None] * 2),
+        },
         replacement_sync="write",
         batches=10,
         requested=10,
@@ -3294,7 +3285,10 @@ def test_targets_cannot_pass_on_failed_reads_or_partial_indexed_writes():
     report.update(batches=10)
     assert p99_observations(report)["confirmed_commit"]["below_target"] is None
     report["receipts"] = [
-        {"status": "committed", "confirmed_ns": 20_000_000} for _ in range(10)
+        dict(
+            batch=i + 1, status="committed", ack_ns=19_999_999, confirmed_ns=20_000_000
+        )
+        for i in range(10)
     ]
     assert p99_observations(report)["confirmed_commit"]["below_target"] is True
     report["receipts"][3]["status"] = "committed_pending"
@@ -3315,6 +3309,12 @@ def test_materialized_target_requires_identified_routes():
                 "normal/materialized_temporal": {"count": 99, "p99_ms": 10}
             },
             "latency_by_client": clients,
+            "read_samples_ns": {
+                "normal/materialized_temporal": dict(
+                    client=[10_000_000] * 99, admission=[None] * 99
+                ),
+                "normal/unreported": dict(client=[10_000_000], admission=[None]),
+            },
         }
     )
     assert metrics["normal"]["below_target"] is True
@@ -3398,6 +3398,13 @@ def comparison_coverage_fixture():
                 dict(kind="forced", issued=1),
             ],
             latency_by_client=client_latencies(bins),
+            read_samples_ns={
+                key: dict(
+                    client=[us * 1000 for us in values.elements()],
+                    admission=[21_000_000] * values.total(),
+                )
+                for key, values in bins.items()
+            },
             latency_by_route={
                 key: dict(count=values.total(), **latency_quantiles(values))
                 for key, values in bins.items()
@@ -3413,7 +3420,14 @@ def comparison_coverage_fixture():
                 ),
             ),
             replacement_sync="full_index",
-            receipts=[dict(status="committed", confirmed_ns=300_000_000)],
+            receipts=[
+                dict(
+                    batch=1,
+                    status="committed",
+                    ack_ns=299_999_999,
+                    confirmed_ns=300_000_000,
+                )
+            ],
             requested=1,
             batches=1,
             write_p99_ms=300,
@@ -3421,6 +3435,94 @@ def comparison_coverage_fixture():
         metrics["p99_observations"] = p99_observations(metrics)
         runs.append(dict(arm=arm, exit_code=0, compiler_overlap=False, metrics=metrics))
     return runner, runs, order
+
+
+def test_target_evidence_replays_strict_nearest_ranks_without_tracing():
+    report = dict(
+        read_samples_ns={
+            "normal/materialized_temporal": dict(
+                client=[49_999_999] * 99 + [70_000_000],
+                admission=[19_999_999] * 100,
+            ),
+            "normal/scan_stale_temporal_index": dict(
+                client=[300_000_000] * 2, admission=[20_000_000] * 2
+            ),
+            "forced/scan": dict(
+                client=[199_999_999] * 98 + [200_000_000] * 2,
+                admission=[19_999_999] * 99 + [20_000_000],
+            ),
+        },
+        native_phases=dict(
+            samples=202,
+            complete=202,
+            milliseconds=dict(admission_elapsed=dict(samples=202)),
+        ),
+        completed=202,
+        replacement_sync="full_index",
+        requested=100,
+        batches=100,
+        receipts=[
+            dict(
+                batch=i + 1,
+                status="committed",
+                ack_ns=10_000_000,
+                confirmed_ns=249_999_999 if i else 900_000_000,
+            )
+            for i in range(100)
+        ],
+    )
+    replay = p99_observations(json.loads(json.dumps(report)))
+    assert {k: v["p99_ns"] for k, v in replay.items()} == dict(
+        acquisition=20_000_000,
+        materialized=49_999_999,
+        normal=300_000_000,
+        exact=200_000_000,
+        confirmed_commit=249_999_999,
+    )
+    assert {k for k, v in replay.items() if v["below_target"]} == {
+        "materialized",
+        "confirmed_commit",
+    }
+
+
+def test_target_evidence_rejects_unpaired_samples_and_stale_claims():
+    runner, runs, _ = comparison_coverage_fixture()
+    verify = runner["covered_metrics"]
+    run = runs[1]
+    data = run["metrics"]
+    samples = data["read_samples_ns"]["forced/scan"]
+    samples["admission"][0] = None
+    assert "acquisition" not in verify(run)
+    assert {"exact", "materialized"} <= verify(run)
+    samples["admission"][0] = 21_000_000
+    assert "acquisition" in verify(run)
+    samples["client"][0] += 1
+    assert "exact" not in verify(run)
+    assert {"normal", "materialized"} <= verify(run)
+    data["p99_observations"]["materialized"]["below_target"] = True
+    assert "materialized" not in verify(run)
+    data["receipts"][0]["confirmed_ns"] += 1
+    assert "confirmed_commit" not in verify(run)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(batch=2),
+        dict(batch=True),
+        dict(status="committed_pending"),
+        dict(confirmed_ns=None),
+        dict(confirmed_ns=True),
+        dict(ack_ns=301_000_000),
+    ],
+)
+def test_commit_target_needs_ordered_full_index_confirmation(change):
+    runner, runs, _ = comparison_coverage_fixture()
+    run = runs[1]
+    data = run["metrics"]
+    data["receipts"][0].update(change)
+    assert p99_observations(data)["confirmed_commit"]["below_target"] is None
+    assert "confirmed_commit" not in runner["covered_metrics"](run)
 
 
 def test_fresh_admission_requires_route_detail_for_each_issued_profile():
@@ -4416,12 +4518,12 @@ def test_hourly_comparison(stateful_api):
                 completions.append(
                     (started, finished, slot, key if status == "ok" else None)
                 )
+                admission_ns = None
                 if status == "ok":
                     admission_ns = phases[key].observe(
                         sample[0], elapsed_ns, shards, forced=exact
                     )
-                    if admission_ns is not None:
-                        admissions.append(admission_ns)
+                admissions.append(admission_ns)
                 times[key][duration_bin_us(elapsed_ns)] += 1
                 outcomes[status] += 1
         reader_window.record_reader(completions)
@@ -4568,10 +4670,13 @@ def test_hourly_comparison(stateful_api):
     native = NativePhases()
     by_route = defaultdict(NativePhases)
     admission_samples = dict(normal=Counter(), forced=Counter())
+    # Preserve the anonymous raw clocks only after the timed work. A
+    # missing server profile keeps its place alongside its client duration.
+    read_samples_ns = defaultdict(lambda: dict(client=[], admission=[]))
     for i, future in enumerate(futures):
         times, counts, routes, completions, phases, admissions = future.result()
         kind = "forced" if i == 3 and reader_mode == "mixed" else "normal"
-        admission_samples[kind].update(admissions)
+        admission_samples[kind].update(ns for ns in admissions if ns is not None)
         stream = reader_stream(
             completions, clock[0], read_end_ns if isolated else clock[1], period
         )
@@ -4581,7 +4686,12 @@ def test_hourly_comparison(stateful_api):
         for key, measurements in phases.items():
             by_route[kind + "/" + key].merge(measurements)
             native.merge(measurements)
-        for _, finished, _, key in completions:
+        for (started, finished, _, key), observed in zip(
+            completions, admissions, strict=True
+        ):
+            samples = read_samples_ns[kind + "/" + (key or "failed")]
+            samples["client"].append(finished - started)
+            samples["admission"].append(observed)
             if finished < writer_start:
                 window["before"] += 1
             elif finished >= clock[1]:
@@ -4649,6 +4759,7 @@ def test_hourly_comparison(stateful_api):
         batch_latency=write_distribution(receipts),
         fixture_cpu=cpu,
         latency_bins="lower edges in microseconds, four significant digits",
+        read_samples_ns=dict(read_samples_ns),
         native_phases=native.report(),
         native_phases_by_route={k: v.report() for k, v in by_route.items()},
         admission_by_intent=admission_by_intent(admission_samples, streams),

@@ -82,6 +82,95 @@ def qualification_kind(size, layout, reader_period_ms, data_control_tick_ms):
     return scope if data_control_tick_ms == 5 else "serving_default_" + scope
 
 
+def p99_observations(report):
+    """Replay each target from its original nanosecond samples, without logs."""
+
+    def observation(limit_ms, durations, *, complete=True, failed=False):
+        count = len(durations)
+        valid = (
+            count and complete and all(type(ns) is int and ns > 0 for ns in durations)
+        )
+        rank = (99 * count + 99) // 100
+        value = sorted(durations)[rank - 1] if valid else None
+        return dict(
+            target_below_ms=limit_ms,
+            samples=count,
+            p99_ns=value,
+            p99_ms=value / 1_000_000 if valid else None,
+            below_target=value < limit_ms * 1_000_000 if valid and not failed else None,
+        )
+
+    # All successful scans requested by the forced client count toward
+    # exact latency. An ordinary request that fell back to a scan remains
+    # part of normal latency, outside both route-specific populations.
+    clients = {"normal": [], "forced": []}
+    failures = set()
+    materialized = []
+    identified = exact = True
+    admissions = []
+    for key, samples in report.get("read_samples_ns", {}).items():
+        kind, route = key.split("/", 1)
+        elapsed = samples["client"]
+        clients[kind].extend(elapsed)
+        if len(elapsed) == len(samples["admission"]):
+            for wall, ns in zip(elapsed, samples["admission"], strict=True):
+                if type(wall) is int and type(ns) is int and 0 < ns <= wall:
+                    admissions.append(ns)
+        scan = route == "scan" or route.startswith("scan_")
+        if route == "failed":
+            failures.add(kind)
+        elif kind == "forced":
+            exact &= scan
+        elif route == "materialized_temporal":
+            materialized.extend(elapsed)
+        elif not scan:
+            identified = False
+
+    native = report.get("native_phases", {})
+    acquire = native.get("milliseconds", {}).get("admission_elapsed", {})
+    profiled = (
+        len(admissions)
+        == sum(map(len, clients.values()))
+        == report.get("completed")
+        == native.get("samples")
+        == native.get("complete")
+        == acquire.get("samples")
+    )
+
+    # A pending decision followed by a ready index does not prove coverage
+    # of the requested replacement. Retain its timings in the raw receipts.
+    receipts = report.get("receipts", ())
+    confirmed = []
+    if report.get("replacement_sync") == "full_index":
+        for batch, receipt in enumerate(receipts, 1):
+            ack = receipt.get("ack_ns")
+            end = receipt.get("confirmed_ns")
+            if (
+                receipt.get("status") == "committed"
+                and type(receipt.get("batch")) is int
+                and receipt["batch"] == batch
+                and type(ack) is int
+                and type(end) is int
+                and 0 < ack <= end
+            ):
+                confirmed.append(end)
+    indexed = (
+        len(confirmed)
+        == len(receipts)
+        == report.get("batches")
+        == report.get("requested")
+    )
+    return {
+        "acquisition": observation(20, admissions, complete=profiled),
+        "normal": observation(50, clients["normal"], failed="normal" in failures),
+        "materialized": observation(50, materialized, complete=identified),
+        "exact": observation(
+            200, clients["forced"], complete=exact, failed="forced" in failures
+        ),
+        "confirmed_commit": observation(250, confirmed, complete=indexed),
+    }
+
+
 def unmet_targets(metrics):
     # Presence of a successful profile on one route cannot qualify another.
     observations = metrics.get("p99_observations", {})
@@ -202,39 +291,26 @@ def covered_metrics(run):
         metrics.get("writer_window") or {}
     ).get("materialized"):
         del expected["materialized"]
-    native = metrics.get("native_phases", {})
-    clocks = native.get("milliseconds", {})
-    admission = clocks.get("admission_elapsed", {})
-    route_complete = run.get("arm") != "fresh" or all(
+    clocks = metrics.get("native_phases", {}).get("milliseconds", {})
+    if run.get("arm") != "fresh" or all(
         clocks.get("admission_" + part, {}).get("samples") == reads
         for part in ("route", "route_lookup", "route_descriptors")
-    )
-    if route_complete and reads == native.get("samples") == native.get(
-        "complete"
-    ) == admission.get("samples"):
-        expected["acquisition"] = reads
-    receipts = metrics.get("receipts", ())
-    if (
-        metrics.get("replacement_sync") == "full_index"
-        and len(receipts) == writes
-        and all(
-            r.get("status") == "committed" and r.get("confirmed_ns") is not None
-            for r in receipts
-        )
     ):
-        expected["confirmed_commit"] = writes
+        expected["acquisition"] = reads
+    expected["confirmed_commit"] = writes
 
-    # The fixture omits the percentile for ambiguous routes or partial proof.
-    observations = metrics.get("p99_observations", {})
-    covered = set()
-    for key, count in expected.items():
-        observation = observations.get(key, {})
-        value = observation.get("p99_ms")
-        if not count or observation.get("samples") != count:
-            continue
-        if type(value) in (int, float) and 0 <= value < float("inf"):
-            covered.add(key)
-    return covered
+    # Recompute the reported values, their denominators and strict threshold
+    # decisions. Reject a stale summary even if its sample count matches.
+    observed = metrics.get("p99_observations", {})
+    replayed = p99_observations(metrics)
+    return {
+        key
+        for key, count in expected.items()
+        if count
+        and replayed[key]["samples"] == count
+        and replayed[key]["p99_ns"] is not None
+        and replayed[key] == observed.get(key)
+    }
 
 
 def comparison_coverage(runs, order):
