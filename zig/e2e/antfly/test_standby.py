@@ -2572,8 +2572,9 @@ def _check_repaired_seed(binary, checkpoint, archive, saved):
     """Run the retirement verifier against the actual repaired standby pair."""
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+        from recovery.authority import pin_file
+        from recovery.generations import current_generations
         from recovery.standby import validate_pin, verify_standby
-        from recovery.generations import current_generations, recovery_generation
 
     row = dict(
         ref="captured",
@@ -2594,8 +2595,9 @@ def _check_repaired_seed(binary, checkpoint, archive, saved):
     observed = []
 
     def observe(path):
-        observed.append(recovery_generation(path))
-        return observed[-1][1]
+        pins = pin_file(path)
+        observed.extend(pins)
+        return pins
 
     validate_pin(pin)
     report = verify_standby(pin, raw, binary, observe)
