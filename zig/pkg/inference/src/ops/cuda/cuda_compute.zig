@@ -32302,14 +32302,18 @@ fn patchAttentionCudnn(self: *CudaCompute, output: buffer_mod.DeviceBuffer, q: b
     if (self.patch_attention_cudnn_unavailable or self.ctx.debug_graph_capture_active or
         !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PATCH_ATTENTION_CUDNN", true)) return false;
     if (self.patch_attention_cudnn == null) {
-        self.patch_attention_cudnn = cudnn_sdpa_mod.Module.init(self.ctx.stream) catch {
+        self.patch_attention_cudnn = cudnn_sdpa_mod.Module.init(self.ctx.stream) catch |err| {
+            std.log.info("patch grid attention: cuDNN unavailable ({s}); the tile stage runs", .{@errorName(err)});
             self.patch_attention_cudnn_unavailable = true;
             return false;
         };
     }
     const cudnn = &self.patch_attention_cudnn.?;
     const key: cudnn_sdpa_mod.Key = .{ .batch = 1, .q_heads = 16, .kv_heads = 16, .sequence = rows, .dim = 64, .scale = 0.125, .patch_grid = true, .dtype = .bf16 };
-    const workspace_bytes = (try cudnn.workspaceBytesFor(key)) orelse return false;
+    const workspace_bytes = (try cudnn.workspaceBytesFor(key)) orelse {
+        std.log.info("patch grid attention: cuDNN declined {d} rows (version {d}); the tile stage runs", .{ rows, cudnn.version });
+        return false;
+    };
     var workspace = try allocDeviceBuffer(self, @max(workspace_bytes, 256));
     defer releaseDeviceBuffer(self, &workspace);
     return cudnn.executeVision(key, q.ptr, k.ptr, v.ptr, output.ptr, workspace.ptr);
