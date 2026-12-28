@@ -596,16 +596,33 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
             return if (i < self.tasks.len) i else null;
         }
     };
+    // Several reserved owners can run on the caller. Keep the failure
+    // together with its original phase even if another first attempt runs.
+    const Failure = struct {
+        cause: anyerror,
+        priority: u8,
+        index: usize,
+        phase: CaptureQueue.Turn.Phase,
+        group: u64,
+
+        fn select(candidate: @This(), selected: *?@This()) void {
+            if (selected.*) |current| {
+                if (current.priority > candidate.priority or
+                    (current.priority == candidate.priority and current.index <= candidate.index)) return;
+            }
+            selected.* = candidate;
+        }
+    };
     const Lane = struct {
         turn: CaptureQueue.Turn = .{},
         submitted: ?u64 = null,
-        failure: ?anyerror = null,
-        failed_index: usize = 0,
+        failure: ?Failure = null,
         finished: u64 = 0,
         longest: CaptureCost = .{},
         longest_group: u64 = 0,
 
-        fn run(lane: *@This(), work: *Work, first: usize, config: Options, a: std.mem.Allocator) void {
+        fn run(lane: *@This(), work: *Work, first: usize, reserved: WaveSubmission.Mask, config: Options, a: std.mem.Allocator) void {
+            var initial = reserved;
             var local = config;
             local.capture_turn = &lane.turn;
             var index = first;
@@ -628,15 +645,21 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
                 lane.turn.startPhase(.admit, part.group_id, if (profile) start else null);
                 const task = &work.tasks[index];
                 task.ready = capture(&task.retry, part, &work.destinations[slot], work.selected == .refresh, local, a) catch |err| failed: {
-                    lane.failure = err;
-                    lane.failed_index = slot;
+                    const fault = Failure{
+                        .cause = err,
+                        .priority = captureFailurePriority(&lane.turn, err),
+                        .index = slot,
+                        .phase = lane.turn.phase,
+                        .group = lane.turn.group,
+                    };
+                    fault.select(&lane.failure);
                     // No unclaimed range needs a new lease. The join still
                     // owns cleanup for every successful capture in this wave.
                     work.next.store(work.tasks.len, .monotonic);
                     // A terminal error already prevents admission. Join the
                     // running attempts for cleanup and error precedence, but
                     // never drain another lane's parked retries on its behalf.
-                    if (captureFailurePriority(&lane.turn, err) >= 3)
+                    if (fault.priority >= 3)
                         work.rejected.store(true, .release);
                     break :failed false;
                 };
@@ -656,7 +679,12 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
                     }
                     queued = lane.finished;
                 }
-                if (lane.failure != null) return;
+                if (lane.failure != null) {
+                    // As with separately dispatched siblings, run every
+                    // reserved first attempt for deterministic precedence.
+                    index = initial.toggleFirstSet() orelse return;
+                    continue;
+                }
                 if (!task.ready) {
                     // Each pass over a lane's pending slots is in original
                     // attempt order. Backoff starts at the failed attempt,
@@ -667,6 +695,10 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
                 // Claims only advance. Once the fresh work is gone,
                 // retries stay local even if many owners are still busy.
                 if (!draining) {
+                    if (initial.toggleFirstSet()) |next| {
+                        index = next;
+                        continue;
+                    }
                     if (work.claim()) |fresh| {
                         index = fresh;
                         continue;
@@ -705,13 +737,16 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
     var wave = WaveSubmission.begin();
     for (lanes[0..width], 0..) |*lane, i| {
         lane.submitted = if (profile) time.monotonicNs() else null;
-        wave.offer(&group, pool.io, i, Lane.run, .{ lane, &work, i, opts, a });
+        wave.offer(&group, pool.io, i, Lane.run, .{ lane, &work, i, .empty, opts, a });
     }
     var eager = wave.finish();
-    while (eager.toggleFirstSet()) |i| lanes[i].run(&work, i, opts, a);
-    var failure: ?anyerror = null;
+    // Inline offers share one execution thread, hence one retry FIFO.
+    // Probe all of its reservations before using their cooldown to visit
+    // the unclaimed tail. A busy owner never sleeps ahead of a fresh one.
+    if (eager.toggleFirstSet()) |i| lanes[i].run(&work, i, eager, opts, a);
+    var join_error: ?anyerror = null;
     group.await(pool.io) catch |err| {
-        failure = err;
+        join_error = err;
     };
     // A canceled initial capture can leave holes. During refresh the
     // outer unwind already owns every slot, including unclaimed ones.
@@ -722,8 +757,7 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
         completed += 1;
     }
     if (selection == .open) selection.open.* = completed;
-    var priority: u8 = if (failure == null) 0 else std.math.maxInt(u8);
-    var failed_index = participants.len;
+    var failure: ?Failure = null;
     var last = &lanes[0];
     for (lanes[0..width]) |*lane| {
         if (lane.finished > last.finished) last = lane;
@@ -735,16 +769,7 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
             turn.prefix_misses +|= lane.turn.prefix_misses;
             for (&turn.capture_failures, lane.turn.capture_failures) |*sum, n| sum.* +|= n;
         }
-        if (lane.failure) |cause| {
-            const next = captureFailurePriority(&lane.turn, cause);
-            // Equal-priority failures preserve route order, including
-            // admission failures that can safely rediscover the owner.
-            if (priority > next or (priority == next and failed_index <= lane.failed_index)) continue;
-            failed_index = lane.failed_index;
-            priority = next;
-            failure = cause;
-            if (opts.capture_turn) |turn| turn.enter(lane.turn.phase, lane.turn.group);
-        }
+        if (lane.failure) |fault| fault.select(&failure);
     }
     if (profile) {
         // Sum phases only on the last lane. Attribute its longest capture
@@ -762,7 +787,11 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
         turn.capture_wait_ns +|= last.turn.capture_wait_ns;
         turn.alignment_wait_ns +|= last.turn.alignment_wait_ns;
     }
-    if (failure) |err| return err;
+    if (join_error) |err| return err;
+    if (failure) |fault| {
+        if (opts.capture_turn) |turn| turn.enter(fault.phase, fault.group);
+        return fault.cause;
+    }
     if (completed != count) return error.Cancelled;
     if (selection == .refresh) return;
     for (readers) |*entry| {
@@ -4043,6 +4072,131 @@ test "retained read client search cohort interrupts only failed published pin co
         };
         try std.testing.expectEqual(elapsed, probe.ns);
         if (scenario == .busy or scenario == .deadline) try std.testing.expectEqual(0, probe.owner.probed);
+    }
+}
+
+test "retained read client search cohort shares one cooldown across inline reserved owners" {
+    // Saturate all lanes, then just the first and third. The other lanes
+    // use the real executor and never fail, so their scheduling cannot
+    // advance the synthetic clock or affect the inline owners' readiness.
+    const Eager = struct {
+        inner: std.Io,
+        mask: u16,
+        offers: usize = 0,
+        seen: std.atomic.Value(u16) = .init(0),
+        before_wait: u16 = 0,
+        now_ns: std.atomic.Value(u64) = .init(0),
+
+        fn submit(raw: ?*anyopaque, group: *std.Io.Group, bytes: []const u8, alignment: std.mem.Alignment, start: *const fn (*const anyopaque) void) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const bit = @as(u16, 1) << @intCast(self.offers);
+            self.offers += 1;
+            if (self.mask & bit != 0) return start(bytes.ptr);
+            self.inner.vtable.groupAsync(self.inner.userdata, group, bytes, alignment, start);
+        }
+        fn join(raw: ?*anyopaque, group: *std.Io.Group, token: *anyopaque) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.inner.vtable.groupAwait(self.inner.userdata, group, token);
+        }
+        fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return .{ .nanoseconds = self.now_ns.load(.monotonic) };
+        }
+        fn sleep(raw: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (timeout != .duration or timeout.duration.clock != .awake) return error.Canceled;
+            const ns: u64 = @intCast(timeout.duration.raw.nanoseconds);
+            if (self.now_ns.fetchAdd(ns, .monotonic) == 0) self.before_wait = self.seen.load(.acquire);
+        }
+    };
+    const Fault = enum { none, on_retry, mixed };
+    const Probe = struct {
+        owner: Fixture.Owner,
+        backend: *Eager,
+        fault: Fault,
+
+        fn capture(raw: *anyopaque, a: std.mem.Allocator) !?Fence {
+            const owner = Fixture.Owner.get(raw);
+            const self: *@This() = @fieldParentPtr("owner", owner);
+            const bit = @as(u16, 1) << @intCast(owner.id - 1);
+            const previous = self.backend.seen.fetchOr(bit, .release);
+            if (self.fault == .mixed) {
+                // A failed first attempt must still let its reserved
+                // siblings report a denial and return any successful pin.
+                if (owner.id == 1) return error.CatalogGenerationChanged;
+                if (owner.id == 2 or owner.id == 3) return error.PermissionDenied;
+            } else {
+                if (self.backend.mask & bit != 0 and previous & bit == 0) return null;
+                if (self.fault == .on_retry and owner.id == 2) return error.PermissionDenied;
+            }
+            return Fixture.Owner.capture(raw, a);
+        }
+    };
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{ .async_limit = .limited(4) });
+    defer threaded.deinit();
+    var ops = std.Io.failing.vtable.*;
+    ops.groupAsync = Eager.submit;
+    ops.groupAwait = Eager.join;
+    ops.now = Eager.now;
+    ops.sleep = Eager.sleep;
+    for ([_]u16{ 0b1111, 0b0101, 0b1111, 0b1111 }, [_]Fault{ .none, .none, .on_retry, .mixed }) |mask, fault| {
+        var backend = Eager{ .inner = threaded.io(), .mask = mask };
+        const io = std.Io{ .userdata = &backend, .vtable = &ops };
+        const pool = try ParallelCapture.create(a, io, 4);
+        defer pool.destroy();
+        var states: [16]Fixture = @splat(.{ .independent = true, .width = 1 });
+        var probes: [16]Probe = undefined;
+        var parts: [16]Participant(Fixture.Pin) = undefined;
+        var readers: [16]Reader(Fixture.Pin) = undefined;
+        for (&parts, &probes, &states, 1..) |*part, *probe, *state, id| {
+            const window = visibility_clock.Window.init(@splat(1), @splat(@intCast(id)), .{ .since = visibility_clock.Time.tick(3), .upper = visibility_clock.Time.tick(8) }, 5, 6);
+            state.windows = .{ window, window };
+            probe.* = .{ .owner = .{ .state = state, .id = id }, .backend = &backend, .fault = fault };
+            part.* = probe.owner.participant("", null);
+            part.capture = Probe.capture;
+            part.recapturable = true;
+        }
+        var opts = Fixture.options;
+        var turn: CaptureQueue.Turn = .{};
+        opts.capture_turn = &turn;
+        opts.required_lineage = @splat(1);
+        opts.replay_budget = .initIo(null, io);
+        var pinned: usize = 0;
+        {
+            defer releaseReaders(Fixture.Pin, readers[0..pinned]);
+            const result = captureIndependentWindows(Fixture.Pin, .{ .open = &pinned }, &parts, &readers, opts, pool);
+            if (fault != .none) {
+                try std.testing.expectError(error.PermissionDenied, result);
+                try std.testing.expectEqual(2, turn.group);
+                try std.testing.expectEqual(0, states[1].total_pins);
+                try std.testing.expect(pinned > 0);
+            } else {
+                try result;
+                try std.testing.expectEqual(16, pinned);
+                try std.testing.expectEqual(@as(usize, @popCount(mask)), turn.window_retries);
+                for (readers, 1..) |reader, id| try std.testing.expectEqual(id, reader.proof.group_id);
+            }
+            try std.testing.expectEqual(4, backend.offers);
+            // Only assert about caller-owned slots when actual workers
+            // may have claimed a range but not yet reached its probe.
+            if (fault == .mixed) {
+                try std.testing.expectEqual(mask, backend.seen.load(.acquire));
+                try std.testing.expectEqual(1, pinned);
+                try std.testing.expectEqual(4, readers[0].proof.group_id);
+                try std.testing.expectEqual(0, backend.now_ns.load(.monotonic));
+            } else {
+                const required: u16 = if (mask == 0b1111) 0xffff else mask;
+                try std.testing.expectEqual(required, backend.before_wait & required);
+                try std.testing.expectEqual(@as(usize, @popCount(mask)), turn.fence_misses);
+                try std.testing.expectEqual(std.time.ns_per_ms, backend.now_ns.load(.monotonic));
+            }
+        }
+        for (states, 0..) |state, i| {
+            const visited = fault != .mixed or i < 4;
+            try std.testing.expectEqual(@as(usize, @intFromBool(visited)), state.admitted);
+            try std.testing.expectEqual(0, state.held + state.pinned);
+        }
     }
 }
 

@@ -424,6 +424,7 @@ for required in \
     "paired row filters share one projection for exact ranges and exclusions" \
     "aggregation completeness over pinned ranked rows only scans uncovered histogram ranges" \
     "aggregation completeness over pinned ranked rows schedules the fifth reader while the first is held" \
+    "retained read client search cohort shares one cooldown across inline reserved owners" \
     "retained read client search cohort spends owner cooldown on unvisited ranges" \
     "retained read client search cohort attributes only the work of each retried shard" \
     "retained read client search cohort advances past a blocked owner and unwinds holes" \
