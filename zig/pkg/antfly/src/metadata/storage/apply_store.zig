@@ -43838,7 +43838,9 @@ pub const ApplyStore = struct {
                 hash.update(&bytes);
             }
             hash.update(&self.config.roster);
-            return hash.finalResult();
+            var digest: [32]u8 = undefined;
+            hash.final(&digest);
+            return digest;
         }
     };
 
