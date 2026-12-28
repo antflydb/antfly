@@ -27,6 +27,46 @@ replacement owner or an unrelated wake must not authorize a proposal.
 Use the full skewed and balanced fixtures before attributing a latency
 change to this scheduling policy.
 
+At the ordinary stack limit the ordered envelope test that crashed on
+2127j passed. Both data executables passed all 57 cases in total. The
+mounted QuePaxa executable passed 62 cases. Two additional metadata
+fixtures used a repeated binary 7 for the cluster incarnation and
+failed during cutover. Recheck with canonical hexadecimal identities
+in `5044f53073` and `2756f5811f`.
+
+The 24 combinations of authentication on or off, explicit, implicit or
+absent text index and initial query shape returned 200. Twelve profiled
+checks and five graph and join cases also passed. Standalone controls,
+parked apply, both cold clusters, both manual splits and Raft restore
+passed. The QuePaxa restore failed before the first read with
+`InvalidTimelineOwner`. The combined restore, middle split and cold
+majority case reproduced this on QuePaxa. Raft got past the split and
+then failed to start the cold voters with `InvalidTimelinePosition`.
+Compare the persisted entry position with the installed route and verify
+the matching native receipt before concluding that a replay is redundant.
+
+Both medium runs used Debug with 12,000 rows, 16 shards, 100 replacements,
+a 5 ms control tick and four readers at 100 ms intervals. Both overlapped
+other Antfly and Zig processes. Both retired 103 decisions and drained.
+Run A recorded 2,044 good reads and one HTTP 504 after 5,402 ms. The
+critical lane measured 5,254 ms validating and under 1 ms of CPU.
+Four other groups recorded about 5.25 s in WAL append at the same time.
+The records establish overlap. They cannot isolate filesystem delay,
+worker scheduling or diagnostic output. Run B disabled per-phase
+diagnostics and completed 868 good reads, missing 16 slots. It lacks
+the required retirement handoff trace and fails that evidence check.
+Repeat with handoff evidence on an idle host. Exclude both from release
+timings.
+
+`6cb8fca46d` schedules runtime status sampling after synchronous native
+index coverage on registered timeline writers. One earlier optimized
+replacement (batch 1141) spent 265 ms sampling status after 3 ms of
+coverage wait. `18cfcd01c5` makes the completed read position the source
+of notifications for disjoint intervals and busy closes. Check that a
+writer outcome on its own never releases a read, a recovered position
+wakes it and a remount invalidates the subscription. Neither change
+has a qualified speedup yet.
+
 ### Main run 2127j
 
 At `295fd7689b`, with upstream `febf5f8972`, use the Debug flags of

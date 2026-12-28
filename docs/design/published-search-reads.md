@@ -53,6 +53,11 @@ metadata tests. [Runs 2127f through 2127i](published-search-reads-evidence.md#ma
 include the callback checks and a native restart test for ordered controls.
 [Run 2127j](published-search-reads-evidence.md#main-run-2127j) exposed
 a stack fault, authenticated 422s and two mounted control failures.
+[Run 2127k1](published-search-reads-evidence.md#main-runs-2127k-and-2127k1)
+passed the original stack regression at the normal limit and the 24-case
+empty-table matrix. Restore with QuePaxa and cold recovery after splitting
+a restored Raft table failed. A medium run also returned one 504. Neither
+a quieter run nor a passing point lookup clears these failures.
 **Release is blocked** pending the checks below on one revision.
 The [2125 profile](published-search-reads-evidence.md#main-runs-2124-and-2125)
 verified 6,438 reads and 1,200 indexed replacements on the full skewed
@@ -71,7 +76,10 @@ The following checks must pass together on one candidate.
   release candidate. Require recovery after lost replies, root enrollment,
   successor splits and leadership changes. Require mounted split decoder
   enrollment, quorum recovery, exact successor cuts and fenced rollback
-  on QuePaxa. Replay a three-range changefeed
+  on QuePaxa. For both protocols restore a table, split the middle
+  range, reopen a cold majority and carry a minimum revision across
+  voters. Require an atomic update and delete across both children.
+  Replay a three-range changefeed
   across a cold restart on both protocols. Verify another group can commit
   and serve a read while ordered row, transaction, control or projection
   apply is blocked.
