@@ -18,6 +18,7 @@
 //! module deliberately has no device dependencies. FP64 is the CUDA oracle,
 //! not a qualified serving implementation. Bias is added AFTER logit softcap.
 const std = @import("std");
+const platform = @import("antfly_platform");
 
 pub const Head = struct {
     keys: []const f64,
@@ -786,7 +787,7 @@ fn allocationFailure(allocator: std.mem.Allocator) !void {
     defer r.deinit();
 }
 test "attention_match allocation failures leave source intact and leak no memory" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationFailure, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, allocationFailure, .{});
 }
 
 test "attention_match QR recovers multiple value columns without normal equations" {
@@ -878,7 +879,7 @@ fn activeAllocationFailure(allocator: std.mem.Allocator) !void {
     defer result.deinit();
 }
 test "attention_match residual selection active solve unwinds every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, activeAllocationFailure, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, activeAllocationFailure, .{});
 }
 
 test "attention_match residual QR handles dependent columns and more retained rows than queries" {
@@ -950,7 +951,7 @@ fn backendAllocationFailure(allocator: std.mem.Allocator) !void {
 }
 
 test "attention_match backend bounds heldout batches independently of training count and unwinds failures" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, backendAllocationFailure, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, backendAllocationFailure, .{});
 }
 
 test "attention_match backend cannot bypass shape finite or workspace gates" {
@@ -983,7 +984,7 @@ fn backend256AllocationFailure(allocator: std.mem.Allocator) !void {
     try std.testing.expectEqual(@as(usize, 8), backend.calls);
 }
 test "attention_match bounded 256-row validation handles tails and unwinds allocations" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, backend256AllocationFailure, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, backend256AllocationFailure, .{});
 }
 
 const SummaryTestBackend = struct {
@@ -1015,7 +1016,7 @@ fn summaryAllocationFailure(allocator: std.mem.Allocator) !void {
     try std.testing.expectEqual(@as(usize, 256 * 6 * 8), try validationBytes(4, 2, 1, queries.len, reference_cfg) - try validationBytes(4, 2, 1, queries.len, cfg));
 }
 test "attention_match output-only validation preserves metrics and unwinds allocations" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, summaryAllocationFailure, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, summaryAllocationFailure, .{});
 }
 
 test "attention_match output-only validation rejects nonfinite accelerated summaries" {

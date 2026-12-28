@@ -651,7 +651,7 @@ fn checkActualCachedDecoder(cb_value: ComputeBackend, _: ComputeBackend) !void {
             try decoder.step(&.{2}, false);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Oom.run, .{ cb, &config, encoder });
+    try platform.allocator.checkAllAllocationFailures(a, Oom.run, .{ cb, &config, encoder });
 }
 
 fn checkActualFullPrefixDecoder(cb_value: ComputeBackend, reference_backend: ComputeBackend) !void {

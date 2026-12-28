@@ -17,6 +17,7 @@
 //! Declared order/dtypes are preserved. Positions and additive masks are host
 //! metadata; token IDs never pass through a floating-point representation.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const tensors = @import("../backends/tensor.zig");
 const Tensor = tensors.Tensor;
 const max_inputs = 8;
@@ -242,7 +243,7 @@ fn checkDeclaredTextInputs(allocator: std.mem.Allocator) !void {
 
 test "declared text inputs preserve order exact integers mask geometry and allocation failure ownership" {
     try checkDeclaredTextInputs(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkDeclaredTextInputs, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkDeclaredTextInputs, .{});
 }
 
 test "declared text input planning rejects missing geometry unknown inputs and overflow before allocation" {

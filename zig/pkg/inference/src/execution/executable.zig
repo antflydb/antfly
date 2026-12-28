@@ -16,6 +16,7 @@
 //! Prepare once; repeated submission reuses optimization, graph analysis,
 //! partition implementations, physical planning and backend command caches.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ops = @import("../ops/ops.zig");
 const interpreter = @import("../graph/interpreter.zig");
 const ModelProgram = @import("program.zig").ModelProgram;
@@ -1914,7 +1915,7 @@ test "prepared physical Metal lease construction and retained views unwind every
             try std.testing.expectEqualSlices(f32, &.{ -1, 2, -3, 4 }, &values);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{ cb, input });
+    try platform.allocator.checkAllAllocationFailures(a, Case.run, .{ cb, input });
 }
 test "prepared physical Metal executor allocation failures cancel owned frames before bank reuse" {
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
@@ -1958,7 +1959,7 @@ test "prepared physical Metal executor allocation failures cancel owned frames b
             for (zero) |value| try std.testing.expectEqual(@as(f32, 0), value);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{ &executable, &program, &cb, x, input });
+    try platform.allocator.checkAllAllocationFailures(a, Case.run, .{ &executable, &program, &cb, x, input });
 }
 test "prepared physical warm claims lend exact bank quota without a release or capacity gap" {
     if (comptime @import("build_options").enable_wasm) return error.SkipZigTest;
@@ -2338,7 +2339,7 @@ test "prepared immutable literal construction and independent publication unwind
             try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, values);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "prepared immutable literal selections lend only their own pinned bank credit" {

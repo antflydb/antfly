@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const backends = @import("../backends/backends.zig");
 const cache_mod = @import("../graph/cache.zig");
 const decode_state_runtime = @import("decode_state_runtime.zig");
@@ -550,7 +551,7 @@ test "native whole model recurrent state preserves chunked prefill decode and wa
             defer instance.deinit();
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Construction.run, .{&executor});
+    try platform.allocator.checkAllAllocationFailures(a, Construction.run, .{&executor});
 }
 
 pub const Testing = if (@import("builtin").is_test) struct {

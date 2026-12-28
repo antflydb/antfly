@@ -17,6 +17,7 @@
 //! execution remain separate adapters: this module never substitutes cached keys
 //! for queries and never silently routes a device request through the CPU.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const solver = @import("attention_match.zig");
 const checkpoint = @import("attention_match_checkpoint.zig");
 
@@ -854,7 +855,7 @@ fn allocationFailure(allocator: std.mem.Allocator) !void {
     defer result.deinit();
 }
 test "attention_match engine failures preserve source and unwind partial candidates" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationFailure, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, allocationFailure, .{});
 }
 
 test "attention_match engine twenty actual checkpoint cycles preserve fitted history and original mass" {
@@ -999,7 +1000,7 @@ fn wholeHeadAllocationFailure(allocator: std.mem.Allocator) !void {
     defer result.deinit();
 }
 test "attention_match whole head validation unwinds allocation failures" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, wholeHeadAllocationFailure, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, wholeHeadAllocationFailure, .{});
 }
 
 fn rejectedFixture() checkpoint.State {
@@ -1051,7 +1052,7 @@ fn preservedAllocationFailure(allocator: std.mem.Allocator) !void {
     defer result.deinit();
 }
 test "attention_match fallback cannot swallow allocation failures" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, preservedAllocationFailure, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, preservedAllocationFailure, .{});
 }
 
 test "attention_match fallback cannot swallow cancellation or invalid source" {
@@ -1278,7 +1279,7 @@ fn fp8EngineAllocationFailures(a: std.mem.Allocator) !void {
 
 test "attention_match FP8 validates all consumers and preserves protected rows under allocation failure" {
     try fp8EngineAllocationFailures(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, fp8EngineAllocationFailures, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, fp8EngineAllocationFailures, .{});
 }
 
 test "attention_match FP8 rejection measures combined error and keeps the f16 candidate" {
@@ -1338,7 +1339,7 @@ fn retentionRetryAllocationFailures(a: std.mem.Allocator) !void {
 
 test "attention_match bounded retention retries preserve error gates and unwind allocations" {
     try retentionRetryAllocationFailures(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, retentionRetryAllocationFailures, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, retentionRetryAllocationFailures, .{});
 }
 
 test "attention_match retention retry cancellation cannot preserve or publish a failed head" {
@@ -1521,7 +1522,7 @@ fn rotatedEngineAllocationFailures(a: std.mem.Allocator) !void {
 
 test "rotated4 engine validates quantization preserves protected rows and unwinds allocation failures" {
     try rotatedEngineAllocationFailures(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, rotatedEngineAllocationFailures, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, rotatedEngineAllocationFailures, .{});
 }
 
 test "rotated4 savings cannot publish a fit rejected by the FP16 policy" {
@@ -1727,5 +1728,5 @@ fn selectiveRotatedAllocationTest(a: std.mem.Allocator) !void {
 
 test "rotated4 selective retention follows training risk preserves exact rows and unwinds allocations" {
     try selectiveRotatedAllocationTest(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, selectiveRotatedAllocationTest, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, selectiveRotatedAllocationTest, .{});
 }

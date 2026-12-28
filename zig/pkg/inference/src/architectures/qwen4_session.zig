@@ -15,6 +15,7 @@
 
 //! Resident CUDA text generation for the qualified Qwen4-35B-A3B checkpoints.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const backends = @import("../backends/backends.zig");
 const Manifest = @import("../models/manifest.zig").ModelManifest;
 const Lookup = @import("../pipelines/resident_prompt_lookup.zig").State;
@@ -726,5 +727,5 @@ test "Qwen4 result releases each transferred buffer on allocation failure" {
     };
     // Force the toOwnedSlice calls to allocate after shrinking is declined.
     var no_remap = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
-    try std.testing.checkAllAllocationFailures(no_remap.allocator(), Case.check, .{});
+    try platform.allocator.checkAllAllocationFailures(no_remap.allocator(), Case.check, .{});
 }

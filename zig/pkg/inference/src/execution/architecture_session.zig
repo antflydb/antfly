@@ -3494,7 +3494,7 @@ test "canonical Native task permit adoption moves full original KV floor once an
 
 test "canonical Native task permit adoption constructor allocation failures preserve original resource owner" {
     if (comptime !build_options.enable_native) return error.SkipZigTest;
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, NativeTaskAdoptionFixture.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, NativeTaskAdoptionFixture.run, .{});
 }
 
 test "synchronous Native task adoption rejects foreign and started permits before opaque receivers and leaves cancellation ownership intact" {
@@ -13137,7 +13137,7 @@ test "native incremental constructor unwinds every allocation failure preserving
             defer decoder.deinit();
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
 }
 
 test "native incremental actual cache tensors match canonical geometry and remain admitted through decoder destruction" {
@@ -13393,7 +13393,7 @@ test "native incremental host constructor unwinds actual backend and cache alloc
             defer decoder.deinit();
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
 }
 
 test "native incremental cancellation at actual destination gate preserves source owner and gate ownership" {
@@ -21997,7 +21997,7 @@ fn nativeLayaMatrixBankCase(a: std.mem.Allocator, path: []const u8, inputs: []co
                 try std.testing.expect(selected_source.native_matrix_scratch != null);
             }
         };
-        try std.testing.checkAllAllocationFailures(a, Adopt.run, .{ session, inputs, request });
+        try platform.allocator.checkAllAllocationFailures(a, Adopt.run, .{ session, inputs, request });
         session.run_admission.?.limits.host_limit_bytes = old_cap;
         try std.testing.expectEqualDeep(runtime.tier.memory.AdmissionAmounts{}, pin.controller().snapshot());
         const Init = struct {
@@ -22008,7 +22008,7 @@ fn nativeLayaMatrixBankCase(a: std.mem.Allocator, path: []const u8, inputs: []co
                 try std.testing.expect(selected_source.native_matrix_scratch != null);
             }
         };
-        try std.testing.checkAllAllocationFailures(a, Init.run, .{ session, inputs, request });
+        try platform.allocator.checkAllAllocationFailures(a, Init.run, .{ session, inputs, request });
         try std.testing.expectEqualDeep(runtime.tier.memory.AdmissionAmounts{}, pin.controller().snapshot());
         const Cancel = struct {
             source: *Source,
@@ -22548,7 +22548,7 @@ test "actual managed Native panel Stage restores original Model and lane after c
 test "actual managed Native panel Stage construction and cold operation unwind every allocation failure" {
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     if (@import("../backends/native.zig").useBlas()) return error.SkipZigTest;
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativePanelActualStageCase, .{false});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativePanelActualStageCase, .{false});
 }
 
 test "Native panel receiver uses actual Model binding when copied wrappers clear or change policy" {
@@ -22870,7 +22870,7 @@ test "actual Native Whisper cold program preserves eager two-layer math invalid-
 
 test "actual Native Whisper cold program unwinds every constructor and output allocation failure" {
     if (comptime !build_options.enable_native) return error.SkipZigTest;
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeWhisperAssignedSourceCase, .{false});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeWhisperAssignedSourceCase, .{false});
 }
 
 test "actual Native Whisper cancellation refuses before planned ingress or KV mutation" {
@@ -23451,7 +23451,7 @@ test "actual admitted Native Whisper Definitions share only immutable schemas ac
 
 test "Native Whisper shared Definition publication cold hits eviction and Model close unwind request allocation failures" {
     if (comptime !build_options.enable_native) return error.SkipZigTest;
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeWhisperSharedDefinitionCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeWhisperSharedDefinitionCase, .{});
 }
 
 // A request may use a short-lived allocator decorator, while the real Model
@@ -23753,7 +23753,7 @@ test "Florence Native authored single token preserves original POSTnorm erf mask
     try nativeFlorenceScheduleCase(std.testing.allocator);
 }
 test "Florence Native cold receiver metadata banks and partial preparation unwind every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeFlorenceScheduleCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeFlorenceScheduleCase, .{});
 }
 
 fn nativeFlorenceColdHeadRefusalCase(a: std.mem.Allocator) !void {
@@ -23798,7 +23798,7 @@ fn nativeFlorenceColdHeadRefusalCase(a: std.mem.Allocator) !void {
 
 test "Florence cold F32 schedule declines actual reduced primary head and copied provider before encoder or publication" {
     try nativeFlorenceColdHeadRefusalCase(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeFlorenceColdHeadRefusalCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeFlorenceColdHeadRefusalCase, .{});
 }
 
 fn nativeWhisperDeclaredInitialCase(a: std.mem.Allocator) !void {
@@ -24000,7 +24000,7 @@ test "Native Whisper declared initial causal rows yield their workspace under pr
 
 test "Native Whisper two phase cold hits misses and Model close unwind every request allocation failure" {
     if (comptime !build_options.enable_native) return error.SkipZigTest;
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeWhisperDeclaredInitialCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeWhisperDeclaredInitialCase, .{});
 }
 
 test "Native Whisper prefill declaration beyond the loaded position table keeps planned decode" {

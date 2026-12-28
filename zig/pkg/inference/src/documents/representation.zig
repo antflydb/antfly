@@ -15,6 +15,7 @@
 
 //! Ownership, source geometry and text offsets for accepted document revisions.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const c = @import("contract.zig");
 const placement = @import("placement.zig");
 const A = std.mem.Allocator;
@@ -423,7 +424,7 @@ test "document JSON copies preserve exact numeric types and own nested values" {
         }
     };
     try Fixture.check(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
 }
 
 test "document structure bounds include nested sibling tables and inherited parts before copies" {
@@ -500,7 +501,7 @@ test "document projection releases indexed scratch and output on allocation fail
             try std.testing.expectEqual(@as(usize, 2), result.tables.len);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 test "document repairs preserve anchored repeats and rebase unchanged nested offsets" {
@@ -571,5 +572,5 @@ test "document repair allocation failure leaves placements unchanged" {
             try std.testing.expectEqualStrings("10 200", result);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }

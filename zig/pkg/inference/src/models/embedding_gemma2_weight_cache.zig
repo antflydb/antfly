@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 
 /// Model-owned retained execution policy. Device storage and retirement are
 /// implemented by the CUDA cache, independently of checkpoint interpretation.
@@ -185,5 +186,5 @@ test "embeddinggemma2 scalar metadata owns keys and unwinds failed publication" 
             try std.testing.expect(try other.access(a, "audio", null) == null);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

@@ -21,6 +21,7 @@
 // has executed. This eliminates allocator overhead in the hot decode loop.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const graph_mod = @import("../graph.zig");
 const node_mod = @import("../node.zig");
 const shape_mod = @import("../shape.zig");
@@ -471,7 +472,7 @@ test "memory planning cleans intervals on every allocation failure" {
         try g.markOutput(output);
         const reachable = try dce.computeReachable(a, &g);
         defer a.free(reachable);
-        try std.testing.checkAllAllocationFailures(a, checkPlanningAllocationFailures, .{ &g, reachable });
+        try platform.allocator.checkAllAllocationFailures(a, checkPlanningAllocationFailures, .{ &g, reachable });
     }
 }
 
@@ -499,7 +500,7 @@ test "alias lifetime authority separates handle retirement from backing-group do
             try std.testing.expectEqualSlices(u32, &.{ 9, 9, 9, 9, 5 }, result);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(a, Case.run, .{});
 }
 
 test "alias liveness caller scratch matches owned results and validates before mutation" {

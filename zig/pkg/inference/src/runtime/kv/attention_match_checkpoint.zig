@@ -18,6 +18,7 @@
 //! disk. Integrity is SHA-256, not authentication. Import requires trusted model
 //! fingerprints and bounded allocation before any state may replace a cache.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const Control = @import("attention_match.zig").Control;
 pub const codec = @import("attention_match_codec.zig");
 pub const Encoding = codec.Encoding;
@@ -995,7 +996,7 @@ fn allocationFailure(allocator: std.mem.Allocator, bytes: []const u8) !void {
 test "attention_match checkpoint import unwinds every partial allocation" {
     const bytes = try encode(std.testing.allocator, test_state, .{});
     defer std.testing.allocator.free(bytes);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationFailure, .{bytes});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, allocationFailure, .{bytes});
 }
 
 const TestSink = struct {
@@ -1161,7 +1162,7 @@ test "checkpoint v2 rejects truncation corruption model mismatch and allocation 
     wrong.weights[0] ^= 1;
     try std.testing.expectError(error.KvCheckpointModelMismatch, decode(a, bytes, wrong, .{}));
     try std.testing.expectError(error.KvCheckpointLimit, decode(a, bytes, test_identity, .{ .max_state_bytes = 1 }));
-    try std.testing.checkAllAllocationFailures(a, v2DecodeAllocationFailure, .{bytes});
+    try platform.allocator.checkAllAllocationFailures(a, v2DecodeAllocationFailure, .{bytes});
     for ([_]usize{ digest_offset, bytes.len - 33, bytes.len - 1 }) |index| {
         bytes[index] ^= 1;
         try std.testing.expectError(error.KvCheckpointChecksum, decode(a, bytes, test_identity, .{}));
@@ -1440,7 +1441,7 @@ test "checkpoint streaming import unwinds allocations IO failures and cancellati
     for ([_]u32{ 1, 2 }) |v| {
         const encoded = if (v == 1) try encode(a, test_state, .{}) else try encodeV2(a, test_state, .{});
         defer a.free(encoded);
-        try std.testing.checkAllAllocationFailures(a, checkpointStreamingAllocationFailure, .{encoded});
+        try platform.allocator.checkAllAllocationFailures(a, checkpointStreamingAllocationFailure, .{encoded});
         var reference: CheckpointChunkReader = .{ .bytes = encoded };
         var counter: Cancel = .{};
         var restored = try decodeReaderWithControl(a, &reference, encoded.len, test_identity, .{}, .{ .context = &counter, .check_fn = Cancel.check });
@@ -1552,7 +1553,7 @@ test "checkpoint V3 exact f16 and validated FP8 preserve continuation data and r
         // Wire shrinkage must not weaken the independent expanded-state bound.
         var reader: CheckpointChunkReader = .{ .bytes = bytes };
         try std.testing.expectError(error.KvCheckpointLimit, decodeReaderWithControl(a, &reader, bytes.len, test_identity, .{ .max_state_bytes = try decoded.state.residentBytes() - 1 }, .{}));
-        try std.testing.checkAllAllocationFailures(a, codecAllocationFailures, .{encoding});
+        try platform.allocator.checkAllAllocationFailures(a, codecAllocationFailures, .{encoding});
     }
 }
 
@@ -1746,7 +1747,7 @@ fn packedCheckpointFixture(a: std.mem.Allocator) !void {
 
 test "rotated4 checkpoint preserves mixed spans exact rows and ownership through every allocation failure" {
     try packedCheckpointFixture(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, packedCheckpointFixture, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, packedCheckpointFixture, .{});
 }
 
 test "rotated4 streaming exact rows cross bounded slabs and compressed gaps without consuming the next frame" {

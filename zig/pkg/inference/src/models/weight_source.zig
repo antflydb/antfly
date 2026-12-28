@@ -19,6 +19,7 @@
 // model architectures use to load their weights.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const Tensor = @import("../backends/tensor.zig").Tensor;
 const DType = @import("../backends/tensor.zig").DType;
 const gguf_tensor_types = @import("../gguf/tensor_types.zig");
@@ -698,7 +699,7 @@ test "dense weight conversion releases every partial allocation" {
             try std.testing.expectEqualSlices(f32, &.{ 1, -2, 3, -4 }, result.asFloat32());
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Check.run, .{&tensor});
+    try platform.allocator.checkAllAllocationFailures(a, Check.run, .{&tensor});
     var already_f32 = try Tensor.initFloat32(a, "unsupported", &.{1}, &.{7});
     defer already_f32.deinit();
     try std.testing.expectError(error.UnsupportedConversion, convertToF32(a, &already_f32));
@@ -901,7 +902,7 @@ fn checkConversionAllocationFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "dense conversion allocation failures release payload and shape" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkConversionAllocationFailures, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkConversionAllocationFailures, .{});
 }
 
 test "dense conversion rejects malformed shapes and unsupported dtypes without leaking" {

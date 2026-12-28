@@ -42066,7 +42066,7 @@ test "embeddinggemma2 CUDA model constants keep independent admission through bo
             // Both handles survive detachment; their last release owns cleanup.
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Mock.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Mock.run, .{});
 }
 
 test "CUDA compact projector constants preserve BF16 matrix weights through GEMM" {
@@ -43895,7 +43895,7 @@ test "CUDA retained reshape and row views preserve owning metadata without GPU a
             try std.testing.expectEqualSlices(i64, &.{ 8, 2 }, tensorFromCt(matrix).shape);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 // Draft insertion in cuda_compute.zig. No CUDA driver calls or allocation.
@@ -44282,7 +44282,7 @@ test "CUDA owned output construction preserves caller resources on allocation fa
             try std.testing.expectEqual(tensor_mod.DType.f32, tensor.dtype);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "CUDA ordinary F32 output releases partial host allocations and device budget failures" {
@@ -44312,7 +44312,7 @@ test "CUDA ordinary F32 output releases partial host allocations and device budg
             try std.testing.expectEqualSlices(i64, &.{ 2, 4 }, tensor.shape);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{&compute});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{&compute});
     const before = compute.ctx.device_allocations.snapshot();
     try compute.ctx.device_allocations.setLimit(@max(before.live, 1));
     defer compute.ctx.device_allocations.setLimit(before.limit) catch unreachable;
@@ -44359,7 +44359,7 @@ test "CUDA ordinary activation owners preserve inputs across partial allocation 
             }
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ &compute, gate, up });
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ &compute, gate, up });
     const before = compute.ctx.device_allocations.snapshot();
     try compute.ctx.device_allocations.setLimit(@max(before.live, 1));
     defer compute.ctx.device_allocations.setLimit(before.limit) catch unreachable;
@@ -44414,7 +44414,7 @@ test "CUDA ordinary layout owners release partial outputs and optional declines"
             }
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ &compute, input });
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ &compute, input });
     const before = compute.ctx.device_allocations.snapshot();
     const function = compute.kernels.activation_multiply_slice_last_dim_f32;
     compute.kernels.activation_multiply_slice_last_dim_f32 = null;
@@ -44470,7 +44470,7 @@ test "CUDA ordinary projection owners release partial results without changing a
         freeCudaTensorStorageUncached(&compute, tensor);
         compute.allocator.destroy(tensor);
     }
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ &compute, input, weight, bias });
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ &compute, input, weight, bias });
     const retained = try toFloat32Op(&compute, input, std.testing.allocator);
     defer std.testing.allocator.free(retained);
     try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, retained);
@@ -44620,7 +44620,7 @@ test "CUDA resident weight uploads release partial host allocations and device b
             }
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Check.run, .{ &compute, &source });
+    try platform.allocator.checkAllAllocationFailures(a, Check.run, .{ &compute, &source });
     const before = compute.ctx.device_allocations.snapshot();
     try compute.ctx.device_allocations.setLimit(@max(before.live, 1));
     defer compute.ctx.device_allocations.setLimit(before.limit) catch unreachable;
@@ -49211,11 +49211,11 @@ test "CUDA grouped projection outputs retire optional declines and every partial
     };
     var guard = try TestEnvGuard.captureAndClear(std.testing.allocator, "ANTFLY_CUDA_DISABLE_FUSED_QKV");
     defer guard.restore(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Mock.transfers, .{});
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Mock.decline, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Mock.transfers, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Mock.decline, .{});
     var variant_guard = try TestEnvGuard.captureAndClear(std.testing.allocator, "ANTFLY_CUDA_QMATMUL_VARIANT");
     defer variant_guard.restore(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Mock.spanDecline, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Mock.spanDecline, .{});
     inline for (.{ @as(usize, 1), 17, 49 }) |limit| {
         var self = Mock.init(std.testing.allocator);
         try self.ctx.device_allocations.setLimit(limit);
@@ -51622,7 +51622,7 @@ test "CUDA cache root promotion and retained handles unwind every metadata alloc
             try std.testing.expect(cacheStoragePinned(compute.resident_weights.getPtr("zero").?));
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "CUDA empty storage custody needs no provider while nonempty and borrowed buffers fail closed" {
@@ -52707,7 +52707,7 @@ test "CUDA typed owned ingress preserves full width raw bytes and unwinds every 
     const compute = context.cuda;
     const before = compute.ctx.device_allocations.snapshot().physical_live;
     try cudaTypedIngressResourceCase(a, compute);
-    try std.testing.checkAllAllocationFailures(a, cudaTypedIngressResourceCase, .{compute});
+    try platform.allocator.checkAllAllocationFailures(a, cudaTypedIngressResourceCase, .{compute});
     try std.testing.expectEqual(before, compute.ctx.device_allocations.snapshot().physical_live);
 }
 
@@ -62654,7 +62654,7 @@ test "CUDA ordinary matrix transpose recipe validates mutable input geometry pol
         }
     };
     try Fixture.check(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
 }
 
 test "CUDA rounded projection declares reduced output separately and refuses cold ownership without metadata authority" {

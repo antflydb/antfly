@@ -16,6 +16,7 @@
 //! Decode ordinary reader reports into the document representation. Structured
 //! reports are authoritative; legacy text/region reports use the same path.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const c = @import("contract.zig");
 const ir = @import("representation.zig");
 const readers = @import("antfly_readers");
@@ -380,7 +381,7 @@ test "document reader allocation failures release partial structured decoding" {
             }, .{ .name = "leaf", .model = "hosted", .operation = .read }, 4, 8192, .{}, .{ 0, 0 });
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 test "reader reports preserve mixed contributors across the native adapter boundary" {

@@ -6740,7 +6740,7 @@ test "admission partition external promotion unwinds every allocation failure" {
             try std.testing.expectEqual(@as(usize, 80), controller.snapshot().host_scratch_bytes);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "external partition metadata uses stable controller allocator and raw controllers preserve requested OOM" {

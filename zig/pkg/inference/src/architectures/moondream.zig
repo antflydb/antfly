@@ -31,6 +31,7 @@
 //! linears, and norms use the shared backend kernels and paged KV manager.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ops = @import("../ops/ops.zig");
 const runtime = @import("../runtime/root.zig");
 const linalg = @import("inference_linalg");
@@ -1022,7 +1023,7 @@ fn checkMoondreamProbeAllocationFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "moondream configuration probe preserves allocation failures" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkMoondreamProbeAllocationFailures, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkMoondreamProbeAllocationFailures, .{});
     try std.testing.expect(!try isMoondreamConfig(std.testing.allocator, "invalid json"));
 }
 
@@ -1036,7 +1037,7 @@ fn checkHostAttentionAllocationFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "moondream parallel host attention rolls back every preparation allocation" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkHostAttentionAllocationFailures, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkHostAttentionAllocationFailures, .{});
 }
 
 test "moondream parallel host attention accounts worker storage before dispatch" {

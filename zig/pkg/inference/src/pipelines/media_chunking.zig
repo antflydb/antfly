@@ -15,6 +15,7 @@
 
 //! Source-owned model-aware chunk execution. Sink borrows results until return.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const chunker = @import("inference_chunker");
 const planning = chunker.planning;
 const output_types = chunker.outputs;
@@ -2961,7 +2962,7 @@ fn videoOwnerAllocationCheck(a: std.mem.Allocator) !void {
     defer window.deinit();
 }
 test "model aware media presentation index releases every allocation and admission on failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, videoOwnerAllocationCheck, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, videoOwnerAllocationCheck, .{});
 }
 
 test "model aware media busy provider preserves acknowledged prefix even with partial results" {

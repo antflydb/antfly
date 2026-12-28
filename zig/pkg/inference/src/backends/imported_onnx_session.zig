@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const antfly_platform = @import("antfly_platform");
 const build_options = @import("build_options");
 const ml = @import("ml");
 const onnx_graph = @import("onnx_graph");
@@ -4153,7 +4154,7 @@ test "mixed resident stages import host controls without reading resident activa
                     try std.testing.expectEqualSlices(f32, &.{ 11, 22, 33, 44 }, row);
                 }
             };
-            try std.testing.checkAllAllocationFailures(a, Case.run, .{ session, @as([]const stage.StageInput, &inputs) });
+            try antfly_platform.allocator.checkAllAllocationFailures(a, Case.run, .{ session, @as([]const stage.StageInput, &inputs) });
         }
         session.close();
         session_open = false;
@@ -4832,7 +4833,7 @@ test "imported prepared input facts distinguish geometry dense host and actual r
             defer output.resident.deinit();
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{ session, @as([]const TensorInfo, &info), @as([]const ResidentInput, &resident) });
+    try antfly_platform.allocator.checkAllAllocationFailures(a, Case.run, .{ session, @as([]const TensorInfo, &info), @as([]const ResidentInput, &resident) });
 }
 
 test "imported ONNX CUDA prepared host ingress uses declared buffers through replay and producer retirement" {

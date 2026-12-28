@@ -17,6 +17,7 @@
 //! state (`speaker_analysis.Analyzer.encode`) and the region timeline it has
 //! produced. Decoder restart positions follow from the analysis state.
 const std = @import("std");
+const platform = @import("antfly_platform");
 pub const timeline = @import("media_speaker_timeline.zig");
 const speakers = @import("inference_chunker").diarization;
 /// Encoded analysis state of the largest supported profile, with headroom.
@@ -409,7 +410,7 @@ test "model aware media speaker checkpoints own analysis state fence semantic re
         }
     };
     try Fixture.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }
 
 test "model aware media speaker checkpoint persistence resumes after restart without regressing accepted turns" {

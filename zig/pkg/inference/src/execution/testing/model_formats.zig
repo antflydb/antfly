@@ -15,6 +15,7 @@
 
 //! One deterministic checkpoint, real format parsers, one preparation contract.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ml = @import("ml");
 const onnx = @import("onnx_graph");
 const Tensor = @import("../../backends/tensor.zig").Tensor;
@@ -545,7 +546,7 @@ fn residentCloseCase(mode: ResidentLifetimeCase) !void {
         // here so every constructor allocation point is deterministically
         // injected; normal ownership and dedicated remap tests keep real resizes.
         var allocation_only = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
-        try std.testing.checkAllAllocationFailures(allocation_only.allocator(), Case.run, .{path});
+        try platform.allocator.checkAllAllocationFailures(allocation_only.allocator(), Case.run, .{path});
         return;
     }
     var session = if (managed_gpu) |kind| blk: {

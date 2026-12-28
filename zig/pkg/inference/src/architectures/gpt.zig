@@ -17157,7 +17157,7 @@ test "LightOnOCR3 device recurrent cache unwinds descriptor allocation failure" 
             defer cache.deinit();
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "LightOnOCR3 page cache initialization releases every earlier layer on allocation failure" {
@@ -17167,7 +17167,7 @@ test "LightOnOCR3 page cache initialization releases every earlier layer on allo
             defer cache.deinit();
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "LightOnOCR3 forward prefix streaming only splits owned batched decode frames" {

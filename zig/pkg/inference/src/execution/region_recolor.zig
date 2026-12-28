@@ -17,6 +17,7 @@
 //! Fixed input/literal/publication/transfer/workspace identities remain stable.
 //! All mutation is committed only after successful metadata preparation.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ml = @import("ml");
 const buffers = @import("buffer_plan.zig");
 const none = std.math.maxInt(u32);
@@ -224,7 +225,7 @@ const Fixture = struct {
 
 test "frozen region recoloring separates simultaneously published outputs and preserves fixed resource identities" {
     try Fixture.check(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
 }
 
 const BoundFixture = struct {
@@ -337,7 +338,7 @@ const BoundFixture = struct {
 
 test "frozen region recoloring preserves bound input literal aliases fixed banks and failure atomic masks" {
     try BoundFixture.check(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, BoundFixture.check, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, BoundFixture.check, .{});
 }
 
 const TransferFixture = struct {
@@ -392,5 +393,5 @@ const TransferFixture = struct {
 
 test "frozen region recoloring preserves real cross backend transfer view identity and extends its lifetime" {
     try TransferFixture.check(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, TransferFixture.check, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, TransferFixture.check, .{});
 }

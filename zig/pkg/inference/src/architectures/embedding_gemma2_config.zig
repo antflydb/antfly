@@ -15,6 +15,7 @@
 
 //! Model configuration and geometry validation without execution backends.
 const std = @import("std");
+const platform = @import("antfly_platform");
 
 pub const checkpoint_revision = "914f7f89142e33e77833254d9c9b90c3cef7303b";
 pub const recipe_version = "embeddinggemma2-f32-mean-v4-logical-timestamps";
@@ -174,5 +175,5 @@ test "resident config propagates allocation failures from the nested model parse
             try std.testing.expect(cfg.resident != null);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

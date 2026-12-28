@@ -1981,7 +1981,7 @@ test "loaded runtime cleanup head publication unwinds every allocation failure" 
             try std.testing.expectEqual(head, (try model.getCleanupHead()).?);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{directory});
+    try platform.allocator.checkAllAllocationFailures(a, Case.run, .{directory});
 }
 
 pub fn resolutionModelRevision(a: std.mem.Allocator, io: std.Io, manifest: manifest_mod.ModelManifest) ![32]u8 {

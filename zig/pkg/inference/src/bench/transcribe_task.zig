@@ -16,6 +16,7 @@
 //! Benchmark-only public transcription task: encoded audio, existing bounded
 //! preprocessing and loaded prompt/tokenizer assets, through real token output.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const inference = @import("inference_internal");
 const memory = inference.runtime.tier.memory;
 const Control = inference.execution_control.InferenceExecutionControl;
@@ -370,5 +371,5 @@ test "transcription qualification publication ownership unwinds every allocation
             try std.testing.expect(!std.mem.eql(f32, vector, truncated));
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

@@ -835,7 +835,7 @@ test "moondream default executor owns bounded parallel dispatch on the current p
     try @import("inference_linalg").pool.dispatchJobsIo(executor.io(), &jobs);
     try std.testing.expectEqual(@as(usize, 2), probe.calls.load(.acquire));
     if (background > 0) try std.testing.expect(probe.background.load(.acquire));
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkDefaultExecutorAllocation, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkDefaultExecutorAllocation, .{});
 }
 
 test "moondream borrowed executor requires no allocation and remains usable after release" {
@@ -865,7 +865,7 @@ test "moondream default loader releases its executor on load and allocation fail
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(path);
     try checkDefaultLoadFailure(std.testing.allocator, path);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkDefaultLoadFailure, .{path});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkDefaultLoadFailure, .{path});
 }
 
 fn checkLoadExecutorLifetime(a: std.mem.Allocator, model_io: ?std.Io) !void {
@@ -917,7 +917,7 @@ test "moondream loading never retains request I/O over the model runtime" {
     const model_io = model_runtime.io();
     for ([_]?std.Io{ model_io, null }) |supplied| {
         try checkLoadExecutorLifetime(std.testing.allocator, supplied);
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, checkLoadExecutorLifetime, .{supplied});
+        try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkLoadExecutorLifetime, .{supplied});
     }
     // A borrowed model runtime is still owned and usable by the caller.
     try model_io.checkCancel();
@@ -954,6 +954,6 @@ test "moondream controlled loader cleans up model ownership without closing eith
     defer request_runtime.deinit();
     for ([_]?std.Io{ std.testing.io, null }) |model_io| {
         try checkControlledLoadFailure(std.testing.allocator, path, model_io, request_runtime.io());
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, checkControlledLoadFailure, .{ path, model_io, request_runtime.io() });
+        try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkControlledLoadFailure, .{ path, model_io, request_runtime.io() });
     }
 }

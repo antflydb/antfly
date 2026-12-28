@@ -2537,7 +2537,7 @@ test "reader unpublished creator page and SharedPeaks preserve exact quota throu
             return coldCreatorPageCase(a, false, false);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Oom.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Oom.run, .{});
     try coldCreatorPageCase(std.testing.allocator, true, false);
     try coldCreatorPageCase(std.testing.allocator, false, true);
 }

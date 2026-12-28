@@ -666,8 +666,8 @@ test "additional prepared storage preserves actual primary and retains metadata 
 }
 
 test "additional prepared storage allocator failures restore exact primary and fresh quota" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, additionalStorageCase, .{ true, .cuda });
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, additionalStorageCase, .{ false, .cuda });
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, additionalStorageCase, .{ true, .cuda });
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, additionalStorageCase, .{ false, .cuda });
 }
 
 test "Metal disjoint publication funds SDK witnesses and prepared attachment through the last bank" {

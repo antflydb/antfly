@@ -7098,7 +7098,7 @@ test "Qwen committed hidden pooling refusal consumes actual Native output once a
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     try qwenSameResultAllocationCase(std.testing.allocator, false);
     try qwenSameResultAllocationCase(std.testing.allocator, true);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, qwenSameResultAllocationCase, .{false});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, qwenSameResultAllocationCase, .{false});
 }
 
 test "Qwen selected graph row host fallback preserves completed normalization boundary" {
@@ -9638,7 +9638,7 @@ test "declared normalized host text producer keeps original bytes rejects malfor
         }
     };
     try Probe.check(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.check, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Probe.check, .{});
     var probe = Probe{};
     const session = session_mod.Session{ .ptr = &probe, .vtable = &Probe.table, .model_contract = .{ .normalized_text_host_output_width = 2 } };
     var permit = session_mod.RunPermit{ .session = session, .lease = null };

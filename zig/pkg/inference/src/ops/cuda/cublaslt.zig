@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const buffer_mod = @import("buffer.zig");
 const context_mod = @import("context.zig");
 const driver_mod = @import("driver.zig");
@@ -3228,7 +3229,7 @@ test "BF16 deferred vendor metadata grouped all OOM releases every descriptor be
             try std.testing.expectEqual(@as(usize, 0), blas.tensor_core_plans.count());
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "BF16 deferred grouped vendor timing publishes once then warm dispatch allocates no metadata" {

@@ -11088,7 +11088,7 @@ test "gemma4 prepared audio preserves encoded PCM geometry and drains allocation
         }
     };
     try Runner.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 test "gemma4 prepared audio rejects empty subsampled masks and preserves the first usable token" {
@@ -11116,7 +11116,7 @@ test "gemma4 prepared audio rejects empty subsampled masks and preserves the fir
         }
     };
     try Runner.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 test "Gemma4 CUDA mapped F32 projector linear preserves orientation and repeated loads" {
@@ -11628,7 +11628,7 @@ test "gemma4 deferred CUDA raster preparation owns RGB rows and drains allocatio
         }
     };
     try Runner.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 fn singleGeometry(g: Geometry) Geometry {
@@ -14002,7 +14002,7 @@ test "native GGUF layer retirement survives every request allocation failure" {
     defer fixture.deinit(a);
     const projector = try ProjectorStore.open(a, fixture.projector_path);
     defer projector.close();
-    try std.testing.checkAllAllocationFailures(a, nativeGgufLayerRetirementCase, .{projector});
+    try platform.allocator.checkAllAllocationFailures(a, nativeGgufLayerRetirementCase, .{projector});
 }
 
 fn sourcePixelFallbackAllocationCase(a: std.mem.Allocator) !void {
@@ -14026,7 +14026,7 @@ fn sourcePixelFallbackAllocationCase(a: std.mem.Allocator) !void {
 
 test "CUDA source pixel host fallback preserves layout input and exact allocation unwind" {
     try sourcePixelFallbackAllocationCase(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, sourcePixelFallbackAllocationCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, sourcePixelFallbackAllocationCase, .{});
 }
 
 fn sourceStoredPublicationOwnershipCase(a: std.mem.Allocator) !void {
@@ -14414,7 +14414,7 @@ fn spatialSourceProjectionOwnershipCase(a: std.mem.Allocator) !void {
 
 test "source spatial projection preserves assigned ownership refusal error and every allocation failure" {
     try spatialSourceProjectionOwnershipCase(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, spatialSourceProjectionOwnershipCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, spatialSourceProjectionOwnershipCase, .{});
 }
 
 test "source spatial mean publication differs from fused scale and validates batched pooling geometry" {

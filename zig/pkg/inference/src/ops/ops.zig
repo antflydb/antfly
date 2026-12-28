@@ -22,6 +22,7 @@
 // Inspired by llama.cpp's GGML: models build computation, backends execute.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const InferenceExecutionControl = @import("../execution_control.zig").InferenceExecutionControl;
 const runtime = @import("../runtime/root.zig");
 const backend_contracts = @import("../graph/backend_contracts.zig");
@@ -10132,7 +10133,7 @@ fn admittedRowsSnapshotPreflightCase(a: std.mem.Allocator) !void {
 test "admitted row snapshot refuses missing foreign and sealed boundaries before backing or source mutation" {
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     try admittedRowsSnapshotPreflightCase(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, admittedRowsSnapshotPreflightCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, admittedRowsSnapshotPreflightCase, .{});
 }
 
 test "source scalar publication refuses copied canonical table before opaque callback" {

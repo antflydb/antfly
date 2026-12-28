@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ops = @import("../ops/ops.zig");
 const gpt_mod = @import("../models/gpt.zig");
 const encoder = @import("patch_encoder_projector.zig");
@@ -138,7 +139,7 @@ test "Native patch encoder projector owns all real model and execution allocatio
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     for ([_]bool{ false, true }) |debug| {
         try checkActualEncoderOom(std.testing.allocator, debug);
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, checkActualEncoderOom, .{debug});
+        try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkActualEncoderOom, .{debug});
     }
 }
 

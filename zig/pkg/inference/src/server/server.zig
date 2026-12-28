@@ -32660,7 +32660,7 @@ test "qualified classification provider score ownership survives allocation fail
             defer freeClassificationBatch(a, result);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 const CanonicalExtractionOperation = enum {
@@ -39176,13 +39176,13 @@ test "generate parser releases video media on every allocation failure" {
             try std.testing.expectEqual(@as(?usize, 1), messages.messages[messages.messages.len - 1].video_text_offset);
         }
     };
-    try std.testing.checkAllAllocationFailures(backing_allocator, Runner.run, .{ &node, parsed.value, &attachments });
+    try platform.allocator.checkAllAllocationFailures(backing_allocator, Runner.run, .{ &node, parsed.value, &attachments });
     const inline_json =
         \\{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"media","mime_type":"video/mp4","data":"AAAA"}]}]}
     ;
     var inline_parsed = try std.json.parseFromSlice(api.GenerateRequest, backing_allocator, inline_json, .{});
     defer inline_parsed.deinit();
-    try std.testing.checkAllAllocationFailures(backing_allocator, Runner.run, .{ &node, inline_parsed.value, &.{} });
+    try platform.allocator.checkAllAllocationFailures(backing_allocator, Runner.run, .{ &node, inline_parsed.value, &.{} });
 }
 
 test "generate parser borrows framed media without copying" {
@@ -52302,7 +52302,7 @@ test "embeddinggemma2 linked reduced dimensions match HTTP and preserve ownershi
             try std.testing.expectError(error.InvalidEmbeddingDimensions, resizeDenseEmbeddingBatch(a, &vectors, 256, true));
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 test "LightOnOCR3 active windows preserve the physical reader contract" {
@@ -53378,7 +53378,7 @@ test "embeddinggemma2 direct video rejects unsupported backends in both error po
         }
     };
     try Runner.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 test "embeddinggemma2 video decoder availability is a server failure across request paths" {
@@ -63818,7 +63818,7 @@ test "linked reader attribution preserves structured results and excludes incomp
             try std.testing.expect(items[2].document_json == null);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "extractor attribution keeps a verified installation distinct from the request alias" {
@@ -64904,7 +64904,7 @@ fn checkReaderWorkspaceOutputClone(a: std.mem.Allocator) !void {
 }
 
 test "reader workspace output transfer preserves ownership and every OOM cleanup" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkReaderWorkspaceOutputClone, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkReaderWorkspaceOutputClone, .{});
 }
 
 test "native media Node dispatcher transfers serial credit and releases physical encoder peaks" {

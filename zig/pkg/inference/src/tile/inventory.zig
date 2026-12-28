@@ -15,6 +15,7 @@
 
 //! Read-only inventory derived from the actual native regions and typed catalogs.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const Region = @import("region.zig").Region;
 const schedules = @import("q4_q8_schedule.zig");
 pub const Entry = struct { family_region: []const u8, output: []const u8, bytes: usize, sha256: []const u8, owner: enum { tile_region, quant_region, generated_file }, programs: []const @import("region.zig").ProgramUse = &.{}, algorithm_sharing: enum { unclassified, shared_phases, shared_body } = .unclassified };
@@ -67,5 +68,5 @@ fn checkInventory(allocator: std.mem.Allocator) !void {
 
 test "ownership inventory records emitted bytes and releases partial allocations" {
     try checkInventory(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkInventory, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkInventory, .{});
 }

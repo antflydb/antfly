@@ -19,6 +19,7 @@
 // decoded pixels through the shared resize/normalize/CHW preprocessing path.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const linalg = @import("inference_linalg");
 const antfly_image = @import("antfly_image");
 const shared = antfly_image.processing;
@@ -2788,7 +2789,7 @@ test "embeddinggemma2 raster rectangular bicubic matches decoded RGB and release
         }
     };
     try Runner.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 test "preprocessing bounded decoded RGB resize matches existing resamplers and caps scratch" {

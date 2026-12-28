@@ -16,6 +16,7 @@
 //! Backend construction from resolved storage and execution policy. Model
 //! adapters translate architecture metadata before entering this boundary.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const build_options = @import("build_options");
 const ops = @import("../ops/ops.zig");
 const native = @import("../ops/native_compute.zig");
@@ -216,7 +217,7 @@ test "backend factory native construction and outputs unwind every allocation fa
             try std.testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8 }, values);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 pub fn acquireCuda(compute: *if (build_options.enable_cuda) @import("../ops/cuda/cuda_compute.zig").CudaCompute else void, budget: ?*memory.RunBudget) !ops.ComputeBackend {
@@ -445,7 +446,7 @@ test "explicit cold Native factory construction and tensor retirement unwind eve
         }
     };
     var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
-    try std.testing.checkAllAllocationFailures(backing.allocator(), Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(backing.allocator(), Case.run, .{});
 }
 
 /// Cold allocation before reader/provider/model execution lanes. The retained
@@ -709,5 +710,5 @@ test "Native admitted observer parent allocation failure retires child before ac
             try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, values);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ResidentOutputs = @import("session.zig").ResidentOutputs;
 const build_options = @import("build_options");
 const native_mod = if (build_options.enable_native) @import("../ops/native_compute.zig") else struct {};
@@ -891,7 +892,7 @@ test "early native observed context construction unwinds every allocation failur
             try std.testing.expectEqualSlices(f32, &.{ 0, 2 }, values);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 const ObservedNativeContextFixture = struct {
@@ -924,8 +925,8 @@ test "generic Native backend context uses canonical factory with unchanged disab
 test "generic Native backend context observed and unobserved required allocations unwind all faults" {
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
-    try std.testing.checkAllAllocationFailures(backing.allocator(), ObservedNativeContextFixture.run, .{});
-    try std.testing.checkAllAllocationFailures(backing.allocator(), ObservedNativeContextFixture.observed, .{});
+    try platform.allocator.checkAllAllocationFailures(backing.allocator(), ObservedNativeContextFixture.run, .{});
+    try platform.allocator.checkAllAllocationFailures(backing.allocator(), ObservedNativeContextFixture.observed, .{});
 }
 
 const SharedNativeObservationFixture = struct {

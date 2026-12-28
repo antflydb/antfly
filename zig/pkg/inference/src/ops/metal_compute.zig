@@ -60693,7 +60693,7 @@ const PreparedDenseRegionFixture = struct {
         defer if (retained_source_live) cb.free(retained_source);
         const retained_identity_snapshot = MetalCompute.parameterIdentity(MetalCompute.toBuf(retained_source));
         try retainWithAllocator(a, cb, retained_source);
-        try std.testing.checkAllAllocationFailures(a, retainWithAllocator, .{ cb, retained_source });
+        try platform.allocator.checkAllAllocationFailures(a, retainWithAllocator, .{ cb, retained_source });
         const retained_value = (try cb.retainImmutableTensor(retained_source, a)) orelse return error.MissingImmutableMetalRetention;
         defer cb.free(retained_value);
         try std.testing.expect(retained_value != retained_source);
@@ -61414,8 +61414,8 @@ test "Metal host fallback Native owner has stable store and identical disabled c
 test "Metal host fallback Native construction and observed numerical owners unwind all required allocation faults" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
-    try std.testing.checkAllAllocationFailures(backing.allocator(), HostFallbackOwnerFixture.run, .{});
-    try std.testing.checkAllAllocationFailures(backing.allocator(), HostFallbackOwnerFixture.runObserved, .{});
+    try platform.allocator.checkAllAllocationFailures(backing.allocator(), HostFallbackOwnerFixture.run, .{});
+    try platform.allocator.checkAllAllocationFailures(backing.allocator(), HostFallbackOwnerFixture.runObserved, .{});
 }
 
 fn checkObservedMetalHostFallback(actual: ops.ComputeBackend, _: ops.ComputeBackend) !void {
@@ -65783,7 +65783,7 @@ test "Metal literal construction staged metadata all OOM preserves exact owners 
             try std.testing.expectError(error.ReadOnlyPhysicalStorage, cb.vtable.kernels.?.copyPhysicalInput.?(cb.ptr, view, view));
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{ backend, initializer });
+    try platform.allocator.checkAllAllocationFailures(a, Case.run, .{ backend, initializer });
 }
 
 test "Metal immutable literal preserves exact integer publication" {

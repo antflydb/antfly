@@ -4251,7 +4251,7 @@ test "pooled embedding rows adopt singleton storage and unwind partial publicati
             try std.testing.expectEqualSlices(f32, &.{ 3, 4 }, rows[1]);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(a, Case.run, .{});
 }
 
 fn poolResidentBatch(a: std.mem.Allocator, cb: *const ComputeBackend, output: @import("../ops/ops.zig").CT, mask: []const i64, batch: usize, sequence: usize, dimensions: usize) ![][]f32 {
@@ -4657,7 +4657,7 @@ test "embeddinggemma2 raster batch packing and pooling isolate rows padding and 
         }
     };
     try Runner.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 test "embeddinggemma2 raster batch cancellation precedes model access" {
@@ -4703,7 +4703,7 @@ test "embeddinggemma2 device composition rows preserve mixed media and reject pa
     try std.testing.expectError(error.InvalidEmbeddingGroup, compositionRows(a, &partial, media[0..1]));
     var wrong = [_]i64{258881};
     try std.testing.expectError(error.InvalidEmbeddingGroup, compositionRows(a, &wrong, media[0..1]));
-    try std.testing.checkAllAllocationFailures(a, struct {
+    try platform.allocator.checkAllAllocationFailures(a, struct {
         fn run(allocator: std.mem.Allocator) !void {
             var sequence = [_]i64{ 2, 258880 };
             const mapped = try compositionRows(allocator, &sequence, &.{.{ .id = 258884, .tokens = 1, .embeddings = &.{} }});
@@ -5264,7 +5264,7 @@ test "embeddinggemma2 direct composition spans video markers and unwinds allocat
         }
     };
     try Case.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "embeddinggemma2 prepared packing embeds text IDs beside projected media without aliasing" {
@@ -5297,7 +5297,7 @@ test "embeddinggemma2 prepared packing embeds text IDs beside projected media wi
         }
     };
     try Case.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "embeddinggemma2 mixed preparation drains cancellation partial errors and denied allocations" {
