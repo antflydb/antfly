@@ -2172,9 +2172,7 @@ pub fn resolveChunkParentId(
         return try alloc.dupe(u8, artifact_ref.document_id);
     }
 
-    if (internal_keys.isChunkArtifactRecordKey(hit.id) or internal_keys.isAssetArtifactKey(hit.id)) {
-        return (try internal_keys.decodeDocumentComponentAlloc(alloc, hit.id)) orelse error.InvalidChunkArtifact;
-    }
+    if (try artifact_ids.memberDocumentIdAlloc(alloc, hit.id)) |id| return id;
 
     if (artifact_ids.decodeArtifactPublicIdAlloc(alloc, hit.id) catch |err| switch (err) {
         error.InvalidInternalUserKey => null,

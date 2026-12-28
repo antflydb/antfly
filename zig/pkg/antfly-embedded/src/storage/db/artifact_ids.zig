@@ -77,6 +77,15 @@ const DecodedInternalComponent = struct {
     next: usize,
 };
 
+/// Internal member keys carry the source even when the hit has no stored
+/// fields. A public-looking id alone is also a legal ordinary document id.
+pub fn memberDocumentIdAlloc(alloc: Allocator, key: []const u8) !?[]u8 {
+    if (!internal_keys.isChunkArtifactRecordKey(key) and
+        !internal_keys.isAssetArtifactKey(key) and
+        !internal_keys.isDocumentUnitArtifactRecordKey(key)) return null;
+    return internal_keys.decodeDocumentComponentAlloc(alloc, key);
+}
+
 pub fn resolvePublicHitIdentityAlloc(alloc: Allocator, key: []const u8) !PublicIdentity {
     if (try internal_keys.decodeStoredDocumentRowKeyAlloc(alloc, key)) |doc_id| {
         return .{ .id = doc_id };

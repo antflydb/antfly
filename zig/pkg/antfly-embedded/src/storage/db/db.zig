@@ -63402,8 +63402,8 @@ pub const DB = struct {
             .ctx = self,
             .is_visible = isVisibleSearchHitCallback,
             .visibility_proven = identity_visibility_proven and ttlDurationNs(self) == 0,
-            .filter_visible_many = if (chunk_backed) filterStoredArtifactCandidatesManyCallback else filterStoredSearchCandidatesManyCallback,
-            .filter_visible_many_controlled = if (!chunk_backed) filterStoredSearchCandidatesManyControlled else null,
+            .filter_visible_many = filterStoredSearchCandidatesManyCallback,
+            .filter_visible_many_controlled = filterStoredSearchCandidatesManyControlled,
             .resolve_parent_id = resolveChunkParentIdCallback,
             .load_parent_stored = loadParentStoredForSearchCallback,
             .load_stored = loadStoredSearchDocumentCallback,
@@ -67824,7 +67824,7 @@ pub const DB = struct {
             }
         }
         if (candidates.items.len != 0) {
-            const visible = try filterStoredSearchCandidatesMany(self, alloc, candidates.items, false, null);
+            const visible = try filterStoredSearchCandidatesMany(self, alloc, candidates.items, null);
             defer alloc.free(visible);
             for (positions.items, visible) |slot, keep| legacy[slot] = keep;
         }
@@ -71856,6 +71856,42 @@ test "ordered artifact inventory named extraction member pagination seeks the se
     defer a.free(visible);
     for (visible, 0..) |kept, i| try std.testing.expectEqual((i % hits.len) % 2 == 0, kept);
     try std.testing.expectEqual(0, reads);
+
+    // The unit directory and both physical windows belong to one read.
+    // Delete the repeated source between windows to expose a new snapshot.
+    const Between = struct {
+        threadlocal var owner: *DB = undefined;
+        threadlocal var source: []const u8 = undefined;
+        threadlocal var windows: usize = 0;
+        threadlocal var failure: ?anyerror = null;
+        fn observe(phase: PresenceProbeTestPhase) void {
+            if (phase != .finished) return;
+            windows += 1;
+            if (windows == 1) owner.core.store.delete(source) catch |err| {
+                failure = err;
+            };
+        }
+    };
+    const primary = try internal_keys.documentKeyAlloc(a, "parent");
+    defer a.free(primary);
+    Between.owner = &db;
+    Between.source = primary;
+    test_presence_probe_hook = Between.observe;
+    defer test_presence_probe_hook = null;
+    const mixed = many[0..258];
+    mixed[0] = .{ .id = first };
+    for (mixed[1..]) |*hit| hit.* = .{ .id = @constCast("parent") };
+    for ([_]?*const std.atomic.Value(bool){ &stop, null }) |signal| {
+        Between.windows = 0;
+        Between.failure = null;
+        try db.core.store.put(primary, "{}");
+        const kept = try filterPresentSearchHitsMany(&db, a, mixed, null, signal);
+        defer a.free(kept);
+        if (Between.failure) |err| return err;
+        try std.testing.expectEqual(2, Between.windows);
+        try std.testing.expect(std.mem.allEqual(bool, kept, true));
+    }
+    try std.testing.expectEqual(0, reads);
 }
 
 test "db artifact member navigation reads selected logical chunks without whole-source completion" {
@@ -72757,7 +72793,10 @@ fn ttlDurationNs(self: *DB) u64 {
 }
 
 fn isExpiredDocumentKey(self: *DB, alloc: Allocator, key: []const u8) !bool {
-    const duration_ns = ttlDurationNs(self);
+    return isExpiredSource(self, alloc, key, ttlDurationNs(self));
+}
+
+fn isExpiredSource(self: *DB, alloc: Allocator, key: []const u8, duration_ns: u64) !bool {
     if (duration_ns == 0) return false;
     const ts = (try ttl_mod.readSourceTimestamp(self.core.store, alloc, key)) orelse return false;
     return ttl_mod.isExpired(ts, duration_ns, currentTimeNs());
@@ -72773,48 +72812,51 @@ fn loadDocumentTimestampsManyWithIdentityShape(self: *DB, alloc: Allocator, keys
     @memset(timestamps, null);
     if (keys.len == 0) return timestamps;
 
-    const PendingTimestampLoad = struct {
-        original_index: usize,
-        store_key: []u8,
-    };
-
-    var pending = std.ArrayListUnmanaged(PendingTimestampLoad).empty;
-    defer {
-        for (pending.items) |item| alloc.free(item.store_key);
-        pending.deinit(alloc);
-    }
-
+    // Sort source ids before encoding. The component encoding preserves
+    // byte order, so all pages of a document share one TTL key and lookup.
+    const positions = try alloc.alloc(usize, keys.len);
+    defer alloc.free(positions);
+    var count: usize = 0;
     for (keys, 0..) |key, i| {
         if (!raw_ids and internal_keys.isInternalUserKey(key)) continue;
-        try pending.append(alloc, .{
-            .original_index = i,
-            .store_key = try internal_keys.ttlKeyAlloc(alloc, key),
-        });
+        positions[count] = i;
+        count += 1;
     }
-    if (pending.items.len == 0) return timestamps;
-
-    std.mem.sort(PendingTimestampLoad, pending.items, {}, struct {
-        fn lessThan(_: void, lhs: PendingTimestampLoad, rhs: PendingTimestampLoad) bool {
-            return std.mem.order(u8, lhs.store_key, rhs.store_key) == .lt;
+    if (count == 0) return timestamps;
+    const sorted = positions[0..count];
+    std.mem.sort(usize, sorted, keys, struct {
+        fn lessThan(ids: []const []const u8, lhs: usize, rhs: usize) bool {
+            return std.mem.order(u8, ids[lhs], ids[rhs]) == .lt;
         }
     }.lessThan);
 
-    const read_keys = try alloc.alloc([]const u8, pending.items.len);
-    defer alloc.free(read_keys);
-    const read_values = try alloc.alloc(?[]const u8, pending.items.len);
-    defer alloc.free(read_values);
-    @memset(read_values, null);
+    var read_keys: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (read_keys.items) |key| alloc.free(key);
+        read_keys.deinit(alloc);
+    }
+    for (sorted, 0..) |slot, i| {
+        if (i != 0 and std.mem.eql(u8, keys[slot], keys[sorted[i - 1]])) continue;
+        try read_keys.ensureUnusedCapacity(alloc, 1);
+        read_keys.appendAssumeCapacity(try internal_keys.ttlKeyAlloc(alloc, keys[slot]));
+    }
 
-    for (pending.items, 0..) |item, i| read_keys[i] = item.store_key;
-
+    const values = try alloc.alloc(?[]const u8, read_keys.items.len);
+    defer alloc.free(values);
     var txn = try self.core.store.beginProbeTxn();
     defer txn.abort();
-    try txn.getManySorted(read_keys, read_values);
-
-    for (pending.items, 0..) |item, i| {
-        const raw = read_values[i] orelse continue;
-        timestamps[item.original_index] = ttl_mod.sourceTimestamp(raw) orelse continue;
+    try txn.getManySorted(read_keys.items, values);
+    var start: usize = 0;
+    for (values) |raw| {
+        const first = sorted[start];
+        const timestamp = if (raw) |value| ttl_mod.sourceTimestamp(value) else null;
+        while (true) {
+            timestamps[sorted[start]] = timestamp;
+            start += 1;
+            if (start == sorted.len or !std.mem.eql(u8, keys[sorted[start]], keys[first])) break;
+        }
     }
+    std.debug.assert(start == sorted.len);
     return timestamps;
 }
 
@@ -72835,7 +72877,8 @@ fn filterPresentSearchHitsMany(
     errdefer alloc.free(keep);
     if (hits.len == 0) return keep;
 
-    var arena = std.heap.ArenaAllocator.init(alloc);
+    const transient = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    var arena = std.heap.ArenaAllocator.init(transient);
     defer arena.deinit();
     const scratch = arena.allocator();
     const ProbeKey = struct {
@@ -72844,6 +72887,14 @@ fn filterPresentSearchHitsMany(
 
         fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
             return std.mem.order(u8, lhs.key, rhs.key) == .lt;
+        }
+
+        fn apply(items: []const @This(), reader: anytype, values: []const ?[]const u8, mask: []bool, alloc_: Allocator) !void {
+            var members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc_);
+            defer members.deinit();
+            for (items, values) |item, value| {
+                mask[item.hit_index] = (try members.override(reader, item.key, value)) != null;
+            }
         }
     };
     var ordinary: usize = 0;
@@ -72878,6 +72929,8 @@ fn filterPresentSearchHitsMany(
     try control.check();
     var txn: ?docstore_mod.DocStore.Txn = null;
     defer if (txn) |*active| active.abort();
+    var scope: ?@import("../backend_erased.zig").ReadScope = null;
+    defer if (scope) |*window| window.close();
     if (unit_start < pending.len) {
         const unit_hits = pending[unit_start..];
         std.mem.sort(ProbeKey, unit_hits, {}, ProbeKey.lessThan);
@@ -72896,14 +72949,13 @@ fn filterPresentSearchHitsMany(
         }
         try control.check();
         if (ordinary == 0) return keep;
+        scope = try read.openPhysicalReadScope(transient);
     }
     const keys = try scratch.alloc([]const u8, ordinary);
     for (pending[0..ordinary], 0..) |item, i| keys[i] = item.key;
-    const batch_size = if (stop != null) @min(batch_limit, keys.len) else keys.len;
+    const batch_size = if (stop != null or scope != null) @min(batch_limit, keys.len) else keys.len;
     const values = try scratch.alloc(?[]const u8, batch_size);
     // Presence only needs the primary reference, not its decoded vector.
-    var members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc);
-    defer members.deinit();
     var start: usize = 0;
     while (start < keys.len) {
         try control.check();
@@ -72912,107 +72964,92 @@ fn filterPresentSearchHitsMany(
         const end = start + @min(batch_size, keys.len - start);
         const batch_keys = keys[start..end];
         const batch_values = values[0 .. end - start];
-        try active.getManySortedPhysical(batch_keys, batch_values);
+        if (scope) |*window| {
+            try window.getManySorted(batch_keys, batch_values);
+        } else try active.getManySortedPhysical(batch_keys, batch_values);
         if (builtin.is_test) if (test_presence_probe_hook) |hook| hook(.read);
         try control.check();
-        for (batch_keys, batch_values, pending[start..end]) |key, value, item| {
-            keep[item.hit_index] = (try members.override(active, key, value)) != null;
+        if (scope) |*window| {
+            try ProbeKey.apply(pending[start..end], window, batch_values, keep, transient);
+            // Retire borrowed results between windows without releasing
+            // the snapshot used to select the extraction directory.
+            if (end < keys.len) window.reset() catch |err| {
+                if (err != error.ReadScopeResetUnsupported) return err;
+                const next = try active.openPhysicalReadScope(transient);
+                window.close();
+                window.* = next;
+            };
+        } else {
+            try ProbeKey.apply(pending[start..end], active, batch_values, keep, transient);
+            if (end < keys.len and !(try active.releasePhysicalProbeResults())) {
+                active.abort();
+                txn = null;
+            }
         }
         start = end;
-        if (start < keys.len and !(try active.releasePhysicalProbeResults())) {
-            // Backends without independent result lifetimes must close the
-            // probe before continuing. Refresh generation metadata as well.
-            members.deinit();
-            members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc);
-            active.abort();
-            txn = null;
-        }
         if (builtin.is_test) if (test_presence_probe_hook) |hook| hook(.finished);
     }
     return keep;
 }
 
-/// `artifact_hits`: a chunk-backed search, whose artifact hits may carry
-/// projected public ids; their parent comes from each hit's artifact_ref.
-fn filterVisibleSearchHitsMany(self: *DB, alloc: Allocator, hits: []const types.SearchHit, artifact_hits: bool) ![]bool {
+fn filterVisibleSearchHitsMany(self: *DB, alloc: Allocator, hits: []const types.SearchHit, stop: ?*const std.atomic.Value(bool)) ![]bool {
     const keep = try alloc.alloc(bool, hits.len);
     errdefer alloc.free(keep);
     @memset(keep, true);
-
     const duration_ns = ttlDurationNs(self);
     if (duration_ns == 0 or hits.len == 0) return keep;
 
+    const control: @import("../../search/query.zig").ExecutionControl = .{ .worker_stop = stop };
     const expiry_now = currentTimeNs();
-    const parent_ids = try alloc.alloc([]const u8, hits.len);
-    defer alloc.free(parent_ids);
+    const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    var arena = std.heap.ArenaAllocator.init(scratch);
+    defer arena.deinit();
+    const parents = arena.allocator();
+    const parent_ids = try parents.alloc([]const u8, hits.len);
+    var pending: std.ArrayListUnmanaged(usize) = .empty;
+    defer pending.deinit(scratch);
 
-    const needs_stored = try alloc.alloc(bool, hits.len);
-    defer alloc.free(needs_stored);
-    @memset(needs_stored, false);
-
-    const fallback_to_hit = try alloc.alloc(bool, hits.len);
-    defer alloc.free(fallback_to_hit);
-    @memset(fallback_to_hit, false);
-
-    for (hits, 0..) |hit, i| {
-        if (internal_keys.isChunkArtifactRecordKey(hit.id) or internal_keys.isAssetArtifactKey(hit.id)) {
-            const parent = (try internal_keys.decodeDocumentComponentAlloc(alloc, hit.id)) orelse {
-                fallback_to_hit[i] = true;
-                parent_ids[i] = hit.id;
-                continue;
-            };
-            parent_ids[i] = parent;
-            continue;
-        }
-        // Chunk-backed member searches project artifact hit ids to public ids
-        // before this filter runs. Identity comes from the hit's own artifact
-        // reference, never from the shape of its id: a shared index also holds
-        // ordinary documents, whose keys may look like public artifact ids.
-        if (artifact_hits) if (hit.artifact_ref) |ref| {
-            parent_ids[i] = try alloc.dupe(u8, ref.document_id);
-            continue;
-        };
-        if (hit.stored_data != null) {
-            parent_ids[i] = parseChunkParentIdFromStoredAlloc(alloc, hit.stored_data.?) catch {
-                fallback_to_hit[i] = true;
-                parent_ids[i] = hit.id;
-                continue;
-            };
-            continue;
-        }
-        needs_stored[i] = true;
-        parent_ids[i] = hit.id;
-    }
-    defer {
-        for (hits, 0..) |_, i| {
-            if (!needs_stored[i] and !std.mem.eql(u8, parent_ids[i], hits[i].id)) alloc.free(parent_ids[i]);
+    // Prefer explicit identities. A public-looking id by itself may be an
+    // ordinary document in a shared index. Never hydrate a unit for its TTL.
+    for (hits, parent_ids, 0..) |hit, *parent, i| {
+        if (i % 256 == 0) try control.check();
+        if (hit.artifact_ref) |ref| {
+            parent.* = ref.document_id;
+        } else if (try artifact_ids.memberDocumentIdAlloc(parents, hit.id)) |id| {
+            parent.* = id;
+        } else if (hit.stored_data) |stored| {
+            parent.* = try storedSearchParentOrId(scratch, parents, stored, hit.id);
+        } else {
+            parent.* = hit.id;
+            try pending.append(scratch, i);
         }
     }
 
-    var pending_indices = std.ArrayListUnmanaged(usize).empty;
-    defer pending_indices.deinit(alloc);
-    for (needs_stored, 0..) |needed, i| if (needed) try pending_indices.append(alloc, i);
-    if (pending_indices.items.len > 0) {
-        const pending_keys = try alloc.alloc([]const u8, pending_indices.items.len);
-        defer alloc.free(pending_keys);
-        for (pending_indices.items, 0..) |hit_index, i| pending_keys[i] = hits[hit_index].id;
-
-        const loaded = try loadStoredSearchDocumentsMany(self, alloc, pending_keys, null);
-        defer freeOptionalOwnedBytes(alloc, loaded);
-        for (pending_indices.items, 0..) |hit_index, i| {
-            const stored = loaded[i] orelse {
-                fallback_to_hit[hit_index] = true;
-                continue;
-            };
-            parent_ids[hit_index] = parseChunkParentIdFromStoredAlloc(alloc, stored) catch {
-                fallback_to_hit[hit_index] = true;
-                continue;
-            };
+    // Legacy rows can carry their only parent reference inside the stored
+    // value. Bound the lifetime of those bodies independently of the result.
+    if (pending.items.len != 0) {
+        const keys = try scratch.alloc([]const u8, @min(256, pending.items.len));
+        defer scratch.free(keys);
+        var from: usize = 0;
+        while (from < pending.items.len) {
+            try control.check();
+            const indices = pending.items[from..][0..@min(keys.len, pending.items.len - from)];
+            for (indices, 0..) |slot, i| keys[i] = hits[slot].id;
+            const loaded = try loadStoredSearchDocumentsMany(self, scratch, keys[0..indices.len], null);
+            defer freeOptionalOwnedBytes(scratch, loaded);
+            for (indices, loaded) |slot, value| {
+                const stored = value orelse continue;
+                parent_ids[slot] = try storedSearchParentOrId(scratch, parents, stored, hits[slot].id);
+            }
+            from += indices.len;
         }
     }
 
-    const timestamps = try loadDocumentTimestampsMany(self, alloc, parent_ids);
-    defer alloc.free(timestamps);
+    try control.check();
+    // All resolved parents are raw ids, including binary ids that begin
+    // with the internal namespace byte.
+    const timestamps = try loadDocumentTimestampsManyWithIdentityShape(self, scratch, parent_ids, true);
+    defer scratch.free(timestamps);
     for (timestamps, 0..) |ts, i| {
         if (ts) |source| keep[i] = !ttl_mod.isExpired(source, duration_ns, expiry_now);
     }
@@ -73052,15 +73089,7 @@ fn filterStoredSearchCandidatesManyCallback(
     alloc: Allocator,
     hits: []const types.SearchHit,
 ) anyerror![]bool {
-    return filterStoredSearchCandidatesMany(ctx, alloc, hits, false, null);
-}
-
-fn filterStoredArtifactCandidatesManyCallback(
-    ctx: ?*anyopaque,
-    alloc: Allocator,
-    hits: []const types.SearchHit,
-) anyerror![]bool {
-    return filterStoredSearchCandidatesMany(ctx, alloc, hits, true, null);
+    return filterStoredSearchCandidatesMany(ctx, alloc, hits, null);
 }
 
 fn filterStoredSearchCandidatesManyControlled(
@@ -73069,21 +73098,20 @@ fn filterStoredSearchCandidatesManyControlled(
     hits: []const types.SearchHit,
     stop: *const std.atomic.Value(bool),
 ) anyerror![]bool {
-    return filterStoredSearchCandidatesMany(ctx, alloc, hits, false, stop);
+    return filterStoredSearchCandidatesMany(ctx, alloc, hits, stop);
 }
 
 fn filterStoredSearchCandidatesMany(
     ctx: ?*anyopaque,
     alloc: Allocator,
     hits: []const types.SearchHit,
-    artifact_hits: bool,
     stop: ?*const std.atomic.Value(bool),
 ) anyerror![]bool {
     const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
     const present = try filterPresentSearchHitsMany(self, alloc, hits, null, stop);
     errdefer alloc.free(present);
     if (ttlDurationNs(self) == 0) return present;
-    const visible = try filterVisibleSearchHitsMany(self, alloc, hits, artifact_hits);
+    const visible = try filterVisibleSearchHitsMany(self, alloc, hits, stop);
     defer alloc.free(visible);
     for (present, visible) |*keep, live| keep.* = keep.* and live;
     return present;
@@ -73119,7 +73147,7 @@ fn filterVectorSearchCandidatesManyCallback(
     };
     errdefer alloc.free(present);
     if (ttlDurationNs(presence.db) == 0) return present;
-    const visible = try filterVisibleSearchHitsMany(presence.db, alloc, hits, false);
+    const visible = try filterVisibleSearchHitsMany(presence.db, alloc, hits, null);
     defer alloc.free(visible);
     for (present, visible) |*keep, live| keep.* = keep.* and live;
     return present;
@@ -73131,7 +73159,7 @@ fn filterVisibleSearchHitsManyCallback(
     hits: []const types.SearchHit,
 ) anyerror![]bool {
     const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-    return try filterVisibleSearchHitsMany(self, alloc, hits, false);
+    return try filterVisibleSearchHitsMany(self, alloc, hits, null);
 }
 
 fn isVisibleNonChunkSearchHitCallback(
@@ -73522,13 +73550,16 @@ fn resolveChunkParentId(self: *DB, alloc: Allocator, hit: types.SearchHit) ![]u8
     });
 }
 
-fn parseChunkParentIdFromStoredAlloc(alloc: Allocator, stored: []const u8) ![]u8 {
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, stored, .{});
+fn storedSearchParentOrId(scratch: Allocator, parents: Allocator, stored: []const u8, id: []const u8) ![]const u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, scratch, stored, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return id,
+    };
     defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidChunkArtifact;
-    const parent = parsed.value.object.get("_parent_doc_key") orelse parsed.value.object.get("parent_doc_key") orelse return error.InvalidChunkArtifact;
-    if (parent != .string) return error.InvalidChunkArtifact;
-    return try alloc.dupe(u8, parent.string);
+    if (parsed.value != .object) return id;
+    const parent = parsed.value.object.get("_parent_doc_key") orelse parsed.value.object.get("parent_doc_key") orelse return id;
+    if (parent != .string) return id;
+    return parents.dupe(u8, parent.string);
 }
 
 fn resolveChunkParentIdCallback(
@@ -73605,7 +73636,11 @@ fn isNonvisibleStoredSearchKeyCallback(
             _ = (try @import("artifact_chunk_generation.zig").readMember(alloc, &txn, store_key)) orelse return true;
         }
     }
-    return try isExpiredDocumentKey(self, alloc, key);
+    const duration = ttlDurationNs(self);
+    if (duration == 0) return false;
+    const parent = try artifact_ids.memberDocumentIdAlloc(alloc, store_key);
+    defer if (parent) |id| alloc.free(id);
+    return isExpiredSource(self, alloc, parent orelse key, duration);
 }
 
 fn patternNodeFilterEvaluator(ctx: ?*anyopaque, node: graph_node_identity.Ref, filter: graph_pattern_mod.NodeFilter) anyerror!bool {
@@ -129792,6 +129827,61 @@ test "db enrichment artifact consumer resolution includes graph and default full
         found_graph = found_graph or std.mem.eql(u8, index_name, "knowledge_graph");
     }
     try std.testing.expect(found_text and found_graph);
+}
+
+test "db asset enrichment full_text_index uses the source TTL for extracted units" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("unit-ttl");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    const duration = 60 * std.time.ns_per_s;
+    try db.setSchema(.{ .version = 1, .default_type = "_default", .ttl_duration_ns = duration });
+    const binary = "\x01source\x00id";
+    const expired_at = currentTimeNs() - 2 * duration;
+    try db.batch(.{ .writes = &.{.{ .key = "expired", .value = "{}" }}, .timestamp_ns = expired_at });
+    // A restored binary parent can start with the internal namespace byte.
+    // Install its source timestamp directly, as on a range import.
+    try ttl_mod.writeTimestamp(db.core.store, binary, expired_at);
+    try std.testing.expect(try isExpiredDocumentKey(&db, a, "expired"));
+    try std.testing.expect(try isExpiredDocumentKey(&db, a, binary));
+    const first = try internal_keys.documentUnitArtifactKeyAlloc(a, "expired", "pages", "one");
+    defer a.free(first);
+    const second = try internal_keys.documentUnitArtifactKeyAlloc(a, binary, "pages", "two");
+    defer a.free(second);
+    const fresh = try internal_keys.documentUnitArtifactKeyAlloc(a, "current", "pages", "one");
+    defer a.free(fresh);
+    try db.core.store.putBatch(&.{
+        .{ .key = first, .value = "{}" },
+        .{ .key = second, .value = "{}" },
+        .{ .key = fresh, .value = "{}" },
+    }, &.{});
+    // Visibility and grouping must work even with no payload, a projection
+    // that dropped parent metadata, or a public id supplied alongside a ref.
+    const hits = [_]types.SearchHit{
+        .{ .id = first },
+        .{ .id = second, .stored_data = @constCast("{}") },
+        .{ .id = fresh },
+        .{ .id = @constCast("public-page"), .artifact_ref = .{
+            .kind = .asset,
+            .document_id = @constCast(binary),
+            .name = @constCast("pages"),
+            .unit_id = @constCast("two"),
+        } },
+    };
+    const Check = struct {
+        fn run(alloc: Allocator, owner: *DB, candidates: []const types.SearchHit) !void {
+            const keep = try filterVisibleSearchHitsMany(owner, alloc, candidates, null);
+            defer alloc.free(keep);
+            try std.testing.expectEqualSlices(bool, &.{ false, false, true, false }, keep);
+        }
+    };
+    try Check.run(a, &db, &hits);
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.run, .{ &db, &hits });
+    for (hits[0..3], 0..) |hit, i| {
+        try std.testing.expectEqual(i != 2, try isNonvisibleStoredSearchKeyCallback(&db, a, hit.id));
+        try std.testing.expectEqual(i == 2, try isVisibleSearchHit(&db, a, hit));
+    }
 }
 
 test "db asset enrichment full_text_index feeds default full text index after full_index sync" {
