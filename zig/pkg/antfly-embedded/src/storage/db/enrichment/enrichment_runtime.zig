@@ -41740,6 +41740,12 @@ fn processMaterializedChunkSparseRequest(
     try flushGeneratedReplayWindowIfNeeded(runtime, window, max_window_items);
 }
 
+const PlainDenseCollection = union(enum) {
+    complete,
+    retirement_queued,
+    item: PlainDenseBatchItem,
+};
+
 fn collectPlainDenseBatchItem(
     runtime: *EnrichmentRuntime,
     request: enrichment_types.GeneratedEnrichmentRequest,
@@ -41747,11 +41753,11 @@ fn collectPlainDenseBatchItem(
     window: *GeneratedReplayWindow,
     scope: *FailureScope,
     generation_cache: *?embedder_mod.DenseEmbedder.TextGeneration,
-) !?PlainDenseBatchItem {
+) !PlainDenseCollection {
     const embedding_artifact_name = requestEmbeddingName(request);
     const doc_store_key = try documentSourceStoreKeyAlloc(runtime, request.doc_key);
     defer runtime.alloc.free(doc_store_key);
-    const raw = (storeGetOptionalDocumentAllocWithRetry(runtime, doc_store_key) catch |err| return scope.publicationFailure(err)) orelse return null;
+    const raw = (storeGetOptionalDocumentAllocWithRetry(runtime, doc_store_key) catch |err| return scope.publicationFailure(err)) orelse return .complete;
     defer runtime.alloc.free(raw);
     errdefer if (runtime.retry_scheduler) |scheduler| scheduler.rememberSource(runtime, requestFailureFingerprint(request), sourceRecordDigest(raw));
     var input = captureProducerInput(runtime, request, doc_store_key, raw) catch |err| return FailureScope.assetPublicationFailure(scope, err);
@@ -41762,7 +41768,7 @@ fn collectPlainDenseBatchItem(
         defer read.abort();
         if (token.authoredAccepted(&read) catch |err| return scope.publicationFailure(err)) {
             token.deinit();
-            return null;
+            return .complete;
         }
     }
 
@@ -41774,28 +41780,28 @@ fn collectPlainDenseBatchItem(
         .parts => |parts| {
             try processDenseTemplateParts(runtime, request, dense_embedder, consumer_indexes, parts, try @import("../../../template_inspection.zig").canReplayLocally(runtime.alloc, request.source_template, raw), sourceRecordDigest(raw), if (input) |*token| token else null, window, scope);
             if (input) |*token| token.deinit();
-            return null;
+            return .complete;
         },
         .empty => {
             if (input) |*token| {
                 if (producerInputAccepted(runtime, token) catch |err| return scope.publicationFailure(err)) {
                     token.deinit();
-                    return null;
+                    return .complete;
                 }
             }
 
             if (input) |*token| {
                 const key = try embeddingArtifactKey(runtime, request.doc_key, embedding_artifact_name);
                 defer runtime.alloc.free(key);
-                enqueueProducerArtifact(runtime, token, key, null) catch |err| {
+                const admission = submitProducerArtifact(runtime, token, key, null) catch |err| {
                     if (err == error.ResourceTemporarilyUnavailable) return err;
                     return FailureScope.assetPublicationFailure(scope, err);
                 };
                 token.deinit();
-                return null;
+                return if (admission == .queued) .retirement_queued else .complete;
             }
             markDerivedCoverageSkipped(runtime, window, request, consumer_indexes) catch |err| return scope.publicationFailure(err);
-            return null;
+            return .complete;
         },
     };
     prepared = .empty; // Ownership transfers to the batch item below.
@@ -41812,7 +41818,7 @@ fn collectPlainDenseBatchItem(
         if (producerInputAccepted(runtime, token) catch |err| return scope.publicationFailure(err)) {
             token.deinit();
             runtime.alloc.free(@constCast(source_text));
-            return null;
+            return .complete;
         }
     }
 
@@ -41826,18 +41832,18 @@ fn collectPlainDenseBatchItem(
         }
         runtime.alloc.free(@constCast(source_text));
         runtime.alloc.free(artifact_key);
-        return null;
+        return .complete;
     }
     if (input) |*token| {
         if (carryProducerArtifact(runtime, token, request, artifact_key, source_hash) catch |err| return scope.publicationFailure(err)) {
             token.deinit();
             runtime.alloc.free(@constCast(source_text));
             runtime.alloc.free(artifact_key);
-            return null;
+            return .complete;
         }
     }
 
-    return .{
+    return .{ .item = .{
         .request = request,
         .source_text = source_text,
         .text_input = try @import("../../../template_inspection.zig").canReplayLocally(runtime.alloc, request.source_template, raw),
@@ -41846,7 +41852,7 @@ fn collectPlainDenseBatchItem(
         .artifact_key = artifact_key,
         .source_record_digest = sourceRecordDigest(raw),
         .producer_input = input,
-    };
+    } };
 }
 
 fn flushPlainDenseItems(
@@ -41927,7 +41933,10 @@ fn flushPlainDenseItems(
         };
         initialized += 1;
     }
-    const max_items = embeddingPublicationBatchItems();
+    // Ordered results are independent commands. Submit the already computed
+    // batch before yielding for receipts, even when local transactions are
+    // configured to commit one artifact at a time.
+    const max_items = if (writes[0].ordered_input != null) writes.len else embeddingPublicationBatchItems();
     var start: usize = 0;
     while (start < writes.len) {
         const end = @min(writes.len, start + max_items);
@@ -42180,6 +42189,15 @@ fn producerInputAccepted(runtime: *EnrichmentRuntime, token: *const producer_inp
 }
 
 fn enqueueProducerArtifact(runtime: *EnrichmentRuntime, token: *const producer_input.Token, key: []const u8, payload: ?[]const u8) anyerror!void {
+    if (try submitProducerArtifact(runtime, token, key, payload) == .queued)
+        return error.ArtifactPublicationPending;
+}
+
+const ProducerArtifactAdmission = enum { accepted, queued };
+
+/// Only a successful dispatch permits the caller to pipeline another input.
+/// A pending error can also mean queue pressure or loss of work authority.
+fn submitProducerArtifact(runtime: *EnrichmentRuntime, token: *const producer_input.Token, key: []const u8, payload: ?[]const u8) anyerror!ProducerArtifactAdmission {
     if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return error.OnlineMergeArtifactTailsUnsupported;
     {
         const fence = try requiredRuntimeStoreWriteFence(runtime, replayWriteGeneration(runtime));
@@ -42189,7 +42207,7 @@ fn enqueueProducerArtifact(runtime: *EnrichmentRuntime, token: *const producer_i
         // from the immutable command and from replicated apply validation.
         try validateRuntimeStoreWriteFenceTxn(runtime, &read, fence);
     }
-    if (try producerInputAccepted(runtime, token)) return;
+    if (try producerInputAccepted(runtime, token)) return .accepted;
     var dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
     dispatcher.work_token = token.work_token;
     const command = token.command(&.{.{ .family = .base_vector, .key = key, .value = payload, .source_index = 0 }});
@@ -42212,7 +42230,7 @@ fn enqueueProducerArtifact(runtime: *EnrichmentRuntime, token: *const producer_i
         break :blk try PublicationFlights.prepare(&read, owner, command, token.source, bytes.len, null);
     };
     try runtime.publication_flights.submit(runtime, dispatcher, flight, bytes, null);
-    return error.ArtifactPublicationPending;
+    return .queued;
 }
 
 const SourceAuthorityRepairs = struct {
@@ -42460,10 +42478,13 @@ fn processPlainDenseWindow(
     defer runtime.alloc.free(processed);
     @memset(processed, false);
     var deferred_retry_error: ?anyerror = null;
+    var pending_publication: ?usize = null;
+    var pending_count: usize = 0;
 
     var i: usize = 0;
     while (i < requests.len) : (i += 1) {
         if (runtimeShuttingDown(runtime)) return error.EnrichmentRetryAborted;
+        if (pending_count >= PublicationFlights.max_flights) break;
         if (processed[i]) continue;
         processed[i] = true;
 
@@ -42499,6 +42520,8 @@ fn processPlainDenseWindow(
             scope.enterRequest(request);
             const collected = collectPlainDenseBatchItem(runtime, request, consumer_indexes, window, scope, &generation_cache) catch |err| {
                 if (scope.publication_failed) return err;
+                if (err == error.ResourceTemporarilyUnavailable and pending_publication != null)
+                    return error.ArtifactPublicationPending;
                 if (try scope.shouldYield(runtime, err)) {
                     if (isEnrichmentControlError(err) or enrichmentErrorDisposition(err) != .retryable_request) return err;
                     if (deferred_retry_error == null) {
@@ -42510,7 +42533,14 @@ fn processPlainDenseWindow(
                 try recordIsolatedRequestErrorFor(runtime, window, request, err, scope.attemptNumber(runtime));
                 continue;
             };
-            if (collected) |item| {
+            if (collected == .retirement_queued) {
+                if (pending_publication == null) pending_publication = j;
+                pending_count += 1;
+                if (pending_count >= PublicationFlights.max_flights) break;
+                continue;
+            }
+            if (collected == .item) {
+                const item = collected.item;
                 const compatible = if (runtime.retry_scheduler) |scheduler| blk: {
                     const budget = scheduler.inputBudget(runtime, item.request, item.source_record_digest, null) catch |err| {
                         var orphan = [_]PlainDenseBatchItem{item};
@@ -42573,6 +42603,13 @@ fn processPlainDenseWindow(
             for (items.items) |item| try recordIsolatedRequestErrorFor(runtime, window, item.request, err, scope.attemptNumber(runtime));
             continue;
         };
+    }
+    if (pending_publication) |pending| {
+        // Submission is not coverage. Pin the replay cut until the durable
+        // receipt for every source has been observed, including after handoff.
+        scope.enterRequest(requests[pending]);
+        scope.deferRetry(error.ArtifactPublicationPending);
+        return error.ArtifactPublicationPending;
     }
     if (deferred_retry_error) |err| {
         // Do not discard independent progress just because this replay quantum
@@ -55673,7 +55710,7 @@ test "ordered artifact inventory authored document callbacks bypass providers an
             try processDenseEmbedding(runtime, request, &cache, &sources, &window, null);
             var scope = FailureScope{};
             var generation: ?embedder_mod.DenseEmbedder.TextGeneration = null;
-            try std.testing.expect(try collectPlainDenseBatchItem(runtime, request, &.{"vector"}, &window, &scope, &generation) == null);
+            try std.testing.expect(try collectPlainDenseBatchItem(runtime, request, &.{"vector"}, &window, &scope, &generation) == .complete);
         } else try processSparseEmbedding(runtime, request, &cache, &window);
         try std.testing.expectEqual(@as(usize, 0), harness.calls);
     }
@@ -55700,9 +55737,11 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         follower: bool = false,
         handoff_on_embed: bool = false,
         stale_submissions: usize = 0,
+        queue_full: bool = false,
         pressure_on_dispatch: ?struct { runtime: *EnrichmentRuntime, manager: *resource_manager_mod.ResourceManager } = null,
         fn enqueue(ptr: *anyopaque, _: publication.Namespace, bytes: []const u8) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.queue_full) return error.ResourceLimitExceeded;
             const copy = try std.testing.allocator.dupe(u8, bytes);
             if (self.encoded) |old| std.testing.allocator.free(old);
             self.encoded = copy;
@@ -56014,6 +56053,41 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         try expect.expectError(error.ArtifactPublicationPending, storeGuardedEmbeddings(runtime, &writes, &accepted));
         try expect.expectEqual(calls_before + 1, harness.publications);
         try expect.expect(runtime.config.resource_manager == &manager);
+    }
+    if (dense and fenced) {
+        // A page of unrelated documents must not require one complete
+        // replay turn per skip before reaching the next real embedding.
+        const keys = [_][]const u8{ "empty-a", "empty-b", "empty-c", "present-a", "present-b" };
+        index += 1;
+        try server_test_adapter.applyOrdered(&db, .{ .writes = &.{
+            .{ .key = keys[0], .value = "{}" },
+            .{ .key = keys[1], .value = "{}" },
+            .{ .key = keys[2], .value = "{}" },
+            .{ .key = keys[3], .value = "{\"body\":\"actual content\"}" },
+            .{ .key = keys[4], .value = "{\"body\":\"another document\"}" },
+        }, .timestamp_ns = 104 }, .{ .term = 1, .index = index });
+        var requests: [keys.len]enrichment_types.GeneratedEnrichmentRequest = @splat(request);
+        for (&requests, keys) |*req, key| req.doc_key = key;
+        const calls_before = harness.publications;
+        const embeddings_before = harness.provider_calls;
+        var scope: FailureScope = .{};
+        try expect.expectError(error.ArtifactPublicationPending, processPlainDenseWindow(runtime, requests[0..2], &window, &scope));
+        try expect.expectEqual(calls_before + 2, harness.publications);
+        try expect.expectEqual(embeddings_before, harness.provider_calls);
+        try expect.expectEqual(requestFailureFingerprint(requests[0]), scope.retry_fingerprint);
+        // A refused retirement must stop the window before another provider
+        // invocation. It has no in-flight receipt and needs a fresh attempt.
+        harness.queue_full = true;
+        scope = .{};
+        try expect.expectError(error.ArtifactPublicationPending, processPlainDenseWindow(runtime, requests[2..], &window, &scope));
+        try expect.expectEqual(calls_before + 2, harness.publications);
+        try expect.expectEqual(embeddings_before, harness.provider_calls);
+        harness.queue_full = false;
+        scope = .{};
+        try expect.expectError(error.ArtifactPublicationPending, processPlainDenseWindow(runtime, requests[2..], &window, &scope));
+        try expect.expectEqual(calls_before + keys.len, harness.publications);
+        try expect.expectEqual(embeddings_before + 2, harness.provider_calls);
+        try expect.expectEqual(@as(usize, 0), window.coverage_transitions.items.len);
     }
 }
 
