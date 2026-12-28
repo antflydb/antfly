@@ -2506,6 +2506,8 @@ fn decodeBlockCached(
     } else if (profile.assigned) |schedule|
         try preparedEmbedding(schedule, weights.positions, n)
     else pos: {
+        // A decode step's position row without an index upload.
+        if (n == 1) if (try cb.embeddingRow(weights.positions, start, d_model)) |row| break :pos row;
         var inline_ids: [32]i64 = undefined;
         const ids = if (n <= inline_ids.len) inline_ids[0..n] else try allocator.alloc(i64, n);
         defer if (n > inline_ids.len) allocator.free(ids);

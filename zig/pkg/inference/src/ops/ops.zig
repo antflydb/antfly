@@ -5027,6 +5027,10 @@ pub const ComputeBackend = struct {
         /// plan sees it as the step's scalar); returns Q. Null declines
         /// before writing, and the caller projects and writes them apart.
         qkvIntoCache: ?*const fn (ctx: *anyopaque, request: *const QkvIntoCacheRequest, position: usize) anyerror!?CT = null,
+        /// Row `row` of a `[rows, dim]` device table (a decode step's
+        /// position embedding), without uploading the index: a view where
+        /// the backend can. The caller frees it. Null declines.
+        embeddingRow: ?*const fn (ctx: *anyopaque, weight: CT, row: usize, dim: usize) anyerror!?CT = null,
 
         /// Sample a token id from the last row of a [rows, dim] tensor.
         /// Backends may return null to fall back to host materialization.
@@ -8140,6 +8144,11 @@ pub const ComputeBackend = struct {
     pub fn clusterScreenedArgmaxTensor(self: *const ComputeBackend, request: *const ClusterScreenedArgmaxRequest) !?CT {
         const op = self.vtable.clusterScreenedArgmaxTensor orelse return null;
         return op(self.ptr, request);
+    }
+
+    pub fn embeddingRow(self: *const ComputeBackend, weight: CT, row: usize, dim: usize) !?CT {
+        const op = self.vtable.embeddingRow orelse return null;
+        return op(self.ptr, weight, row, dim);
     }
 
     pub fn qkvIntoCache(self: *const ComputeBackend, request: *const QkvIntoCacheRequest, position: usize) !?CT {

@@ -226,6 +226,8 @@ pub fn stepOperands(comptime op: Op) []const []const u8 {
         .cacheAppendAttention => &.{"#6"},
         // The decode row a fused Q/K/V projection writes its K and V to.
         .qkvIntoCache => &.{"#2"},
+        // The table row a decode step reads.
+        .embeddingRow => &.{"#2"},
         // length
         .cacheAttention => &.{"#4"},
         // A view or copy of a cache's live rows: first row, row count.

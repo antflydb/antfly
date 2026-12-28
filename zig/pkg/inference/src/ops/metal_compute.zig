@@ -42474,6 +42474,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return try self.takeTensor(q);
     }
 
+    /// `ComputeBackend.embeddingRow`: a view of an F32 device table's row.
+    fn embeddingRowOp(ctx: *anyopaque, weight: CT, row: usize, dim: usize) anyerror!?CT {
+        const buf = toBuf(weight);
+        if (bufHasAnyQuantizedStorage(buf) or buf.integer_storage or buf.half_storage or hasHostView(buf) or buf.lazy_multiply != null) return null;
+        const tensor = if (buf.metal_tensor) |*present| present else return null;
+        if (!tensor.isDevice() or tensor.dtype != .f32 or tensor.ndim() != 2 or @as(usize, @intCast(tensor.dim(1))) != dim) return null;
+        if (row >= @as(usize, @intCast(tensor.dim(0)))) return error.InvalidTensorShape;
+        return try sliceRows2DOp(ctx, weight, row, 1, dim);
+    }
+
     /// `ComputeBackend.qkvIntoCache`: the three projections through the
     /// slots the eager decoder takes (the model's published float16 group
     /// where there is one), K and V stored straight into their cache rows.
@@ -43455,6 +43465,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.encodeLogitsChoice = whisperLogitsStatsEncodeOp;
         vt.rowSelectionStats = rowSelectionStatsOp;
         vt.qkvIntoCache = qkvIntoCacheOp;
+        vt.embeddingRow = embeddingRowOp;
         vt.regions.token_selection.readLogitsStats = whisperLogitsStatsReadOp;
         vt.regions.token_selection.writeGrammar = whisperGrammarWriteOp;
         vt.embeddingLookupDeviceToken = embeddingLookupDeviceTokenOp;
