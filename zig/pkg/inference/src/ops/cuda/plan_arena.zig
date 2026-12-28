@@ -40,6 +40,9 @@ pub const State = struct {
     lock: std.atomic.Mutex = .unlocked,
     planner: ?layout.Planner = null,
     buffer: buffer_mod.DeviceBuffer = .{},
+    /// Recorded behind the stream's work to ask whether the device is idle
+    /// (`streamIdle`).
+    idle_probe: @import("driver.zig").CUevent = null,
     /// Replayed forwards that parted from their recording, and the first
     /// such divergence of the last one (`divergence`).
     diverged: u64 = 0,
@@ -92,9 +95,23 @@ const Owner = struct {
         // go to the deferred frees past their budget too, and the next
         // synchronization frees them.
         if (old.ptr != 0) cuda_compute.deferFreeWithoutWait(self, &old);
+        // With nothing queued (a request's first forward, an encoder), the
+        // frees cost no wait: make them now, so the device does not hold
+        // the retired cache beside the arena until the next synchronization.
+        if (streamIdle(self)) cuda_compute.synchronizeAndDrainDeferredDeviceFrees(self) catch {};
         return grown.ptr;
     }
 };
+
+/// Whether the stream has finished everything queued on it, asked without
+/// waiting. False when it cannot tell.
+fn streamIdle(self: *CudaCompute) bool {
+    const state = &self.plan_arena;
+    if (self.ctx.streamCaptureActive() catch true) return false;
+    if (state.idle_probe == null) state.idle_probe = self.ctx.createStreamEvent() catch return false;
+    self.ctx.recordEvent(state.idle_probe) catch return false;
+    return self.ctx.driver.fns.cuEventQuery(state.idle_probe) == @import("driver.zig").CUDA_SUCCESS;
+}
 
 /// False while the forward is being recorded: its allocations still go to
 /// the allocation cache, which a capture cannot grow.
@@ -317,5 +334,6 @@ pub fn deinit(self: *CudaCompute) void {
     // Tensors that outlive the backend keep pointing at the buffer; they
     // release it as borrowed storage.
     if (!busy and state.buffer.ptr != 0) cuda_compute.retireDeviceBuffer(self, &state.buffer);
+    if (state.idle_probe != null) self.ctx.destroyEventChecked(&state.idle_probe) catch {};
     state.buffer = .{};
 }

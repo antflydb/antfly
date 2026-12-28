@@ -17697,6 +17697,30 @@ test "a CUDA plan frame whose capture misses a cuBLASLt plan fails, and captures
     try std.testing.expectEqual(@as(u64, 1), compute.plan_frame.stats.library_plan_misses);
 }
 
+test "a CUDA plan arena that grows on an idle stream frees the cache it retires at once" {
+    if (!cudaDeferredFreeEnabled()) return error.SkipZigTest;
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const ctx: *anyopaque = &compute;
+    try trimTemporaryCache(&compute, 0);
+    try std.testing.expect(!plan_arena.beginForward(ctx, 0x6a));
+    var recorded = try allocDeviceBuffer(&compute, 4 << 20);
+    releaseDeviceBuffer(&compute, &recorded);
+    plan_arena.endForward(ctx, true);
+    // The recording's allocation waits idle in the cache.
+    if (compute.temp_buffers.bytes < 4 << 20) return error.SkipZigTest;
+    try compute.ctx.synchronize();
+    // The replay grows the arena by as much: the cache goes, and with the
+    // stream idle its frees are made now rather than at the next sync.
+    try std.testing.expect(plan_arena.beginForward(ctx, 0x6a));
+    try std.testing.expectEqual(@as(usize, 0), compute.temp_buffers.bytes);
+    try std.testing.expectEqual(@as(usize, 0), compute.deferred_device_free_bytes);
+    var placed = try allocDeviceBuffer(&compute, 4 << 20);
+    try std.testing.expect(compute.plan_arena.planner.?.owns(placed.ptr));
+    releaseDeviceBuffer(&compute, &placed);
+    plan_arena.endForward(ctx, true);
+}
+
 test "CUDA idle temporaries retire past the deferred-free budget without a forced drain" {
     if (!cudaDeferredFreeEnabled()) return error.SkipZigTest;
     var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
