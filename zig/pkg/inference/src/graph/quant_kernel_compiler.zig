@@ -12680,8 +12680,11 @@ test "metal runtime source narrowly gates the small-row split GQA route" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_lightonocr3_gqa_split_stage)"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_REDUCE(antfly_lightonocr3_gqa_split_reduce)"));
     // Ordinary, dedicated and batched OCR entries all retain the same math body.
-    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, host_source, "antfly_paged_gqa_split_stage_body(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, hd, split_count);"));
-    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, host_source, "antfly_paged_gqa_split_reduce_body(partial_o, output, p, schedule, lane, sgitg, qi, h, hd, split_count);"));
+    // The fourth stage and reduce sites are the windowed row forms
+    // (`antfly_paged_gqa_rows_split_stage` and `_split_reduce`): a speculative
+    // verify's one-query rows run the same bodies, one row per threadgroup x.
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, host_source, "antfly_paged_gqa_split_stage_body(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, hd, split_count);"));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, host_source, "antfly_paged_gqa_split_reduce_body(partial_o, output, p, schedule, lane, sgitg, qi, h, hd, split_count);"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "constant antfly_metal_decode_gqa_split_params &schedule [[buffer(7)]]"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "constant antfly_metal_decode_gqa_split_params &schedule [[buffer(3)]]"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "_Static_assert(sizeof(antfly_metal_decode_gqa_split_params) == 16"));
@@ -12693,7 +12696,9 @@ test "metal runtime source narrowly gates the small-row split GQA route" {
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, host_source, "use_decode_gqa_split ? split_launch.scratch_bytes"));
     // Both encoders retain scratch; coalesced attention also bounds and
     // advances its pooled scratch slice.
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, host_source, "split_launch.scratch_bytes"));
+    // The fifth is the split-rows collector's packet check: a verify wider
+    // than one packet's split scratch continues in the next packet.
+    try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, host_source, "split_launch.scratch_bytes"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "launch->scratch_bytes"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "if (needs_explicit_split_barrier) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "runtime->decode_gqa_split_calls += 1"));
