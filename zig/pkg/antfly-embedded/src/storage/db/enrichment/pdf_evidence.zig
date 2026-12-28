@@ -170,6 +170,50 @@ pub fn legacyLiteral(a: Allocator, text: []u8) ![]u8 {
     return out.items;
 }
 
+/// A plain review reader can return a filename grid with generated
+/// attachment targets. Remove only entire placeholder cells or standalone
+/// placeholder lines within table cells. Keep all cell boundaries and
+/// intervening text. This projection is never a publication candidate.
+pub fn suggestionGrid(a: Allocator, raw: []const u8) !?[]u8 {
+    if (raw.len > 8192 or std.mem.indexOf(u8, raw, "![") == null or
+        !extraction.hasNumberedPhotoLabels(raw) or hasFigure(raw)) return null;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    var copied: usize = 0;
+    var rest = raw;
+    var cells: usize = 0;
+    while (std.mem.indexOf(u8, rest, "<td>")) |i| {
+        rest = rest[i + 4 ..];
+        const end = std.mem.indexOf(u8, rest, "</td>") orelse return null;
+        if (std.mem.indexOf(u8, rest[0..end], "<td>") != null) return null;
+        var lines = std.mem.splitScalar(u8, rest[0..end], '\n');
+        while (lines.next()) |line| {
+            if (!attachmentLine(line)) continue;
+            const offset = @intFromPtr(line.ptr) - @intFromPtr(raw.ptr);
+            try out.appendSlice(a, raw[copied..offset]);
+            copied = offset + line.len;
+            cells += 1;
+        }
+        rest = rest[end + 5 ..];
+    }
+    if (cells == 0) return null;
+    try out.appendSlice(a, raw[copied..]);
+    if (hasImageMarkup(out.items) or !extraction.hasNumberedPhotoLabels(out.items)) return null;
+    return try out.toOwnedSlice(a);
+}
+
+test "content aware OCR projects attachments only in private filename suggestions" {
+    const a = std.testing.allocator;
+    const img = "![image](image_3.png)";
+    const labels = "<td>01.JPG</td><td>02.JPG</td><td>03.JPG</td><td>04.JPG</td>";
+    const grid = "<table><tr><td>" ++ img ++ "</td><td>\n  " ++ img ++ "\n<br />\n05.JPG\n</td></tr><tr>" ++ labels ++ "</tr></table>";
+    const clean = (try suggestionGrid(a, grid)).?;
+    defer a.free(clean);
+    try std.testing.expectEqualStrings("<table><tr><td></td><td>\n\n<br />\n05.JPG\n</td></tr><tr>" ++ labels ++ "</tr></table>", clean);
+    for ([_][]const u8{ grid ++ img, grid ++ "<td>" ++ img ++ " text</td>", grid ++ "<td>![image](x.png)</td>", "<td>" ++ img ++ "</td>", grid ++ "<figure>photo</figure>" }) |invalid|
+        try std.testing.expect(try suggestionGrid(a, invalid) == null);
+}
+
 /// A legacy contact sheet may alternate rows of generated placeholders and
 /// printed filenames. Preserve the complete grid only for a strict, ordered
 /// subset of those labels. Never splice a new label or title into old text.

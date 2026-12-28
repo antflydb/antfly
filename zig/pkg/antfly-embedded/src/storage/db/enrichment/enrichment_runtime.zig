@@ -28009,12 +28009,17 @@ fn shortHiddenLabels(unit: document_extraction_mod.Unit, fragment: []const u8) b
     if (fragment.len > 48 or std.mem.indexOfAny(u8, fragment, "\t|<>[]") != null or
         std.ascii.findIgnoreCase(fragment, "redact") != null or
         !scan_proof.eligible(unit.native_text_diagnostics orelse return false)) return false;
+    // A hidden layer can put bullet noise on a separate line beside
+    // a short label. Disregard marks only when planning private review.
+    var label_lines: usize = 0;
     var lines = std.mem.tokenizeAny(u8, fragment, "\r\n");
     var count: usize = 0;
     var digits: usize = 0;
     while (lines.next()) |line| {
         count += 1;
         if (count > 2) return false;
+        if (markOnlyLine(line)) continue;
+        label_lines += 1;
         var letters: usize = 0;
         for (line) |c| {
             if (std.ascii.isAlphabetic(c)) letters += 1;
@@ -28022,7 +28027,17 @@ fn shortHiddenLabels(unit: document_extraction_mod.Unit, fragment: []const u8) b
         }
         if (letters < 2 or digits > 1) return false;
     }
-    return count == 2;
+    return count == 2 and label_lines > 0;
+}
+
+fn markOnlyLine(line: []const u8) bool {
+    const view = std.unicode.Utf8View.init(line) catch return false;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| switch (cp) {
+        '•', ' ', '.', ',', '-', '_', '~' => {},
+        else => return false,
+    };
+    return true;
 }
 
 fn recoveryRoute(config: document_extraction_mod.Config, unit: document_extraction_mod.Unit) ?@FieldType(document_extraction_mod.Recovery, "route") {
@@ -28135,13 +28150,27 @@ fn cropStampRejection(stamp: []const u8, line: []const u8) ?RegionRecoveryOutcom
 fn retainDetectedReview(alloc: Allocator, work: Allocator, unit: *document_extraction_mod.Unit, box: [4]f64, line: []const u8, model: []const u8) !RegionRecoveryOutcome {
     return retainDetectedDetail(alloc, work, unit, box, line, model, null);
 }
-fn retainDetectedDetail(alloc: Allocator, work: Allocator, unit: *document_extraction_mod.Unit, box: [4]f64, line: []const u8, model: []const u8, detail_info: ?grounded_page.Detail) !RegionRecoveryOutcome {
-    if (line.len > 8192) return .output_limit;
+fn retainDetectedDetail(alloc: Allocator, work: Allocator, unit: *document_extraction_mod.Unit, box: [4]f64, raw_line: []const u8, model: []const u8, detail_info: ?grounded_page.Detail) !RegionRecoveryOutcome {
+    if (raw_line.len > 8192) return .output_limit;
+    const grid = try pdf_evidence.suggestionGrid(work, raw_line);
+    defer if (grid) |owned| work.free(owned);
+    const line = grid orelse raw_line;
     if (!document_extraction_mod.hasMeaningfulOcrContent(line)) return .empty_band_result;
-    if (pdf_evidence.hasFigure(line)) return .generated_description;
+    if (pdf_evidence.hasImageMarkup(line)) return .generated_description;
     if (pdf_evidence.nativeStamp(unit.text)) |stamp| {
         if (cropStampRejection(stamp, line)) |rejection| return rejection;
-    } else if (document_extraction_mod.identifiersConflict(unit.text, line)) return .reference_mismatch;
+    } else {
+        if (document_extraction_mod.identifiersConflict(unit.text, line)) return .reference_mismatch;
+        // Some readers join the final identifier to a row of labels.
+        // Never use an inline code to corroborate a page, but reject a
+        // competing code in a proposed crop even without a standalone footer.
+        const text = std.mem.trimEnd(u8, unit.text, &std.ascii.whitespace);
+        if (std.mem.lastIndexOfAny(u8, text, &std.ascii.whitespace)) |pos| {
+            const tail = text[pos + 1 ..];
+            if (document_extraction_mod.footerIdentifier(tail) and
+                document_extraction_mod.footerEvidence(tail, line) == .conflict) return .reference_mismatch;
+        }
+    }
     try grounded_page.addDetail(alloc, work, unit, box, line, model, detail_info);
     return .review_only;
 }
@@ -28171,10 +28200,14 @@ fn stampSuggestionRejection(stamp: []const u8, line: []const u8) ?RegionRecovery
 // Failed grounding has no primary frame to append to. Bind the alternate
 // to the original page and its own reader without manufacturing a primary
 // result, a figure description, or a successful extraction.
-fn retainFailedStampSuggestion(a: Allocator, unit: *document_extraction_mod.Unit, line: []const u8, model: []const u8, width: u32, height: u32) !RegionRecoveryOutcome {
+fn retainFailedStampSuggestion(a: Allocator, unit: *document_extraction_mod.Unit, raw_line: []const u8, model: []const u8, width: u32, height: u32) !RegionRecoveryOutcome {
     if (unit.grounded_page_json != null or model.len == 0 or width == 0 or height == 0 or
         unit.ocr_rendered_width != width or unit.ocr_rendered_height != height) return .unsupported_geometry;
-    if (line.len > 8192) return .output_limit;
+    if (raw_line.len > 8192) return .output_limit;
+    const grid = try pdf_evidence.suggestionGrid(a, raw_line);
+    defer if (grid) |owned| a.free(owned);
+    const line = grid orelse raw_line;
+    if (pdf_evidence.hasImageMarkup(line)) return .generated_description;
     const stamp = pdf_evidence.nativeStamp(unit.text) orelse return .missing_reference;
     if (stampSuggestionRejection(stamp, line)) |reason| return reason;
     if (document_extraction_mod.hasNumberedPhotoLabels(unit.text) and
@@ -28189,11 +28222,14 @@ fn retainFailedStampSuggestion(a: Allocator, unit: *document_extraction_mod.Unit
     return .review_only;
 }
 
-fn retainPlainDetail(alloc: Allocator, work: Allocator, unit: *document_extraction_mod.Unit, line: []const u8, model: []const u8, detail_info: ?grounded_page.Detail, evidence_box: ?[4]f64) !RegionRecoveryOutcome {
-    if (line.len > 8192) return .output_limit;
+fn retainPlainDetail(alloc: Allocator, work: Allocator, unit: *document_extraction_mod.Unit, raw_line: []const u8, model: []const u8, detail_info: ?grounded_page.Detail, evidence_box: ?[4]f64) !RegionRecoveryOutcome {
+    if (raw_line.len > 8192) return .output_limit;
+    const grid = try pdf_evidence.suggestionGrid(work, raw_line);
+    defer if (grid) |owned| work.free(owned);
+    const line = grid orelse raw_line;
+    if (pdf_evidence.hasImageMarkup(line)) return .generated_description;
     const before = std.mem.trim(u8, unit.text, &std.ascii.whitespace);
     if (!document_extraction_mod.hasMeaningfulOcrContent(line)) return .empty_band_result;
-    if (pdf_evidence.hasFigure(line)) return .generated_description;
     if (document_extraction_mod.hasSheetGap(unit.*)) {
         const stamp = pdf_evidence.nativeStamp(unit.text) orelse return .missing_reference;
         if (stampSuggestionRejection(stamp, line)) |reason| return reason;
@@ -28208,22 +28244,49 @@ fn retainPlainDetail(alloc: Allocator, work: Allocator, unit: *document_extracti
     return .review_only;
 }
 
-fn detailRecipeAlloc(a: Allocator, config: document_extraction_mod.Config, route: @FieldType(document_extraction_mod.Recovery, "route")) !?[]u8 {
+// A single visual box can contain several rows of filenames. Request
+// a table transcription there. Other crops need grounding to distinguish
+// printed labels from the reader's description of the image.
+fn plainSheetDetail(config: document_extraction_mod.Config, route: @FieldType(document_extraction_mod.Recovery, "route"), text: []const u8) bool {
+    return route == .detected and config.content_aware and config.pinned_ocr_reader and config.ocr_mode == .auto and
+        config.detector_json.len == 0 and config.ocr_recovery_model.len != 0 and
+        std.mem.eql(u8, document_extraction_mod.effectiveOcrPrompt(config), "grounding") and
+        document_extraction_mod.suggestsPhotoSheet(text);
+}
+
+fn detailRecipeAlloc(a: Allocator, config: document_extraction_mod.Config, route: @FieldType(document_extraction_mod.Recovery, "route"), plain: bool) !?[]u8 {
     if (!config.content_aware or (route != .detected and route != .photo)) return null;
-    return document_extraction_mod.recoveryInvocationConfigAlloc(a, config, true);
+    return document_extraction_mod.alternateReaderAlloc(a, config, true, plain and route == .detected);
 }
 
 test "content aware OCR limits the final photo and detector route only" {
     const a = std.testing.allocator;
     var config = document_extraction_mod.Config{ .content_aware = true, .ocr_config_json = "{\"model\":\"primary\",\"max_tokens\":8192}", .ocr_recovery_model = "alternate" };
-    inline for (.{ .quality_retry, .contact_sheet, .regions }) |route| try std.testing.expect(try detailRecipeAlloc(a, config, route) == null);
+    inline for (.{ .quality_retry, .contact_sheet, .regions }) |route| try std.testing.expect(try detailRecipeAlloc(a, config, route, false) == null);
     inline for (.{ .detected, .photo }) |route| {
-        const limited = (try detailRecipeAlloc(a, config, route)).?;
+        const limited = (try detailRecipeAlloc(a, config, route, false)).?;
         defer a.free(limited);
         try std.testing.expectEqualStrings("{\"model\":\"alternate\",\"max_tokens\":1024}", limited);
     }
+    config.pinned_ocr_reader = true;
+    config.ocr_prompt = "grounding";
+    config.ocr_config_json = "{\"model\":\"primary\",\"prompt\":\"grounding\"}";
+    const sheet = "Image07.jpg Image08.jpg Image09.jpg";
+    try std.testing.expect(!plainSheetDetail(config, .detected, "AB00000012"));
+    try std.testing.expect(!plainSheetDetail(config, .detected, "Image07.jpg ![image](image_1.png)"));
+    try std.testing.expect(!plainSheetDetail(config, .photo, sheet));
+    const plain = plainSheetDetail(config, .detected, sheet);
+    try std.testing.expect(plain);
+    const visual = (try detailRecipeAlloc(a, config, .detected, plain)).?;
+    defer a.free(visual);
+    try std.testing.expectEqualStrings("{\"model\":\"alternate\",\"max_tokens\":1024}", visual);
+    config.detector_json = "{}";
+    try std.testing.expect(!plainSheetDetail(config, .detected, sheet));
+    const detected = (try detailRecipeAlloc(a, config, .detected, false)).?;
+    defer a.free(detected);
+    try std.testing.expect(std.mem.indexOf(u8, detected, "\"prompt\":\"grounding\"") != null);
     config.content_aware = false;
-    try std.testing.expect(try detailRecipeAlloc(a, config, .photo) == null);
+    try std.testing.expect(try detailRecipeAlloc(a, config, .photo, false) == null);
 }
 
 /// The original render wave has released its leases before recovery starts.
@@ -28335,7 +28398,8 @@ fn readRecoveryView(
     const plain = route.* == .quality_retry and plainReview(config, unit.*);
     if (plain and !try validPlainSource(work, config, unit.*)) return .unsupported_geometry;
     const failed_plain = route.* == .quality_retry and failedStampReview(config, unit.*);
-    const alternate = try document_extraction_mod.alternateReaderAlloc(work, config, false, plain or failed_plain);
+    const plain_prompt = plain or failed_plain or plainSheetDetail(config, route.*, unit.text);
+    const alternate = try document_extraction_mod.alternateReaderAlloc(work, config, false, plain_prompt);
     defer if (alternate) |owned| work.free(owned);
     const recipe = alternate orelse document_extraction_mod.effectiveOcrConfigJson(config);
     var cancellation: AssetInvocationCancellation = undefined;
@@ -28352,7 +28416,7 @@ fn readRecoveryView(
     policy.min_pdf_output_dimension = 1;
     var recovery_config = config;
     recovery_config.ocr_config_json = recipe;
-    if (plain or failed_plain) {
+    if (plain_prompt) {
         recovery_config.ocr_prompt_policy = .plain;
         recovery_config.ocr_prompt = "";
     }
@@ -28499,7 +28563,7 @@ fn readRecoveryView(
     const detail_recipe = if (localized != null)
         try document_extraction_mod.alternateReaderAlloc(work, config, true, true)
     else
-        try detailRecipeAlloc(work, config, route.*);
+        try detailRecipeAlloc(work, config, route.*, plain_prompt);
     defer if (detail_recipe) |owned| work.free(owned);
     if (detail_recipe) |limited| req.config_json = limited;
     req.source_parts_json = window.planned_parts_json[0];
@@ -69828,6 +69892,12 @@ test "PDF evidence truncated grounding with a native stamp and short fragment re
     labels.extraction_warning = @constCast("DocumentUnresolved");
     try std.testing.expect(!failedStampReview(conf, labels));
     labels.extraction_warning = unit.extraction_warning;
+    var malformed = labels;
+    malformed.extraction_warning = @constCast("InvalidVisualDescription");
+    malformed.text = @constCast("ABC\n• ••\nAB00000012");
+    try std.testing.expect(recoveryRoute(conf, malformed) == .quality_retry);
+    try std.testing.expect(!shortHiddenLabels(labels, "• ••\n•"));
+    try std.testing.expect(!shortHiddenLabels(labels, "ABC\n•19"));
     for ([_][]const u8{ "item 1\nrow 2", "[redacted]\nName", "item | value\nname", "a\nb", "item\nname\nnotes", "23\nlabel" }) |bad| {
         try std.testing.expect(!shortHiddenLabels(labels, bad));
     }
@@ -70401,6 +70471,25 @@ test "content aware OCR crop review distinguishes omitted stamps from conflictin
     try std.testing.expect(try retainDetectedReview(a, a, &unit, box, "OPEN", "alternate") == .review_only);
     try std.testing.expect(std.mem.indexOf(u8, unit.grounded_page_json.?, "OPEN") != null);
     try std.testing.expectEqualStrings("ABCD00000012", unit.text);
+}
+
+test "content aware OCR cropped filename tables retain cells only in private evidence" {
+    const a = std.testing.allocator;
+    var unit = document_extraction_mod.Unit{ .unit_id = &.{}, .unit_type = @constCast("page"), .text = @constCast("01.JPG 02.JPG ABCD00000012"), .method = @constCast("ocr_text") };
+    const box = [4]f64{ 10, 5, 70, 25 };
+    try grounded_page.save(a, &unit, .{ .width = 80, .height = 100, .reader = "primary", .missing = &.{box} });
+    defer a.free(unit.grounded_page_json.?);
+    const table = "<table><tr><th>01.JPG</th><th>02.JPG</th><th>03.JPG</th><th>04.JPG</th></tr><tr><td>![image](image_3.png)</td></tr></table>";
+    try std.testing.expectEqual(RegionRecoveryOutcome.reference_mismatch, try retainDetectedReview(a, a, &unit, box, table ++ " ABCD00000013", "alternate"));
+    try std.testing.expectEqual(RegionRecoveryOutcome.generated_description, try retainDetectedReview(a, a, &unit, box, table ++ " ![image](x.png)", "alternate"));
+    unit.text = @constCast("01.JPG 02.JPG\nABCD00000012");
+    try std.testing.expectEqual(RegionRecoveryOutcome.reference_mismatch, try retainDetectedReview(a, a, &unit, box, table ++ " ABCD00000013", "alternate"));
+    try std.testing.expectEqual(RegionRecoveryOutcome.review_only, try retainDetectedReview(a, a, &unit, box, table, "alternate"));
+    var decoded = try std.json.parseFromSlice(grounded_page.Page, a, unit.grounded_page_json.?, .{});
+    defer decoded.deinit();
+    try std.testing.expectEqual(@as(usize, 1), decoded.value.candidates.len);
+    try std.testing.expectEqualStrings("<table><tr><th>01.JPG</th><th>02.JPG</th><th>03.JPG</th><th>04.JPG</th></tr><tr><td></td></tr></table>", decoded.value.candidates[0].text);
+    try std.testing.expectEqualStrings("01.JPG 02.JPG\nABCD00000012", unit.text);
 }
 
 test "content aware OCR grounded footer admits a plain page for review only" {

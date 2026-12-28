@@ -421,8 +421,21 @@ current read. Do not reinterpret old receipts or expand the retry queue
 during index attachment. An eligible alternate may supply a private
 whole-page suggestion under the existing recovery budget. Require its
 stamp to match. Keep the original literal partial until verification.
-An equipment code or route detail in a description may also point to
-a region to inspect. Never copy the description into literal text.
+An equipment code, a numbered filename or route details in a description
+may also point to a region to inspect. One visual box can contain an
+entire sheet. In automatic mode with a pinned grounded reader and no
+detector, request plain transcription of a crop only when the primary
+text already contains at least two numbered photo labels. Preserve
+grounding for other crops, where it separates descriptions from visible
+text. Keep the existing detail limit. Never copy a description into literal text.
+
+On alternate page and crop reads, keep numbered filename tables available
+for private comparison when the model inserts synthetic attachment lines
+in cells. Remove only isolated placeholders inside cells and keep all
+other bytes, including line breaks and cell boundaries. Reject remaining
+image markup. This review projection neither authorizes publication nor
+clears a failure. A short hidden label with a line of stray marks can
+qualify a malformed grounding for the same stamp-checked alternate.
 
 A proxy deadline (including HTTP 524) is a request timeout. It consumes
 the bounded request retry budget. Only a structured origin response can
