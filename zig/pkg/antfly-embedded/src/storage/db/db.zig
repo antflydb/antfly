@@ -109900,9 +109900,10 @@ test "db asset enrichment full_text_index feeds default full text index after fu
     try std.testing.expect(std.mem.indexOf(u8, asset_value, "crimson sunset harbor") != null);
     try std.testing.expect(db.core.index_manager.textIndex("full_text_index_v0").?.snapshot().liveDocCount() > 0);
 
+    // Only the generated asset exposes caption at the top level.
     var results = try db.search(alloc, .{
         .index_name = "full_text_index_v0",
-        .full_text = .{ .match = .{ .field = "_all", .text = "harbor" } },
+        .full_text = .{ .match = .{ .field = "caption", .text = "harbor" } },
         .limit = 10,
     });
     defer results.deinit();
@@ -109922,7 +109923,7 @@ test "db asset enrichment full_text_index feeds default full text index after fu
 
     var after_delete = try db.search(alloc, .{
         .index_name = "full_text_index_v0",
-        .full_text = .{ .match = .{ .field = "_all", .text = "harbor" } },
+        .full_text = .{ .match = .{ .field = "caption", .text = "harbor" } },
         .limit = 10,
     });
     defer after_delete.deinit();

@@ -461,6 +461,62 @@ pub const PreparedRetirement = struct {
     }
 };
 
+test "ordered artifact inventory backfill selects only published asset text in the default index" {
+    const a = std.testing.allocator;
+    const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/asset-backfill", .{tmp.sub_path});
+    defer a.free(path);
+    var db = try db_mod.DB.open(a, path, .{ .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.setSchemaJson(a, "{}");
+    try db.addEnrichment(.{ .name = "caption", .kind = .asset, .field = "payload", .content_type = "application/json", .full_text_index = true });
+    try db.addEnrichment(.{ .name = "transcript", .kind = .asset, .field = "text", .content_type = "text/plain", .full_text_index = true });
+    try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .producer_json = "{\"type\":\"document_extraction\"}", .full_text_index = true });
+    try db.addEnrichment(.{ .name = "sibling", .kind = .asset, .field = "other", .content_type = "application/json" });
+    try db.addIndex(.{ .name = "implicit", .kind = .full_text, .config_json = "{\"field\":\"text\"}" });
+    try db.addIndex(.{ .name = "explicit", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"sibling\"}]}" });
+    const store = db.core.store;
+    const doc = "doc\x00x";
+    const caption = try keys.artifactNamedPrefixAlloc(a, doc, "asset", "caption");
+    defer a.free(caption);
+    const transcript = try keys.artifactNamedPrefixAlloc(a, doc, "asset", "transcript");
+    defer a.free(transcript);
+    const root = try keys.artifactNamedPrefixAlloc(a, doc, "asset", "units");
+    defer a.free(root);
+    const page = try keys.documentUnitArtifactKeyAlloc(a, doc, "units", "a");
+    defer a.free(page);
+    const sibling = try keys.artifactNamedPrefixAlloc(a, doc, "asset", "sibling");
+    defer a.free(sibling);
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(caption, "{\"text\":\"selected caption\"}");
+        try txn.put(transcript, "selected transcript");
+        try txn.put(root, "{\"text\":\"excluded manifest\"}");
+        try txn.put(page, "{\"text\":\"selected page\"}");
+        try txn.put(sibling, "{\"text\":\"excluded sibling\"}");
+        try txn.commit();
+    }
+    const implicit = &[_]@import("derived/derived_types.zig").DerivedTargetRef{.{ .kind = .full_text, .index_name = "implicit" }};
+    _ = try db.derivedAsyncAppendDerivedBatchRecord(.{ .documents = &.{
+        .{ .key = caption, .targets = implicit },
+        .{ .key = transcript, .targets = implicit },
+        .{ .key = page, .targets = implicit },
+        .{ .key = sibling, .targets = &.{.{ .kind = .full_text, .index_name = "explicit" }} },
+    } });
+    try db.catchUpPendingDerivedReplay();
+    for ([_]bool{ false, true }) |rebuild| {
+        if (rebuild) try std.testing.expectEqual(3, try db.core.index_manager.resetFullTextIndexForArtifactRebuild(store, "implicit"));
+        for ([_][]const u8{ "selected", "excluded" }, [_]u32{ 3, 0 }) |term, count| {
+            var hits = try db.search(a, .{ .return_mode = .member, .index_name = "implicit", .full_text = .{ .match = .{ .field = "text", .text = term } }, .limit = 8 });
+            defer hits.deinit();
+            try std.testing.expectEqual(count, hits.total_hits);
+        }
+    }
+}
+
 test "ordered artifact inventory full text backfill selects only published chunks across scopes" {
     const a = std.testing.allocator;
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
@@ -520,6 +576,28 @@ test "ordered artifact inventory full text backfill selects only published chunk
             }
         }
         try txn.commit();
+    }
+    // Journal projection coalesces all full-text consumers. Replaying
+    // the explicit producer must not put its selected members into the
+    // sibling default index, even though another producer opted in.
+    {
+        const left = try keys.chunkArtifactKeyAlloc(a, doc, "default_chunks", 0);
+        defer a.free(left);
+        const right = try keys.chunkArtifactKeyAlloc(a, doc, "chunks", 2);
+        defer a.free(right);
+        _ = try db.derivedAsyncAppendDerivedBatchRecord(.{ .documents = &.{
+            .{ .key = left, .targets = &.{.{ .kind = .full_text, .index_name = "implicit" }} },
+            .{ .key = right, .targets = &.{.{ .kind = .full_text, .index_name = "parts" }} },
+        } });
+        try db.catchUpPendingDerivedReplay();
+        for ([_][]const u8{ "parts", "implicit" }, [_][]const u8{ "last", "first" }) |name, term| {
+            var hits = try db.search(a, .{ .return_mode = .member, .index_name = name, .full_text = .{ .match = .{ .field = "text", .text = "selected" } }, .limit = 8 });
+            defer hits.deinit();
+            try std.testing.expectEqual(1, hits.total_hits);
+            var expected = try db.search(a, .{ .return_mode = .member, .index_name = name, .full_text = .{ .match = .{ .field = "text", .text = term } }, .limit = 8 });
+            defer expected.deinit();
+            try std.testing.expectEqual(1, expected.total_hits);
+        }
     }
     try std.testing.expectEqual(5, try db.core.index_manager.resetFullTextIndexForArtifactRebuild(store, "parts"));
     var result = try db.search(a, .{ .return_mode = .member, .index_name = "parts", .full_text = .{ .match = .{ .field = "text", .text = "selected" } }, .limit = 8 });

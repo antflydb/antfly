@@ -391,9 +391,9 @@ pub fn prepareTextEffects(arena: *std.heap.ArenaAllocator, command: publication.
     const Consumer = struct { name: []const u8, generation: u64, members: []const Member };
     var consumers: std.ArrayList(Consumer) = .empty;
     var targets: std.ArrayList(derived.DerivedTargetRef) = .empty;
-    const include_default = try defaultTextConsumer(owned, config);
+    const include_default = try config.routesDefaultText(owned);
     const defaults = try owned.alloc(bool, configs.len);
-    for (configs, defaults) |candidate, *default| default.* = try defaultTextConsumer(owned, candidate);
+    for (configs, defaults) |candidate, *default| default.* = try candidate.routesDefaultText(owned);
     for (indexes) |index| {
         if (index.kind != .full_text) continue;
         const text = try manager.TextArtifactConsumer.init(owned, index.config_json);
@@ -445,10 +445,6 @@ pub fn prepareTextEffects(arena: *std.heap.ArenaAllocator, command: publication.
         }
     }
     return .{ .arena = arena.*, .batch = .{ .documents = documents.items, .changed_artifact_keys = changed }, .coverage = coverage.items, .target_hints = &.{ .enrichment, .full_text, .graph, .resolution } };
-}
-
-fn defaultTextConsumer(alloc: std.mem.Allocator, config: @import("catalog/enrichment_catalog.zig").EnrichmentConfig) !bool {
-    return config.full_text_index or (config.kind == .chunk and try @import("../../chunking/types.zig").parseHasFullTextIndexFromSlice(alloc, config.chunker_json));
 }
 
 test "model aware media vector label publication requires the complete guarded embedding set" {

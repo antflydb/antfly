@@ -7250,11 +7250,11 @@ pub const IndexManager = struct {
                 // A malformed legacy chunker should fail only when asked
                 // to project chunks, without preventing unrelated writes.
                 var projection_error: ?anyerror = null;
-                const include_default = cfg.full_text_index or (chunking_types.parseHasFullTextIndexFromSlice(alloc, cfg.chunker_json) catch |err| blk: {
+                const include_default = cfg.routesDefaultText(alloc) catch |err| blk: {
                     if (err == error.OutOfMemory) return err;
                     projection_error = err;
                     break :blk false;
-                });
+                };
                 unit_chunks[next] = .{
                     .name = node.name,
                     .source_artifact_name = node.upstream,
@@ -17129,7 +17129,7 @@ pub const IndexManager = struct {
                 asset_emitted[entry_index] = true;
                 emit_progress = true;
                 if (self.getEnrichment(.chunk, entry.source_artifact_name)) |chunk| {
-                    try appendGeneratedChunkRequest(alloc, &requests, entry.name, doc_key, chunk, false, true, true);
+                    try appendGeneratedChunkRequest(alloc, &requests, entry.name, doc_key, chunk, true, true);
                 }
 
                 try appendOwnedGeneratedRequest(alloc, &requests, .{
@@ -17157,14 +17157,14 @@ pub const IndexManager = struct {
             if (entry.chunk_name) |chunk_name| {
                 if (self.getEnrichment(.chunk, chunk_name)) |chunk_cfg| {
                     if (chunk_cfg.source_artifact_name.len == 0 or self.assetGroupRoot(chunk_cfg.source_artifact_name).len > 0 or self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name)) {
-                        try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, true, false, true);
+                        try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, false, true);
                     }
                 }
             }
             for (entry.source_artifact_names) |artifact_name| {
                 const chunk_cfg = self.getEnrichment(.chunk, artifact_name) orelse continue;
                 if (chunk_cfg.source_artifact_name.len > 0 and self.assetGroupRoot(chunk_cfg.source_artifact_name).len == 0 and !self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name)) continue;
-                try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, true, false, true);
+                try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, false, true);
             }
         }
 
@@ -17172,7 +17172,7 @@ pub const IndexManager = struct {
             for (entry.artifact_sources) |source| {
                 const chunk_cfg = self.getEnrichment(.chunk, source.artifact_name) orelse continue;
                 if (chunk_cfg.source_artifact_name.len > 0 and self.assetGroupRoot(chunk_cfg.source_artifact_name).len == 0 and !self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name)) continue;
-                try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, false, true, true);
+                try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, true, true);
             }
         }
 
@@ -17238,7 +17238,7 @@ pub const IndexManager = struct {
                     if (embedding_cfg.source_artifact_name.len > 0) {
                         const chunk_cfg = self.getEnrichment(.chunk, embedding_cfg.source_artifact_name) orelse return error.InvalidIndexConfig;
                         if (chunk_cfg.source_artifact_name.len == 0 or self.assetGroupRoot(chunk_cfg.source_artifact_name).len > 0 or self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name))
-                            try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, false, true, false);
+                            try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, true, false);
                         if (!hasGeneratedDenseEmbeddingRequest(requests.items, doc_key, embedding_cfg.source_field, embedding_cfg.source_template, chunk_cfg.name, embedding_name)) {
                             try appendOwnedGeneratedRequest(alloc, &requests, .{
                                 .kind = .dense_embedding,
@@ -17344,7 +17344,7 @@ pub const IndexManager = struct {
                     if (embedding_cfg.source_artifact_name.len > 0) {
                         const chunk_cfg = self.getEnrichment(.chunk, embedding_cfg.source_artifact_name) orelse return error.InvalidIndexConfig;
                         if (chunk_cfg.source_artifact_name.len == 0 or self.assetGroupRoot(chunk_cfg.source_artifact_name).len > 0 or self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name))
-                            try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, false, true, false);
+                            try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, true, false);
                         if (!hasGeneratedSparseEmbeddingRequest(requests.items, doc_key, embedding_cfg.source_field, embedding_cfg.source_template, chunk_cfg.name, embedding_name)) {
                             try appendOwnedGeneratedRequest(alloc, &requests, .{
                                 .kind = .sparse_embedding,
@@ -17400,13 +17400,16 @@ pub const IndexManager = struct {
                     request.full_text_index,
                 ),
                 .chunk_text => blk: {
-                    const include_default = request.full_text_index or
-                        try chunking_types.parseHasFullTextIndexFromSlice(alloc, request.chunker_json);
-                    break :blk try self.textIndexesForChunk(
+                    const include_default = try enrichment_catalog.chunkRoutesDefaultText(alloc, request.full_text_index, request.chunker_json);
+                    const targets = try self.textIndexesForChunk(
                         alloc,
                         if (request.artifact_name.len > 0) request.artifact_name else request.index_name,
                         include_default,
                     );
+                    // Preserve text for every named consumer. Doing this
+                    // before routing would also enroll the default index.
+                    if (targets.len != 0) request.full_text_index = true;
+                    break :blk targets;
                 },
                 .dense_embedding => try self.denseIndexesForEmbedding(
                     alloc,
@@ -18463,8 +18466,14 @@ pub const IndexManager = struct {
         manager.alloc = failing.allocator();
         manager.byte_range = .{ .start = doc, .end = "" };
         try std.testing.expect(manager.encodedKeyInRange(chunk));
+        try std.testing.expect(manager.keyInRange(chunk));
         manager.byte_range = .{ .start = "", .end = doc };
         try std.testing.expect(!manager.encodedKeyInRange(chunk));
+        try std.testing.expect(!manager.keyInRange(chunk));
+        try std.testing.expect(!failing.has_induced_failure);
+        const truncated = chunk[0..102];
+        try std.testing.expect(manager.encodedKeyInRange(truncated));
+        try std.testing.expect(!manager.keyInRange(truncated));
     }
 
     pub fn handoffDenseFrom(self: *IndexManager, src: *IndexManager, dest_store: *docstore_mod.DocStore, split_key: []const u8, collect_skip_doc_keys: bool) ![]DenseSplitHandoff {
@@ -19331,11 +19340,7 @@ pub const IndexManager = struct {
         if (textEntryHasExplicitArtifactSources(resolved)) return true;
 
         for (self.enrichments.items) |cfg| {
-            if (cfg.kind == .asset and cfg.full_text_index) return true;
-            if (cfg.kind != .chunk) continue;
-            if (cfg.full_text_index) return true;
-            if (cfg.chunker_json.len == 0) continue;
-            if (try chunking_types.parseHasFullTextIndexFromSlice(alloc, cfg.chunker_json)) return true;
+            if (cfg.kind != .embedding and try cfg.routesDefaultText(alloc)) return true;
         }
         return false;
     }
@@ -19345,9 +19350,13 @@ pub const IndexManager = struct {
     }
 
     fn assetSourceSupportsUnitGrouping(self: *const IndexManager, artifact_name: []const u8) bool {
+        return self.assetStoresUnits(artifact_name) catch false;
+    }
+
+    fn assetStoresUnits(self: *const IndexManager, artifact_name: []const u8) !bool {
         const asset_cfg = self.getEnrichment(.asset, artifact_name) orelse return false;
-        if (asset_cfg.group_source_json.len > 0) return false;
-        var producer = asset_producer_mod.parseProducerConfig(self.alloc, asset_cfg.producer_json) catch return false;
+        if (asset_cfg.group_source_json.len > 0 or asset_cfg.producer_json.len == 0) return false;
+        var producer = try asset_producer_mod.parseProducerConfig(self.alloc, asset_cfg.producer_json);
         defer producer.deinit(self.alloc);
         return producer.type == .document_extraction;
     }
@@ -21729,9 +21738,10 @@ pub const IndexManager = struct {
         defer filtered.deinit(arena);
         var original_ends = std.ArrayListUnmanaged(usize).empty;
         defer original_ends.deinit(arena);
+        var filter: TextSourceFilter = .{};
         for (writes, 0..) |write, write_idx| {
             if (!self.keyInRange(write.key)) continue;
-            if (!try textIndexShouldConsumeDoc(self, entry, write.key)) continue;
+            if (!try filter.consumes(self, entry, write.key)) continue;
             try filtered.append(arena, write);
             try original_ends.append(arena, write_idx + 1);
         }
@@ -21826,9 +21836,10 @@ pub const IndexManager = struct {
         defer filtered.deinit(arena);
         var original_ends = std.ArrayListUnmanaged(usize).empty;
         defer original_ends.deinit(arena);
+        var filter: TextSourceFilter = .{};
         for (docs, 0..) |doc, doc_idx| {
             if (!self.keyInRange(doc.key)) continue;
-            if (!try textIndexShouldConsumeDoc(self, entry, doc.key)) continue;
+            if (!try filter.consumes(self, entry, doc.key)) continue;
             try filtered.append(arena, doc);
             try original_ends.append(arena, doc_idx + 1);
         }
@@ -21942,9 +21953,10 @@ pub const IndexManager = struct {
 
         var filtered = std.ArrayListUnmanaged(mapper.MapperDoc).empty;
         defer filtered.deinit(alloc);
+        var filter: TextSourceFilter = .{};
         for (docs) |doc| {
             if (!self.keyInRange(doc.key)) continue;
-            if (!try textIndexShouldConsumeDoc(self, entry, doc.key)) continue;
+            if (!try filter.consumes(self, entry, doc.key)) continue;
             try filtered.append(alloc, doc);
         }
         if (filtered.items.len == 0) return .{ .alloc = alloc, .segment_alloc = segment_alloc };
@@ -23095,7 +23107,7 @@ pub const IndexManager = struct {
         manager: *IndexManager,
         text_entry: *TextIndex,
         members: Members = undefined,
-        implicit_chunk: ?struct { name: []const u8, enabled: bool } = null,
+        filter: TextSourceFilter = .{},
         mapped_docs: *std.ArrayListUnmanaged(mapper.MapperDoc),
         keys: *TextBackfillKeys,
         saw_visible_doc: *bool,
@@ -23121,24 +23133,6 @@ pub const IndexManager = struct {
             try state.keys.assignOrdinals(txn, state.mapped_docs.items);
         }
 
-        fn matches(key: []const u8, row: ?Members.Row, source: []const u8) bool {
-            return if (row) |generated| generated.matches(source) else internal_keys.matchesChunkArtifactName(key, source);
-        }
-
-        // Match publication's per-producer opt-in. A sibling with a default
-        // consumer must not enroll every chunker in this index. Cache the
-        // resolved policy across adjacent members, including legacy rows.
-        fn acceptsChunk(state: *TextBackfillPage, key: []const u8, row: ?Members.Row) !bool {
-            if (state.implicit_chunk) |prior| if (matches(key, row, prior.name)) return prior.enabled;
-            for (state.manager.enrichments.items) |cfg| {
-                if (cfg.kind != .chunk or !matches(key, row, cfg.name)) continue;
-                const enabled = cfg.full_text_index or (cfg.chunker_json.len != 0 and try chunking_types.parseHasFullTextIndexFromSlice(state.manager.alloc, cfg.chunker_json));
-                state.implicit_chunk = .{ .name = cfg.name, .enabled = enabled };
-                return enabled;
-            }
-            return false;
-        }
-
         fn project(state: *TextBackfillPage, physical: []const u8, raw: []const u8) !?Members.Input {
             if (isMetadataKey(physical) or !state.manager.encodedKeyInRange(physical)) return null;
             const entry = state.text_entry;
@@ -23146,13 +23140,11 @@ pub const IndexManager = struct {
                 const consume = if (entry.chunk_name) |source| row.matches(source) else if (entry.source_artifact_names.len != 0) blk: {
                     for (entry.source_artifact_names) |name| if (row.matches(name)) break :blk true;
                     break :blk false;
-                } else try state.acceptsChunk(physical, row);
+                } else try state.filter.acceptsImplicit(state.manager, .chunk, physical, row);
                 if (!consume) return null;
                 return state.members.project(row, raw);
             }
-            if (!textEntryHasExplicitArtifactSources(entry) and internal_keys.isChunkArtifactRecordKey(physical)) {
-                if (!try state.acceptsChunk(physical, null)) return null;
-            } else if (!try textIndexShouldConsumeDoc(state.manager, entry, physical)) return null;
+            if (!try state.filter.consumes(state.manager, entry, physical)) return null;
             if (!try state.members.legacyVisible(physical, raw)) return null;
             return .{ .key = physical, .value = raw };
         }
@@ -23179,7 +23171,13 @@ pub const IndexManager = struct {
                 try state.manager.alloc.dupe(u8, key);
             var doc_id_owned = true;
             errdefer if (doc_id_owned) state.manager.alloc.free(doc_id);
-            var doc = try state.manager.materializeStoredDocumentWithSchemaViewsAlloc(state.manager.alloc, key, value, state.schema_views);
+            // Replay wraps scalar asset bytes in their configured source
+            // field. Transfer the same owned buffer to the rebuild page.
+            const projected = try @import("../document_collectors.zig").projectTextAssetAlloc(state.manager.alloc, state.manager, key, value, .catalog_locked);
+            var doc: MaterializedStoredDocument = if (projected) |owned|
+                .{ .value = owned, .retained_bytes = owned.len }
+            else
+                try state.manager.materializeStoredDocumentWithSchemaViewsAlloc(state.manager.alloc, key, value, state.schema_views);
             var doc_owned = true;
             errdefer if (doc_owned) doc.deinit(state.manager.alloc);
 
@@ -29532,9 +29530,10 @@ pub const IndexManager = struct {
         var filtered = std.ArrayListUnmanaged(types.BatchWrite).empty;
         defer filtered.deinit(self.alloc);
 
+        var filter: TextSourceFilter = .{};
         for (writes) |write| {
             if (!self.keyInRange(write.key)) continue;
-            if (!try textIndexShouldConsumeDoc(self, entry, write.key)) continue;
+            if (!try filter.consumes(self, entry, write.key)) continue;
             try filtered.append(self.alloc, write);
         }
 
@@ -29626,9 +29625,10 @@ pub const IndexManager = struct {
     ) !TextBatchMutationStats {
         var filtered = std.ArrayListUnmanaged(mapper.TextProjectionSourceDoc).empty;
         defer filtered.deinit(arena);
+        var filter: TextSourceFilter = .{};
         for (source_docs) |doc| {
             if (!self.keyInRange(doc.key)) continue;
-            if (!try textIndexShouldConsumeDoc(self, entry, doc.key)) continue;
+            if (!try filter.consumes(self, entry, doc.key)) continue;
             if (skip) |handoff| {
                 if (handoff.shouldSkip(doc.key)) continue;
             }
@@ -37011,11 +37011,20 @@ pub const IndexManager = struct {
             null;
     }
 
-    /// Compare an encoded document component without allocating. Unknown or
-    /// malformed internal keys are retained so a parse failure cannot delete data.
+    /// Range pruning retains malformed keys so a parse failure cannot
+    /// delete data. Publication rejects them without allocating or silently
+    /// dropping a valid member when memory is tight.
     fn encodedKeyInRange(self: *const IndexManager, key: []const u8) bool {
+        return self.keyInRangeOr(key, true);
+    }
+
+    fn keyInRange(self: *const IndexManager, key: []const u8) bool {
+        return self.keyInRangeOr(key, false);
+    }
+
+    fn keyInRangeOr(self: *const IndexManager, key: []const u8, comptime malformed: bool) bool {
         if (!internal_keys.isInternalUserKey(key)) return self.byte_range.contains(key);
-        const end = internal_keys.findComponentTerminator(key, 1) orelse return true;
+        const end = internal_keys.findComponentTerminator(key, 1) orelse return malformed;
         const body = key[1..end];
         const Compare = struct {
             fn order(encoded: []const u8, bound: []const u8) ?std.math.Order {
@@ -37033,18 +37042,9 @@ pub const IndexManager = struct {
                 return if (i == encoded.len) .lt else .gt;
             }
         };
-        if (self.byte_range.start.len != 0 and (Compare.order(body, self.byte_range.start) orelse return true) == .lt) return false;
-        if (self.byte_range.end.len != 0 and (Compare.order(body, self.byte_range.end) orelse return true) != .lt) return false;
+        if (self.byte_range.start.len != 0 and (Compare.order(body, self.byte_range.start) orelse return malformed) == .lt) return false;
+        if (self.byte_range.end.len != 0 and (Compare.order(body, self.byte_range.end) orelse return malformed) != .lt) return false;
         return true;
-    }
-
-    fn keyInRange(self: *const IndexManager, key: []const u8) bool {
-        if (internal_keys.isInternalUserKey(key)) {
-            const raw = (internal_keys.decodeDocumentComponentAlloc(self.alloc, key) catch return false) orelse return false;
-            defer self.alloc.free(raw);
-            return self.byte_range.contains(raw);
-        }
-        return self.byte_range.contains(key);
     }
 
     fn findTextIndexEntry(self: *IndexManager, name: []const u8) ?*TextIndex {
@@ -37252,14 +37252,14 @@ fn isMetadataKey(key: []const u8) bool {
         internal_keys.isTtlKey(key);
 }
 
-fn textArtifactSourceMatches(self: *const IndexManager, key: []const u8, artifact_name: []const u8) bool {
+fn textArtifactSourceMatches(self: *const IndexManager, key: []const u8, artifact_name: []const u8) !bool {
     if (internal_keys.matchesChunkArtifactName(key, artifact_name)) return true;
     if (!internal_keys.matchesAssetArtifactName(key, artifact_name)) return false;
     if (internal_keys.isDocumentUnitArtifactRecordKey(key)) return true;
     // A document-extraction asset prefix contains both a control manifest and
     // its durable unit records. The manifest is not a searchable source member
     // and has no unit identity, so keep it out of the full-text stream.
-    return !self.assetSourceSupportsUnitGrouping(artifact_name);
+    return !try self.assetStoresUnits(artifact_name);
 }
 
 /// A privacy document is a one-to-one primary projection, not a public
@@ -37319,32 +37319,71 @@ fn selectedTextFieldForArtifactKey(
     return default_field;
 }
 
+/// The cache borrows the producer name from the catalog and lives only
+/// for the current batch or scan page under the same catalog guard.
+const TextSourceFilter = struct {
+    const Row = @import("text_backfill_members.zig").Row;
+    const Kind = enrichment_catalog.EnrichmentType;
+    implicit: ?struct { name: []const u8, kind: Kind, enabled: bool, stores_units: ?bool = null } = null,
+
+    fn matches(kind: Kind, key: []const u8, row: ?Row, name: []const u8) bool {
+        if (row) |generated| return generated.matches(name);
+        return if (kind == .chunk) internal_keys.matchesChunkArtifactName(key, name) else internal_keys.matchesAssetArtifactName(key, name);
+    }
+
+    // Cache both opt-in and opt-out across adjacent members of one
+    // producer, including legacy members. A name alone is not a family.
+    fn acceptsImplicit(state: *TextSourceFilter, manager: *const IndexManager, kind: Kind, key: []const u8, row: ?Row) !bool {
+        if (state.implicit) |prior| {
+            if (prior.kind == kind and matches(kind, key, row, prior.name)) return prior.enabled;
+        }
+        for (manager.enrichments.items) |*cfg| {
+            if (cfg.kind != kind or !matches(kind, key, row, cfg.name)) continue;
+            const enabled = try cfg.routesDefaultText(manager.alloc);
+            state.implicit = .{ .name = cfg.name, .kind = kind, .enabled = enabled };
+            return enabled;
+        }
+        return false;
+    }
+
+    fn consumes(state: *TextSourceFilter, self: *const IndexManager, entry: *const IndexManager.TextIndex, key: []const u8) !bool {
+        if (entry.chunk_name) |artifact_name| {
+            return textArtifactSourceMatches(self, key, artifact_name);
+        }
+        for (entry.source_artifact_names) |artifact_name| {
+            if (try textArtifactSourceMatches(self, key, artifact_name)) return true;
+        }
+        if (entry.source_artifact_names.len > 0) return false;
+        if (visibleBaseDocumentRowKey(self, key)) return true;
+        if (!internal_keys.isInternalUserKey(key) and docstore_mod.KeyEncoder.parseEdgeKey(key) == null) return true;
+        if (internal_keys.isChunkArtifactRecordKey(key)) return state.acceptsImplicit(self, .chunk, key, null);
+        if (internal_keys.isDocumentUnitArtifactRecordKey(key)) return state.acceptsImplicit(self, .asset, key, null);
+        if (!internal_keys.isAssetArtifactKey(key) or !try state.acceptsImplicit(self, .asset, key, null)) return false;
+        // Extraction manifests are control records even when their units
+        // are searchable. A projection error must never admit the manifest.
+        const source = &state.implicit.?;
+        if (source.stores_units == null) source.stores_units = try self.assetStoresUnits(source.name);
+        return !source.stores_units.?;
+    }
+};
+
 fn textIndexShouldConsumeDoc(self: *const IndexManager, entry: *const IndexManager.TextIndex, key: []const u8) !bool {
-    if (entry.chunk_name) |artifact_name| {
-        return textArtifactSourceMatches(self, key, artifact_name);
-    }
-    for (entry.source_artifact_names) |artifact_name| {
-        if (textArtifactSourceMatches(self, key, artifact_name)) return true;
-    }
-    if (entry.source_artifact_names.len > 0) return false;
-    if (visibleBaseDocumentRowKey(self, key)) return true;
-    if (!internal_keys.isInternalUserKey(key) and docstore_mod.KeyEncoder.parseEdgeKey(key) == null) return true;
-    if (!internal_keys.isChunkArtifactRecordKey(key)) return false;
-    return try self.textIndexIsChunkBacked(self.alloc, entry.config.name);
+    var filter: TextSourceFilter = .{};
+    return filter.consumes(self, entry, key);
 }
 
 fn textIndexShouldRetireDeletedDoc(self: *const IndexManager, entry: *const IndexManager.TextIndex, key: []const u8) !bool {
     if (entry.isPrivacyProjection() and (internal_keys.isStoredDocumentRowKey(key) or
         (!internal_keys.isInternalUserKey(key) and docstore_mod.KeyEncoder.parseEdgeKey(key) == null))) return true;
     if (try textIndexShouldConsumeDoc(self, entry, key)) return true;
-    // A chunk artifact whose enrichment was deleted no longer routes into the
+    // An artifact whose enrichment was deleted no longer routes into the
     // default index, but members it published earlier may still be posted
     // there. Deleting its rows must also retire those postings; retiring an
     // absent member is a no-op.
     if (entry.chunk_name != null or entry.source_artifact_names.len > 0) return false;
-    if (!internal_keys.isChunkArtifactRecordKey(key)) return false;
-    const chunk_name = (try internal_keys.artifactNameView(key)) orelse return true;
-    return self.getEnrichment(.chunk, chunk_name) == null;
+    const kind: enrichment_catalog.EnrichmentType = if (internal_keys.isChunkArtifactRecordKey(key)) .chunk else if (internal_keys.isAssetArtifactKey(key) or internal_keys.isDocumentUnitArtifactRecordKey(key)) .asset else return false;
+    const name = (try internal_keys.artifactNameView(key)) orelse return true;
+    return self.getEnrichment(kind, name) == null;
 }
 
 fn visibleBaseDocumentRowKey(self: *const IndexManager, key: []const u8) bool {
@@ -39526,7 +39565,6 @@ fn appendGeneratedChunkRequest(
     index_name: []const u8,
     doc_key: []const u8,
     chunk_cfg: *const enrichment_catalog.EnrichmentConfig,
-    full_text_index: bool,
     persist_artifact: bool,
     independently_required: bool,
 ) !void {
@@ -39538,9 +39576,8 @@ fn appendGeneratedChunkRequest(
         if (!std.mem.eql(u8, request.artifact_name, chunk_cfg.name)) continue;
 
         // One producer request can feed every consumer of the same artifact.
-        // Merge the strongest delivery requirements so catalog iteration order
-        // cannot change persistence or default full-text behavior.
-        request.full_text_index = request.full_text_index or full_text_index or chunk_cfg.full_text_index;
+        // Only the producer selects implicit text indexes. Named consumers
+        // contribute their storage requirements after routing is resolved.
         request.persist_artifact = request.persist_artifact or persist_artifact;
         request.independently_required = request.independently_required or independently_required;
         return;
@@ -39557,7 +39594,7 @@ fn appendGeneratedChunkRequest(
         .chunk_size = chunk_cfg.chunk_size,
         .chunk_overlap = chunk_cfg.chunk_overlap,
         .chunker_json = chunk_cfg.chunker_json,
-        .full_text_index = full_text_index or chunk_cfg.full_text_index,
+        .full_text_index = chunk_cfg.full_text_index,
         .persist_artifact = persist_artifact,
         .independently_required = independently_required,
         .execution_json = chunk_cfg.execution_json,
@@ -44891,6 +44928,10 @@ test "multi-source consumers participate in generation routing and preserve sour
     }
     try std.testing.expect(text_request != null);
     try std.testing.expect(text_request.?.full_text_index);
+    // A named consumer requires text generation without opting into
+    // the default index owned by another chunker.
+    try std.testing.expectEqual(1, text_request.?.consumer_indexes.len);
+    try std.testing.expectEqualStrings("selected_text", text_request.?.consumer_indexes[0]);
     try std.testing.expect(!text_request.?.persist_artifact);
     try std.testing.expect(graph_request != null);
     try std.testing.expect(!graph_request.?.full_text_index);
@@ -45775,8 +45816,8 @@ test "unit grouping capability requires durable document extraction ancestry" {
         "page:000001",
     );
     defer alloc.free(unit_key);
-    try std.testing.expect(!textArtifactSourceMatches(&manager, unit_manifest_key, "document_units_v1"));
-    try std.testing.expect(textArtifactSourceMatches(&manager, unit_key, "document_units_v1"));
+    try std.testing.expect(!try textArtifactSourceMatches(&manager, unit_manifest_key, "document_units_v1"));
+    try std.testing.expect(try textArtifactSourceMatches(&manager, unit_key, "document_units_v1"));
 }
 
 test "index manager advertises typed tensor access paths for vector and graph indexes" {

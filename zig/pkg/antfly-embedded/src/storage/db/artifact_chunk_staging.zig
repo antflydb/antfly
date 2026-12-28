@@ -215,7 +215,7 @@ pub fn projectionWorkingSetBytes(a: Allocator, txn: anytype, command: publicatio
 fn hasTextConsumer(a: Allocator, config: catalog.EnrichmentConfig, catalogs: inventory.Catalogs) !bool {
     const manager = @import("catalog/index_manager.zig");
     const indexes = if (catalogs.indexes.len == 0) &.{} else try manager.deserializeCatalog(a, catalogs.indexes);
-    const include_default = config.full_text_index or try @import("../../chunking/types.zig").parseHasFullTextIndexFromSlice(a, config.chunker_json);
+    const include_default = try config.routesDefaultText(a);
     for (indexes) |index| {
         if (index.kind != .full_text) continue;
         const consumer = try manager.TextArtifactConsumer.init(a, index.config_json);

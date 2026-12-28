@@ -23,6 +23,12 @@ pub const EnrichmentType = enum {
     embedding,
 };
 
+/// The chunker may carry an inline full-text configuration even when
+/// the enclosing producer does not set the separate opt-in bit.
+pub fn chunkRoutesDefaultText(alloc: Allocator, enabled: bool, chunker_json: []const u8) !bool {
+    return enabled or (chunker_json.len != 0 and try @import("../../../chunking/types.zig").parseHasFullTextIndexFromSlice(alloc, chunker_json));
+}
+
 pub const EnrichmentConfig = struct {
     name: []const u8,
     kind: EnrichmentType,
@@ -50,6 +56,13 @@ pub const EnrichmentConfig = struct {
     /// Graph shorthand owns this producer until explicitly upserted. Only
     /// unreferenced producers with this provenance may be removed with a graph.
     graph_inline_managed: ?bool = null,
+
+    /// A named consumer can require durable text without enrolling this
+    /// producer in indexes that have no explicit artifact sources.
+    pub fn routesDefaultText(self: *const EnrichmentConfig, alloc: Allocator) !bool {
+        if (self.kind != .chunk) return self.full_text_index;
+        return chunkRoutesDefaultText(alloc, self.full_text_index, self.chunker_json);
+    }
 
     pub fn clone(alloc: Allocator, cfg: EnrichmentConfig) !EnrichmentConfig {
         var out = cfg;

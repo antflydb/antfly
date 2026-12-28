@@ -4290,8 +4290,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 chunk.chunker_json = if (entry.chunker_json.len > 0) try alloc.dupe(u8, entry.chunker_json) else "";
                 chunk.chunk_size = entry.chunk_size;
                 chunk.chunk_overlap = entry.chunk_overlap;
-                const include_default_full_text = entry.full_text_index or
-                    try chunking_types_mod.parseHasFullTextIndexFromSlice(alloc, entry.chunker_json);
+                const include_default_full_text = try @import("catalog/enrichment_catalog.zig").chunkRoutesDefaultText(alloc, entry.full_text_index, entry.chunker_json);
                 chunk.text_indexes = try S.ownerField(db, "core").*.index_manager.textIndexesForChunk(alloc, entry.name, include_default_full_text);
 
                 var dense = std.ArrayListUnmanaged(DocumentExtractionEmbeddingView).empty;
