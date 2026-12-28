@@ -16954,6 +16954,7 @@ pub const DataServer = struct {
     fn resolveArtifactPublicationTable(job: *ArtifactPublicationJob, cancellation: *const antfly.raft.transport.http_common.RequestCancellation) !bool {
         const self = job.server;
         const catalog = self.write_source.catalog;
+        job.work_fence = null;
         var budget = catalog.budget(null);
         budget.deadline_ns = budget.nowNs() +| data_raft_batch_leader_wait_ns;
         budget.cancellation = cancellation.token();
@@ -16982,6 +16983,21 @@ pub const DataServer = struct {
                 if (job.table_name) |name| {
                     if (!std.mem.eql(u8, table.name, name)) continue;
                 }
+                if (job.work_token != null) {
+                    // Resolve the name and select the proposal fence from
+                    // the same generation. The ordered destination calls
+                    // acquireProposalWithRouting under structural admission
+                    // and validates this exact route on a fresh catalog cut.
+                    var fence = (try session.groupFence(job.proposal.group_id)) orelse return error.TopologyChanged;
+                    if (fence.route.execution != .replicated or
+                        (table.routing_has_dag and !(try session.tableRoutingView(table.name, budget)).covers_keyspace))
+                    {
+                        if (!authoritative) continue;
+                        return error.UnsupportedTableCommand;
+                    }
+                    antfly.public_api.table_catalog.narrowRouteFenceBudget(&fence, budget);
+                    job.work_fence = fence;
+                }
                 try budget.checkpoint();
                 if (job.table_name == null) job.table_name = try self.alloc.dupe(u8, table.name);
                 return table.routing_has_dag;
@@ -17009,6 +17025,7 @@ pub const DataServer = struct {
         }
         try budget.checkpoint();
         if (job.table_name == null) job.table_name = try self.alloc.dupe(u8, table.name);
+        if (job.work_token != null) try captureArtifactWorkRoute(job, budget);
         return antfly.metadata.table_manager.tableRoutingHasDag(self.alloc, table);
     }
 
@@ -17112,12 +17129,11 @@ pub const DataServer = struct {
         return metadata.graphPublicationJournalReady(source.fence, .{ .deadline_ns = deadline.deadline_ns.?, .io = self.dataRaftIo(), .cancellation = &signal });
     }
 
-    fn captureArtifactWorkRoute(job: *ArtifactPublicationJob, cancellation: antfly.db.types.CancellationToken) !void {
+    // Catalogs without indexed generations still require a bounded route
+    // snapshot. Spend only the budget remaining after table resolution.
+    fn captureArtifactWorkRoute(job: *ArtifactPublicationJob, budget: antfly.public_api.table_catalog.RoutingBudget) !void {
         const self = job.server;
         const table_catalog = antfly.public_api.table_catalog;
-        var budget = self.write_source.catalog.budget(null);
-        budget.deadline_ns = budget.nowNs() +| data_raft_batch_leader_wait_ns;
-        budget.cancellation = cancellation;
         var snapshot = (try table_catalog.captureTableRouting(self.alloc, self.write_source.catalog, job.table_name.?, budget, true)) orelse return error.TopologyChanged;
         defer snapshot.deinit(self.alloc);
         if (snapshot.execution != .replicated or
@@ -17211,7 +17227,7 @@ pub const DataServer = struct {
         const table_has_dag = try resolveArtifactPublicationTable(job, &cancellation);
         const table_name = job.table_name.?;
         const control_route = artifactPublicationRoute(&cancellation, false);
-        if (job.work_token != null) try captureArtifactWorkRoute(job, cancellation.token()) else if (self.data_raft == null) return error.ArtifactCatalogDrift;
+        if (job.work_token == null and self.data_raft == null) return error.ArtifactCatalogDrift;
         // Both proposal encodings use the same ordered owner and activation policy.
         if (std.mem.startsWith(u8, job.proposal.command, "ACP1")) {
             const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
@@ -78615,6 +78631,8 @@ fn implementationTests() type {
                 const catalog = antfly.public_api.table_catalog;
                 shutdown: *std.atomic.Value(bool),
                 calls: usize = 0,
+                generation: ?*catalog.RoutingGeneration = null,
+                refreshes: usize = 0,
 
                 fn checkpoint(ptr: *anyopaque, budget: catalog.RoutingBudget) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -78625,7 +78643,15 @@ fn implementationTests() type {
                     try budget.checkpoint();
                     return error.TestUnexpectedResult;
                 }
-                fn capture(ptr: *anyopaque, budget: catalog.RoutingBudget, _: bool) !*catalog.RoutingGeneration {
+                fn capture(ptr: *anyopaque, budget: catalog.RoutingBudget, authoritative: bool) !*catalog.RoutingGeneration {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.generation) |generation| {
+                        try budget.checkpoint();
+                        if (authoritative) self.refreshes += 1;
+                        self.calls += 1;
+                        generation.retain();
+                        return generation;
+                    }
                     try checkpoint(ptr, budget);
                     unreachable;
                 }
@@ -78806,6 +78832,51 @@ fn implementationTests() type {
             try std.testing.expectError(error.Canceled, DataServer.runArtifactPublicationJobInner(queued));
             try std.testing.expectEqual(@as(usize, 2), probe.calls);
             server.background_jobs_shutdown.store(false, .release);
+            {
+                // The compact generation is sufficient to select an ordinary
+                // route. No point-snapshot callback exists on this source.
+                const records = @import("antfly_local_sources").common_topology_records;
+                const ns = @import("antfly_local_sources").storage_db_artifact_publication.namespaceFromBytes(queued.proposal.namespace);
+                var tables = [_]records.TableRecord{.{ .name = "items", .table_id = ns.table_id }};
+                var ranges = [_]records.RangeRecord{.{
+                    .table_id = ns.table_id,
+                    .group_id = 17,
+                    .range_id = ns.range_id,
+                    .doc_identity_shard_id = ns.shard_id,
+                    .start_key = "",
+                    .end_key = null,
+                }};
+                probe.generation = try CatalogProbe.catalog.RoutingGeneration.create(alloc, .{
+                    .metadata_group_id = 1,
+                    .metadata_incarnation = "61616161616161616161616161616161".*,
+                    .catalog_revision = 53,
+                    .tables = &tables,
+                    .ranges = &ranges,
+                }, .{});
+                defer {
+                    probe.generation.?.release();
+                    probe.generation = null;
+                }
+                queued.work_token = .{ .group = 17, .application = 1, .incarnation = @splat(1), .configuration = 1, .generation = 2, .node = 4, .decision = 5 };
+                defer queued.work_token = null;
+                const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &server.background_jobs_shutdown };
+                try std.testing.expect(!try DataServer.resolveArtifactPublicationTable(queued, &cancellation));
+                const fence = queued.work_fence.?;
+                try fence.validate();
+                try std.testing.expectEqual(ns.table_id, fence.table_id);
+                try std.testing.expectEqual(@as(u64, 53), fence.catalog_revision);
+                try std.testing.expectEqual(@as(u64, 17), fence.route.group_id);
+                try std.testing.expect(fence.admission_deadline_ns != null);
+                try std.testing.expectEqual(@as(usize, 3), probe.calls);
+                try std.testing.expectEqual(@as(usize, 0), probe.refreshes);
+                // A retry cannot retain the previous matching group fence
+                // after the document namespace has changed.
+                queued.proposal.namespace[23] ^= 1;
+                defer queued.proposal.namespace[23] ^= 1;
+                try std.testing.expectError(error.IdentityNamespaceMismatch, DataServer.resolveArtifactPublicationTable(queued, &cancellation));
+                try std.testing.expect(queued.work_fence == null);
+                try std.testing.expectEqual(@as(usize, 1), probe.refreshes);
+            }
             server.write_source.catalog = catalog_before;
             const proposal = queued.proposal;
             {

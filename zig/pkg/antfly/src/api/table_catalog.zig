@@ -957,7 +957,12 @@ pub const RoutingSession = struct {
     }
 
     fn routeFence(ptr: *anyopaque, group_id: u64) !?metadata_api.CatalogRouteFence {
-        const self = cast(ptr);
+        return cast(ptr).groupFence(group_id);
+    }
+
+    /// Select a route from the same immutable generation as its table and
+    /// range. The mutation destination still validates it under admission.
+    pub fn groupFence(self: *const RoutingSession, group_id: u64) !?metadata_api.CatalogRouteFence {
         if (self.group_indexes.get(group_id)) |range_index| {
             const snapshot = self.snapshot.value;
             const range = snapshot.ranges[range_index];
@@ -1944,7 +1949,7 @@ pub fn decisionCatalog(catalog: CatalogSource) CatalogSource {
 pub fn generationDecisionRoute(generation: *RoutingGeneration, table_name: []const u8, group_id: u64, budget: RoutingBudget) !metadata_api.CatalogRouteFence {
     const session = &generation.indexed;
     const view = try session.tableRoutingView(table_name, budget);
-    var fence = (try RoutingSession.routeFence(session, group_id)) orelse return error.TopologyChanged;
+    var fence = (try session.groupFence(group_id)) orelse return error.TopologyChanged;
     if (fence.table_id != view.table_id) return error.TopologyChanged;
     fence.protocol = metadata_api.CatalogRouteFence.decision_protocol;
     return fence;
