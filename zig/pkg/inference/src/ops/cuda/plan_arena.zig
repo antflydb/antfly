@@ -40,9 +40,10 @@ pub const State = struct {
     lock: std.atomic.Mutex = .unlocked,
     planner: ?layout.Planner = null,
     buffer: buffer_mod.DeviceBuffer = .{},
-    /// Under `ANTFLY_INFERENCE_PLAN_STATS=1`: the op that made each recorded
-    /// allocation, by forward key and allocation index, for miss logs.
-    recorded_ops: std.AutoHashMapUnmanaged([2]u64, []const u8) = .empty,
+    /// Replayed forwards that parted from their recording, and the first
+    /// such divergence of the last one (`divergence`).
+    diverged: u64 = 0,
+    last_divergence: ?layout.Planner.Divergence = null,
 };
 
 fn statsLogging() bool {
@@ -129,7 +130,33 @@ pub fn endForward(ctx: *anyopaque, keep: bool) void {
     const state = &compute(ctx).plan_arena;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
-    if (state.planner) |*planner| planner.end(keep);
+    const planner = if (state.planner) |*planner| planner else return;
+    const key = planner.key;
+    planner.end(keep);
+    if (planner.first_divergence) |parted| {
+        planner.first_divergence = null;
+        state.diverged += 1;
+        state.last_divergence = parted;
+        noteDivergence(key, parted);
+    }
+}
+
+/// The first allocation where the last diverging replay parted from the
+/// forward that recorded its layout, and how many replays did. A replay
+/// that parts cannot relaunch its frames: its recording must make the same
+/// allocations with the same sizes in the same order (route and scratch
+/// size chosen from static bounds, `cuda_compute.fixedLayout`).
+pub fn divergence(self: *const CudaCompute) struct { count: u64, first: ?layout.Planner.Divergence } {
+    return .{ .count = self.plan_arena.diverged, .first = self.plan_arena.last_divergence };
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first replays that parted from
+/// their recording: where, why, and which calls asked.
+var divergence_logged: u8 = 0;
+fn noteDivergence(key: u64, parted: layout.Planner.Divergence) void {
+    if (divergence_logged >= 16 or !statsLogging()) return;
+    divergence_logged += 1;
+    std.log.info("cuda plan arena: forward {x} parted from its recording at allocation {d} ({s}): replay asked {d} bytes in {s}, recording made {d} bytes in {s}", .{ key, parted.index, @tagName(parted.why), parted.requested, parted.replay_tag, parted.recorded, parted.recorded_tag });
 }
 
 pub fn forgetForward(ctx: *anyopaque, key: u64) void {
@@ -161,7 +188,7 @@ pub fn stats(self: *CudaCompute) Stats {
 }
 
 /// Whether a replayed forward places its allocations in the arena now.
-pub fn active(self: *CudaCompute) bool {
+pub fn active(self: *const CudaCompute) bool {
     const planner = if (self.plan_arena.planner) |*planner| planner else return false;
     return !planner.idle();
 }
@@ -176,6 +203,7 @@ pub fn place(self: *CudaCompute, len: usize) ?buffer_mod.DeviceBuffer {
     if (planner.idle()) return null;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
+    planner.next_tag = @import("../../plan/compute.zig").runningOpName();
     const address = planner.place(len, buffer_mod.DeviceBuffer.allocation_alignment) orelse {
         plan_frame.notePlaceMissed(self, len, planner.last_miss);
         if (planner.last_miss == .other_size and miss_sizes_logged < 8) if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS")) |value| if (std.mem.eql(u8, value, "1")) {
@@ -186,7 +214,7 @@ pub fn place(self: *CudaCompute, len: usize) ?buffer_mod.DeviceBuffer {
             var ops: [8][]const u8 = @splat("?");
             for (0..8) |back| {
                 const position = planner.cursor -| (8 - back);
-                if (state.recorded_ops.get(.{ planner.key, position })) |name| ops[back] = name;
+                if (position < planner.slots.len and position < planner.cursor) ops[back] = planner.slots[position].tag;
             }
             std.log.info("cuda plan arena: allocation {d} in {s} asked {any}, recorded {any} by {s} {s} {s} {s} {s} {s} {s} {s}", .{ planner.cursor -| 1, @import("../../plan/compute.zig").runningOpName(), requested, recorded, ops[0], ops[1], ops[2], ops[3], ops[4], ops[5], ops[6], ops[7] });
         };
@@ -204,7 +232,7 @@ pub fn record(self: *CudaCompute, buffer: buffer_mod.DeviceBuffer, len: usize) v
     if (!planner.recording() or buffer.ptr == 0) return;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
-    if (statsLogging()) state.recorded_ops.put(self.allocator, .{ planner.key, planner.recorded.items.len }, @import("../../plan/compute.zig").runningOpName()) catch {};
+    planner.next_tag = @import("../../plan/compute.zig").runningOpName();
     planner.record(buffer.ptr, len, buffer_mod.DeviceBuffer.allocation_alignment);
 }
 
@@ -280,7 +308,6 @@ pub fn replayRelease(self: *CudaCompute, address: u64) bool {
 
 pub fn deinit(self: *CudaCompute) void {
     const state = &self.plan_arena;
-    state.recorded_ops.deinit(self.allocator);
     var busy = false;
     if (state.planner) |*planner| {
         busy = planner.busy();

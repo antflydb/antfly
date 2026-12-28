@@ -36,7 +36,14 @@ const memory = @import("memory.zig");
 
 const unplaced = std.math.maxInt(u64);
 
-const Slot = struct { bytes: usize, alignment: usize, offset: u64 = unplaced, planned: bool = true };
+const Slot = struct {
+    bytes: usize,
+    alignment: usize,
+    offset: u64 = unplaced,
+    planned: bool = true,
+    /// What made the allocation while recording (`Planner.next_tag`).
+    tag: []const u8 = "",
+};
 
 const Layout = struct {
     slots: []Slot,
@@ -103,7 +110,42 @@ pub const Planner = struct {
     /// The sizes the replay asked for most recently, by cursor modulo 8.
     requested: [8]usize = @splat(0),
 
-    pub const Miss = enum { none, not_replaying, past_recording, other_size, unplanned, overlaps_live };
+    /// What the owner is allocating for, kept with each recorded slot so a
+    /// divergence names the call that recorded it. Static strings only.
+    next_tag: []const u8 = "",
+    /// The first allocation of this forward that did not take its recorded
+    /// place, or null while every one did (`divergence`).
+    first_divergence: ?Divergence = null,
+
+    pub const Miss = enum { none, not_replaying, past_recording, other_size, unplanned, overlaps_live, fewer_allocations };
+
+    /// Where a replay first parted from its recording.
+    pub const Divergence = struct {
+        /// The allocation's index in the forward.
+        index: usize,
+        why: Miss,
+        /// What the replay asked for (0 when it asked for nothing more) and
+        /// what the recording made there (0 past its end).
+        requested: usize,
+        recorded: usize,
+        /// The recording's `next_tag` for that allocation, and the replay's.
+        recorded_tag: []const u8,
+        replay_tag: []const u8,
+    };
+
+    fn diverge(self: *Planner, index: usize, why: Miss, requested: usize) void {
+        self.last_miss = why;
+        if (self.first_divergence != null) return;
+        const slot: ?Slot = if (index < self.slots.len) self.slots[index] else null;
+        self.first_divergence = .{
+            .index = index,
+            .why = why,
+            .requested = requested,
+            .recorded = if (slot) |known| known.bytes else 0,
+            .recorded_tag = if (slot) |known| known.tag else "",
+            .replay_tag = if (why == .fewer_allocations) "" else self.next_tag,
+        };
+    }
 
     pub fn init(allocator: std.mem.Allocator, slot_alignment: usize) Planner {
         std.debug.assert(std.math.isPowerOfTwo(slot_alignment));
@@ -146,6 +188,7 @@ pub const Planner = struct {
         mismatches: usize,
         stats: Stats,
         live: []Live,
+        first_divergence: ?Divergence,
     };
 
     pub fn checkpoint(self: *const Planner) !Checkpoint {
@@ -154,6 +197,7 @@ pub const Planner = struct {
             .mismatches = self.mismatches,
             .stats = self.stats,
             .live = try self.allocator.dupe(Live, self.live.items),
+            .first_divergence = self.first_divergence,
         };
     }
 
@@ -162,6 +206,7 @@ pub const Planner = struct {
         self.cursor = saved.cursor;
         self.mismatches = saved.mismatches;
         self.stats = saved.stats;
+        self.first_divergence = saved.first_divergence;
         // The list held `saved.live` then, so it has room for it now.
         self.live.clearRetainingCapacity();
         self.live.appendSliceAssumeCapacity(saved.live);
@@ -189,6 +234,7 @@ pub const Planner = struct {
         self.key = key;
         self.mode = .idle;
         self.clock += 1;
+        self.first_divergence = null;
         if (self.layouts.getPtr(key)) |layout| {
             if (!self.fit(layout.bytes, owner)) return;
             layout.used = self.clock;
@@ -210,6 +256,8 @@ pub const Planner = struct {
     /// recording is dropped.
     pub fn end(self: *Planner, keep: bool) void {
         const mode = self.mode;
+        // A finished replay that asked for less than its recording made.
+        if (mode == .replaying and keep and self.cursor < self.slots.len) self.diverge(self.cursor, .fewer_allocations, 0);
         self.mode = .idle;
         switch (mode) {
             .idle => {},
@@ -290,18 +338,18 @@ pub const Planner = struct {
         const slot = if (index < self.slots.len) self.slots[index] else {
             self.mismatches += 1;
             self.stats.misses += 1;
-            self.last_miss = .past_recording;
+            self.diverge(index, .past_recording, len);
             return null;
         };
         if (slot.bytes != len or slot.alignment != alignment) {
             self.mismatches += 1;
             self.stats.misses += 1;
-            self.last_miss = .other_size;
+            self.diverge(index, .other_size, len);
             return null;
         }
         if (self.placeSlot(slot)) |address| return address;
         self.stats.misses += 1;
-        self.last_miss = if (!slot.planned or slot.offset == unplaced or slot.alignment > self.slot_alignment) .unplanned else .overlaps_live;
+        self.diverge(index, if (!slot.planned or slot.offset == unplaced or slot.alignment > self.slot_alignment) .unplanned else .overlaps_live, len);
         return null;
     }
 
@@ -330,7 +378,7 @@ pub const Planner = struct {
 
     fn recordOrFail(self: *Planner, address: u64, len: usize, alignment: usize) !void {
         const index: u32 = @intCast(self.recorded.items.len);
-        try self.recorded.append(self.allocator, .{ .bytes = len, .alignment = alignment });
+        try self.recorded.append(self.allocator, .{ .bytes = len, .alignment = alignment, .tag = self.next_tag });
         try self.events.append(self.allocator, .{ .id = index, .bytes = try self.padded(len), .produced = true });
         try self.open.put(self.allocator, address, index);
     }
@@ -506,4 +554,51 @@ test "layout planner records a forward again after one missed place when asked t
         planner.end(true);
         try std.testing.expectEqual(!strict, planner.hasLayout(5));
     }
+}
+
+test "layout planner names the first allocation where a replay parts from its recording" {
+    var planner = Planner.init(std.testing.allocator, 256);
+    defer planner.deinit();
+    var owner: TestOwner = .{ .base = 1 << 40 };
+    const sizes = [_]usize{ 1024, 2048, 512, 256, 768 };
+    const tags = [_][]const u8{ "matmul", "attention", "norm", "rope", "add" };
+    planner.begin(9, &owner);
+    for (sizes, tags, 0..) |size, tag, i| {
+        planner.next_tag = tag;
+        const address: u64 = 0x3000_0000 + i * 0x10_0000;
+        planner.record(address, size, 256);
+        try std.testing.expect(!planner.release(address));
+    }
+    planner.end(true);
+
+    // The same allocations: no divergence.
+    planner.begin(9, &owner);
+    for (sizes) |size| if (planner.place(size, 256)) |address| try std.testing.expect(planner.release(address));
+    planner.end(true);
+    try std.testing.expectEqual(@as(?Planner.Divergence, null), planner.first_divergence);
+
+    // Attention's scratch sized by a longer live length.
+    planner.begin(9, &owner);
+    for (sizes, tags, 0..) |size, tag, i| {
+        planner.next_tag = tag;
+        if (planner.place(if (i == 1) size * 2 else size, 256)) |address| try std.testing.expect(planner.release(address));
+    }
+    planner.end(true);
+    const parted = planner.first_divergence.?;
+    try std.testing.expectEqual(@as(usize, 1), parted.index);
+    try std.testing.expectEqual(Planner.Miss.other_size, parted.why);
+    try std.testing.expectEqual(@as(usize, 4096), parted.requested);
+    try std.testing.expectEqual(@as(usize, 2048), parted.recorded);
+    try std.testing.expectEqualStrings("attention", parted.recorded_tag);
+    try std.testing.expectEqualStrings("attention", parted.replay_tag);
+    // relayout_on_miss is off here: one miss in five keeps the layout.
+    try std.testing.expect(planner.hasLayout(9));
+
+    // A replay that skips the last allocation (another route without it).
+    planner.begin(9, &owner);
+    for (sizes[0..4]) |size| if (planner.place(size, 256)) |address| try std.testing.expect(planner.release(address));
+    planner.end(true);
+    try std.testing.expectEqual(Planner.Miss.fewer_allocations, planner.first_divergence.?.why);
+    try std.testing.expectEqual(@as(usize, 4), planner.first_divergence.?.index);
+    try std.testing.expectEqualStrings("add", planner.first_divergence.?.recorded_tag);
 }

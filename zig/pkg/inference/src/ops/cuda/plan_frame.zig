@@ -449,7 +449,7 @@ pub fn notePlace(self: *CudaCompute, len: usize, address: u64) void {
 
 pub fn notePlaceMissed(self: *CudaCompute, len: usize, miss: @import("../../plan/layout.zig").Planner.Miss) void {
     if (self.plan_frame.log) |*log| markBrokenBytes(log, switch (miss) {
-        .none, .not_replaying => "arena place missed",
+        .none, .not_replaying, .fewer_allocations => "arena place missed",
         .past_recording => "arena place missed (past the recording)",
         .other_size => "arena place missed (recorded at another size)",
         .unplanned => "arena place missed (unplanned: the recording never released it)",
