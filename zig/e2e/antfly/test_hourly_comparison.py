@@ -515,11 +515,12 @@ def delivery_breakdown(windows):
     index_detail = Counter()
     samples = 0
     worst = None
-    incomplete = 0
+    incomplete = unmatched = 0
     for window in windows:
         event = window["overlap"].get("transaction_commit", {})
         tail = event.get("delivery_tail")
         if not event.get("matched_write"):
+            unmatched += 1
             continue
         if not tail:
             incomplete += 1
@@ -664,6 +665,7 @@ def delivery_breakdown(windows):
     return dict(
         samples=samples,
         incomplete=incomplete,
+        unmatched=unmatched,
         phases=dict(totals),
         boundaries=dict(boundaries),
         admission_detail=dict(admission_detail),
@@ -704,7 +706,9 @@ def test_delivery_breakdown_keeps_nested_cpu_and_sync_out_of_phase_totals():
     summary = slow_operation_summary([json.dumps(base)])
     event = summary["transaction_commit"]
     assert "secret" not in event["delivery_tail"]
-    assert delivery_breakdown([{"overlap": summary}])["samples"] == 0
+    unmatched = delivery_breakdown([{"overlap": summary}])
+    assert unmatched["samples"] == unmatched["incomplete"] == 0
+    assert unmatched["unmatched"] == 1
     event["matched_write"] = True
     result = delivery_breakdown([{"overlap": summary}])
     assert result["samples"] == 1
@@ -837,6 +841,7 @@ def slow_commit_breakdown(windows):
     return dict(
         windows=len(windows),
         matched=matched,
+        unmatched=len(windows) - matched,
         phases=dict(phases),
         paired=paired,
         route_samples=route_samples,
@@ -862,6 +867,7 @@ def test_slow_commit_breakdown_keeps_nested_ack_out_of_totals():
     assert result == dict(
         windows=4,
         matched=2,
+        unmatched=2,
         phases={"delivery_ns": 50, "decision_ns": 7},
         paired=1,
         route_samples=0,
@@ -2632,6 +2638,17 @@ def duration_bin_us(ns):
 
 
 CLIENT_TARGET_MS = {"normal": 50, "forced": 200}
+ADMISSION_TARGET_NS = 20_000_000
+
+
+def record_admission_share(counts, row, phase):
+    """Use admission wall time on this request, including measured zeroes."""
+    value = row.get("admission_" + phase + "_ns")
+    if value is not None:
+        counts[phase + "_measured"] += 1
+        counts[phase + "_at_least_half"] += int(
+            2 * value >= row["admission_elapsed_ns"]
+        )
 
 
 class NativePhases:
@@ -2706,7 +2723,7 @@ class NativePhases:
         self.admission_miss_paths[outer + "_" + evidence][duration] += 1
         # Compare each clock with that same request's wall time. Worker
         # clocks may overlap, so never subtract their sum from elapsed.
-        if elapsed >= 20_000_000:
+        if elapsed >= ADMISSION_TARGET_NS:
             self.slow_admission["requests"] += 1
             for phase in (
                 "alignment_backoff",
@@ -2718,12 +2735,7 @@ class NativePhases:
                 "pin",
                 "validate",
             ):
-                value = row.get("admission_" + phase + "_ns")
-                if value is not None:
-                    self.slow_admission[phase + "_measured"] += 1
-                    self.slow_admission[phase + "_at_least_half"] += int(
-                        2 * value >= elapsed
-                    )
+                record_admission_share(self.slow_admission, row, phase)
         self.complete += 1
         for field in (
             "attempts",
@@ -2792,7 +2804,14 @@ class NativePhases:
         if row is None:
             missed["incomplete"] += 1
             return
-        if row["admission_elapsed_ns"] >= limit:
+        # Admission has its own target. Measure route shares against the
+        # paired admission time, independently of the client threshold.
+        elapsed = row["admission_elapsed_ns"]
+        missed["admission_measured"] += 1
+        missed["admission_at_least_20ms"] += int(elapsed >= ADMISSION_TARGET_NS)
+        for phase in ("route_lookup", "route_descriptors"):
+            record_admission_share(missed, row, phase)
+        if elapsed >= limit:
             bucket = "both" if row["execution_ns"] >= limit else "admission_only"
         else:
             bucket = "execution_only" if row["execution_ns"] >= limit else "neither"
@@ -2961,6 +2980,8 @@ def test_client_misses_pair_each_request_with_its_own_complete_clocks():
         "normal": dict(
             requests=3,
             neither=1,
+            admission_measured=3,
+            admission_at_least_20ms=3,
             admission_only=1,
             both=1,
             cpu_measured=2,
@@ -2969,11 +2990,55 @@ def test_client_misses_pair_each_request_with_its_own_complete_clocks():
         "forced": dict(
             requests=3,
             incomplete=1,
+            admission_measured=2,
+            admission_at_least_20ms=0,
             execution_only=2,
             cpu_measured=1,
             tail_cpu_over_budget=1,
         ),
     }
+
+
+def test_client_misses_pair_admission_target_and_route_shares_by_intent():
+    total = NativePhases()
+    for forced, wall, admission, lookup, descriptors in (
+        (False, 60, 40, 21, 5),
+        (False, 60, 40, 0, 0),
+        (False, 49, 40, 30, 0),
+        (True, 200, 20, 0, 10),
+        (True, 210, 19, None, None),
+    ):
+        clocks = dict(elapsed_ns=admission * 1_000_000)
+        if lookup is not None:
+            clocks.update(
+                route_ns=(lookup + descriptors) * 1_000_000,
+                route_lookup_ns=lookup * 1_000_000,
+                route_descriptors_ns=descriptors * 1_000_000,
+            )
+        row = dict(
+            shards=2,
+            worker_calls=2,
+            admission=clocks,
+            execution_ns=(wall - admission) * 1_000_000,
+        )
+        part = NativePhases()
+        part.observe(
+            {"profile": {"execution_stats": row}}, wall * 1_000_000, 2, forced=forced
+        )
+        total.merge(part)
+    misses = total.report()["client_misses"]
+    normal, exact = misses["normal"], misses["forced"]
+    # Both 60 ms reads miss the independent admission budget even though
+    # neither phase on its own reaches the 50 ms end-to-end threshold.
+    assert normal["neither"] == normal["admission_at_least_20ms"] == 2
+    assert normal["route_lookup_measured"] == normal["route_descriptors_measured"] == 2
+    assert normal["route_lookup_at_least_half"] == 1
+    assert normal["route_descriptors_at_least_half"] == 0
+    assert exact["admission_measured"] == 2
+    assert exact["admission_at_least_20ms"] == 1
+    assert exact["route_lookup_measured"] == exact["route_descriptors_measured"] == 1
+    assert exact["route_lookup_at_least_half"] == 0
+    assert exact["route_descriptors_at_least_half"] == 1
 
 
 def test_native_phases_merge_partial_cpu_and_slowest_sample():
