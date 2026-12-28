@@ -38,6 +38,7 @@ from test_backup_restore import (
     _assert_group_local_rows,
     _assert_table_protection,
     _batch_cluster_docs_when_writable,
+    _check_reopened_catalog_account,
     _create_cluster_table_when_admitted,
     _lookup_doc_from_url,
     _seed_cluster_docs_when_writable,
@@ -909,9 +910,12 @@ def peer_disk(monkeypatch):
         yield None, None
         return
     from encrypted_volumes import encrypted_disk
+    from test_encrypted_volume_recovery import keyring
 
     with encrypted_disk("peer-recovery") as (mount, offline):
         monkeypatch.setenv("TMPDIR", str(mount))
+        auth = keyring(mount.resolve() / "peer-auth.json", "test")
+        monkeypatch.setenv("ANTFLY_AUTH_DIRECTORY_KEYRING", str(auth))
         for backend in ("RAFT", "QUEPAXA"):
             for role in ("PRIMARY", "WAL", "METADATA", "DATA", "DATA_SNAPSHOT"):
                 monkeypatch.delenv(f"ANTFLY_{backend}_{role}_KEYRING", raising=False)
@@ -1017,14 +1021,18 @@ def _remount_peer_cluster(
         assert_voter_no_cleartext(cluster.root, node, markers)
     # Rotation restarts the catalog quorum with its successor keys on
     # both backends. Only the data processes are still stopped here.
+    # A fresh account on any voter must not be able to pass the reopen test.
+    cluster.process_env.pop("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
     _, _, rotated = _rotate_stopped_replica_stores(
-        cluster, inventory, observed, shards=shards
+        cluster, inventory, observed, shards=shards, peer_accounts=True
     )
     assert all(proc.poll() is None for proc in cluster.metadata_procs)
     assert all(proc.poll() is not None for proc in cluster.data_procs)
     offset = data_log.stat().st_size
     cluster.restart_crashed_nodes(metadata=False, indices=range(3))
     assert check_voters(expected) == before
+    for endpoint in (*cluster.metadata_admin_urls, *cluster.data_urls):
+        _check_reopened_catalog_account(endpoint)
     # Reopening read-only state does not establish that the new quorum can
     # still replicate after losing all cached connections and keys.
     fresh = {key: {"value": secrets.token_hex(32)} for key in final}
@@ -1214,6 +1222,8 @@ def test_data_raft_requires_post_quantum_tls(
         cluster = TlsCluster(
             binary,
             root_parent=mount,
+            auth_enabled=bool(mount),
+            shared_bootstrap_admin=bool(mount),
             protect_primary=bool(mount),
             protect_raft_transfer=bool(mount),
             protect_raft_wal=bool(mount),
@@ -1474,6 +1484,11 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
                 for at, flag in enumerate(command):
                     if flag == "--metadata-api":
                         node = self.metadata_admin_urls.index(command[at + 1])
+                        # Give each cold gateway its own first choice. Keep the
+                        # complete control roster for failover while each
+                        # listener is replaced in turn.
+                        if rolling:
+                            node = (node + index) % len(self.control_urls)
                         command[at + 1] = self.control_urls[node]
                 return [
                     *command,
@@ -1562,6 +1577,8 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
             backend="quepaxa",
             protect_primary=True,
             root_parent=mount,
+            auth_enabled=bool(mount),
+            shared_bootstrap_admin=bool(mount),
             protect_quepaxa_replica=bool(mount),
         )
         success = False
@@ -1588,6 +1605,7 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
                 catalog_read,
                 '"GET /metadata/v1/catalog/routing-snapshot ',
                 '"POST /internal/v2/catalog/table-routing-snapshot ',
+                '"POST /internal/v2/catalog/linearizable-table-routing-snapshot ',
             )
             peer_rpc = '"POST /quepaxa/v1/peer '
             if rolling:
@@ -1781,6 +1799,19 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
                     batch = {phase: {"phase": phase}}
                     _seed_cluster_docs_when_writable(cluster, api, table, batch)
                     witnessed.update(batch)
+                    if role == "control":
+                        # The write can succeed through a different gateway.
+                        # Require the restarted process to route and serve the
+                        # new row, then check the actual rotated TLS listener.
+                        assert wait_until(
+                            lambda phase=phase, index=index, row=batch[phase]: (
+                                _lookup_doc_from_url(
+                                    api, cluster.data_api_urls[index], table, phase
+                                )
+                                == row
+                            ),
+                            timeout_s=30,
+                        ), cluster.debug_logs()
                     require_peer_traffic(
                         log,
                         routing_reads if role == "control" else peer_rpc,

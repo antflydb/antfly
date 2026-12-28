@@ -6435,7 +6435,9 @@ def test_encrypted_raft_graph_cold_restart(
             cluster.stop()
 
 
-def _rotate_stopped_replica_stores(cluster, inventory, observed, *, shards=1):
+def _rotate_stopped_replica_stores(
+    cluster, inventory, observed, *, shards=1, peer_accounts=False
+):
     """Rotate the stopped fixture's complete directory inventory before recovery."""
     from test_encrypted_volume_recovery import keyring
 
@@ -6451,9 +6453,8 @@ def _rotate_stopped_replica_stores(cluster, inventory, observed, *, shards=1):
     # range adds a primary, change journal, apply projection and WAL.
     counts = {"primary": 1 + 2 * shards, "data": 1 + shards, "wal": shards}
     counts["metadata"] = 2 if backend == "raft" else 1
-    if cluster.metadata_auth_enabled:
-        # Auth is under --data-dir, separate from the catalog voter root.
-        # This fixture uses the metadata provider fallback for its envelope.
+    if cluster.metadata_auth_enabled and not peer_accounts:
+        # The ordinary index fixture uses the metadata provider fallback.
         counts["metadata"] += 1
     if backend == "quepaxa":
         # The catalog and data quorum share a WAL keyring. Include both in
@@ -6463,6 +6464,14 @@ def _rotate_stopped_replica_stores(cluster, inventory, observed, *, shards=1):
         role: f"ANTFLY_{backend.upper()}_{role.upper()}_KEYRING" for role in counts
     }
     original = {role: cluster.root / f"{role}-keyring.json" for role in counts}
+    if peer_accounts:
+        # One account DB per process, independently of consensus storage.
+        # Only the ring created by peer_disk is eligible for deletion.
+        assert cluster.metadata_auth_enabled and cluster.auth_enabled
+        assert cluster.root.parent.is_mount()
+        counts["auth"] = 2
+        settings["auth"] = "ANTFLY_AUTH_DIRECTORY_KEYRING"
+        original["auth"] = cluster.root.parent / "peer-auth.json"
     for role, setting in settings.items():
         if Path(cluster.process_env[setting]) != original[role]:
             pytest.fail(f"index rotation requires a fixture-owned {role} keyring")
@@ -6500,15 +6509,21 @@ def _rotate_stopped_replica_stores(cluster, inventory, observed, *, shards=1):
             receipt = _verify_directory_key(binary, path, target.owner, ring, "test")
             identities[target.owner] = receipt["store_id"]
             targets.append((path, target.owner, ring, receipt))
-        if cluster.metadata_auth_enabled:
-            path = cluster.root / f"metadata-{node}" / "metadata" / "auth"
-            identity = data_root_id((path / "root_identity.checkpoint").read_bytes())
-            owner = f"antfly/auth-store/v1/{identity.hex()}"
-            ring = original["metadata"]
-            receipt = _verify_directory_key(binary, path, owner, ring, "test")
-            auth_records[path] = verify_auth(path, owner, ring, receipt)
-            identities[owner] = receipt["store_id"]
-            targets.append((path, owner, ring, receipt))
+    homes = []
+    if cluster.metadata_auth_enabled:
+        homes.extend(cluster.root / f"metadata-{node}" for node in range(1, 4))
+    if peer_accounts:
+        homes.extend(cluster.root / f"data-{node}" for node in cluster.data_node_ids)
+        assert len(homes) == 6
+    for home in homes:
+        path = home / "metadata" / "auth"
+        identity = data_root_id((path / "root_identity.checkpoint").read_bytes())
+        owner = f"antfly/auth-store/v1/{identity.hex()}"
+        ring = original["auth" if peer_accounts else "metadata"]
+        receipt = _verify_directory_key(binary, path, owner, ring, "test")
+        auth_records[path] = verify_auth(path, owner, ring, receipt)
+        identities[owner] = receipt["store_id"]
+        targets.append((path, owner, ring, receipt))
 
     assert len(targets) == len(identities) == len(set(identities.values()))
     assert {path / "directory.key" for path, _, _, _ in targets} == set(

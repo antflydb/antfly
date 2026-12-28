@@ -50,6 +50,65 @@ from test_managed_enrollment import (
 )
 
 
+def _resume_after_refs_rename(command, repository, destination, names):
+    # Stop in the publishing process after all signatures and payloads were
+    # checked, before the renamed refs directory has its first parent sync.
+    stopped = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(sys.argv.pop(1)))
+import stage_native_recovery
+from recovery import staging
+
+root = Path(sys.argv[sys.argv.index("--destination") + 1]).absolute()
+sync = staging.sync_directory
+
+def stop_after_rename(path):
+    if path == root and (root / "refs").is_dir():
+        os._exit(74)
+    sync(path)
+
+staging.sync_directory = stop_after_rename
+sys.exit(stage_native_recovery.main())
+""",
+            *command[1:],
+        ],
+        capture_output=True,
+        timeout=45,
+    )
+    assert stopped.returncode == 74 and not stopped.stdout, stopped.stderr
+    assert {p.name for p in (destination / "refs").iterdir()} == set(names)
+    assert not (destination / "refs.pending").exists()
+    (marker,) = destination.glob(".antfly-stage-v1-*")
+    assert marker.is_dir()
+
+    # Keep the donor metadata and signer policy available, but force both
+    # retries to use the installed payloads. A visible ref grants no trust.
+    wrong_keys = destination.with_name("unrelated-shard-keys.json")
+    _write_keyring(wrong_keys, "unrelated")
+    denied = command.copy()
+    denied[denied.index("--archive-keyring") + 1] = wrong_keys
+    blobs = repository / "blobs"
+    offline = repository.with_name("offline-source-blobs")
+    blobs.rename(offline)
+    try:
+        refused = subprocess.run(denied, capture_output=True, timeout=45)
+        assert refused.returncode == 2 and not refused.stdout, refused.stderr
+        assert marker.is_dir()
+        resumed = subprocess.run(command, capture_output=True, timeout=45)
+        assert resumed.returncode == 0, resumed.stderr
+        assert not marker.exists()
+        return resumed
+    finally:
+        offline.rename(blobs)
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("coordinator", ["data", "metadata"])
 def test_hosted_native_backup_round_trips_with_two_signatures(
@@ -847,6 +906,18 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                         for obj in generations[name][1]["objects"]
                     }
                     budget = sum(objects.values()) - 1
+                    if coordinator == "metadata":
+                        planned = subprocess.run(
+                            [*command, "--dry-run"], capture_output=True, timeout=45
+                        )
+                        assert planned.returncode == 0, planned.stderr
+                        assert json.loads(planned.stdout)["blob_bytes"] == budget + 1
+                        command.extend(
+                            [
+                                "--expect-plan-sha256",
+                                hashlib.sha256(planned.stdout).hexdigest(),
+                            ]
+                        )
                     pending = subprocess.run(
                         [*command, "--max-copy-bytes", str(budget)],
                         capture_output=True,
@@ -873,14 +944,23 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                         timeout=45,
                     )
                     assert stopped.returncode == 73, stopped.stderr
+                    assert not stopped.stdout
                     assert not (destination / "refs").exists()
-                    copied = next((destination / "blobs/sha256").iterdir())
-                    before = copied.stat()
-                staged = subprocess.run(command, capture_output=True, timeout=45)
-                if interrupt:
-                    assert copied.stat().st_ino == before.st_ino
-                    assert copied.stat().st_mtime_ns == before.st_mtime_ns
+                    copied = destination / "blobs/sha256"
+                    before = {key: (copied / key).stat() for key in objects}
+                if interrupt and coordinator == "metadata":
+                    staged = _resume_after_refs_rename(
+                        command, repository, destination, names
+                    )
+                else:
+                    staged = subprocess.run(command, capture_output=True, timeout=45)
                 assert staged.returncode == 0, staged.stderr
+                if interrupt:
+                    for key, original in before.items():
+                        current = (copied / key).stat()
+                        assert os.path.samestat(original, current)
+                        assert current.st_mtime_ns == original.st_mtime_ns
+                        assert current.st_size == original.st_size == objects[key]
                 result = json.loads(staged.stdout)
                 assert result["status"] == "staged"
                 rows = result["generations"] if len(names) > 1 else [result]
@@ -890,6 +970,11 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     assert row["manifest_sha256"] == publication["manifest_sha256"]
                     assert row["verified_object_count"] == len(selected["objects"])
                 if interrupt:
+                    if coordinator == "metadata":
+                        record_property(
+                            "native_manifest_post_rename_verified_generations",
+                            len(rows),
+                        )
                     return staged.stdout
                 # A lost CLI reply after publication must be recoverable
                 # without another transfer. Feed the rechecked receipt to

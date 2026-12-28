@@ -296,7 +296,10 @@ DERIVED_BACKENDS = {
     RAFT_DERIVED_FOCUS: "encrypted-raft",
     QUEPAXA_DERIVED_FOCUS: "encrypted-quepaxa",
 }
+DATA_ACCOUNT_FOCUS = "data-account-rotation"
+DATA_ACCOUNT_VOTERS = {4: "primary", 5: "metadata", 6: "accounts"}
 VOLUME_FOCUSES = (
+    DATA_ACCOUNT_FOCUS,
     PEER_DISK_FOCUS,
     *RELEASE_VOLUME_FOCUSES,
     DERIVED_FOCUS,
@@ -519,6 +522,11 @@ TENANT_STORAGE_ROUTES = {
 FOCUSED = {
     **{focus: derived_matrix(backend) for focus, backend in DERIVED_BACKENDS.items()},
     VERIFIER_FOCUS: VERIFIER_ARCHIVE,
+    DATA_ACCOUNT_FOCUS: {
+        "test_data_auth_rotation": {
+            "test_data_voter_account_rotation": ("raft", "quepaxa")
+        }
+    },
     RAFT_UPGRADE_FOCUS: {
         "test_backup_restore": {
             "test_released_plaintext_raft_verifier_upgrade": tuple(
@@ -1785,6 +1793,11 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         for prop in report.iter("property")
         if prop.get("name", "").startswith("secondary_index_recovery")
     }
+    unmatched_accounts = {
+        prop
+        for prop in report.iter("property")
+        if prop.get("name", "").startswith("cold_data_account")
+    }
     for case in report.iter("testcase"):
         name = f"{case.get('classname')}.py::{case.get('name')}"
         if name not in expected or name in seen:
@@ -1800,10 +1813,13 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 if prop in unmatched_manifests
             ]
             observed = {p.get("name"): p.get("value") for p in properties}
-            if (
-                len(properties) != len(MANIFEST_EVIDENCE)
-                or observed != MANIFEST_EVIDENCE
-            ):
+            required = MANIFEST_EVIDENCE
+            if name == CUTOVER_CASE:
+                required = {
+                    **required,
+                    "native_manifest_post_rename_verified_generations": "2",
+                }
+            if len(properties) != len(required) or observed != required:
                 raise ValueError(f"missing or invalid native manifest evidence: {name}")
             unmatched_manifests.difference_update(properties)
             timings.setdefault("native_manifests", {})[name] = observed
@@ -1856,14 +1872,31 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 "data_voters": voters,
                 "protection": profile,
             }
+        if matrix == FOCUSED[DATA_ACCOUNT_FOCUS]:
+            backend = name.rsplit("[", 1)[1].removesuffix("]")
+            receipts = case.findall("./properties/property[@name='cold_data_account']")
+            wanted = {
+                f"{backend}:{node}:{provider}:4"
+                for node, provider in DATA_ACCOUNT_VOTERS.items()
+            }
+            if (
+                len(receipts) != len(wanted)
+                or {p.get("value") for p in receipts} != wanted
+            ):
+                raise ValueError(f"incomplete cold data account recovery: {name}")
+            unmatched_accounts.difference_update(receipts)
+            timings.setdefault("data_account_rotation", {})[backend] = [
+                {"voter": node, "provider": provider, "verified_directories": 4}
+                for node, provider in DATA_ACCOUNT_VOTERS.items()
+            ]
         if matrix == FOCUSED[PEER_DISK_FOCUS]:
             # The same stopped cut covers all three metadata and data voters.
             # Each catalog has a WAL, projection and auth store. Data has a
-            # session store and apply root plus four directories per shard.
+            # local auth, session and apply roots plus four directories per shard.
             backend, shards = (
                 ("raft", 3) if "::test_data_raft_" in name else ("quepaxa", 1)
             )
-            stores = 3 * (3 + 2 + 4 * shards)
+            stores = 3 * (3 + 3 + 4 * shards)
             receipts = [
                 prop.get("value")
                 for prop in case.findall("./properties/property")
@@ -2005,6 +2038,8 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         raise ValueError("misplaced managed checkpoint replacement evidence")
     if unmatched_indexes:
         raise ValueError("misplaced secondary index evidence")
+    if unmatched_accounts:
+        raise ValueError("misplaced cold data account recovery evidence")
     if missing := expected - seen:
         raise ValueError(f"missing required tests: {sorted(missing)}")
     return sorted(seen), timings
@@ -2211,6 +2246,7 @@ def qualify_focused(
     if focus == S3_FOCUS:
         env["ANTFLY_S3_TEST_TLS_PROXY"] = str(tools["proxy"])
     if matrix is MANAGED_CHECKPOINTS or focus in (
+        DATA_ACCOUNT_FOCUS,
         REPLICA_FOCUS,
         SECONDARY_FOCUS,
         RESTORE_FOCUS,
@@ -2272,6 +2308,7 @@ def qualify_focused(
             STANDBY_FOCUS,
             STANDBY_UPGRADE_FOCUS,
             PEER_DISK_FOCUS,
+            DATA_ACCOUNT_FOCUS,
         ):
             report["volume_recovery"]["verified_remounts"] = len(cases)
         elif focus == TENANT_VOLUME_FOCUS:

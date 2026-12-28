@@ -44,6 +44,14 @@ MANIFEST = {
     "native_manifest_signatures": "ML-DSA-87+SLH-DSA-SHA2-256s",
     "native_manifest_verifier": "independent",
 }
+
+
+def manifest_observations(name):
+    if name.endswith("[metadata]"):
+        return {**MANIFEST, "native_manifest_post_rename_verified_generations": "2"}
+    return MANIFEST
+
+
 TIMINGS = {
     "key_rotation_to_publication_seconds": 13.125,
     "key_rotation_to_verified_restore_seconds": 24.0,
@@ -321,6 +329,18 @@ def results(path, names, *, volume=False):
                     name="managed_sql_grant",
                     value=value,
                 )
+        if name.startswith("test_data_auth_rotation.py::"):
+            backend = name.rsplit("[", 1)[1][:-1]
+            props = case.find("properties")
+            if props is None:
+                props = ET.SubElement(case, "properties")
+            for entry in ("4:primary:4", "5:metadata:4", "6:accounts:4"):
+                ET.SubElement(
+                    props,
+                    "property",
+                    name="cold_data_account",
+                    value=f"{backend}:{entry}",
+                )
         if volume and name in local.expected_cases(
             local.FOCUSED[local.PEER_DISK_FOCUS]
         ):
@@ -328,7 +348,7 @@ def results(path, names, *, volume=False):
                 case.find("properties"),
                 "property",
                 name="peer_recovery",
-                value="raft:51" if "test_data_raft_" in name else "quepaxa:27",
+                value="raft:54" if "test_data_raft_" in name else "quepaxa:30",
             )
         if name in local.SESSION_BACKENDS or name in local.CONTINUITY_BACKENDS:
             metrics = (
@@ -473,7 +493,7 @@ def results(path, names, *, volume=False):
             properties = case.find("properties")
             if properties is None:
                 properties = ET.SubElement(case, "properties")
-            for key, value in MANIFEST.items():
+            for key, value in manifest_observations(name).items():
                 ET.SubElement(properties, "property", name=key, value=value)
     ET.ElementTree(suite).write(path)
     return suite
@@ -956,7 +976,7 @@ def test_exact_inventory(tmp_path):
         cases, metrics = local.verify_results(path, matrix)
         if expected:
             assert metrics.pop("native_manifests") == {
-                name: MANIFEST for name in NATIVE_CASES
+                name: manifest_observations(name) for name in NATIVE_CASES
             }
         if matrix is local.SERVER:
             assert len(metrics.pop("relay_sessions")) == 15
@@ -1027,7 +1047,7 @@ def test_cutover_measurements_ignore_unrelated_properties(tmp_path):
         catalog: replacement_evidence(catalog) for catalog in ("raft", "quepaxa")
     }
     assert measurements.pop("native_manifests") == {
-        name: MANIFEST for name in NATIVE_CASES
+        name: manifest_observations(name) for name in NATIVE_CASES
     }
     assert measurements == {**TIMINGS, "aes_restore_to_verified_read_seconds": 10.876}
 
@@ -1280,7 +1300,9 @@ def test_signed_native_runner_pins_dependencies_and_case_evidence(
     local.main()
     report = json.loads(capsys.readouterr().out)
     assert report["passed"] == cases
-    assert report["native_manifests"] == {name: MANIFEST for name in cases}
+    assert report["native_manifests"] == {
+        name: manifest_observations(name) for name in cases
+    }
     assert set(report["sha256"]) == {"antfly", "openssl", "libcrypto"}
     assert report["sha256"]["libcrypto"] == hashlib.sha256(b"local library").hexdigest()
     if selected:
@@ -1310,8 +1332,14 @@ def test_native_manifest_library_required_before_dispatch(
         )
 
 
-@pytest.mark.parametrize("name", sorted(NATIVE_CASES))
-@pytest.mark.parametrize("field", sorted(MANIFEST))
+@pytest.mark.parametrize(
+    "name,field",
+    [
+        (name, field)
+        for name in sorted(NATIVE_CASES)
+        for field in sorted(manifest_observations(name))
+    ],
+)
 @pytest.mark.parametrize("change", ["missing", "duplicate", "misplaced", "changed"])
 def test_native_signature_evidence_is_per_case(tmp_path, name, field, change):
     path = tmp_path / "report.xml"
@@ -1451,6 +1479,7 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-raft-derived-grants", 42, {"antfly"}),
         ("encrypted-derived-grants", 27, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
+        ("data-account-rotation", 2, {"antfly"}),
         ("encrypted-replica-recovery", 68, {"antfly"}),
         ("encrypted-secondary-index-recovery", 32, {"antfly"}),
         ("encrypted-quepaxa-restore", 4, {"antfly"}),
@@ -1563,6 +1592,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 or focus
                 in (
                     local.VERIFIER_FOCUS,
+                    local.DATA_ACCOUNT_FOCUS,
                     local.REPLICA_FOCUS,
                     local.RESTORE_FOCUS,
                     local.SECONDARY_FOCUS,
@@ -1585,6 +1615,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml=")
         )
         mounted = focus in (
+            local.DATA_ACCOUNT_FOCUS,
             local.PEER_DISK_FOCUS,
             local.DERIVED_FOCUS,
             local.ROTATION_FOCUS,
@@ -1604,6 +1635,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             "1"
             if focus
             in (
+                local.DATA_ACCOUNT_FOCUS,
                 local.REPLICA_FOCUS,
                 local.RESTORE_FOCUS,
                 local.SECONDARY_FOCUS,
@@ -1698,11 +1730,20 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             }
             for backend in ("raft", "quepaxa")
         }
+    if focus == local.DATA_ACCOUNT_FOCUS:
+        assert report["data_account_rotation"] == {
+            backend: [
+                {"voter": 4, "provider": "primary", "verified_directories": 4},
+                {"voter": 5, "provider": "metadata", "verified_directories": 4},
+                {"voter": 6, "provider": "accounts", "verified_directories": 4},
+            ]
+            for backend in ("raft", "quepaxa")
+        }
     if focus == local.PEER_DISK_FOCUS:
         assert report["peer_recovery"] == {
-            name: dict(backend="raft", verified_directories=51)
+            name: dict(backend="raft", verified_directories=54)
             if "test_data_raft_" in name
-            else dict(backend="quepaxa", verified_directories=27)
+            else dict(backend="quepaxa", verified_directories=30)
             for name in expected
         }
     if focus == local.GO_TLS_FOCUS:
@@ -1835,7 +1876,12 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 if focus == local.TENANT_VOLUME_FOCUS
                 else {"verified_remounts": count}
                 if focus
-                in (local.NATIVE_FOCUS, local.STANDBY_FOCUS, local.PEER_DISK_FOCUS)
+                in (
+                    local.NATIVE_FOCUS,
+                    local.STANDBY_FOCUS,
+                    local.PEER_DISK_FOCUS,
+                    local.DATA_ACCOUNT_FOCUS,
+                )
                 else {}
             ),
         }
@@ -2129,6 +2175,40 @@ def test_encrypted_checkpoint_focus_requires_evidence_from_each_case(tmp_path, f
 
 
 @pytest.mark.parametrize(
+    "change", ["missing", "extra", "moved", "backend", "role", "count", "mount"]
+)
+def test_cold_account_recovery_requires_each_voter_and_provider(tmp_path, change):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.DATA_ACCOUNT_FOCUS]
+    name = "test_data_auth_rotation.py::test_data_voter_account_rotation[raft]"
+    suite = results(path, [name], volume=change != "mount")
+    if change == "mount":
+        with pytest.raises(ValueError, match="encrypted volume evidence"):
+            local.verify_results(path, matrix, selection=[name])
+        return
+    props = suite[0].find("properties")
+    item = props.find("property[@name='cold_data_account']")
+    if change == "missing":
+        props.remove(item)
+    elif change == "extra":
+        props.append(item)
+    elif change == "moved":
+        ET.SubElement(suite, "properties").append(item)
+    else:
+        item.set(
+            "value",
+            {
+                "backend": "quepaxa:4:primary:4",
+                "role": "raft:4:metadata:4",
+                "count": "raft:4:primary:3",
+            }[change],
+        )
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="cold data account recovery"):
+        local.verify_results(path, matrix, selection=[name])
+
+
+@pytest.mark.parametrize(
     "case_name", sorted(local.expected_cases(local.FOCUSED[local.PEER_DISK_FOCUS]))
 )
 @pytest.mark.parametrize(
@@ -2147,7 +2227,7 @@ def test_peer_recovery_requires_each_voter_store(tmp_path, case_name, change):
         props.append(receipt)
     elif change == "wrong-backend":
         receipt.set(
-            "value", "quepaxa:27" if "test_data_raft_" in case_name else "raft:51"
+            "value", "quepaxa:30" if "test_data_raft_" in case_name else "raft:54"
         )
     elif change == "without-auth":
         backend, stores = receipt.get("value").split(":")
