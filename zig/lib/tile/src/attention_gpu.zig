@@ -1182,6 +1182,7 @@ pub fn renderKernel(comptime att: Attention, comptime lang: Lang) []const u8 {
                 .registers => renderMatrixRegisters(att, d),
                 .fragments => renderMatrixFragments(att, d),
                 .warp_rows => renderMatrixWarpRows(att, d),
+                .simd_rows => renderMatrixSimdRows(att, d),
             },
             .key_tile => unreachable,
         };
@@ -2086,3 +2087,94 @@ const turbo3_rows =
     \\}}
     \\
 ;
+
+/// Metal simdgroup-matrix flash rows (`MatrixAccumulate.simd_rows`): one
+/// threadgroup per `query_rows = 8 * warps` queries of one head. Each
+/// simdgroup stages its 8 query rows (scaled, at the F16 operand rounding)
+/// and loads them as `head_dim / 8` F16 fragments. Per key tile of
+/// `key_cols`: every thread stages K and V as F16; each simdgroup forms its
+/// 8 x `key_cols` scores with simdgroup MMAs against transposed K fragments
+/// and stores them to its scratch; four lanes per row take the tile maximum
+/// and the F32 probabilities `exp(s - m)` (F16 for P*V), fold the running
+/// denominator, and write the correction on an 8 x 8 diagonal; the output
+/// fragments are rescaled by that diagonal and accumulate P*V. The output
+/// leaves through the scratch as `acc * (1 / denominator)`.
+fn renderMatrixSimdRows(comptime att: Attention, comptime d: Dialect) []const u8 {
+    if (d.cu()) @compileError("the simd-row matrix schedule is Metal only");
+    const X = Exprs(att, d);
+    const m = att.schedule.matrix_tile;
+    const W: u32 = m.warps;
+    const N: u32 = m.key_cols;
+    const D: u32 = att.head_dim;
+    const R: u32 = m.query_rows;
+    // Simdgroups per 8-row tile; each owns key and output columns c, c + G, ...
+    const G = 8 * W / R;
+    const KP = D + 8;
+    const T = 32 * W;
+    // Lanes per row, keys per lane, rows per simdgroup and row-tile scratch pitch.
+    const LPR = 4 * G;
+    const C = N / LPR;
+    const RS = 8 / G;
+    const SP: u32 = @max(N, D);
+    const OC = (D / 8 + G - 1) / G;
+    const bar = if (G == 1) "simdgroup_barrier(mem_flags::mem_threadgroup);" else "threadgroup_barrier(mem_flags::mem_threadgroup);";
+    const ex = struct {
+        fn f(comptime x: []const u8) []const u8 {
+            return Dialect.exp(.{ .lang = .metal }, att.softmax.exp, x);
+        }
+    }.f;
+    var s = signature(att, d, att.name, T, .out, false, group_builtins);
+    s = s ++ fmt("    threadgroup half ks[{d}], vs[{d}], probs[{d}];\n    threadgroup float scratch[{d}], diag[{d}];\n", .{ N * KP, N * KP, R * N, R * SP, (R / 8) * 64 });
+    s = s ++ "    const uint h = tg.y;\n    const uint b = tg.z;\n    if (h >= p.heads || b >= p.batch) return;\n" ++ X.prologue();
+    s = s ++ fmt("    const uint rt = sg / {d}u, cg = sg % {d}u;\n    const uint row0 = tg.x * {d}u + rt * 8u;\n", .{ G, G, R });
+    s = s ++ fmt("    threadgroup float *ss = scratch + rt * {d}u;\n    threadgroup half *ps = probs + rt * {d}u;\n    threadgroup float *dg = diag + rt * 64u;\n    threadgroup half *qq = (threadgroup half *)ss;\n", .{ 8 * SP, 8 * N });
+    // Width 4 stages four head columns per access: packed loads, half4 stores.
+    const VW: u32 = m.vector;
+    const pk = struct {
+        fn f(comptime e: attention.Element, comptime buf: []const u8, comptime at: []const u8) []const u8 {
+            return "float4(*(device const packed_" ++ Dialect.elemType(.{ .lang = .metal }, e) ++ "4 *)(" ++ buf ++ " + " ++ at ++ "))";
+        }
+    }.f;
+    if (VW == 4) {
+        s = s ++ fmt("    for (uint x = cg * 32u + lane; x < {d}u; x += {d}u) {{\n        const uint r = x / {d}u, c = (x % {d}u) * 4u, i = row0 + r;\n", .{ 2 * D, 32 * G, D / 4, D / 4 });
+        s = s ++ fmt("        *(threadgroup half4 *)(qq + r * {d}u + c) = half4(i < q_len ? ", .{KP}) ++ pk(att.storage.q, "q", X.qIdx("i", "c")) ++ " * " ++ X.scale() ++ " : float4(0.0f));\n    }\n";
+    } else {
+        const q_load = d.load(att.storage.q, "q[" ++ X.qIdx("i", "c") ++ "]");
+        s = s ++ fmt("    for (uint x = cg * 32u + lane; x < {d}u; x += {d}u) {{\n        const uint r = x / {d}u, c = x % {d}u, i = row0 + r;\n", .{ 8 * D, 32 * G, D, D });
+        s = s ++ fmt("        qq[r * {d}u + c] = half(i < q_len ? ", .{KP}) ++ q_load ++ " * " ++ X.scale() ++ " : 0.0f);\n    }\n";
+    }
+    s = s ++ fmt("    for (uint x = cg * 32u + lane; x < 64u; x += {d}u) dg[x] = 0.0f;\n    {s}\n", .{ 32 * G, bar });
+    s = s ++ fmt("    simdgroup_half8x8 qf[{d}];\n    for (uint e = 0u; e < {d}u; ++e) simdgroup_load(qf[e], qq + e * 8u, {d});\n", .{ D / 8, D / 8, KP });
+    s = s ++ fmt("    simdgroup_float8x8 o[{d}];\n    for (uint c = 0u; c < {d}u; ++c) o[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n", .{ OC, OC });
+    s = s ++ fmt("    const uint row = cg * {d}u + lane / {d}u, part = lane % {d}u;\n    float m = -INFINITY, l = 0.0f;\n", .{ RS, LPR, LPR });
+    s = s ++ fmt("    for (uint k0 = 0u; k0 < k_len; k0 += {d}u) {{\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n", .{N});
+    if (VW == 4) {
+        s = s ++ fmt("        for (uint x = tid; x < {d}u; x += {d}u) {{\n            const uint n = x / {d}u, c = (x % {d}u) * 4u, key = k0 + n;\n", .{ N * D / 4, T, D / 4, D / 4 });
+        s = s ++ fmt("            *(threadgroup half4 *)(ks + n * {d}u + c) = half4(key < k_len ? ", .{KP}) ++ pk(att.storage.k, "k", X.kIdx("key", "c")) ++ " : float4(0.0f));\n";
+        s = s ++ fmt("            *(threadgroup half4 *)(vs + n * {d}u + c) = half4(key < k_len ? ", .{KP}) ++ pk(att.storage.v, "v", X.vIdx("key", "c")) ++ " : float4(0.0f));\n        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    } else {
+        s = s ++ fmt("        for (uint x = tid; x < {d}u; x += {d}u) {{\n            const uint n = x / {d}u, c = x % {d}u, key = k0 + n;\n", .{ N * D, T, D, D });
+        s = s ++ fmt("            ks[n * {d}u + c] = half(key < k_len ? ", .{KP}) ++ d.load(att.storage.k, "k[" ++ X.kIdx("key", "c") ++ "]") ++ " : 0.0f);\n";
+        s = s ++ fmt("            vs[n * {d}u + c] = half(key < k_len ? ", .{KP}) ++ d.load(att.storage.v, "v[" ++ X.vIdx("key", "c") ++ "]") ++ " : 0.0f);\n        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    }
+    s = s ++ fmt("        for (uint j = cg; j < {d}u; j += {d}u) {{\n            simdgroup_float8x8 sc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n            for (uint e = 0u; e < {d}u; ++e) {{\n", .{ N / 8, G, D / 8 });
+    s = s ++ fmt("                simdgroup_half8x8 kt;\n                simdgroup_load(kt, ks + j * {d}u + e * 8u, {d}, ulong2(0, 0), true);\n                simdgroup_multiply_accumulate(sc, qf[e], kt, sc);\n            }}\n", .{ 8 * KP, KP });
+    s = s ++ fmt("            simdgroup_store(sc, ss + j * 8u, {d});\n        }}\n        {s}\n", .{ SP, bar });
+    s = s ++ fmt("        float sv[{d}];\n        float mx = -INFINITY;\n        for (uint c = 0u; c < {d}u; ++c) {{\n            const uint n = part * {d}u + c;\n", .{ C, C, C });
+    s = s ++ fmt("            sv[c] = k0 + n < k_len ? ss[row * {d}u + n] : -INFINITY;\n            mx = max(mx, sv[c]);\n        }}\n", .{SP});
+    inline for (0..std.math.log2_int(u32, LPR)) |bit| s = s ++ fmt("        mx = max(mx, simd_shuffle_xor(mx, {d}u));\n", .{@as(u32, 1) << @intCast(bit)});
+    s = s ++ "        const float m_new = max(m, mx);\n        const float corr = isfinite(m) ? " ++ ex("m - m_new") ++ " : 0.0f;\n        float sum = 0.0f;\n";
+    s = s ++ fmt("        for (uint c = 0u; c < {d}u; ++c) {{\n            const float pr = isfinite(m_new) ? ", .{C}) ++ ex("sv[c] - m_new") ++ fmt(" : 0.0f;\n            ps[row * {d}u + part * {d}u + c] = half(pr);\n            sum += pr;\n        }}\n", .{ N, C });
+    inline for (0..std.math.log2_int(u32, LPR)) |bit| s = s ++ fmt("        sum += simd_shuffle_xor(sum, {d}u);\n", .{@as(u32, 1) << @intCast(bit)});
+    s = s ++ "        l = l * corr + sum;\n        m = m_new;\n";
+    s = s ++ fmt("        if (part == 0u) dg[row * 8u + row] = corr;\n        {s}\n", .{bar});
+    s = s ++ fmt("        simdgroup_float8x8 dm;\n        simdgroup_load(dm, dg, 8);\n        for (uint c = 0u; c < {d}u; ++c) if (cg + c * {d}u < {d}u) simdgroup_multiply(o[c], dm, o[c]);\n", .{ OC, G, D / 8 });
+    s = s ++ fmt("        for (uint j = 0u; j < {d}u; ++j) {{\n            simdgroup_half8x8 pf;\n            simdgroup_load(pf, ps + j * 8u, {d});\n            for (uint c = 0u; c < {d}u; ++c) {{\n                const uint col = cg + c * {d}u;\n                if (col >= {d}u) break;\n", .{ N / 8, N, OC, G, D / 8 });
+    s = s ++ fmt("                simdgroup_half8x8 vf;\n                simdgroup_load(vf, vs + j * {d}u + col * 8u, {d});\n                simdgroup_multiply_accumulate(o[c], pf, vf, o[c]);\n            }}\n        }}\n    }}\n", .{ 8 * KP, KP });
+    // Every simdgroup of the tile read its scores before the softmax barrier,
+    // so the output may overwrite the score scratch without another one.
+    s = s ++ fmt("    for (uint c = 0u; c < {d}u; ++c) if (cg + c * {d}u < {d}u) simdgroup_store(o[c], ss + (cg + c * {d}u) * 8u, {d});\n    {s}\n", .{ OC, G, D / 8, G, SP, bar });
+    s = s ++ "    const float inv = l > 0.0f ? 1.0f / l : 0.0f;\n    const uint i = row0 + row;\n";
+    s = s ++ fmt("    if (i < q_len) for (uint c = part; c < {d}u; c += {d}u) out[", .{ D, LPR }) ++ X.oIdx("i", "c") ++ "] = " ++ X.store(fmt("ss[row * {d}u + c] * inv", .{SP})) ++ ";\n";
+    return s ++ "}\n";
+}

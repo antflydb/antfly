@@ -25,7 +25,7 @@
 //! | `antfly_rgb_patch_rows_bf16` | 20x20 RGB8 patches to normalized rows; pixels past the image extent read as -1 |
 //! | `antfly_patch_position_bf16` | class row plus bilinear sample of a 32x32 learned position grid |
 //! | `antfly_patch_rotary_bf16` | in-place 2D rotary rotation of Q and K: 16 x frequencies then 16 y frequencies per 64-wide head |
-//! | `antfly_bidirectional_attention_d64_bf16` | head-dim 64 full attention: 64 queries of one head per threadgroup, two threads per query, 32-key K/V tiles in threadgroup memory, online softmax |
+//! | `antfly_attention_simd_rows_d64_bf16` | head-dim 64 full attention rendered from the `attention` description below: 64 queries of one head per threadgroup, F16 simdgroup-matrix QK and PV over 32-key tiles, online softmax in F32 |
 //! | `antfly_layer_scale_residual_bf16` | `hidden += bf16(update * gamma)` |
 //! | `antfly_erf_gelu_bf16` | in-place erf-form GELU through a five-term erf polynomial |
 //! | `antfly_merge_patch_rows_bf16` | concatenates each 2x2 patch neighborhood into one row |
@@ -105,51 +105,7 @@ pub const metal_source =
     \\    }
     \\}
     \\
-    \\// native-program:entry antfly_bidirectional_attention_d64_bf16
-    \\kernel void antfly_bidirectional_attention_d64_bf16(
-    \\    device bfloat *out [[buffer(0)]], device const bfloat *q [[buffer(1)]],
-    \\    device const bfloat *k [[buffer(2)]], device const bfloat *v [[buffer(3)]],
-    \\    constant PatchTransformerParams &p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
-    \\    uint tid [[thread_index_in_threadgroup]]) {
-    \\    // 32 keys of K and V as F32, dimension d of a key at slot 2 * (d % 32) + d / 32 so the two
-    \\    // halves of a query read neighbouring words.
-    \\    threadgroup float keys[32 * 64], values[32 * 64];
-    \\    const uint head = tg.y, half_dim = tid & 1u, query = tg.x * 64u + (tid >> 1u);
-    \\    const ulong at = ulong(min(query, p.rows - 1u)) * p.width + head * 64u + half_dim * 32u;
-    \\    float qs[32], acc[32];
-    \\    for (uint d = 0; d < 32u; ++d) { qs[d] = float(q[at + d]); acc[d] = 0.0f; }
-    \\    float maximum = -INFINITY, mass = 0.0f;
-    \\    for (uint start = 0; start < p.rows; start += 32u) {
-    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\        for (uint i = tid; i < 32u * 64u; i += 128u) {
-    \\            const uint key = start + i / 64u, d = i % 64u, slot = (i / 64u) * 64u + 2u * (d % 32u) + d / 32u;
-    \\            const ulong from = ulong(key) * p.width + head * 64u + d;
-    \\            keys[slot] = key < p.rows ? float(k[from]) : 0.0f;
-    \\            values[slot] = key < p.rows ? float(v[from]) : 0.0f;
-    \\        }
-    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\        const uint count = min(32u, p.rows - start);
-    \\        for (uint j = 0; j < count; ++j) {
-    \\            threadgroup const float *kr = keys + j * 64u + half_dim, *vr = values + j * 64u + half_dim;
-    \\            float partial = 0.0f;
-    \\            for (uint d = 0; d < 32u; ++d) partial = fma(qs[d], kr[2u * d], partial);
-    \\            const float score = (partial + simd_shuffle_xor(partial, 1u)) * 0.125f;
-    \\            // The online softmax rescales only when a key raises the running peak.
-    \\            const float next = max(score, maximum), add = exp(score - next);
-    \\            if (score > maximum) {
-    \\                const float old = exp(maximum - next);
-    \\                for (uint d = 0; d < 32u; ++d) acc[d] = fma(add, vr[2u * d], acc[d] * old);
-    \\                mass = fma(mass, old, add);
-    \\            } else {
-    \\                for (uint d = 0; d < 32u; ++d) acc[d] = fma(add, vr[2u * d], acc[d]);
-    \\                mass += add;
-    \\            }
-    \\            maximum = next;
-    \\        }
-    \\    }
-    \\    if (query < p.rows) for (uint d = 0; d < 32u; ++d) out[at + d] = bfloat(acc[d] / mass);
-    \\}
-    \\
+++ attention_entry ++
     \\// native-program:entry antfly_layer_scale_residual_bf16
     \\kernel void antfly_layer_scale_residual_bf16(
     \\    device bfloat *hidden [[buffer(0)]], device const bfloat *update [[buffer(1)]],
@@ -224,13 +180,35 @@ pub const metal_source =
 ;
 
 const std = @import("std");
+const attention_ir = @import("attention.zig");
+const attention_gpu = @import("attention_gpu.zig");
+
+/// Full bidirectional attention over the BF16 Q, K and V matrices (rows x
+/// width, one 64-wide head per 64 columns). Launch it with `attention_ir.launch`
+/// and `attention_ir.Params{ .batch = 1, .tq = rows, .tk = rows, .heads =
+/// width / 64, .ld_* = width, .scale = 0.125 }`. Operands round to F16 (the
+/// query after scaling), scores, the online state and the accumulation stay
+/// F32, and the output rounds once to BF16. Validated against the F64
+/// reference; Q and K entries must stay inside the F16 range.
+pub const attention: attention_ir.Attention = .{
+    .name = "antfly_attention_simd_rows_d64_bf16",
+    .head_dim = 64,
+    .layout = .token_major,
+    .schedule = .{ .matrix_tile = .{ .query_rows = 64, .key_cols = 32, .warps = 8, .skew = 8, .accumulate = .simd_rows, .vector = 4 } },
+    .storage = .{ .q = .bf16, .k = .bf16, .v = .bf16, .out = .bf16, .operand = .f16, .probabilities = .f16 },
+    .mask = .{ .causal = .none },
+    .scale = .{ .source = .param, .apply = .query },
+    .softmax = .{ .finite_guard = true, .final = .reciprocal },
+};
+
+const attention_entry = "// native-program:entry " ++ attention.name ++ "\n" ++ attention_gpu.renderKernel(attention, .metal) ++ "\n";
 
 test "patch transformer bf16 Metal source carries its eight stages in order" {
     const entries = [_][]const u8{
         "antfly_rgb_patch_rows_bf16",
         "antfly_patch_position_bf16",
         "antfly_patch_rotary_bf16",
-        "antfly_bidirectional_attention_d64_bf16",
+        attention.name,
         "antfly_layer_scale_residual_bf16",
         "antfly_erf_gelu_bf16",
         "antfly_merge_patch_rows_bf16",

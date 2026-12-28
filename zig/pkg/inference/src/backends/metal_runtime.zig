@@ -58695,6 +58695,65 @@ test "Metal causal depthwise stencil normalizes and stages independent BF16 hist
     }
 }
 
+test "Metal patch transformer attention matches the F64 reference" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    const tile = @import("antfly_tile");
+    var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    // A ragged last query tile and key tile, four 64-wide heads.
+    const rows: u32 = 197;
+    const width: u32 = 256;
+    const n = rows * width;
+    const host = try allocator.alloc(f32, 4 * n);
+    defer allocator.free(host);
+    const bits = try allocator.alloc(u16, 4 * n);
+    defer allocator.free(bits);
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    for (host[0 .. 3 * n], bits[0 .. 3 * n]) |*value, *word| {
+        word.* = @intCast(@as(u32, @bitCast(prng.random().float(f32) * 4 - 2)) >> 16);
+        value.* = @bitCast(@as(u32, word.*) << 16);
+    }
+    var tensors: [4]MetalTensor = undefined;
+    var count: usize = 0;
+    defer for (tensors[0..count]) |*tensor| tensor.deinit();
+    for (&tensors, 0..) |*tensor, index| {
+        tensor.* = try MetalTensor.deviceAllocateTyped(allocator, runtime, .i16, .shared, &.{@intCast(n)});
+        count += 1;
+        // Tensor 0 is the output; 1, 2 and 3 are Q, K and V.
+        if (index > 0) try tensor.uploadBytes(std.mem.sliceAsBytes(bits[(index - 1) * n .. index * n]));
+    }
+    try beginFrame(runtime);
+    errdefer cancelFrame(runtime) catch {};
+    try PatchTransformerBf16.encode(.attention, runtime, .{ .rows = rows, .width = width }, .{ &tensors[0], &tensors[1], &tensors[2], &tensors[3] });
+    try submitFrame(runtime);
+    try waitFrame(runtime);
+    try tensors[0].downloadBytesInto(std.mem.sliceAsBytes(bits[3 * n ..]));
+    const want = host[3 * n ..];
+    try tile.attention.reference(tile.patch_transformer_bf16.attention, .{
+        .q = host[0..n],
+        .k = host[n .. 2 * n],
+        .v = host[2 * n .. 3 * n],
+        .out = want,
+        .tq = rows,
+        .tk = rows,
+        .heads = width / 64,
+        .ld_q = width,
+        .ld_k = width,
+        .ld_v = width,
+        .ld_o = width,
+        .scale = 0.125,
+    });
+    var worst: f32 = 0;
+    for (bits[3 * n ..], want) |word, expected| {
+        const got: f32 = @bitCast(@as(u32, word) << 16);
+        // Half a BF16 ulp of the output (2^-8 relative) plus the F16 operands.
+        worst = @max(worst, @abs(got - expected) - @abs(expected) / 256);
+    }
+    try std.testing.expect(worst < 1e-3);
+}
+
 /// Typed BF16 patch transformer operations on an already-owned frame.
 pub const PatchTransformerBf16 = struct {
     pub const Stage = enum(c_uint) { patches, positions, rotary, attention, residual, gelu, merge, norm };
@@ -58709,6 +58768,14 @@ pub const PatchTransformerBf16 = struct {
     };
     const Buffer = RoutedBlockScaledProjection.Buffer;
     extern fn antfly_metal_dispatch_patch_transformer(runtime: *RawMetalDecodeRuntime, views: *const [5]Buffer, params: *const Params, stage: Stage) c_int;
+    // The attention stage passes lib/tile attention parameters, mirrored in C
+    // as antfly_metal_tile_attention_params, and launches as the description says.
+    comptime {
+        const tile = @import("antfly_tile");
+        std.debug.assert(@sizeOf(tile.attention.Params) == 80);
+        const launch = tile.attention.launch(tile.patch_transformer_bf16.attention, .{ .batch = 1, .tq = 129, .tk = 129, .heads = 16 });
+        std.debug.assert(launch.grid[0] == 3 and launch.grid[1] == 16 and launch.grid[2] == 1 and launch.threads == 256 and launch.shared_bytes == 0);
+    }
 
     pub fn encode(comptime stage: Stage, runtime: *RawMetalDecodeRuntime, params: Params, tensors: anytype) !void {
         if (!hasActiveFrame(runtime)) return error.MetalFrameRequired;

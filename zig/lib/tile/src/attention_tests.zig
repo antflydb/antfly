@@ -530,6 +530,39 @@ test "warp-row flash tiles match the F64 oracle and render the flash schedule" {
     try std.testing.expectError(error.WarpRowsShape, attention.validate(.{ .name = "x", .head_dim = 64, .schedule = .{ .matrix_tile = .{ .query_rows = 32, .warps = 4, .accumulate = .warp_rows } }, .storage = .{ .operand = .f16, .probabilities = .f16 }, .softmax = .{ .finite_guard = true } }));
 }
 
+test "simd-row attention renders Metal column groups and packed staging" {
+    const one = comptime simdRows(64, 8, 64, 4);
+    const src = comptime gpu.renderKernel(one, .metal);
+    try std.testing.expect(contains(src, "threadgroup half ks[2304], vs[2304], probs[2048];"));
+    try std.testing.expect(contains(src, "packed_bfloat4"));
+    try std.testing.expect(contains(src, "simdgroup_barrier(mem_flags::mem_threadgroup);"));
+    try std.testing.expectEqual(@as(u32, 0), attention.launch(one, .{ .batch = 1, .tq = 197, .tk = 197, .heads = 16 }).shared_bytes);
+    // Four simdgroups per 8-row tile split key and output columns.
+    const four = comptime simdRows(72, 8, 16, 1);
+    const split = comptime gpu.renderKernel(four, .metal);
+    try std.testing.expect(contains(split, "const uint rt = sg / 4u, cg = sg % 4u;"));
+    try std.testing.expect(contains(split, "mx = max(mx, simd_shuffle_xor(mx, 8u));"));
+    try std.testing.expect(contains(split, "for (uint j = cg; j < 4u; j += 4u)"));
+    const V = attention.validate;
+    try std.testing.expectError(error.SimdRowsShape, V(comptime simdRows(64, 8, 24, 1)));
+    // 64 rows at head width 72 need more than 32 KiB of threadgroup memory.
+    try std.testing.expectError(error.SimdRowsShape, V(comptime simdRows(72, 8, 64, 4)));
+    try std.testing.expectError(error.MatrixVector, V(comptime simdRows(66, 8, 64, 4)));
+}
+
+fn simdRows(comptime d: u32, comptime warps: u32, comptime rows: u32, comptime vector: u32) Attention {
+    return .{
+        .name = "simd_rows_test",
+        .head_dim = d,
+        .layout = .token_major,
+        .schedule = .{ .matrix_tile = .{ .query_rows = rows, .key_cols = 32, .warps = warps, .skew = 8, .accumulate = .simd_rows, .vector = vector } },
+        .storage = .{ .q = .bf16, .k = .bf16, .v = .bf16, .out = .bf16, .operand = .f16, .probabilities = .f16 },
+        .mask = .{ .causal = .none },
+        .scale = .{ .source = .param, .apply = .query },
+        .softmax = .{ .finite_guard = true, .final = .reciprocal },
+    };
+}
+
 test "key-tile attention renders the WebGPU kernels" {
     const content: Attention = .{
         .name = "tile_flash_attention_decode",

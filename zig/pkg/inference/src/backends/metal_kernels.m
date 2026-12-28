@@ -17685,51 +17685,108 @@ static NSString *antfly_metal_shader_source(void) {
            "        k[at] = bfloat(fma(ke, cs, -ko * sn)); k[at + 1u] = bfloat(fma(ko, cs, ke * sn));\n"
            "    }\n"
            "}\n"
-           "\n"
            // tile-codegen:end vision.patch_transformer_bf16.2 family
            // tile-codegen:begin vision.patch_transformer_bf16.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           "kernel void antfly_bidirectional_attention_d64_bf16(\n"
-           "    device bfloat *out [[buffer(0)]], device const bfloat *q [[buffer(1)]],\n"
-           "    device const bfloat *k [[buffer(2)]], device const bfloat *v [[buffer(3)]],\n"
-           "    constant PatchTransformerParams &p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],\n"
-           "    uint tid [[thread_index_in_threadgroup]]) {\n"
-           "    // 32 keys of K and V as F32, dimension d of a key at slot 2 * (d % 32) + d / 32 so the two\n"
-           "    // halves of a query read neighbouring words.\n"
-           "    threadgroup float keys[32 * 64], values[32 * 64];\n"
-           "    const uint head = tg.y, half_dim = tid & 1u, query = tg.x * 64u + (tid >> 1u);\n"
-           "    const ulong at = ulong(min(query, p.rows - 1u)) * p.width + head * 64u + half_dim * 32u;\n"
-           "    float qs[32], acc[32];\n"
-           "    for (uint d = 0; d < 32u; ++d) { qs[d] = float(q[at + d]); acc[d] = 0.0f; }\n"
-           "    float maximum = -INFINITY, mass = 0.0f;\n"
-           "    for (uint start = 0; start < p.rows; start += 32u) {\n"
+           "#include <metal_stdlib>\n"
+           "using namespace metal;\n"
+           "#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS\n"
+           "#define ANTFLY_TILE_ATTENTION_EX_PARAMS\n"
+           "struct antfly_tile_attention_ex_params { uint batch; uint tq; uint tk; uint heads; uint ld_q; uint ld_k; uint ld_v; uint ld_o; uint causal; uint q_offset; uint window; uint relative_max; uint bias_batch; uint bias_head; uint bias_query; uint bias_key; uint splits; uint head_dim; uint bias_present; float scale; };\n"
+           "#endif\n"
+           "kernel void antfly_attention_simd_rows_d64_bf16(device const bfloat *q [[buffer(0)]],\n"
+           "    device const bfloat *k [[buffer(1)]],\n"
+           "    device const bfloat *v [[buffer(2)]],\n"
+           "    device bfloat *out [[buffer(3)]],\n"
+           "    constant antfly_tile_attention_ex_params &p [[buffer(4)]],\n"
+           "    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
+           "    threadgroup half ks[2304], vs[2304], probs[2048];\n"
+           "    threadgroup float scratch[4096], diag[512];\n"
+           "    const uint h = tg.y;\n"
+           "    const uint b = tg.z;\n"
+           "    if (h >= p.heads || b >= p.batch) return;\n"
+           "    const uint g = h;\n"
+           "    const uint q_len = p.tq;\n"
+           "    const uint k_len = p.tk;\n"
+           "    (void)g; (void)k_len;\n"
+           "    const uint rt = sg / 1u, cg = sg % 1u;\n"
+           "    const uint row0 = tg.x * 64u + rt * 8u;\n"
+           "    threadgroup float *ss = scratch + rt * 512u;\n"
+           "    threadgroup half *ps = probs + rt * 256u;\n"
+           "    threadgroup float *dg = diag + rt * 64u;\n"
+           "    threadgroup half *qq = (threadgroup half *)ss;\n"
+           "    for (uint x = cg * 32u + lane; x < 128u; x += 32u) {\n"
+           "        const uint r = x / 16u, c = (x % 16u) * 4u, i = row0 + r;\n"
+           "        *(threadgroup half4 *)(qq + r * 72u + c) = half4(i < q_len ? float4(*(device const packed_bfloat4 *)(q + (b * p.tq + i) * p.ld_q + h * 64u + c)) * p.scale : float4(0.0f));\n"
+           "    }\n"
+           "    for (uint x = cg * 32u + lane; x < 64u; x += 32u) dg[x] = 0.0f;\n"
+           "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    simdgroup_half8x8 qf[8];\n"
+           "    for (uint e = 0u; e < 8u; ++e) simdgroup_load(qf[e], qq + e * 8u, 72);\n"
+           "    simdgroup_float8x8 o[8];\n"
+           "    for (uint c = 0u; c < 8u; ++c) o[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+           "    const uint row = cg * 8u + lane / 4u, part = lane % 4u;\n"
+           "    float m = -INFINITY, l = 0.0f;\n"
+           "    for (uint k0 = 0u; k0 < k_len; k0 += 32u) {\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "        for (uint i = tid; i < 32u * 64u; i += 128u) {\n"
-           "            const uint key = start + i / 64u, d = i % 64u, slot = (i / 64u) * 64u + 2u * (d % 32u) + d / 32u;\n"
-           "            const ulong from = ulong(key) * p.width + head * 64u + d;\n"
-           "            keys[slot] = key < p.rows ? float(k[from]) : 0.0f;\n"
-           "            values[slot] = key < p.rows ? float(v[from]) : 0.0f;\n"
+           "        for (uint x = tid; x < 512u; x += 256u) {\n"
+           "            const uint n = x / 16u, c = (x % 16u) * 4u, key = k0 + n;\n"
+           "            *(threadgroup half4 *)(ks + n * 72u + c) = half4(key < k_len ? float4(*(device const packed_bfloat4 *)(k + (b * p.tk + key) * p.ld_k + g * 64u + c)) : float4(0.0f));\n"
+           "            *(threadgroup half4 *)(vs + n * 72u + c) = half4(key < k_len ? float4(*(device const packed_bfloat4 *)(v + (b * p.tk + key) * p.ld_v + g * 64u + c)) : float4(0.0f));\n"
            "        }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "        const uint count = min(32u, p.rows - start);\n"
-           "        for (uint j = 0; j < count; ++j) {\n"
-           "            threadgroup const float *kr = keys + j * 64u + half_dim, *vr = values + j * 64u + half_dim;\n"
-           "            float partial = 0.0f;\n"
-           "            for (uint d = 0; d < 32u; ++d) partial = fma(qs[d], kr[2u * d], partial);\n"
-           "            const float score = (partial + simd_shuffle_xor(partial, 1u)) * 0.125f;\n"
-           "            // The online softmax rescales only when a key raises the running peak.\n"
-           "            const float next = max(score, maximum), add = exp(score - next);\n"
-           "            if (score > maximum) {\n"
-           "                const float old = exp(maximum - next);\n"
-           "                for (uint d = 0; d < 32u; ++d) acc[d] = fma(add, vr[2u * d], acc[d] * old);\n"
-           "                mass = fma(mass, old, add);\n"
-           "            } else {\n"
-           "                for (uint d = 0; d < 32u; ++d) acc[d] = fma(add, vr[2u * d], acc[d]);\n"
-           "                mass += add;\n"
+           "        for (uint j = cg; j < 4u; j += 1u) {\n"
+           "            simdgroup_float8x8 sc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+           "            for (uint e = 0u; e < 8u; ++e) {\n"
+           "                simdgroup_half8x8 kt;\n"
+           "                simdgroup_load(kt, ks + j * 576u + e * 8u, 72, ulong2(0, 0), true);\n"
+           "                simdgroup_multiply_accumulate(sc, qf[e], kt, sc);\n"
            "            }\n"
-           "            maximum = next;\n"
+           "            simdgroup_store(sc, ss + j * 8u, 64);\n"
+           "        }\n"
+           "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        float sv[8];\n"
+           "        float mx = -INFINITY;\n"
+           "        for (uint c = 0u; c < 8u; ++c) {\n"
+           "            const uint n = part * 8u + c;\n"
+           "            sv[c] = k0 + n < k_len ? ss[row * 64u + n] : -INFINITY;\n"
+           "            mx = max(mx, sv[c]);\n"
+           "        }\n"
+           "        mx = max(mx, simd_shuffle_xor(mx, 1u));\n"
+           "        mx = max(mx, simd_shuffle_xor(mx, 2u));\n"
+           "        const float m_new = max(m, mx);\n"
+           "        const float corr = isfinite(m) ? precise::exp(m - m_new) : 0.0f;\n"
+           "        float sum = 0.0f;\n"
+           "        for (uint c = 0u; c < 8u; ++c) {\n"
+           "            const float pr = isfinite(m_new) ? precise::exp(sv[c] - m_new) : 0.0f;\n"
+           "            ps[row * 32u + part * 8u + c] = half(pr);\n"
+           "            sum += pr;\n"
+           "        }\n"
+           "        sum += simd_shuffle_xor(sum, 1u);\n"
+           "        sum += simd_shuffle_xor(sum, 2u);\n"
+           "        l = l * corr + sum;\n"
+           "        m = m_new;\n"
+           "        if (part == 0u) dg[row * 8u + row] = corr;\n"
+           "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        simdgroup_float8x8 dm;\n"
+           "        simdgroup_load(dm, dg, 8);\n"
+           "        for (uint c = 0u; c < 8u; ++c) if (cg + c * 1u < 8u) simdgroup_multiply(o[c], dm, o[c]);\n"
+           "        for (uint j = 0u; j < 4u; ++j) {\n"
+           "            simdgroup_half8x8 pf;\n"
+           "            simdgroup_load(pf, ps + j * 8u, 32);\n"
+           "            for (uint c = 0u; c < 8u; ++c) {\n"
+           "                const uint col = cg + c * 1u;\n"
+           "                if (col >= 8u) break;\n"
+           "                simdgroup_half8x8 vf;\n"
+           "                simdgroup_load(vf, vs + j * 576u + col * 8u, 72);\n"
+           "                simdgroup_multiply_accumulate(o[c], pf, vf, o[c]);\n"
+           "            }\n"
            "        }\n"
            "    }\n"
-           "    if (query < p.rows) for (uint d = 0; d < 32u; ++d) out[at + d] = bfloat(acc[d] / mass);\n"
+           "    for (uint c = 0u; c < 8u; ++c) if (cg + c * 1u < 8u) simdgroup_store(o[c], ss + (cg + c * 1u) * 8u, 64);\n"
+           "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    const float inv = l > 0.0f ? 1.0f / l : 0.0f;\n"
+           "    const uint i = row0 + row;\n"
+           "    if (i < q_len) for (uint c = part; c < 64u; c += 4u) out[(b * p.tq + i) * p.ld_o + h * 64u + c] = bfloat(ss[row * 64u + c] * inv);\n"
            "}\n"
            "\n"
            // tile-codegen:end vision.patch_transformer_bf16.3 family
@@ -49336,6 +49393,15 @@ typedef struct {
     float epsilon;
 } antfly_metal_patch_transformer_params;
 
+// Host mirror of lib/tile `attention.Params` (antfly_tile_attention_ex_params
+// in rendered kernels); metal_runtime.zig checks the size.
+typedef struct {
+    uint32_t batch, tq, tk, heads, ld_q, ld_k, ld_v, ld_o, causal, q_offset, window, relative_max;
+    uint32_t bias_batch, bias_head, bias_query, bias_key, splits, head_dim, bias_present;
+    float scale;
+} antfly_metal_tile_attention_params;
+_Static_assert(sizeof(antfly_metal_tile_attention_params) == 80, "tile attention parameter size drift");
+
 int antfly_metal_dispatch_patch_transformer(
     antfly_metal_decode_runtime *runtime, const antfly_metal_routed_buffer views[5],
     const antfly_metal_patch_transformer_params *p, unsigned stage
@@ -49352,7 +49418,7 @@ int antfly_metal_dispatch_patch_transformer(
     unsigned write_mask = 1;
     NSString *names[8] = {
         @"antfly_rgb_patch_rows_bf16", @"antfly_patch_position_bf16", @"antfly_patch_rotary_bf16",
-        @"antfly_bidirectional_attention_d64_bf16", @"antfly_layer_scale_residual_bf16",
+        @"antfly_attention_simd_rows_d64_bf16", @"antfly_layer_scale_residual_bf16",
         @"antfly_erf_gelu_bf16", @"antfly_merge_patch_rows_bf16", @"antfly_layer_norm_bf16",
     };
     switch (stage) {
@@ -49373,13 +49439,23 @@ int antfly_metal_dispatch_patch_transformer(
             required[0] = required[1] = matrix_bytes;
             write_mask = 3;
             break;
-        case 3:
-            // 64 queries of one 64-wide head per threadgroup.
+        case 3: {
+            // The lib/tile `patch_transformer_bf16.attention` description:
+            // Q, K, V, then the output, and the tile attention parameters;
+            // 64 queries of one 64-wide head per 256-thread threadgroup.
             if (p->width % 64u) return -1;
-            required[0] = required[1] = required[2] = required[3] = matrix_bytes;
-            x = (p->rows + 63u) / 64u;
-            y = p->width / 64u;
-            break;
+            const antfly_metal_routed_buffer tile_views[4] = {views[1], views[2], views[3], views[0]};
+            const size_t tile_required[4] = {matrix_bytes, matrix_bytes, matrix_bytes, matrix_bytes};
+            const size_t tile_alignment[4] = {8, 8, 8, 2};
+            const antfly_metal_tile_attention_params tile = {
+                .batch = 1, .tq = p->rows, .tk = p->rows, .heads = p->width / 64u,
+                .ld_q = p->width, .ld_k = p->width, .ld_v = p->width, .ld_o = p->width,
+                .splits = 1, .bias_present = 1, .scale = 0.125f,
+            };
+            return antfly_metal_encode_typed_stage(runtime, names[stage], &runtime->patch_transformer_pipeline[stage],
+                tile_views, tile_required, tile_alignment, 4, 1u << 3, &tile, sizeof(tile),
+                MTLSizeMake((p->rows + 63u) / 64u, p->width / 64u, 1), MTLSizeMake(256, 1, 1));
+        }
         case 4:
             required[0] = required[1] = matrix_bytes; required[2] = row_bytes;
             x = ((size_t)p->rows * p->width + 127u) / 128u;
