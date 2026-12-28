@@ -9995,6 +9995,24 @@ still serve calls inside an execution scope or a graph capture).
 The weights are 18,621 MiB of it; llama.cpp's whole process was 19,486 MiB.
 The released-weight Debug tests pass (4 of 4) with the shared regions.
 
+Served (ReleaseFast, plan, tile attention, quiet GPU before each arm),
+time to first token / device MiB, against llama.cpp in the same round:
+
+| Image (tokens) | Ops session | llama.cpp |
+| --- | --- | --- |
+| 640×480 (225) | 270 / 20,149 | 411 / 19,486 |
+| 1000×750 (508) | 444 / 20,245 | 615 / 19,486 |
+| invoice (296) | 314 / 20,142 | 473 / 19,486 |
+| two images (275) | 301 / 20,167 | 565 / 19,486 |
+| 1280×960 (801) | 723 / 20,431 | 928 / 19,486 |
+| 2048×1536 (2,061) | 2,325 / 21,491 | 2,320 / 19,486 |
+| 4096×4096 (10,642) | 39,829 / 24,385 | 5,454 / 19,486 (4,129 tokens) |
+
+Every size up to 2048×1536 is now within 10.3% of llama.cpp's device
+memory (it was 26.7 GB at 2048×1536), and 2048×1536 also got faster (2,754
+to 2,325 ms, now level with llama.cpp). 4096×4096 is still 25% over; its
+42,437-row vision tower is the open part.
+
 ### Not done
 
 - **Parity with vLLM.** Below 4096×4096 the ops session is 1.3–1.4× vLLM
