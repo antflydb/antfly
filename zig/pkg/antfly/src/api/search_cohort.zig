@@ -140,6 +140,8 @@ pub const CaptureQueue = struct {
         alignment_unchanged: usize = 0,
         alignment_parks: usize = 0,
         alignment_wakes: usize = 0,
+        capture_parks: usize = 0,
+        capture_wakes: usize = 0,
         alignment_empty: usize = 0,
         alignment_replay_lag: usize = 0,
         alignment_floor: usize = 0,
@@ -689,6 +691,8 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
         if (lane.finished > last.finished) last = lane;
         if (opts.capture_turn) |turn| {
             turn.window_retries +|= lane.turn.window_retries;
+            turn.capture_parks +|= lane.turn.capture_parks;
+            turn.capture_wakes +|= lane.turn.capture_wakes;
             turn.fence_misses +|= lane.turn.fence_misses;
             turn.prefix_misses +|= lane.turn.prefix_misses;
             for (&turn.capture_failures, lane.turn.capture_failures) |*sum, n| sum.* +|= n;
@@ -754,7 +758,9 @@ pub const Options = struct {
     deadline_ns: ?u64 = null,
     cancellation: ?CancellationToken = null,
 
-    fn pause(self: Options, budget: RoutingBudget, duration: u64, progress: ?ProgressWait) !bool {
+    const WaitKind = enum { capture, alignment };
+
+    fn pause(self: Options, budget: RoutingBudget, duration: u64, comptime kind: WaitKind, progress: ?ProgressWait) !bool {
         const hint = progress orelse {
             try budget.sleepNs(duration);
             return false;
@@ -762,14 +768,28 @@ pub const Options = struct {
         const start = budget.nowNs();
         if (try hint.wait(hint.ctx, hint.position, duration)) |woke| {
             if (self.capture_turn) |turn| {
-                turn.alignment_parks +|= 1;
-                turn.alignment_wakes +|= @intFromBool(woke);
+                if (kind == .capture) {
+                    turn.capture_parks +|= 1;
+                    turn.capture_wakes +|= @intFromBool(woke);
+                } else {
+                    turn.alignment_parks +|= 1;
+                    turn.alignment_wakes +|= @intFromBool(woke);
+                }
             }
             return woke;
         }
         // A changed prefix unblocks retry, never admission. No park was
         // registered, so do not count this as a worker notification.
-        if (hint.position_hint) |progress_hint| if (progress_hint.advanced(hint.ctx, hint.position)) return true;
+        if (hint.position_hint) |progress_hint| {
+            if (kind == .capture) {
+                // A failed pin has no admitted interval. A close between
+                // that attempt and registration can shorten this wait,
+                // but must never consume the alignment reader's hint.
+                try self.check();
+                try budget.checkpoint();
+                if (progress_hint.load(hint.ctx)) |current| if (current > hint.position) return true;
+            } else if (progress_hint.advanced(hint.ctx, hint.position)) return true;
+        }
         // Owner replacement, budget pressure, and recovery can all make
         // the completion cursor unsuitable. Keep the same retry deadline.
         const left = retryRemaining(duration, start, budget.nowNs());
@@ -777,9 +797,9 @@ pub const Options = struct {
         return false;
     }
 
-    fn sleep(self: Options, budget: RoutingBudget, duration: u64, comptime kind: enum { capture, alignment }, progress: ?ProgressWait) !bool {
-        const turn = self.capture_turn orelse return self.pause(budget, duration, progress);
-        if (turn.phase_start == null) return self.pause(budget, duration, progress);
+    fn sleep(self: Options, budget: RoutingBudget, duration: u64, comptime kind: WaitKind, progress: ?ProgressWait) !bool {
+        const turn = self.capture_turn orelse return self.pause(budget, duration, kind, progress);
+        if (turn.phase_start == null) return self.pause(budget, duration, kind, progress);
         turn.stopPhase();
         const start = time.monotonicNs();
         defer {
@@ -788,7 +808,7 @@ pub const Options = struct {
             counter.* +|= end -| start;
             turn.phase_start = end;
         }
-        return self.pause(budget, duration, progress);
+        return self.pause(budget, duration, kind, progress);
     }
 
     fn checkDomain(self: Options) !void {
@@ -1493,6 +1513,7 @@ const WindowRetry = struct {
     retries: u4 = 0,
     readmit: bool = false,
     resume_ns: u64 = 0,
+    pin_position: u64 = 0,
 
     // A null result defers this owner only. The caller can make progress
     // on other owners before the next attempt. Never retain a fence, pin
@@ -1506,7 +1527,13 @@ const WindowRetry = struct {
         if (self.retries != 0) {
             const left = self.resume_ns -| budget.nowNs();
             if (left != 0) {
-                _ = try opts.sleep(budget, left, .capture, null);
+                const progress: ?ProgressWait = if (self.pin_position != 0 and part.wait_position != null) .{
+                    .ctx = part.ctx,
+                    .position_hint = part.position_hint,
+                    .position = self.pin_position,
+                    .wait = part.wait_position.?,
+                } else null;
+                _ = try opts.sleep(budget, left, .capture, progress);
                 try opts.check();
                 try budget.checkpoint();
             }
@@ -1543,6 +1570,17 @@ const WindowRetry = struct {
             // reuse admission, and only before a pin or remount.
             self.readmit = remount or !part.recapturable or turn.phase != .fence;
             self.resume_ns = now +| wait;
+            // The native reader can outrun its owner's completed prefix.
+            // Sample only after a failed local published pin has unwound
+            // its fence, before this lane goes on to other owners. Never
+            // reuse this cursor across retries or as a visibility proof.
+            self.pin_position = 0;
+            if (wait != 0 and turn.phase == .pin and err == error.ReadUnavailable and
+                !defer_proof and opts.required_lineage != null and opts.companion == null and
+                opts.floor_time == null and opts.minimums.len == 0 and part.wait_position != null)
+            {
+                if (part.position_hint) |hint| self.pin_position = hint.load(part.ctx) orelse 0;
+            }
             self.retries += 1;
             return null;
         };
@@ -3795,6 +3833,126 @@ test "retained read client search cohort attributes only the work of each retrie
     first.add(.{ .elapsed_ns = 1, .cpu_ns = null });
     first.add(.{ .elapsed_ns = 1, .cpu_ns = 1 });
     try std.testing.expect(first.cpu_ns == null);
+}
+
+test "retained read client search cohort interrupts only failed published pin cooldowns on local apply" {
+    const ms = std.time.ns_per_ms;
+    const Scenario = enum { applied, raced, stationary, timeout, no_position, busy, cancelled, deadline };
+    const Probe = struct {
+        owner: Fixture.Owner,
+        scenario: Scenario,
+        ns: u64 = 0,
+        position: u64 = 41,
+        attempts: usize = 0,
+
+        fn get(raw: *anyopaque) *@This() {
+            return @fieldParentPtr("owner", Fixture.Owner.get(raw));
+        }
+        fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return .{ .nanoseconds = self.ns };
+        }
+        fn sleep(raw: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (timeout != .duration or timeout.duration.clock != .awake or self.owner.state.held != 0) return error.Canceled;
+            self.ns += @intCast(timeout.duration.raw.nanoseconds);
+        }
+        fn pin(raw: *anyopaque, a: std.mem.Allocator, fence: Fence) !Reader(Fixture.Pin) {
+            const self = get(raw);
+            const state = self.owner.state;
+            try std.testing.expectEqual(1, state.held);
+            // The first completion may be unrelated. A second failed pin
+            // must watch the new cursor and acquire another full proof.
+            if (state.displaced == 0 or (self.scenario == .applied and state.displaced == 1)) {
+                state.displaced += 1;
+                if (self.scenario == .busy) return error.Backpressured;
+                return error.ReadUnavailable;
+            }
+            return Fixture.Owner.pin(raw, a, fence);
+        }
+        fn current(raw: *anyopaque) ?u64 {
+            const self = get(raw);
+            self.owner.probed += 1;
+            if (self.scenario == .no_position or self.owner.state.held != 0) return null;
+            return self.position;
+        }
+        fn park(raw: *anyopaque, position: u64, duration: u64) !?bool {
+            const self = get(raw);
+            try std.testing.expectEqual(0, self.owner.state.held + self.owner.state.pinned);
+            try std.testing.expectEqual(self.position, position);
+            self.attempts += 1;
+            try std.testing.expectEqual(self.attempts * ms, duration);
+            switch (self.scenario) {
+                .timeout => {
+                    self.ns += duration;
+                    return false;
+                },
+                .cancelled => self.owner.state.signal.store(true, .release),
+                .applied, .raced => self.position += 1,
+                .stationary => {},
+                else => return error.TestUnexpectedResult,
+            }
+            self.ns += ms / 4;
+            if (self.scenario == .applied) return true;
+            // Registration lost a race, or was unavailable. Only a new
+            // completion can skip the rest of the original cooldown.
+            return null;
+        }
+    };
+
+    var ops = std.Io.failing.vtable.*;
+    ops.now = Probe.now;
+    ops.sleep = Probe.sleep;
+    const pool = try ParallelCapture.create(std.testing.allocator, std.testing.io, 1);
+    defer pool.destroy();
+    for (std.enums.values(Scenario)) |scenario| {
+        const window = visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = visibility_clock.Time.tick(3), .upper = visibility_clock.Time.tick(8) }, 42, 43);
+        var state = Fixture{ .independent = true, .width = 1, .windows = .{ window, window } };
+        var probe = Probe{ .owner = .{ .state = &state, .id = 4 }, .scenario = scenario };
+        var hint = PositionHint{ .load = Probe.current, .last_retry = 99 };
+        var part = probe.owner.participant("", null);
+        part.pin = Probe.pin;
+        part.recapturable = true;
+        part.position_hint = &hint;
+        part.wait_position = Probe.park;
+        var turn: CaptureQueue.Turn = .{};
+        var opts = Fixture.options;
+        opts.required_lineage = @splat(1);
+        opts.capture_turn = &turn;
+        opts.cancellation = .fromAtomic(&state.signal);
+        opts.replay_budget = .initIo(if (scenario == .deadline) ms else null, .{ .userdata = &probe, .vtable = &ops });
+        var readers: [1]Reader(Fixture.Pin) = undefined;
+        var pinned: usize = 0;
+        {
+            defer releaseReaders(Fixture.Pin, readers[0..pinned]);
+            const result = captureIndependentWindows(Fixture.Pin, .{ .open = &pinned }, &.{part}, &readers, opts, pool);
+            switch (scenario) {
+                .cancelled => try std.testing.expectError(error.Cancelled, result),
+                .deadline => try std.testing.expectError(error.ReadUnavailable, result),
+                else => try result,
+            }
+            const served = scenario != .cancelled and scenario != .deadline;
+            try std.testing.expectEqual(@as(usize, @intFromBool(served)), pinned);
+            try std.testing.expectEqual(pinned, state.validated);
+            try std.testing.expectEqual(pinned + state.displaced, state.admitted);
+            try std.testing.expectEqual(if (served) state.displaced else 0, turn.window_retries);
+        }
+        try std.testing.expectEqual(0, state.held + state.pinned);
+        try std.testing.expectEqual(99, hint.last_retry);
+        try std.testing.expectEqual(0, turn.alignment_parks + turn.alignment_wakes);
+        try std.testing.expectEqual(state.displaced, turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.pin)]);
+        const wakes: usize = if (scenario == .applied) 2 else 0;
+        try std.testing.expectEqual(wakes, turn.capture_wakes);
+        try std.testing.expectEqual(wakes + @as(usize, @intFromBool(scenario == .timeout)), turn.capture_parks);
+        const elapsed: u64 = switch (scenario) {
+            .deadline => 0,
+            .applied => ms / 2,
+            .raced, .cancelled => ms / 4,
+            else => ms,
+        };
+        try std.testing.expectEqual(elapsed, probe.ns);
+        if (scenario == .busy or scenario == .deadline) try std.testing.expectEqual(0, probe.owner.probed);
+    }
 }
 
 test "retained read client search cohort spends owner cooldown on unvisited ranges" {

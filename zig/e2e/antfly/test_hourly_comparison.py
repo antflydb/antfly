@@ -2769,6 +2769,8 @@ class NativePhases:
             "alignment_unchanged",
             "alignment_parks",
             "alignment_wakes",
+            "capture_parks",
+            "capture_wakes",
             "alignment_empty",
             "alignment_replay_lag",
             "alignment_floor",
@@ -3112,6 +3114,8 @@ def test_native_phases_merge_partial_cpu_and_slowest_sample():
             "alignment_unchanged": 7,
             "alignment_parks": 3,
             "alignment_wakes": 2,
+            "capture_parks": 7,
+            "capture_wakes": 4,
         },
         "execution_ns": 60_000_000,
         "slowest_shard": 7,
@@ -3137,6 +3141,8 @@ def test_native_phases_merge_partial_cpu_and_slowest_sample():
         "alignment_unchanged": 7,
         "alignment_parks": 3,
         "alignment_wakes": 2,
+        "capture_parks": 7,
+        "capture_wakes": 4,
     }
     assert "secret" not in json.dumps(report)
     assert report["milliseconds"]["worker_cpu"] == {

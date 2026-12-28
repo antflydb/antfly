@@ -392,6 +392,7 @@ for required in \
     "retained read client search cohort isolates installing bounds and rediscovers displaced owners" \
     "retained read client search cohort bounds graph and ranked cleanup to one owner allowance" \
     "retained read client search cohort releases a failed graph pin after its fence and before readmission" \
+    "retained read client search cohort interrupts only failed published pin cooldowns on local apply" \
     "retained read client search cohort keeps one pin when its completed prefix advances" \
     "retained read client search cohort bounds completed prefix refresh to one Raft mount" \
     "history preflight pairs the latest completion with its own attempts" \

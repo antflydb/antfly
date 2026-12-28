@@ -2065,6 +2065,13 @@ def check_operation_logs(path, table_name, shards):
                     )
                     == admission["alignment_repins"]
                 )
+                if "capture_parks" in admission:
+                    assert (
+                        0
+                        <= admission["capture_wakes"]
+                        <= admission["capture_parks"]
+                        <= admission["capture_pin_failures"]
+                    )
                 if "alignment_parks" in admission:
                     assert (
                         0
@@ -2182,6 +2189,8 @@ def execution_timings(result):
             "alignment_unchanged",
             "alignment_parks",
             "alignment_wakes",
+            "capture_parks",
+            "capture_wakes",
             "alignment_empty",
             "alignment_replay_lag",
             "alignment_floor",
