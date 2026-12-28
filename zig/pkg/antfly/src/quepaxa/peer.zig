@@ -56,7 +56,17 @@ pub fn Peer(comptime Log: type) type {
 
         const VoterSnapshotTransfer = struct {
             mutex: std.Io.Mutex = .init,
-            image: ?struct { file: std.Io.File, index: u64, expires_ns: i96 } = null,
+            image: ?struct { file: std.Io.File, index: u64, expires_ns: i96, sent_until: u64 = 0 } = null,
+
+            // An active transfer can take longer than a minute. Only a new
+            // high-water mark extends the pin, so duplicate requests and
+            // probes for a different image cannot retain an old generation.
+            fn sent(self: *VoterSnapshotTransfer, io: std.Io, through: u64) void {
+                const image = &self.image.?;
+                if (through <= image.sent_until) return;
+                image.sent_until = through;
+                image.expires_ns = std.Io.Clock.now(.awake, io).nanoseconds + std.time.ns_per_min;
+            }
 
             fn close(self: *VoterSnapshotTransfer, io: std.Io) void {
                 if (self.image) |image| image.file.close(io);
@@ -133,6 +143,22 @@ pub fn Peer(comptime Log: type) type {
         pub const VoterSnapshotDonor = struct {
             history: VoterHistoryClient,
             snapshot: @FieldType(Log.Compaction, "snapshot"),
+
+            pub fn stageSnapshot(self: *const VoterSnapshotDonor, a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, generation: std.Io.Dir) !void {
+                if (self.snapshot.index != self.history.upper) return error.WrongApplicationHistory;
+                var receiver = self.history.config;
+                receiver.node = self.history.transfer.receiver;
+                try self.history.transfer.stageVoterSnapshot(
+                    a,
+                    io,
+                    root,
+                    generation,
+                    compaction_snapshot_name,
+                    try receiver.enrollmentIdentity(),
+                    self.snapshot.index,
+                    self.snapshot.hash,
+                );
+            }
         };
 
         pub fn voterSnapshotDonor(self: *const Self, a: std.mem.Allocator, node: u64, context: operation.RequestContext) !?VoterSnapshotDonor {
@@ -447,7 +473,7 @@ pub fn Peer(comptime Log: type) type {
                 };
             };
             defer transfer.file.close(self.io);
-            return self.encodeSnapshotChunk(a, transfer.request, &transfer.key, try Wire.tag(bytes), transfer.request.message.learner_snapshot_chunk, transfer.file);
+            return self.encodeSnapshotChunk(a, transfer.request, &transfer.key, try Wire.tag(bytes), transfer.request.message.learner_snapshot_chunk, transfer.file, null);
         }
 
         // Called with the peer mutex held, including for archived pieces.
@@ -565,7 +591,7 @@ pub fn Peer(comptime Log: type) type {
         fn handleHandoffChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), inherited: bool) ![]u8 {
             const file = try self.handoffArchive(a, req, inherited);
             defer if (file) |archive| archive.close(self.io);
-            return self.encodeSnapshotChunk(a, req, key, correlation, req.message.handoff_snapshot_chunk, file);
+            return self.encodeSnapshotChunk(a, req, key, correlation, req.message.handoff_snapshot_chunk, file, null);
         }
 
         fn voterSnapshotAnchor(self: *Self) !?@FieldType(Log.Compaction, "snapshot") {
@@ -588,7 +614,7 @@ pub fn Peer(comptime Log: type) type {
             const now = std.Io.Clock.now(.awake, self.io).nanoseconds;
             if (transfer.image) |image| if (image.expires_ns <= now) transfer.close(self.io);
             const file = try self.openVoterSnapshot(transfer, req.slot.index, now);
-            return self.encodeSnapshotChunk(a, req, key, correlation, req.message.voter_snapshot_chunk, file);
+            return self.encodeSnapshotChunk(a, req, key, correlation, req.message.voter_snapshot_chunk, file, transfer);
         }
 
         /// Pin one immutable image per requesting voter. The open file
@@ -624,7 +650,7 @@ pub fn Peer(comptime Log: type) type {
             for (&self.voter_snapshot_transfers) |*transfer| transfer.close(self.io);
         }
 
-        fn encodeSnapshotChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), chunk: Wire.SnapshotChunk, archive: ?std.Io.File) ![]u8 {
+        fn encodeSnapshotChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), chunk: Wire.SnapshotChunk, archive: ?std.Io.File, transfer: ?*VoterSnapshotTransfer) ![]u8 {
             var owned: ?[]u8 = null;
             defer if (owned) |bytes| a.free(bytes);
             const message: Wire.Message = piece: {
@@ -642,13 +668,17 @@ pub fn Peer(comptime Log: type) type {
                     return error.InvalidApplicationSnapshot;
                 break :piece .{ .handoff_snapshot_piece = .{ .image_id = id, .total = total, .offset = chunk.offset, .bytes = bytes } };
             };
-            return Wire.encode(a, key, self.config.max_frame_bytes, .{
+            const encoded = try Wire.encode(a, key, self.config.max_frame_bytes, .{
                 .from = req.to,
                 .to = req.from,
                 .slot = req.slot,
                 .correlation = correlation,
                 .message = message,
             });
+            if (transfer) |pin| if (message == .handoff_snapshot_piece) {
+                pin.sent(self.io, chunk.offset + message.handoff_snapshot_piece.bytes.len);
+            };
+            return encoded;
         }
 
         fn historyRange(self: *Self, a: std.mem.Allocator, first: u64, upper: u64, range: Wire.RangeRequest, out: *std.Io.Writer.Allocating) !Wire.Message {

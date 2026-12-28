@@ -1444,7 +1444,23 @@ transfers leadership away and back before resuming the old publication.
 
 The managed catalog voter uses the shared replica directory claim and serving marker. It verifies the catalog checkpoint against its WAL before it registers the peer. Recovery requires the enrolled projection and can finish applying a receipt that committed before shutdown.
 
-Hosted catalog compaction writes the authenticated checkpoint to a staged generation file from a pinned projection. A lagging voter verifies the file and its WAL anchor before selecting the generation. At publication, the checkpoint must still cover the recipient’s latest observed slot and agree with its committed prefix. The recipient copies any additional payload custody into the staged WAL before making it visible. The donor holds one open checkpoint per requesting voter for up to a minute, so an active download can continue after the donor selects a newer generation. On hosts with file mapping, restart and live catch-up borrow the authenticated checkpoint bytes while applying rows in the metadata store's installation transaction. Capture validates the pinned catalog rows in memory and streams their binary encoding into the authenticated file. Current peers cap each transfer at 16 GiB.
+Hosted catalog compaction writes the authenticated checkpoint to a staged generation file from a pinned projection. A lagging voter verifies the file and its WAL anchor before selecting the generation. At publication, the checkpoint must still cover the recipient’s latest observed slot and agree with its committed prefix. The recipient copies any additional payload custody into the staged WAL before making it visible.
+
+On hosts with file mapping, restart and live catch-up borrow the authenticated checkpoint bytes while applying rows in the metadata store's installation transaction. Capture validates the pinned catalog rows in memory and streams their binary encoding into the authenticated file. Current peers cap each transfer at 16 GiB.
+
+During data and catalog repair, the donor pins one open checkpoint per
+requesting voter. Compaction can replace the current generation while the
+receiver reads the pinned file. The pin expires after a minute without
+forward progress. Duplicate requests do not extend it.
+
+The receiver keeps one partial image in its replica root. It syncs the
+image before recording progress at intervals of at least 64 MiB, at the
+last chunk and on recoverable interruptions. A restart discards any tail
+beyond the synced offset. Resuming requires the same enrollment, checkpoint
+index, history prefix and image identity. A different donor can continue
+an identical image. The host still verifies the full image and history
+before selecting the new WAL generation.
+[Voter repair tests](../../bench/consensus/README.md#live-voter-snapshot-repair)
 
 Stripped ReleaseFast data and metadata servers from `e038941a8e` passed
 live and cold recovery of a lagging QuePaxa catalog voter after compaction.

@@ -457,7 +457,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
 
         /// Fetch a donor checkpoint while the existing voter remains live.
         /// Finish against the recipient's live WAL before publication.
-        pub fn recoverLiveCatalog(self: *Self, root: []const u8, key: [32]u8) !bool {
+        pub fn recoverLiveCatalog(self: *Self, root: []const u8, key: [32]u8, stop: @import("antfly_local_sources").api_operation.CancellationToken) !bool {
             const peer = &self.voter.peer;
             const io = self.genesis.io;
             const cfg = self.log.config;
@@ -470,12 +470,17 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 if (node == cfg.node) continue;
                 var donor = (peer.voterSnapshotDonor(self.a, node, .{
                     .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 2 * std.time.ns_per_s,
+                    .cancellation = stop,
                 }) catch |err| switch (err) {
                     error.Canceled, error.OutOfMemory => return err,
                     else => continue,
                 }) orelse continue;
                 if (donor.snapshot.index <= committed) continue;
-                donor.history.transfer.context.deadline_ns = @import("antfly_platform").time.monotonicNs() +| 60 * std.time.ns_per_s;
+                // Discovery is over. As for a mounted data voter, bound each
+                // RPC and honor shutdown across the whole repair. Applying a
+                // fixed wall-clock limit to the snapshot and all its history
+                // can prevent a healthy, slow link from ever catching up.
+                donor.history.transfer.context = .{ .cancellation = stop };
                 if (self.installLiveDonor(root, key, donor)) |installed| {
                     if (installed) return true;
                 } else |err| switch (err) {
@@ -484,6 +489,12 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 }
             }
             return false;
+        }
+
+        fn stageCatalogSnapshot(self: *Self, donor: Peer.VoterSnapshotDonor, dir: std.Io.Dir) !void {
+            var source = donor;
+            source.history.transfer.required_snapshot_prefix = try metadata_snapshot.requiredPrefix(self.log.config);
+            try source.stageSnapshot(self.a, self.genesis.io, self.genesis.dir, dir);
         }
 
         fn installLiveDonor(self: *Self, root: []const u8, key: [32]u8, donor: Peer.VoterSnapshotDonor) !bool {
@@ -504,14 +515,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             };
             const dir = try generation.openDir(io, root_dir);
             defer if (!installed) dir.close(io);
-            {
-                const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
-                defer file.close(io);
-                var transfer = donor.history.transfer;
-                if (try metadata_snapshot.requiredPrefix(cfg)) |prefix| transfer.required_snapshot_prefix = prefix;
-                if (!try transfer.downloadVoterSnapshot(self.a, io, file, donor.history.upper)) return error.ApplicationSnapshotUnavailable;
-                try file.sync(io);
-            }
+            try self.stageCatalogSnapshot(donor, dir);
             var image = try self.loadCatalogCheckpoint(dir, generation, key);
             defer image.deinit();
             const pinned = cut: {
@@ -536,6 +540,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
 
             try peer.mutex.lock(io);
             defer peer.mutex.unlock(io);
+            try donor.history.transfer.context.ensureActive();
             if (!try pinned.finishCatchUp(&self.log, &replacement)) return false;
             const applied = try self.voter.catalog.appliedIndex(cfg.group);
             const prior = if (applied == 0) null else try self.log.prefixHash(applied);
@@ -589,19 +594,17 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             errdefer if (!publishing) root_dir.deleteTree(io, &generation.name()) catch {};
             const dir = try generation.openDir(io, root_dir);
             defer dir.close(io);
-            const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
-            defer file.close(io);
             if (donor) |source| {
-                var transfer = source.history.transfer;
-                if (try metadata_snapshot.requiredPrefix(cfg)) |prefix| transfer.required_snapshot_prefix = prefix;
-                if (!try transfer.downloadVoterSnapshot(self.a, io, file, source.history.upper)) return error.ApplicationSnapshotUnavailable;
+                try self.stageCatalogSnapshot(source, dir);
             } else {
+                const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
+                defer file.close(io);
                 const captured = try metadata_snapshot.pinSnapshot(&self.voter.catalog);
                 defer captured.deinit();
                 var owner: [128]u8 = undefined;
                 try captured.writeGeneration(self.a, io, file, cfg.epoch, cfg.peerKey(key), Log.PeerProtocol.max_handoff_snapshot_bytes, try metadata_snapshot.protection(&owner, cfg));
+                try file.sync(io);
             }
-            try file.sync(io);
             var snapshot = try self.loadCatalogCheckpoint(dir, generation, key);
             defer snapshot.deinit();
             const path = try generation.walPath(self.a, root);

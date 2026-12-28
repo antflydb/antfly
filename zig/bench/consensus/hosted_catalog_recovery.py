@@ -5694,6 +5694,7 @@ def assert_initial_placement(
     snapshot_repair_mib=0,
     snapshot_repair_pressure=False,
     snapshot_repair_relay=False,
+    snapshot_repair_interrupt=False,
     data_voters=3,
     previous_replacement_data_binary=None,
 ):
@@ -7527,11 +7528,56 @@ def assert_initial_placement(
                 group_home, reserve=768 * 1024**2, size_bytes=SNAPSHOT_VOLUME_BYTES
             )
         start_data(lagging)
+        interrupted = None
+        if snapshot_repair_interrupt:
+            # A marker names synced bytes. Kill the process before the private
+            # generation can be selected, then read the last durable offset.
+            home = cluster.root / f"data-{lagging}/data/replicas/group-{group}"
+            deadline = time.monotonic() + 60 + snapshot_repair_mib
+            while time.monotonic() < deadline:
+                require_live((donor, lagging))
+                marker = next(
+                    home.rglob("quepaxa-voter-snapshot.partial.progress"), None
+                )
+                if marker is not None:
+                    processes[lagging].kill()
+                    processes[lagging].wait(timeout=15)
+                    break
+                time.sleep(0.01)
+            else:
+                raise AssertionError(
+                    f"No resumable snapshot on voter {lagging}: "
+                    f"{logs[lagging].read_text(errors='replace')[-8192:]}"
+                )
+            saved = marker.read_bytes()
+            assert len(saved) == 120 and saved[:8] == b"QPSPOOL1"
+            total = int.from_bytes(saved[72:80], "little")
+            offset = int.from_bytes(saved[80:88], "little")
+            assert 0 < offset < total == donor_size, (offset, total, donor_size)
+            partial = marker.with_suffix("")
+            assert partial.stat().st_size >= offset
+            assert not (marker.parent / "quepaxa-voter-wal.v1").exists()
+            interrupted = marker, partial, offset
+            print(
+                f"Killed voter {lagging} after syncing {offset} of {total} bytes.",
+                flush=True,
+            )
+            start_data(lagging)
         stores = await_data_restarts(stores, (lagging,))
         receiver_pid = processes[lagging].pid
         installed, installed_size = await_selector(lagging, (b"QWG2",), (donor,))
         assert installed[60:100] == donor_selection[60:100]
         assert installed_size == donor_size > 0, (installed_size, donor_size)
+        if interrupted is not None:
+            marker, partial, offset = interrupted
+            index = int.from_bytes(installed[60:68], "little")
+            resumed = (
+                f"QuePaxa voter snapshot resumed group_id={group} index={index} "
+                f"offset={offset} total={installed_size} donor={donor}"
+            )
+            assert resumed in logs[lagging].read_text(errors="replace"), resumed
+            assert not marker.exists() and not partial.exists()
+            print(resumed, flush=True)
         print(f"Installed a {installed_size}-byte native snapshot.", flush=True)
         assert processes[lagging].pid == receiver_pid
         assert processes[lagging].poll() is None
@@ -13907,6 +13953,7 @@ def exercise_placed(
     snapshot_repair_mib=0,
     snapshot_repair_pressure=False,
     snapshot_repair_relay=False,
+    snapshot_repair_interrupt=False,
     previous_replacement_metadata_binary=None,
     mixed_metadata_crash=False,
     **workload,
@@ -13978,6 +14025,7 @@ def exercise_placed(
             snapshot_repair_mib=snapshot_repair_mib,
             snapshot_repair_pressure=snapshot_repair_pressure,
             snapshot_repair_relay=snapshot_repair_relay,
+            snapshot_repair_interrupt=snapshot_repair_interrupt,
             mixed_catalog_crash=crash_catalog_writer if mixed_metadata_crash else None,
             **workload,
         )
@@ -14637,6 +14685,11 @@ if __name__ == "__main__":
         help="Require a restarted snapshot receiver to repair another lagging voter alone",
     )
     parser.add_argument(
+        "--snapshot-repair-interrupt",
+        action="store_true",
+        help="Kill the receiver after a durable chunk and verify its restart resumes at that offset",
+    )
+    parser.add_argument(
         "--snapshot-repair-pressure",
         action="store_true",
         help="Block index rebuild on an isolated receiver filesystem, then release space",
@@ -14994,6 +15047,10 @@ if __name__ == "__main__":
     if args.snapshot_repair_relay and not args.snapshot_repair_mib:
         parser.error(
             "--snapshot-repair-relay requires --snapshot-repair-mib for a cold receiver"
+        )
+    if args.snapshot_repair_interrupt and args.snapshot_repair_mib < 128:
+        parser.error(
+            "--snapshot-repair-interrupt requires --snapshot-repair-mib of at least 128"
         )
     if args.snapshot_repair_pressure and (
         sys.platform not in ("darwin", "linux")
@@ -15428,6 +15485,7 @@ if __name__ == "__main__":
                 snapshot_repair_mib=args.snapshot_repair_mib,
                 snapshot_repair_pressure=args.snapshot_repair_pressure,
                 snapshot_repair_relay=args.snapshot_repair_relay,
+                snapshot_repair_interrupt=args.snapshot_repair_interrupt,
                 snapshot_receiver_binary=args.snapshot_receiver_binary.resolve()
                 if args.snapshot_receiver_binary
                 else None,

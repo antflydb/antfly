@@ -3291,6 +3291,14 @@ physical table name. A gateway could otherwise read from the donor.
 The fixture also queries the local full-text index for each group of up
 to 64 documents and checks the exact matching IDs after cold restart.
 
+Add `--snapshot-repair-interrupt` with `--snapshot-repair-mib 129` or a
+larger workload to kill the receiver after it syncs part of the image.
+The fixture checks that the receiver has yet to publish a selector.
+It restarts on the same disk and checks the first resumed offset against
+the durable marker, verifies the installed checkpoint, and checks that
+the staging files are gone. Combine this flag with
+`--snapshot-repair-relay` to have the restarted voter repair a second one.
+
 Use `--snapshot-receiver-binary PATH` to change only the receiving
 voter's executable while it is offline. The voter starts on the original
 build and reopens its existing root on the candidate for both live repair

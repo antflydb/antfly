@@ -808,12 +808,7 @@ pub fn Replica(comptime voters: usize) type {
             defer if (!staged) self.discardGeneration(generation);
             const dir = try generation.openDir(io, root);
             defer dir.close(io);
-            {
-                const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
-                defer file.close(io);
-                if (!try donor.history.downloadSnapshot(a, io, file)) return error.ApplicationSnapshotUnavailable;
-                try file.sync(io);
-            }
+            try donor.stageSnapshot(a, io, root, dir);
             const key = self.peer.config.key;
             const pinned = pinned: {
                 try self.peer.mutex.lock(io);
