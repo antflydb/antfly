@@ -1806,6 +1806,40 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 28 interrupted writes and cold recovery
+
+The [hosted register histories](../../bench/consensus/README.md#public-register-history-across-a-consensus-partition)
+passed on both engines with one and two writers on stripped Debug servers
+on macOS arm64. Each history included 25 acknowledged writes, 63 reads
+and two writes whose replies the proxy dropped. In one QuePaxa run the
+isolated voter reported an unknown outcome with HTTP 409. After a cold
+restart both surviving voters returned that write. Callers must inspect
+the outcome before retrying. The HTTP status alone cannot establish
+that a proposal was refused.
+
+The [session tests](../../e2e/antfly/test_backup_restore.py) passed four
+encrypted-volume cases covering expiry on both engines, a QuePaxa
+reconnect and Raft rollback retention. Concurrent session comparisons
+can apply in the same metadata batch. The [apply store](../../pkg/antfly/src/metadata/storage/apply_store.zig)
+retains the last 64 comparison results per group. A waiter requires an
+exact log position and term. If its result has expired, a later success
+cannot establish the outcome. Snapshot installation and cold reopen
+preserved a success and a rejection from the same batch.
+
+Both engines passed the [native foreign key recovery scenarios](../../bench/consensus/hosted_catalog_recovery.py)
+after losing either the unlogged image or the local store. The unlogged
+table reopened empty and enforced its check and self-referencing foreign
+key. Separate [cancellation tests](../../e2e/antfly/test_relational_integrity_recovery.py)
+took a voter offline before provisioning and after parent admission.
+Recovery must reclaim only the canceled child's physical identity, even
+when that voter never created a local root.
+
+In a five-voter QuePaxa repair, a receiver installed a 68,415,876-byte
+checkpoint, restarted and repaired another voter with the original donor
+offline. The scenario checked 260 documents, full-text results and the
+original write receipt. A separate capacity test deferred index admission
+on an APFS volume and recovered all 32 documents after space returned.
+
 ### December 28 catalog, checkpoint and graph recovery
 
 A replacement voter can observe a foreign key in schema version zero
