@@ -84,6 +84,11 @@ pub const ReadSafetyBarrier = struct {
         /// null means the caller should use its ordinary bounded delay.
         wait_published_progress: ?*const fn (*anyopaque, u64, u64, u64) anyerror!?bool = null,
         ranked_progress: ?*const fn (*anyopaque, u64) ?Progress = null,
+        /// Local Raft leaders may already have applied their entire committed
+        /// prefix. This nonblocking observation has no quorum authority. It
+        /// may replace a preparatory wait only when validate_frozen will
+        /// obtain a fresh quorum proof both before and after the owner read.
+        try_capture_raft: ?*const fn (*anyopaque, u64) anyerror!?FrozenProof = null,
         capture_frozen: ?*const fn (*anyopaque, u64) anyerror!FrozenProof = null,
         validate_frozen: ?*const fn (*anyopaque, u64, FrozenProof, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!void = null,
         /// Revalidate a retained immutable image against its original prefix.

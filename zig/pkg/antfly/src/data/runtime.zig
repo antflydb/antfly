@@ -23893,7 +23893,7 @@ pub const DataServer = struct {
     fn dataReadSafetyBarrier(self: *DataServer) @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier {
         return .{
             .ptr = self,
-            .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .published_prefix = publishedReadPrefix, .wait_published_progress = waitPublishedPrefixProgress, .ranked_progress = rankedReadProgress, .capture_frozen = captureFrozenReadProof, .retained_placement = retainedStatementPlacement, .validate_frozen = validateFrozenReadProof, .validate_retained = validateRetainedReadProof, .certify_completed_prefix = certifyCompletedPrefix },
+            .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .published_prefix = publishedReadPrefix, .wait_published_progress = waitPublishedPrefixProgress, .ranked_progress = rankedReadProgress, .try_capture_raft = tryCaptureAppliedRaft, .capture_frozen = captureFrozenReadProof, .retained_placement = retainedStatementPlacement, .validate_frozen = validateFrozenReadProof, .validate_retained = validateRetainedReadProof, .certify_completed_prefix = certifyCompletedPrefix },
         };
     }
 
@@ -25897,6 +25897,23 @@ pub const DataServer = struct {
         if (!self.data_raft_mutex.tryLock()) return error.PublishedPrefixBusy;
         defer self.data_raft_mutex.unlock();
         return self.bindCompletedPrefixLocked(group, .recovery);
+    }
+
+    fn tryCaptureAppliedRaft(ptr: *anyopaque, group_id: u64) !?antfly.raft.ReadSafetyBarrier.FrozenProof {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            .mounted, .unavailable => return null,
+            .raft => {},
+        };
+        // Contention or apply lag uses the normal controlled wait. Even a
+        // ready prefix must subsequently pass validateFrozenReadProof.
+        if (!self.data_raft_mutex.tryLock()) return null;
+        defer self.data_raft_mutex.unlock();
+        const candidate = self.captureFrozenReadProofLocked(group_id) catch |err| switch (err) {
+            error.NotLeader, error.UnknownGroup, error.ReadUnavailable => return null,
+            else => return err,
+        };
+        return candidate;
     }
 
     fn captureFrozenReadProof(ptr: *anyopaque, group_id: u64) !antfly.raft.ReadSafetyBarrier.FrozenProof {
@@ -67750,7 +67767,9 @@ fn consumerTests() type {
             server.data_raft = null;
             server.data_raft_apply = null;
             try std.testing.expectError(error.NotLeader, DataServer.captureFrozenReadProof(&server, 7));
+            try std.testing.expect(try DataServer.tryCaptureAppliedRaft(&server, 7) == null);
             try std.testing.expect(server.data_raft_mutex.tryLock());
+            try std.testing.expect(try DataServer.tryCaptureAppliedRaft(&server, 7) == null);
             try std.testing.expectError(error.ReadUnavailable, DataServer.captureFrozenReadProof(&server, 7));
             server.data_raft_mutex.unlock();
             try std.testing.expectError(error.NotLeader, DataServer.validateFrozenReadProof(&server, 7, .{ .incarnation = 1, .term = 1, .applied_index = 1 }, null, .none));
@@ -74326,15 +74345,33 @@ fn consumerTests() type {
             }
             const LatePublicationFence = struct {
                 const Barrier = antfly.raft.read_gate.ReadSafetyBarrier;
+                const Mode = enum { ready, lagging, unmounted, cancel };
                 inner: Barrier,
+                mode: Mode = .ready,
+                waits: usize = 0,
+                candidates: usize = 0,
                 validations: usize = 0,
+                canceled: std.atomic.Value(bool) = .init(false),
                 fn wait(ptr: *anyopaque, group: u64, ctx: []const u8) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.waits += 1;
                     return self.inner.waitReadSafe(group, ctx);
                 }
                 fn controlled(ptr: *anyopaque, group: u64, ctx: []const u8, controls: Barrier.Controls) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.waits += 1;
                     return self.inner.waitReadSafeControlled(group, ctx, controls);
+                }
+                fn candidate(ptr: *anyopaque, group: u64) !?Barrier.FrozenProof {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.candidates += 1;
+                    if (self.mode == .lagging) return null;
+                    // Retry ordinary driver contention outside the fixture so
+                    // the ready case always measures an actual local capture.
+                    var proof = (try self.inner.vtable.try_capture_raft.?(self.inner.ptr, group)) orelse return error.ReadUnavailable;
+                    if (self.mode == .unmounted) proof.local_mount = null;
+                    if (self.mode == .cancel) self.canceled.store(true, .release);
+                    return proof;
                 }
                 fn capture(ptr: *anyopaque, group: u64) !Barrier.FrozenProof {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -74347,7 +74384,7 @@ fn consumerTests() type {
                     if (self.validations == 2) return error.NotLeader;
                 }
                 fn barrier(self: *@This()) Barrier {
-                    return .{ .ptr = self, .vtable = &.{ .wait_read_safe = wait, .wait_read_safe_controlled = controlled, .capture_frozen = capture, .validate_frozen = validate } };
+                    return .{ .ptr = self, .vtable = &.{ .wait_read_safe = wait, .wait_read_safe_controlled = controlled, .try_capture_raft = candidate, .capture_frozen = capture, .validate_frozen = validate } };
                 }
             };
             const route = try antfly.public_api.table_catalog.routedGroupIdSnapshotUntil(a, catalog, "docs", 601, null);
@@ -74359,21 +74396,32 @@ fn consumerTests() type {
                 _ = owner.withReadSafetyBarrier(admission_loss.barrier());
                 defer _ = owner.withReadSafetyBarrier(original_barrier);
                 const binding = @import("../metadata/changefeed_control.zig").tableBinding((try Catalog.snapshot(&catalog_context)).tables[0]);
-                const until = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
-                while (true) {
-                    if (platform_time.monotonicNs() >= until) return error.Timeout;
-                    admission_loss.validations = 0;
-                    _ = owner.captureCompletionOwnerRouted(a, route.fence().?, "docs", binding, .{ .deadline_ns = until }) catch |err| switch (err) {
-                        error.ReadUnavailable => {
-                            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
-                            continue;
-                        },
-                        error.NotLeader => break,
-                        else => return err,
-                    };
-                    return error.TestUnexpectedResult;
+                for ([_]LatePublicationFence.Mode{ .ready, .lagging, .unmounted, .cancel }) |mode| {
+                    admission_loss.mode = mode;
+                    const until = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+                    while (true) {
+                        if (platform_time.monotonicNs() >= until) return error.Timeout;
+                        admission_loss.validations = 0;
+                        admission_loss.candidates = 0;
+                        admission_loss.waits = 0;
+                        _ = owner.captureCompletionOwnerRouted(a, route.fence().?, "docs", binding, .{
+                            .deadline_ns = until,
+                            .cancellation = .fromAtomic(&admission_loss.canceled),
+                        }) catch |err| switch (err) {
+                            error.ReadUnavailable => {
+                                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                                continue;
+                            },
+                            error.NotLeader => if (mode != .cancel) break else return err,
+                            error.Cancelled => if (mode == .cancel) break else return err,
+                            else => return err,
+                        };
+                        return error.TestUnexpectedResult;
+                    }
+                    try std.testing.expectEqual(1, admission_loss.candidates);
+                    try std.testing.expectEqual(@as(usize, @intFromBool(mode == .lagging or mode == .unmounted)), admission_loss.waits);
+                    try std.testing.expectEqual(@as(usize, if (mode == .cancel) 0 else 2), admission_loss.validations);
                 }
-                try std.testing.expectEqual(@as(usize, 2), admission_loss.validations);
             }
             var namespace: [24]u8 = undefined;
             std.mem.writeInt(u64, namespace[0..8], 7, .big);

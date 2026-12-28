@@ -5608,10 +5608,41 @@ pub const ProvisionedKernelOwnerSource = struct {
         return .{ .owner = owner, .observation = observation };
     }
 
+    /// This returns a candidate only. Neither path allows an owner read
+    /// until the opening quorum validation in historyReadRouted succeeds.
+    fn captureHistoryCandidate(
+        self: *ProvisionedKernelOwnerSource,
+        group: u64,
+        opts: db_types.ScanOptions,
+        minimum: ?u64,
+        timing: *@import("antfly_local_sources").api_query_contract.operation_trace.HistoryPreflight.Timer,
+    ) !read_gate.ReadSafetyBarrier.FrozenProof {
+        const barrier = self.read_safety_barrier;
+        const capture = barrier.vtable.capture_frozen orelse return error.ChangefeedCapabilityUnsupported;
+        if (minimum) |required| {
+            if (barrier.vtable.try_capture_raft) |observe| {
+                timing.enter(.proof_ns);
+                const controls: ReadControls = .from(opts);
+                try controls.check();
+                const candidate = try observe(barrier.ptr, group);
+                try controls.check();
+                if (candidate) |proof| {
+                    if (proof.quepaxa == null and proof.native == null and (proof.local_mount orelse 0) != 0 and
+                        proof.incarnation != 0 and proof.term != 0 and proof.applied_index >= @max(required, 1))
+                        return proof;
+                }
+            }
+            timing.enter(.read_index_ns);
+        }
+        try self.prepareRetainedScanRead(group, "", "", opts, .read_index);
+        if (minimum != null) timing.enter(.proof_ns);
+        return capture(barrier.ptr, group);
+    }
+
     fn historyReadRouted(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, table_name: []const u8, comptime kind: HistoryReadKind, input: HistoryReadInput(kind)) !HistoryReadResult(kind) {
         if (self.online_source_authority != .raft) return error.ChangefeedCapabilityUnsupported;
         const barrier = self.read_safety_barrier;
-        const capture = barrier.vtable.capture_frozen orelse return error.ChangefeedCapabilityUnsupported;
+        if (barrier.vtable.capture_frozen == null) return error.ChangefeedCapabilityUnsupported;
         const validate = barrier.vtable.validate_frozen orelse return error.ChangefeedCapabilityUnsupported;
         const group = fence.route.group_id;
         // Admission has validated the route and bound its probe to this
@@ -5663,10 +5694,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         var timing: @import("antfly_local_sources").api_query_contract.operation_trace.HistoryPreflight.Timer = .{};
         defer if (comptime kind == .admission) timing.finish();
-        if (comptime kind == .admission) timing.enter(.read_index_ns);
-        try self.prepareRetainedScanRead(group, "", "", opts, .read_index);
-        if (comptime kind == .admission) timing.enter(.proof_ns);
-        const proof = try capture(barrier.ptr, group);
+        const proof = try self.captureHistoryCandidate(group, opts, if (comptime kind == .admission) request.minimum_applied_index else null, &timing);
         if (proof.applied_index == 0) {
             if (kind != .admission or proof.quepaxa == null) return error.ReadUnavailable;
             // A quorum-confirmed empty QuePaxa prefix cannot contain a retained
