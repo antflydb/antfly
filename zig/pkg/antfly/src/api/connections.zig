@@ -461,7 +461,7 @@ pub fn invokeInferenceConnectionWithRequest(
             .response_reserve_ms = if (std.mem.eql(u8, operation, "read")) 2000 else 0,
             .attempt_observer = request.attempt_observer,
             .attempt_result_observer = attempt_results,
-            .body_stream = .{ .context = &transport.upload, .read = protocol.Queue.read },
+            .body_stream = transport.upload.stream(),
             .timeout_ms = timeout_ms,
             .cancellation = cancellation,
             .max_retries = 0,
