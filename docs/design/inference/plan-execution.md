@@ -7998,6 +7998,36 @@ exceeds the budget is now resized to 4,096 merged tokens as before
 (e98a1d0bef), and an operator who raises the scratch budget gets the full
 page. The 0.8B page fits the default budget.
 
+Since 33e7131641 the 4B page reads at full size under the default budget
+(stinkbug, ReleaseFast, median of two after one warm-up):
+
+| 4B 16 Mpx page | Ours | PyTorch MPS (2026-12-25) | Ours MiB (peak) | PyTorch MiB | Rows read | Text against the 10,240 MB full-size read |
+|----------------|------|--------------------------|-----------------|-------------|-----------|-------------------------------------------|
+| default budget | 186,019 | 196,838 | 10,240 (17,408) | 18,432 | 16,398 | identical |
+| `--scratch-budget-mb 6000` (prefill in chunks) | 186,071 | | 10,240 (17,408) | | 16,398 | identical |
+| `--scratch-budget-mb 5000` (prefill in chunks) | 186,001 | | 10,240 (17,408) | | 16,398 | identical |
+
+Two changes made it fit:
+
+- The resident Metal vision tower is now charged at the ops forward's
+  live set (`residentOpsForwardBytes`). That live set peaks at the rotary
+  split, at 7 hidden-row tensors: the block input, the QKV projection and
+  its three planes. The old charge was the deleted block loop's bound of
+  12 tensors plus an MLP chunk plus the merger. For the 4B page this is
+  2.5 GiB with both packed banks, against 5.4 GiB. A page of at most
+  16,384 patches peaks in its unchunked MLP, at 10 tensors (27 plus the
+  merger before).
+- A Metal page that does not fit at full size with a whole prefill now
+  retries with its prefill in 4,096-row chunks (`runPositionedChunks`)
+  before it is resized. Each chunk takes its rows of the three M-RoPE
+  axes and appends to the KV and recurrent state. Admission charges the
+  same chunk.
+
+At the default 7.25 GB cap the page fits with a whole prefill (6.46 GB
+asked). At 6,000 and 5,000 MB it asks the same 6.46 GB, is denied, and
+reads at full size in five chunks. The text is the same and the time
+matches the whole prefill to within 0.04%.
+
 ### The throughput profile
 
 `ANTFLY_LIGHTONOCR3_THROUGHPUT=1` (with the device recurrent state and
@@ -8026,10 +8056,13 @@ profile's decode took (inferred; that run's text was not kept).
   measured. The CUDA decode was checked only for the rotary fix: it
   decodes Qwen 3.5 eagerly and agreed with the reference on all 1,700
   tokens of the dense page (Debug, GB10).
-- The 4B reads a 16 Mpx page at full size only with a raised scratch
-  budget; its prefill of 16,398 rows is not chunked on the default
-  reader route, and the vision tower's admission (12 hidden-row tensors
-  plus a chunk) is a bound, not a measured peak.
+- The vision tower's admission is the ops forward's live set as written,
+  not a peak measured on the device. The reported footprint is the same
+  17,408 MiB with chunked and with whole prefill, so the process peak is
+  not set by the prefill.
+- The per-block multiplier (`metal_frame_blocks`) still scales the vision
+  charge in the throughput profile, though the block loop it described
+  is deleted.
 - The planned step's prefix rotation adds four small operations per
   query and key in each full-attention layer; the page rows are 1.9% to
   2.6% slower than before the fix (inferred cause). A rope entry with the
