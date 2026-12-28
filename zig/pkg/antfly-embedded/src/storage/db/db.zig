@@ -142834,6 +142834,11 @@ test "statement repair publishes its sealed text window before an observer can f
 }
 
 test "statement repair publishes workerless Lite inline text before a later overwrite" {
+    try expectWorkerlessInlineTextCut(false);
+    try expectWorkerlessInlineTextCut(true);
+}
+
+fn expectWorkerlessInlineTextCut(mixed: bool) !void {
     const a = std.testing.allocator;
     var dir = try TestDirectory.init("inline-cold.aflite");
     defer dir.cleanup();
@@ -142846,7 +142851,13 @@ test "statement repair publishes workerless Lite inline text before a later over
     try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
     var completion: execution_resources.BatchVisibilityCompletion = .{};
     defer completion.deinit(a);
-    try db.batchInternal(.{ .writes = &.{.{ .key = "same", .value = "{\"content\":\"bamboo\"}" }}, .sync_level = .full_index }, null, .{ .visibility_completion = &completion });
+    if (mixed) try db.batch(.{ .writes = &.{.{ .key = "existing", .value = "{\"content\":\"palm\"}" }}, .sync_level = .full_index });
+    const docs = [_]types.BatchWrite{
+        .{ .key = "same", .value = "{\"content\":\"bamboo\"}" },
+        .{ .key = "existing", .value = "{\"content\":\"bamboo\"}" },
+    };
+    const writes: []const types.BatchWrite = if (mixed) docs[0..] else docs[0..1];
+    try db.batchInternal(.{ .writes = writes, .sync_level = .full_index }, null, .{ .visibility_completion = &completion });
     try std.testing.expect(completion.targets.served_inline and !db.executor.hasWorkers());
     const first = completion.sequence orelse return error.MissingVisibilityTarget;
     const entry = db.core.textIndexEntry("ft").?;
@@ -142856,10 +142867,28 @@ test "statement repair publishes workerless Lite inline text before a later over
     const published = entry.acquireCut() orelse return error.MissingInlinePublication;
     defer published.release();
     try std.testing.expectEqual(first, published.revision);
+    try std.testing.expect(try published.snapshot.?.hasDocOrdinalCoverage());
     var result = try db.search(a, .{ .index_name = "ft", .full_text = .{ .match = .{ .field = "content", .text = "bamboo" } }, .include_stored = true, .limit = 1 });
     defer result.deinit();
     try std.testing.expectEqual(@as(usize, 1), result.hits.len);
     try std.testing.expect(std.mem.indexOf(u8, result.hits[0].stored_data.?, "bamboo") != null);
+
+    // Section presence alone cannot establish that every row has an ordinal.
+    // Exercise the positive filter independently for new and existing IDs.
+    for (writes) |write| {
+        var scoped = try db.search(a, .{
+            .index_name = "ft",
+            .full_text = .{ .match = .{ .field = "content", .text = "bamboo" } },
+            .filter_doc_ids = &.{write.key},
+            .filter_doc_ids_positive = true,
+            .include_stored = true,
+            .limit = 2,
+        });
+        defer scoped.deinit();
+        try std.testing.expectEqual(@as(usize, 1), scoped.hits.len);
+        try std.testing.expectEqualStrings(write.key, scoped.hits[0].id);
+        try std.testing.expect(std.mem.indexOf(u8, scoped.hits[0].stored_data.?, "bamboo") != null);
+    }
 }
 
 test "statement repair limits one maintenance turn to the retained cold text boundary" {

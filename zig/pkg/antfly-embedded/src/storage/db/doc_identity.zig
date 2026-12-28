@@ -1392,6 +1392,24 @@ fn deinitVisibilityChunkMap(alloc: Allocator, chunks: *VisibilityChunkMap) void 
     chunks.* = .empty;
 }
 
+/// Ordinal assignments in an uncommitted primary write. Keys borrow the
+/// directory values until inline projection preparation has finished. Existing
+/// documents without a new assignment still use the committed directory.
+pub const PendingOrdinals = std.StringHashMapUnmanaged(DocOrdinal);
+
+pub fn pendingOrdinalsAlloc(alloc: Allocator, writes: []const docstore_mod.KVPair) !PendingOrdinals {
+    var by_id: PendingOrdinals = .empty;
+    errdefer by_id.deinit(alloc);
+    for (writes) |write| {
+        const ordinal = internal_keys.parseIdentityOrdinalKey(write.key, internal_keys.identity_ordinal_to_doc_kind) orelse continue;
+        if (ordinal == 0) return error.InvalidDocIdentity;
+        const slot = try by_id.getOrPut(alloc, write.value);
+        if (slot.found_existing and slot.value_ptr.* != ordinal) return error.InvalidDocIdentity;
+        slot.value_ptr.* = ordinal;
+    }
+    return by_id;
+}
+
 pub fn visibilitySummaryFromWrites(writes: []const docstore_mod.KVPair) !?VisibilitySummary {
     var idx = writes.len;
     while (idx > 0) {

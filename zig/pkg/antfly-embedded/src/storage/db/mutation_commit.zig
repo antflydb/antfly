@@ -4290,6 +4290,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 (effective_req.sync_level == .full_text or effective_req.sync_level == .full_index) and
                 opts.transaction_resolution == null and materialized_derived_batch != null)
             {
+                // Prepare against the identity directory this commit will publish.
+                // Share the borrowed overlay across targets, never across commits.
+                const ordinal_alloc = S.ownerField(self, "alloc").*;
+                var pending_ordinals: ?doc_identity.PendingOrdinals = null;
+                defer if (pending_ordinals) |*pending| pending.deinit(ordinal_alloc);
                 for (sync_targets.full_text_indexes) |target_name| {
                     if (inline_text_publication_count >= inline_text_publications.len) break;
                     // A background worker may still be catching this index
@@ -4345,12 +4350,19 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                     const index_ref: index_manager_mod.ManagedIndexRef = .{ .name = target_name, .kind = .full_text };
                     const prepare_span = write_stage_profile.begin(.inline_text_prepare);
+                    if (pending_ordinals == null) {
+                        pending_ordinals = doc_identity.pendingOrdinalsAlloc(ordinal_alloc, write_buffers.identity_writes.items) catch {
+                            prepare_span.end();
+                            break;
+                        };
+                    }
                     const prepared = prepareInlineTextPublication(
                         S.ownerField(self, "alloc").*,
                         S.ownerField(self, "core").*.store,
                         S.ownerField(self, "core").*.index_manager,
                         materialized_derived_batch.?,
                         maybe_record.?.changed_doc_keys,
+                        &pending_ordinals.?,
                         index_ref,
                         S.ownerField(self, "text_merge_runtime").*,
                     ) catch {

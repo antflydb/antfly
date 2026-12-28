@@ -3393,6 +3393,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             index_manager: *index_manager_mod.IndexManager,
             batch: derived_types.DerivedBatch,
             journal_keys: []const []const u8,
+            pending_ordinals: *const doc_identity.PendingOrdinals,
             index_ref: index_manager_mod.ManagedIndexRef,
             merge_runtime: ?*text_merge_runtime_mod.TextMergeRuntime,
         ) !*InlineTextPublication {
@@ -3459,6 +3460,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 index_ref.name,
                 &publication_context,
                 collected.docs.items,
+                pending_ordinals,
             ) catch |err| switch (err) {
                 error.TextProjectionChanged => return error.InlineTextPublicationUnsupported,
                 else => return err,
@@ -4562,6 +4564,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         index_ref.name,
                         publication_context,
                         write_chunk,
+                        null,
                     ) catch |err| switch (err) {
                         error.TextProjectionChanged => {
                             if (profile) |active_profile| recordProfileNs(profile, &active_profile.full_text_prepare_ns, prepare_start_ns);

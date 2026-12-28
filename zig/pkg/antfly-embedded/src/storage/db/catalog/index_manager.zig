@@ -24331,6 +24331,7 @@ pub const IndexManager = struct {
         index_name: []const u8,
         context: *TextPublicationContext,
         docs: []const mapper.MapperDoc,
+        pending_ordinals: ?*const doc_identity.PendingOrdinals,
     ) !PreparedTextMapperPublication {
         if (builtin.is_test) if (test_before_text_mapper_preparation) |hook| try hook(self, store);
         self.catalog_mutex.lockShared();
@@ -24384,7 +24385,7 @@ pub const IndexManager = struct {
                     projection_options,
                 );
                 const project_span = write_stage_profile.begin(.text_project);
-                const source_docs_with_ordinals = try self.textProjectionSourceDocsWithOrdinals(arena, store, entry, source_batch.docs);
+                const source_docs_with_ordinals = try self.textProjectionSourceDocsWithOrdinals(arena, store, entry, source_batch.docs, pending_ordinals);
                 var chunk_observed = std.ArrayListUnmanaged(mapper.ObservedFieldAnalyzer).empty;
                 defer chunk_observed.deinit(arena);
                 const projection_batch = try buildTextProjectionBatchForEntry(
@@ -33066,7 +33067,7 @@ pub const IndexManager = struct {
         var ordinals_tracking = PhaseTrackingAllocator.init(arena, &ordinals_alloc_stats);
         const ordinals_alloc = if (detailed_profile_enabled) ordinals_tracking.allocator() else arena;
         const ordinals_start_ns = if (metrics_enabled) platform_time.monotonicNs() else 0;
-        const source_docs_with_ordinals = try self.textProjectionSourceDocsWithOrdinals(ordinals_alloc, store, entry, source_docs);
+        const source_docs_with_ordinals = try self.textProjectionSourceDocsWithOrdinals(ordinals_alloc, store, entry, source_docs, null);
         if (metrics_enabled) ordinals_ns = platform_time.monotonicNs() - ordinals_start_ns;
         const memory_after_ordinals: process_memory.Stats = if (detailed_profile_enabled) process_memory.snapshot() else .{};
 
@@ -33469,6 +33470,7 @@ pub const IndexManager = struct {
         store: *docstore_mod.DocStore,
         entry: *const TextIndex,
         source_docs: []const mapper.TextProjectionSourceDoc,
+        pending_ordinals: ?*const doc_identity.PendingOrdinals,
     ) ![]mapper.TextProjectionSourceDoc {
         var docs = try arena.dupe(mapper.TextProjectionSourceDoc, source_docs);
         if (entry.isPrivacyProjection()) {
@@ -33491,6 +33493,12 @@ pub const IndexManager = struct {
                     // This lets one resolved document filter project to every
                     // matching member in a multi-source text index.
                     identity_doc_key = artifact_ref.document_id;
+                }
+            }
+            if (pending_ordinals) |assigned| {
+                if (assigned.get(identity_doc_key)) |ordinal| {
+                    docs[i].doc_ordinal = ordinal;
+                    continue;
                 }
             }
             try pending.append(arena, .{
@@ -33518,9 +33526,17 @@ pub const IndexManager = struct {
         try identity_txn.getManySorted(read_keys, read_values);
 
         for (pending.items, 0..) |item, i| {
-            const raw = read_values[i] orelse continue;
+            const raw = read_values[i] orelse {
+                // A partially mapped segment can pass section-level coverage
+                // while hiding individual documents from a scoped statement.
+                // Fall back to post-commit replay before installing any of it.
+                if (pending_ordinals != null) return error.InlineTextPublicationUnsupported;
+                continue;
+            };
             if (raw.len != @sizeOf(doc_identity.DocOrdinal)) return error.InvalidDocIdentity;
-            docs[item.source_index].doc_ordinal = std.mem.readInt(doc_identity.DocOrdinal, raw[0..4], .big);
+            const ordinal = std.mem.readInt(doc_identity.DocOrdinal, raw[0..4], .big);
+            if (ordinal == 0) return error.InvalidDocIdentity;
+            docs[item.source_index].doc_ordinal = ordinal;
         }
 
         return docs;
@@ -50737,7 +50753,7 @@ test "text publication admission refreshes a projection revision change" {
     const refresh = try manager.refreshTextPublicationContextAssumeCatalogLocked(config.name, &admission_context);
     manager.catalog_mutex.unlockShared();
     try std.testing.expectEqual(TextPublicationContextRefresh.projection_changed, refresh);
-    var prepared = try manager.prepareTextMapperDocsPublication(alloc, &store, config.name, &stale_mapper_context, &mapper_docs);
+    var prepared = try manager.prepareTextMapperDocsPublication(alloc, &store, config.name, &stale_mapper_context, &mapper_docs, null);
     defer prepared.deinit();
     var guard = try manager.lockManagedIndexApply(.{ .name = config.name, .kind = .full_text });
     defer guard.unlock();
@@ -64000,7 +64016,7 @@ test "index_manager bounded native prepared text publication spills before admis
     const docs = [_]mapper.MapperDoc{ .{ .key = "a", .value = json }, .{ .key = "b", .value = json } };
     var context = try manager.acquireTextPublicationContext(a, "ft_v1");
     defer context.deinit();
-    var prepared = try manager.prepareTextMapperDocsPublication(a, &store, "ft_v1", &context, &docs);
+    var prepared = try manager.prepareTextMapperDocsPublication(a, &store, "ft_v1", &context, &docs, null);
     defer prepared.deinit();
     const stats = resources.sliceStats(.full_text_build_working_set);
     try std.testing.expectEqual(@as(u64, 0), stats.used_bytes);
