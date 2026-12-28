@@ -509,6 +509,80 @@ def handoff():
     return recovery, observed, final, check, reports
 
 
+@pytest.mark.parametrize("cut", ["before_unlink", "lost_reply"])
+def test_retirement_retry_requires_joint_quorum_even_after_unlink(
+    handoff, tmp_path, monkeypatch, cut
+):
+    from recovery import lifecycle
+    from test_managed_lifecycle import mock_history_fleet
+
+    recovery, observed, _, verify, _ = handoff
+    # Keep a separate catalog majority alive while the outgoing data quorum fails.
+    pin = recovery["rolling"]["primary"]
+    for stage in (pin, *pin["membership_transitions"]):
+        stage["groups"]["catalog"] = dict(voters=list("acd"), quorum=2)
+    fleet, _, state, files, removals, left, right = mock_history_fleet(
+        tmp_path, monkeypatch, fault="reappear" if cut == "lost_reply" else None
+    )
+    assert fleet()["cursor"] == 1
+    assert fleet()["phase"] == "verifying"
+    assert fleet()["phase"] == "verified"
+
+    # Exercise the operator hook alongside the real coordinator/member
+    # checks. A durable intent alone never authorizes a later retry.
+    advance_offline = lifecycle.advance_offline
+    stop = cut == "before_unlink"
+
+    def guarded(*args, **kwargs):
+        confirm_intent = kwargs.get("before_reclaim")
+        if confirm_intent is not None:
+
+            def approve():
+                confirm_intent()
+                decision = verify()
+                assert decision["next_check"] == "verify_retirement"
+                if stop:
+                    raise InterruptedError("operator cancelled")
+
+            kwargs["before_reclaim"] = approve
+        return advance_offline(*args, **kwargs)
+
+    monkeypatch.setattr(lifecycle, "advance_offline", guarded)
+    if stop:
+        failure = pytest.raises(InterruptedError, match="operator cancelled")
+    else:
+        failure = pytest.raises(OSError, match="lost unlink reply")
+    with failure:
+        fleet("--reclaim")
+    stop = False
+    paths = [state / "fleet.json", state / "members/0.json"]
+    intents = [path.read_bytes() for path in paths]
+    assert all(json.loads(intent)["phase"] == "reclaiming" for intent in intents)
+    assert files[0].exists() == (cut == "before_unlink")
+    calls = int(cut == "lost_reply")
+    assert left.reclaim_retired_file.call_count == calls
+    with pytest.raises(ValueError, match="before any reclaim intent"):
+        fleet("--cancel")
+
+    # The incoming group still has a majority. The outgoing group lost it.
+    restart = observed["primary", "b"]["restart"]
+    healthy = restart["ready_during"]
+    restart["ready_during"] = ["c", "d"]
+    with pytest.raises(ValueError, match="lost group quorum"):
+        fleet("--reclaim")
+    assert [path.read_bytes() for path in paths] == intents
+    assert left.reclaim_retired_file.call_count == calls
+    right.reclaim_retired_file.assert_not_called()
+
+    restart["ready_during"] = healthy
+    assert fleet("--reclaim")["cursor"] == 1
+    assert removals == files[:1] and files[1].is_file()
+    assert fleet("--reclaim")["phase"] == "confirming"
+    assert fleet()["phase"] == "complete"
+    assert fleet("--verify-phase", "complete")["verified_members"] == 2
+    assert removals == files
+
+
 @pytest.mark.parametrize("role", [{}, dict(transfer_role="primary")])
 def test_rotation_checks_last_voter_keys_before_first_restart(handoff, role):
     recovery, _, _, check, _ = handoff
