@@ -7895,7 +7895,7 @@ pub const NativeGenerationPipeline = struct {
     ) !SpeculativeRoundResult {
         const allocator = self.allocator;
         if (remaining == 0) return error.InvalidSpeculativeState;
-        const count = @min(@min(k, planned_speculation.max_rows - 1), remaining - 1);
+        const count = @min(@min(k, planned_speculation.maxDrafts(self.gpt_config)), remaining - 1);
         const start = seq_len.* - 1;
         if (start + count + 1 > token_ids.len) return error.InvalidSpeculativeState;
         if (decode_state.total_tokens + 1 == seq_len.*) try decode_state.appendGeneratedToken();

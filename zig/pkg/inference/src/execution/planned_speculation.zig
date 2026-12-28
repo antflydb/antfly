@@ -53,6 +53,14 @@ const CT = ops.CT;
 /// Most rows a verify takes: the newest token and up to 16 drafts.
 pub const max_rows = 17;
 
+/// Most drafts a round verifies for `target`. A mixture-of-experts target's
+/// verify over five or more rows did not give the one-row step's tokens on
+/// Metal (26B-A4B, k = 4: the ids left greedy's), while four rows did; its
+/// rounds stop at three drafts until its wide expert rows are row-exact.
+pub fn maxDrafts(target: gpt_mod.Config) usize {
+    return if (target.usesMoe()) 3 else max_rows - 1;
+}
+
 /// Roles of a round's inputs, which are new tensors every round.
 const newest_role: u64 = 1;
 const activation_role: u64 = 2;
