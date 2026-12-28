@@ -375,6 +375,10 @@ pub const CloseSchedule = struct {
     // Its sample can predate a concurrent publication or a clock rollback.
     observed: [64]Observed = @splat(.{}),
     detached: [64]u128 = @splat(0),
+    // The selected floor and its eligibility are immutable for this sweep.
+    // Losing one owner invalidates duplicate suppression for the next visit,
+    // without changing the decision window on independent local siblings.
+    exact_slots: u64 = 0,
     // Only the sweep worker can identify an attainable exact visit.
     // An attempted floor may have been in the future at sweep time.
     visited: [64]u128 = @splat(0),
@@ -709,13 +713,12 @@ pub const CloseSchedule = struct {
         const sweep = self.sample_slots & (@as(u64, 1) << i) != 0;
         if (floor != 0 and (!sweep or floor > @backingInt(Time.tick(clock)))) {
             const at: Time = @fromBackingInt(floor);
-            // sweepTime records visited only for an exact, single-publisher
-            // dispatch. Keep sampled, retried and borrowed targets exact.
+            // Keep sampled, retried and borrowed targets exact.
             return .{
                 .physical_ns = sample,
                 .decision = at,
                 .sample_last = sweep,
-                .idle_limit = if (!sweep and self.visited[i] == floor) PrepareWindow.idleLimit(at, clock) else null,
+                .idle_limit = if (self.exact_slots & (@as(u64, 1) << i) != 0) PrepareWindow.idleLimit(at, clock) else null,
             };
         }
         return .{ .physical_ns = clock };
@@ -995,6 +998,7 @@ pub const CloseSchedule = struct {
     pub fn sweepTime(self: *CloseSchedule, physical_ns: u64) u64 {
         if (self.sweep_physical_ns) |prior| return prior;
         self.sweep_physical_ns = physical_ns;
+        self.exact_slots = 0;
         // Detach one common bound for all slices. If the pending
         // maximum is too far ahead, keep it for later and let a reachable
         // decision through. Followers never need an active retry loop.
@@ -1018,6 +1022,7 @@ pub const CloseSchedule = struct {
                 self.detached[i] = 0;
                 continue;
             }
+            if (exact) self.exact_slots |= bit;
             self.visited[i] = if (exact) floor else 0;
             const observed = self.observed[i].sample(physical_ns);
             // Keep the worker's own eligible floor through a lost close
@@ -1933,7 +1938,14 @@ fn checkPrepareWindows(seed: visibility.Progress, mounted: bool) !void {
         schedule.committed("docs", job.table_id, encoded, sample);
         schedule.dispatch(now);
         _ = schedule.sweepTime(sample);
+        // A route owned by a different replica is visited first in catalog
+        // order. It must not turn all subsequent idle siblings into one
+        // proposal per decision. Retain no credit for the next dispatch.
+        const before_loss = schedule.target("docs", mounted);
+        schedule.lostOwner("docs");
         const exact = schedule.target("docs", mounted);
+        try std.testing.expectEqual(before_loss.idle_limit, exact.idle_limit);
+        try std.testing.expectEqual(0, schedule.visited[CloseSchedule.slot("docs")]);
         const ordered = job.orderedTarget(exact, null);
         try std.testing.expectEqual(@as(?Time, at), ordered.decision);
         try std.testing.expectEqual(@as(?Time, at), try exact.through(seed));
