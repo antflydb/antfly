@@ -201,11 +201,24 @@ pub const Intent = struct {
         }, Time.tick(self.baseline), expected.bounds);
     }
 
+    /// Build an installation receipt from the local voter and primary.
+    /// The placement is physical. The group and keyspace stay on this cut.
+    pub fn mountedRange(self: Intent, group: u64, placement: Placement, primary_root: u128, config: QuePaxaConfig) !Range {
+        var mounted = for (self.ranges) |candidate| {
+            if (candidate.group == group) break candidate;
+        } else return error.InvalidTimelineOwner;
+        mounted.placement = placement;
+        mounted.primary_root = primary_root;
+        mounted.quepaxa = config;
+        _ = try self.validateMountedRange(mounted);
+        return mounted;
+    }
+
     pub fn validateMountedRange(self: Intent, mounted: Range) !Range {
         const expected = for (self.ranges) |r| {
             if (r.group == mounted.group) break r;
         } else return error.InvalidTimelineOwner;
-        if (!std.meta.eql(expected.quepaxa, mounted.quepaxa)) return error.InvalidTimelineOwner;
+        if (mounted.primary_root == 0 or !std.meta.eql(expected.quepaxa, mounted.quepaxa)) return error.InvalidTimelineOwner;
         const p = mounted.placement;
         if (p.node == 0 or p.store == 0 or p.replica == 0 or p.version == 0 or p.root == 0 or
             mounted.shard != expected.shard or mounted.range != expected.range or !std.meta.eql(mounted.bounds, expected.bounds))
@@ -938,10 +951,132 @@ pub const Split = struct {
         };
     }
 
+    // A receipt repeats neither the mounted configuration (in its range)
+    // nor the prefix index (in the ordered position). Only the hash is
+    // additional. A Raft voter in a mixed cover must have a zero hash.
+    const ReceiptWire = struct {
+        const record_bytes = Decision.recordSize(true, false) + 8 + 8 + 64 + 32;
+
+        fn writeAck(w: *std.Io.Writer, route: Range, ack: Ack) !void {
+            try ack.validatePosition(route);
+            try w.writeInt(u64, ack.term, .big);
+            try w.writeInt(u64, ack.index, .big);
+            try w.writeAll(&ack.signature);
+            if (ack.quepaxa) |prefix| {
+                if (prefix.config.epoch == 0 or prefix.config.application == 0 or
+                    std.mem.allEqual(u8, &prefix.config.roster, 0) or std.mem.allEqual(u8, &prefix.hash, 0))
+                    return error.InvalidTableTransitionFence;
+                try w.writeAll(&prefix.hash);
+            } else try w.writeAll(&@as([32]u8, @splat(0)));
+        }
+
+        fn readAck(r: *std.Io.Reader, route: Range) !Ack {
+            const term = try r.takeInt(u64, .big);
+            const index = try r.takeInt(u64, .big);
+            const signature = (try r.take(64))[0..64].*;
+            const hash = (try r.take(32))[0..32].*;
+            if ((route.quepaxa == null) != std.mem.allEqual(u8, &hash, 0)) return error.InvalidTableTransitionFence;
+            const ack = Ack{
+                .term = term,
+                .index = index,
+                .signature = signature,
+                .quepaxa = if (route.quepaxa) |config| .{ .config = config, .index = index, .hash = hash } else null,
+            };
+            try ack.validatePosition(route);
+            return ack;
+        }
+
+        fn legacy(a: std.mem.Allocator, value: anytype) ![]u8 {
+            const bytes = try std.json.Stringify.valueAlloc(a, value, .{});
+            errdefer a.free(bytes);
+            if (bytes.len > Decision.limit) return error.InvalidTableTransitionFence;
+            return bytes;
+        }
+    };
+
     pub const Publication = struct {
         table: u64,
         decision: [32]u8,
         owners: []const Installed,
+        /// Present exactly when a mounted split needs both physical
+        /// cutover certificates in the same metadata transaction.
+        cutover: ?[]const u8 = null,
+
+        const magic = "SSP2";
+        const record_bytes = ReceiptWire.record_bytes + 8;
+        const max_evidence = @import("../quepaxa_split_cutover.zig").max_bytes;
+
+        fn needsFrame(self: @This()) bool {
+            if (self.cutover != null) return true;
+            for (self.owners) |owner| if (owner.mounted.quepaxa != null or owner.ack.quepaxa != null) return true;
+            return false;
+        }
+
+        pub fn encode(self: @This(), a: std.mem.Allocator) ![]u8 {
+            if (self.owners.len > 4096) return error.InvalidTableTransitionFence;
+            if (!self.needsFrame()) return ReceiptWire.legacy(a, self);
+            const evidence = self.cutover orelse "";
+            if ((self.cutover != null and evidence.len == 0) or evidence.len > max_evidence) return error.InvalidTableTransitionFence;
+            const length = 4 + 8 + 32 + 4 + 4 + self.owners.len * record_bytes + evidence.len;
+            if (length > Decision.limit) return error.InvalidTableTransitionFence;
+            const bytes = try a.alloc(u8, length);
+            errdefer a.free(bytes);
+            var w: std.Io.Writer = .fixed(bytes);
+            try w.writeAll(magic);
+            try w.writeInt(u64, self.table, .big);
+            try w.writeAll(&self.decision);
+            try w.writeInt(u32, @intCast(self.owners.len), .big);
+            try w.writeInt(u32, @intCast(evidence.len), .big);
+            var mounted = false;
+            for (self.owners) |owner| {
+                try Decision.writeRange(&w, owner.mounted, true);
+                try w.writeInt(u64, owner.copy_predecessor, .big);
+                try ReceiptWire.writeAck(&w, owner.mounted, owner.ack);
+                if (owner.mounted.quepaxa != null) mounted = true;
+            }
+            if (!mounted) return error.InvalidTableTransitionFence;
+            try w.writeAll(evidence);
+            std.debug.assert(w.end == bytes.len);
+            return bytes;
+        }
+
+        fn parseFrame(a: std.mem.Allocator, r: *std.Io.Reader) !@This() {
+            const table = try r.takeInt(u64, .big);
+            const decision = (try r.take(32))[0..32].*;
+            const count: usize = try r.takeInt(u32, .big);
+            const length: usize = try r.takeInt(u32, .big);
+            if (count == 0 or count > 4096 or length > max_evidence or r.bufferedLen() != count * record_bytes + length)
+                return error.InvalidTableTransitionFence;
+            const owners = try a.alloc(Installed, count);
+            errdefer a.free(owners);
+            var mounted = false;
+            for (owners) |*owner| {
+                owner.mounted = try Decision.readRange(r, true);
+                owner.copy_predecessor = try r.takeInt(u64, .big);
+                owner.ack = try ReceiptWire.readAck(r, owner.mounted);
+                if (owner.mounted.quepaxa != null) mounted = true;
+            }
+            if (!mounted) return error.InvalidTableTransitionFence;
+            return .{
+                .table = table,
+                .decision = decision,
+                .owners = owners,
+                .cutover = if (length != 0) try a.dupe(u8, try r.take(length)) else null,
+            };
+        }
+
+        pub fn jsonStringify(self: @This(), writer: anytype) !void {
+            try writer.beginObject();
+            inline for (.{ "table", "decision", "owners" }) |field| {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+            if (self.cutover) |bytes| {
+                try writer.objectField("cutover");
+                try writer.write(bytes);
+            }
+            try writer.endObject();
+        }
 
         pub fn identity(bytes: []const u8) [32]u8 {
             var hash = std.crypto.hash.Blake3.init(.{});
@@ -1044,6 +1179,64 @@ pub const Split = struct {
     pub const Retirement = struct {
         prior: Intent,
         acknowledgments: []const Ack,
+
+        const magic = "SSR2";
+
+        fn needsFrame(self: @This()) bool {
+            if (self.prior.usesQuePaxa()) return true;
+            for (self.acknowledgments) |ack| if (ack.quepaxa != null) return true;
+            return false;
+        }
+
+        pub fn encode(self: @This(), a: std.mem.Allocator) ![]u8 {
+            const prior = self.prior;
+            if (prior.ranges.len > 4096 or prior.ranges.len != self.acknowledgments.len) return error.InvalidTableTransitionFence;
+            if (!self.needsFrame()) return ReceiptWire.legacy(a, self);
+            if ((prior.placement_epoch == 0) != (prior.previous == null)) return error.InvalidTableTransitionFence;
+            const length = 4 + 32 + 32 + 5 * 8 + 4 + @as(usize, if (prior.previous == null) 0 else 32) + prior.ranges.len * ReceiptWire.record_bytes;
+            if (length > Decision.limit) return error.InvalidTableTransitionFence;
+            const bytes = try a.alloc(u8, length);
+            errdefer a.free(bytes);
+            var w: std.Io.Writer = .fixed(bytes);
+            try w.writeAll(magic);
+            try w.writeAll(&prior.incarnation);
+            try w.writeAll(&prior.definition);
+            for ([_]u64{ prior.metadata_group, prior.table, prior.generation, prior.baseline, prior.placement_epoch }) |n| try w.writeInt(u64, n, .big);
+            if (prior.previous) |previous| try w.writeAll(&previous);
+            try w.writeInt(u32, @intCast(prior.ranges.len), .big);
+            for (prior.ranges, self.acknowledgments) |route, ack| {
+                try Decision.writeRange(&w, route, true);
+                try ReceiptWire.writeAck(&w, route, ack);
+            }
+            std.debug.assert(w.end == bytes.len);
+            return bytes;
+        }
+
+        fn parseFrame(a: std.mem.Allocator, r: *std.Io.Reader) !@This() {
+            var prior: Intent = undefined;
+            prior.incarnation = (try r.take(32))[0..32].*;
+            prior.definition = (try r.take(32))[0..32].*;
+            prior.metadata_group = try r.takeInt(u64, .big);
+            prior.table = try r.takeInt(u64, .big);
+            prior.generation = try r.takeInt(u64, .big);
+            prior.baseline = try r.takeInt(u64, .big);
+            prior.placement_epoch = try r.takeInt(u64, .big);
+            prior.previous = if (prior.placement_epoch != 0) (try r.take(32))[0..32].* else null;
+            const count: usize = try r.takeInt(u32, .big);
+            if (count == 0 or count > 4096 or r.bufferedLen() != count * ReceiptWire.record_bytes)
+                return error.InvalidTableTransitionFence;
+            const ranges = try a.alloc(Range, count);
+            errdefer a.free(ranges);
+            const acks = try a.alloc(Ack, count);
+            errdefer a.free(acks);
+            for (ranges, acks) |*route, *ack| {
+                route.* = try Decision.readRange(r, true);
+                ack.* = try ReceiptWire.readAck(r, route.*);
+            }
+            prior.ranges = ranges;
+            if (!prior.usesQuePaxa()) return error.InvalidTableTransitionFence;
+            return .{ .prior = prior, .acknowledgments = acks };
+        }
 
         pub const Reply = struct {
             ack: Ack,
@@ -1513,13 +1706,7 @@ pub const Ack = struct {
     pub fn installedOwner(a: std.mem.Allocator, intent: Intent, accepted: [32]u8, record: anytype, placement: Placement, primary_root: u128, db: anytype, signer: root_signing.State, prefix: QuePaxaPrefix) !OwnerProof {
         try record.verifyPreparation(a, intent, accepted);
         const group = record.fence.route.group_id;
-        var mounted = for (intent.ranges) |r| {
-            if (r.group == group) break r;
-        } else return error.InvalidTimelineOwner;
-        mounted.placement = placement;
-        mounted.primary_root = primary_root;
-        mounted.quepaxa = prefix.config;
-        _ = try intent.validateMountedRange(mounted);
+        const mounted = try intent.mountedRange(group, placement, primary_root, prefix.config);
         if (record.installed.term != prefix.config.epoch or record.installed.index != prefix.index)
             return error.InvalidTimelinePosition;
         _ = try verifyInstalled(intent, record, mounted, db);
@@ -1641,10 +1828,156 @@ pub const Activation = struct {
 
 pub fn decode(a: std.mem.Allocator, comptime T: type, bytes: []const u8) !T {
     if (bytes.len == 0 or bytes.len > 4 * 1024 * 1024) return error.InvalidTableTransitionFence;
-    return std.json.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const receipt = T == Split.Publication or T == Split.Retirement;
+    if (comptime receipt) {
+        if (std.mem.startsWith(u8, bytes, T.magic)) {
+            var r: std.Io.Reader = .fixed(bytes[4..]);
+            return T.parseFrame(a, &r) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidTableTransitionFence,
+            };
+        }
+    }
+    const value = std.json.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidTableTransitionFence,
     };
+    if (comptime receipt) {
+        if (value.needsFrame()) return error.InvalidTableTransitionFence;
+    }
+    return value;
+}
+
+test "metadata raft apply store statement frontier bounds mounted split receipts at 4096 ranges" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owners = try a.alloc(Split.Installed, 4096);
+    const routes = try a.alloc(Range, owners.len);
+    const replies = try a.alloc(Ack, owners.len);
+    const config = try QuePaxaConfig.init(2, 42, &.{ 1, 2, 3 });
+    for (owners, routes, replies, 1..) |*owner, *route, *ack, i| {
+        route.* = .{
+            .group = i,
+            .shard = i,
+            .range = i,
+            .bounds = @splat(6),
+            .primary_root = i + 11,
+            .placement = .{ .node = 1, .store = 2, .replica = 1, .version = 3, .root = 7 },
+            .quepaxa = config,
+        };
+        ack.* = .{ .term = 0, .index = i, .signature = @splat(254), .quepaxa = .{ .config = config, .index = i, .hash = @splat(253) } };
+        owner.* = .{ .mounted = route.*, .copy_predecessor = i - 1, .ack = ack.* };
+    }
+    // The envelope must preserve arbitrary evidence bytes. Only apply can
+    // validate the certificate against the private daughter and live parent.
+    const evidence = try a.alloc(u8, Split.Publication.max_evidence);
+    @memset(evidence, 0xff);
+    const publication = Split.Publication{ .table = 9, .decision = @splat(1), .owners = owners, .cutover = evidence };
+    const retired = Split.Retirement{
+        .prior = .{
+            .ranges = routes,
+            .metadata_group = 1,
+            .incarnation = @splat('1'),
+            .table = 9,
+            .generation = 2,
+            .definition = @splat(12),
+            .baseline = 1,
+            .placement_epoch = 1,
+            .previous = @splat(3),
+        },
+        .acknowledgments = replies,
+    };
+    inline for (.{ publication, retired }) |value| {
+        const T = @TypeOf(value);
+        const bytes = try value.encode(a);
+        const expected = if (T == Split.Publication) 52 + 288 * 4096 + evidence.len else 144 + 280 * 4096;
+        try std.testing.expectEqual(@as(usize, expected), bytes.len);
+        try std.testing.expect(bytes.len < 4 * 1024 * 1024);
+        try std.testing.expectEqualStrings(T.magic, bytes[0..4]);
+        const restored = try decode(a, T, bytes);
+        try std.testing.expect(std.mem.eql(u8, bytes, try restored.encode(a)));
+        try std.testing.expectError(error.InvalidTableTransitionFence, decode(std.testing.failing_allocator, T, bytes[0 .. bytes.len - 1]));
+        const trailing = try std.mem.concat(a, u8, &.{ bytes, "x" });
+        try std.testing.expectError(error.InvalidTableTransitionFence, decode(std.testing.failing_allocator, T, trailing));
+        const count_offset = if (T == Split.Publication) 44 else 140;
+        std.mem.writeInt(u32, bytes[count_offset..][0..4], std.math.maxInt(u32), .big);
+        try std.testing.expectError(error.InvalidTableTransitionFence, decode(std.testing.failing_allocator, T, bytes));
+    }
+}
+
+test "metadata raft apply store statement frontier keeps split receipt encodings disjoint" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raft = Range{
+        .group = 8,
+        .shard = 4,
+        .range = 5,
+        .bounds = @splat(6),
+        .primary_root = 11,
+        .placement = .{ .node = 1, .store = 2, .replica = 1, .version = 3, .root = 7 },
+    };
+    const raft_ack = Ack{ .term = 2, .index = 3, .signature = @splat(4) };
+    const config = try QuePaxaConfig.init(2, 42, &.{ 1, 2, 3 });
+    var mounted = raft;
+    mounted.group = 9;
+    mounted.quepaxa = config;
+    const prefix = QuePaxaPrefix{ .config = config, .index = 8, .hash = @splat(3) };
+    const ack = Ack{ .term = 0, .index = 8, .signature = @splat(2), .quepaxa = prefix };
+    const owners = [_]Split.Installed{ .{ .mounted = raft, .ack = raft_ack }, .{ .mounted = mounted, .ack = ack } };
+    const routes = [_]Range{ raft, mounted };
+    const replies = [_]Ack{ raft_ack, ack };
+    var publication = Split.Publication{ .table = 9, .decision = @splat(7), .owners = owners[0..1] };
+    var retirement = Split.Retirement{
+        .prior = .{ .metadata_group = 7, .incarnation = @splat(1), .table = 9, .definition = @splat(2), .generation = 1, .baseline = 5, .ranges = routes[0..1] },
+        .acknowledgments = replies[0..1],
+    };
+    inline for (.{ publication, retirement }) |value| {
+        const json = if (@TypeOf(value) == Split.Publication)
+            try std.json.Stringify.valueAlloc(a, .{ .table = value.table, .decision = value.decision, .owners = value.owners }, .{})
+        else
+            try std.json.Stringify.valueAlloc(a, .{ .prior = value.prior, .acknowledgments = value.acknowledgments }, .{});
+        try std.testing.expectEqualStrings(json, try value.encode(a));
+        try std.testing.expectEqualDeep(value, try decode(a, @TypeOf(value), json));
+    }
+    publication.owners = &owners;
+    retirement.prior.ranges = &routes;
+    retirement.acknowledgments = &replies;
+    inline for (.{ publication, retirement }) |value| {
+        const T = @TypeOf(value);
+        const json = try std.json.Stringify.valueAlloc(a, value, .{});
+        try std.testing.expectError(error.InvalidTableTransitionFence, decode(a, T, json));
+        const bytes = try value.encode(a);
+        try std.testing.expectEqualDeep(value, try decode(a, T, bytes));
+        // A Raft hash, missing mounted hash and all-Raft framed cover
+        // must fail even when the record and envelope lengths are exact.
+        const record = if (T == Split.Publication) 288 else 280;
+        const second = bytes.len - record;
+        bytes[second - 1] = 1;
+        try std.testing.expectError(error.InvalidTableTransitionFence, decode(a, T, bytes));
+        bytes[second - 1] = 0;
+        @memset(bytes[bytes.len - 32 ..], 0);
+        try std.testing.expectError(error.InvalidTableTransitionFence, decode(a, T, bytes));
+        @memcpy(bytes[second..], bytes[second - record .. second]);
+        try std.testing.expectError(error.InvalidTableTransitionFence, decode(a, T, bytes));
+    }
+    // Compression must not silently rebind a receipt to the range or
+    // position when its uncompressed prefix disagrees.
+    var inconsistent = [_]Split.Installed{owners[1]};
+    publication.owners = &inconsistent;
+    inconsistent[0].ack.quepaxa.?.index += 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, publication.encode(a));
+    inconsistent[0].ack.quepaxa.?.index = prefix.index;
+    inconsistent[0].ack.quepaxa.?.config.epoch += 1;
+    try std.testing.expectError(error.InvalidTimelineOwner, publication.encode(a));
+    publication.owners = &owners;
+    publication.cutover = "";
+    try std.testing.expectError(error.InvalidTableTransitionFence, publication.encode(std.testing.failing_allocator));
+    publication.cutover = try a.alloc(u8, Split.Publication.max_evidence + 1);
+    try std.testing.expectError(error.InvalidTableTransitionFence, publication.encode(std.testing.failing_allocator));
+    retirement.prior.placement_epoch = 1;
+    try std.testing.expectError(error.InvalidTableTransitionFence, retirement.encode(std.testing.failing_allocator));
 }
 
 test "metadata raft apply store statement frontier distinguishes a voter prefix from a Raft term" {
@@ -1745,6 +2078,15 @@ test "metadata raft apply store statement frontier binds mounted split copies an
     const prefix = QuePaxaPrefix{ .config = config, .index = 10, .hash = @splat(14) };
     const route = Range{ .group = 8, .shard = 4, .range = 5, .bounds = @splat(6), .primary_root = 11, .placement = placement, .quepaxa = config };
     const prior = Intent{ .metadata_group = 1, .incarnation = @splat('1'), .table = 9, .generation = 2, .definition = @splat(12), .baseline = 1, .ranges = &.{route} };
+    const alternate = Placement{ .node = 2, .store = 3, .replica = 2, .version = 3, .root = 8 };
+    const recovered = try prior.mountedRange(8, alternate, 12, config);
+    try std.testing.expectEqualDeep(alternate, recovered.placement);
+    try std.testing.expectEqual(@as(u128, 12), recovered.primary_root);
+    try std.testing.expectEqualDeep(route, try prior.validateMountedRange(recovered));
+    try std.testing.expectError(error.InvalidTimelineOwner, prior.mountedRange(8, alternate, 0, config));
+    try std.testing.expectError(error.InvalidTimelineOwner, prior.mountedRange(8, alternate, route.primary_root, config));
+    try std.testing.expectError(error.InvalidTimelineOwner, prior.mountedRange(8, placement, 12, config));
+    try std.testing.expectError(error.InvalidTimelineOwner, prior.mountedRange(8, alternate, 12, other));
     const challenge = try prior.digest(a);
     const Copy = Split.CopyProof;
     const roles = [_]Copy.Role{ .source, .destination, .advanced };

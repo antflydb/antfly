@@ -474,6 +474,9 @@ pub const StatementSplitBase = struct {
 };
 
 pub const SplitBasis = struct {
+    /// Observed at initial planning only. Apply independently checks all
+    /// current parents against the reservation's decoder tag and roster.
+    mounted: bool = false,
     activation: [32]u8,
     generation: u64,
     active: bool,

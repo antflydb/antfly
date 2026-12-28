@@ -987,28 +987,50 @@ pub const AdminSource = struct {
 
     fn metadataHttpServiceStatementBarrier(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementBarrierGrant {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        return svc.statementBarrierGrant(alloc, try svc.statementLeaderTerm(request), input, request);
+        return readStatementBarrier(svc, alloc, request, input);
     }
+
     fn metadataHttpServiceStatementSource(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementSourceGrant {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        return svc.statementSourceGrant(alloc, try svc.statementLeaderTerm(request), input, request);
+        return readStatementSource(svc, alloc, request, input);
     }
 
     fn metadataHttpServiceStatementParent(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementParentReply {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        const receiver = input.split_receiver orelse return error.InvalidTableTransitionFence;
-        const action = input.parent orelse return error.InvalidTableTransitionFence;
-        const term = try svc.statementLeaderTerm(request);
-        const grant = try svc.statementParentGrant(alloc, term, input.table, input.name, receiver, input.digest, action == .retire, request);
-        return routes.StatementParentReply.encode(alloc, receiver, try grant.descriptor.encode(alloc), grant.retirement);
+        return readStatementParent(svc, alloc, request, input);
     }
 
     fn metadataHttpServiceStatementSplitDelivery(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementSplitReply {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        return readStatementSplitDelivery(svc, alloc, request, input);
+    }
+
+    // The caller supplies one authority for the entire request. A term or
+    // work-generation change must invalidate its grant before it is served.
+    pub fn readStatementBarrier(svc: anytype, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementBarrierGrant {
+        return service.MetadataHttpService.statementBarrierGrant(svc, alloc, try svc.statementLeaderTerm(request), input, request);
+    }
+
+    pub fn readStatementSource(svc: anytype, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementSourceGrant {
+        return service.MetadataHttpService.statementSourceGrant(svc, alloc, try svc.statementLeaderTerm(request), input, request);
+    }
+
+    pub fn readStatementParent(svc: anytype, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementParentReply {
+        const receiver = input.split_receiver orelse return error.InvalidTableTransitionFence;
+        const action = input.parent orelse return error.InvalidTableTransitionFence;
+        const term = try svc.statementLeaderTerm(request);
+        const grant = try service.MetadataHttpService.statementParentGrant(svc, alloc, term, input.table, input.name, receiver, input.digest, action == .retire, request);
+        const reply = try routes.StatementParentReply.encode(alloc, receiver, try grant.descriptor.encode(alloc), grant.retirement);
+        if (try svc.statementLeaderTerm(request) != term) return error.NotLeader;
+        try request.ensureActive();
+        return reply;
+    }
+
+    pub fn readStatementSplitDelivery(svc: anytype, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementSplitReply {
         const receiver = input.split_receiver orelse return error.InvalidTableTransitionFence;
         try request.ensureActive();
         const term = try svc.statementLeaderTerm(request);
-        const delivery = try svc.loadStatementSplitDelivery(alloc, term, input.table, receiver, input.digest, request);
+        const delivery = try service.MetadataHttpService.loadStatementSplitDelivery(svc, alloc, term, input.table, receiver, input.digest, request);
         defer alloc.free(delivery.decision);
         const store = svc.projectedStore() orelse return error.MissingMetadataStore;
         const record = try store.getTable(alloc, svc.metadata_group_id, input.table) orelse return error.InvalidTableTransitionFence;

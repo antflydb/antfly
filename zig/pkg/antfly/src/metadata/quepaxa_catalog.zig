@@ -110,6 +110,7 @@ pub const lifecycle_activation: @import("catalog_lifecycle.zig").ActivationPolic
 };
 
 pub fn topologyActivationDecoder(version: u16) ?u16 {
+    if (version == topology_protocol.quepaxa_mounted_split_version) return version;
     if (@import("catalog_lifecycle.zig").supportsDecoder(version)) return version;
     return if (version <= table_topology_version)
         0
@@ -347,6 +348,7 @@ pub fn Group(comptime Peer: type) type {
         const Self = @This();
         peer: *Peer,
         store: *storage.ApplyStore,
+        split_rounds: @import("service.zig").MetadataHttpService.SplitRounds = .{},
         max_entries: usize = 128,
         max_rounds: usize = 128,
         replica_transport: ?@import("managed_cohort_coordinator.zig").ReplicaTransport = null,
@@ -612,7 +614,7 @@ pub fn Group(comptime Peer: type) type {
             return cut;
         }
 
-        pub fn reconcileInitialPlacements(self: *Self, previous: ?u64, backend: placement.Backend, request: RequestContext) !?u64 {
+        pub fn reconcileInitialPlacements(self: *Self, previous: ?u64, backend: ?placement.Backend, request: RequestContext) !?u64 {
             const Driver = struct {
                 group: *Self,
                 peer: *Peer,
@@ -1241,6 +1243,64 @@ pub fn Group(comptime Peer: type) type {
 
         // Enroll before taking the first irreversible table fence. A new
         // work owner can recover with a quorum in the same configuration.
+        fn mountedSplitActivation(self: *const Self) topology_protocol.Activation {
+            var value = self.topologyActivation(topology_protocol.quepaxa_mounted_split_version);
+            value.statement_split_v5 = true;
+            value.mounted_split_v1 = true;
+            return value;
+        }
+
+        /// Install decoder readiness before proposing a reservation. The
+        /// caller still compares its original catalog prefix at admission.
+        /// A capability append invalidates that prefix like any other write.
+        pub fn ensureMountedSplitActivation(self: *Self, request: RequestContext) !void {
+            try request.ensureActive();
+            const activation = self.mountedSplitActivation();
+            const cut = try self.readCut();
+            const enrolled = try self.enrollDecoderCapabilityAt(cut, mounted_split_decoder_key, activation.version);
+            if (try self.store.topologyActivation(cut.group)) |prior| {
+                if (prior.satisfies(activation)) return;
+            }
+            const observed = if (enrolled) try self.readCut() else cut;
+            const bytes = try std.json.Stringify.valueAlloc(self.peer.alloc, activation, .{});
+            defer self.peer.alloc.free(bytes);
+            try self.applyObservedAfterInContext(observed, .{ .activate_topology_protocol = bytes }, request);
+            try request.ensureActive();
+            if (!try self.mountedSplitReady()) return error.ApplicationDecoderUnavailable;
+        }
+
+        pub fn mountedSplitReady(self: *Self) !bool {
+            const activation = self.mountedSplitActivation();
+            const applied = try self.store.topologyActivation(self.peer.log.config.group) orelse return false;
+            return applied.satisfies(activation) and try self.decoderCapabilityReady(mounted_split_decoder_key, activation.version);
+        }
+
+        pub fn planSplitReservation(self: *Self, arena: std.mem.Allocator, record: @import("transition_state.zig").SplitTransitionRecord, expected: u64, request: RequestContext) !storage.TransitionCommand {
+            const service = @import("service.zig");
+            const Planner = struct {
+                group: *Self,
+                alloc: std.mem.Allocator,
+                metadata_group_id: u64,
+
+                pub fn projectedStore(planner: *@This()) ?*storage.ApplyStore {
+                    return planner.group.store;
+                }
+
+                pub fn ensureMountedSplitActivation(planner: *@This(), ctx: RequestContext) !void {
+                    try planner.group.ensureMountedSplitActivation(ctx);
+                }
+            };
+            if (record.attempt_epoch == 0 or record.attempt_epoch - 1 != expected) return error.InvalidSplitAdmission;
+            var planner = Planner{ .group = self, .alloc = self.peer.alloc, .metadata_group_id = self.peer.log.config.group };
+            const command = try service.MetadataHttpService.statementSplitCommand(&planner, record, null, .prepare, request) orelse
+                return .{ .admit_split_transition = .{ .record = record, .expected_source_epoch = expected } };
+            // The mounted source adapter cannot drive a coordinated
+            // referential-integrity cut. Never reserve an unserviceable job.
+            if (!command.advance_statement_split.mounted_reservation or record.table_contract.integrity_protocol != .none)
+                return error.InvalidSplitAdmission;
+            return service.bindSplitParents(&planner, arena, command, request);
+        }
+
         pub fn ensureStatementReady(self: *Self, token: jobs.WorkToken, command: storage.TransitionCommand) !void {
             const cut = try self.readWorkCut(token);
             // A complete roster is necessary only for first enrollment.
@@ -1362,7 +1422,8 @@ pub fn Group(comptime Peer: type) type {
                     // encoding. A V5 recovery tail must still be deliverable.
                     if (step.previous == null) {
                         if (step.parents.len == 0) return error.InvalidSplitAdmission;
-                        try self.peer.requireDecoderVersion(topology_protocol.quepaxa_statement_parents_version);
+                        if (step.mounted_reservation and !try self.mountedSplitReady()) return error.ApplicationDecoderUnavailable;
+                        try self.peer.requireDecoderVersion(if (step.mounted_reservation) topology_protocol.quepaxa_mounted_split_version else topology_protocol.quepaxa_statement_parents_version);
                     }
                 },
                 else => {},
@@ -1400,7 +1461,11 @@ pub fn Group(comptime Peer: type) type {
                 const activation = parsed.value;
                 if (activation.version > table_topology_version) {
                     const decoder = catalogDecoderVersion(activation.version) orelse return error.ApplicationDecoderUnavailable;
-                    if (prefix == null or !std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
+                    if (prefix == null) return error.WrongCatalogCut;
+                    if (activation.mounted_split_v1) {
+                        if (!std.meta.eql(activation, self.mountedSplitActivation()) or
+                            !try self.decoderCapabilityReady(mounted_split_decoder_key, activation.version)) return error.ApplicationDecoderUnavailable;
+                    } else if (!std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
                     if (std.mem.indexOfScalar(u16, &ProofPolicy.enrollment_versions, activation.version) != null) {
                         // No proposal has been encoded or dispatched. A failed
                         // probe must reacquire a cut, never lower the proof floor.
@@ -1457,6 +1522,11 @@ pub fn Group(comptime Peer: type) type {
                         const version = topology_protocol.consensus_proof_version;
                         if (!try self.decoderCapabilityReady(split_five_voter_decoder_key, version)) return error.ApplicationDecoderUnavailable;
                         try self.peer.requireDecoderQuorum(version);
+                    } else if (try self.mountedSplitReady()) {
+                        // The mounted enrollment already covers every voter
+                        // of this incarnation. Continue accepted placements
+                        // after failover with a live decoder quorum.
+                        try self.peer.requireDecoderQuorum(topology_protocol.quepaxa_mounted_split_version);
                     } else {
                         try self.peer.requireDecoderVersion(topology_protocol.quepaxa_split_placement_version);
                     }

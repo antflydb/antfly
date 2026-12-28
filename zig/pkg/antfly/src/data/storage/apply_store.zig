@@ -3729,6 +3729,15 @@ pub const ApplyStore = struct {
                                         defer shard_state_store.freeSplitState(alloc, active);
                                         return error.ConflictingSplitTransition;
                                     }
+                                    // A mounted parent verifies every voter before
+                                    // proposing its freeze. Persist that guarantee
+                                    // atomically with the seal so recovery of a
+                                    // decided successor needs only a quorum. A
+                                    // separate barrier would advance the applied
+                                    // position independently of the native seal.
+                                    const protocol_floor = @import("../../common/data_raft_protocol.zig");
+                                    if (try shard_state_store.currentRaftBatchProtocolVersion(owner.store, alloc, owner.group) == protocol_floor.mounted_timeline_batch_floor)
+                                        try operations.append(alloc, .{ .set_raft_batch_protocol = protocol_floor.mounted_successor_batch_floor });
                                     statement_seal = cmd.seal;
                                 },
                                 .release => {

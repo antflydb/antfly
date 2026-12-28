@@ -316,7 +316,34 @@ pub const SplitBinding = struct {
 /// The manifest and authenticated peer frames use its application ID. Slot one
 /// also binds the complete activation payload in the ordered history.
 const Activation = @import("../metadata/storage/statement_activation.zig");
+const ParentReply = @import("../api/distributed_txn.zig").ParentReply;
 const StatementDrain = @import("statement_route.zig").Drain;
+
+// Legacy cutover and committed statement cutover have distinct authorities.
+// A pending transition by itself never permits signing either side's cut.
+fn checkSplitCutoverGrant(phase: @FieldType(transition_state.SplitTransitionRecord, "phase"), cut: ?split_cutover.Cut, requested: ?[32]u8, decision: ?[]const u8) !void {
+    if (decision) |bytes| {
+        if (phase != .cutover_pending or cut == null or !std.mem.startsWith(u8, bytes, "SSD2") or
+            !std.meta.eql(requested orelse return error.TopologyChanged, Activation.Split.Publication.identity(bytes)))
+            return error.TopologyChanged;
+        try cut.?.validate();
+    } else if (phase != .finalizing or requested != null) return error.TopologyChanged;
+}
+
+fn checkExecutedSplitCut(cut: split_cutover.Cut, config: Activation.QuePaxaConfig, executed: Activation.QuePaxaPrefix) !void {
+    if (executed.index != cut.index or !std.meta.eql(executed.config, config) or !std.meta.eql(executed.hash, cut.digest))
+        return error.PrefixChanged;
+}
+
+// A real seal belongs to its selected voter. A replica answering a retry
+// does not prove the selected voter moved. Only a fresh retirement grant
+// may substitute another voter of the same ordered application.
+fn splitParentChallenge(route: Activation.Range, mounted: Activation.Range, early: bool, retirement: ?[32]u8) !?[32]u8 {
+    if (route.quepaxa == null) return error.InvalidTimelineOwner;
+    if ((early or retirement == null) and !std.meta.eql(mounted, route)) return error.StatementPlacementChanged;
+    const base = retirement orelse return null;
+    return try Activation.Split.Retirement.mountedChallenge(base, route, mounted);
+}
 
 pub const Binding = struct {
     table: []const u8,
@@ -409,7 +436,7 @@ pub const TableHost = struct {
         split_destination: *const fn (*anyopaque, std.mem.Allocator, types.BatchRequest, operation.RequestContext, WorkToken) anyerror!u64,
         split_topology_read_barrier: *const fn (*anyopaque, placement.SplitReservation, types.CancellationToken) anyerror!void,
         split_median_key: *const fn (*anyopaque, std.mem.Allocator, u64) anyerror!?[]u8,
-        attest_split_cutover: *const fn (*anyopaque, std.mem.Allocator, split_cutover.Request, transition_state.SplitTransitionRecord, TableStorageSettings, placement.Genesis.Member, signing.State, *const signing.PqIdentity, operation.RequestContext) anyerror!split_cutover.Observation,
+        attest_split_cutover: *const fn (*anyopaque, std.mem.Allocator, split_cutover.Request, transition_state.SplitTransitionRecord, TableStorageSettings, placement.Genesis.Member, signing.State, *const signing.PqIdentity, operation.RequestContext, ?Activation.Split.Delivery) anyerror!split_cutover.Observation,
         restore_control: *const fn (*anyopaque, std.mem.Allocator, []const u8, ?RestoreMutation, OwnerDescriptor, operation.RequestContext) anyerror!u64,
         return_source_control: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, return_source.Command, operation.RequestContext) anyerror![]u8 = null,
         active: usize = 0,
@@ -845,7 +872,23 @@ pub const TableHost = struct {
         return deliver(entry.work.ptr, a, &read, install, selected, verifier, signer);
     }
 
+    pub fn inspectSplitCopy(self: *TableHost, a: std.mem.Allocator, group: u64, row: transition_state.SplitTransitionRecord, nonce: [32]u8, verifier: KernelOwner.StatementVerifier, signer: signing.State, context: operation.RequestContext) !Activation.Split.CopyProof {
+        const entry = (try self.acquire(group)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        const inspect = entry.work.inspect_copy orelse return error.ReadUnavailable;
+        return inspect(entry.work.ptr, a, group, row, nonce, verifier, signer, context);
+    }
+
+    pub fn orderSplitParent(self: *TableHost, a: std.mem.Allocator, group: u64, server: *runtime.DataServer, input: runtime.DataServer.ParentRequest, signer: signing.State, context: operation.RequestContext) !ParentReply {
+        const entry = (try self.acquire(group)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        const order = entry.work.order_parent orelse return error.ReadUnavailable;
+        return order(entry.work.ptr, a, group, server, input, signer, context);
+    }
+
     const Work = struct {
+        inspect_copy: ?*const fn (*anyopaque, std.mem.Allocator, u64, transition_state.SplitTransitionRecord, [32]u8, KernelOwner.StatementVerifier, signing.State, operation.RequestContext) anyerror!Activation.Split.CopyProof = null,
+        order_parent: ?*const fn (*anyopaque, std.mem.Allocator, u64, *runtime.DataServer, runtime.DataServer.ParentRequest, signing.State, operation.RequestContext) anyerror!ParentReply = null,
         deliver_successor: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, runtime.DataServer.SplitInstallation, Activation.Range, KernelOwner.StatementVerifier, signing.State) anyerror!Activation.Split.Installed = null,
         baseline_phase: ?*const fn (*anyopaque, std.mem.Allocator, u64) anyerror!BaselinePhase = null,
         order_barrier: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, *const StatementCut, Barrier) anyerror!Activation.OwnerProof = null,
@@ -1158,7 +1201,13 @@ pub const TableHost = struct {
     pub fn attestSplitCutover(self: *TableHost, a: std.mem.Allocator, request: split_cutover.Request, record: transition_state.SplitTransitionRecord, storage: TableStorageSettings, member: placement.Genesis.Member, root: signing.State, pq: *const signing.PqIdentity, context: operation.RequestContext) !split_cutover.Observation {
         const entry = (try self.acquire(request.group())) orelse return error.TableNotMounted;
         defer self.release(entry);
-        return entry.attest_split_cutover(entry.work.ptr, a, request, record, storage, member, root, pq, context);
+        return entry.attest_split_cutover(entry.work.ptr, a, request, record, storage, member, root, pq, context, null);
+    }
+
+    pub fn attestStatementSplitCutover(self: *TableHost, a: std.mem.Allocator, request: split_cutover.Request, record: transition_state.SplitTransitionRecord, storage: TableStorageSettings, member: placement.Genesis.Member, root: signing.State, pq: *const signing.PqIdentity, context: operation.RequestContext, delivery: Activation.Split.Delivery) !split_cutover.Observation {
+        const entry = (try self.acquire(request.group())) orelse return error.TableNotMounted;
+        defer self.release(entry);
+        return entry.attest_split_cutover(entry.work.ptr, a, request, record, storage, member, root, pq, context, delivery);
     }
 
     pub fn splitSourceDeltas(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, record: transition_state.SplitTransitionRecord, through: ?u64, context: operation.RequestContext, token: WorkToken) !SplitDeltaPage {
@@ -1549,7 +1598,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         };
 
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .context_owner = &self.context_owner, .owner_hint = mountedWorkOwnerHint, .still_assigned = mountedStillAssigned, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .ensure_baseline_protocol = ensureMountedBaselineProtocol, .install_baseline = installMountedBaseline, .recover_baseline = recoverMountedBaseline, .deliver_successor = deliverMountedSuccessor, .installed_owner = proveMountedOwner, .order_barrier = orderMountedBarrier, .baseline_phase = readBaselinePhase, .observe_statement = observeMountedStatement, .submit_statement = submitMountedStatement, .batch = batchMountedWork, .capture_work_prefix = captureMountedWorkPrefix, .schema_replica_id = schemaMountedReplicaId, .schema_control = applyMountedSchemaControl, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{ .ptr = self, .context_owner = &self.context_owner, .owner_hint = mountedWorkOwnerHint, .still_assigned = mountedStillAssigned, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .ensure_baseline_protocol = ensureMountedBaselineProtocol, .install_baseline = installMountedBaseline, .recover_baseline = recoverMountedBaseline, .deliver_successor = deliverMountedSuccessor, .inspect_copy = inspectMountedCopy, .order_parent = orderMountedParent, .installed_owner = proveMountedOwner, .order_barrier = orderMountedBarrier, .baseline_phase = readBaselinePhase, .observe_statement = observeMountedStatement, .submit_statement = submitMountedStatement, .batch = batchMountedWork, .capture_work_prefix = captureMountedWorkPrefix, .schema_replica_id = schemaMountedReplicaId, .schema_control = applyMountedSchemaControl, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
         }
 
         fn mountedStillAssigned(ptr: *anyopaque, token: WorkToken) bool {
@@ -1786,18 +1835,19 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 fence.role != (if (is_source) Topology.Role.split_source else .split_destination)) return error.TopologyChanged;
         }
 
-        fn attestSplitCutover(ptr: *anyopaque, a: std.mem.Allocator, request: split_cutover.Request, record: transition_state.SplitTransitionRecord, storage: TableStorageSettings, member: placement.Genesis.Member, root: signing.State, pq: *const signing.PqIdentity, context: operation.RequestContext) !split_cutover.Observation {
+        fn attestSplitCutover(ptr: *anyopaque, a: std.mem.Allocator, request: split_cutover.Request, record: transition_state.SplitTransitionRecord, storage: TableStorageSettings, member: placement.Genesis.Member, root: signing.State, pq: *const signing.PqIdentity, context: operation.RequestContext, delivery: ?Activation.Split.Delivery) !split_cutover.Observation {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             const cfg = self.peer.log.config;
             const binding = self.binding;
             const scope = request.scope;
             try request.validate();
+            try checkSplitCutoverGrant(record.phase, request.expected_cut, request.statement_decision, if (delivery) |grant| grant.decision else null);
             if (cfg.node != member.node_id or cfg.group != request.group() or cfg.epoch != scope.epochFor(request.role) or
                 binding.metadata_group != scope.metadata_group or !std.meta.eql(binding.metadata_incarnation, scope.metadata_incarnation) or
                 binding.table_id != scope.table_id or record.table_contract.table_id != scope.table_id or
                 !std.mem.eql(u8, binding.table, record.table_contract.table_name) or
-                record.phase != .finalizing or record.rollback_reason != null or
+                record.rollback_reason != null or
                 !std.meta.eql(scope.reservation, placement.SplitReservation.fromRecord(record)) or
                 scope.destination_group != record.destination_group_id) return error.TopologyChanged;
             try record.table_contract.validateForSplit();
@@ -1873,8 +1923,83 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 };
                 break;
             }
+            if (delivery) |grant| {
+                try self.requireInstalledSplitCutover(a, request, record, storage, member, grant, quorum, context);
+            }
             try context.ensureActive();
             return .{ .cut = capture.cut, .receipt = try split_cutover.Receipt.sign(scope, request.role, capture.cut, member, root, pq) };
+        }
+
+        // Reload the command from the metadata decision and the durable
+        // route. A checkpoint at the requested index alone does not prove
+        // which operation was chosen. Do owner I/O outside the peer lock.
+        fn requireInstalledSplitCutover(self: *Self, a: std.mem.Allocator, request: split_cutover.Request, row: transition_state.SplitTransitionRecord, storage: TableStorageSettings, member: placement.Genesis.Member, delivery: Activation.Split.Delivery, quorum: ConsensusWait, context: operation.RequestContext) !void {
+            const platform = try context.platformDeadline();
+            try platform.ensureActive();
+            const deadline = platform.deadline_ns orelse return error.InvalidTableTransitionFence;
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const temp = arena.allocator();
+            const scope = request.scope;
+            const group = request.group();
+            const expected = request.expected_cut orelse return error.InvalidQuePaxaSplitCutover;
+            const decision = try Activation.Split.Decision.read(temp, delivery.decision);
+            const plan = try decision.split.prepare(temp, Activation.Receipt.from(decision.prior), decision.prior);
+            if (plan.next.metadata_group != scope.metadata_group or plan.next.table != scope.table_id or
+                !std.meta.eql(plan.next.incarnation, scope.metadata_incarnation) or decision.sequence != scope.sequence or
+                plan.transition != row.transition_id or plan.attempt != row.attempt_epoch or plan.source != row.source_group_id or
+                plan.destination != row.destination_group_id or !std.mem.eql(u8, plan.boundary, row.split_key orelse return error.TopologyChanged) or
+                !std.mem.eql(u8, plan.end, row.source_range_end orelse "")) return error.TopologyChanged;
+            const parent = for (plan.prior.ranges, 0..) |range, i| {
+                if (range.group == plan.source) break i;
+            } else return error.InvalidTimelineOwner;
+            var mounted = for (plan.next.ranges) |range| {
+                if (range.group == group) break range;
+            } else return error.InvalidTimelineOwner;
+            const config = mounted.quepaxa orelse return error.InvalidTimelineOwner;
+            const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
+            const store = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            const active = try store.raftBatchProtocolVersionForRequest(group);
+            if (active < protocol.mounted_successor_batch_floor or !validActivatedWriteProtocol(active)) return error.UnsupportedRaftBatchProtocolVersion;
+            const installed = try store.installedStatementRoute(temp, group);
+            defer installed.deinit();
+            const route = &installed.value;
+            if (route.installed.term != config.epoch or route.installed.index != expected.index or
+                !std.mem.eql(u8, route.table, self.binding.table)) return error.InvalidTimelinePosition;
+            try route.verifySplitSide(temp, &plan, .next);
+            mounted.placement = try checkpoint.placementFor(group, config.epoch, route.fence);
+            if (mounted.placement.node != member.node_id or mounted.placement.store != member.store_id or
+                mounted.placement.root != member.root_incarnation) return error.InvalidTimelineOwner;
+            const owner = self.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+            const contract = row.table_contract;
+            const identity = if (request.role == .source) contract.source_identity else contract.target_identity;
+            var descriptor = try owner.loadTransitionDescriptor(temp, group, contract, identity, storage);
+            defer descriptor.deinit(temp);
+            var verifier = owner.statementVerifier(group, self.binding.table, descriptor, deadline);
+            verifier.split_io = self.peer.io;
+            const binding = try verifier.statementBindingWithCancellation(platform.cancellation);
+            if (!binding.namespace.eql(.{ .table_id = scope.table_id, .shard_id = mounted.shard, .range_id = mounted.range })) return error.InvalidTimelineOwner;
+            mounted.primary_root = binding.root;
+            const change = try Activation.Split.successor(&plan, mounted, decision.proofs[parent], delivery.parent_key, decision.sequence, route.copy_predecessor, route.installed);
+            _ = try verifier.verifyOrderedTimelineSuccessor(change.entry, change.bounds, &.{change.parent}, change.receiver);
+            const bytes = try @import("statement_route.zig").encodeSuccessor(temp, delivery.decision, delivery.parent_key, route.target(), route.copy_predecessor);
+            const Capture = struct {
+                mount: *Self,
+                group: u64,
+                cut: split_cutover.Cut,
+                config: Activation.QuePaxaConfig,
+                command: []const u8,
+
+                pub fn open(c: *@This(), index: u64) !void {
+                    if (index != c.cut.index) return error.PrefixChanged;
+                    const executed = try c.mount.peer.executedPrefixLocked(index, c.config.epoch, index, c.command);
+                    const observed = try c.mount.checkedSplitPrefix(c.group, executed);
+                    try checkExecutedSplitCut(c.cut, c.config, observed.point);
+                }
+            };
+            var proof = Capture{ .mount = self, .group = group, .cut = expected, .config = config, .command = bytes };
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            _ = try quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, entropy.interface(), self.max_entries, self.max_rounds, &proof });
         }
 
         /// The checkpoint cursor, prefix and native receipt must describe
@@ -1960,6 +2085,269 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return if (held.statement_drain != null) .drained else .legacy;
         }
 
+        // A copy can precede the destination's first installed statement
+        // route. Capture the ordered application, not a public read lease.
+        // The caller holds the TableHost entry through the final check.
+        const SplitPrefix = struct {
+            admitted: Peer.AppliedPrefix,
+            point: Activation.QuePaxaPrefix,
+            voter: ReadSafetyBarrier.Placement,
+        };
+
+        fn checkedSplitPrefix(self: *Self, group: u64, applied: Peer.AppliedPrefix) !SplitPrefix {
+            const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
+            const cfg = applied.config;
+            const binding = self.binding;
+            if (checkpoint.owner != self.apply or checkpoint.group != group or checkpoint.table != binding.table_id or
+                checkpoint.metadata_group != binding.metadata_group or !std.meta.eql(checkpoint.incarnation, binding.metadata_incarnation) or
+                checkpoint.configuration != cfg.epoch or checkpoint.member.node != cfg.node or
+                cfg.group != group or cfg.application != try binding.applicationId() or !cfg.ordered_membership or
+                !std.meta.eql(cfg.incarnation orelse return error.InvalidTimelineOwner, binding.metadata_incarnation) or
+                binding.native_first or binding.restore_binding != null or binding.fk_reservation != null)
+                return error.InvalidTimelineOwner;
+            const config = try Activation.QuePaxaConfig.init(cfg.epoch, cfg.application, &cfg.members);
+            if (!std.meta.eql(checkpoint.statement_config orelse return error.InvalidTimelineOwner, config) or applied.cut.index == 0)
+                return error.InvalidTimelineOwner;
+            return .{
+                .admitted = applied,
+                .point = .{ .config = config, .index = applied.cut.index, .hash = applied.cut.hash },
+                .voter = checkpoint.member,
+            };
+        }
+
+        fn readSplitPrefix(self: *Self, group: u64, quorum: ConsensusWait) !SplitPrefix {
+            const Capture = struct {
+                mount: *Self,
+                group: u64,
+                cut: SplitPrefix = undefined,
+
+                pub fn open(c: *@This(), index: u64) !void {
+                    c.cut = try c.mount.checkedSplitPrefix(c.group, try c.mount.peer.appliedPrefixLocked(index));
+                }
+            };
+            var capture = Capture{ .mount = self, .group = group };
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            _ = try quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, entropy.interface(), self.max_entries, self.max_rounds, &capture });
+            return capture.cut;
+        }
+
+        fn confirmSplitPrefix(self: *Self, group: u64, quorum: ConsensusWait, expected: SplitPrefix) !void {
+            const current = try self.readSplitPrefix(group, quorum);
+            if (!std.meta.eql(current.voter, expected.voter) or !std.meta.eql(current.point, expected.point)) return error.PrefixChanged;
+        }
+
+        fn inspectMountedCopy(ptr: *anyopaque, a: std.mem.Allocator, group: u64, row: transition_state.SplitTransitionRecord, nonce: [32]u8, verifier: KernelOwner.StatementVerifier, signer: signing.State, context: operation.RequestContext) !Activation.Split.CopyProof {
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            try context.ensureActive();
+            const Proof = Activation.Split.CopyProof;
+            const challenge = try Proof.challengeFor(nonce, row);
+            const contract = row.table_contract;
+            const child = group == row.destination_group_id;
+            if (verifier.source != self.apply.kernel_owner_source or verifier.group != group or
+                contract.table_id != self.binding.table_id or !std.mem.eql(u8, verifier.table, contract.table_name) or
+                !std.mem.eql(u8, self.binding.table, contract.table_name)) return error.InvalidTimelineOwner;
+            if (child) {
+                const split = self.binding.split_binding orelse return error.InvalidTimelineOwner;
+                if (split.destination_group != group or !std.meta.eql(split.reservation, placement.SplitReservation.fromRecord(row)) or
+                    self.publicServing()) return error.InvalidTimelineOwner;
+            } else if (group != row.source_group_id or !self.publicServing()) return error.InvalidTimelineOwner;
+
+            const quorum = self.restoreConsensusWait(context);
+            const before = try self.readSplitPrefix(group, quorum);
+            const store = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            const active = try store.raftBatchProtocolVersionForRequest(group);
+            const floor = if (child) protocol.batch_split_destination_protocol_version else protocol.mounted_timeline_batch_floor;
+            if (active < floor or !validActivatedWriteProtocol(active)) return error.UnsupportedRaftBatchProtocolVersion;
+            var primary: u128 = undefined;
+            const sequence = if (child) imported: {
+                if ((try store.observeMergeMembership(a, group)).installed()) return error.InvalidTimelineOwner;
+                const progress = try verifier.importedCopy(row);
+                primary = progress.binding.root;
+                break :imported progress.sequence;
+            } else source: {
+                const route = try store.installedStatementRoute(a, group);
+                defer route.deinit();
+                const target = route.value.target();
+                const current = @import("statement_entry.zig").Target{ .table = verifier.table, .fence = target.fence, .descriptor = verifier.descriptor.view() };
+                if (!std.meta.eql(try current.admissionDigest(a), try target.admissionDigest(a))) return error.InvalidTimelineOwner;
+                _ = try self.checkpoint_binding.?.placementFor(group, before.point.config.epoch, target.fence.*);
+                const binding = try verifier.statementBindingWithCancellation(context.cancellation);
+                if (!binding.namespace.eql(.{ .table_id = contract.table_id, .shard_id = contract.source_identity.shard_id, .range_id = contract.source_identity.range_id }))
+                    return error.InvalidTimelineOwner;
+                primary = binding.root;
+                var copy = try store.observeSplitControl(a, group);
+                defer copy.deinit(a);
+                const state = copy.state orelse return error.SplitBootstrapIncomplete;
+                const ack = copy.acknowledgement orelse return error.SplitBootstrapIncomplete;
+                try splitPolicy(@TypeOf(copy)).validateObservation(state, row.transition_id, row.attempt_epoch, row.destination_group_id);
+                if (state.phase != .splitting or !std.mem.eql(u8, state.split_key, row.split_key.?) or
+                    !std.mem.eql(u8, state.original_range_end, row.source_range_end orelse "") or
+                    ack.transition_id != row.transition_id or ack.attempt_epoch != row.attempt_epoch or
+                    ack.destination_group_id != row.destination_group_id or ack.delta_sequence != copy.delta_sequence)
+                    return error.SplitBootstrapIncomplete;
+                break :source copy.delta_sequence;
+            };
+            // Parents durably raise the decoder floor with their ordered seal.
+            // There is no seal on the private daughter. Raise its floor before
+            // signing the copy, while failure can still roll the split back.
+            var chosen = before;
+            if (child and active < protocol.mounted_successor_batch_floor) {
+                try context.ensureActive();
+                try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.mounted_successor_batch_floor, protocol.mounted_timeline_profile, protocol.statement_install_format });
+                const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(a, contract.table_name, protocol.mounted_successor_batch_floor);
+                defer a.free(barrier);
+                const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+                const random = entropy.interface();
+                if (before.point.index == std.math.maxInt(u64)) return error.InvalidTimelinePosition;
+                const applied = try quorum.run(.admission, Peer.submitAtPrefix, .{ self.peer, before.admitted, random.int(u128) | 1, barrier, random, self.max_rounds, self.sink, self.max_entries });
+                chosen = try self.checkedSplitPrefix(group, applied);
+                if (chosen.point.index != before.point.index + 1 or !std.meta.eql(chosen.point.config, before.point.config) or
+                    !std.meta.eql(chosen.voter, before.voter)) return error.PrefixChanged;
+                if (try store.raftBatchProtocolVersionForRequest(group) < protocol.mounted_successor_batch_floor) return error.UnsupportedRaftBatchProtocolVersion;
+                const checked = try verifier.importedCopy(row);
+                if (checked.sequence != sequence or checked.binding.root != primary) return error.PrefixChanged;
+            }
+            try self.confirmSplitPrefix(group, quorum, chosen);
+            try context.ensureActive();
+            return Proof.signPrefix(if (child) .destination else .source, sequence, challenge, contract.table_id, group, chosen.voter, primary, chosen.point, signer);
+        }
+
+        fn orderMountedParent(ptr: *anyopaque, a: std.mem.Allocator, group: u64, server: *runtime.DataServer, input: runtime.DataServer.ParentRequest, signer: signing.State, context: operation.RequestContext) !ParentReply {
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const request = try context.platformDeadline();
+            const deadline = request.deadline_ns orelse return error.InvalidTableTransitionFence;
+            try request.ensureActive();
+            const owner = self.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+            const store = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            if (!self.publicServing() or server.kernel_owner_source != owner or input.table_id != self.binding.table_id or
+                !std.mem.eql(u8, self.binding.table, input.table)) return error.InvalidTimelineOwner;
+
+            // Capture the exact predecessor BEFORE loading authority. A grant
+            // delayed past a release cannot occupy the next consensus slot.
+            const quorum = self.restoreConsensusWait(request);
+            const before = try self.readSplitPrefix(group, quorum);
+            if (before.point.index == std.math.maxInt(u64)) return error.InvalidTimelinePosition;
+            const grant = try input.load(server, a, group, request);
+            const authorization = grant.descriptor;
+            const encoded_grant = try authorization.encode(a);
+            if (!std.meta.eql(Activation.Split.Freeze.identity(encoded_grant), input.digest) or
+                input.retire != (grant.retirement != null)) return error.InvalidTableTransitionFence;
+            const early = authorization == .aborting;
+            if (early and !input.retire) return error.InvalidTableTransitionFence;
+            const prior = authorization.cover();
+            const ordinal = for (prior.ranges, 0..) |r, i| {
+                if (r.group == group) break i;
+            } else return error.InvalidTimelineOwner;
+            const route = prior.ranges[ordinal];
+            if (prior.table != input.table_id or !std.meta.eql(route.quepaxa orelse return error.InvalidTimelineOwner, before.point.config) or
+                before.voter.root != signer.root_incarnation) return error.InvalidTimelineOwner;
+            const installed = try store.installedStatementRoute(a, group);
+            defer installed.deinit();
+            try installed.value.verifyPreparation(a, prior, try prior.digest(a));
+            const plan = if (early) null else try authorization.frozen.split.prepare(a, Activation.Receipt.from(prior), prior);
+            if (plan) |*prepared| try installed.value.verifySplitSide(a, prepared, .prior);
+            const until = owner.catalog.budget(null).nowNs() +| (deadline -| @import("antfly_platform").time.monotonicNs());
+            var desc = try owner.loadDescriptorWithDeadline(a, group, input.table, until);
+            defer desc.deinit(a);
+            const read = TableHost.StatementRead{
+                .owner = owner,
+                .table = input.table,
+                .descriptor = desc,
+                .fence = installed.value.fence,
+                .participant = null,
+                .deadline_ns = deadline,
+                .cancellation = request.cancellation,
+            };
+            _ = try self.statementWait(&read);
+            const admission = try self.mountedProposal(a, &read, before.admitted, protocol.mounted_timeline_batch_floor);
+            const digest = try admission.target.admissionDigest(a);
+            const verifier = owner.statementVerifier(group, input.table, desc, deadline);
+            const binding = try verifier.statementBindingWithCancellation(request.cancellation);
+            if (!binding.namespace.eql(.{ .table_id = prior.table, .shard_id = route.shard, .range_id = route.range })) return error.InvalidTimelineOwner;
+            var mounted = route;
+            mounted.placement = before.voter;
+            mounted.primary_root = binding.root;
+            const retirement = try splitParentChallenge(route, mounted, early, grant.retirement);
+            const lineage = (try prior.timeline()).lineage;
+            const point = if (input.retire) try verifier.rollbackHead(lineage, route.bounds, binding) else try verifier.drainedParent(lineage, route.bounds);
+            const observed = try store.observeMergeMembership(a, group);
+            const head = observed.statement_head orelse return error.InvalidTimelineOwner;
+            const epoch = before.point.config.epoch;
+            if (!std.meta.eql(observed.statement_target orelse return error.InvalidTimelineOwner, digest) or
+                observed.applied_index != before.point.index or point.position.term != epoch or point.position.index != before.point.index or
+                !std.meta.eql(head.position, point.position) or !std.meta.eql(head.seal, point.seal)) return error.PrefixChanged;
+            if (early and point.seal != null) return error.InvalidTableTransitionFence;
+            if (!input.retire and point.seal == null and group == authorization.frozen.split.source) {
+                const cut = authorization.frozen.split;
+                var copy = try store.observeSplitControl(a, group);
+                defer copy.deinit(a);
+                const state = copy.state orelse return error.InvalidTableTransitionFence;
+                try splitPolicy(@TypeOf(copy)).validateObservation(state, cut.transition, cut.attempt, cut.destination.group);
+                if (!std.mem.eql(u8, state.split_key, cut.boundary) or !std.mem.eql(u8, state.original_range_end, cut.end))
+                    return error.InvalidTableTransitionFence;
+                if (copy.delta_sequence > authorization.frozen.sequence) {
+                    try self.confirmSplitPrefix(group, quorum, before);
+                    try request.ensureActive();
+                    return .{ .advanced = try Activation.Split.CopyProof.signPrefix(.advanced, copy.delta_sequence, input.digest, prior.table, group, before.voter, binding.root, before.point, signer) };
+                }
+            }
+            const entries = @import("statement_entry.zig");
+            var chosen = before;
+            if (input.retire or point.seal == null) {
+                // Only a new freeze prepares the group to advance to the
+                // successor decoder. Release and rollback are current-format
+                // commands on the installed timeline checked above. Waiting
+                // for every voter would strand a seal after one voter fails.
+                if (!input.retire and admission.active < protocol.mounted_successor_batch_floor)
+                    try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.mounted_successor_batch_floor, protocol.mounted_timeline_profile, protocol.statement_install_format });
+                const inner = if (input.retire and point.seal == null)
+                    try entries.encode(a, admission.target, .{ .close = point.closed }, null)
+                else
+                    try (try entries.SealCommand.forMountedSplit(&plan.?, group, authorization.frozen.sequence, point, if (input.retire) .release else .freeze, if (input.retire) binding.root else null)).encode(a, admission.target);
+                const source_abort = input.retire and group == (if (early) authorization.aborting.header.source else authorization.frozen.split.source);
+                const bytes = if (source_abort) try (entries.SourceControl{
+                    .transition = if (early) authorization.aborting.header.transition else authorization.frozen.split.transition,
+                    .attempt = if (early) authorization.aborting.header.attempt else authorization.frozen.split.attempt,
+                    .destination = if (early) authorization.aborting.header.destination else authorization.frozen.split.destination.group,
+                    .prior = prior.logicalDigest(),
+                    .boundary = if (early) authorization.aborting.boundary else authorization.frozen.split.boundary,
+                    .allow_unprepared = early,
+                    .original = if (early) .{ .start = authorization.aborting.start, .end = authorization.aborting.end } else null,
+                }).encode(a, inner) else inner;
+                if (source_abort or point.seal != null or !input.retire)
+                    try store.checkStatementHandoff(a, group, epoch, before.point.index + 1, bytes);
+                try request.ensureActive();
+                const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+                const random = entropy.interface();
+                const applied = try quorum.run(.admission, Peer.submitAtPrefix, .{ self.peer, before.admitted, random.int(u128) | 1, bytes, random, self.max_rounds, self.sink, self.max_entries });
+                chosen = try self.checkedSplitPrefix(group, applied);
+                if (chosen.point.index != before.point.index + 1 or !std.meta.eql(chosen.point.config, before.point.config) or
+                    !std.meta.eql(chosen.voter, before.voter)) return error.PrefixChanged;
+            }
+
+            const after = try store.observeMergeMembership(a, group);
+            const raw = after.statement_head orelse return error.InvalidTimelineOwner;
+            if (!std.meta.eql(after.statement_target, observed.statement_target) or after.applied_index != chosen.point.index or
+                raw.position.index != chosen.point.index or raw.position.term != epoch) return error.PrefixChanged;
+            const native = if (input.retire) try verifier.rollbackHead(lineage, route.bounds, binding) else try verifier.drainedParent(lineage, route.bounds);
+            const still = try input.load(server, a, group, request);
+            if (!std.meta.eql(grant.retirement, still.retirement) or !std.mem.eql(u8, encoded_grant, try still.descriptor.encode(a)))
+                return error.InvalidTableTransitionFence;
+            try self.confirmSplitPrefix(group, quorum, chosen);
+            try request.ensureActive();
+            if (!input.retire and try store.raftBatchProtocolVersionForRequest(group) < protocol.mounted_successor_batch_floor)
+                return error.UnsupportedRaftBatchProtocolVersion;
+            if (!input.retire) return .{ .frozen = try Activation.Split.Frozen.signAt(&plan.?, ordinal, chosen.voter, native, raw, authorization.frozen.sequence, signer, chosen.point) };
+            var current = prior;
+            const mounts = try a.dupe(Activation.Range, prior.ranges);
+            mounts[ordinal] = mounted;
+            current.ranges = mounts;
+            const ack = try Activation.Split.Retirement.signAt(retirement orelse return error.InvalidTableTransitionFence, current, ordinal, chosen.voter, before.point.index, native, raw, signer, chosen.point);
+            return .{ .retired = .{ .ack = ack, .placement = chosen.voter, .primary_root = binding.root } };
+        }
+
         fn deliverMountedSuccessor(ptr: *anyopaque, a: std.mem.Allocator, read: *const TableHost.StatementRead, install: runtime.DataServer.SplitInstallation, selected: Activation.Range, verifier: KernelOwner.StatementVerifier, signer: signing.State) !Activation.Split.Installed {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
@@ -1974,8 +2362,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const quorum = try self.boundStatementWait(read);
             const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
             const config = selected.quepaxa orelse return error.InvalidTimelineOwner;
-            if (checkpoint.owner != self.apply or signer.root_incarnation != selected.placement.root or
-                !std.meta.eql(try checkpoint.placementFor(group, config.epoch, read.fence), selected.placement) or
+            // A decided prefix is common to the voters, while each receipt
+            // names its actual storage root. Never borrow the original signer's
+            // physical identity when completing an interrupted installation.
+            const local_member = try checkpoint.placementFor(group, config.epoch, read.fence);
+            const binding = try verifier.statementBindingWithCancellation(read.cancellation);
+            const mounted = try plan.next.mountedRange(group, local_member, binding.root, config);
+            if (checkpoint.owner != self.apply or signer.root_incarnation != mounted.placement.root or
                 !std.meta.eql(checkpoint.statement_config orelse return error.InvalidTimelineOwner, config))
                 return error.InvalidTimelineOwner;
             const store = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
@@ -2010,7 +2403,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     } else c.prefix = try peer.appliedPrefixLocked(index);
                 }
             };
-            var capture = Capture{ .mount = self, .expected = config, .member = selected.placement.node, .parent = if (group == plan.destination) null else install.frozen };
+            var capture = Capture{ .mount = self, .expected = config, .member = mounted.placement.node, .parent = if (group == plan.destination) null else install.frozen };
             _ = try quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds, &capture });
             const previous = try runtime.DataServer.storePriorTarget(a, store, group, plan);
             if (!previous.installed) {
@@ -2020,8 +2413,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // raises its durable decoder floor with the new route.
                 const required = if (group == plan.destination) protocol.batch_split_destination_protocol_version else protocol.mounted_timeline_batch_floor;
                 if (active < required or !validActivatedWriteProtocol(active)) return error.UnsupportedRaftBatchProtocolVersion;
-                try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.mounted_successor_batch_floor, protocol.mounted_timeline_profile, protocol.statement_install_format });
-                const bytes = try install.preflight(a, store, verifier, target, selected, config.epoch, capture.prefix.cut.index);
+                if (active < protocol.mounted_successor_batch_floor)
+                    try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.mounted_successor_batch_floor, protocol.mounted_timeline_profile, protocol.statement_install_format });
+                const bytes = try install.preflight(a, store, verifier, target, mounted, config.epoch, capture.prefix.cut.index);
                 _ = try quorum.run(.admission, Peer.submitAtPrefix, .{ self.peer, capture.prefix, random.int(u128) | 1, bytes, random, self.max_rounds, self.sink, self.max_entries });
             }
             const record = try store.installedStatementRoute(a, group);
@@ -2033,7 +2427,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             capture.command = try @import("statement_route.zig").encodeSuccessor(a, install.delivery.decision, install.delivery.parent_key, record.value.target(), record.value.copy_predecessor);
             _ = try quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds, &capture });
             const prefix = Activation.QuePaxaPrefix{ .config = config, .index = capture.slot, .hash = capture.prefix.cut.hash };
-            const receipt = try Activation.Split.Installed.recoverAt(a, plan, selected, install.frozen, install.delivery.parent_key, install.sequence, &record.value, verifier, signer, prefix);
+            const receipt = try Activation.Split.Installed.recoverAt(a, plan, mounted, install.frozen, install.delivery.parent_key, install.sequence, &record.value, verifier, signer, prefix);
             _ = try quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds, &capture });
             if (!std.meta.eql(prefix.hash, capture.prefix.cut.hash)) return error.PrefixChanged;
             return receipt;
@@ -5888,6 +6282,61 @@ test "QuePaxa coalesces ordered counter transforms without crossing a same-key b
 fn captureFinalizedSplitRouting(alloc: std.mem.Allocator, source: catalog.CatalogSource, table: []const u8, clock: catalog.RoutingBudget, cancellation: types.CancellationToken) !catalog.AuthoritativeTableRoutingSnapshot {
     const budget = source.requestBudget(.{ .deadline_ns = clock.deadline_ns, .deadline_io = clock.io, .cancellation = cancellation });
     return (try catalog.captureTableRouting(alloc, source, table, budget, true)) orelse error.TopologyChanged;
+}
+
+test "QuePaxa mounted split only lets an alternate voter release an existing grant" {
+    const testing = std.testing;
+    const route = Activation.Range{
+        .group = 8,
+        .shard = 4,
+        .range = 5,
+        .bounds = @splat(6),
+        .primary_root = 11,
+        .placement = .{ .node = 1, .store = 2, .replica = 1, .version = 3, .root = 7 },
+        .quepaxa = try Activation.QuePaxaConfig.init(2, 42, &.{ 1, 2, 3 }),
+    };
+    var alternate = route;
+    alternate.placement = .{ .node = 2, .store = 3, .replica = 2, .version = 3, .root = 8 };
+    alternate.primary_root = 12;
+    const base: [32]u8 = @splat(7);
+    try testing.expect(try splitParentChallenge(route, route, false, null) == null);
+    try testing.expectError(error.StatementPlacementChanged, splitParentChallenge(route, alternate, false, null));
+    try testing.expectError(error.StatementPlacementChanged, splitParentChallenge(route, alternate, true, base));
+    const grant = (try splitParentChallenge(route, alternate, false, base)).?;
+    try testing.expect(!std.meta.eql(base, grant));
+    try testing.expect(!std.meta.eql(grant, (try splitParentChallenge(route, alternate, false, @as([32]u8, @splat(8)))).?));
+    alternate.primary_root = route.primary_root;
+    try testing.expectError(error.InvalidTimelineOwner, splitParentChallenge(route, alternate, false, base));
+    alternate.primary_root = 12;
+    alternate.quepaxa = try Activation.QuePaxaConfig.init(3, 42, &.{ 1, 2, 3 });
+    try testing.expectError(error.InvalidTimelineOwner, splitParentChallenge(route, alternate, false, base));
+}
+
+test "QuePaxa mounted split cutover separates legacy finalization from the exact statement decision" {
+    const testing = std.testing;
+    const cut = split_cutover.Cut{ .index = 19, .digest = @splat(13) };
+    const decision = "SSD2-authoritative-command";
+    const id = Activation.Split.Publication.identity(decision);
+    try checkSplitCutoverGrant(.finalizing, null, null, null);
+    try checkSplitCutoverGrant(.finalizing, cut, null, null);
+    try checkSplitCutoverGrant(.cutover_pending, cut, id, decision);
+    try testing.expectError(error.TopologyChanged, checkSplitCutoverGrant(.finalizing, cut, id, decision));
+    try testing.expectError(error.TopologyChanged, checkSplitCutoverGrant(.cutover_pending, cut, null, null));
+    try testing.expectError(error.TopologyChanged, checkSplitCutoverGrant(.cutover_pending, null, id, decision));
+    try testing.expectError(error.TopologyChanged, checkSplitCutoverGrant(.cutover_pending, cut, id, "SSD2-another-command"));
+    try testing.expectError(error.TopologyChanged, checkSplitCutoverGrant(.cutover_pending, cut, Activation.Split.Publication.identity("SSD1"), "SSD1"));
+    try testing.expectError(error.TopologyChanged, checkSplitCutoverGrant(.rolling_back, cut, id, decision));
+    const config = try Activation.QuePaxaConfig.init(2, 42, &.{ 1, 2, 3 });
+    var executed = Activation.QuePaxaPrefix{ .config = config, .index = cut.index, .hash = cut.digest };
+    try checkExecutedSplitCut(cut, config, executed);
+    executed.index += 1;
+    try testing.expectError(error.PrefixChanged, checkExecutedSplitCut(cut, config, executed));
+    executed.index = cut.index;
+    executed.hash[0] ^= 1;
+    try testing.expectError(error.PrefixChanged, checkExecutedSplitCut(cut, config, executed));
+    executed.hash = cut.digest;
+    executed.config = try Activation.QuePaxaConfig.init(2, 42, &.{ 1, 3, 2 });
+    try testing.expectError(error.PrefixChanged, checkExecutedSplitCut(cut, config, executed));
 }
 
 test "QuePaxa mounted finalized split validation keeps the quorum deadline and cancellation" {

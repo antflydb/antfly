@@ -23,6 +23,7 @@ const extension_operations = @import("extension_operations.zig");
 const compact_snapshot = @import("compact_snapshot.zig");
 const AdminSnapshotSource = @import("admin_snapshot_source.zig");
 const http = @import("http_server.zig");
+const statement_routes = @import("http_routes.zig");
 const operation = @import("antfly_local_sources").api_operation;
 const RoutingBudget = @import("../api/table_catalog.zig").RoutingBudget;
 const topology = @import("table_topology_mutations.zig");
@@ -1633,6 +1634,9 @@ fn AdapterFor(comptime Group: type) type {
             var admin_view = try session.adminSnapshot();
             defer session.freeAdminSnapshot(&admin_view);
             const intent = (try http.prepareSplitIntentWithPolicy(&admin_view, name, req, .per_attempt)) orelse return;
+            // An exact retry above may observe its durable reservation after
+            // a policy change. Only new reservations need placement authority.
+            if (session.group.initial_placement_backend != .quepaxa) return error.UnsupportedOperation;
             const store = session.group.store;
             if (try store.quepaxaPlacementReserved(session.metadata_group_id, intent.destination_group_id))
                 return error.DestinationRangeAlreadyExists;
@@ -1641,27 +1645,34 @@ fn AdapterFor(comptime Group: type) type {
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
             const source = (try split_reconciliation.admittedAssignment(arena.allocator(), store, session.metadata_group_id, intent.source_group_id, null, admin_view.placement_intents)) orelse return error.MetadataSnapshotUnavailable;
-
             var planner = manager.TableManager.init(a);
             defer planner.deinit();
             try planner.replaceTopology(admin_view.tables, admin_view.ranges);
             try planner.requestSplit(intent);
+            const table = planner.tables.get(intent.table_id) orelse return error.TableNotFound;
+            const source_range = planner.ranges.get(intent.source_group_id) orelse return error.UnknownSourceRange;
+            if (source.genesis.table_id != intent.table_id) return error.TableRangeMismatch;
+            const voters = source.genesis.members.len;
+            if (!initial_placement.splitEligible(table, source_range) or table.desired_replica_count != voters or
+                (voters == initial_placement.max_hosted_voters and !session.group.allow_five_voter_shards)) return error.UnsupportedOperation;
             const desired = try planner.listDesiredSplitTransitions(a);
             defer store.freeSplitTransitions(a, desired);
             var queued = desired[0];
             try @import("relational_topology_admission.zig").prepare(a, &queued.table_contract, admin_view.stores);
             try queued.table_contract.validateForSplit();
-            session.group.ensureSplitCutoverReady(source.source_epoch, source.genesis.members.len) catch |err| switch (err) {
+            session.group.ensureSplitCutoverReady(source.source_epoch, voters) catch |err| switch (err) {
                 error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
                 // Enrollment raced a catalog append before split admission.
                 // Retry the split from a fresh catalog cut.
                 error.PrefixChanged => return error.MetadataMutationNotApplied,
                 else => return err,
             };
-            _ = try transition_commit.apply(session, session.request, .{ .admit_split_transition = .{
-                .expected_source_epoch = queued.attempt_epoch - 1,
-                .record = queued,
-            } });
+            const command = session.group.planSplitReservation(arena.allocator(), queued, queued.attempt_epoch - 1, session.request) catch |err| switch (err) {
+                error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                error.PrefixChanged => return error.MetadataMutationNotApplied,
+                else => return err,
+            };
+            _ = try transition_commit.apply(session, session.request, command);
             const applied = store.listSplitTransitions(a, session.metadata_group_id) catch return error.MetadataMutationOutcomeUnknown;
             defer store.freeSplitTransitions(a, applied);
             for (applied) |record| {
@@ -1940,10 +1951,40 @@ fn AdapterFor(comptime Group: type) type {
             return head(session.group);
         }
 
-        fn statementPreparation(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: @import("http_routes.zig").StatementPreparationRequest) !@import("storage/statement_activation.zig").Intent {
+        fn statementPreparation(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: statement_routes.StatementPreparationRequest) !@import("storage/statement_activation.zig").Intent {
             const self: *Group = @ptrCast(@alignCast(raw));
             try read(self, request);
             return http.AdminSource.readStatementPreparation(self.store, self.peer.log.config.group, a, request, input);
+        }
+
+        // Grant requests are read-only. Borrow the current local assignment
+        // and let its work cut fence the request without claiming ownership.
+        const StatementOwner = @import("quepaxa_catalog_runtime.zig").StatementOwner(Group);
+
+        fn statementReader(raw: *anyopaque, request: operation.RequestContext) !StatementOwner {
+            try request.ensureActive();
+            const group: *Group = @ptrCast(@alignCast(raw));
+            return StatementOwner.reader(group);
+        }
+
+        fn statementBarrier(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: statement_routes.StatementPreparationRequest) !statement_routes.StatementBarrierGrant {
+            var owner = try statementReader(raw, request);
+            return http.AdminSource.readStatementBarrier(&owner, a, request, input);
+        }
+
+        fn statementSource(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: statement_routes.StatementPreparationRequest) !statement_routes.StatementSourceGrant {
+            var owner = try statementReader(raw, request);
+            return http.AdminSource.readStatementSource(&owner, a, request, input);
+        }
+
+        fn statementParent(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: statement_routes.StatementPreparationRequest) !statement_routes.StatementParentReply {
+            var owner = try statementReader(raw, request);
+            return http.AdminSource.readStatementParent(&owner, a, request, input);
+        }
+
+        fn statementSplitDelivery(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: statement_routes.StatementPreparationRequest) !statement_routes.StatementSplitReply {
+            var owner = try statementReader(raw, request);
+            return http.AdminSource.readStatementSplitDelivery(&owner, a, request, input);
         }
 
         fn restoreStagingAuthority(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) !@import("restore_staging.zig").AuthorityResponse {
@@ -2167,6 +2208,10 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .catalog_identity = Adapter.catalogIdentity,
             .provisioning_snapshot = Adapter.provisioningSnapshot,
             .statement_preparation = Adapter.statementPreparation,
+            .statement_barrier = Adapter.statementBarrier,
+            .statement_source = Adapter.statementSource,
+            .statement_parent = Adapter.statementParent,
+            .statement_split_delivery = Adapter.statementSplitDelivery,
             .restore_staging_authority = Adapter.restoreStagingAuthority,
             .admin_snapshot = Adapter.adminSnapshot,
             .compact_snapshot = Adapter.compactSnapshot,
@@ -2223,8 +2268,7 @@ pub fn maintenanceHost(group: anytype, stop: ?*std.atomic.Value(bool)) maintenan
 
         fn placement(raw: *anyopaque, cursor: ?u64, request: operation.RequestContext) !?u64 {
             const mounted = catalog(raw);
-            const backend = mounted.initial_placement_backend orelse return null;
-            return mounted.reconcileInitialPlacements(cursor, backend, request);
+            return mounted.reconcileInitialPlacements(cursor, mounted.initial_placement_backend, request);
         }
 
         fn prepareSource(raw: *anyopaque, owner: WorkToken, after: *u96, request: operation.RequestContext) !void {

@@ -421,6 +421,9 @@ pub fn Server(comptime voters: usize) type {
             var planner = @import("reconciler.zig").Reconciler.initWithConfig(self.alloc, config);
             defer planner.deinit();
             var cursor: splitting.Reconciler = .{};
+            var decided: u64 = 0;
+            var last_decision_error: ?anyerror = null;
+            var last_parent_error: ?anyerror = null;
             var last_admission_error: ?anyerror = null;
             var last_error: ?anyerror = null;
             while (!self.stopping.load(.acquire)) {
@@ -430,13 +433,42 @@ pub fn Server(comptime voters: usize) type {
                     var client = @import("../api/http_client.zig").ApiHttpClient.init(arena.allocator(), catalog.peer.transport);
                     _ = client.withInternalServiceAuth(self.service_auth.primary.secret, self.service_auth.primary.issuer);
                     if (catalog.acquireWork()) |work| {
-                        if (splitting.admitAutomatic(catalog, work, &client, &planner)) {
-                            last_admission_error = null;
-                        } else |err| {
-                            if (err == error.Canceled or err == error.Cancelled) return;
-                            if (err != error.NotLeader and err != error.PrefixChanged and (last_admission_error == null or last_admission_error.? != err))
-                                std.log.warn("QuePaxa automatic shard transition admission deferred err={s}", .{@errorName(err)});
-                            last_admission_error = err;
+                        if (catalog.initial_placement_backend == .quepaxa) {
+                            if (splitting.admitAutomatic(catalog, work, &client, &planner)) {
+                                last_admission_error = null;
+                            } else |err| {
+                                if (err == error.Canceled or err == error.Cancelled) return;
+                                if (err != error.NotLeader and err != error.PrefixChanged and (last_admission_error == null or last_admission_error.? != err))
+                                    std.log.warn("QuePaxa automatic shard transition admission deferred err={s}", .{@errorName(err)});
+                                last_admission_error = err;
+                            }
+                        }
+                        if (comptime @import("api.zig").mounted_split_decoder_ready) {
+                            const Owner = StatementOwner(@TypeOf(catalog.*));
+                            const Service = @import("service.zig").MetadataHttpService;
+                            var owner = Owner.forWork(catalog, work, self.service_auth.primary);
+                            const cancellation: @import("antfly_local_sources").api_operation.CancellationToken = .fromAtomic(&self.stopping);
+                            // Decided publications must progress independently
+                            // of other ranges still waiting for their copy.
+                            if (Service.resumeStatementSplit(&owner, &decided, null, cancellation)) {
+                                last_decision_error = null;
+                            } else |err| {
+                                if (err == error.Canceled or err == error.Cancelled) return;
+                                if (err != error.NotLeader and err != error.PrefixChanged and (last_decision_error == null or last_decision_error.? != err))
+                                    std.log.warn("QuePaxa statement split publication deferred err={s}", .{@errorName(err)});
+                                last_decision_error = err;
+                            }
+                            // Use the same cursor position as the source controller.
+                            // A grant is valid only for this work generation.
+                            var before = cursor.after;
+                            if (Service.resumeStatementParents(&owner, &before, null, .{ .ptr = &owner, .deliver = Owner.deliver }, cancellation)) {
+                                last_parent_error = null;
+                            } else |err| {
+                                if (err == error.Canceled or err == error.Cancelled) return;
+                                if (err != error.NotLeader and err != error.PrefixChanged and err != error.SplitBootstrapIncomplete and (last_parent_error == null or last_parent_error.? != err))
+                                    std.log.warn("QuePaxa statement split parent work deferred err={s}", .{@errorName(err)});
+                                last_parent_error = err;
+                            }
                         }
                         if (cursor.step(catalog, work, &client)) {
                             last_error = null;
@@ -512,7 +544,7 @@ pub fn Server(comptime voters: usize) type {
             var planner = @import("reconciler.zig").Reconciler.initWithConfig(self.alloc, config);
             defer planner.deinit();
             var cursor: successor_reconciliation.Reconciler = .{
-                .range_planner = if (self.host.profile.initial_placement_backend == .quepaxa and config.hasRangeWork()) &planner else null,
+                .range_planner = if (catalog.initial_placement_backend == .quepaxa and config.hasRangeWork()) &planner else null,
             };
             var last_error: ?anyerror = null;
             while (!self.stopping.load(.acquire)) {
@@ -638,7 +670,7 @@ pub fn Server(comptime voters: usize) type {
 
 // A single attempt borrows one exact work token. A new owner must
 // rediscover any pending preparation from the replicated projection.
-fn StatementOwner(comptime Group: type) type {
+pub fn StatementOwner(comptime Group: type) type {
     return struct {
         const Owner = @This();
         const Service = @import("service.zig").MetadataHttpService;
@@ -654,15 +686,46 @@ fn StatementOwner(comptime Group: type) type {
         internal_service_secret: []const u8,
         internal_service_issuer: []const u8,
 
-        fn step(group: *Group, credentials: auth.Config, cursor: *Service.ActivationCursor, cancellation: @import("antfly_local_sources").api_operation.CancellationToken) !void {
-            var owner = Owner{
+        // Inbound grant requests never campaign for work or carry
+        // outbound credentials. Every grant revalidates this generation.
+        pub fn reader(group: *Group) !Owner {
+            return .{
                 .group = group,
-                .token = try group.acquireWork(),
+                .token = group.localWork() orelse return error.NotLeader,
+                .metadata_group_id = group.peer.log.config.group,
+                .alloc = group.peer.alloc,
+                .internal_service_secret = "",
+                .internal_service_issuer = "",
+            };
+        }
+
+        fn forWork(group: *Group, token: @import("job_state.zig").WorkToken, credentials: auth.Config) Owner {
+            return .{
+                .group = group,
+                .token = token,
                 .metadata_group_id = group.peer.log.config.group,
                 .alloc = group.peer.alloc,
                 .internal_service_secret = credentials.secret,
                 .internal_service_issuer = credentials.issuer,
             };
+        }
+
+        pub fn statementRounds(self: *Owner) *Service.SplitRounds {
+            return &self.group.split_rounds;
+        }
+
+        pub fn checkMountedSplitActivation(self: *Owner, generation: u64, request: Request) !void {
+            if (try self.statementLeaderTerm(request) != generation) return error.NotLeader;
+            try self.ensureLinearizableReadWithContext(request);
+            if (!try self.group.mountedSplitReady()) return error.TableTopologyProtocolUpgradeRequired;
+        }
+
+        pub fn ensureMountedSplitActivation(self: *Owner, request: Request) !void {
+            try self.checkMountedSplitActivation(self.token.generation, request);
+        }
+
+        fn step(group: *Group, credentials: auth.Config, cursor: *Service.ActivationCursor, cancellation: @import("antfly_local_sources").api_operation.CancellationToken) !void {
+            var owner = forWork(group, try group.acquireWork(), credentials);
             try Service.resumeStatementFor(&owner, cursor, .{ .ptr = &owner, .deliver = deliver }, cancellation);
         }
 

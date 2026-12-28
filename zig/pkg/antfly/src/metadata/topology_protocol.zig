@@ -625,8 +625,11 @@ pub const quepaxa_generation_successor_version: u16 = 389;
 pub const quepaxa_statement_activation_version: u16 = quepaxa_generation_successor_version + 1;
 /// Parent-bound split admission uses a distinct catalog log tag.
 pub const quepaxa_statement_parents_version: u16 = quepaxa_statement_activation_version + 1;
-/// Mounted split reservations bind QuePaxa parents and successor receipts (SSD2/SSF2).
-pub const quepaxa_mounted_split_version: u16 = quepaxa_statement_parents_version + 1;
+/// Prefix-aware freeze and successor decoding (SSF2 and SSD2).
+pub const quepaxa_mounted_prefix_version: u16 = quepaxa_statement_parents_version + 1;
+/// Reservations carry an explicit log tag. Publication must also carry
+/// both durable physical cuts. A prefix-only decoder cannot replay it.
+pub const quepaxa_mounted_split_version: u16 = quepaxa_mounted_prefix_version + 1;
 pub const current_version: u16 = quepaxa_mounted_split_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
@@ -871,13 +874,20 @@ pub const Activation = struct {
         try writer.endObject();
     }
 
+    pub fn supportsMountedPrefix(self: @This()) bool {
+        return self.mounted_split_v1 and self.statement_split_v5 and self.version >= quepaxa_mounted_prefix_version;
+    }
+
     pub fn supportsMountedSplit(self: @This()) bool {
-        return self.mounted_split_v1 and self.statement_split_v5 and self.version >= quepaxa_mounted_split_version;
+        return self.supportsMountedPrefix() and self.version >= quepaxa_mounted_split_version;
     }
 
     pub fn satisfies(self: @This(), required: @This()) bool {
-        return (!required.mounted_split_v1 or self.supportsMountedSplit()) and
-            (!required.statement_split_v5 or self.statement_split_v5) and
+        // A historical prefix-only snapshot is self-consistent. It cannot
+        // authorize the newer mounted reservation and publication formats.
+        if (required.mounted_split_v1 and
+            (!required.supportsMountedPrefix() or !self.supportsMountedPrefix())) return false;
+        return (!required.statement_split_v5 or self.statement_split_v5) and
             self.version >= required.version and self.member_count == required.member_count and
             std.meta.eql(self.incarnation, required.incarnation) and
             std.meta.eql(self.membership_fingerprint, required.membership_fingerprint);
@@ -895,6 +905,16 @@ test "metadata raft apply store statement frontier mounted split requires named 
     };
     var mounted = v5;
     mounted.mounted_split_v1 = true;
+    var prefix_only = mounted;
+    prefix_only.version = quepaxa_mounted_prefix_version;
+    try std.testing.expect(prefix_only.supportsMountedPrefix());
+    try std.testing.expect(!prefix_only.supportsMountedSplit());
+    try std.testing.expect(!prefix_only.satisfies(mounted));
+    try std.testing.expect(prefix_only.satisfies(prefix_only));
+    try std.testing.expect(mounted.satisfies(prefix_only));
+    var malformed = prefix_only;
+    malformed.version -= 1;
+    try std.testing.expect(!mounted.satisfies(malformed));
     for ([_]Activation{ v5, mounted }) |activation| {
         const bytes = try std.json.Stringify.valueAlloc(a, activation, .{});
         defer a.free(bytes);

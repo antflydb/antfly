@@ -49,7 +49,7 @@ pub const frontier_decoder_header = "X-Antfly-Statement-Frontier-Decoder";
 pub const timeline_decoder_header = "X-Antfly-Statement-Timeline-Decoder";
 pub const statement_split_decoder_header = "X-Antfly-Statement-Split-Decoder-V5";
 pub const statement_parents_decoder_header = "X-Antfly-Statement-Split-Parents-V1";
-pub const mounted_split_decoder_header = "X-Antfly-Mounted-Split-Decoder-V1";
+pub const mounted_split_decoder_header = "X-Antfly-Mounted-Split-Decoder-V2";
 pub const mounted_timeline_decoder_header = "X-Antfly-Mounted-Timeline-Decoder-V1";
 /// Enable only with prepare and activate decoders, snapshot support, and
 /// durable downgrade protection. A legacy witness decoder is insufficient.
@@ -155,7 +155,8 @@ test "metadata table topology protocol requires fresh mounted decoder evidence" 
     try std.testing.expect(!observedMountedSplitDecoder(&[_]S{.{ .name = statement_parents_decoder_header }}));
     try std.testing.expect(!observedMountedSplitDecoder(&[_]S{.{ .value = "01" }}));
     try std.testing.expect(!observedMountedSplitDecoder(&[_]S{ .{}, .{} }));
-    peer.mounted_split_decoder = observedMountedSplitDecoder(&[_]S{.{ .name = "x-antfly-mounted-split-decoder-v1" }});
+    try std.testing.expect(!observedMountedSplitDecoder(&[_]S{.{ .name = "x-antfly-mounted-split-decoder-v1" }}));
+    peer.mounted_split_decoder = observedMountedSplitDecoder(&[_]S{.{ .name = "x-antfly-mounted-split-decoder-v2" }});
     try std.testing.expect(mixed.accepts(peer));
     inline for (.{ "statement_timeline_decoder", "statement_split_decoder", "mounted_timeline_decoder", "statement_parents_decoder", "mounted_split_decoder" }) |field| {
         var downgraded = peer;

@@ -1847,10 +1847,12 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
             // initial placement policy. The driver checks each actual owner.
             if (@import("api.zig").mounted_timeline_decoder_ready)
                 try workers.concurrent(io, Runtime.runStatementReconciliation, .{ server, io });
-            if (server.host.profile.initial_placement_backend == .quepaxa) {
+            // The placement policy controls new admissions. A successor
+            // elected under a different policy still owns the durable work.
+            if (server.host.profile.initial_placement_backend == .quepaxa or @import("api.zig").mounted_split_decoder_ready)
                 try workers.concurrent(io, Runtime.runSplitReconciliation, .{ server, io, options.allocation });
+            if (server.host.profile.initial_placement_backend == .quepaxa)
                 try workers.concurrent(io, Runtime.runOnlineMergeReconciliation, .{ server, io });
-            }
             try supervisor.publishReady();
             active = true;
         }

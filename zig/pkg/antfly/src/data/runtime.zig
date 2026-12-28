@@ -24877,13 +24877,16 @@ pub const DataServer = struct {
         if (!statementProtocolReady()) return error.UnsupportedRaftBatchProtocolVersion;
         const request = antfly.public_api.operation.RequestContext{ .deadline_ns = deadline };
         try request.ensureActive();
+        return server.installStatementSplit(try server.statementSplitAuthority(request), table, table_id, group, digest, request);
+    }
+
+    fn statementSplitAuthority(server: *DataServer, request: antfly.public_api.operation.RequestContext) !SplitAuthority {
         if (server.metadata_http_service) |svc| {
             if (svc.statementLeaderTerm(request)) |term| {
-                return server.installLocalStatementSplit(term, table, table_id, group, digest, request);
+                return .{ .local = .{ .svc = svc, .term = term } };
             } else |err| if (err != error.NotLeader) return err;
         }
-        const source = server.remote_metadata orelse return error.MissingMetadataApi;
-        return server.installStatementSplit(.{ .remote = source }, table, table_id, group, digest, request);
+        return .{ .remote = server.remote_metadata orelse return error.MissingMetadataApi };
     }
 
     const SplitAuthority = union(enum) {
@@ -24954,26 +24957,36 @@ pub const DataServer = struct {
             }
         }
 
-        const before = try self.captureStatementProof(group, deadline);
-        stage = "barrier";
-        const apply = try self.readTransactionBarrier(group, deadline);
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-        if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
-        stage = "preflight";
-        const preflight = try self.preflightStatementInstall(a, group, deadline);
-        {
-            if (!try statementLock(&self.data_raft_mutex, deadline)) return error.ReadUnavailable;
-            defer self.data_raft_mutex.unlock();
-            _ = try self.statementBarrierLocked(group, before);
-            const status = self.data_raft.?.host.http_host.host.raftStatus(group) orelse return error.NotLeader;
-            if (!preflight.admitsStatementInstall(dataRaftConfStateFingerprint(status.conf_state))) return error.UnsupportedRaftBatchProtocolVersion;
-        }
-        stage = "floor";
-        const store = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-        if (try store.raftBatchProtocolVersionForRequest(group) < @import("../common/data_raft_protocol.zig").statement_v1_batch_floor)
-            return error.NativeSnapshotRequired;
-        stage = "placement";
-        const placement = try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner;
+        // A reserved QuePaxa daughter is deliberately not on the public
+        // routing path yet. Only its exact split mount may prove a copy.
+        const mount = if (self.quepaxa_shards) |shards| switch (shards.route(group)) {
+            .raft => null,
+            .mounted => |host| host,
+            .unavailable => try shards.splitDestination(group, table),
+        } else null;
+        const raft_cut = if (mount == null) cut: {
+            const before = try self.captureStatementProof(group, deadline);
+            stage = "barrier";
+            const apply = try self.readTransactionBarrier(group, deadline);
+            if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
+            stage = "preflight";
+            const preflight = try self.preflightStatementInstall(a, group, deadline);
+            {
+                if (!try statementLock(&self.data_raft_mutex, deadline)) return error.ReadUnavailable;
+                defer self.data_raft_mutex.unlock();
+                _ = try self.statementBarrierLocked(group, before);
+                const status = self.data_raft.?.host.http_host.host.raftStatus(group) orelse return error.NotLeader;
+                if (!preflight.admitsStatementInstall(dataRaftConfStateFingerprint(status.conf_state))) return error.UnsupportedRaftBatchProtocolVersion;
+            }
+            stage = "floor";
+            const store = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            if (try store.raftBatchProtocolVersionForRequest(group) < @import("../common/data_raft_protocol.zig").statement_v1_batch_floor)
+                return error.NativeSnapshotRequired;
+            stage = "placement";
+            const placement = try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner;
+            break :cut .{ .before = before, .store = store, .placement = placement };
+        } else null;
         stage = "catalog";
         var snapshot = (try self.status_source.linearizableSnapshot(request)) orelse return error.MetadataSnapshotUnavailable;
         defer self.status_source.freeAdminSnapshot(&snapshot);
@@ -24994,9 +25007,18 @@ pub const DataServer = struct {
         var desc = if (child) try owner.loadSplitDestinationDescriptor(a, group, contract, definition.storage) else try owner.loadDescriptorWithDeadline(a, group, table, owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs()));
         defer desc.deinit(a);
         var verifier = owner.statementVerifier(group, table, desc, deadline);
+        const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
+        stage = "signer";
+        var signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &signer.seed);
+        if (child) verifier.split_io = if (self.write_source.backend_runtime) |runtime| runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable else std.Options.debug_io;
+        if (mount) |host| {
+            stage = "mounted copy";
+            return host.inspectSplitCopy(a, group, row, nonce, verifier, signer, request);
+        }
+        const cut = raft_cut orelse return error.InvalidTimelineOwner;
         var primary: u128 = undefined;
         const sequence = if (child) child_copy: {
-            verifier.split_io = if (self.write_source.backend_runtime) |runtime| runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable else std.Options.debug_io;
             stage = "import";
             const imported = try verifier.importedCopy(row);
             primary = imported.binding.root;
@@ -25007,7 +25029,7 @@ pub const DataServer = struct {
             if (!binding.namespace.eql(.{ .table_id = table_id, .shard_id = contract.source_identity.shard_id, .range_id = contract.source_identity.range_id }))
                 return error.InvalidTimelineOwner;
             primary = binding.root;
-            var source = try store.observeSplitControl(a, group);
+            var source = try cut.store.observeSplitControl(a, group);
             defer source.deinit(a);
             const state = source.state orelse return error.SplitBootstrapIncomplete;
             const ack = source.acknowledgement orelse return error.SplitBootstrapIncomplete;
@@ -25018,13 +25040,10 @@ pub const DataServer = struct {
                 ack.destination_group_id != row.destination_group_id or ack.delta_sequence != source.delta_sequence) return error.SplitBootstrapIncomplete;
             break :source_copy source.delta_sequence;
         };
-        const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-        stage = "signer";
-        const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
-        if (!std.meta.eql(placement, try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner))
+        if (!std.meta.eql(cut.placement, try self.statementPlacement(group, cut.before, deadline) orelse return error.InvalidTimelineOwner))
             return error.InvalidTimelineOwner;
         try request.ensureActive();
-        return Proof.sign(if (child) .destination else .source, sequence, challenge, table_id, group, placement, primary, before.term, signer);
+        return Proof.sign(if (child) .destination else .source, sequence, challenge, table_id, group, cut.placement, primary, cut.before.term, signer);
     }
 
     const LocalInstallation = struct {
@@ -25351,7 +25370,7 @@ pub const DataServer = struct {
                 .mounted => |m| m,
                 else => return error.ReadUnavailable,
             };
-            if (selected.primary_root != binding.root or !std.meta.eql(selected.bounds, @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(projected.start_key, projected.end_key orelse "")))
+            if (!std.meta.eql(selected.bounds, @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(projected.start_key, projected.end_key orelse "")))
                 return error.InvalidTimelineOwner;
             const received = try host.deliverSuccessor(a, .{
                 .owner = owner,
@@ -25580,13 +25599,13 @@ pub const DataServer = struct {
     }
 
     const ParentReply = @import("../api/distributed_txn.zig").ParentReply;
-    const ParentRequest = struct {
+    pub const ParentRequest = struct {
         table: []const u8,
         table_id: u64,
         digest: [32]u8,
         retire: bool,
 
-        fn load(self: @This(), server: *DataServer, a: std.mem.Allocator, group: u64, request: antfly.public_api.operation.RequestContext) !ActivationControl.Split.ParentGrant {
+        pub fn load(self: @This(), server: *DataServer, a: std.mem.Allocator, group: u64, request: antfly.public_api.operation.RequestContext) !ActivationControl.Split.ParentGrant {
             if (server.metadata_http_service) |svc| {
                 if (svc.statementLeaderTerm(request)) |term| {
                     return svc.statementParentGrant(a, term, self.table_id, self.table, group, self.digest, self.retire, request);
@@ -25627,6 +25646,13 @@ pub const DataServer = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
+
+        if (try self.quepaxaSplitSource(group)) |host| {
+            const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
+            var signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+            defer std.crypto.secureZero(u8, &signer.seed);
+            return host.orderSplitParent(a, group, self, input, signer, request);
+        }
 
         // Prefix first. A stale metadata check cannot consume a slot
         // following a later release, even if the request was delayed.
@@ -39146,6 +39172,15 @@ pub const DataServer = struct {
             .source => (try self.quepaxaSplitSource(group)) orelse return error.GroupLeaderUnavailable,
             .destination => try host.splitDestination(group, table.name),
         };
+        if (table.statement_timeline != null) {
+            if (record.phase != .cutover_pending or request.expected_cut == null) return error.InvalidQuePaxaSplitCutover;
+            const digest = request.statement_decision orelse return error.InvalidQuePaxaSplitCutover;
+            const authority = try self.statementSplitAuthority(controlled);
+            const delivery = try authority.load(a, table.name, table.table_id, group, digest, controlled);
+            try controlled.ensureActive();
+            return mount.attestStatementSplitCutover(a, request, record, table.storage, member, root, &pq, controlled, delivery);
+        }
+        if (request.statement_decision != null) return error.InvalidQuePaxaSplitCutover;
         return mount.attestSplitCutover(a, request, record, table.storage, member, root, &pq, controlled);
     }
 
