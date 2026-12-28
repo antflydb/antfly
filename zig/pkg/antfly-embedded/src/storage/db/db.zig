@@ -19775,31 +19775,16 @@ pub const DB = struct {
     /// bounded source pass, producer receipts and native checkpoint agree, a
     /// shadow rebuild would only duplicate already published artifacts.
     fn artifactSourceRecoveryIsServiceable(self: *DB, alloc: Allocator, intent: index_repair_state.IndexRepairIntent) !bool {
+        // Producer receipts describe durable inputs. An unchanged chunk or
+        // resolution can satisfy them without emitting any new index work.
+        // A fresh text or graph generation must finish its snapshot and
+        // catch-up even when the empty canonical worker has a clean cursor.
         if ((intent.kind != .full_text and intent.kind != .graph) or
-            intent.work_class != .initial_build or
-            (intent.trigger != .replay_artifact_unavailable and intent.trigger != .catalog_admission) or
-            intent.source_replay_state == .pending or !initialBuildCanRetireBeforeActivation(intent) or
+            intent.work_class != .initial_build or intent.trigger != .replay_artifact_unavailable or
+            intent.source_replay_state != .complete or !initialBuildCanRetireBeforeActivation(intent) or
             intent.root_generation != self.core.root_generation or intent.group_id != self.localRepairGroupId()) return false;
-        // An existing chunk or unit can predate the new consumer. Reusing its
-        // fingerprint settles the producer without emitting a text upsert.
-        // A current journal cursor and complete producer counts therefore
-        // cannot certify a newly admitted text projection. Its bounded
-        // snapshot and catch-up owner must publish the initial generation.
-        if (intent.kind == .full_text and intent.trigger == .catalog_admission) return false;
-        var minimum_replay = intent.target_sequence;
-        if (intent.trigger == .replay_artifact_unavailable) {
-            if (intent.source_replay_state != .complete) return false;
-            if (intent.kind == .full_text and !try self.receiptReplayTextQueryable(alloc, intent)) return false;
-        }
-        if (intent.trigger == .catalog_admission) {
-            const key = try internal_keys.managedIndexAdmissionKeyAlloc(alloc, intent.index_name);
-            defer alloc.free(key);
-            const raw = self.core.store.get(alloc, key) catch |err| if (err == error.NotFound) return false else return err;
-            defer alloc.free(raw);
-            const marker = try decodeManagedIndexAdmissionMarker(raw);
-            if (marker.disposition != .managed_rebuild or marker.config_hash != intent.config_hash) return false;
-            minimum_replay = @max(minimum_replay, marker.replay_target_sequence);
-        }
+        if (intent.kind == .full_text and !try self.receiptReplayTextQueryable(alloc, intent)) return false;
+        const minimum_replay = intent.target_sequence;
         if (intent.candidate_relative_path) |candidate| {
             if (try self.core.index_manager.isRepairCandidateActive(intent.index_name, candidate)) return false;
         }
@@ -19851,9 +19836,8 @@ pub const DB = struct {
     /// a transient error here can only have hit *post*-commit bookkeeping
     /// (`recoverCommittedIndexAdmission`'s comment on
     /// `runUntilIdleWithReplayDrainOptions` has the long version). There is
-    /// no corpus to rebuild and -- unlike `artifactSourceRecoveryIsServiceable`'s
-    /// managed_rebuild case above -- no artifact-source replay to wait on:
-    /// this index has no admission debt at all beyond the unfinished
+    /// no corpus to rebuild and no artifact-source replay to wait on.
+    /// This index has no admission debt beyond the unfinished
     /// bookkeeping. Routing it into a shadow rebuild instead of retiring it
     /// here would use this intent's own (now-stale, captured-at-admission)
     /// `target_sequence` as the candidate's backfill floor, silently
@@ -106298,6 +106282,31 @@ fn expectReplicaGraphSources(trigger: index_repair_state.Trigger) !void {
     defer complete.deinit(alloc);
     try std.testing.expectEqual(index_repair_state.SourceReplayState.complete, complete.intent.source_replay_state);
     try std.testing.expectEqual(@as(u64, 0), complete.intent.source_replay_reprocessed);
+    // A returning voter can have a clean canonical cursor and every
+    // producer receipt while the replacement graph is still empty. Model
+    // the durable admission marker left by a build over a nonempty cut.
+    // Only receipt recovery may reuse the already published projection.
+    if (trigger == .catalog_admission) {
+        const marker_key = try internal_keys.managedIndexAdmissionKeyAlloc(alloc, "knowledge");
+        defer alloc.free(marker_key);
+        const marker = DB.encodeManagedIndexAdmissionMarker(.{
+            .config_hash = complete.intent.config_hash,
+            .source_doc_count = 1,
+            .identity_generation = 1,
+            .replay_target_sequence = complete.intent.target_sequence,
+        });
+        try db.core.store.put(marker_key, &marker);
+        try db.core.saveProjectionCheckpoint("knowledge", .{
+            .applied_sequence = complete.intent.target_sequence,
+            .config_hash = complete.intent.config_hash,
+            .generation = 1,
+            .status = .clean,
+        });
+        var recovery = complete.intent;
+        recovery.trigger = .replay_artifact_unavailable;
+        try std.testing.expectEqual(true, try db.artifactSourceRecoveryIsServiceable(alloc, recovery));
+        try std.testing.expectEqual(false, try db.managedAdmissionGenerationIsServiceable(alloc, complete.intent));
+    }
     // New source debt must fence the next quantum even if the catalog
     // generation and authority have not changed.
     {
