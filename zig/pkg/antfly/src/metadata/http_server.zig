@@ -2984,7 +2984,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataMutationError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
-        if (err == error.IndexReferencedByAlias or err == error.IndexAliasGraphConflict or err == error.PrivacyManagedGraph or err == error.PrivacyUnknownArtifactSource) {
+        if (routes.isDefinitionConflict(err)) {
             try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
             return ctx.status(409).text(@errorName(err));
         }
@@ -3927,7 +3927,7 @@ pub const MetadataHttpServer = struct {
             error.ExtensionOwnedObject => return ctx.status(405).text("method not allowed"),
             error.UnsupportedOperation => return ctx.status(405).text("unsupported operation"),
             error.InvalidTableIndexMetadata, error.InvalidCreateIndexRequest, error.UnsupportedCreateTableRequest => return ctx.status(400).text("unsupported index configuration"),
-            else => return metadataReadError(ctx, err),
+            else => return metadataMutationError(ctx, err),
         };
         return ctx.status(202).text("accepted");
     }
@@ -3943,7 +3943,7 @@ pub const MetadataHttpServer = struct {
                 error.TableTransitionActive => ctx.status(409).text("table transition active"),
                 error.ExtensionOwnedObject => ctx.status(405).text("method not allowed"),
                 error.UnsupportedOperation => ctx.status(405).text("unsupported operation"),
-                else => metadataReadError(ctx, err),
+                else => metadataMutationError(ctx, err),
             };
         };
         return ctx.status(204).text("");
@@ -3994,15 +3994,14 @@ pub const MetadataHttpServer = struct {
 
     fn tableEnrichmentError(ctx: *httpx.Context, err: anyerror, deleting: bool) !httpx.Response {
         if (deleting and isArtifactDependencyConflict(err)) return artifactDependencyConflict(ctx);
+        if (routes.isDefinitionConflict(err)) return metadataMutationError(ctx, err);
         return switch (err) {
-            error.IndexReferencedByAlias, error.IndexAliasGraphConflict => metadataMutationError(ctx, err),
             error.TableNotFound => ctx.status(404).text(if (deleting) "artifact enrichment not found" else "table not found"),
             error.EnrichmentNotFound => ctx.status(404).text(if (deleting) "artifact enrichment not found" else "table not found"),
             error.TableGenerationChanged => ctx.status(409).text("table generation changed"),
             error.TableTransitionActive => ctx.status(409).text("table transition active"),
             error.ExtensionOwnedObject => ctx.status(405).text("method not allowed"),
             error.UnsupportedOperation => ctx.status(405).text("unsupported operation"),
-            error.EnrichmentInUse => ctx.status(409).text("remove dependent dense indexes before changing embedding cardinality"),
             error.InvalidTableIndexMetadata, error.InvalidExtensionEnrichment, error.InvalidEnrichmentConfig, error.ConflictingEnrichmentConfig => ctx.status(400).text("unsupported artifact enrichment configuration"),
             else => metadataReadError(ctx, err),
         };
@@ -6352,7 +6351,8 @@ test "index alias metadata http server replaces a table definition through compa
                     .free_admin_snapshot = freeAdminSnapshot,
                     .replace_table_definition = replaceTableDefinition,
                     .replace_table_definition_stamped = replaceTableDefinitionStamped,
-                    .delete_artifact_enrichment = deleteArtifactEnrichment,
+                    .delete_artifact_enrichment = rejectDeletion,
+                    .drop_index = rejectDeletion,
                 },
             };
         }
@@ -6375,7 +6375,7 @@ test "index alias metadata http server replaces a table definition through compa
 
         fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
 
-        fn deleteArtifactEnrichment(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) !void {
+        fn rejectDeletion(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.rejection) |err| return err;
         }
@@ -6459,16 +6459,21 @@ test "index alias metadata http server replaces a table definition through compa
         rejected_response.headers.get(http_common.metadata_mutation_not_admitted_header).?,
     );
     source.reject_not_leader = false;
-    for ([_]anyerror{ error.IndexReferencedByAlias, error.IndexAliasGraphConflict }) |err| {
+    for ([_]anyerror{ error.EnrichmentInUse, error.IndexReferencedByAlias, error.IndexAliasGraphConflict }) |err| {
         source.rejection = err;
-        // Enrichment deletion has a separate RPC from table replacement.
-        // Preserve the same typed rejection through either route.
-        const params = [_]httpx.RouteParam{ table_params[0], .{ .name = "enrichment_name", .value = "chunks" } };
-        var rejected = try server.executeTypedHandlerForTest(.DELETE, "/internal/v1/tables/docs/enrichments/chunks", &params, MetadataHttpServer.metadataDeleteTableEnrichment);
-        defer rejected.deinit();
-        try std.testing.expectEqual(@as(u16, 409), rejected.status.code);
-        try std.testing.expectEqualStrings(@errorName(err), rejected.body.?);
-        try std.testing.expectEqualStrings(routes.Routes.raft_mutation_outcome_not_proposed, rejected.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+        // Definition CAS, enrichment deletion and index deletion have
+        // distinct RPCs. All must preserve a definite dependency rejection.
+        inline for (.{
+            .{ "enrichment_name", "/internal/v1/tables/docs/enrichments/chunks", MetadataHttpServer.metadataDeleteTableEnrichment },
+            .{ "index_name", "/internal/v1/tables/docs/indexes/chunks", MetadataHttpServer.metadataDropTableIndex },
+        }) |route| {
+            const params = [_]httpx.RouteParam{ table_params[0], .{ .name = route[0], .value = "chunks" } };
+            var rejected = try server.executeTypedHandlerForTest(.DELETE, route[1], &params, route[2]);
+            defer rejected.deinit();
+            try std.testing.expectEqual(@as(u16, 409), rejected.status.code);
+            try std.testing.expectEqualStrings(@errorName(err), rejected.body.?);
+            try std.testing.expectEqualStrings(routes.Routes.raft_mutation_outcome_not_proposed, rejected.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+        }
         inline for (.{ MetadataHttpServer.metadataReplaceTableDefinition, MetadataHttpServer.metadataReplaceTableDefinitionStamped }) |handler| {
             var conflict = try server.executeTypedHandlerWithBodyForTest(.PUT, "/internal/v1/tables/docs/definition", &table_params,
                 \\{"expected":{"table_id":42,"name":"docs","description":"original"},"definition":{"table_id":42,"name":"docs","description":"restored"}}

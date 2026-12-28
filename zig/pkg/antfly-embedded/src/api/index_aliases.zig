@@ -366,7 +366,7 @@ pub fn validateDefaultTextMutation(out: A, before: []const u8, after: []const u8
         const prior = consumers.getPtr(entry.name) orelse continue;
         if (!defaultTextConsumer(entry)) continue;
         if (incarnation.get(entry.config)) |fresh| if (prior.* != fresh) continue;
-        return error.IndexReferencedByAlias;
+        return error.EnrichmentInUse;
     }
 }
 
@@ -1200,7 +1200,7 @@ test "index alias admission distinguishes physical and reserved default text nam
         \\{"legacy":{}
         ,
     }) |prefix| {
-        try std.testing.expectError(error.IndexReferencedByAlias, validateDefaultTextMutation(a, prefix ++ chunks, prefix ++ "}"));
+        try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a, prefix ++ chunks, prefix ++ "}"));
     }
     inline for (.{
         \\{"_privacy":{"type":"full_text"}
@@ -1219,10 +1219,10 @@ test "index alias admission follows stored index lists and nested source selecti
     const list =
         \\{"indexes":[{"name":"text","type":"full_text","config":{"_index_incarnation":1}}],"enrichments":[{"kind":"chunk","name":"parts","full_text_index":true}]}
     ;
-    try std.testing.expectError(error.IndexReferencedByAlias, validateDefaultTextMutation(a, list,
+    try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a, list,
         \\{"indexes":[{"name":"text","type":"full_text","config":{"_index_incarnation":1}}]}
     ));
-    try std.testing.expectError(error.IndexReferencedByAlias, validateDefaultTextMutation(a, list,
+    try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a, list,
         \\{"text":{"type":"full_text","_index_incarnation":1}}
     ));
     try validateDefaultTextMutation(a, list,
@@ -1256,8 +1256,8 @@ test "index alias admission tracks embedding chunk producers in public and store
         \\{"text":{"type":"full_text"},"semantic":{"type":"embeddings","field":"body","chunker":{"provider":"antfly"}}}
     ;
     for ([_][]const u8{ dense, sparse, stored }) |before| {
-        try std.testing.expectError(error.IndexReferencedByAlias, validateDefaultTextMutation(a, before, plain));
-        try std.testing.expectError(error.IndexReferencedByAlias, validateDefaultTextMutation(a, before, disabled));
+        try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a, before, plain));
+        try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a, before, disabled));
         try validateDefaultTextMutation(a, before, explicit);
         try validateDefaultTextMutation(a, explicit, before);
         try validateDefaultTextMutation(a, before, "{}");
@@ -1280,10 +1280,10 @@ test "index alias admission protects implicit group and legacy inline producer r
     const after =
         \\{"text":{"type":"full_text"}}
     ;
-    try std.testing.expectError(error.IndexReferencedByAlias, validateDefaultTextMutation(a,
+    try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a,
         \\{"text":{"type":"full_text"},"enrichments":[{"name":"events","kind":"group","full_text_index":true}]}
     , after));
-    try std.testing.expectError(error.IndexReferencedByAlias, validateDefaultTextMutation(a,
+    try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a,
         \\{"text":{"type":"full_text"},"other":{"enrichments":[{"name":"parts","kind":"chunk","full_text_index":true}]}}
     , after));
     try validateDefaultTextMutation(a,
@@ -1312,7 +1312,7 @@ test "index alias dependency admission protects default text routes without chan
         fn run(alloc: A) !void {
             try validateDefaultTextMutation(alloc, legacy, inline_route);
             validateDefaultTextMutation(alloc, legacy, plain) catch |err| switch (err) {
-                error.IndexReferencedByAlias => return,
+                error.EnrichmentInUse => return,
                 else => return err,
             };
             return error.TestExpectedError;
@@ -1320,8 +1320,8 @@ test "index alias dependency admission protects default text routes without chan
     };
     try std.testing.checkAllAllocationFailures(a, Check.run, .{});
     for ([_][]const u8{ enabled, inline_route, legacy }) |before| {
-        try std.testing.expectError(error.IndexReferencedByAlias, validateDefaultTextMutation(a, before, plain));
-        try std.testing.expectError(error.IndexReferencedByAlias, validateDefaultTextMutation(a, before,
+        try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a, before, plain));
+        try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a, before,
             \\{"text":{"type":"full_text","_index_incarnation":1},"enrichments":[{"name":"parts","kind":"chunk","full_text_index":false}]}
         ));
         try validateDefaultTextMutation(a, before, "{}");
@@ -1330,7 +1330,7 @@ test "index alias dependency admission protects default text routes without chan
         );
         try validateDependencyMutation(a, before, plain);
     }
-    try std.testing.expectError(error.IndexReferencedByAlias, validateDefaultTextMutation(a,
+    try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a,
         \\{"full_text_index_v0":{},"enrichments":[{"kind":"asset","name":"pages","full_text_\u0069ndex":true}]}
     ,
         \\{"full_text_index_v0":{}}

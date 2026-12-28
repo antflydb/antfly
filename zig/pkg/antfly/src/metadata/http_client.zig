@@ -2145,7 +2145,7 @@ pub const MetadataHttpClient = struct {
             // Domain rejections are definite, not optimistic CAS races. In
             // particular a privacy caller must not retry the same alias fence
             // eight times and erase the actionable identity on its public API.
-            inline for (.{ error.IndexReferencedByAlias, error.IndexAliasGraphConflict, error.PrivacyManagedGraph, error.PrivacyUnknownArtifactSource }) |err| {
+            inline for (routes.definition_conflicts) |err| {
                 if (std.mem.eql(u8, resp.body, @errorName(err))) return err;
             }
             for (resp.headers) |header| {
@@ -4934,12 +4934,13 @@ test "index alias definition conflicts remain definite across metadata forwardin
     };
     var executor = Executor{};
     var client = MetadataHttpClient.init(std.testing.allocator, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
-    for ([_][]const u8{ "IndexReferencedByAlias", "IndexAliasGraphConflict" }) |body| {
-        executor.body = body;
+    for ([_]anyerror{ error.EnrichmentInUse, error.IndexReferencedByAlias, error.IndexAliasGraphConflict }) |expected| {
+        executor.body = @errorName(expected);
         const before = executor.calls;
-        const expected: anyerror = if (std.mem.eql(u8, body, "IndexReferencedByAlias")) error.IndexReferencedByAlias else error.IndexAliasGraphConflict;
         try std.testing.expectError(expected, client.replaceTableDefinition("http://metadata.invalid", "docs", "{}"));
         try std.testing.expectError(expected, client.replaceTableDefinitionStamped("http://metadata.invalid", "docs", "{}"));
-        try std.testing.expectEqual(before + 2, executor.calls);
+        try std.testing.expectError(expected, client.dropIndex("http://metadata.invalid", "docs", "chunks"));
+        try std.testing.expectError(expected, client.deleteArtifactEnrichment("http://metadata.invalid", "docs", "chunks"));
+        try std.testing.expectEqual(before + 4, executor.calls);
     }
 }
