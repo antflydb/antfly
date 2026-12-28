@@ -166,6 +166,10 @@ def classify(events, snapshots, families):
                         size * 512,
                     )
                     label += "/" + family
+                elif label == "lsm_tables":
+                    # Keep timestamps in the guest with the issue trace. Both
+                    # extent walks agree on the inode, length, mtime and ctime.
+                    label += f"@{identity[2]}"
         yield ns, label, size * 512
 
 
@@ -272,6 +276,7 @@ def summarize(data, intervals):
         raise ValueError("missing intervals or unstable clock")
     result = {}
     previous = data["start_ns"]
+    first = next(iter(intervals.values()))["start_unix_ns"]
     for phase, span in intervals.items():
         start, end = span["start_unix_ns"], span["end_unix_ns"]
         if not previous <= start < end <= data["end_ns"]:
@@ -282,7 +287,14 @@ def summarize(data, intervals):
         counts = collections.Counter()
         sizes = collections.Counter()
         pages = collections.Counter()
+        table_writes = collections.Counter()
         for ns, label, size in data["reads"]:
+            modified = None
+            if label.startswith("lsm_tables@"):
+                if not re.fullmatch(r"lsm_tables@[0-9]{1,20}", label):
+                    raise ValueError("invalid table timestamp")
+                label, timestamp = label.split("@")
+                modified = int(timestamp)
             if (
                 label not in (*CLASSES.values(), UNKNOWN, "other")
                 and not re.fullmatch(
@@ -296,6 +308,15 @@ def summarize(data, intervals):
                 sizes[label] += size
                 if size == 4096:
                     pages[label] += 1
+                if modified is not None:
+                    # Filesystem mtime is approximate. Do not interpret it
+                    # as publication time or a per-thread attribution.
+                    period = "before_intervals" if modified < first else "gap"
+                    for name, window in intervals.items():
+                        if window["start_unix_ns"] <= modified < window["end_unix_ns"]:
+                            period = name
+                            break
+                    table_writes[period if modified <= ns else "uncertain"] += 1
         result[phase] = {
             "reads": dict(counts),
             "read_bytes": dict(sizes),
@@ -303,6 +324,8 @@ def summarize(data, intervals):
             "request_delta": counts.total() - span["device"]["reads"],
             "byte_delta": sizes.total() - span["device"]["bytes"],
         }
+        if table_writes:
+            result[phase]["table_reads_by_mtime"] = dict(table_writes)
     return result
 
 
