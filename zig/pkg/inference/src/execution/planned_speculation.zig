@@ -380,13 +380,22 @@ fn foldedRoundForward(
     const verify_logits = try backend.linearNoBias(verify_hidden, lm_w, rows, hidden_size, vocab);
     defer backend.free(verify_logits);
 
+    // Every token first, then every detach: a detach ends the segment it
+    // reads, so detaching each choice as it was made split the round's tail
+    // into a segment per row.
+    var chosen: [max_rows]?CT = @splat(null);
+    defer for (chosen) |token| if (token) |t| backend.free(t);
     for (0..rows) |row| {
         const logits_row = try backend.sliceRows2D(allocator, verify_logits, row, 1, vocab);
         defer backend.free(logits_row);
-        if (try backend.argmaxTokenTensor(logits_row, vocab, suppress)) |chosen| {
-            out.choice_tokens[row] = try plan.detach(chosen);
+        if (try backend.argmaxTokenTensor(logits_row, vocab, suppress)) |token| {
+            chosen[row] = token;
         } else try greedyRows(backend, allocator, logits_row, 1, vocab, suppress, out.choices[row..][0..1]);
     }
+    for (0..rows) |row| if (chosen[row]) |token| {
+        out.choice_tokens[row] = try plan.detach(token);
+        chosen[row] = null;
+    };
     for (0..k) |i| {
         out.draft_tokens[i] = try plan.detach(tokens[i + 1].?);
         tokens[i + 1] = null;
