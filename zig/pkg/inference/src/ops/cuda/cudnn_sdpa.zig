@@ -22,9 +22,6 @@ const platform = @import("antfly_platform");
 // Covers the unmerged vision patches of full-resolution OCR pages, including
 // square pages. Decoder tokens are reduced by the model's spatial merger.
 pub const max_ocr_vision_sequence: usize = 16_384;
-/// The longest image a patch grid's attention takes: a 4096x4096 image's
-/// 42,437 rows of 20-pixel patches, rounded up.
-pub const max_patch_grid_sequence: usize = 65_536;
 
 const Desc = ?*anyopaque;
 const Handle = ?*anyopaque;
@@ -166,22 +163,19 @@ pub const Key = struct {
     single_image_hd72: bool = false,
     florence_vision: bool = false,
     dense_seq2seq: bool = false,
-    /// One image's bidirectional patch attention, 16 heads of 64
-    /// (`patchTransformerStage.attention`).
-    patch_grid: bool = false,
     dtype: enum { bf16, f16 } = .bf16,
     numerical_contract: NumericalContract = .vendor_selected,
 
     fn eql(a: Key, b: Key) bool {
         return a.numerical_contract == b.numerical_contract and a.batch == b.batch and a.q_heads == b.q_heads and a.kv_heads == b.kv_heads and
-            a.sequence == b.sequence and a.dim == b.dim and a.florence_vision == b.florence_vision and a.dense_seq2seq == b.dense_seq2seq and a.dtype == b.dtype and a.single_image_hd72 == b.single_image_hd72 and a.ocr_vision == b.ocr_vision and a.patch_grid == b.patch_grid and a.local_window_radius == b.local_window_radius and a.padding_mask == b.padding_mask and
+            a.sequence == b.sequence and a.dim == b.dim and a.florence_vision == b.florence_vision and a.dense_seq2seq == b.dense_seq2seq and a.dtype == b.dtype and a.single_image_hd72 == b.single_image_hd72 and a.ocr_vision == b.ocr_vision and a.local_window_radius == b.local_window_radius and a.padding_mask == b.padding_mask and
             @as(u32, @bitCast(a.scale)) == @as(u32, @bitCast(b.scale));
     }
 };
 
 fn keyFingerprint(key: Key) usize {
     var value: usize = key.batch;
-    inline for (.{ @as(usize, @backingInt(key.numerical_contract)), key.q_heads, key.kv_heads, key.sequence, key.dim, key.local_window_radius, @as(usize, @intFromBool(key.florence_vision)), @as(usize, @intFromBool(key.dense_seq2seq)), @as(usize, @backingInt(key.dtype)), @as(usize, @intFromBool(key.ocr_vision)), @as(usize, @intFromBool(key.single_image_hd72)), @as(usize, @intFromBool(key.padding_mask)), @as(usize, @intFromBool(key.patch_grid)), @as(usize, @intCast(@as(u32, @bitCast(key.scale)))) }) |part|
+    inline for (.{ @as(usize, @backingInt(key.numerical_contract)), key.q_heads, key.kv_heads, key.sequence, key.dim, key.local_window_radius, @as(usize, @intFromBool(key.florence_vision)), @as(usize, @intFromBool(key.dense_seq2seq)), @as(usize, @backingInt(key.dtype)), @as(usize, @intFromBool(key.ocr_vision)), @as(usize, @intFromBool(key.single_image_hd72)), @as(usize, @intFromBool(key.padding_mask)), @as(usize, @intCast(@as(u32, @bitCast(key.scale)))) }) |part|
         value = (value ^ part) *% 0x9e3779b1;
     return value;
 }
@@ -329,7 +323,7 @@ pub const Module = struct {
             self.stats_.plan_declines += 1;
             return null;
         };
-        const plan_limit: usize = if (key.florence_vision) self.plans.len else if (key.ocr_vision or key.patch_grid) 64 else 16;
+        const plan_limit: usize = if (key.florence_vision) self.plans.len else if (key.ocr_vision) 64 else 16;
         if (self.plan_count >= plan_limit) {
             self.stats_.plan_declines += 1;
             return null;
@@ -526,22 +520,7 @@ pub fn denseGroupedF16(key: Key) bool {
     return key.dtype == .f16 and key.batch == 1 and key.dim == 256 and key.scale == 0.0625 and
         key.sequence >= 2048 and key.sequence <= dense_grouped_max_sequence and key.kv_heads == 4 and
         (key.q_heads == 16 or key.q_heads == 24) and key.local_window_radius == 0 and
-        !key.padding_mask and !key.ocr_vision and !key.single_image_hd72 and !key.florence_vision and !key.dense_seq2seq and !key.patch_grid;
-}
-
-test "cuDNN patch grid attention takes one image of 16 heads of 64 up to the longest grid" {
-    var key = Key{ .batch = 1, .q_heads = 16, .kv_heads = 16, .sequence = 42_437, .dim = 64, .scale = 0.125, .patch_grid = true };
-    try std.testing.expect(eligible(key, 91300));
-    key.sequence = max_patch_grid_sequence + 1;
-    try std.testing.expect(!eligible(key, 91300));
-    key.sequence = 769;
-    inline for (.{ "batch", "q_heads", "dim" }) |name| {
-        var other = key;
-        @field(other, name) += 1;
-        try std.testing.expect(!eligible(other, 91300));
-    }
-    key.patch_grid = false;
-    try std.testing.expect(!eligible(key, 91300));
+        !key.padding_mask and !key.ocr_vision and !key.single_image_hd72 and !key.florence_vision and !key.dense_seq2seq;
 }
 
 test "cuDNN dense grouped text attention requires qualified layout and version" {
@@ -575,9 +554,6 @@ test "cuDNN dense grouped text attention requires qualified layout and version" 
 fn eligible(key: Key, version: usize) bool {
     if (denseGroupedF16(key)) return version >= 92000;
     if (key.batch == 0 or key.sequence == 0 or !std.math.isFinite(key.scale)) return false;
-    if (key.patch_grid) return key.dtype == .bf16 and key.batch == 1 and key.q_heads == 16 and key.kv_heads == 16 and key.dim == 64 and
-        key.sequence <= max_patch_grid_sequence and key.local_window_radius == 0 and !key.padding_mask and !key.ocr_vision and
-        !key.single_image_hd72 and !key.florence_vision and !key.dense_seq2seq and @as(u32, @bitCast(key.scale)) == @as(u32, @bitCast(@as(f32, 0.125)));
     if (key.single_image_hd72) return key.dtype == .bf16 and !key.ocr_vision and !key.florence_vision and !key.dense_seq2seq and
         !key.padding_mask and key.local_window_radius == 0 and key.kv_heads == key.q_heads and
         singleImageHd72Shape(key.batch, key.sequence, key.q_heads, key.dim) and key.scale == 1.0 / @sqrt(@as(f32, 72));
