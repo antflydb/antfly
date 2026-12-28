@@ -106,8 +106,15 @@ const OutputBudget = struct {
 
     // Optional partial grants use only whole pages of residual credit.
     fn claim(self: *@This(), now: u64, bytes: usize, page: ?usize) usize {
+        return self.claimLeaving(now, bytes, page, 0);
+    }
+
+    // Both directories draw from one process-wide token bucket. Restrict
+    // the earlier writer inside the CAS loop so concurrent checkpoints
+    // cannot all spend the same residual allowance.
+    fn claimLeaving(self: *@This(), now: u64, bytes: usize, page: ?usize, reserve: usize) usize {
         if (bytes == 0 or bytes > burst) return 0;
-        const limit = now +| (burst / refill * std.time.ns_per_s);
+        const limit = now +| (@as(u64, burst -| reserve) * std.time.ns_per_s / refill);
         var seen = self.until_ns.load(.monotonic);
         while (true) {
             const start = @max(now, seen);
@@ -167,6 +174,20 @@ test "lifetime pressure leveled output has bounded credit independent of flushes
     try std.testing.expectEqual(4096, claimLeveled(null, &reserve, 3 * t, 4097, 4096));
 }
 
+test "lifetime pressure posting reserve leaves credit for following vector directories" {
+    var budget: OutputBudget = .{};
+    const t = std.time.ns_per_s;
+    const reserve = output_burst / 2;
+    try std.testing.expectEqual(reserve, budget.claimLeaving(t, output_burst, 4096, reserve));
+    try std.testing.expectEqual(0, budget.claimLeaving(t, 4096, 4096, reserve));
+    try std.testing.expectEqual(6 * MiB, budget.claim(t, 6 * MiB, 4096));
+    try std.testing.expectEqual(0, budget.claimLeaving(t, 4096, 4096, reserve));
+    try std.testing.expectEqual(2 * MiB, budget.claim(t, reserve, 4096));
+    try std.testing.expectEqual(0, budget.claim(t, 4096, 4096));
+    try std.testing.expectEqual(0, budget.claimLeaving(t + 4 * t, 4096, 4096, reserve));
+    try std.testing.expectEqual(4096, budget.claimLeaving(t + 4 * t + 2 * std.time.ns_per_ms, 8192, 4096, reserve));
+}
+
 test "lifetime pressure directory retention uses residual posting credit in whole pages" {
     try std.testing.expect(Output.postings.budget() == Output.vector_directory.budget());
     try std.testing.expect(Output.tables.budget() != Output.vector_directory.budget());
@@ -222,6 +243,7 @@ pub const Ledger = struct {
     merge_scratch: bool = false,
     retain_postings: bool = false,
     retain_vector_directory: bool = false,
+    reserve_vector_directory: bool = false,
     retain_tables: bool = false,
     retain_leveled_tables: bool = false,
     // Only the synthetic observer can opt its counting wrapper into the
@@ -246,6 +268,7 @@ pub const Ledger = struct {
             .merge_scratch = perf.enabled("ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH"),
             .retain_postings = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_POSTING_PAGES"),
             .retain_vector_directory = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_VECTOR_DIRECTORY"),
+            .reserve_vector_directory = perf.enabled("ANTFLY_EXPERIMENT_RESERVE_VECTOR_DIRECTORY"),
             .retain_tables = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES"),
             .retain_leveled_tables = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_LEVELED_PAGES"),
             .flex_windows = perf.enabled("ANTFLY_EXPERIMENT_FLEX_REPLAY"),
@@ -282,6 +305,10 @@ pub const Ledger = struct {
         const now = @import("antfly_platform").time.monotonicNs();
         if (kind == .leveled_tables)
             return claimLeveled(if (self.retain_tables) Output.tables.budget() else null, kind.budget(), now, bytes, std.heap.pageSize());
+        // Quantized postings finish first and can otherwise exhaust the
+        // burst just before the exact-vector directory is published.
+        if (kind == .postings and self.retain_vector_directory and self.reserve_vector_directory)
+            return kind.budget().claimLeaving(now, bytes, std.heap.pageSize(), output_burst / 2);
         const unit = if (kind == .vector_directory) std.heap.pageSize() else null;
         return kind.budget().claim(now, bytes, unit);
     }

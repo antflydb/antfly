@@ -274,6 +274,17 @@ class PhaseTests(unittest.TestCase):
             "extra": "private",
         }
         wait = dict(stage, kind="client", stage="derived", start_unix_ns=71)
+        recovery = dict(progress[0], phase="recovery", end_unix_ns=90)
+        recovered = verify_intervals(
+            rows, truth, 4, progress=[recovery], stages=[stage]
+        )
+        self.assertNotIn("update", recovered["intervals"])
+        self.assertEqual(
+            recovered["catchup_stages"]["recovery"]["dense_vector.apply"]["wall_ns"],
+            56,
+        )
+        with self.assertRaises(ValueError):
+            verify_intervals(rows, truth, 4, progress=[recovery, *progress])
         seen = verify_intervals(
             rows, truth, 4, progress=progress, stages=[stage, wait]
         )["catchup_stages"]

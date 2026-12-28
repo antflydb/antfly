@@ -455,6 +455,8 @@ def transition_summary(
             progress_seen = True
         elif "memory_progress_io {" in line:
             progress_io.append(json.loads(line.split("memory_progress_io ", 1)[1]))
+        elif "memory_replay_io {" in line:
+            progress_io.append(json.loads(line.split("memory_replay_io ", 1)[1]))
         elif "memory_catchup_stage {" in line:
             stages.append(json.loads(line.split("memory_catchup_stage ", 1)[1]))
         elif "passage_table_output " in line:

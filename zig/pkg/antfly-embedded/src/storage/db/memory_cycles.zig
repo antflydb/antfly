@@ -898,9 +898,96 @@ const Fixture = struct {
             try db.batch(.{ .writes = batch, .sync_level = .write });
         }
         if (held) {
+            // Only the isolated process fixture takes this branch. Preserve
+            // the acknowledged WAL and SSTs *before* releasing the dense
+            // worker. Clean close would drain it and erase the experiment.
+            if (cycle == 0 and platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FREEZE")) {
+                std.debug.print("memory_frozen {f}\n", .{std.json.fmt(.{ .rows = self.rows, .initial = writes.len }, .{})});
+                std.process.exit(86);
+            }
             held = false;
             try db.finishDenseAutoBulkIngestSessionWithOptions(.{ .compact = false });
         }
+    }
+
+    fn checkCoverage(self: Fixture, db: anytype, phase: []const u8, expected: usize) !void {
+        const a = self.counter.allocator();
+        const stats = try db.stats(a);
+        defer types.freeDBStats(a, stats);
+        for (stats.indexes) |index| {
+            if (!std.mem.eql(u8, index.name, "vec")) continue;
+            std.debug.print("memory_coverage {f}\n", .{std.json.fmt(.{
+                .phase = phase,
+                .documents = index.doc_count,
+                .produced = index.coverage_produced_count,
+                .skipped = index.coverage_skipped_count,
+                .failed = index.coverage_terminal_failed_count,
+            }, .{})});
+            try std.testing.expectEqual(expected, try db.primaryDocCount(a));
+            try std.testing.expectEqual(expected, index.doc_count);
+            try std.testing.expectEqual(expected, index.coverage_produced_count);
+            try std.testing.expectEqual(0, index.coverage_skipped_count);
+            try std.testing.expectEqual(0, index.coverage_terminal_failed_count);
+            return;
+        }
+        return error.MissingDenseIndex;
+    }
+
+    fn checkRevision(self: Fixture, db: anytype, revision: usize) !void {
+        const a = self.counter.allocator();
+        const query = vector(0, self.seed_offset + revision);
+        var result = try db.search(a, .{
+            .index_name = "vec",
+            .filter_doc_ids = &.{"row-0"},
+            .limit = 1,
+            .dense = .{ .vector = &query, .k = 1 },
+            .fields = &.{"revision"},
+            .include_all_fields = false,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(1, result.hits.len);
+        const hit = result.hits[0];
+        try std.testing.expectEqualStrings("row-0", hit.id);
+        try std.testing.expectApproxEqAbs(@as(f32, 1), hit.score orelse return error.MissingVectorScore, 0.00001);
+        const projected = try std.json.parseFromSlice(struct { revision: usize }, a, hit.stored_data orelse return error.MissingUpdatedProjection, .{ .ignore_unknown_fields = true });
+        defer projected.deinit();
+        try std.testing.expectEqual(revision, projected.value.revision);
+    }
+
+    // These checks deliberately change the data. Run them only after all
+    // five measured passes, including reopening the recovered database.
+    fn exerciseCoverage(self: Fixture, db: anytype) !void {
+        var prefix = self;
+        prefix.rows = 513;
+        try prefix.update(db, 1);
+        try db.waitForCurrentSyncLevel(.full_index);
+        try self.checkCoverage(db, "updated", self.rows);
+        try self.checkRevision(db, 1);
+        const keys = [_][]const u8{ "row-0", "row-255", "row-256", "row-512" };
+        try db.batch(.{ .deletes = &keys, .sync_level = .write });
+        try db.waitForCurrentSyncLevel(.full_index);
+        try self.checkCoverage(db, "deleted", self.rows - keys.len);
+        const a = self.counter.allocator();
+        for (keys) |key| {
+            if (try db.getDocument(a, key, .{})) |value| {
+                var stale = value;
+                defer stale.deinit(a);
+                return error.DeletedDocumentVisible;
+            }
+        }
+        const query = vector(0, self.seed_offset + 1);
+        var deleted = try db.search(a, .{
+            .index_name = "vec",
+            .filter_doc_ids = &keys,
+            .limit = keys.len,
+            .dense = .{ .vector = &query, .k = keys.len },
+        });
+        defer deleted.deinit();
+        try std.testing.expectEqual(0, deleted.hits.len);
+        try prefix.update(db, 2);
+        try db.waitForCurrentSyncLevel(.full_index);
+        try self.checkCoverage(db, "reinserted", self.rows);
+        try self.checkRevision(db, 2);
     }
 
     fn lexical(self: Fixture, db: anytype, scratch: bool) ![10]?usize {
@@ -1201,7 +1288,7 @@ fn initCycleManager(observer: Allocator) Manager {
     return manager;
 }
 
-pub fn run(comptime DB: type, path: []const u8) !void {
+pub fn run(comptime DB: type, temporary_path: []const u8) !void {
     const cache_mib = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_CACHE_MIB") orelse 16;
     if (cache_mib == 0 or cache_mib > 2048) return error.InvalidFixture;
     const release = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_RELEASE_BLOCKS");
@@ -1302,6 +1389,13 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     else
         .filtered;
     const mixed = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_INTERLEAVED");
+    const freeze = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FREEZE");
+    const replay = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_REPLAY");
+    if (freeze or replay) {
+        if ((freeze and replay) or !truth or !mixed or transition_count == 0 or
+            seed_offset != 0 or rows < 513 or transient or release) return error.InvalidFixture;
+    }
+    const path = if (freeze or replay) "replay-db" else temporary_path;
     if ((release or transient) and (transition_count == 0 or paired)) return error.InvalidFixture;
     if (mixed and (transition_count == 0 or transition_count % predicates.len != 0 or rows % period != 0)) return error.InvalidFixture;
     const mapping_slots = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_MAPPING_SLOTS") orelse 0;
@@ -1329,6 +1423,9 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         cache.attachResourceManager(&manager);
         defer cache.deinit();
         const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text, .search_mode = search_mode, .mixed = mixed };
+        if (freeze) try std.Io.Dir.cwd().createDir(std.testing.io, path, .default_dir);
+        if (replay) try std.Io.Dir.cwd().access(std.testing.io, path, .{});
+        const recovery = if (replay) try transition.begin() else null;
         var db = try DB.open(a, path, .{
             .resource_manager = &manager,
             .lsm_cache = &cache,
@@ -1337,31 +1434,39 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         });
         var open = true;
         defer if (open) db.close();
-        try db.setSchemaJson(a,
+        const opened = platform.time.monotonicNs();
+        if (!replay) try db.setSchemaJson(a,
             \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
         );
-        if (text) try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
-        if (dense) try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json =
+        if (text and !replay) try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+        if (dense and !replay) try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json =
             \\{"field":"embedding","dims":128,"metric":"cosine","external":true,"quantization_bits":4}
         });
-        const trace_progress = transition_count != 0 and platform.env.getenvBool("ANTFLY_BENCH_CATCHUP_IO");
+        const trace_progress = !replay and transition_count != 0 and platform.env.getenvBool("ANTFLY_BENCH_CATCHUP_IO");
         for (0..cycles) |cycle| {
             const level = manager.lifetimes.admission_level.load(.acquire);
             if (transient) manager.lifetimes.admission_level.store(4, .release);
             const update_span = if (trace_progress) try transition.begin() else null;
             const started = platform.time.monotonicNs();
-            try f.update(&db, cycle);
+            if (!replay) try f.update(&db, cycle);
             const acknowledged = platform.time.monotonicNs();
             if (update_span) |span| try span.report("memory_progress_io", "update");
             const sample_span = if (trace_progress) try transition.begin() else null;
-            try f.sample(&db, cycle, "ack", null);
+            if (!replay) try f.sample(&db, cycle, "ack", null);
             if (sample_span) |span| try span.report("memory_progress_io", "ack_sample");
             const wait_span = if (trace_progress) try transition.begin() else null;
             try db.waitForCurrentSyncLevel(.full_index);
             const searchable = platform.time.monotonicNs();
             if (wait_span) |span| try span.report("memory_progress_io", "full_index");
             if (transient) manager.lifetimes.admission_level.store(level, .release);
-            std.debug.print("memory_progress {f}\n", .{std.json.fmt(.{
+            if (recovery) |span| {
+                try span.report("memory_replay_io", "recovery");
+                std.debug.print("memory_progress {f}\n", .{std.json.fmt(.{
+                    .rows = rows,
+                    .open_us = (opened -| span.started) / std.time.ns_per_us,
+                    .replay_us = (searchable -| span.started) / std.time.ns_per_us,
+                }, .{})});
+            } else std.debug.print("memory_progress {f}\n", .{std.json.fmt(.{
                 .cycle = cycle,
                 .seed = seed_offset + cycle,
                 .ack_us = (acknowledged -| started) / std.time.ns_per_us,
@@ -1369,6 +1474,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             }, .{})});
             if (owners) try f.sample(&db, cycle, "before_indexed_search", null);
             try transition.pass(f, &db, cycle, .indexed);
+            if (replay) try f.checkCoverage(&db, "recovered", rows);
             try f.sample(&db, cycle, "indexed", try f.verify(&db, cycle));
             const maintenance = try transition.begin();
             if (text) try db.forceCompactTextIndexes();
@@ -1475,6 +1581,10 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         try db.waitForCurrentSyncLevel(.full_index);
         try transition.pass(f, &db, 0, .reopened);
         try transition.pass(f, &db, 0, .warm);
+        if (replay) {
+            try f.checkCoverage(&db, "reopened", rows);
+            try f.exerciseCoverage(&db);
+        }
         if (owners) try f.sample(&db, 0, "reopened_warm", null);
     }
     if (slabs.construction) |pool| {
