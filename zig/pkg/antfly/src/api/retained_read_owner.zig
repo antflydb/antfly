@@ -282,7 +282,15 @@ pub const Owner = struct {
             var short = try self.borrowIssued(capture_token, scope, .capture);
             defer short.deinit();
             const captured: *Capture = @ptrCast(@alignCast(short.resource.ptr));
-            try captured.fence.validate();
+            // Only pinPublished acquires its own short fence in this RPC.
+            // The owner already checked the route and the completed prefix
+            // at capture. Check the short lease here and revalidate authority
+            // on the retained reader after both storage gates are released.
+            // Externally supplied fences still require both full checks.
+            if (published_deadline != null) {
+                if (!captured.ranked_only) return error.InvalidRetainedReadQuery;
+                try short.validate(time.monotonicNs());
+            } else try captured.fence.validate();
             // The ranked lease outlives capture. Charge its reader allocations
             // to the same stable budget as the immutable request it borrows.
             const pinned = captured.fence.captureRanked(value.budget.allocator(), .{ .table = value.table, .table_id = scope.table_id, .schema_version = if (scope.schema_version == 0) null else scope.schema_version, .request = value.query.req }) catch |err| {
@@ -292,7 +300,13 @@ pub const Owner = struct {
             errdefer pinned.deinit();
             if (scope.schema_version != 0 and pinned.schema_version != scope.schema_version) return error.SchemaVersionChanged;
             if (pinned.read_revision > pinned.target_revision or (pinned.read_revision < pinned.target_revision and pinned.publication == null)) return error.CatalogGenerationChanged;
-            const after_release = published_deadline != null and pinned.visibility_window != null and pinned.vtable.validate_admission != null;
+            if (published_deadline != null) {
+                const route = self.source.route_fence orelse return error.CatalogRouteFenceRequired;
+                const timeline = route.statement_timeline orelse return error.CatalogGenerationChanged;
+                const window = pinned.visibility_window orelse return error.CatalogGenerationChanged;
+                if (!std.meta.eql(window.lineage, timeline.lineage)) return error.CatalogGenerationChanged;
+            }
+            const after_release = published_deadline != null and pinned.vtable.validate_admission != null;
             if (!after_release) try captured.fence.validate();
             try short.validate(time.monotonicNs());
             break :acquire .{ .reader = pinned, .after_release = after_release };
@@ -302,7 +316,11 @@ pub const Owner = struct {
         // Retry only the occupied prefix check through the same native
         // admission as a local read. The independent ranked lease owns
         // cancellation and the original immutable root throughout.
-        if (retained.after_release) try read.validateAdmission(published_deadline.?, false);
+        if (published_deadline) |deadline| {
+            // A provider without retained admission just certified the full
+            // frozen cut. Check its reader's current policy before handoff.
+            if (retained.after_release) try read.validateAdmission(deadline, false) else try read.validate();
+        }
         try validatePin(lease, published_deadline, time.monotonicNs());
         value.read = read;
         return .{ .reserved = read.reserved, .schema_version = read.schema_version, .read_revision = read.read_revision, .target_revision = read.target_revision, .identity_generation = read.identity_generation, .target_identity_generation = read.target_identity_generation, .projection_ready = read.projection_ready, .publication = read.publication, .sequence_domain = read.sequence_domain, .visibility_window = read.visibility_window, .range_digest = read.range_digest };
@@ -897,6 +915,10 @@ fn consumerTests() type {
                 cursor_token: CancellationToken = .none,
                 captures_closed: usize = 0,
                 published_captures: usize = 0,
+                fence_validations: usize = 0,
+                reject_frozen: bool = false,
+                legacy: bool = false,
+                expire_short: ?struct { registry: *registry_mod.Registry, at: u64 } = null,
                 admission_lineage: ?[16]u8 = null,
                 admission_closes: usize = 0,
                 admissions: usize = 0,
@@ -925,6 +947,12 @@ fn consumerTests() type {
                     return .{ .ptr = self, .vtable = &.{ .validate = validate, .open = open, .capture_snapshot = captureSnapshot, .capture_ranked = captureRanked, .release = release } };
                 }
                 const Read = Owner.Native.RankedRead;
+                const callbacks: Read.VTable = .{ .validate_admission = validatePublishedFixture, .bind_scope = bindScope, .authorize_graph_keys = authorizeGraphKeys, .align_reserved = changePolicyDuringPoll, .validate = validateRankedFixture, .field = field, .stats = stats, .search = search, .temporal = temporal, .release = releaseRanked };
+                const legacy_callbacks: Read.VTable = blk: {
+                    var legacy_table = callbacks;
+                    legacy_table.validate_admission = null;
+                    break :blk legacy_table;
+                };
 
                 fn captureRanked(ptr: *anyopaque, a: std.mem.Allocator, input: Owner.Native.RankedInput) !Read {
                     const allocation = try a.create(u8);
@@ -935,9 +963,10 @@ fn consumerTests() type {
                     self.ranked_token = input.request.cancellation.?;
                     try std.testing.expect(self.ranked_token.ptr != self.capture_token.ptr);
                     self.admission_closes = self.captures_closed;
+                    if (self.expire_short) |expiry| expiry.registry.expire(expiry.at, expiry.registry.slots.len);
                     const T = Owner.Native.timeline.Time;
                     const window: ?Owner.Native.timeline.Window = if (self.admission_lineage) |lineage| Owner.Native.timeline.Window.init(lineage, @splat(7), .{ .since = T.tick(3), .upper = T.tick(9) }, 82, 82) else null;
-                    return .{ .ptr = self, .sequence_domain = if (window != null) @splat(7) else null, .visibility_window = window, .vtable = &.{ .validate_admission = validatePublishedFixture, .bind_scope = bindScope, .authorize_graph_keys = authorizeGraphKeys, .align_reserved = changePolicyDuringPoll, .validate = validateRankedFixture, .field = field, .stats = stats, .search = search, .temporal = temporal, .release = releaseRanked }, .read_revision = 6, .target_revision = 6, .identity_generation = 9, .range_digest = Read.rangeDigest("", ""), .schema_version = input.schema_version };
+                    return .{ .ptr = self, .sequence_domain = if (window != null) @splat(7) else null, .visibility_window = window, .vtable = if (self.legacy) &legacy_callbacks else &callbacks, .read_revision = 6, .target_revision = 6, .identity_generation = 9, .range_digest = Read.rangeDigest("", ""), .schema_version = input.schema_version };
                 }
                 fn temporal(ptr: *anyopaque, a: std.mem.Allocator, _: ?[]const u8, _: Read.TraceContext) ![]u8 {
                     try validateRankedFixture(ptr);
@@ -1007,6 +1036,8 @@ fn consumerTests() type {
                 }
                 pub fn validate(ptr: *anyopaque) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.fence_validations += 1;
+                    if (self.reject_frozen) return error.ReadUnavailable;
                     try self.capture_token.check();
                 }
                 fn release(ptr: *anyopaque) void {
@@ -1057,7 +1088,9 @@ fn consumerTests() type {
                 ready.budget.limit = limit;
             }
             const resolved = Owner.RankedScope{ .filter_query_json = "positive", .exclusion_query_json = "negative", .doc_filter_bindings = &.{.{ .name = "binding", .filter_query_json = "{}" }}, .list_filters = &.{.{ .list = "list", .filter_query_json = "{}" }} };
+            const before_external = fixture.fence_validations;
             const revision = try owner.pinRanked(scope, ranked, capture);
+            try std.testing.expectEqual(before_external + 2, fixture.fence_validations);
             try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.bindRankedScope(scope, ranked, resolved));
             try std.testing.expectEqual(6, revision.read_revision);
             try std.testing.expect(try owner.alignRanked(scope, ranked) == null);
@@ -1251,6 +1284,7 @@ fn consumerTests() type {
                 try published.validate();
                 try std.testing.expect(negotiated.local_pin_supported);
                 const released = fixture.captures_closed;
+                const before_published = fixture.fence_validations;
                 try std.testing.expectError(error.RetainedReadScopeChanged, peer.local.pinPublished(scope, negotiated.client.token, negotiated.client.connection ^ 1, deadline));
                 try std.testing.expectEqual(1, fixture.published_captures);
                 // A lost leader before capture must release the provisional
@@ -1312,6 +1346,7 @@ fn consumerTests() type {
                 try std.testing.expectEqual(released + 3, fixture.captures_closed);
                 try std.testing.expectEqual(4, fixture.published_captures);
                 try std.testing.expectEqual(2, fixture.admissions);
+                try std.testing.expectEqual(before_published, fixture.fence_validations);
                 try negotiated.validateCurrent();
                 try std.testing.expectEqual(statement_id, peer.last_statement);
                 try std.testing.expectError(error.RetainedReadSequenceMismatch, negotiated.pinPublished());
@@ -1329,6 +1364,44 @@ fn consumerTests() type {
             try std.testing.expectEqual(before_disconnect + 1, fixture.captures_closed);
             try std.testing.expectEqual(6, fixture.ranked_closed);
             try std.testing.expectError(error.RetainedReadNotFound, registry.borrow(pending, scope, .ranked, time.monotonicNs()));
+            fixture.revoke = null;
+
+            // The same prepared token must remain unpinned after each
+            // rejection. Expire just the short lease during native pinning.
+            const probe_token = try peer.local.prepareRanked(scope, 3, "rows", payload, deadline);
+            defer registry.close(probe_token, scope) catch unreachable;
+            const before_fences = fixture.fence_validations;
+            const before_captures = fixture.captures_closed;
+            const before_readers = fixture.ranked_closed;
+            fixture.expire_short = .{ .registry = &registry, .at = deadline - 1 };
+            try std.testing.expectError(error.RetainedReadExpired, peer.local.pinPublished(scope, probe_token, 3, deadline - 1));
+            fixture.expire_short = null;
+            const expected_lineage = fixture.admission_lineage.?;
+            fixture.admission_lineage = null;
+            try std.testing.expectError(error.CatalogGenerationChanged, peer.local.pinPublished(scope, probe_token, 3, deadline));
+            var wrong = expected_lineage;
+            wrong[0] ^= 1;
+            fixture.admission_lineage = wrong;
+            try std.testing.expectError(error.CatalogGenerationChanged, peer.local.pinPublished(scope, probe_token, 3, deadline));
+            fixture.admission_lineage = expected_lineage;
+            fixture.policy_changed = true;
+            try std.testing.expectError(error.RowPolicyCatalogChanged, peer.local.pinPublished(scope, probe_token, 3, deadline));
+            try std.testing.expectEqual(before_fences, fixture.fence_validations);
+            try std.testing.expectEqual(before_captures + 4, fixture.captures_closed);
+            try std.testing.expectEqual(before_readers + 4, fixture.ranked_closed);
+
+            // A matching window alone cannot certify an older provider.
+            // Its frozen proof and retained policy must both succeed.
+            fixture.legacy = true;
+            fixture.reject_frozen = true;
+            try std.testing.expectError(error.ReadUnavailable, peer.local.pinPublished(scope, probe_token, 3, deadline));
+            fixture.reject_frozen = false;
+            try std.testing.expectError(error.RowPolicyCatalogChanged, peer.local.pinPublished(scope, probe_token, 3, deadline));
+            fixture.policy_changed = false;
+            _ = try peer.local.pinPublished(scope, probe_token, 3, deadline);
+            try std.testing.expectEqual(before_fences + 3, fixture.fence_validations);
+            try std.testing.expectEqual(before_captures + 7, fixture.captures_closed);
+            try std.testing.expectEqual(before_readers + 6, fixture.ranked_closed);
         }
 
         test "retained read owner expiry runtime joins maintenance before freeing registry" {
