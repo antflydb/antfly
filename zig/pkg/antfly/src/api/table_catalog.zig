@@ -822,23 +822,48 @@ test "retained read client search cohort confirms a newer pinned activation agai
     defer session.deinit();
     var span = try routedSpanSnapshotUntil(alloc, session.catalog(), "docs", "", "", null);
     defer span.deinit(alloc);
-    try validatePinnedSpanUntil(alloc, session.catalog(), "docs", span, null);
+    // Warm and stale-positive probes borrow only an immutable generation.
+    // A pinned request session cannot hide changes at its validation source.
+    {
+        const a = std.testing.failing_allocator;
+        const valid = span.fenceAt(0);
+        fixture.cached = live;
+        try validateCatalogRouteFenceUntil(a, base, "docs", valid, null);
+        try validateCatalogRouteFenceUntil(a, session.catalog(), "docs", valid, null);
+        var stale = valid;
+        stale.route.identity_namespace.shard_id += 1;
+        try std.testing.expectError(error.TopologyChanged, validateCatalogRouteFenceUntil(a, session.catalog(), "docs", stale, null));
+        stale = valid;
+        stale.statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(incarnation, 7, 2);
+        try std.testing.expectError(error.TopologyChanged, validateCatalogRouteFenceUntil(a, session.catalog(), "docs", stale, null));
+        try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, validateCatalogRouteFenceUntil(a, base, "docs", valid, 0));
+        const stop = std.atomic.Value(bool).init(true);
+        var canceled = valid;
+        canceled.admission_cancellation = .fromAtomic(&stop);
+        try std.testing.expectError(error.Canceled, validateCatalogRouteFenceUntil(a, base, "docs", canceled, null));
+        try std.testing.expectEqual(0, fixture.confirmations);
+        try std.testing.expectError(error.TopologyChanged, validateCatalogRouteFenceUntil(a, base, "another", valid, null));
+        try std.testing.expectEqual(1, fixture.confirmations);
+        fixture.confirmations = 0;
+        fixture.cached = cached;
+    }
+    try validatePinnedSpanUntil(std.testing.failing_allocator, session.catalog(), "docs", span, null);
     try std.testing.expectEqual(1, fixture.confirmations);
     fixture.live = cached;
-    try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(alloc, session.catalog(), "docs", span, null));
+    try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(std.testing.failing_allocator, session.catalog(), "docs", span, null));
     fixture.live = live;
     span.metadata_group_id += 1;
-    try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(alloc, session.catalog(), "docs", span, null));
+    try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(std.testing.failing_allocator, session.catalog(), "docs", span, null));
     try std.testing.expectEqual(2, fixture.confirmations);
     span.metadata_group_id -= 1;
     span.catalog_revision = 0;
-    try validatePinnedSpanUntil(alloc, session.catalog(), "docs", span, null);
+    try validatePinnedSpanUntil(std.testing.failing_allocator, session.catalog(), "docs", span, null);
     try std.testing.expectEqual(3, fixture.confirmations);
     fixture.live = cached;
-    try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(alloc, session.catalog(), "docs", span, null));
+    try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(std.testing.failing_allocator, session.catalog(), "docs", span, null));
     try std.testing.expectEqual(4, fixture.confirmations);
     span.metadata_group_id += 1;
-    try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(alloc, session.catalog(), "docs", span, null));
+    try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(std.testing.failing_allocator, session.catalog(), "docs", span, null));
     try std.testing.expectEqual(4, fixture.confirmations);
 }
 
@@ -2345,12 +2370,17 @@ pub fn decisionCatalog(catalog: CatalogSource) CatalogSource {
     return catalog;
 }
 
-pub fn generationDecisionRoute(generation: *RoutingGeneration, table_name: []const u8, group_id: u64, budget: RoutingBudget) !metadata_api.CatalogRouteFence {
+fn generationGroupRoute(generation: *RoutingGeneration, table_name: []const u8, group_id: u64, budget: RoutingBudget) !metadata_api.CatalogRouteFence {
     const session = &generation.indexed;
     const view = try session.tableRoutingView(table_name, budget);
-    var fence = (try RoutingSession.routeFence(session, group_id)) orelse return error.TopologyChanged;
-    if (fence.table_id != view.table_id) return error.TopologyChanged;
+    const fence = try session.fenceForGroup(view.table_id, group_id, budget);
     try fence.requireStatementReady();
+    try budget.checkpoint();
+    return fence;
+}
+
+pub fn generationDecisionRoute(generation: *RoutingGeneration, table_name: []const u8, group_id: u64, budget: RoutingBudget) !metadata_api.CatalogRouteFence {
+    var fence = try generationGroupRoute(generation, table_name, group_id, budget);
     fence.protocol = metadata_api.CatalogRouteFence.decision_protocol;
     return fence;
 }
@@ -3776,6 +3806,59 @@ pub const RoutedSpanSnapshot = struct {
     }
 };
 
+/// An observed group is a value. Keep no pointer to the catalog and
+/// avoid allocating a one-element plan on each native fence check.
+fn observeGroupRoute(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    group_id: u64,
+    budget: RoutingBudget,
+) !metadata_api.CatalogRouteFence {
+    // Match resolveObservedRoute: validate through the session's source,
+    // not the pinned request projection. Preserve custom route validators.
+    const source = if (catalog.vtable == &RoutingSession.vtable) RoutingSession.cast(catalog.ptr).base else catalog;
+    if (source.vtable.validate_route == null and source.vtable.resolve_route == null and
+        source.vtable.acquire_routing_generation != null)
+    {
+        const routing = try source.routingSource();
+        const acquire = routing.acquire_generation.?;
+        // A positive projection is sufficient. As in resolveRouteObserved,
+        // confirm missing and pending routes once against the authority.
+        for ([_]bool{ false, true }) |authoritative| {
+            try budget.checkpoint();
+            const generation = try acquire(routing.projection.ptr, budget, authoritative);
+            defer generation.release();
+            return generationGroupRoute(generation, table_name, group_id, budget) catch |err| switch (err) {
+                error.TableNotFound, error.TopologyChanged => if (!authoritative) continue else return error.TopologyChanged,
+                error.StorageReadTemporarilyUnavailable => if (!authoritative) continue else return err,
+                else => return err,
+            };
+        }
+        unreachable;
+    }
+
+    var result = try resolveCatalogRouteForValidation(alloc, catalog, table_name, .{ .group = group_id }, budget.deadline_ns);
+    defer result.deinit(alloc);
+    try budget.checkpoint();
+    const plan = switch (result) {
+        .found => |value| value,
+        .not_found => return error.TopologyChanged,
+        .timed_out => return error.CatalogRoutingSnapshotTimeout,
+    };
+    if (plan.groups.len != 1) return error.TopologyChanged;
+    return .{
+        .metadata_group_id = plan.metadata_group_id,
+        .metadata_incarnation = plan.metadata_incarnation,
+        .catalog_revision = plan.catalog_revision,
+        .table_id = plan.table_id,
+        .topology_epoch = plan.topology_epoch,
+        .requires_statement_timeline = plan.requires_statement_timeline,
+        .statement_timeline = plan.statement_timeline,
+        .route = plan.groups[0],
+    };
+}
+
 pub fn validateCatalogRouteFenceUntil(
     alloc: std.mem.Allocator,
     catalog: CatalogSource,
@@ -3784,44 +3867,43 @@ pub fn validateCatalogRouteFenceUntil(
     deadline_ns: ?u64,
 ) !void {
     try fence.validate();
-    var result = try resolveCatalogRouteForValidation(alloc, catalog, table_name, .{ .group = fence.route.group_id }, deadline_ns);
-    defer result.deinit(alloc);
-    const plan = switch (result) {
-        .found => |value| value,
-        .not_found => return error.TopologyChanged,
-        .timed_out => return error.CatalogRoutingSnapshotTimeout,
-    };
-    if (plan.requires_statement_timeline and plan.statement_timeline == null) return error.StorageReadTemporarilyUnavailable;
-    if (routeMatchesFence(plan, fence)) return;
+    var budget = catalog.budget(deadline_ns);
+    budget.cancellation = fence.admission_cancellation;
+    try budget.checkpoint();
+    const observed = try observeGroupRoute(alloc, catalog, table_name, fence.route.group_id, budget);
+    try observed.requireStatementReady();
+    if (routeMatchesFence(observed, fence)) return;
 
     // A compact fence may carry no revision (zero). Its relative age is
     // unknown. Confirm the exact route against the same authority before
     // rejecting a stale positive cache entry. Never adopt the new route.
-    if ((fence.catalog_revision != 0 and plan.catalog_revision >= fence.catalog_revision) or
-        plan.metadata_group_id != fence.metadata_group_id or
-        !std.meta.eql(plan.metadata_incarnation, fence.metadata_incarnation) or
-        plan.table_id != fence.table_id) return error.TopologyChanged;
+    if ((fence.catalog_revision != 0 and observed.catalog_revision >= fence.catalog_revision) or
+        observed.metadata_group_id != fence.metadata_group_id or
+        !std.meta.eql(observed.metadata_incarnation, fence.metadata_incarnation) or
+        observed.table_id != fence.table_id) return error.TopologyChanged;
     const base = decisionCatalog(catalog);
-    if (base.vtable.validate_route != null or base.vtable.resolve_route != null or
-        base.vtable.acquire_routing_generation == null) return error.TopologyChanged;
-    const budget = base.budget(deadline_ns);
-    var current = try RoutingSession.initWithBudget(alloc, base, budget);
-    defer current.deinit();
-    var confirmed = (try current.routePlan(alloc, table_name, .{ .group = fence.route.group_id }, budget)) orelse return error.TopologyChanged;
-    defer confirmed.deinit(alloc);
+    if (base.vtable.validate_route != null or base.vtable.resolve_route != null)
+        return error.TopologyChanged;
+    const acquire = base.vtable.acquire_routing_generation orelse return error.TopologyChanged;
+    try budget.checkpoint();
+    const current = try acquire(base.ptr, budget, true);
+    defer current.release();
+    const confirmed = generationGroupRoute(current, table_name, fence.route.group_id, budget) catch |err| switch (err) {
+        error.TableNotFound => return error.TopologyChanged,
+        else => return err,
+    };
     if (confirmed.catalog_revision < fence.catalog_revision or !routeMatchesFence(confirmed, fence))
         return error.TopologyChanged;
 }
 
-fn routeMatchesFence(plan: CatalogRoutePlan, fence: metadata_api.CatalogRouteFence) bool {
-    return plan.metadata_group_id == fence.metadata_group_id and
-        std.meta.eql(plan.metadata_incarnation, fence.metadata_incarnation) and
-        plan.table_id == fence.table_id and
-        plan.requires_statement_timeline == fence.requires_statement_timeline and
-        std.meta.eql(plan.statement_timeline, fence.statement_timeline) and
-        plan.topology_epoch == fence.topology_epoch and
-        plan.groups.len == 1 and
-        std.meta.eql(plan.groups[0], fence.route);
+fn routeMatchesFence(observed: metadata_api.CatalogRouteFence, fence: metadata_api.CatalogRouteFence) bool {
+    return observed.metadata_group_id == fence.metadata_group_id and
+        std.meta.eql(observed.metadata_incarnation, fence.metadata_incarnation) and
+        observed.table_id == fence.table_id and
+        observed.requires_statement_timeline == fence.requires_statement_timeline and
+        std.meta.eql(observed.statement_timeline, fence.statement_timeline) and
+        observed.topology_epoch == fence.topology_epoch and
+        std.meta.eql(observed.route, fence.route);
 }
 
 /// Resolve a span and compute the routing epoch from one catalog snapshot.
