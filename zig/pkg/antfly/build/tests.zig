@@ -4324,6 +4324,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     test_imports.configure(b, managed_raft_recovery_mod, true);
     managed_raft_recovery_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const managed_raft_recovery_tests = b.addTest(.{
+        .name = "managed-raft-recovery-tests",
         .root_module = managed_raft_recovery_mod,
         // The macOS Debug pgwire and storage fixtures peaked at 16.89 GB.
         .max_rss = if (b.graph.host.result.os.tag == .macos and target.result.os.tag == .macos and optimize == .debug) 18 * 1024 * 1024 * 1024 else 0,
@@ -10537,8 +10538,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.graph_edge_ttl_expiration.",
             "storage.db.graph_edge_ttl_tombstone.",
             "storage.db.graph_state_name.",
+            "storage.db.guarded_vector_merge.",
             "storage.db.lease.",
+            "storage.db.memory_cycles.",
             "storage.db.merge_contract.",
+            "storage.db.merge_guarded_rollback.",
             "storage.db.merge_page_system_test.",
             "storage.db.merge_page_wire.",
             "storage.db.online_merge_io.",
@@ -10551,6 +10555,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.source_pin.",
             "storage.db.source_pin_gc.",
             "storage.db.source_publication_job.",
+            "storage.db.split_embeddings.",
             "storage.db.mod.",
             "storage.db.native_backup.",
             "storage.db.core.",
@@ -10843,7 +10848,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         unit_storage_shard_audit.addArg("--dedicated");
         unit_storage_shard_audit.addFileArg2(b.path(b.fmt("pkg/antfly/src/storage/{s}", .{source})), .{ .make_absolute = true });
     }
-    for ([_][]const u8{ "server_db_integration_test.zig", "server_transaction_recovery.zig", "artifact_upload_recovery.zig", "server_coordinated_ttl.zig", "server_query_visibility.zig", "server_document_child_range.zig", "server_group_metadata.zig", "kernel_owner_trigger_test.zig", "metadata_raft_apply_client.zig" }) |source| {
+    for ([_][]const u8{ "server_db_integration_test.zig", "server_transaction_recovery.zig", "artifact_upload_recovery.zig", "server_coordinated_ttl.zig", "server_query_visibility.zig", "server_document_child_range.zig", "server_group_metadata.zig", "kernel_owner_trigger_test.zig", "metadata_raft_apply_client.zig", "auth_directory.zig" }) |source| {
         unit_storage_shard_audit.addArg("--dedicated");
         unit_storage_shard_audit.addFileArg2(b.path(b.fmt("pkg/antfly/src/storage/{s}", .{source})), .{ .make_absolute = true });
     }
