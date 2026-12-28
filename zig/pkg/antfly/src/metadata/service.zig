@@ -2841,6 +2841,10 @@ fn onlineMergeCatalog(service: anytype) @import("online_merge_driver.zig").Catal
     };
     return .{
         .ptr = service,
+        .routing = if (Service == MetadataService)
+            api_table_catalog.CatalogSource.fromMetadataService(service)
+        else
+            api_table_catalog.CatalogSource.fromMetadataHttpService(service),
         .vtable = &.{
             .current = Adapter.current,
             .context = Adapter.context,

@@ -30931,10 +30931,17 @@ pub const DataServer = struct {
         } else if (route.publication_capture_context != null) return error.InvalidLogicalCaptureControl;
         if (route.index_owner_work != null) return error.InvalidGenerationPublication;
         try validateIndexOwnerProposal(alloc, group_id, table_name, req, route);
-        // This irreversible control requires an authenticated catalog
-        // cutover admission. The generic batch route carries no such proof.
-        if (req.online_source) |command| if (command == .seal_dag_handoff or command == .scan_dag_handoff_manifest or command == .seal_merge_history)
-            return error.InvalidOnlineMergeCommand;
+        // A generic batch never authorizes DAG handoff. A history seal is
+        // admitted only by the current leader after proving catalog cutover.
+        const history_seal = if (req.online_source) |command| switch (command) {
+            .seal_dag_handoff, .scan_dag_handoff_manifest => return error.InvalidOnlineMergeCommand,
+            .seal_merge_history => blk: {
+                try @import("antfly_local_sources").storage_db_online_source_contract.validateRequest(req);
+                try @import("../replication/online_merge_write.zig").validateFields(req, &.{"online_source"});
+                break :blk true;
+            },
+            else => false,
+        } else false;
         if (req.dag_source_fence) |command| if (command.handoff_import != null or command.authority_handoff != null)
             return error.InvalidOnlineMergeCommand;
         // Do not allow a private/direct batch route to bypass the metadata
@@ -31012,7 +31019,18 @@ pub const DataServer = struct {
             var sql_authorization_term: ?u64 = null;
             var sql_authorization_epoch: ?u64 = null;
             var dag_source_admission: ?struct { command: DagAuthority.SourceFenceCommand, authority: RaftLocalWork } = null;
+            var seal_authority: ?RaftLocalWork = null;
             if (preflighted_local_leader) {
+                if (history_seal) {
+                    seal_authority = blk: {
+                        lockAtomic(&self.data_raft_mutex);
+                        defer self.data_raft_mutex.unlock();
+                        break :blk self.localRaftWorkLocked(group_id) orelse return error.GroupLeaderUnavailable;
+                    };
+                    var snapshot = (try self.status_source.linearizableSnapshot(completion_context)) orelse return error.ReadUnavailable;
+                    defer self.status_source.freeAdminSnapshot(&snapshot);
+                    try @import("../replication/online_merge_write.zig").validateHistorySeal(&snapshot, table_name, group_id, req);
+                }
                 if (req.dag_source_fence) |command| {
                     if (route.required_local_work == null and (command.action == .acquire or command.action == .release)) {
                         try DagAuthority.SourceFenceCommand.validateRequest(req);
@@ -31423,6 +31441,7 @@ pub const DataServer = struct {
                 if (dag_source_admission) |admission| {
                     try admission.authority.requireCurrent(self.localRaftWorkLocked(group_id));
                 }
+                if (seal_authority) |authority| try authority.requireCurrent(self.localRaftWorkLocked(group_id));
                 if (raft.host.http_host.host.isLocalLeader(group_id)) {
                     if (!preflighted_local_leader) {
                         // Leadership changed after the lock-free admission

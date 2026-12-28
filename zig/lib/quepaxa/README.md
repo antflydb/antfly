@@ -2387,6 +2387,14 @@ checks that a replacement shard's source can finalize only after the catalog,
 source, and destination report decoder readiness. Run it from `zig/` with
 `make tla-check-quepaxa-split-placement`.
 
+The [shared online merge driver](../../pkg/antfly/src/metadata/online_merge_driver.zig)
+checks the donor's final history cut before publishing the merged range.
+An outstanding changefeed acknowledgement keeps that donor available.
+QuePaxa checks the committed work assignment. A Raft leader verifies the
+exact transition, donor namespace and cut digest against a linearizable
+catalog snapshot and rechecks its term and replica incarnation before
+submission. Both engines validate the durable source fence during apply.
+
 The initial foreign-key suite passed on both engines with stripped
 ReleaseFast data and metadata servers from `f22a34c6e4`. The four cases
 cover pending parent support indexes, SQL identity counters, definition
