@@ -220,7 +220,7 @@ pub fn buildGuarded(alloc: std.mem.Allocator, id: stages.Id, selected: []const r
     defer alloc.free(replacements);
     replacements[0] = .{ .table_id = current.table_id, .schema_json = owned_support.schema_json, .policies = policies };
     for (owned_support.parents, replacements[1..]) |parent, *replacement| replacement.* = .{ .table_id = parent.before.table_id, .schema_json = parent.after.schema_json, .indexes_json = parent.after.indexes_json };
-    return buildReplacementsBound(alloc, id, selected, all_ranges, replacements, observer, guard, expected_incarnation, deployment);
+    return buildReplacements(alloc, id, selected, all_ranges, replacements, observer, guard, expected_incarnation, deployment);
 }
 
 /// Several schema postimages share one source cut, rewrite job and atomic
@@ -263,11 +263,7 @@ pub const Replacement = struct {
     indexes_json: ?[]const u8 = null,
     policies: @import("antfly_local_sources").storage_db_relational_row_transform.Policies = .{},
 };
-pub fn buildReplacements(alloc: std.mem.Allocator, id: stages.Id, selected: []const records.TableRecord, all_ranges: []const records.RangeRecord, replacements: []const Replacement, observer: anytype, guard: ?@import("antfly_local_sources").system_catalog_domain.RelationMutationGuard, deployment: DeploymentMode) !stages.Plan {
-    return buildReplacementsBound(alloc, id, selected, all_ranges, replacements, observer, guard, null, deployment);
-}
-
-fn buildReplacementsBound(alloc: std.mem.Allocator, id: stages.Id, selected: []const records.TableRecord, all_ranges: []const records.RangeRecord, replacements: []const Replacement, observer: anytype, guard: ?@import("antfly_local_sources").system_catalog_domain.RelationMutationGuard, expected_incarnation: ?[32]u8, deployment: DeploymentMode) !stages.Plan {
+pub fn buildReplacements(alloc: std.mem.Allocator, id: stages.Id, selected: []const records.TableRecord, all_ranges: []const records.RangeRecord, replacements: []const Replacement, observer: anytype, guard: ?@import("antfly_local_sources").system_catalog_domain.RelationMutationGuard, expected_incarnation: ?[32]u8, deployment: DeploymentMode) !stages.Plan {
     if (selected.len == 0 or selected.len > 128 or replacements.len == 0 or replacements.len > selected.len) return error.InvalidSchemaUpdateRequest;
     // Validate the complete replacement directory before any source read.
     var directory: std.AutoHashMapUnmanaged(u64, Replacement) = .empty;
@@ -446,14 +442,14 @@ test "distributed txn rewrite admission closes current and historical dependenci
     } else return error.TestUnexpectedResult;
     const child_after = try std.mem.replaceOwned(u8, alloc, tables[1].schema_json, "\"foreign_keys\":[{\"name\":\"fk\",\"child_columns\":[\"id\"],\"parent_table\":\"parents\",\"parent_columns\":[\"id\"]}]", "\"foreign_keys\":[]");
     const many = [_]Replacement{ .{ .table_id = 10, .schema_json = root_after }, .{ .table_id = 11, .schema_json = child_after } };
-    const coordinated = try buildReplacements(alloc, plan.id, cohort, &ranges, &many, &observer, null, .distributed);
+    const coordinated = try buildReplacements(alloc, plan.id, cohort, &ranges, &many, &observer, null, null, .distributed);
     for (coordinated.targets) |target| if (target.source_table_id == 11) {
         var child_schema = try schema.parseValidatedTableSchema(alloc, target.table.schema_json);
         defer child_schema.deinit(alloc);
         try std.testing.expect(child_schema.foreign_keys == null or child_schema.foreign_keys.?.value.len == 0);
     };
     const before_invalid = observer.calls;
-    try std.testing.expectError(error.InvalidSchemaUpdateRequest, buildReplacements(alloc, plan.id, cohort, &ranges, &.{ many[0], many[0] }, &observer, null, .distributed));
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, buildReplacements(alloc, plan.id, cohort, &ranges, &.{ many[0], many[0] }, &observer, null, null, .distributed));
     try std.testing.expectEqual(before_invalid, observer.calls);
     const proposed_with_defaults = try std.mem.replaceOwned(u8, alloc, proposed, "\"generated_columns\":", "\"column_defaults\":[{\"column\":\"x\",\"expression\":{\"op\":\"literal\",\"type\":\"integer\",\"value\":9}}],\"generated_columns\":");
     const with_defaults = try buildWithPolicies(alloc, plan.id, cohort, &ranges, "parents", proposed_with_defaults, &observer, .{ .default_columns = &.{"x"} }, .distributed);
