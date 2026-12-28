@@ -2682,7 +2682,7 @@ class NativePhases:
         self.slow_admission = Counter()
         self.client_misses = defaultdict(Counter)
 
-    def observe(self, result, elapsed_ns, shards, *, forced=None):
+    def observe(self, result, elapsed_ns, shards, *, forced=None, delivery_ns=None):
         self.samples += 1
         row = execution_timings(result)
         # Lookup and descriptor fetch are disjoint sub-intervals on the
@@ -2726,6 +2726,13 @@ class NativePhases:
         else:
             path = outer + ("_repinned" if repins else "_no_repins")
         elapsed = row["admission_elapsed_ns"]
+        # Admission ends before ranked execution. This residual also includes
+        # Python, transport, routing outside admission and server delivery.
+        # The pre-execution clock overlaps admission. Worker clocks overlap
+        # each other. Never subtract those or subtract latency quantiles.
+        measured = elapsed + row["execution_ns"]
+        if delivery_ns is not None and measured <= delivery_ns <= elapsed_ns:
+            row["delivery_outside_phases_ns"] = delivery_ns - measured
         duration = duration_bin_us(elapsed)
         self.admission_paths[path][duration] += 1
         # The legacy paths partition by outer attempts and alignment.
@@ -2794,6 +2801,8 @@ class NativePhases:
             "admission_slowest_wave_lock_ns",
             "admission_slowest_wave_backoff_ns",
             "admission_capture_backoff_ns",
+            "before_execution_ns",
+            "delivery_outside_phases_ns",
             "execution_ns",
             "merge_ns",
             "wave_wall_ns",
@@ -2923,6 +2932,32 @@ def test_route_observation_rejects_inconsistent_clocks(route, lookup, descriptor
     summary = phases.report()
     assert summary["samples"] == 1 and summary["complete"] == 0
     assert not summary["milliseconds"] and not summary["slow_admission"]
+
+
+def test_delivery_residual_pairs_disjoint_clocks_and_excludes_validation():
+    phases = NativePhases()
+    ms = 1_000_000
+    stats = dict(
+        shards=2,
+        worker_calls=2,
+        before_execution_ns=25 * ms,
+        admission=dict(elapsed_ns=20 * ms),
+        execution_ns=10 * ms,
+        wave_wall_ns=9 * ms,
+    )
+    for delivery in (40 * ms, 30 * ms, None, 29 * ms, 61 * ms):
+        phases.observe(
+            {"profile": {"execution_stats": stats}},
+            60 * ms,
+            2,
+            delivery_ns=delivery,
+        )
+    times = phases.report()["milliseconds"]
+    assert times["before_execution"]["samples"] == 5
+    # Include a measured zero. Exclude absent and contradictory clocks.
+    assert times["delivery_outside_phases"] == dict(
+        samples=2, p50_ms=0, p95_ms=10, p99_ms=10
+    )
 
 
 def test_native_phases_count_zero_route_clocks_without_creating_missing_ones():
@@ -3647,6 +3682,26 @@ def test_maintenance_intervals_are_distinct_comparison_arms():
         scope("release", "balanced", 0, 100)
         == "serving_default_balanced_saturation_control"
     )
+
+
+def test_comparison_rejects_an_underdriven_repeat_without_dropping_issued_data():
+    runner, runs, order = comparison_coverage_fixture()
+    compare = runner["comparison_coverage"]
+    for run in runs:
+        samples = run["metrics"]
+        samples["reader_period_ns"] = 100_000_000
+        for stream in samples["reader_streams"]:
+            stream["scheduled"] = stream["issued"]
+    assert not runner["missing_comparisons"](compare(runs, order))
+    # A forced stream drops one slot. Its issued response is still
+    # measurable, but the workload no longer matches its paired repeat.
+    runs[0]["metrics"]["reader_streams"][1]["scheduled"] += 1
+    assert "exact" in runner["covered_metrics"](runs[0])
+    coverage = compare(runs, order)
+    assert coverage["upstream"]["runs"] == 2
+    assert coverage["upstream"]["comparable_to_fresh"] == []
+    assert coverage["fresh"]["covered"]
+    assert "confirmed_commit" in runner["missing_comparisons"](coverage)["upstream"]
 
 
 def test_comparison_keeps_paced_demand_separate_from_issued_samples():
@@ -4552,7 +4607,11 @@ def test_hourly_comparison(stateful_api):
                 admission_ns = None
                 if status == "ok":
                     admission_ns = phases[key].observe(
-                        sample[0], elapsed_ns, shards, forced=exact
+                        sample[0],
+                        elapsed_ns,
+                        shards,
+                        forced=exact,
+                        delivery_ns=delivered - started,
                     )
                 admissions.append(admission_ns)
                 times[key][duration_bin_us(elapsed_ns)] += 1

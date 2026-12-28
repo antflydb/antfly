@@ -350,6 +350,8 @@ def temporal_backfill_status(session, url):
             status = response.json().get("status", {})
             for key in (
                 "planner_lifecycle_ready",
+                "backfill_active",
+                "catch_up_active",
                 "replay_catch_up_required",
                 "replay_applied_sequence",
                 "replay_target_sequence",
@@ -363,6 +365,19 @@ def temporal_backfill_status(session, url):
                 value = status.get(key)
                 if type(value) in (int, bool):
                     evidence[key] = value
+            # Sequence totals can match while replacement publication is blocked.
+            # Only extract fixed boolean fields, never the free-form repair reason.
+            repair = status.get("repair")
+            if isinstance(repair, dict):
+                for key in ("action_required", "blocks_queryable", "blocks_complete"):
+                    if type(repair.get(key)) is bool:
+                        evidence["repair_" + key] = repair[key]
+            milestones = status.get("milestones")
+            if isinstance(milestones, dict):
+                for key in ("queryable", "complete"):
+                    entry = milestones.get(key)
+                    if isinstance(entry, dict) and type(entry.get("reached")) is bool:
+                        evidence[key + "_reached"] = entry["reached"]
         return evidence
     except (requests.RequestException, AttributeError, ValueError):
         return {"status_unavailable": True}
@@ -385,6 +400,12 @@ def test_temporal_backfill_status_limits_failure_fields():
                     "replay_target_sequence": 23,
                     "replay_applied_sequence": "private",
                     "index_repair_last_error": "private",
+                    "backfill_active": True,
+                    "repair": {"blocks_queryable": True, "reason": "private"},
+                    "milestones": {
+                        "queryable": {"reached": False, "blockers": ["private"]},
+                        "complete": {"reached": "private"},
+                    },
                 }
             }
 
@@ -392,6 +413,9 @@ def test_temporal_backfill_status_limits_failure_fields():
         "http": 200,
         "planner_lifecycle_ready": False,
         "replay_target_sequence": 23,
+        "backfill_active": True,
+        "repair_blocks_queryable": True,
+        "queryable_reached": False,
     }
     assert temporal_backfill_status(Session(), "") == {"status_unavailable": True}
 

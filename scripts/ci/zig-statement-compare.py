@@ -319,7 +319,15 @@ def comparison_coverage(runs, order):
     """Require support on every repeat of both arms, without pooling runs."""
     coverage = {}
     for arm in dict.fromkeys(order):
-        repeats = [covered_metrics(run) for run in runs if run["arm"] == arm]
+        # Preserve issued-request evidence on each run. If one stream missed
+        # its offered rank, all operations experienced a different load.
+        repeats = [
+            covered_metrics(run)
+            if offered_p99_observable(run.get("metrics", {})) is not False
+            else set()
+            for run in runs
+            if run["arm"] == arm
+        ]
         covered = (
             set.intersection(*repeats) if len(repeats) == order.count(arm) else set()
         )
