@@ -703,7 +703,7 @@ pub const CloseSchedule = struct {
 
     pub fn preProposalBusy(err: anyerror) bool {
         return switch (err) {
-            error.MountedOwnerPending, error.ReadUnavailable, error.StorageBusy, error.RaftApplyWriterUnavailable => true,
+            error.MountedOwnerPending, error.ReadUnavailable, error.StatementCloseDriverBusy, error.StorageBusy, error.RaftApplyWriterUnavailable => true,
             else => false,
         };
     }

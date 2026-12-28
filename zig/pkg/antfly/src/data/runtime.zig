@@ -10505,6 +10505,8 @@ const StatementStats = struct {
         close_progress_waits,
         close_progress_wait_ns,
         close_progress_retries,
+        close_driver_contention,
+        close_driver_retries,
         close_deferred_busy,
         close_deferred_clock,
         close_deferred_prefix,
@@ -12390,7 +12392,11 @@ pub const DataServer = struct {
                 if (self.background_jobs_shutdown.load(.acquire)) return;
                 // All siblings have had their ordinary turns. A ready owner
                 // takes priority over parking on a different busy owner.
-                const wait_ns = progress.budget(self.dataRaftMonotonicNs(), budget.nowNs(), deadline);
+                // A shared driver miss need not advance this specific
+                // shard. Check once after siblings release their guards,
+                // and once more on return from the bounded progress wait.
+                const driver_ready = progress.driverAvailable(&self.data_raft_mutex);
+                const wait_ns = if (driver_ready) null else progress.budget(self.dataRaftMonotonicNs(), budget.nowNs(), deadline);
                 if (wait_ns) |remaining| if (remaining > 0) {
                     const watch = progress.pending[0].watch;
                     const Watch = RaftTableApplyStateMachine.ProgressWatch;
@@ -12401,7 +12407,9 @@ pub const DataServer = struct {
                 };
                 if (self.background_jobs_shutdown.load(.acquire)) return;
                 const waiting = progress.count;
-                const resumed = progress.resumeReady(&retries, &self.statement_closes, self.dataRaftMonotonicNs(), budget.nowNs(), deadline, wait_ns != null);
+                const available = driver_ready or (wait_ns != null and progress.driverAvailable(&self.data_raft_mutex));
+                const resumed = progress.resumeReady(&retries, &self.statement_closes, self.dataRaftMonotonicNs(), budget.nowNs(), deadline, wait_ns != null, available);
+                self.statement_stats.add(.close_driver_retries, progress.driver_retries);
                 self.statement_stats.add(.close_deferred_busy, waiting - progress.count - resumed);
                 self.statement_stats.add(.close_progress_retries, resumed);
                 if (resumed != 0) batch.verified = false;
@@ -12437,14 +12445,26 @@ pub const DataServer = struct {
     /// Every watch borrows its original visit, never a new retry budget.
     const CloseProgress = struct {
         const Watch = RaftTableApplyStateMachine.ProgressWatch;
-        const Pending = struct { job: CloseSchedule.Visit, watch: Watch };
+        const Pending = struct { job: CloseSchedule.Visit, watch: Watch, driver: bool = false };
+        driver_retries: usize = 0,
+
         pending: [CloseSchedule.Retries.capacity]Pending = undefined,
         count: usize = 0,
         cutoff: ?u64 = null,
 
-        fn postpone(self: *CloseProgress, job: CloseSchedule.Visit, goal: CloseSchedule.Target, watch: Watch) void {
+        fn driverAvailable(self: *const CloseProgress, mutex: *std.atomic.Mutex) bool {
+            for (self.pending[0..self.count]) |item| {
+                if (!item.driver) continue;
+                if (!mutex.tryLock()) return false;
+                mutex.unlock();
+                return true;
+            }
+            return false;
+        }
+
+        fn postpone(self: *CloseProgress, job: CloseSchedule.Visit, goal: CloseSchedule.Target, watch: Watch, cause: anyerror) void {
             std.debug.assert(self.count < self.pending.len);
-            self.pending[self.count] = .{ .job = job, .watch = watch };
+            self.pending[self.count] = .{ .job = job, .watch = watch, .driver = cause == error.StatementCloseDriverBusy };
             self.pending[self.count].job.fallback = goal;
             self.count += 1;
         }
@@ -12462,17 +12482,26 @@ pub const DataServer = struct {
             return remaining;
         }
 
-        fn resumeReady(self: *CloseProgress, queue: *CloseSchedule.Retries, schedule: *CloseSchedule, now_ns: u64, catalog_ns: u64, end: u64, final: bool) usize {
+        fn resumeReady(self: *CloseProgress, queue: *CloseSchedule.Retries, schedule: *CloseSchedule, now_ns: u64, catalog_ns: u64, end: u64, final: bool, driver_ready: bool) usize {
             const previous = queue.count;
+            self.driver_retries = 0;
             var retained: usize = 0;
             for (self.pending[0..self.count]) |item| {
-                if (!final and !item.watch.notified()) {
+                const retry_driver = item.driver and driver_ready;
+                if (!final and !retry_driver and !item.watch.notified()) {
                     self.pending[retained] = item;
                     retained += 1;
                     continue;
                 }
-                if (item.watch.release() == .applied and catalog_ns < item.job.catalog_until and
-                    queue.afterProgress(item.job, item.job.fallback, now_ns, end)) continue;
+                // Availability grants only one fresh attempt. A replacement
+                // owner never inherits the watch, even if the driver is idle.
+                const wake = item.watch.release();
+                if ((wake == .applied or (retry_driver and wake == .unchanged)) and catalog_ns < item.job.catalog_until and
+                    queue.afterProgress(item.job, item.job.fallback, now_ns, end))
+                {
+                    if (retry_driver and wake == .unchanged) self.driver_retries += 1;
+                    continue;
+                }
                 schedule.retry(item.job.table, item.job.fallback);
             }
             self.count = retained;
@@ -12533,7 +12562,7 @@ pub const DataServer = struct {
             else => {
                 if (watch) |armed| {
                     if (CloseSchedule.preProposalBusy(err) and retry_goal != null and retry_goal.?.decision != null) {
-                        progress.postpone(job, retry_goal.?, armed);
+                        progress.postpone(job, retry_goal.?, armed, err);
                         watch = null;
                         return;
                     }
@@ -14027,7 +14056,10 @@ pub const DataServer = struct {
             try budget.checkpoint();
         } else try routes.validateCatalogRouteFenceUntil(self.alloc, catalog, table, fence, until);
         visit.enter(.append, self.dataRaftMonotonicNs());
-        if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+        if (!self.data_raft_mutex.tryLock()) {
+            self.statement_stats.add(.close_driver_contention, 1);
+            return error.StatementCloseDriverBusy;
+        }
         defer self.data_raft_mutex.unlock();
         const proof = try self.statementBarrierLocked(group, before);
         const host = self.data_raft.?.host.http_host.host;
@@ -68022,7 +68054,7 @@ fn consumerTests() type {
                 job.group = id;
                 try sm.publishAppliedReady(id, 0, &.{}, 5);
                 try std.testing.expect(queue.canWatch(job, goal));
-                pending.postpone(job, goal, Watch.arm(&sm.read_barriers, sm.apply_outcome_io, id, 5).?);
+                pending.postpone(job, goal, Watch.arm(&sm.read_barriers, sm.apply_outcome_io, id, 5).?, error.RaftApplyWriterUnavailable);
             }
             try std.testing.expectEqual(Schedule.minimum_spacing, pending.budget(0, 0, end).?);
             try std.testing.expectEqual(2, pending.budget(0, end - 2, end).?);
@@ -68051,7 +68083,7 @@ fn consumerTests() type {
             _ = try sm.publishApplyOutcomes(10, 0, &.{}, 6);
             RaftTableApplyStateMachine.retireGroup(&sm, 10);
             try sm.publishAppliedReady(10, 0, &.{}, 9);
-            try std.testing.expectEqual(2, pending.resumeReady(&queue, &schedule, 123, 123, end, false));
+            try std.testing.expectEqual(2, pending.resumeReady(&queue, &schedule, 123, 123, end, false, false));
             try std.testing.expectEqual(1, pending.count);
             for (8..10) |group| {
                 const next = queue.pop();
@@ -68068,13 +68100,44 @@ fn consumerTests() type {
             // of the original grace, even after a different owner retired.
             try std.testing.expectEqual(Schedule.minimum_spacing - 124, pending.budget(124, 124, end).?);
             try sm.publishAppliedReady(7, 0, &.{}, 6);
-            try std.testing.expectEqual(1, pending.resumeReady(&queue, &schedule, 125, 125, end, true));
+            try std.testing.expectEqual(1, pending.resumeReady(&queue, &schedule, 125, 125, end, true, false));
             try std.testing.expectEqual(7, queue.pop().group);
             try std.testing.expectEqual(0, sm.read_barriers.progress_waiters);
             try std.testing.expectEqual(0, sm.completion_groups.count());
 
+            // A miss at the final tryLock is independent of the owner's
+            // apply position. Unlock alone may requeue that owner exactly
+            // once. A remounted owner and a busy writer get no such grant.
+            var driver: std.atomic.Mutex = .unlocked;
+            try std.testing.expect(driver.tryLock());
+            for (7..10) |group| {
+                var job = visit;
+                job.group = group;
+                const watch = Watch.arm(&sm.read_barriers, sm.apply_outcome_io, group, null).?;
+                pending.postpone(job, goal, watch, if (group == 8) error.RaftApplyWriterUnavailable else error.StatementCloseDriverBusy);
+            }
+            try std.testing.expect(!pending.driverAvailable(&driver));
+            try std.testing.expectEqual(0, pending.resumeReady(&queue, &schedule, 126, 126, end, false, false));
+            try std.testing.expectEqual(3, pending.count);
+            RaftTableApplyStateMachine.retireGroup(&sm, 9);
+            try sm.publishAppliedReady(9, 0, &.{}, 7);
+            driver.unlock();
+            const ready = pending.driverAvailable(&driver);
+            try std.testing.expect(ready);
+            try std.testing.expectEqual(1, pending.resumeReady(&queue, &schedule, 127, 127, end, false, ready));
+            try std.testing.expectEqual(1, pending.driver_retries);
+            try std.testing.expectEqual(6, sm.read_barriers.appliedIndex(7));
+            const again = queue.pop();
+            try std.testing.expectEqual(7, again.group);
+            try std.testing.expectEqual(visit.deadline(), again.deadline());
+            try std.testing.expect(!queue.canWatch(again, goal));
+            try std.testing.expect(!pending.driverAvailable(&driver));
+            try std.testing.expectEqual(1, pending.count);
+            try std.testing.expectEqual(0, pending.resumeReady(&queue, &schedule, 128, 128, end, true, false));
+            try std.testing.expectEqual(0, sm.read_barriers.progress_waiters);
+
             // On tracker failure a canceled sweep still releases its subscription.
-            pending.postpone(visit, goal, Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, 6).?);
+            pending.postpone(visit, goal, Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, 6).?, error.ReadUnavailable);
             _ = try sm.publishApplyOutcomes(7, 0, &.{}, 7);
             try std.testing.expect(!pending.pending[0].watch.notified());
             try std.testing.expectEqual(1, pending.cancel(&schedule));
@@ -77432,8 +77495,9 @@ fn consumerTests() type {
                 defer writer.deinit();
                 const fence = try server.statementGroupFence(a, "docs", 11, deadline);
                 const before = state.captures;
+                const until = catalog.budget(null).nowNs() +| std.time.ns_per_s;
                 var point: routes.AuthoritativeTableRoutingSnapshot = undefined;
-                var admitted = try writer.acquireProposalWithRouting(a, "docs", fence, deadline, .none, .begin, &point);
+                var admitted = try writer.acquireProposalWithRouting(a, "docs", fence, until, .none, .begin, &point);
                 defer admitted.deinit();
                 defer point.deinit(a);
                 const checked = point.authoritativePoint(catalog) orelse return error.TestUnexpectedResult;
@@ -77444,8 +77508,8 @@ fn consumerTests() type {
                 defer state.split = false;
                 try std.testing.expectError(error.GroupLeaderUnavailable, routes.validateRaftBegin(catalog, "docs", fence, fence.topology_epoch, catalog.budget(null)));
                 var rejected: routes.AuthoritativeTableRoutingSnapshot = undefined;
-                try std.testing.expectError(error.GroupLeaderUnavailable, writer.acquireProposalWithRouting(a, "docs", fence, deadline, .none, .begin, &rejected));
-                try std.testing.expectError(error.TopologyChanged, writer.acquireProposalWithRouting(a, "docs", fence, deadline, .none, .ordinary, &rejected));
+                try std.testing.expectError(error.GroupLeaderUnavailable, writer.acquireProposalWithRouting(a, "docs", fence, until, .none, .begin, &rejected));
+                try std.testing.expectError(error.TopologyChanged, writer.acquireProposalWithRouting(a, "docs", fence, until, .none, .ordinary, &rejected));
             }
             for ([_]u64{ 22, 33 }) |group| {
                 try std.testing.expectEqual(state.captures, state.releases);
