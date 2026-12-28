@@ -47605,7 +47605,25 @@ pub const DB = struct {
         index_names: []const []const u8,
         wait: derived_executor_mod.VisibilityWait,
     ) !void {
-        if (sequence == 0 or index_names.len == 0) return;
+        if (index_names.len == 0) return;
+        if (self.open_mode == .query_readonly) {
+            // A cold reader deliberately skips replay. Verify each selected
+            // projection against the durable journal before reporting visibility.
+            // Leave unrelated debt for the next writer.
+            try wait.check();
+            try self.lockApplySharedForPortableRuntime();
+            defer self.core.unlockApplyShared();
+            const primary = try self.primaryReplayCut();
+            for (index_names) |name| {
+                try wait.check();
+                try self.failIfIndexQuarantined(name);
+                const cfg = self.core.index_manager.get(name) orelse return error.IndexNotFound;
+                if (!try self.selectedProjectionCurrent(self.alloc, name, cfg.kind, primary))
+                    return error.SqlStatementReadUnavailable;
+            }
+            return wait.check();
+        }
+        if (sequence == 0) return;
         try wait.check();
         if (!self.executor.hasWorkers()) return;
         self.executor.requestIndexes(sequence, index_names);
@@ -53633,6 +53651,17 @@ pub const DB = struct {
         kind: types.IndexKind,
         applied_sequence: u64,
     ) !u64 {
+        return self.managedIndexReplayTargetForCut(alloc, index_name, kind, applied_sequence, null);
+    }
+
+    fn managedIndexReplayTargetForCut(
+        self: *DB,
+        alloc: Allocator,
+        index_name: []const u8,
+        kind: types.IndexKind,
+        applied_sequence: u64,
+        visibility_cut: ?u64,
+    ) !u64 {
         // Query admission and public status use the selected source frontier.
         // Replay/maintenance keep their kind-wide cursor: stable-tip physical
         // publication certifies that complete journal boundary.
@@ -53645,6 +53674,13 @@ pub const DB = struct {
             var read = try self.core.store.beginReadTxn();
             defer read.abort();
             if (try replay_source_mod.artifactTargetAtCut(alloc, &read, names, applied_sequence, null)) |target| return target;
+        } else if (visibility_cut) |through| {
+            // Without a per-kind watermark a cold store can report the entire
+            // producer head. A complete hint lane proves whether this direct
+            // index actually has work at the requested visibility boundary.
+            // Leave older or truncated journals on the conservative path.
+            if (try self.core.store.replayHintRecordBetween(managedIndexReplayHint(kind), applied_sequence, through)) |pending|
+                return if (pending) through else applied_sequence;
         }
         return try self.probeDerivedReplayTargetSequence(
             alloc,
@@ -63030,23 +63066,21 @@ pub const DB = struct {
 
     fn rangeProjectionCurrentCallback(ctx: ?*anyopaque, alloc: Allocator, index_name: []const u8) anyerror!bool {
         const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-        const primary_sequence = seq: {
-            var txn = try self.core.store.beginProbeTxn();
-            defer txn.abort();
-            break :seq try self.core.store.lastReplaySequenceFromTxn(&txn, 0);
-        };
+        return self.selectedProjectionCurrent(alloc, index_name, .full_text, try self.primaryReplayCut());
+    }
+
+    fn primaryReplayCut(self: *DB) !u64 {
+        var txn = try self.core.store.beginProbeTxn();
+        defer txn.abort();
+        return self.core.store.lastReplaySequenceFromTxn(&txn, 0);
+    }
+
+    fn selectedProjectionCurrent(self: *DB, alloc: Allocator, index_name: []const u8, kind: types.IndexKind, primary_sequence: u64) !bool {
         const resident = self.executor.appliedSequence(index_name) orelse 0;
         if (resident >= primary_sequence) return true;
         const applied = @max(resident, try self.core.loadAppliedSequence(alloc, index_name));
         if (applied >= primary_sequence) return true;
-        // Direct text projections can use the indexed hint lane to ignore
-        // unrelated replay. Artifact inputs have their own revision frontier.
-        if (self.core.textIndexEntry(index_name)) |entry| {
-            if (entry.source_artifact_names.len == 0 and entry.chunk_name == null) {
-                if (try self.core.store.replayHintRecordBetween(.full_text, applied, primary_sequence)) |pending| return !pending;
-            }
-        }
-        return (try self.managedIndexReplayTargetSequence(alloc, index_name, .full_text, applied)) <= applied;
+        return (try self.managedIndexReplayTargetForCut(alloc, index_name, kind, applied, primary_sequence)) <= applied;
     }
 
     fn textIndexEntryCallback(
@@ -131718,6 +131752,9 @@ test "db query_readonly open skips pending derived replay on reopen" {
         try std.testing.expectEqual(appended_sequence, skipped_stats.indexes[0].replay_target_sequence);
         try std.testing.expect(skipped_stats.indexes[0].replay_catch_up_required);
 
+        // An ordinary asynchronous search may still observe this generation.
+        // A caller explicitly requesting the current cut must not accept it.
+        try std.testing.expectError(error.SqlStatementReadUnavailable, reopened_without_replay.waitForCurrentIndexTargets(&.{"dv_v1"}, std.math.maxInt(u64)));
         var skipped_result = try reopened_without_replay.search(alloc, .{
             .index_name = "dv_v1",
             .dense = .{
@@ -131755,6 +131792,11 @@ test "db query_readonly open skips pending derived replay on reopen" {
         try std.testing.expectEqual(appended_sequence, replayed_stats.indexes[0].replay_applied_sequence);
         try std.testing.expectEqual(appended_sequence, replayed_stats.indexes[0].replay_target_sequence);
         try std.testing.expect(!replayed_stats.indexes[0].replay_catch_up_required);
+    }
+    {
+        var current = try DB.open(alloc, std.mem.span(path), .{ .open_mode = .query_readonly });
+        defer current.close();
+        try std.testing.expectEqual(current.core.nextDerivedSequence(), try current.waitForCurrentIndexTargets(&.{"dv_v1"}, std.math.maxInt(u64)));
     }
 }
 
@@ -196797,6 +196839,42 @@ test "db optional numeric range filters lexical and dense candidates on fresh an
             }
         }
     }
+}
+
+test "db query_readonly search visibility checks only the selected cold replay frontier" {
+    try checkReadonlySearchVisibility(.full_text, "text", "other");
+    try checkReadonlySearchVisibility(.dense_vector, "other", "text");
+}
+
+fn checkReadonlySearchVisibility(pending: change_journal_mod.TargetHint, stale: []const u8, current: []const u8) !void {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("readonly-search-frontier");
+    defer directory.cleanup();
+    {
+        var writer = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtime_workers = false });
+        defer writer.close();
+        try writer.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+        try writer.addIndex(.{ .name = "other", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2}" });
+        // Model an acknowledged primary commit whose selected worker has
+        // not published. Control the journal cut without racing a live worker.
+        const sequence = writer.core.reserveDerivedAppendSequence();
+        const payload = try change_journal_mod.encodeRecord(a, .{ .sequence = sequence, .changed_doc_keys = &.{"row"}, .target_hints = &.{pending} });
+        defer a.free(payload);
+        try writer.core.store.appendReplayOpaque(a, sequence, payload);
+    }
+
+    var reader = try DB.open(a, directory.path(), .{ .open_mode = .query_readonly });
+    defer reader.close();
+    const deadline = std.math.maxInt(u64);
+    const sequence = reader.core.nextDerivedSequence();
+    try std.testing.expect(sequence > 0);
+    try std.testing.expectEqual(sequence, try reader.waitForCurrentIndexTargets(&.{current}, deadline));
+    try std.testing.expectError(error.EnrichmentWaitTimeout, reader.waitForCurrentIndexTargets(&.{stale}, 0));
+    try std.testing.expectError(error.SqlStatementReadUnavailable, reader.waitForCurrentIndexTargets(&.{ current, stale }, deadline));
+    if (pending == .full_text)
+        try std.testing.expectError(error.SqlStatementReadUnavailable, reader.waitForCurrentSyncLevel(.full_text));
+    try std.testing.expectEqual(@as(u64, 0), try reader.core.loadAppliedSequence(a, stale));
+    try std.testing.expectEqual(sequence, try reader.waitForCurrentIndexTargets(&.{current}, deadline));
 }
 
 test "optional numeric range freshness follows the selected text replay frontier" {
