@@ -104,3 +104,6 @@ test_online_merge_recovery.py::test_online_merge_moves_active_graph_index[dag-th
 test_online_merge_recovery.py::test_online_fk_merge_preserves_shadow_claims_and_retained_references[snapshot-owner-{engine}]
 test_online_merge_recovery.py::test_online_fk_merge_preserves_shadow_claims_and_retained_references[release-reply_loss-{engine}]
 test_online_merge_recovery.py::test_online_fk_merge_preserves_shadow_claims_and_retained_references[snapshot-child_owner-{engine}]
+test_scaling.py::test_requested_split_preserves_rows_on_both_ranges[{engine}]
+test_scaling.py::test_autoscaling_finalizes_shard_split_from_size_threshold[{engine}]
+test_scaling.py::test_requested_reallocation_merges_undersized_ranges[{engine}]

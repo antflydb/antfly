@@ -235,6 +235,16 @@ class Recorder:
             with self.observe_cluster(item, cluster):
                 yield
             return
+        for name in (
+            "drain_scaling_cluster",
+            "split_scaling_cluster",
+            "manual_merge_cluster",
+        ):
+            cluster = item.funcargs.get(name)
+            if cluster is not None and cluster.replication_factor == 3:
+                with self.observe_cluster(item, cluster, scaling=True):
+                    yield
+                return
         factory = item.funcargs.get("recovery_cluster")
         if factory is None:
             yield
@@ -252,8 +262,11 @@ class Recorder:
             yield
 
     @contextmanager
-    def observe_cluster(self, item, cluster):
-        backend = f"{cluster.backend}/{cluster.data_backend}"
+    def observe_cluster(self, item, cluster, *, scaling=False):
+        # Scaling fixtures start both roles from one backend setting. They
+        # expose all three data listeners up front and have no extra gateways.
+        data_backend = cluster.backend if scaling else cluster.data_backend
+        backend = f"{cluster.backend}/{data_backend}"
         # Preserve the other fixture IDs. Two workloads with different
         # durability options must not qualify as the same scenario.
         scenario = re.sub(
@@ -276,10 +289,10 @@ class Recorder:
             )
 
         binaries = current_binaries()
-        data_origins = {_origin(urlsplit(url)) for url in cluster.data_urls}
-        metadata_origins = {
-            _origin(urlsplit(url)) for url in cluster.metadata_admin_urls
-        }
+        data = cluster.data_base_urls if scaling else cluster.data_urls
+        metadata = cluster.metadata_urls if scaling else cluster.metadata_admin_urls
+        data_origins = {_origin(urlsplit(url)) for url in data}
+        metadata_origins = {_origin(urlsplit(url)) for url in metadata}
         hits = set()
         rejections = set()
         outcomes = set()
@@ -293,9 +306,12 @@ class Recorder:
             origin = _origin(url)
             if origin in metadata_origins:
                 role = "metadata"
-            elif origin in data_origins or any(
-                origin == ("http", cluster.host, ports[0])
-                for ports in cluster.additional_data_ports.copy().values()
+            elif origin in data_origins or (
+                not scaling
+                and any(
+                    origin == ("http", cluster.host, ports[0])
+                    for ports in cluster.additional_data_ports.copy().values()
+                )
             ):
                 role = "data"
             else:

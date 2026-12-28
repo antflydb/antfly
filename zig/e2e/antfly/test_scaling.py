@@ -1230,15 +1230,19 @@ class MultiNodeScalingCluster:
         self._start_data_node(node)
         return True
 
+    @property
+    def cli_binary(self) -> str:
+        configured = self.process_env.get("ANTFLY_CLI_BIN")
+        return (
+            resolve_binary_path(configured) if configured else _scaling_antfly_binary()
+        )
+
     def enroll_topology_voters(self, nodes) -> None:
         if self.backend != "quepaxa":
             return
         from test_backup_restore import _enroll_internal_store_root, _store_root_proof
 
-        configured = os.environ.get("ANTFLY_CLI_BIN")
-        cli = (
-            resolve_binary_path(configured) if configured else _scaling_antfly_binary()
-        )
+        cli = self.cli_binary
         for node in nodes:
             proof = _store_root_proof(
                 cli, self.root, int(node["id"]), self.catalog_incarnation

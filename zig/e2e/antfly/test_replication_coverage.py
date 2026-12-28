@@ -534,6 +534,13 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
     extended = list(matrix.node_ids(matrix.scenarios(include_recovery=True)))
     assert extended[: len(base)] == base
     for engine in ("raft", "quepaxa"):
+        for case in (
+            "requested_split_preserves_rows_on_both_ranges",
+            "autoscaling_finalizes_shard_split_from_size_threshold",
+            "requested_reallocation_merges_undersized_ranges",
+        ):
+            node = f"test_scaling.py::test_{case}[{engine}]"
+            assert extended[len(base) :].count(node) == 1
         for fault in ("reply_loss", "follower_delivery"):
             assert (
                 sum(
@@ -542,6 +549,47 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
                 )
                 == 1
             )
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    ["drain_scaling_cluster", "split_scaling_cluster", "manual_merge_cluster"],
+)
+def test_scaling_report_pairs_only_replicated_listeners(tmp_path, monkeypatch, fixture):
+    recorder = Recorder(tmp_path / "report.json", Coverage({DOCUMENT: {"get": {}}}))
+    binary = tmp_path / "antfly"
+    binary.write_bytes(b"combined")
+    monkeypatch.setattr(
+        requests.Session,
+        "send",
+        lambda *a, **kw: SimpleNamespace(history=[], status_code=200),
+    )
+    for engine in ("raft", "quepaxa"):
+        cluster = SimpleNamespace(
+            metadata_command_prefix=(binary, "metadata"),
+            data_command_prefix=(binary, "data"),
+            cli_binary=binary,
+            backend=engine,
+            replication_factor=3,
+            data_base_urls=["http://data:8000"],
+            metadata_urls=["http://catalog:9000"],
+        )
+        for replicas, port in ((1, 8000), (3, 8001), (3, 8000)):
+            cluster.replication_factor = replicas
+            node = f"test_scaling.py::test_split[{replicas}-{port}-{engine}]"
+            item = SimpleNamespace(nodeid=node, funcargs={fixture: cluster})
+            hook = recorder.pytest_runtest_call(item)
+            next(hook)
+            requests.get(f"http://data:{port}/db/v1/tables/t/documents/k")
+            with pytest.raises(StopIteration):
+                next(hook)
+            for phase in ("call", "teardown"):
+                recorder.pytest_runtest_logreport(
+                    SimpleNamespace(nodeid=node, when=phase, passed=True)
+                )
+    assert recorder.coverage.report()["routes"][f"GET {DOCUMENT}"]["matched"] == [
+        "test_scaling.py::test_split[3-8000-{engine}]"
+    ]
 
 
 @pytest.mark.parametrize("replace_binary", [False, True])

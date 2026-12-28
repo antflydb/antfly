@@ -579,9 +579,11 @@ apply to every added case. Check
 `matrix.include_recovery` in the report to distinguish the two runs.
 
 The optional `replication_coverage` pytest plugin lists the database operations
-in the root `openapi.yaml`. It records successful HTTP requests through the
-three-by-three fixture's data gateways and metadata endpoints during passing
-tests. Only public contract paths qualify on either endpoint. From
+in the root `openapi.yaml`. It records successful HTTP requests through
+the active data gateways and metadata endpoints in passing tests. The
+recovery matrix includes manual splits, size-triggered splits and requested
+merges on three-replica scaling clusters. Single-replica runs are excluded.
+Only public contract paths qualify on either endpoint. From
 `zig/e2e/antfly`, use the dedicated executable variables above with absolute
 paths, or set `ANTFLY_BIN` to a combined server executable.
 

@@ -1777,6 +1777,29 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 27 catalog identity and failover checks
+
+The stripped Debug [catalog tests](../../e2e/antfly/test_relational_integrity_recovery.py)
+passed on Raft and QuePaxa. They create a table with an initial foreign
+key through REST and MCP, restart a cold quorum and check enforcement.
+The REST case also passed with five QuePaxa voters. The
+[lost drop reply test](../../e2e/antfly/test_metadata_mutation_discovery.py)
+checks the table ID on the forwarded mutation, replays it after a new
+table takes the same name, requires HTTP 409 and checks the replacement
+again after a cold metadata restart. Both engines passed.
+
+The [TLS tests](../../e2e/antfly/test_post_quantum_ingress.py) passed in
+four configurations on macOS arm64. The QuePaxa runs covered cold and
+rolling certificate replacement. The Raft runs covered full-cluster
+and data-only TLS. These are process-level correctness checks. Release
+performance measurements use separate optimized binaries.
+
+The [recovery matrix](../../e2e/antfly/replication_recovery_matrix.txt)
+includes manual and size-triggered splits and a requested merge with
+three replicas. Each pair must exercise a common public route on the
+same role with identical binaries. The single-replica scaling fixture
+does not contribute to that comparison.
+
 ### December 25 restore and rolling restart checks
 
 The [distributed restore suite](../../e2e/antfly/test_backup_restore.py)
