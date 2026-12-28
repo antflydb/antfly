@@ -71441,31 +71441,39 @@ fn consumerTests() type {
             var apply: Apply = .{ .raw = &projection, .native = &sm };
             var log = raft_engine.core.MemoryStorage.init(a);
             defer log.deinit();
-            var host = antfly.raft.host.Host.init(a, .{ .local_node_id = 1 }, .{ .io = std.testing.io, .runtime_hooks = .{ .state_machine = .{ .ptr = &apply, .vtable = &.{ .apply_ready = Apply.apply, .is_apply_retryable = Apply.retry } } } });
-            defer host.deinit();
-            _ = try host.runtime_host.ensureReplica(.{ .group = .{ .group_id = 601, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 601, .peers = &.{1}, .election_tick = 5, .heartbeat_tick = 1, .pre_vote = false }, .storage = log.storage() }, .bootstrap = .empty });
-            try host.campaignGroup(601);
-            _ = try host.runProgressRoundBounded(64, 64);
-            try std.testing.expect(host.isLocalLeader(601));
             const DiagnosticTransport = struct {
                 fn execute(_: *anyopaque, _: std.mem.Allocator, _: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
                     return error.UnexpectedRemoteRaftRequest;
                 }
             };
             var transport_context: u8 = 0;
-            var transport_stack = try antfly.raft.transport.HttpTransportStack.init(a, .{
-                .snapshot = .{ .root_dir = root },
-            }, .{ .ptr = &transport_context, .vtable = &.{ .execute = DiagnosticTransport.execute } }, std.testing.io, null);
-            defer transport_stack.deinit();
-            var http: antfly.raft.HttpHost = undefined;
-            http.host = &host;
-            http.transport_stack = &transport_stack;
-            var managed: antfly.raft.ManagedHttpHostService = undefined;
-            managed.metrics = .{};
-            managed.host.http_host = &http;
+            // Local write admission still consults the peer server's snapshot
+            // policy. Build the complete host, disabling only the peer listener.
+            var managed = try antfly.raft.ManagedHttpHostService.init(a, .{
+                .http = .{
+                    .host = .{ .local_node_id = 1 },
+                    .transport = .{ .snapshot = .{ .root_dir = root } },
+                },
+            }, .{
+                .http = .{
+                    .host = .{
+                        .io = std.testing.io,
+                        .runtime_hooks = .{ .state_machine = .{ .ptr = &apply, .vtable = &.{ .apply_ready = Apply.apply, .is_apply_retryable = Apply.retry } } },
+                    },
+                    .request_executor = .{ .ptr = &transport_context, .vtable = &.{ .execute = DiagnosticTransport.execute } },
+                    .listener_disabled = true,
+                },
+            }, .{}, .{});
+            defer managed.deinit();
+            try std.testing.expect(managed.host.owned_data_store == null);
             managed.host.owned_data_store = &projection;
-            managed.host.owned_wal_replica_provider = null;
-            managed.host.owned_file_replica_provider = null;
+            defer managed.host.owned_data_store = null; // Borrowed from the apply fixture.
+            const http = managed.host.http_host;
+            const host = http.host;
+            _ = try host.runtime_host.ensureReplica(.{ .group = .{ .group_id = 601, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 601, .peers = &.{1}, .election_tick = 5, .heartbeat_tick = 1, .pre_vote = false }, .storage = log.storage() }, .bootstrap = .empty });
+            try host.campaignGroup(601);
+            _ = try host.runProgressRoundBounded(64, 64);
+            try std.testing.expect(host.isLocalLeader(601));
             const server = try a.create(DataServer);
             defer a.destroy(server);
             server.* = .{ .alloc = a, .data_raft = &managed, .data_raft_apply = &sm, .kernel_owner_source = &owner, .backend_runtime = runtime.ptr(), .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(a), .read_source = antfly.public_api.ProvisionedTableReadSource.init(root, catalog, antfly.raft.read_gate.unavailableReadSafetyBarrier()), .write_source = antfly.public_api.ProvisionedTableWriteSource.init(root, catalog), .status_source = undefined, .api_server_cfg = .{}, .query_async_limit = .nothing, .listener_cfg = undefined };
@@ -71493,7 +71501,7 @@ fn consumerTests() type {
                     }
                 }
             };
-            var progress: Progress = .{ .server = server, .host = &host };
+            var progress: Progress = .{ .server = server, .host = host };
             var worker = try std.testing.io.concurrent(Progress.run, .{&progress});
             defer {
                 progress.stopped.store(true, .release);
