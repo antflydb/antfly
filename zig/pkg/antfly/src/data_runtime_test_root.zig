@@ -350,6 +350,50 @@ fn checkCatalogDecoderRestart(comptime scenario: enum { graph, reservation, jour
             const payload = try std.json.Stringify.valueAlloc(a, envelope, .{});
             defer a.free(payload);
             const nested = metadata.TransitionCommand{ .apply_system_catalog = payload };
+            if (scenario == .journaled and pass == 1) {
+                // The journal nonce is drawn after the current-cut check, decoder
+                // quorum and encoding, immediately before slot-bound submission.
+                // Give that slot to a real competing request on the same voter.
+                const Race = struct {
+                    owner: *Voter,
+                    cut: catalog.ReadCut,
+                    prior: bool,
+                    winner: anyerror!catalog.CommittedReceipt = error.MissingJournalNonce,
+
+                    threadlocal var armed: ?*@This() = null;
+
+                    fn draw(_: ?*anyopaque, bytes: []u8) void {
+                        std.testing.io.random(bytes);
+                        if (bytes.len != @sizeOf(u64)) return;
+                        const race = armed orelse return;
+                        armed = null; // The competing proposal also uses random I/O.
+                        race.winner = race.owner.catalog.proposeAfter(race.cut, if (race.prior) 52 else 51, .{
+                            .compare_and_set_job_state = .{
+                                .key = if (race.prior) "race-second" else "race-first",
+                                .expected_hash = "",
+                                .value = "winner",
+                            },
+                        });
+                    }
+                };
+                var hooks = voter.peer.io.vtable.*;
+                hooks.random = Race.draw;
+                const original = voter.peer.io.vtable;
+                defer voter.peer.io.vtable = original;
+                voter.peer.io.vtable = &hooks;
+                for ([_]bool{ false, true }) |prior| {
+                    var race = Race{ .owner = &voter, .cut = try voter.catalog.readCut(), .prior = prior };
+                    Race.armed = &race;
+                    defer Race.armed = null;
+                    var attempted = prior;
+                    try std.testing.expectError(error.PrefixChanged, voter.catalog.proposeJournaledAfterObserved(race.cut, nested, &attempted));
+                    try std.testing.expectEqual(prior, attempted);
+                    const winner = try race.winner;
+                    try std.testing.expectEqual(race.cut.index + 1, winner.index);
+                    try std.testing.expectEqual(winner.index, log.committed);
+                    _ = try voter.catalog.waitForApplied(winner);
+                }
+            }
             const before = try voter.catalog.readCut();
             var submitted = false;
             voter.peer.config.decoder_version = protocol.quepaxa_statement_activation_version - 1;
