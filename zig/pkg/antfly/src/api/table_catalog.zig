@@ -66,6 +66,38 @@ pub const AdmissionCancellation = struct {
     }
 };
 
+test "retained read client search cohort bounds fallback identity snapshots through pinned routing" {
+    const Fixture = struct {
+        stop: std.atomic.Value(bool) = .init(false),
+        frees: usize = 0,
+
+        fn capture(ptr: *anyopaque, budget: RoutingBudget) !metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), budget.deadline_ns);
+            self.stop.store(true, .release);
+            return emptyAdminSnapshot(ptr);
+        }
+
+        fn release(ptr: *anyopaque, _: *metadata_api.AdminSnapshot) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.frees += 1;
+        }
+    };
+    const a = std.testing.allocator;
+    var state = Fixture{};
+    const base: CatalogSource = .{ .ptr = &state, .vtable = &.{
+        .admin_snapshot = emptyAdminSnapshot,
+        .admin_snapshot_with_budget = Fixture.capture,
+        .free_admin_snapshot = Fixture.release,
+    } };
+    const generation = try RoutingGeneration.create(a, .{ .tables = &.{}, .ranges = &.{} }, .{});
+    var session = generation.session(a, base, true);
+    defer session.deinit();
+    const budget = RoutingBudget{ .cancellation = .fromAtomic(&state.stop), .deadline_ns = std.math.maxInt(u64) };
+    try std.testing.expectError(error.Canceled, validateIdentityWithBudget(a, session.catalog(), "docs", false, budget));
+    try std.testing.expectEqual(1, state.frees);
+}
+
 test "retained read client search cohort keeps request and admission cancellation independent" {
     const Check = struct {
         count: usize = 0,
@@ -3061,9 +3093,11 @@ fn validateDocIdentityReadyForTableMode(
 pub fn validateIdentityWithBudget(alloc: std.mem.Allocator, catalog: CatalogSource, table_name: []const u8, require_runtime_status: bool, budget: RoutingBudget) !void {
     try budget.checkpoint();
     const base = decisionCatalog(catalog);
-    if (base.vtable.validate_identity_snapshot) |validate|
-        return validate(base.ptr, alloc, table_name, require_runtime_status, budget);
-    var snapshot = try catalog.adminSnapshot();
+    if (base.vtable.validate_identity_snapshot) |validate| {
+        try validate(base.ptr, alloc, table_name, require_runtime_status, budget);
+        return budget.checkpoint();
+    }
+    var snapshot = try catalog.adminSnapshotWithBudget(budget);
     defer catalog.freeAdminSnapshot(&snapshot);
     try validateIdentitySnapshot(alloc, snapshot, table_name, require_runtime_status);
     try budget.checkpoint();
