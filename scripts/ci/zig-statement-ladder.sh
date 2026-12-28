@@ -44,6 +44,7 @@ if [[ "$stage" == release ]]; then
     targets+=(grepaf antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
+        antfly-api-restore-jobs-test antfly-metadata-restore-staging-test
         runtime-error-identities-test api-kernel-abi-test antfly-api-artifact-http-test
         common-http-retained-io-test antfly-api-execution-budget-test
         history-control-entry-test changefeed-http-test antfly-usermgr-test
@@ -54,6 +55,9 @@ if [[ "$stage" == release ]]; then
         "graph expand remote rejects downgrade in one RPC"
         "graph hydrate and edges remote reject downgrade in one RPC"
         "graph expansion wire requires a pinned clock and physical scan budget"
+        "api http graph operator limits propagate and enforce through public queries"
+        "restore staging driver shares stable identities and existing destination modes"
+        "restore staging driver retains migration pair without source coverage"
         "graph edges wire requires a pinned clock and physical scan budget"
         "graph hydrate wire requires metric fields in both directions"
         "usermgr.password snapshot rejects a rotation or replacement during verification"
@@ -240,6 +244,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="managed raft progress driver coalesces request wakes" \
     2>&1 | tee "$reports/component.log"
 "${build[@]}" antfly-data-storage-test "${flags[@]}" \
+    -Dtest-filter="membership reducer" \
     -Dtest-filter="shard state snapshot recovers the installed statement route after owner replacement" \
     -Dtest-filter="projection wire rejects truncation and trailing bytes" \
     2>&1 | tee -a "$reports/component.log"
@@ -249,6 +254,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
     -Dtest-filter="remote graph cold snapshot affinity wait honors cancellation and deadline" \
     -Dtest-filter="remote metadata source pins read affinity for a whole pass" \
+    -Dtest-filter="local raft admission leaves global metadata refresh to control" \
     -Dtest-filter="protocol preflight" \
     -Dtest-filter="system catalog read peer routing retains healthy relocation views" \
     -Dtest-filter="data runtime indexed acknowledgement " \
@@ -286,6 +292,9 @@ for required in \
     "remote metadata source pins read affinity for a whole pass" \
     "remote routing point reads rotate clock hints without changing delivery" \
     "placement planner counts established voters outside an incremental planning pass" \
+    "membership reducer rejects acquire plus configuration in either batch order" \
+    "membership reducer fences new transactions through pending and applied statement drain" \
+    "local raft admission leaves global metadata refresh to control" \
     "data raft row protocol preflight never strips producer identity to satisfy an older decoder" \
     "data server registered data raft uses wal state backend by default" \
     "metadata raft apply store statement frontier fresh queue survives PREPARE snapshot until activation" \

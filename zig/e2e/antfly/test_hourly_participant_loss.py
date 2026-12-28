@@ -620,7 +620,6 @@ def test_disjoint_completion(
     # disjoint groups. A seventh frontend owns neither participant.
     cluster = three_by_three_backup_cluster
     owner_link_fault.heal()
-    cluster._enroll_store_roots()
     exercise_participant_loss(
         cluster, owner_link_fault, disjoint=True, cut=cut, marker=terminal_events
     )

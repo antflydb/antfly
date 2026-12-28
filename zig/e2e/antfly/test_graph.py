@@ -1495,7 +1495,6 @@ def test_identified_batch_replays_across_dag_index_activation(
     table = "identified_dag_activation"
     path = f"/tables/{table}"
     with requests.Session() as session:
-        cluster._enroll_store_roots()
         _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
         topology = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
@@ -1948,7 +1947,6 @@ def test_identified_dag_reservation_rejects_after_index_removal(
     table = "unadmitted_identified_dag"
     path = f"/tables/{table}"
     with requests.Session() as session:
-        cluster._enroll_store_roots()
         _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
         topology = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
@@ -2110,8 +2108,6 @@ def _exercise_hosted_generated_dag_publication(
     table = "generated_dag_publication"
     root, leaf, fact, other = "0:root", "z:leaf", "z:fact", "z:other"
     survivors = (1, 2)
-    if disjoint:
-        cluster._enroll_store_roots()
 
     with requests.Session() as session:
         session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)

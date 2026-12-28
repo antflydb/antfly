@@ -36,32 +36,30 @@ three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 @pytest.mark.skipif(
     os.getenv("ANTFLY_E2E_QUEPAXA") != "1"
     or not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires a disposable QuePaxa cluster and a fresh timeline build",
+    reason="requires a disposable QuePaxa cluster",
 )
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster", [{"backend": "quepaxa"}], indirect=True
 )
 def test_mounted_hourly_activation(three_by_three_backup_cluster):
-    three_by_three_backup_cluster._enroll_store_roots()
     _exercise_hourly_activation(three_by_three_backup_cluster)
 
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires a disposable Raft cluster and a fresh timeline build",
+    reason="requires a disposable Raft cluster",
 )
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster", [{"backend": "raft"}], indirect=True
 )
 def test_raft_hourly_activation(three_by_three_backup_cluster):
-    # Raft automatically enrolls each store root at fixture startup.
     _exercise_hourly_activation(three_by_three_backup_cluster)
 
 
 @pytest.mark.skipif(
     os.getenv("ANTFLY_E2E_QUEPAXA") != "1"
     or not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires a disposable QuePaxa cluster and a fresh timeline build",
+    reason="requires a disposable QuePaxa cluster",
 )
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
@@ -70,7 +68,6 @@ def test_raft_hourly_activation(three_by_three_backup_cluster):
 )
 def test_disjoint_hourly_activation(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     _exercise_hourly_activation(cluster, shards=2, disjoint=True)
 
 
@@ -95,8 +92,6 @@ def test_disjoint_hourly_activation(three_by_three_backup_cluster):
 )
 def test_single_range_hourly_activation(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     _exercise_hourly_activation(cluster, shards=1)
 
 

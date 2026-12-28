@@ -220,7 +220,6 @@ def test_hosted_enrichment_rejects_prior_generation_on_same_node(
 
 def _check_late_result(cluster, echo_generator, monkeypatch, *, return_to_author=False):
     table = "enrichment_handoff"
-    cluster._enroll_store_roots()
     started = threading.Event()
     replacement = threading.Event()
     release_first = threading.Event()
@@ -381,7 +380,6 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
     source = "context_source"
     dependent = "context_dependent"
     base = cluster.data_api_urls[0]
-    cluster._enroll_store_roots()
     with requests.Session() as session, requests.Session() as recovered_session:
         for table in (source, dependent):
             _create_cluster_table_when_admitted(

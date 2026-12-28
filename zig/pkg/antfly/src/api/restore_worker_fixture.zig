@@ -1130,7 +1130,7 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     const aggregate_bytes = try std.json.Stringify.valueAlloc(a, aggregate, .{});
     var aggregate_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(aggregate_bytes, &aggregate_digest, .{});
-    var plan = (try driver.buildPlan(a, plan_id, aggregate_digest, sources[0..fixture.owner_count], &.{}, &.{}, "fail_if_exists")).plan.?;
+    var plan = (try driver.buildPlan(a, plan_id, aggregate_digest, sources[0..fixture.owner_count], &.{}, &.{}, "fail_if_exists", .standalone)).plan.?;
     plan.source_location = location;
     plan.source_connection = "test-backups";
     const command = try std.json.Stringify.valueAlloc(a, stages.Command{ .id = plan.id, .action = .reserve, .plan = plan }, .{});

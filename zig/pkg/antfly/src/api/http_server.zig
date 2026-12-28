@@ -27891,8 +27891,7 @@ pub const ApiHttpServer = struct {
             source.destination_relation_oid = selected;
             next_relation_oid = selected + 1;
         }
-        for (sources) |*source| source.distributed = self.cfg.deployment_mode != .standalone;
-        const selection = try driver.buildPlan(a, id, digest, sources, snapshot.tables, snapshot.ranges, req.restore_mode orelse "fail_if_exists");
+        const selection = try driver.buildPlan(a, id, digest, sources, snapshot.tables, snapshot.ranges, req.restore_mode orelse "fail_if_exists", self.cfg.deployment_mode);
         var plan = selection.plan orelse {
             // No reservation or owner side effect exists. A skipped no-op is
             // durably resolved before terminalizing the existing job.
@@ -50813,11 +50812,13 @@ test "api http graph operator limits propagate and enforce through public querie
     // round trip before the real DB creates its local execution budget.
     for ([_]bool{ false, true }) |raised| {
         const wire = try std.fmt.allocPrint(a,
-            \\{{"name":"expand","index_name":"graph_idx","frontier":[{{"id":0,"key":"a"}}],"params":{{"max_depth":1}},"work_limits":{{"max_explored_nodes":{d},"max_intermediate_states":200000,"max_retained_state_bytes":134217728}}}}
+            \\{{"name":"expand","index_name":"graph_idx","ttl_now_ns":101,"max_scanned_rows":128,"frontier":[{{"id":0,"key":"a"}}],"params":{{"max_depth":1}},"work_limits":{{"max_explored_nodes":{d},"max_intermediate_states":200000,"max_retained_state_bytes":134217728}}}}
         , .{if (raised) @as(usize, 200_000) else 1});
         defer a.free(wire);
         var decoded = try distributed_graph.parseGraphExpandRequest(a, wire);
         defer decoded.deinit(a);
+        try std.testing.expectEqual(101, decoded.ttl_now_ns);
+        try std.testing.expectEqual(128, decoded.max_scanned_rows);
         const response = bound.source().graphExpandGroupLocal(a, 77, "docs", decoded, .read_index);
         if (raised) {
             var result = (try response).?;

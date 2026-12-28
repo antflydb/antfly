@@ -82,8 +82,6 @@ def _after_receipt(server, before, acknowledged_ns):
 def test_statement_delivery(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
     assert cluster.host == "127.0.0.1"
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     name = "hourly_delivery"
     config, _ = hourly_config(2, "distributed")
     hours, prefixes = hourly_fields()

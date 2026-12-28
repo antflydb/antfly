@@ -265,6 +265,13 @@ pub const TriggerHandoff = struct {
 };
 
 pub const Target = struct {
+    /// Document CREATE and restore share the same visibility boundary.
+    /// System catalog relation IDs exist for both document and SQL tables.
+    pub fn documentTimeline(self: *const Target, schema: *const @import("antfly_local_sources").schema_mod.ParsedTableSchema) !bool {
+        if (self.table.sql_persistence != null or schema.storage_mode != .document or schema.sql_triggers != null) return false;
+        if (!self.table.eligibleForFreshTimeline()) return error.InvalidRestoreMigrationState;
+        return true;
+    }
     pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
         return (std.mem.eql(u8, name, "trigger_handoff") and self.trigger_handoff == null) or
             (std.mem.eql(u8, name, "attribute_renames") and self.attribute_renames.len == 0) or
@@ -741,6 +748,20 @@ pub const PlanGuard = struct {
 };
 
 pub const Plan = struct {
+    /// Apply at distributed reservation, before accepting the signed plan.
+    /// Standalone restore uses the same wire format with local ownership.
+    pub fn requireDistributedTimelines(self: *const Plan, alloc: std.mem.Allocator) !void {
+        for (self.targets) |*target| {
+            if (target.rewrite != null or target.population != null or target.frozen_population != null or
+                target.native_reset != null or target.empty_generation or target.materialized_view != null) continue;
+            var schema = try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(alloc, target.table.schema_json);
+            defer schema.deinit(alloc);
+            const required = try target.documentTimeline(&schema);
+            if (target.table.statement_timeline != null or required != target.table.requires_statement_timeline)
+                return error.InvalidRestoreStaging;
+        }
+    }
+
     /// The exact owner geometry already required by the publication writer.
     /// Rejoining a burned logical OID must require this same completed phase,
     /// not assume every restore/CTAS passes through target activation.

@@ -4114,8 +4114,6 @@ def test_five_voter_merge_recovers_active_dag(
 def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, authority):
     dag = authority is not None
     cluster = faulted_merge_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     if authority == "donor" and cluster.backend != "quepaxa":
         pytest.skip("donor-owned DAG merge requires QuePaxa shard work")
     # Activation selects the leftmost shard. Exercise the three placements
@@ -4340,8 +4338,6 @@ def test_online_fk_merge_preserves_shadow_claims_and_retained_references(
 ):
     """Actual UNIQUE owners move FK references; neither side is a fake catalog."""
     cluster, fault = faulted_merge_cluster, owner_link_fault
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     timings = PhaseTimings(f"fk_merge:{fault.window}:{crash}")
     merge_child = crash == "child_owner"
     parent = f"online_fk_parent_{time.time_ns()}"

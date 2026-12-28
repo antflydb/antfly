@@ -36,7 +36,7 @@ test {
     _ = @import("api/retained_read_owner.zig");
     _ = @import("api/retained_read_rpc.zig");
     _ = @import("api/retained_read_client.zig");
-    _ = table_reads;
+    _ = table_reads.document_hydration_tests;
     _ = table_router;
     _ = internal_query_operations;
     _ = internal_group_operations;
