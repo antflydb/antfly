@@ -649,9 +649,9 @@ def _install_tenant_policy(
         # This POST only observes the committed policy. A voter can briefly
         # lack a consistent snapshot while publication advances. Keep polling
         # under the existing deadline without reissuing any policy DDL.
-        if (
-            response.status_code == 503
-            and response.text == "MetadataSnapshotUnavailable"
+        if response.status_code == 503 and response.text in (
+            "MetadataSnapshotUnavailable",
+            "DeadlineExceeded",
         ):
             return None
         assert response.ok, (response.status_code, response.text[:200])
@@ -706,6 +706,40 @@ def _install_tenant_policy(
                 assert result.status_code not in (200, 202), result.text[:200]
             assert serving() == pin
     return pin
+
+
+def test_policy_status_retries_reads_without_repeating_ddl(monkeypatch):
+    from unittest.mock import Mock
+
+    cluster = Mock(backend="raft", metadata_admin_urls=["http://metadata"])
+    cluster.metadata_stable_leader_id.return_value = 1
+    admin = Mock()
+    admin.post.return_value = Mock(status_code=202)
+    active = Mock(status_code=200, ok=True)
+    active.json.return_value = {
+        "phase": "active",
+        "table_id": 17,
+        "generation": 4,
+        "catalog_epoch": 25,
+    }
+    observe = Mock(
+        side_effect=[
+            Mock(status_code=503, ok=False, text="DeadlineExceeded"),
+            Mock(status_code=503, ok=False, text="MetadataSnapshotUnavailable"),
+            active,
+        ]
+    )
+    monkeypatch.setattr(requests, "post", observe)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    assert _install_tenant_policy(cluster, admin, 17)["policy_generation"] == 4
+    assert admin.post.call_count == 3
+    assert observe.call_count == 3
+    for request in observe.call_args_list:
+        assert request.kwargs["json"] == {"policy_publication_status": 17}
+
+    observe.side_effect = [Mock(status_code=503, ok=False, text="OtherFailure")]
+    with pytest.raises(AssertionError, match="OtherFailure"):
+        _install_tenant_policy(cluster, admin, 17)
 
 
 def _install_document_cluster(
