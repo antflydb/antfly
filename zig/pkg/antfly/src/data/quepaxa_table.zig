@@ -2767,6 +2767,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
             const required = requiredWriteCapabilities(req);
             if (required != 0) try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, required });
+            try self.apply.requireProposalJournalReaders(req);
 
             var prepared_json: ?[]u8 = null;
             defer if (prepared_json) |bytes| a.free(bytes);
@@ -3967,7 +3968,7 @@ fn hasOnlyPlainFullText(a: std.mem.Allocator, indexes_json: []const u8) bool {
 // These checks use the catalog contract and queue logic without a physical DB.
 const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
-    test "QuePaxa guarded admission requires producer seals independently of catalog effects" {
+    test "QuePaxa slot admission distinguishes guarded vectors from catalog readers" {
         const t = std.testing;
         try t.expectEqual(4, @popCount(linked_storage_capabilities));
         var req: types.BatchRequest = .{ .online_source = .{ .admit = .{ .scope = .{
@@ -3978,14 +3979,47 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         } } } };
         try t.expectEqual(0, requiredWriteCapabilities(req));
         const admission = &req.online_source.?.admit;
-        admission.guarded_vectors = true;
-        try t.expectEqual(guarded_vector_capability, requiredWriteCapabilities(req));
-        admission.artifact_catalog = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = protocol.model_rotation_protocol };
-        try t.expectEqual(guarded_vector_capability | model_rotation_capability, requiredWriteCapabilities(req));
-        admission.artifact_catalog.?.effect_protocol = protocol.ordered_repair_protocol;
-        try t.expectEqual(guarded_vector_capability | model_rotation_capability | ordered_repair_capability, requiredWriteCapabilities(req));
-        admission.guarded_vectors = false;
-        try t.expectEqual(model_rotation_capability | ordered_repair_capability, requiredWriteCapabilities(req));
+        const inventory = local.storage_db_artifact_inventory;
+        admission.ttl_sources = true;
+        admission.context_audiences = true;
+        admission.artifact_catalog = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.multi_literal_protocol };
+        // All three floors are valid guarded cuts, including catalogs that
+        // predate rotating models. Only installation probes every voter.
+        for ([_]u16{ inventory.multi_literal_protocol, inventory.model_rotation_protocol, inventory.ordered_repair_protocol }, [_]u64{ 0, model_rotation_capability, model_rotation_capability | ordered_repair_capability }) |floor, readers| {
+            admission.artifact_catalog.?.effect_protocol = floor;
+            admission.guarded_vectors = false;
+            try req.online_source.?.validate();
+            try t.expectEqual(readers, requiredWriteCapabilities(req));
+            admission.guarded_vectors = true;
+            try req.online_source.?.validate();
+            try t.expectEqual(readers | guarded_vector_capability, requiredWriteCapabilities(req));
+
+            const receiver: types.BatchRequest = .{ .merge_checkpoint = .{
+                .kind = .begin_copy,
+                .transition_id = admission.scope.fence.transition_id,
+                .donor_group_id = 1,
+                .receiver_group_id = 2,
+                .receiver_base_start = "m",
+                .receiver_base_end = "z",
+                .merged_start = "a",
+                .merged_end = "z",
+                .page_source = .{
+                    .namespace = admission.scope.fence.namespace,
+                    .pin_digest = @splat(1),
+                    .applied_index = 9,
+                    .retention = .{ .epoch = 1, .after_sequence = 1 },
+                    .artifact_catalog = admission.artifact_catalog,
+                },
+            } };
+            try t.expectEqual(readers, requiredWriteCapabilities(receiver));
+            try t.expectEqual(0, requiredWriteCapabilities(.{ .merge_page = .{
+                .source = receiver.merge_checkpoint.?.page_source.?,
+                .sequence = 1,
+                .phase = .rows,
+                .exhausted = false,
+                .digest = @splat(0),
+            } }));
+        }
     }
 
     test "OCR recovery catalog sets the QuePaxa decoder floor without DAG activation" {

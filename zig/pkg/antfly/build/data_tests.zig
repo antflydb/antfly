@@ -44,6 +44,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("history-control-apply-test", "Verify native retention completion precedes shared Raft applied publication").dependOn(&history_apply_tests.run(b).step);
     const lib_data_runtime_default_filters = [_][]const u8{
         "OCR recovery catalog",
+        "QuePaxa slot admission distinguishes guarded vectors",
         "SQL drop retirement control retains ordered timestamps and requires every applying decoder",
         "document retirement binds source definition and requires every data applying decoder",
         "raft DAG",
@@ -256,6 +257,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "raft proposal preserves isolated catalog admission through document revision negotiation",
         "raft proposal preserves guarded graph cleanup through document revision negotiation",
         "raft model protocol preflight checks the artifact reader independently of the batch floor",
+        "standby journal readers follow the publishing primary",
         "raft cleanup protocol preflight rejects mixed decoders and rechecks upgraded peers",
         "online merge admission distinguishes unsupported peers and fences leader authority",
         "distributed online merge admission declines both owners and direct source proposals",

@@ -7394,6 +7394,41 @@ class GuardedVectorMergePolicy(unittest.TestCase):
             function_flow(state, "updateAllowed"),
         )
 
+    def test_journal_admission_follows_the_publishing_standby_on_both_backends(self):
+        server = (self.server / "data/runtime.zig").read_text()
+        mounted = (self.server / "data/quepaxa_table.zig").read_text()
+        self.assertIn(
+            "tryself.requireArtifactJournalStandbys(req);",
+            function_flow(server, "proposeRaftBatchGroupAttempt"),
+        )
+        self.assertIn(
+            "tryself.apply.requireProposalJournalReaders(req);",
+            function_flow(mounted, "batchRouted"),
+        )
+        for check in (
+            "requireArtifactJournalStandbys",
+            "requireProposalJournalReaders",
+        ):
+            self.assertIn(
+                "requiredArtifactJournalReader(req)orelsereturn;",
+                function_flow(server, check),
+            )
+        self.assertIn(
+            "apply_sm.artifact_journal_readers = self.artifactJournalReaders();", server
+        )
+        self.assertIn(
+            "self.hot_standby_cfg.mirrorPrimary()",
+            function_flow(server, "hotStandbyPrimaryMirror"),
+        )
+        self.assertIn("self.config.mirrorPrimary()", server)
+        self.ordered(
+            function_flow(server, "requiredArtifactJournalReader"),
+            "types.requiresOrderedRepairReader(req)",
+            "api.ordered_repair_reader",
+            "types.requiresModelRotationReader(req)",
+            "api.model_rotation_reader",
+        )
+
     def test_guarded_catalog_and_data_authority_require_all_members_at_admission(self):
         # Catalog progression can retry on quorum after admission. A data
         # decoder version alone cannot authorize sealing a producer catalog.
@@ -7438,6 +7473,7 @@ class GuardedVectorMergePolicy(unittest.TestCase):
             "trymerge_write.validate(req,merge.state,group);",
             "constrequired=requiredWriteCapabilities(req);",
             "if(required!=0)tryquorum.run(.admission,Peer.requireAllCapabilities,.{self.peer,required});",
+            "tryself.apply.requireProposalJournalReaders(req);",
             ".work_token=work_token,",
             ".control=private_control,",
             "tryself.submitQueuedRows(",

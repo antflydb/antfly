@@ -1738,6 +1738,9 @@ pub const RaftTableApplyStateMachine = struct {
 
     alloc: std.mem.Allocator,
     write_source: antfly.public_api.ProvisionedTableWriteSource,
+    // Mounted QuePaxa proposals and Raft share the server's live standby
+    // configuration. Replay never depends on a standby's current capabilities.
+    artifact_journal_readers: ?ArtifactJournalReaders = null,
     /// Borrowed from DataServer. One process-scoped owner must serve API reads,
     /// direct writes, Raft apply, HA replay, and snapshot publication so those
     /// paths cannot open competing physical DB owners.
@@ -1778,6 +1781,15 @@ pub const RaftTableApplyStateMachine = struct {
     read_barriers_retired_total: std.atomic.Value(u64) = .init(0),
     read_barriers_active: std.atomic.Value(u64) = .init(0),
     test_faults: TestFaults = .{},
+
+    pub fn requireProposalJournalReaders(self: *const RaftTableApplyStateMachine, req: antfly.db.types.BatchRequest) !void {
+        const format = DataServer.requiredArtifactJournalReader(req) orelse return;
+        if (self.artifact_journal_readers) |readers| {
+            if (!readers.supports(format)) return error.TableTopologyProtocolUpgradeRequired;
+        } else if (self.write_source.hot_standby_async_mirror != null) {
+            return error.TableTopologyProtocolUpgradeRequired;
+        }
+    }
 
     fn admitMembership(ptr: *anyopaque, context: raft_engine.core.ProposalAdmission.Context) anyerror!void {
         const self: *RaftTableApplyStateMachine = @ptrCast(@alignCast(ptr));
@@ -9607,6 +9619,28 @@ pub const DataServerHotStandbyConfig = struct {
     primary_sync_policy: hot_standby_protocol.primary.SyncPolicy = .{},
     primary_sync_wait: HotStandbySyncWaitConfig = .{},
     standby_replication: ?HotStandbyStandbyReplicationConfig = null,
+
+    fn mirrorPrimary(self: *const DataServerHotStandbyConfig) ?*hot_standby_protocol.primary.Primary {
+        if (self.admin_context) |ctx| {
+            if (ctx.standby != null) return null;
+            if (ctx.primary) |primary| return primary;
+        }
+        return self.internal_primary;
+    }
+};
+
+const ArtifactJournalReaders = struct {
+    // Borrow the configuration, never a particular primary or slot list.
+    // Promotion can replace the publisher while a mounted voter stays live.
+    config: *const DataServerHotStandbyConfig,
+    mutex: *std.atomic.Mutex,
+
+    fn supports(self: ArtifactJournalReaders, format: u32) bool {
+        lockAtomic(self.mutex);
+        defer self.mutex.unlock();
+        const primary = self.config.mirrorPrimary() orelse return true;
+        return primary.slots.supportsArtifactJournalFormat(primary.identity.timeline_id, format);
+    }
 };
 
 pub const HotStandbySeedSnapshotRequest = struct {
@@ -17966,6 +18000,7 @@ pub const DataServer = struct {
         }
         if (self.data_raft_apply) |apply_sm| {
             apply_sm.write_source.structural_reconcile_node_id = self.write_source.structural_reconcile_node_id;
+            apply_sm.artifact_journal_readers = self.artifactJournalReaders();
             _ = apply_sm.write_source.withReplicaRetirementOwnership(self.replicaRetirementOwnership());
             apply_sm.attachProvisionedStorage(&self.provisioned_storage);
             if (comptime linked_storage) {
@@ -20559,12 +20594,8 @@ pub const DataServer = struct {
     }
 
     fn hotStandbyPrimaryMirror(self: *DataServer) ?antfly.db.ReplicationAsyncEffectMirror {
-        if (self.hot_standby_cfg.admin_context) |ctx| {
-            if (ctx.standby != null) return null;
-            if (ctx.primary) |primary| return self.hotStandbyPrimaryMirrorFor(primary);
-        }
-        if (self.hot_standby_cfg.internal_primary) |primary| return self.hotStandbyPrimaryMirrorFor(primary);
-        return null;
+        const primary = self.hot_standby_cfg.mirrorPrimary() orelse return null;
+        return self.hotStandbyPrimaryMirrorFor(primary);
     }
 
     fn hotStandbyPrimaryMirrorFor(self: *DataServer, primary: *hot_standby_protocol.primary.Primary) antfly.db.ReplicationAsyncEffectMirror {
@@ -33059,7 +33090,7 @@ pub const DataServer = struct {
         return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .activatable_version = ceiling };
     }
 
-    fn requireArtifactJournalStandbys(self: *DataServer, req: antfly.db.types.BatchRequest) !void {
+    fn requiredArtifactJournalReader(req: antfly.db.types.BatchRequest) ?u32 {
         const journaled_upload = if (req.artifact_publication_transport) |upload| upload.standby_journal else false;
         const inherited_intent = if (req.context_dependency) |command| command.carries_inherited_audience else false;
         const inherited_rows = if (req.context_dependency) |command| command.carries_inherited_rows else false;
@@ -33072,7 +33103,7 @@ pub const DataServer = struct {
         const graph_begin = if (req.artifact_publication_transport) |upload| upload.graph_journal else false;
         const restored_artifact_page = if (req.restore_staging) |command| command.carriesArtifactJournalPage() else false;
         const restores_query_lineage = if (req.restore_staging) |command| command.restoresQueryLineage() else false;
-        const format = if (antfly.db.types.requiresOrderedRepairReader(req))
+        return if (antfly.db.types.requiresOrderedRepairReader(req))
             api.ordered_repair_reader
         else if (antfly.db.types.requiresModelRotationReader(req))
             api.model_rotation_reader
@@ -33095,7 +33126,11 @@ pub const DataServer = struct {
         else if (journaled_upload or inherited_intent)
             api.artifact_upload_journal_reader
         else
-            return;
+            null;
+    }
+
+    fn requireArtifactJournalStandbys(self: *DataServer, req: antfly.db.types.BatchRequest) !void {
+        const format = requiredArtifactJournalReader(req) orelse return;
         if (!self.artifactJournalStandbysSupport(format)) return error.TableTopologyProtocolUpgradeRequired;
     }
 
@@ -33103,11 +33138,12 @@ pub const DataServer = struct {
         return self.artifactJournalStandbysSupport(@import("../replication/hot_standby/replication_api.zig").artifact_upload_journal_reader);
     }
 
+    fn artifactJournalReaders(self: *DataServer) ArtifactJournalReaders {
+        return .{ .config = &self.hot_standby_cfg, .mutex = &self.hot_standby_state_mutex };
+    }
+
     fn artifactJournalStandbysSupport(self: *DataServer, format: u32) bool {
-        lockAtomic(&self.hot_standby_state_mutex);
-        defer self.hot_standby_state_mutex.unlock();
-        const primary = self.hot_standby_cfg.internal_primary orelse return true;
-        return primary.slots.supportsArtifactJournalFormat(primary.identity.timeline_id, format);
+        return self.artifactJournalReaders().supports(format);
     }
 
     fn proposeRaftBatchGroupAttempt(
@@ -72832,6 +72868,60 @@ fn consumerTests() type {
                 try std.testing.expectEqual(.unavailable, missing.failure);
                 try std.testing.expectEqualSlices(usize, &.{ 3, 3, 2 }, &fake.probes);
             }
+        }
+
+        test "standby journal readers follow the publishing primary across Raft and QuePaxa admissions" {
+            const t = std.testing;
+            const api = @import("../replication/hot_standby/replication_api.zig");
+            const a = t.allocator;
+            var tmp = t.tmpDir(.{});
+            defer tmp.cleanup();
+            const path = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+            defer a.free(path);
+            const log_path = try std.fmt.allocPrintSentinel(a, "{s}/log", .{path}, 0);
+            defer a.free(log_path);
+            const slots = try std.fmt.allocPrintSentinel(a, "{s}/slots", .{path}, 0);
+            defer a.free(slots);
+            var primary = try hot_standby_protocol.primary.Primary.open(a, log_path.ptr, slots.ptr, .{
+                .cluster_id = 100,
+                .shard_id = 77,
+                .table_id = 7,
+                .timeline_id = 1,
+                .epoch = 1,
+            }, .{});
+            defer primary.close();
+            try primary.createSlot("backup", 0);
+            var server: DataServer = undefined;
+            server.hot_standby_cfg = .{};
+            server.hot_standby_state_mutex = .unlocked;
+            var mounted: RaftTableApplyStateMachine = undefined;
+            mounted.artifact_journal_readers = server.artifactJournalReaders();
+            var req = antfly.db.types.BatchRequest{ .artifact_publication_transport = .{
+                .action = .begin,
+                .model_reader = true,
+                .standby_journal = true,
+            } };
+            try server.requireArtifactJournalStandbys(req);
+            try mounted.requireProposalJournalReaders(req);
+            // The existing mount must observe the new publisher without a reopen.
+            server.hot_standby_cfg.admin_context = .{ .primary = &primary, .primary_node_id = "primary-a" };
+            try t.expectError(error.TableTopologyProtocolUpgradeRequired, server.requireArtifactJournalStandbys(req));
+            try t.expectError(error.TableTopologyProtocolUpgradeRequired, mounted.requireProposalJournalReaders(req));
+            try mounted.requireProposalJournalReaders(.{});
+            primary.slots.observeArtifactJournalFormat("backup", api.model_rotation_reader);
+            try server.requireArtifactJournalStandbys(req);
+            try mounted.requireProposalJournalReaders(req);
+            server.hot_standby_cfg = .{ .internal_primary = &primary };
+            req.artifact_publication_transport.?.repair_reader = true;
+            try t.expectError(error.TableTopologyProtocolUpgradeRequired, server.requireArtifactJournalStandbys(req));
+            try t.expectError(error.TableTopologyProtocolUpgradeRequired, mounted.requireProposalJournalReaders(req));
+            primary.slots.observeArtifactJournalFormat("backup", api.ordered_repair_reader);
+            try server.requireArtifactJournalStandbys(req);
+            try mounted.requireProposalJournalReaders(req);
+            try primary.createSlot("late", 0);
+            try t.expectError(error.TableTopologyProtocolUpgradeRequired, mounted.requireProposalJournalReaders(req));
+            primary.slots.observeArtifactJournalFormat("late", api.ordered_repair_reader);
+            try mounted.requireProposalJournalReaders(req);
         }
 
         test "raft model protocol preflight checks the artifact reader independently of the batch floor" {

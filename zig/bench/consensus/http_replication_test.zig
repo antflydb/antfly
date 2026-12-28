@@ -184,23 +184,29 @@ test "QuePaxa HTTP context activation requires fresh capability evidence from ev
             peer.config.read_capabilities = mask;
         }
     }.run;
-    const required = table.context_capability;
-    const other = required << 1;
+    const installed = table.linked_storage_capabilities;
     const proposer = &cluster.peers[0];
-    for (&cluster.peers) |*peer| setCapabilities(peer, required | other);
+    for (&cluster.peers) |*peer| setCapabilities(peer, installed);
     try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(0));
-    try proposer.requireAllCapabilities(required | other);
+    try proposer.requireAllCapabilities(installed);
+    const guarded = table.guarded_vector_capability | table.model_rotation_capability | table.ordered_repair_capability;
     for (&cluster.peers) |*peer| {
-        // A voter can support the newest snapshot codec yet lack context apply.
-        setCapabilities(peer, other);
-        try proposer.requireDecoderVersion(table.generation_successor_decoder_version);
-        try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(required | other));
-        setCapabilities(peer, required | other);
-        try proposer.requireAllCapabilities(required);
+        // A voter can support the newest snapshot codec yet lack one apply
+        // capability. Neither a previous success nor a majority is sufficient.
+        for ([_]u64{ table.context_capability, table.model_rotation_capability, table.ordered_repair_capability, table.guarded_vector_capability }) |missing| {
+            const required = if (missing == table.context_capability) installed else guarded;
+            setCapabilities(peer, installed & ~missing);
+            try proposer.requireDecoderVersion(table.generation_successor_decoder_version);
+            try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(required));
+            setCapabilities(peer, installed);
+            try proposer.requireAllCapabilities(required);
+            if (missing == table.context_capability) try proposer.requireAllCapabilities(table.context_capability);
+        }
     }
     cluster.stop(2);
     try proposer.requireDecoderQuorum(table.generation_successor_decoder_version);
-    try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(required));
+    try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(table.context_capability));
+    try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(guarded));
 }
 
 test "QuePaxa HTTP excludes voters preparing to drain from overlapping maintenance" {
