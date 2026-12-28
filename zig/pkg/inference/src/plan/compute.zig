@@ -683,6 +683,11 @@ pub const PlanCompute = struct {
     /// Calls between handing a command frame's encoded part to the device
     /// (`streamInterval`); null until first asked.
     stream_interval: ?usize = null,
+    /// A guided forward runs its pending calls every this many nodes
+    /// instead of only where the host needs an answer, so the device starts
+    /// while the host is still recording. 0 waits for the segment's end.
+    /// `ANTFLY_INFERENCE_PLAN_SEGMENT_NODES`.
+    segment_nodes: usize = 0,
     /// The value the call ending this segment reads to the host.
     readback: ?*Handle = null,
     /// Frames submit without waiting; each waits for its predecessor first
@@ -733,6 +738,7 @@ pub const PlanCompute = struct {
         };
         if (options.regions == .fallback) self.vtable.regions = fallbackRegions(&inner.vtable.regions);
         self.sync_profile = options.profile and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLAN_PROFILE_SYNC", false);
+        if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_SEGMENT_NODES")) |value| self.segment_nodes = std.fmt.parseInt(usize, value, 10) catch 0;
         for (inner.vtable.regions.plan_segment.step_ops) |name| {
             if (std.meta.stringToEnum(Op, name)) |op| self.step_ops.insert(op);
         }
@@ -3697,6 +3703,10 @@ fn Wrapper(comptime op: Op) type {
             self.nodes.appendAssumeCapacity(node);
             for (inputs) |input| input.pending_uses += 1;
             self.stats.nodes += 1;
+            if (self.segment_nodes != 0 and self.guide != null and self.guide_ok and self.nodes.items.len >= self.segment_nodes) {
+                self.flush_cause = "segment_nodes";
+                try self.flush();
+            }
             return value;
         }
 
