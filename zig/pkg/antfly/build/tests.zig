@@ -8613,9 +8613,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const native_vector_store_tests = b.addTest(.{
         .root_module = native_vector_store_test_mod,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        // The broad "vector block" filter also selects DB catalog tests.
-        // Keep readiness and physical ordering on the DB root above.
-        .filters = &.{ "storage.vector_block_store", "vector block member binding", "vector WAL", "native compaction", "sealed vector", "empty vector authority", "owned staged base", "cold projection workers", "source vector payloads adaptive", "source vector payloads detached", "enrolled source vector payloads", "source vector payloads physical inventory" },
+        // Select physical stores here. The catalog's WAL publication tests
+        // need the DB owner and its resolver and vector dependencies.
+        .filters = &.{ "storage.vector_block_store", "storage.vector_wal_view", "enrolled posting vector WAL", "vector block member binding", "native compaction", "sealed vector", "empty vector authority", "owned staged base", "cold projection workers", "source vector payloads adaptive", "source vector payloads detached", "enrolled source vector payloads", "source vector payloads physical inventory" },
     });
     const run_native_vector_store_tests = b.addRunArtifact(native_vector_store_tests);
     const native_vector_store_test_step = b.step("vector-block-store-test", "Run native vector segment publication and recovery tests");

@@ -668,6 +668,8 @@ pub const Store = struct {
     poisoned: bool,
     // Volatile admission estimate only. Reopening starts without a sample.
     last_state_batch_bytes: u64 = 0,
+    idle_observed_bytes: u64 = 0,
+    idle_wal_owner: bool = false,
     // Exercise the actual pre-append rejection and retry without forging
     // committed offsets or allocating a format-sized WAL in each test.
     test_wal_capacity: if (builtin.is_test) u64 else void = if (builtin.is_test) max_wal_bytes else {},
@@ -752,6 +754,7 @@ pub const Store = struct {
 
         var store: Store = .{
             .read_only = read_only,
+            .idle_wal_owner = mode == .writer,
             .protection = if (scope) |key| key.derive() else null,
             .wal_protection = if (scope) |key| key.walOwner() else null,
             .alloc = alloc,
@@ -955,6 +958,63 @@ pub const Store = struct {
         self.alloc.free(bytes);
     }
 
+    fn idleWalTip(self: *const Store) ?frames.IdleWal.Tip {
+        const base = self.checkpoint orelse return null;
+        if (!self.idle_wal_owner or self.read_only or self.poisoned or self.wal_protection == null or
+            self.wal_generation != base.wal_generation or self.wal_committed_bytes <= base.wal_committed_bytes) return null;
+        return .{
+            .base = base.latestSegmentGeneration(),
+            .generation = self.wal_generation,
+            .published = base.wal_committed_bytes,
+            .committed = self.wal_committed_bytes,
+            .sealed = base.sealedWalBytes(),
+            .covered = self.covered_source_sequence,
+            .last_batch = self.last_committed_batch orelse return null,
+        };
+    }
+
+    /// One unchanged interval avoids scanning, syncing or rewriting CURRENT
+    /// for an index that is still receiving coverage or mutation batches.
+    pub fn captureIdleWal(self: *Store) !?frames.IdleWal {
+        const tip = self.idleWalTip() orelse return null;
+        if (tip.committed > max_wal_bytes) return error.PostingWalTooLarge;
+        if (self.idle_observed_bytes != tip.committed) {
+            self.idle_observed_bytes = tip.committed;
+            return null;
+        }
+        return .{
+            .alloc = self.alloc,
+            .path = try self.walPathAlloc(tip.generation),
+            .scope = self.wal_protection.?,
+            .tip = tip,
+        };
+    }
+
+    pub fn publishIdleWal(self: *Store, pending: *const frames.IdleWal, verification: anyerror!void) !bool {
+        const tip = self.idleWalTip() orelse return false;
+        const path = try self.walPathAlloc(tip.generation);
+        defer self.alloc.free(path);
+        if (!pending.matches(tip, path, &self.wal_protection.?)) return false;
+        try verification;
+        var durable = self.checkpoint.?;
+        durable.wal_committed_bytes = tip.committed;
+        const current = try self.currentPathAlloc();
+        defer self.alloc.free(current);
+        const control = try self.storage.readFileAlloc(self.alloc, current, max_control_bytes + frames.manifest_overhead + 1);
+        defer self.freeWal(control);
+        var key = frames.postingControlScope(&self.wal_protection.?);
+        defer key.deinit();
+        const plain = try frames.openControl(&key, control, frames.posting_manifest_magic);
+        if (!std.mem.eql(u8, plain, &self.checkpoint.?.encode())) return error.InvalidPostingWalBoundary;
+        try pending.fence(self.storage);
+        self.publishCurrent(current, &durable.encode()) catch |err| {
+            self.poisoned = err == error.GenerationPublicationDurabilityUncertain;
+            return err;
+        };
+        self.checkpoint = durable;
+        return true;
+    }
+
     pub fn sealWalForCheckpoint(self: *Store) !bool {
         return self.sealWalForCheckpointMeasured(null);
     }
@@ -1007,6 +1067,7 @@ pub const Store = struct {
         if (timings) |t| t.current_ns = clock.monotonicNs() -| publishing;
         self.checkpoint = checkpoint;
         self.wal_generation = next_generation;
+        self.idle_observed_bytes = 0;
         return true;
     }
 
@@ -1766,6 +1827,7 @@ pub const Store = struct {
         next.checkpoint = next_checkpoint;
         next.wal_generation = next_wal_generation;
         next.wal_committed_bytes = next_wal_bytes;
+        next.idle_observed_bytes = 0;
         next.wal_has_state_records = tail_has_state_records;
         next.last_committed_batch = tail_last_committed_batch;
         next.covered_source_sequence = tail_covered_source_sequence;
@@ -3491,6 +3553,81 @@ test "enrolled HBC posting metadata reuses authenticated index pages" {
         const last = (try rows.get(a, view, .metadata, count, vectors.max_query_bytes)).?;
         try std.testing.expectEqual(count, std.mem.readInt(u64, last[0..8], .little));
     }
+}
+
+test "enrolled posting vector WAL idle publication coalesces coverage and rejects changed cuts" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(39), @splat(107));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    const scope = try DirectoryScope.init(&parent, "profiles");
+    var writer = posting_segment.Writer.init(a);
+    defer writer.deinit();
+    try writer.appendBaseAt(7, 1, "private-posting");
+    const bytes = try writer.build();
+    defer a.free(bytes);
+    const current = try checkpointCurrentPathAlloc(a, root);
+    defer a.free(current);
+    var store = try Store.openScoped(a, storage, root, false, scope);
+    defer store.deinit();
+    try store.publishCheckpoint(1, 1, bytes);
+    try store.appendCoverage(1, 2, .{});
+    try std.testing.expect(try store.sealWalForCheckpoint());
+    try store.appendCoverage(2, 3, .{});
+    const original = store.checkpoint.?;
+    try std.testing.expect((try store.captureIdleWal()) == null);
+    var stale = (try store.captureIdleWal()).?;
+    defer stale.deinit();
+    const checked = stale.verify(frame_magic);
+    try store.appendCoverage(3, 4, .{ .sync = false });
+    try std.testing.expect(!try store.publishIdleWal(&stale, checked));
+    try std.testing.expect((try store.captureIdleWal()) == null);
+    {
+        var retained = try Store.openScoped(a, storage, root, true, scope);
+        defer retained.deinit();
+        try std.testing.expect((try retained.captureIdleWal()) == null);
+        try std.testing.expectEqual(original.wal_committed_bytes, retained.checkpoint.?.wal_committed_bytes);
+    }
+    {
+        var serving = try Store.openScopedWithSegments(a, storage, root, false, false, scope);
+        defer serving.deinit();
+        try std.testing.expect((try serving.store.captureIdleWal()) == null);
+    }
+    var pending = (try store.captureIdleWal()).?;
+    defer pending.deinit();
+    try std.testing.expect(try store.publishIdleWal(&pending, pending.verify(frame_magic)));
+    try std.testing.expect((try store.captureIdleWal()) == null);
+    const pin = try storage.readFileAlloc(a, current, max_control_bytes + frames.manifest_overhead + 1);
+    defer a.free(pin);
+    {
+        var reader = try Store.openScoped(a, storage, root, true, scope);
+        defer reader.deinit();
+        var expected = original;
+        expected.wal_committed_bytes = store.wal_committed_bytes;
+        try std.testing.expectEqualSlices(u8, &expected.encode(), &reader.checkpoint.?.encode());
+        try std.testing.expectEqual(@as(u64, 4), reader.covered_source_sequence);
+    }
+
+    // Physical growth after verification must not be called committed.
+    try store.appendCoverage(4, 5, .{});
+    try std.testing.expect((try store.captureIdleWal()) == null);
+    var changed = (try store.captureIdleWal()).?;
+    defer changed.deinit();
+    try changed.verify(frame_magic);
+    try storage.appendFileAbsolute(a, changed.path, "AF", false);
+    try std.testing.expectError(error.InvalidVectorWalExtent, store.publishIdleWal(&changed, {}));
+    try std.testing.expectError(error.InvalidVectorWalExtent, changed.verify(frame_magic));
+    const same = try storage.readFileAlloc(a, current, max_control_bytes + frames.manifest_overhead + 1);
+    defer a.free(same);
+    try std.testing.expectEqualSlices(u8, pin, same);
 }
 
 test "enrolled posting vector WAL recovery publishes only the durable replay boundary" {

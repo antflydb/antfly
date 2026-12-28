@@ -70,6 +70,7 @@ const resource_manager_mod = @import("../../resource_manager.zig");
 const vector_block_store_mod = @import("../../vector_block_store.zig");
 const native_read_scratch_pool = @import("../../native_read_scratch_pool.zig");
 const posting_segment_store_mod = @import("../../posting_segment_store.zig");
+const wal_frames = @import("../../protected_vector_wal.zig");
 const vector_block_mod = @import("antfly_vectorindex").vector_block;
 const leann_store_mod = @import("../../leann_store.zig");
 const leann_replicated_mod = @import("../../leann_replicated.zig");
@@ -1371,6 +1372,10 @@ pub const SharedVectorBlockGeneration = struct {
     member_bindings: ?*vector_block_store_mod.member_bindings.Cache = null,
     refs: @import("antfly_platform").atomic.Value(u64) = .init(1),
 
+    // Only idle_wal_mu accesses this field. Query leases and WAL successors
+    // retain the immutable opened state, never the publication observation.
+    idle_wal: enum { fresh, observed, published } = .fresh,
+
     fn create(alloc: Allocator, opened: vector_block_store_mod.Opened) !*SharedVectorBlockGeneration {
         const generation = try alloc.create(SharedVectorBlockGeneration);
         generation.* = .{
@@ -1591,6 +1596,8 @@ pub const IndexManager = struct {
     // detached checkpoint construction.
     native_backup_pin_mu: std.atomic.Mutex = .unlocked,
     vector_block_build_mu: std.atomic.Mutex = .unlocked,
+    idle_wal_mu: std.atomic.Mutex = .unlocked,
+    idle_posting_cursor: usize = 0,
     // A snapshot builder writes its reserved immutable generation without
     // holding vector_block_build_mu. WAL appends remain online, while this bit
     // prevents those appenders and idle maintenance from consuming the same
@@ -5215,6 +5222,10 @@ pub const IndexManager = struct {
     fn clearVectorBlockGeneration(self: *IndexManager) void {
         self.lockAtomicWithBackoff(&self.native_backup_pin_mu);
         defer self.native_backup_pin_mu.unlock();
+        self.clearVectorBlockGenerationLocked();
+    }
+
+    fn clearVectorBlockGenerationLocked(self: *IndexManager) void {
         self.lockAtomicWithBackoff(&self.vector_block_generation_mu);
         const previous = self.vector_block_generation;
         self.vector_block_generation = null;
@@ -12784,6 +12795,118 @@ pub const IndexManager = struct {
         if (!entry.apply_mutex.tryLock()) return true;
         defer entry.apply_mutex.unlock();
         return entry.index.advanceServingCheckpoint();
+    }
+
+    /// Catalog lifetime is pinned by the writer. Bound each turn to the
+    /// shared vector WAL and one posting WAL, rotating past busy siblings.
+    /// No table apply, backup or index writer gate spans a WAL scan.
+    pub fn publishIdleWalBoundaries(self: *IndexManager, table_apply: *apply_rw_lock_mod.ApplyRwLock) !void {
+        if (self.protection.owner() == null or !self.idle_wal_mu.tryLock()) return;
+        defer self.idle_wal_mu.unlock();
+        // Avoid a full scan when a backup or an existing publisher already
+        // owns this turn. Final admission below is still mandatory.
+        if (!self.native_backup_pin_mu.tryLock()) return;
+        self.native_backup_pin_mu.unlock();
+        try self.publishIdleVectorWal();
+        const entries = self.dense_indexes.items;
+        for (0..@min(entries.len, 8)) |_| {
+            const i = self.idle_posting_cursor % entries.len;
+            self.idle_posting_cursor = i + 1;
+            const entry = &entries[i];
+            if (self.repairUnavailable(entry.config.name)) continue;
+            var incarnation: u64 = undefined;
+            var pending = blk: {
+                const claim = idlePostingWriter(entry, table_apply) orelse continue;
+                defer claim.release();
+                incarnation = entry.capture_incarnation;
+                break :blk (try claim.writer.captureIdleWal()) orelse continue;
+            };
+            defer pending.deinit();
+            const checked = pending.verify(wal_frames.posting_frame_magic);
+            if (self.repairUnavailable(entry.config.name) or !self.native_backup_pin_mu.tryLock()) return;
+            defer self.native_backup_pin_mu.unlock();
+            const claim = idlePostingWriter(entry, table_apply) orelse return;
+            defer claim.release();
+            if (entry.capture_incarnation != incarnation) return;
+            _ = try claim.writer.publishIdleWal(&pending, checked);
+            return;
+        }
+    }
+
+    // Split pruning and external bulk-session transitions own table apply.
+    // Replay owns entry apply. Checkpoint completion can replace the writer
+    // under the build mutex. Acquire all three without waiting, and release
+    // them together before verification, including on every early return.
+    const IdlePostingClaim = struct {
+        table_apply: *apply_rw_lock_mod.ApplyRwLock,
+        entry: *DenseIndex,
+        writer: *posting_segment_store_mod.Store,
+
+        fn release(self: IdlePostingClaim) void {
+            self.entry.index.experimental_posting_checkpoint_build_mu.unlock();
+            self.entry.apply_mutex.unlock();
+            self.table_apply.unlockShared();
+        }
+    };
+
+    fn idlePostingWriter(entry: *DenseIndex, table_apply: *apply_rw_lock_mod.ApplyRwLock) ?IdlePostingClaim {
+        if (!table_apply.tryLockShared()) return null;
+        var claimed = false;
+        defer if (!claimed) table_apply.unlockShared();
+        if (!entry.apply_mutex.tryLock()) return null;
+        defer if (!claimed) entry.apply_mutex.unlock();
+        const index = entry.index;
+        if (!denseIndexUsesVectorBlocks(entry) or !index.experimentalPostingWalAuthoritative()) return null;
+        if (!index.experimental_posting_checkpoint_build_mu.tryLock()) return null;
+        defer if (!claimed) index.experimental_posting_checkpoint_build_mu.unlock();
+        if (!index.experimental_posting_sidecar_managed or index.experimental_posting_checkpoint_build != null or
+            index.posting_wal_rejected.load(.acquire) or index.experimental_posting_cache_capture_active.load(.acquire) or
+            index.experimental_posting_maintenance_capture_active or index.lsmSessionBatchingActive() or
+            index.experimentalPostingMutationCaptureActive()) return null;
+        const writer = if (index.experimental_posting_write_store) |*live| live else return null;
+        claimed = true;
+        return .{ .table_apply = table_apply, .entry = entry, .writer = writer };
+    }
+
+    fn vectorWalWriterBusy(self: *IndexManager) bool {
+        return self.vector_block_projection_dirty.load(.acquire) or
+            self.vector_block_base_staging.load(.acquire) or self.vector_block_stable_tip_finalizing.load(.acquire);
+    }
+
+    fn publishIdleVectorWal(self: *IndexManager) !void {
+        if (self.vector_block_storage == null or self.vectorWalWriterBusy() or !self.vector_block_build_mu.tryLock()) return;
+        const current = blk: {
+            defer self.vector_block_build_mu.unlock();
+            // A thread-local query session can hold a historical generation.
+            // Only the manager's installed generation is eligible here.
+            if (!self.vector_block_generation_mu.tryLock()) return;
+            defer self.vector_block_generation_mu.unlock();
+            const live = self.vector_block_generation orelse return;
+            if (live.idle_wal == .published or !try live.opened.store.needsIdleWalPublication()) return;
+            if (live.idle_wal == .fresh) {
+                live.idle_wal = .observed;
+                return;
+            }
+            live.retain();
+            break :blk live;
+        };
+        defer current.release();
+        var pending = (try current.opened.store.captureIdleWal()) orelse return;
+        defer pending.deinit();
+        const checked = pending.verify(wal_frames.frame_magic);
+        if (!self.vector_block_build_mu.tryLock()) return;
+        defer self.vector_block_build_mu.unlock();
+        if (self.vectorWalWriterBusy() or !self.native_backup_pin_mu.tryLock()) return;
+        defer self.native_backup_pin_mu.unlock();
+        // Installation and retirement both require the backup pin. A racing
+        // append can have changed the extent or retired the path entirely.
+        if (self.vector_block_generation != current) return;
+        try checked;
+        const published = current.opened.store.publishIdleWal(&pending) catch |err| {
+            if (err == error.GenerationPublicationDurabilityUncertain) self.clearVectorBlockGenerationLocked();
+            return err;
+        };
+        if (published) current.idle_wal = .published;
     }
 
     /// Completion-only lane: never admits a new build or performs optional
@@ -44758,6 +44881,134 @@ test "restored native projection certifies the same cut before and after pointer
         try write(manager.generationContext(), alloc, target, generation_id + 1, name, config, sequence, .dense_native_v2);
         try std.testing.expectError(error.IndexGenerationManifestMismatch, publish(alloc, root, name, config, sequence, generation, protection));
     }
+}
+
+test "IndexManager encrypted vector WAL idle publication ignores busy and superseded writers" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(path);
+    var native = try lsm_backend_mod.NativeStorage.init(alloc, .threaded);
+    defer native.deinit();
+    var parent = lsm_backend_mod.WalProtection.initForDirectory(io, &@splat(42), @splat(17));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    var manager = try IndexManager.initWithOptions(alloc, path, .{ .vector_block_storage = native.storage() });
+    defer manager.deinit();
+    var table_apply: apply_rw_lock_mod.ApplyRwLock = .{};
+    manager.protection = .{ .directory = &parent };
+    const root = try manager.vectorBlockRootAlloc();
+    defer alloc.free(root);
+    const binding = manager.protection.vectors();
+    {
+        var writer = try vector_block_store_mod.Store.openWriter(alloc, native.storage(), root, binding);
+        defer writer.deinit();
+        try writer.publishEmptyBase(1, 0, .{ .shard_count = 1 });
+    }
+    const opened = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), root, binding, false, null);
+    manager.installVectorBlockGeneration(try manager.createVectorBlockGeneration(opened));
+    try std.testing.expect(try manager.advanceVectorBlockCoverage(1));
+    try manager.publishIdleWalBoundaries(&table_apply);
+    try std.testing.expect(try manager.advanceVectorBlockCoverage(2));
+    const held = manager.testVectorBlockSnapshot().?;
+    defer held.release();
+    const committed = held.opened.store.wal_committed_bytes;
+    try manager.publishIdleWalBoundaries(&table_apply);
+    {
+        try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+        defer manager.native_backup_pin_mu.unlock();
+        try manager.publishIdleWalBoundaries(&table_apply);
+    }
+    try std.testing.expect(manager.vector_block_generation == held);
+    try std.testing.expect(held.idle_wal == .observed);
+    try manager.publishIdleWalBoundaries(&table_apply);
+    try std.testing.expect(held.idle_wal == .published);
+    try std.testing.expectEqual(@as(u64, 0), held.opened.store.manifest.?.wal_committed_bytes);
+    try std.testing.expectEqual(@as(u64, 2), held.opened.store.covered_source_sequence);
+    try manager.publishIdleWalBoundaries(&table_apply);
+    try std.testing.expect(manager.vector_block_generation == held);
+    var reader = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), root, binding, true, null);
+    defer reader.deinit();
+    try std.testing.expectEqual(committed, reader.store.manifest.?.wal_committed_bytes);
+    // Another append inherits the immutable original serving manifest.
+    try std.testing.expect(try manager.advanceVectorBlockCoverage(3));
+    try manager.publishIdleWalBoundaries(&table_apply);
+    try manager.publishIdleWalBoundaries(&table_apply);
+    var fresh = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), root, binding, true, null);
+    defer fresh.deinit();
+    try std.testing.expect(fresh.store.wal_committed_bytes > committed);
+    try std.testing.expectEqual(fresh.store.wal_committed_bytes, fresh.store.manifest.?.wal_committed_bytes);
+    try std.testing.expectEqual(committed, reader.store.manifest.?.wal_committed_bytes);
+}
+
+test "IndexManager posting vector WAL idle publication yields to split and checkpoint owners" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(path);
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+    var primary = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer primary.close();
+    var parent = lsm_backend_mod.WalProtection.initForDirectory(io, &@splat(41), @splat(13));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    var manager = try IndexManager.init(alloc, path);
+    defer manager.deinit();
+    manager.protection = .{ .directory = &parent };
+    try manager.addAllNoBackfill(&primary, &.{.{
+        .name = "profiles",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}",
+    }});
+    const entry = manager.denseIndex("profiles").?;
+    entry.index.setExperimentalPostingAuthorityTransitionPermitted(true);
+    try entry.index.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
+    try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(1, .{});
+    const store = &entry.index.experimental_posting_write_store.?;
+    const committed = store.wal_committed_bytes;
+    const floor = store.checkpoint.?.wal_committed_bytes;
+    try std.testing.expect(store.wal_protection != null and committed > floor);
+    var table_apply: apply_rw_lock_mod.ApplyRwLock = .{};
+    {
+        try std.testing.expect(table_apply.tryLockExclusive());
+        defer table_apply.unlockExclusive();
+        try manager.publishIdleWalBoundaries(&table_apply);
+    }
+    {
+        try std.testing.expect(entry.index.experimental_posting_checkpoint_build_mu.tryLock());
+        defer entry.index.experimental_posting_checkpoint_build_mu.unlock();
+        try manager.publishIdleWalBoundaries(&table_apply);
+    }
+    {
+        store.wal_committed_bytes = posting_segment_store_mod.max_wal_bytes + 1;
+        defer store.wal_committed_bytes = committed;
+        try std.testing.expectError(error.PostingWalTooLarge, manager.publishIdleWalBoundaries(&table_apply));
+    }
+    try std.testing.expectEqual(@as(u64, 0), store.idle_observed_bytes);
+    {
+        const claim = IndexManager.idlePostingWriter(entry, &table_apply) orelse return error.TestUnexpectedResult;
+        defer claim.release();
+        try std.testing.expect(!table_apply.tryLockExclusive());
+        try std.testing.expect(!entry.apply_mutex.tryLock());
+        try std.testing.expect(!entry.index.experimental_posting_checkpoint_build_mu.tryLock());
+    }
+    try manager.publishIdleWalBoundaries(&table_apply);
+    try std.testing.expectEqual(committed, store.idle_observed_bytes);
+    {
+        try std.testing.expect(entry.apply_mutex.tryLock());
+        defer entry.apply_mutex.unlock();
+        try manager.publishIdleWalBoundaries(&table_apply);
+    }
+    try std.testing.expectEqual(floor, store.checkpoint.?.wal_committed_bytes);
+    try manager.publishIdleWalBoundaries(&table_apply);
+    try std.testing.expectEqual(committed, store.checkpoint.?.wal_committed_bytes);
+    try std.testing.expect(table_apply.tryLockExclusive());
+    table_apply.unlockExclusive();
 }
 
 fn checkRestoredNativeGeneration(protection: db_config.IndexProtection) !void {

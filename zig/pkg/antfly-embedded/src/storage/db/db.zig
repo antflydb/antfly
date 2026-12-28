@@ -51059,7 +51059,14 @@ pub const DB = struct {
 
     pub fn runVectorBlockMaintenanceForIdle(self: *DB) !usize {
         if (comptime storage_engine.enabled) return storage_engine.call("runVectorBlockMaintenanceForIdle", .{self});
-        return try self.publishVectorBlockBasesOnline(.{});
+        const result = try self.publishVectorBlockBasesOnlineReported(.{});
+        if (self.open_mode == .writer and !result.busy and self.core.index_manager.protection.owner() != null) {
+            var lease = self.tryAcquireIndexCatalogReadLease() orelse return result.published;
+            defer lease.release();
+            try self.core.index_manager.publishIdleWalBoundaries(self.core.apply_mutex);
+        }
+        // Advancing an encrypted CURRENT floor is not a new projection.
+        return result.published;
     }
 
     /// Live repair and recurring acceleration share one optimistic owner.

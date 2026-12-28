@@ -581,6 +581,7 @@ pub const Store = struct {
     // outlive the source payload service that issued them.
     directory_owner: ?lsm_backend.WalProtection = null,
     protected_scratch: bool = false,
+    read_only: bool = false,
     manifest: ?vector_manifest.Manifest = null,
     manifest_segments: []vector_manifest.Segment = &.{},
     manifest_coverages: []vector_manifest.Coverage = &.{},
@@ -838,6 +839,75 @@ pub const Store = struct {
         try writer.appendCoverage(batch_id, covered_source_sequence);
         try writer.commit(batch_id, covered_source_sequence);
         return writer;
+    }
+
+    fn idleWalTip(self: *const Store) !?protected_wal.IdleWal.Tip {
+        const base = self.manifest orelse return null;
+        if (self.read_only or self.poisoned or self.directory_owner == null or base.requires_primary_rebuild or
+            self.wal_generation != base.wal_generation or self.wal_committed_bytes <= base.wal_committed_bytes) return null;
+        if (self.wal_committed_bytes > max_wal_bytes) return error.VectorWalTooLarge;
+        return .{
+            .base = base.latest_generation,
+            .generation = self.wal_generation,
+            .published = base.wal_committed_bytes,
+            .committed = self.wal_committed_bytes,
+            .sealed = try base.sealed_wals.bytes(),
+            .covered = self.covered_source_sequence,
+            .last_batch = self.last_committed_batch orelse return null,
+        };
+    }
+
+    pub fn needsIdleWalPublication(self: *const Store) !bool {
+        return (try self.idleWalTip()) != null;
+    }
+
+    pub fn captureIdleWal(self: *const Store) !?protected_wal.IdleWal {
+        const tip = try self.idleWalTip() orelse return null;
+        return .{
+            .alloc = self.alloc,
+            .path = try self.walPathAlloc(tip.generation),
+            .scope = protected_wal.vectorScope(&self.directory_owner.?),
+            .tip = tip,
+        };
+    }
+
+    /// CURRENT-only publication. Keep the serving generation, source cut,
+    /// revision and caches intact. A previous idle pass may have advanced the
+    /// on-disk floor beyond the immutable manifest inherited by an append.
+    pub fn publishIdleWal(self: *const Store, pending: *const protected_wal.IdleWal) !bool {
+        const tip = try self.idleWalTip() orelse return false;
+        const path = try self.walPathAlloc(tip.generation);
+        defer self.alloc.free(path);
+        var scope = protected_wal.vectorScope(&self.directory_owner.?);
+        defer scope.deinit();
+        if (!pending.matches(tip, path, &scope)) return false;
+        const current = try self.currentPathAlloc();
+        defer self.alloc.free(current);
+        const control = try self.storage.readFileAlloc(self.alloc, current, max_manifest_bytes + protected_wal.manifest_overhead);
+        defer self.freeWalBytes(control);
+        const plain = try protected_wal.openManifest(&self.directory_owner.?, control);
+        var decoded = try vector_manifest.decodeAlloc(self.alloc, plain);
+        defer decoded.deinit(self.alloc);
+        var durable = decoded.manifest;
+        if (durable.wal_committed_bytes < tip.published or durable.wal_committed_bytes > tip.committed)
+            return error.InvalidVectorBlockPublicationBoundary;
+        // Preserve every other field. In particular an ambiguous scope
+        // declaration must be reconciled by its owner, never overwritten.
+        var expected = self.manifest.?;
+        expected.wal_committed_bytes = durable.wal_committed_bytes;
+        const canonical = try expected.encodeAlloc(self.alloc);
+        defer self.freeWalBytes(canonical);
+        if (!std.mem.eql(u8, plain, canonical)) return error.InvalidVectorBlockPublicationBoundary;
+        try pending.fence(self.storage);
+        if (durable.wal_committed_bytes == tip.committed) {
+            try self.fenceCurrent();
+            return true;
+        }
+        durable.wal_committed_bytes = tip.committed;
+        const encoded = try self.encodeManifest(self.alloc, durable);
+        defer self.alloc.free(encoded);
+        try generation_publication.publishControlFile(self.alloc, self.storage, current, encoded);
+        return true;
     }
 
     /// Called on a preallocated successor under writer exclusion. The old
@@ -6448,6 +6518,7 @@ fn openInternalWithState(
             .root_dir = owned_root,
             .directory_owner = if (directory_owner) |scope| scope.* else null,
             .protected_scratch = binding.protected_scratch,
+            .read_only = read_only,
         };
     };
     errdefer store.deinit();
@@ -10256,6 +10327,51 @@ test "storage.vector_block_store offline recovery requires the original artifact
     try std.testing.expectError(error.BlockAlreadyHealthy, recovery.recover(no_heap.allocator(), io, output, dir, dir, input));
     try tmp.dir.writeFile(io, .{ .sub_path = "damaged.afvb", .data = "" });
     try std.testing.expectError(error.CorruptedVectorBlock, recovery.recover(a, io, input, dir, dir, output));
+}
+
+test "enrolled vector WAL idle publication binds the exact covered tail without advancing the base" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(31), @splat(19));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    var writer = try Store.openWriter(a, storage, root, .{ .directory = &parent });
+    defer writer.deinit();
+    try writer.publishEmptyBase(1, 0, .{ .shard_count = 1 });
+    try writer.appendCoverage(0, 1, .{});
+    try std.testing.expect(try writer.sealWal());
+    const floor = writer.manifest.?.wal_committed_bytes;
+    try writer.appendCoverage(1, 2, .{});
+    var stale = (try writer.captureIdleWal()).?;
+    defer stale.deinit();
+    try stale.verify(protected_wal.frame_magic);
+    try writer.appendCoverage(2, 3, .{ .sync = false });
+    try std.testing.expect(!try writer.publishIdleWal(&stale));
+    var reader = try Store.openReaders(a, storage, root, .{ .directory = &parent }, true, null);
+    defer reader.deinit();
+    try std.testing.expect(!try reader.store.needsIdleWalPublication());
+    try std.testing.expect((try reader.store.captureIdleWal()) == null);
+    var pending = (try writer.captureIdleWal()).?;
+    defer pending.deinit();
+    try std.testing.expectError(error.InvalidVectorWalExtent, writer.publishIdleWal(&pending));
+    try pending.verify(protected_wal.frame_magic);
+    try std.testing.expect(try writer.publishIdleWal(&pending));
+    try std.testing.expectEqual(floor, reader.store.manifest.?.wal_committed_bytes);
+    var fresh = try Store.openReaders(a, storage, root, .{ .directory = &parent }, true, null);
+    defer fresh.deinit();
+    const control = fresh.store.manifest.?;
+    try std.testing.expectEqual(writer.wal_committed_bytes, control.wal_committed_bytes);
+    try std.testing.expectEqual(floor, try control.sealed_wals.bytes());
+    try std.testing.expectEqual(@as(u64, 0), control.covered_source_sequence);
+    try std.testing.expectEqual(@as(u64, 3), fresh.store.covered_source_sequence);
+    try std.testing.expect((try fresh.store.captureIdleWal()) == null);
 }
 
 test "enrolled vector WAL protects sealed and active vectors and restores an exact ciphertext prefix" {
