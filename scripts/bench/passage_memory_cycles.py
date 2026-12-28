@@ -84,6 +84,7 @@ POSTING_CASES = {
     "posting_adaptive": ("ADAPTIVE_POSTING_READS",),
     "posting_keep": ("RETAIN_POSTING_PAGES",),
     "directory_keep": ("RETAIN_VECTOR_DIRECTORY",),
+    "keep_vector_pair": ("RETAIN_POSTING_PAGES", "RETAIN_VECTOR_DIRECTORY"),
     "keep_with_directory": (
         "RETAIN_POSTING_PAGES",
         "RETAIN_TABLE_PAGES",
@@ -108,10 +109,19 @@ POSTING_CASES = {
         "RETAIN_TABLE_PAGES",
     ),
 }
-for control in ("keep_with_directory", "keep_with_reserve"):
+for control in (
+    "keep_with_directory",
+    "keep_with_reserve",
+    "leveled_keep",
+    "keep_vector_pair",
+):
     POSTING_CASES[control + "_batched"] = (
         *POSTING_CASES[control],
         "COVERAGE_BATCH_READS",
+    )
+    POSTING_CASES[control + "_reserved_directory"] = (
+        *POSTING_CASES[control + "_batched"],
+        "RESERVE_VECTOR_DIRECTORY",
     )
 POSTING_SWITCHES = sorted({s for arm in POSTING_CASES.values() for s in arm})
 

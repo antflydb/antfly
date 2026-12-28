@@ -1046,6 +1046,31 @@ rankings and 82.08% synthetic recall at ten. Recovery read roughly
 1.22 GB in every arm. First-pass p95 ranged from 111 to 198 ms, so
 this comparison supports a recovery CPU improvement only.
 
+On a separate frozen image of the same size, reserving half the output
+burst for the directory cut first-pass device reads from 1,007 to 539.
+Directory reads went from 768 to zero while quantized posting reads
+rose from 235 to 534. First-pass p95 fell from 110 to 26 ms but bytes
+read rose from 13.39 to 16.24 MB. Leveled-table retention alone did
+not reproduce this improvement. Keep byte counts beside operation counts.
+
+For live ingestion use the memory-cycle runner and compare
+`keep_vector_pair_batched` and `keep_vector_pair_reserved_directory`.
+Add `leveled_keep_reserved_directory` or
+`keep_with_reserve_reserved_directory` to test table retention. Use
+interleaved filters and compare `ordinal_work` for the same 96 queries.
+The timing fields are accumulated across a pass. Constraint time
+includes ordinal resolution, document and key work. Request time
+includes child stages. Do not add nested timings.
+
+In seven live Linux arm64 musl trials at 300 read IOPS, two controls
+had first-pass p95 of 212–214 ms. Five experimental runs with grouped
+merge reads, compact metadata, batched probes, posting retention and
+directory reservation (varying table retention) had 27–38 ms. All
+matched the ordered digest and 86.56% synthetic recall at ten. Warm
+p95 ranged from 5.3 to 12.9 ms despite zero warm device reads. These
+are diagnostic runs with profiling enabled. They do not isolate each
+flag or establish a steady-state win.
+
 For a diagnostic that omits explicit sync, collection
 and reclamation, set the final three switches above to zero in both arms.
 Preserve normal sync in qualification. Check the sum of reads across
