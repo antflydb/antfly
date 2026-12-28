@@ -155712,6 +155712,7 @@ test "db ordered artifact inventory generation discovery resumes scoped cursors 
             if (incarnation == 1) _ = try plan.publish(&txn, null, Guard{});
             if (incarnation == 3) _ = try plan.retire(&txn, authority, Guard{});
             try txn.commit();
+            if (incarnation == 1) try std.testing.expect(try recovery.retirementCandidate(alloc, db.core.store, scope) == null);
         }
         {
             var other = try generations.Plan.init(alloc, neighbor, try generations.Spec.init(authority, neighbor, @splat(3), chunks.Builder.init().finish(), 99));
@@ -155720,6 +155721,40 @@ test "db ordered artifact inventory generation discovery resumes scoped cursors 
             errdefer txn.abort();
             _ = try other.begin(&txn);
             try txn.commit();
+        }
+        const unselected = (try recovery.retirementCandidate(alloc, db.core.store, neighbor)) orelse return error.MissingRetirementCandidate;
+        try std.testing.expectEqual(99, unselected.spec.incarnation);
+        // A long source can put every generation on its own recovery page.
+        // Even when the head sorts first, reclamation must find its sibling.
+        {
+            const doc = try alloc.alloc(u8, 33 * 1024);
+            defer alloc.free(doc);
+            @memset(doc, 'd');
+            const stream = try @import("artifact_generation_scope.zig").extractionKeyAlloc(alloc, doc, "units");
+            defer alloc.free(stream);
+            const empty = chunks.Builder.init().finish();
+            var first = try generations.Plan.init(alloc, stream, try generations.Spec.init(authority, stream, @splat(1), empty, 1));
+            defer first.deinit();
+            var second = try generations.Plan.init(alloc, stream, try generations.Spec.init(authority, stream, @splat(2), empty, 2));
+            defer second.deinit();
+            const first_selected = std.mem.lessThan(u8, &first.spec.id(), &second.spec.id());
+            const current = if (first_selected) &first else &second;
+            const stale = if (first_selected) &second else &first;
+            {
+                var txn = try db.core.store.beginWriteTxn();
+                errdefer txn.abort();
+                _ = try first.begin(&txn);
+                _ = try second.begin(&txn);
+                _ = try current.publish(&txn, null, Guard{});
+                try txn.commit();
+            }
+            var limited = try recovery.discover(alloc, db.core.store, stream, null, .{});
+            defer limited.deinit();
+            try std.testing.expectEqual(1, limited.states.len);
+            try std.testing.expect(!limited.at_end);
+            try std.testing.expectEqualDeep(current.spec, limited.states[0].spec);
+            const candidate = (try recovery.retirementCandidate(alloc, db.core.store, stream)) orelse return error.MissingRetirementCandidate;
+            try std.testing.expectEqualDeep(stale.spec, candidate.spec);
         }
         var page = try recovery.discover(alloc, db.core.store, scope, null, .{ .rows = 2 });
         defer page.deinit();
@@ -155750,6 +155785,8 @@ test "db ordered artifact inventory generation discovery resumes scoped cursors 
             var page = try recovery.discover(a, owner.core.store, stream, null, .{ .rows = 2 });
             defer page.deinit();
             try std.testing.expect(page.states.len > 0 and page.states.len <= 2);
+            const candidate = (try recovery.retirementCandidate(a, owner.core.store, stream)) orelse return error.MissingRetirementCandidate;
+            try std.testing.expect(!std.mem.eql(u8, &candidate.spec.id(), &page.selected.?));
         }
     };
     try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, Check.run, .{ &db, scope });
