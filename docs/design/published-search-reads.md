@@ -44,25 +44,14 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-Main includes `febf5f8972`. [Run 2122](published-search-reads-evidence.md#main-runs-2122-and-2123)
-passed 72 distributed cases. [Runs 2126 and 2127](published-search-reads-evidence.md#main-runs-2126-and-2127)
-confirmed the Lite text minimum and dense reopen fixes. The
-[2127c rerun](published-search-reads-evidence.md#main-run-2127c)
-passed the cancellation checks, 688 component tests and 50 QuePaxa
-metadata tests. [Runs 2127f through 2127i](published-search-reads-evidence.md#main-runs-2127f-through-2127i)
-include the callback checks and a native restart test for ordered controls.
-[Run 2127j](published-search-reads-evidence.md#main-run-2127j) exposed
-a stack fault, authenticated 422s and two mounted control failures.
-[Run 2127k1](published-search-reads-evidence.md#main-runs-2127k-and-2127k1)
-passed the original stack regression at the normal limit and the 24-case
-empty-table matrix. Restore with QuePaxa and cold recovery after splitting
-a restored Raft table failed. A medium run also returned one 504. Neither
-a quieter run nor a passing point lookup clears these failures.
-[Run 2127k2](published-search-reads-evidence.md#main-run-2127k2)
-passed the cold QuePaxa checks and four joins. The cold Raft split,
-parked changefeed enrollment and two pinned count tests failed.
-Retest the corrected build with both consensus engines, including
-the post-freeze crash boundary and the cold receiver.
+[Run 2127k4](published-search-reads-evidence.md#main-run-2127k4)
+exercises the merged upstream `dc690a91c2` at `2c8729ab89`. Both
+consensus engines passed cold restore, split, feed replay and cross-owner
+join checks. Enrollment recovered during a parked apply but still reported
+ambiguous metadata outcomes. Earlier failures, including the medium 504,
+remain in the evidence. Reproduce or explain each failure before clearing
+its gate. Qualify the revised password, control and clock paths together.
+
 **Release is blocked** pending the checks below on one revision.
 The [2125 profile](published-search-reads-evidence.md#main-runs-2124-and-2125)
 verified 6,438 reads and 1,200 indexed replacements on the full skewed
@@ -93,6 +82,12 @@ The following checks must pass together on one candidate.
 - [ ] Confirm #2164, the ranked and hybrid suites, retained pages, joins,
   permission changes, reclamation, replacement and cold reopen. Require
   the exact histogram and no unpublished reads at each injected barrier.
+- [ ] Exercise the physical tick boundary, stationary and lagging clocks,
+  rotating participants and outstanding reservations on both protocols.
+  Four writers on sixteen ranges should need twelve idle closes for the
+  first decision and none for a covered successor. Require an unchanged
+  visible cut during unresolved delivery. Count actual proposals, repeats,
+  repins and the latency of minimum revision admission.
 - [ ] Compare optimized main, disabled and activated builds. Measure
   acquisition, index execution, exact scan and write completion separately.
   Require all scheduled and completed work to be accounted for.

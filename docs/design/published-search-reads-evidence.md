@@ -9,6 +9,40 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+### Main run 2127k4
+
+The stripped Debug build at `2c8729ab89` includes upstream `dc690a91c2`.
+It used the ladder's fresh timeline, fault injection and terminal tracing
+with one Zig job. The server, lineage and data targets passed. The 15
+focused integration cases passed, including four joins, graph predicates,
+three-range feeds after a cold restart, manual splits, restore and a
+cold majority on the split middle range of a restored table. Both Raft
+and QuePaxa recovered on that last case. This run did not reproduce the
+cold Raft rejection from [2127k2](#main-run-2127k2).
+
+The parked control case took 41.53 seconds overall. The paused group
+logged three read-index timeouts. The HTTP path reported eight
+`MetadataMutationOutcomeUnknown` errors before the test completed.
+These are injected-fault observations. The test established progress
+on a sibling group. It cannot identify the cause of each ambiguous
+reply. The next build must verify exact matching of a concurrently
+completed control, the unique actor on a lost BEGIN reply, independent
+table filters, password rotation and replacement of a principal during
+verification. An unproved outcome must remain unresolved.
+
+The medium stage completed 761 reads across 32 replacements on a
+12,000-row dataset with 16 shards and four readers. The PREPARE crash test performed
+60 checks while a decision was unresolved, then observed abort and
+retirement. The COMMIT and seal crash cases passed. The host was also
+compiling unrelated code. These are functional results only.
+
+The proposal change in `9ab25228d0` follows the
+[write protocol](statement-visibility.md#write-protocol). It bounds
+additional idle coverage to the low logical suffix of the current
+decision. The comparison must report both accepted closes and statement
+reacquisition. Test the original and balanced distributions independently
+and keep an unmodified main control.
+
 ### Main run 2127k2
 
 The stripped debug build at `67148adeaf` includes upstream `febf5f8972`.
