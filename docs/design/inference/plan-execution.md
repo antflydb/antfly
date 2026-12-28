@@ -1758,16 +1758,21 @@ What landed:
   `moeHostRouted`, `moeHostRoutedChunk`, `moePerExpert`, the packed
   `mulMatId`/`moeScatterAdd` composition and the
   `ANTFLY_QWEN4_OPS_PER_EXPERT`/`ANTFLY_QWEN4_OPS_HOST_ROUTES` switches are
-  deleted. The NVFP4 separate gate/up op now takes a whole chunk.
+  deleted. The NVFP4 separate gate/up op now takes a whole chunk. Validated
+  on CUDA only; Qwen4 on Metal through the shared pair is unvalidated.
+- **The graph backend records the pair** as `fused_moe_select_routes_tensor`,
+  `fused_moe_expert_bank` and `fused_moe_routed_experts` nodes. Select and
+  bank nodes hold their inputs (the shared liveness pass keeps a holder's
+  inputs alive while it is), so the expert scale and the banks live until
+  the experts node without copies; the pair runs bit-exact through the
+  default optimizer pipeline.
 
 Still not done:
 
 - gpt.zig's host-routed fallback (about 900 lines: `moe_runtime`,
   `runMoeWithLocalBatches`, the grouped `moeLinearNoBias`/`moeScatterAdd`
-  composition) stays until the graph (tracing) backend records the pair
-  as ops and each backend is measured at parity. Recording needs a node
-  for each half; the expert scale (applied in Metal's reduction, folded
-  by CUDA) and the four-input node limit decide its shape.
+  composition) stays until each backend is measured at parity on the
+  pair.
 - `inkling2_moe_metal.zig` serves only the dedicated Metal decoder; the ops
   forward already calls the pair on Metal, so it goes with that decoder.
 - Inkling 2's MXFP8 layers (20 to 23) keep their 48-column compact8 tile.
