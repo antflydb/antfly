@@ -2705,12 +2705,17 @@ test "native generated pin rejects in-place artifact mutation" {
     defer alloc.free(source_file);
     try fs_paths.createDirPathPortable(std.testing.io, std.fs.path.dirname(source_file).?);
     _ = try writeFileDurable(std.testing.io, source_file, "stable");
+    // A private staging writer must refuse a hardlinked file. Model a
+    // producer that already held the live source open when capture pinned it.
+    const producer = try source_tmp.dir.openFile(std.testing.io, "indexes/dense/data.bin", .{ .mode = .read_write });
+    defer producer.close(std.testing.io);
     const pin_root = try std.fmt.allocPrint(alloc, "{s}/.generated-pin", .{snapshot});
     defer alloc.free(pin_root);
     var pinned = try pinGeneratedArtifacts(alloc, std.testing.io, source, pin_root, .none);
     defer pinned.deinit();
 
-    _ = try writeFileDurable(std.testing.io, source_file, "mutated-in-place");
+    try producer.writePositionalAll(std.testing.io, "mutated-in-place", 0);
+    try producer.sync(std.testing.io);
     try std.testing.expectError(
         error.SourceFileChanged,
         pinned.materialize(snapshot, .none),

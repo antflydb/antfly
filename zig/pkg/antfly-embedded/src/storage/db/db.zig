@@ -178116,9 +178116,35 @@ test "db ordered graph reuse retains the exact intent until local retirement com
     };
     const req: types.BatchRequest = .{ .artifact_catalog = second };
     const receipt: OrderedApplyReceipt = .{ .term = 1, .index = 2 };
-    try std.testing.expectError(error.ArtifactCatalogDrift, db.applyOrderedCommittedMutation(req, receipt, true));
-    try std.testing.expectEqual(@as(u64, 1), (try db.orderedApplyReceipt()).?.index);
-    try std.testing.expectError(error.ArtifactCatalogEpochChanged, db.applyOrderedCommittedMutation(req, .{ .term = 2, .index = 2 }, true));
+    const wrong_term: OrderedApplyReceipt = .{ .term = 2, .index = 2 };
+    const context: intents.Context = pending: {
+        // Cleanup runs on the durable job lane even without index workers.
+        // Hold its terminal lease so the tombstone stays visible and the
+        // finalizer cannot race ordered admission for the apply lock.
+        try std.testing.expect(db.async_context.index_artifact_finalization_mutex.tryLock());
+        defer db.async_context.index_artifact_finalization_mutex.unlock();
+        try std.testing.expectError(error.ArtifactCatalogDrift, db.applyOrderedCommittedMutation(req, receipt, true));
+        try std.testing.expectEqual(@as(u64, 1), (try db.orderedApplyReceipt()).?.index);
+        const token = blk: {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            const retirement = try inventory.pendingGraphRetirement(a, &read, second) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings("network", retirement.name);
+            try std.testing.expect(retirement.local_generation == null);
+            const saved = try intents.load(a, &read) orelse return error.TestUnexpectedResult;
+            defer saved.deinit();
+            try std.testing.expectEqual(receipt.index, saved.value.applied_index);
+            try std.testing.expectEqual(second.binding, saved.value.command.binding);
+            break :blk saved.value.token;
+        };
+        {
+            db.core.lockApplyShared();
+            defer db.core.unlockApplyShared();
+            try std.testing.expectError(error.WriterLocked, db.applyOrderedCommittedMutation(req, wrong_term, true));
+        }
+        try std.testing.expectError(error.ArtifactCatalogEpochChanged, db.applyOrderedCommittedMutation(req, wrong_term, true));
+        break :pending .{ .token = token };
+    };
     for (0..5000) |_| {
         switch (try db.advanceGeneratedArtifactCleanupPage("network")) {
             .idle => break,
@@ -178126,6 +178152,15 @@ test "db ordered graph reuse retains the exact intent until local retirement com
             .busy => try std.testing.io.sleep(.fromMilliseconds(1), .awake),
         }
     } else return error.GraphRetirementTimeout;
+    // The outbox can become empty before its finalizer releases the writer.
+    db.backend_runtime.durable_jobs.drainOwner(db.repair_cleanup_owner_id);
+    try std.testing.expectEqual(OrderedApplyReceipt{ .term = 1, .index = 1 }, (try db.orderedApplyReceipt()).?);
+    {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try intents.requireContext(a, &read, context);
+        try std.testing.expect(try inventory.pendingGraphRetirement(a, &read, second) == null);
+    }
     try db.applyOrderedCommittedMutation(req, receipt, true);
     try db.applyOrderedCommittedMutation(req, receipt, true);
     try std.testing.expectEqual(receipt, (try db.orderedApplyReceipt()).?);
