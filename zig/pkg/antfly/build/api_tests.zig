@@ -1700,6 +1700,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "external lake native reader pool amortizes",
         "distributed query transport failures become one retryable availability condition",
         "remote lookup transport failures preserve read availability without retrying",
+        "captured control reads on a metadata voter require the selected authenticated owner",
     };
     const lib_api_distributed_query_availability_tests = @import("linked_tests.zig").add(b, .{
         .name = "api-distributed-query-availability-tests",
@@ -2654,6 +2655,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // Compile the expensive linked-control owner once; each gate selects its
     // own runtime campaign and independently requires no skips.
     const sql_owner_lifecycle_tests = b.addTest(.{
+        .name = "api-sql-owner-lifecycle-tests",
         .root_module = sql_owner_lifecycle_test_mod,
         .filters = compileFiltersWithAnchors(b, std.mem.concat(b.allocator, []const u8, &.{ graph_trigger_public_filters, native_explicit_pk_filters, extension_original_filters, trigger_restore_contract_filters, mounted_trigger_restore_filters, preparation_authority_filters }) catch @panic("OOM"), selectTestFilters(b, &.{
             "mounted SQL SECURITY LABEL originals retain real provider policy identity authorization and cold labels",
@@ -2771,6 +2773,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "SQL catalog recovery",
             "mounted SQL original transaction controls preserve independent visibility savepoints and cold postimages",
             "mounted SQL original unique indexes enforce exact postimages across owner restart",
+            "SQL catalog regular UNIQUE admits an owned private build",
             "mounted SQL original native full-text indexes share API lifecycle across cold restart",
             "mounted SQL original GIN indexes",
             "mounted SQL original views preserve identity dependencies and postimages across owner restart",
@@ -3454,7 +3457,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&sql_validation_run.step);
     b.step("antfly-api-sql-nullability-lifecycle-test", "Run original nullability DDL through staged validation, publication, enforcement and cold owner recovery")
         .dependOn(&sql_nullability_run.step);
-    const sql_index_lifecycle_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "mounted SQL original unique indexes enforce exact postimages across owner restart", "mounted SQL original native full-text indexes share API lifecycle across cold restart" });
+    const sql_index_lifecycle_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{
+        "mounted SQL original unique indexes enforce exact postimages across owner restart",
+        "mounted SQL original native full-text indexes share API lifecycle across cold restart",
+        "SQL catalog regular UNIQUE admits an owned private build",
+    });
     sql_index_lifecycle_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-index-lifecycle-test", "Run exact original index DDL, data-owner enforcement and restart qualification")
         .dependOn(&sql_index_lifecycle_run.step);
