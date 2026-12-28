@@ -50806,6 +50806,29 @@ int antfly_metal_cross_attention_planned_f16kv(antfly_metal_decode_runtime *runt
     }
 }
 
+// The half-cache cross attention above outside a schedule: the partials
+// are the runtime's own buffer, as for the F32 rows below.
+int antfly_metal_cross_attention_rows_f16kv(antfly_metal_decode_runtime *runtime,
+    void *q, size_t qo, void *k, size_t ko, void *v, size_t vo, size_t queries, size_t keys,
+    size_t heads, size_t dim, void *out, size_t oo) {
+    if (antfly_metal_cross_attention_f16kv_ready(runtime) == 0) return -2;
+    if (queries == 0 || keys == 0 || heads == 0 || dim != 64u) return -3;
+    size_t partial_bytes;
+    if (!antfly_metal_cross_attention_f16kv_partials(runtime, queries, keys, heads, &partial_bytes)) return -6;
+    void *partials = NULL;
+    if (partial_bytes != 0) {
+        if (runtime->attention_split_partials_buffer == nil || runtime->attention_split_partials_capacity < partial_bytes) {
+            id<MTLBuffer> grown = antfly_observe_metal_buffer([runtime->device newBufferWithLength:partial_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
+            if (grown == nil) return -10;
+            runtime->attention_split_partials_buffer = grown;
+            runtime->attention_split_partials_capacity = partial_bytes;
+        }
+        partials = (__bridge void *)runtime->attention_split_partials_buffer;
+    }
+    return antfly_metal_cross_attention_planned_f16kv(runtime, q, qo, k, ko, v, vo, queries, keys, heads, dim,
+        out, oo, partials, partials != NULL ? runtime->attention_split_partials_capacity : 0);
+}
+
 // Cross attention of one sequence with every key visible, outside a
 // schedule: the partials are the runtime's own buffer.
 int antfly_metal_cross_attention_rows(antfly_metal_decode_runtime *runtime,
@@ -65306,6 +65329,79 @@ int antfly_metal_decode_runtime_whisper_logits_stats_device(
         [encoder setBytes:&partial_count length:sizeof(partial_count) atIndex:4];
         [encoder setBuffer:runtime->whisper_grammar_buffer offset:0 atIndex:5];
         [encoder setBuffer:runtime->token_buffer offset:0 atIndex:6];
+        antfly_metal_dispatch_threads(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+        if (!planned_encoder) [encoder endEncoding];
+        return antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -10);
+    }
+}
+
+// The same statistics as a device tensor (`rowSelectionStats`): the
+// timestamp window and the suppressed ids are one int32 device buffer
+// (window, then `suppress_count` ids), read by the partials kernel as its
+// device window and suppress list, and the reduce writes the sixteen floats
+// to `output`. No token choice, so the grammar and token buffers are not
+// touched. Encoded into the active frame.
+int antfly_metal_decode_runtime_whisper_row_selection_stats(
+    antfly_metal_decode_runtime *runtime,
+    void *logits_handle,
+    size_t logits_offset,
+    const antfly_metal_whisper_logits_params_host *params,
+    void *words_handle,
+    size_t words_offset,
+    void *output_handle,
+    size_t output_offset
+) {
+    if (runtime == NULL || logits_handle == NULL || params == NULL || words_handle == NULL || output_handle == NULL) return -1;
+    if (runtime->whisper_logits_partials_pipeline == nil || runtime->whisper_logits_reduce_pipeline == nil) return -2;
+    if (params->out_dim == 0 || params->mode != 1u || params->stats_slot != 0u) return -3;
+    @autoreleasepool {
+        id<MTLBuffer> logits_buffer = (__bridge id<MTLBuffer>)logits_handle;
+        id<MTLBuffer> words_buffer = (__bridge id<MTLBuffer>)words_handle;
+        id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
+        size_t logits_bytes = 0;
+        if (!antfly_metal_size_mul((size_t)params->out_dim, sizeof(float), &logits_bytes)) return -4;
+        if (logits_offset + logits_bytes > logits_buffer.length) return -4;
+        const size_t words_bytes = (3u + (size_t)params->suppress_count) * sizeof(int32_t);
+        if (words_offset + words_bytes > words_buffer.length || output_offset + 16u * sizeof(float) > output_buffer.length) return -4;
+        const size_t block_size = 1024u;
+        const size_t block_count = ((size_t)params->out_dim + block_size - 1u) / block_size;
+        if (block_count == 0 || block_count > UINT32_MAX) return -4;
+        const size_t partial_bytes = block_count * 20u * sizeof(float);
+        if (runtime->whisper_stats_partials_buffer == nil || runtime->whisper_stats_partials_capacity < partial_bytes) {
+            id<MTLBuffer> partials = antfly_observe_metal_buffer([runtime->device newBufferWithLength:partial_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
+            if (partials == nil) return -5;
+            runtime->whisper_stats_partials_buffer = partials;
+            runtime->whisper_stats_partials_capacity = partial_bytes;
+        }
+        const bool frame_owned = (runtime->active_frame_cb == nil);
+        id<MTLCommandBuffer> command_buffer = frame_owned
+            ? antfly_metal_new_command_buffer(runtime->queue, __func__)
+            : runtime->active_frame_cb;
+        if (command_buffer == nil) return -7;
+        if (!frame_owned) {
+            if (antfly_metal_decode_runtime_retain_frame_resource(runtime, logits_buffer) != 0 ||
+                antfly_metal_decode_runtime_retain_frame_resource(runtime, words_buffer) != 0 ||
+                antfly_metal_decode_runtime_retain_frame_resource(runtime, output_buffer) != 0 ||
+                antfly_metal_decode_runtime_retain_frame_resource(runtime, runtime->whisper_stats_partials_buffer) != 0) {
+                return -7;
+            }
+        }
+        id<MTLComputeCommandEncoder> encoder = frame_owned ? nil : runtime->active_planned_compute_encoder;
+        const BOOL planned_encoder = (encoder != nil);
+        if (!planned_encoder) encoder = antfly_metal_tracked_compute_command_encoder_for(command_buffer, ANTFLY_METAL_COMPUTE_SOURCE_TAIL);
+        if (encoder == nil) return -8;
+        const uint32_t partial_count = (uint32_t)block_count;
+        antfly_metal_set_compute_pipeline(encoder, (runtime->whisper_logits_partials_pipeline));
+        antfly_metal_bind_three_buffers(encoder, logits_buffer, logits_offset, words_buffer, words_offset + 3u * sizeof(int32_t), runtime->whisper_stats_partials_buffer, 0, params, sizeof(*params));
+        [encoder setBuffer:words_buffer offset:words_offset atIndex:4];
+        [encoder setThreadgroupMemoryLength:18u * 256u * sizeof(float) atIndex:0];
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(block_count, 1, 1), MTLSizeMake(256u, 1, 1));
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        antfly_metal_set_compute_pipeline(encoder, (runtime->whisper_logits_reduce_pipeline));
+        antfly_metal_bind_three_buffers(encoder, logits_buffer, logits_offset, runtime->whisper_stats_partials_buffer, 0, output_buffer, output_offset, params, sizeof(*params));
+        [encoder setBytes:&partial_count length:sizeof(partial_count) atIndex:4];
+        [encoder setBuffer:words_buffer offset:words_offset atIndex:5];
+        [encoder setBuffer:words_buffer offset:words_offset atIndex:6];
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
         if (!planned_encoder) [encoder endEncoding];
         return antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -10);

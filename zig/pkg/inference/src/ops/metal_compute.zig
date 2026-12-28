@@ -19064,6 +19064,66 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.exportCtFromHostNative(&native_ctx, n_output, &q_shape);
     }
 
+    /// Cross attention over a half key and value cache (`prepareCrossKvOp`):
+    /// the split stage reads half rows and keeps F32 scores and partials. A
+    /// half cache has no other reader, so a shape it cannot serve is an error.
+    fn crossAttentionHalfKv(self: *MetalCompute, q_ct: CT, k_buf: *const Buf, v_buf: *const Buf, masked: bool, batch: usize, queries: usize, keys: usize, heads: usize, dim: usize) !CT {
+        if (!k_buf.half_storage or !v_buf.half_storage or masked or batch != 1) return error.UnsupportedHalfCrossAttention;
+        const k_existing = if (k_buf.metal_tensor) |*tensor| tensor else return error.UnsupportedHalfCrossAttention;
+        const v_existing = if (v_buf.metal_tensor) |*tensor| tensor else return error.UnsupportedHalfCrossAttention;
+        var q_mt = try self.ownedDeviceMetalTensorFromCt(q_ct);
+        defer self.retireTemporaryWorkspaceValue(&q_mt);
+        var k_mt = try k_existing.retainedCopy();
+        defer self.retireTemporaryWorkspaceValue(&k_mt);
+        var v_mt = try v_existing.retainedCopy();
+        defer self.retireTemporaryWorkspaceValue(&v_mt);
+        const tensor = (try metal_runtime.decoderRuntimeCrossAttentionRowsF16Kv(self.provider_impl, q_mt, k_mt, v_mt, queries, keys, heads, dim)) orelse
+            return error.UnsupportedHalfCrossAttention;
+        return self.takeTensor(tensor);
+    }
+
+    /// A Whisper cross-attention cache kept at half the bytes: the encoder
+    /// rows' F32 projections cast into one half K/V bank, which the split
+    /// stage reads (`crossAttentionHalfKv`). Null keeps F32 planes (no half
+    /// stage, or a head size it has none for).
+    fn prepareCrossKvOp(ctx: *anyopaque, k_ct: CT, v_ct: CT) anyerror!?ops.LinearNoBiasPairResult {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (!metal_runtime.decoderRuntimeCrossAttentionF16KvReady(self.provider_impl) or disableHalfCrossCache()) return null;
+        const k_buf = toBuf(k_ct);
+        const v_buf = toBuf(v_ct);
+        if (bufHasAnyQuantizedStorage(k_buf) or bufHasAnyQuantizedStorage(v_buf) or k_buf.integer_storage or v_buf.integer_storage) return null;
+        const k_existing = if (k_buf.metal_tensor) |*tensor| tensor else return null;
+        const v_existing = if (v_buf.metal_tensor) |*tensor| tensor else return null;
+        if (!k_existing.isDevice() or !v_existing.isDevice() or k_existing.dtype != .f32 or v_existing.dtype != .f32) return null;
+        if (k_existing.ndim() != 2 or !std.mem.eql(i32, k_existing.shape(), v_existing.shape())) return null;
+        const elements = k_existing.elemCount();
+        const request = (try halfCrossKvRequest(elements)) orelse return null;
+        const backend = self.computeBackend();
+        const pair = (try ops.physical_storage.KvPair.allocate(self.allocator, backend, k_existing.shape(), .f16, request)) orelse return null;
+        errdefer freeOp(ctx, pair.k);
+        errdefer freeOp(ctx, pair.v);
+        try metal_runtime.decoderRuntimeCastHalfDeviceInto(self.provider_impl, k_existing.*, toBuf(pair.k).metal_tensor.?);
+        try metal_runtime.decoderRuntimeCastHalfDeviceInto(self.provider_impl, v_existing.*, toBuf(pair.v).metal_tensor.?);
+        return .{ .first = pair.k, .second = pair.v };
+    }
+
+    fn halfCrossKvRequest(elements_per_plane: usize) !?ops.physical_storage.Request {
+        const plane_bytes = std.math.mul(usize, elements_per_plane, @sizeOf(f16)) catch return error.InvalidTensorShape;
+        return ops.physical_storage.KvPair.request(plane_bytes);
+    }
+
+    fn crossKvPairReservationBytesOp(ctx: *anyopaque, elements_per_plane: usize) anyerror!?usize {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (!metal_runtime.decoderRuntimeCrossAttentionF16KvReady(self.provider_impl) or disableHalfCrossCache()) return null;
+        const request = (try halfCrossKvRequest(elements_per_plane)) orelse return null;
+        return try ops.physical_storage.reservationBytes(self.computeBackend(), request);
+    }
+
+    /// `ANTFLY_WHISPER_METAL_DISABLE_HALF_CROSS_CACHE=1` keeps F32 cross planes.
+    fn disableHalfCrossCache() bool {
+        return getenvBool("ANTFLY_WHISPER_METAL_DISABLE_HALF_CROSS_CACHE");
+    }
+
     fn tryCrossAttentionResidentBatch(
         self: *MetalCompute,
         q_ct: CT,
@@ -19087,6 +19147,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const k_buf = toBuf(k_ct);
         const v_buf = toBuf(v_ct);
         if (bufHasAnyQuantizedStorage(q_buf) or bufHasAnyQuantizedStorage(k_buf) or bufHasAnyQuantizedStorage(v_buf)) return null;
+        if (k_buf.half_storage or v_buf.half_storage) return self.crossAttentionHalfKv(q_ct, k_buf, v_buf, use_mask, batch, dec_seq, enc_seq, num_heads, head_dim);
 
         const q_existing = q_buf.metal_tensor;
         const k_existing = k_buf.metal_tensor;
@@ -26352,6 +26413,26 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             @ptrCast(params),
             suppress_ids,
         );
+    }
+
+    /// `ComputeBackend.rowSelectionStats`: the choice statistics as a
+    /// sixteen-float device tensor, so a planned step reads back sixteen
+    /// floats instead of the logits row.
+    fn rowSelectionStatsOp(ctx: *anyopaque, logits: CT, words: CT, params: *const ops.WhisperLogitsParams) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (params.mode != ops.whisper_logits_mode_device_window) return null;
+        const logits_buf = toBuf(logits);
+        const words_buf = toBuf(words);
+        if (bufHasAnyQuantizedStorage(logits_buf) or bufHasAnyQuantizedStorage(words_buf)) return null;
+        const logits_metal = if (logits_buf.metal_tensor) |*tensor| tensor else return null;
+        const words_metal = if (words_buf.metal_tensor) |*tensor| tensor else return null;
+        if (!logits_metal.isDevice() or !words_metal.isDevice()) return null;
+        var logits_mt = try logits_metal.retainedCopy();
+        defer self.retireTemporaryWorkspaceValue(&logits_mt);
+        var words_mt = try words_metal.retainedCopy();
+        defer self.retireTemporaryWorkspaceValue(&words_mt);
+        const stats = (try metal_runtime.whisperRowSelectionStats(self.provider_impl, logits_mt, @ptrCast(params), words_mt)) orelse return null;
+        return try self.takeTensor(stats);
     }
 
     fn whisperLogitsStatsReadOp(ctx: *anyopaque, slot: usize, out: *ops.WhisperLogitsStatsRaw) bool {
@@ -43633,7 +43714,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.ensureDeviceResident = ensureDeviceResidentOp;
         vt.residentInput = residentInputOp;
         vt.conv1dIm2col = conv1dIm2colOp;
-        vt.regions.token_selection.encodeLogitsStats = whisperLogitsStatsEncodeOp;
+        vt.encodeLogitsChoice = whisperLogitsStatsEncodeOp;
+        vt.rowSelectionStats = rowSelectionStatsOp;
         vt.regions.token_selection.readLogitsStats = whisperLogitsStatsReadOp;
         vt.regions.token_selection.writeGrammar = whisperGrammarWriteOp;
         vt.embeddingLookupDeviceToken = embeddingLookupDeviceTokenOp;
@@ -43641,6 +43723,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.regions.commands.setPipelinedFrames = decoderRuntimeSetPipelinedFramesOp;
         vt.regions.commands.detachActivationViews = detachFrameActivationViewsOp;
         vt.regions.sequence_projection.retireInput = retireProjectionInputOp;
+        vt.regions.sequence_projection.prepareCrossKv = prepareCrossKvOp;
+        vt.regions.sequence_projection.crossKvPairReservationBytes = crossKvPairReservationBytesOp;
         vt.regions.commands.releaseActivationViews = releaseFrameActivationViewsOp;
         vt.regions.commands.submitFrame = decoderRuntimeSubmitFrameOp;
         vt.regions.commands.waitSubmittedFrame = decoderRuntimeWaitSubmittedFrameOp;
@@ -59505,6 +59589,90 @@ test "Metal planned cross attention over half key and value planes matches F32 p
         // softmax-weighted values keep it there.
         for (expected, actual) |e, h| try std.testing.expectApproxEqAbs(e, h, 2e-3);
     }
+}
+
+test "Metal cross attention over a prepared half cross cache matches the planned half attention bit for bit" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer context.deinit(a);
+    const compute = context.metal_hosted.compute;
+    const cb = compute.ownedComputeBackend();
+    if (!MetalCompute.plannedHalfKvAttentionReady(&cb)) return error.SkipZigTest;
+    const heads = 4;
+    const dim = 64;
+    const width = heads * dim;
+    const keys = 1500;
+    var prng = std.Random.DefaultPrng.init(0x5eed_c805);
+    const random = prng.random();
+    const k_values = try a.alloc(f32, keys * width);
+    defer a.free(k_values);
+    const v_values = try a.alloc(f32, keys * width);
+    defer a.free(v_values);
+    for (k_values) |*value| value.* = random.float(f32) * 4 - 2;
+    for (v_values) |*value| value.* = random.float(f32) * 4 - 2;
+    const k = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(k_values, &.{ keys, width }));
+    defer cb.free(k);
+    const v = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(v_values, &.{ keys, width }));
+    defer cb.free(v);
+    // The generic op's half cache is the planned one's, cast the same way.
+    const prepared = (try cb.prepareCrossAttentionKv(k, v)) orelse return error.TestExpectedHalfCache;
+    defer cb.free(prepared.first);
+    defer cb.free(prepared.second);
+    try std.testing.expect(MetalCompute.toBuf(prepared.first).half_storage);
+    const pair = try testHalfKvPair(a, cb, compute, k, v, keys, width);
+    defer cb.free(pair.k);
+    defer cb.free(pair.v);
+    // A decode step's one row and a prompt's four rows.
+    for ([_]u32{ 1, 4 }) |rows| {
+        const q_values = try a.alloc(f32, rows * width);
+        defer a.free(q_values);
+        for (q_values) |*value| value.* = random.float(f32) * 2 - 1;
+        const q = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q_values, &.{ @as(i32, @intCast(rows)), width }));
+        defer cb.free(q);
+        const expected = try testPlannedCrossAttention(a, cb, q, pair.k, pair.v, .f16, rows, keys, heads, dim, false);
+        defer a.free(expected);
+        const attended = try cb.crossAttention(q, prepared.first, prepared.second, null, 1, rows, keys, heads, dim);
+        defer cb.free(attended);
+        const actual = try cb.toFloat32(attended, a);
+        defer a.free(actual);
+        try std.testing.expectEqualSlices(f32, expected, actual);
+    }
+}
+
+test "Metal row selection statistics as a device tensor match the statistics slot" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer context.deinit(a);
+    const compute = context.metal_hosted.compute;
+    const cb = compute.ownedComputeBackend();
+    if (!compute.provider_impl.hasDecoderRuntime()) return error.SkipZigTest;
+    const vocab = 3000;
+    var prng = std.Random.DefaultPrng.init(0x5eed_5e1e);
+    const random = prng.random();
+    const values = try a.alloc(f32, vocab);
+    defer a.free(values);
+    for (values) |*value| value.* = random.float(f32) * 8 - 4;
+    const logits = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(values, &.{ 1, vocab }));
+    defer cb.free(logits);
+    const suppress = [_]i32{ 7, 1200, 2999 };
+    // Text allowed and a timestamp window inside the timestamp range.
+    var params = ops.WhisperLogitsParams{ .out_dim = vocab, .suppress_count = suppress.len, .ts_begin = 2500, .text_allowed = 1, .ts_min = 2600, .ts_max = 2800, .eot = 2400, .probe_id = 2401, .mode = 0 };
+    try std.testing.expect(try cb.whisperLogitsStatsEncode(logits, &params, &suppress));
+    var expected: ops.WhisperLogitsStatsRaw = undefined;
+    try std.testing.expect(cb.whisperLogitsStatsRead(params.stats_slot, &expected));
+    const words_values = [_]i32{ 1, 2600, 2800 } ++ suppress;
+    const words = (try cb.fromInt32Shape(&words_values, &.{words_values.len})) orelse return error.SkipZigTest;
+    defer cb.free(words);
+    params.mode = ops.whisper_logits_mode_device_window;
+    const stats = (try cb.rowSelectionStats(logits, words, &params)) orelse return error.TestExpectedDeviceStats;
+    defer cb.free(stats);
+    const actual = try cb.toFloat32(stats, a);
+    defer a.free(actual);
+    try std.testing.expectEqualSlices(u32, @as(*const [16]u32, @ptrCast(&expected)), @as(*const [16]u32, @ptrCast(actual.ptr)));
 }
 
 test "Metal wide split attention stage matches host attention over F32 and half caches, one chunk and several" {

@@ -165,6 +165,7 @@ pub fn entry(comptime op: Op) Entry {
         .backendTraits => .{ .behavior = .query },
         .cacheWrite => .{ .behavior = .write },
         .copyElements => .{ .behavior = .write },
+        .encodeLogitsChoice => .{ .behavior = .write },
         .softcappedSumArgmax => .{ .behavior = .write },
         .transducerGreedyAdvance => .{ .behavior = .write },
         .lstmStepMasked => .{ .behavior = .write },

@@ -3785,7 +3785,6 @@ pub const ComputeBackend = struct {
     };
 
     pub const TokenSelectionRegion = struct {
-        encodeLogitsStats: ?*const fn (ctx: *anyopaque, logits: CT, params: *const WhisperLogitsParams, suppress_ids: []const i32) anyerror!bool = null,
         readLogitsStats: ?*const fn (ctx: *anyopaque, slot: usize, out: *WhisperLogitsStatsRaw) bool = null,
         writeGrammar: ?*const fn (ctx: *anyopaque, state: *const WhisperGrammarState) bool = null,
     };
@@ -5012,6 +5011,14 @@ pub const ComputeBackend = struct {
         /// ignored. A plan defers it like any op, so a decode step chooses on
         /// the device and reads back sixteen floats. Null declines.
         rowSelectionStats: ?*const fn (ctx: *anyopaque, logits: CT, words: CT, params: *const WhisperLogitsParams) anyerror!?CT = null,
+        /// Whisper's constrained choice over a `[1, out_dim]` device logits
+        /// row (`whisperLogitsStatsEncode`): the statistics land in
+        /// `params.stats_slot` and, with `whisper_logits_mode_choose`, the
+        /// token in `params.token_slot`, where the next step's
+        /// `embeddingLookupDeviceToken` reads it. A write a plan defers into
+        /// its frame like a cache write, so a pipelined decode step chooses
+        /// on the device. False declines.
+        encodeLogitsChoice: ?*const fn (ctx: *anyopaque, logits: CT, params: *const WhisperLogitsParams, suppress_ids: []const i32) anyerror!bool = null,
 
         /// Sample a token id from the last row of a [rows, dim] tensor.
         /// Backends may return null to fall back to host materialization.
@@ -6461,7 +6468,7 @@ pub const ComputeBackend = struct {
     /// immediately when no frame is active). False means the caller must
     /// fall back to reading the logits row.
     pub fn whisperLogitsStatsEncode(self: *const ComputeBackend, logits: CT, params: *const WhisperLogitsParams, suppress_ids: []const i32) !bool {
-        if (self.vtable.regions.token_selection.encodeLogitsStats) |f| {
+        if (self.vtable.encodeLogitsChoice) |f| {
             try self.checkExecutionControl();
             const accepted = try f(self.ptr, logits, params, suppress_ids);
             try self.checkExecutionControl();

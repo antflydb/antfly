@@ -1545,7 +1545,7 @@ fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expe
     table.regions.decoder.beginPlannedComputeScope = Probe.scope;
     table.regions.decoder.setActiveFrameRegime = Probe.regime;
     table.regions.token_selection.writeGrammar = Probe.grammar;
-    table.regions.token_selection.encodeLogitsStats = Probe.encode;
+    table.encodeLogitsChoice = Probe.encode;
     table.regions.token_selection.readLogitsStats = Probe.read;
     table.embeddingLookupDeviceToken = Probe.deviceEmbedding;
     var backend = base;

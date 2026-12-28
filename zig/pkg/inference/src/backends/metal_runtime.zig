@@ -5302,6 +5302,26 @@ pub fn whisperLogitsStatsEncode(self: anytype, logits: MetalTensor, params: *con
     return rc == 0;
 }
 
+/// Whisper's choice statistics of a `[1, out_dim]` device logits row as a
+/// sixteen-float device tensor (`ComputeBackend.rowSelectionStats`): the
+/// window and suppressed ids come from `words`, an int32 device tensor.
+/// Null declines before encoding.
+pub fn whisperRowSelectionStats(self: anytype, logits: MetalTensor, params: *const WhisperLogitsParams, words: MetalTensor) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (!logits.isDevice() or logits.ndim() != 2 or logits.dtype != .f32) return null;
+    if (@as(usize, @intCast(logits.dim(0))) != 1 or @as(usize, @intCast(logits.dim(1))) != params.out_dim) return null;
+    if (!words.isDevice() or words.dtype != .i32 or words.elemCount() != 3 + @as(usize, params.suppress_count)) return null;
+    var output = try MetalTensor.deviceAllocate(runtime, 16 * @sizeOf(f32), .private, &[_]i32{16});
+    errdefer output.deinit();
+    var request = params.*;
+    request.stats_slot = 0;
+    request.token_slot = 0;
+    if (antfly_metal_decode_runtime_whisper_row_selection_stats(runtime, logits.deviceHandle(), logits.deviceByteOffset(), &request, words.deviceHandle(), words.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset()) != 0)
+        return error.MetalDeviceSelectionFailed;
+    return output;
+}
+
 pub fn whisperLogitsStatsRead(self: anytype, slot: usize, out: *[16]f32) bool {
     const runtime = self.raw_decode_runtime orelse return false;
     return antfly_metal_decode_runtime_read_whisper_logits_stats(runtime, slot, out) == 0;
@@ -8421,6 +8441,27 @@ pub fn decoderRuntimeCrossAttentionF16KvReady(self: anytype) bool {
 }
 
 extern fn antfly_metal_cross_attention_f16kv_ready(runtime: ?*anyopaque) c_int;
+extern fn antfly_metal_cross_attention_rows_f16kv(runtime: ?*anyopaque, q: ?*anyopaque, qo: usize, k: ?*anyopaque, ko: usize, v: ?*anyopaque, vo: usize, queries: usize, keys: usize, heads: usize, dim: usize, out: ?*anyopaque, oo: usize) c_int;
+
+/// Cross attention of `queries` F32 rows over half key and value planes
+/// (`.i16` device tensors, a half cross-attention cache), every key
+/// visible, encoded into the active frame. Null declines before encoding.
+pub fn decoderRuntimeCrossAttentionRowsF16Kv(self: anytype, q: MetalTensor, k: MetalTensor, v: MetalTensor, queries: usize, keys: usize, heads: usize, dim: usize) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or antfly_metal_cross_attention_f16kv_ready(runtime) == 0) return null;
+    if (!q.isDevice() or !k.isDevice() or !v.isDevice() or q.dtype != .f32 or k.dtype != .i16 or v.dtype != .i16) return null;
+    if (dim != 64 or queries == 0 or keys == 0 or heads == 0) return null;
+    const width = std.math.mul(usize, heads, dim) catch return null;
+    const q_elements = std.math.mul(usize, queries, width) catch return null;
+    const kv_elements = std.math.mul(usize, keys, width) catch return null;
+    if (q.elemCount() != q_elements or k.elemCount() != kv_elements or v.elemCount() != kv_elements) return null;
+    if (queries > std.math.maxInt(i32) or width > std.math.maxInt(i32)) return null;
+    const shape = [_]i32{ @intCast(queries), @intCast(width) };
+    var output = try MetalTensor.deviceAllocate(runtime, q_elements * @sizeOf(f32), .private, &shape);
+    errdefer output.deinit();
+    try attentionDeviceCompleted(antfly_metal_cross_attention_rows_f16kv(runtime, q.deviceHandle(), q.deviceByteOffset(), k.deviceHandle(), k.deviceByteOffset(), v.deviceHandle(), v.deviceByteOffset(), queries, keys, heads, dim, output.deviceHandle(), output.deviceByteOffset()));
+    return output;
+}
 extern fn antfly_metal_cross_attention_f16kv_workspace(runtime: ?*anyopaque, queries: usize, keys: usize, heads: usize, dim: usize, bytes: *usize) c_int;
 extern fn antfly_metal_cross_attention_planned_f16kv(runtime: ?*anyopaque, q: ?*anyopaque, qo: usize, k: ?*anyopaque, ko: usize, v: ?*anyopaque, vo: usize, queries: usize, keys: usize, heads: usize, dim: usize, out: ?*anyopaque, oo: usize, workspace: ?*anyopaque, workspace_bytes: usize) c_int;
 
@@ -22373,6 +22414,16 @@ pub extern fn antfly_metal_decode_runtime_whisper_logits_stats_device(
     params: *const WhisperLogitsParams,
     suppress_ids: [*c]const i32,
     suppress_count: usize,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_whisper_row_selection_stats(
+    runtime: ?*RawMetalDecodeRuntime,
+    logits_handle: ?*anyopaque,
+    logits_offset: usize,
+    params: *const WhisperLogitsParams,
+    words_handle: ?*anyopaque,
+    words_offset: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
 ) c_int;
 pub extern fn antfly_metal_decode_runtime_read_whisper_logits_stats(
     runtime: ?*RawMetalDecodeRuntime,

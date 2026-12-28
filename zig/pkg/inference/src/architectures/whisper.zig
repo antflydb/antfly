@@ -2037,7 +2037,8 @@ pub const DecodeCache = struct {
                 cb.free(k_cross);
                 cb.free(v_cross);
             };
-            if (native == null) {
+            // The half caches' split attention stages are for 64-wide heads.
+            if (native == null and config.decoderHeadDim() == 64) {
                 if (try cb.prepareCrossAttentionKv(k_cross, v_cross)) |converted| {
                     cb.free(k_cross);
                     cb.free(v_cross);
@@ -2052,7 +2053,7 @@ pub const DecodeCache = struct {
         // Behind an encoder frame whose wait was deferred, hand the
         // projections over now: the device prepares their fresh destination
         // buffers while the encoder still runs.
-        if (frame.owns and whisperMetalDeferEncoderWait() and whisperPipelinedStreamAhead()) {
+        if (frame.owns and whisperMetalDeferEncoderWait() and pipelinedStreamAhead()) {
             setStreamAhead(cb, true);
             cb.decoderRuntimeStreamFrame();
             setStreamAhead(cb, false);
@@ -2165,6 +2166,9 @@ pub const PipelinedRequest = struct {
     /// Embed the token a previous step left in this backend token slot
     /// instead of the host token (which is then a placeholder).
     device_token_slot: ?usize = null,
+    /// The step is a plan forward: it has no frame of its own, and the
+    /// plan hands its frame to the device when it ends.
+    planned: bool = false,
 };
 
 pub const StepResult = union(enum) {
@@ -2189,7 +2193,7 @@ fn whisperPipelinedDecodeEnabled() bool {
 /// next without waiting for the host to collect the first.
 /// `ANTFLY_WHISPER_DISABLE_PIPELINED_STREAM_AHEAD=1` holds each step until
 /// the host has awaited its predecessor.
-fn whisperPipelinedStreamAhead() bool {
+pub fn pipelinedStreamAhead() bool {
     return !platform.env.getenvBool("ANTFLY_WHISPER_DISABLE_PIPELINED_STREAM_AHEAD");
 }
 
@@ -2214,7 +2218,7 @@ pub fn setPipelinedDecode(cb: *const ComputeBackend, cache: *const DecodeCache, 
     if (cb.kind() != .metal or !whisperMetalFramesEnabled() or !whisperPipelinedDecodeEnabled()) return false;
     if (!cache.preallocated() or whisperMetalProfileEnabled()) return false;
     if (!cb.decoderRuntimeSetPipelinedFrames(true)) return false;
-    setStreamAhead(cb, whisperPipelinedStreamAhead());
+    setStreamAhead(cb, pipelinedStreamAhead());
     return true;
 }
 
@@ -2435,14 +2439,15 @@ fn decodeBlockCached(
     // failure cancels the frame after the intermediates are released.
     // A pipelined step returns the active frame to the caller for submission.
     const pipelined = output == .pipelined;
-    var frame = try beginWhisperMetalFrame(cb, if (start == 0) .prefill else .decode, pipelined, true);
+    const planned_pipelined = pipelined and output.pipelined.planned;
+    var frame = try beginWhisperMetalFrame(cb, if (start == 0) .prefill else .decode, pipelined and !planned_pipelined, true);
     errdefer frame.deinit();
     // The projections of a decoder frame take the kernels that spread one
     // input row over every SIMD group; the choice is made as each is encoded.
     const parallel_rows = frame.owns and whisperMetalParallelRowKernels();
     if (parallel_rows) cb.decoderRuntimeSetParallelRowKernels(true);
     defer if (parallel_rows) cb.decoderRuntimeSetParallelRowKernels(false);
-    if (pipelined and (!frame.owns or n != 1)) {
+    if (pipelined and ((!frame.owns and !planned_pipelined) or n != 1)) {
         pipelineTrace("step declined: frame_active={} tokens={d}", .{ frame.owns, n });
         return error.UnsupportedOperation;
     }
@@ -2550,10 +2555,12 @@ fn decodeBlockCached(
             pipelineTrace("step declined: stats encode", .{});
             return error.UnsupportedOperation;
         }
+        // A plan forward goes to the device when the plan ends.
+        if (planned_pipelined) return .encoded;
         // The frame stays open; the caller submits it once the previous
         // step has been awaited (the backend keeps one frame in flight).
         // Its commands go to the device now.
-        if (whisperPipelinedStreamAhead()) cb.decoderRuntimeStreamFrame();
+        if (pipelinedStreamAhead()) cb.decoderRuntimeStreamFrame();
         try frame.handoff();
         return .encoded;
     }
@@ -2578,7 +2585,9 @@ fn decodeBlockCached(
                 return .{ .logits = result };
             }
         }
-        if (try cb.whisperLogitsStatsEncode(logits, &request.params, request.suppress)) {
+        // The statistics are read from the backend's slot, which a plan's
+        // backend does not offer: it reads the logits row instead.
+        if (cb.vtable.regions.token_selection.readLogitsStats != null and try cb.whisperLogitsStatsEncode(logits, &request.params, request.suppress)) {
             try frame.finish();
             var stats: ops.WhisperLogitsStatsRaw = undefined;
             if (cb.whisperLogitsStatsRead(request.params.stats_slot, &stats)) {
