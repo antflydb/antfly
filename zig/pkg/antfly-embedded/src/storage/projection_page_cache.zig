@@ -72,6 +72,12 @@ pub const Cache = struct {
     manager: *resources.ResourceManager,
     metadata: resources.Reservation,
     reclaimer: u64 = 0,
+    // Diagnostics only. One exact, bounded observation per cache. These
+    // bytes never authorize reuse and are never emitted in a trace.
+    trace_lock: std.atomic.Mutex = .unlocked,
+    trace_previous: [512]u8 = undefined,
+    trace_len: usize = 0,
+    trace_index_len: usize = 0,
     // Only the manager's serialized idle pass advances this hand.
     idle_hand: usize = 0,
     entries: [slot_count]Entry = @splat(.{}),
@@ -176,11 +182,11 @@ pub const Cache = struct {
     }
 
     pub fn copy(self: *Cache, file: u64, offset: usize, within: usize, out: []u8) Lookup {
-        return self.lookup(file, offset, within, out, false, null);
+        return self.lookup(file, offset, within, out, false, null, null);
     }
 
     pub fn copyExact(self: *Cache, file: u64, offset: usize, out: []u8) Lookup {
-        return self.lookup(file, offset, 0, out, true, null);
+        return self.lookup(file, offset, 0, out, true, null, null);
     }
 
     /// A hash chooses placement and probation only. Compare the complete
@@ -262,6 +268,33 @@ pub const Cache = struct {
         }
     };
 
+    // Count requested positions at the first lookup, before any partial
+    // recovery. Classify under the same pin as the lookup. Never log keys,
+    // ordinals or IDs. A different source can be a proof OR index change.
+    pub const MappingStats = struct {
+        hit: u64 = 0,
+        empty: u64 = 0,
+        busy: u64 = 0,
+        different_source: u64 = 0,
+        conflict: u64 = 0,
+        incomplete: u64 = 0,
+
+        fn record(self: *@This(), key: Mapping, slot: *const Entry, bytes: []const u8, hit: bool) void {
+            const n = key.ordinals.len;
+            if (hit) {
+                self.hit += n;
+            } else if (slot.source_len == 0) {
+                self.conflict += n;
+            } else if (slot.source_len != key.source.len or !std.mem.eql(u8, bytes[0..slot.source_len], key.source)) {
+                self.different_source += n;
+            } else if (key.window != null and key.window == slot.ordinal_window) {
+                self.incomplete += n;
+            } else {
+                self.conflict += n;
+            }
+        }
+    };
+
     /// One scan borrows the snapshot key and tracks reuse locally. A
     /// multi-page filter should update the shared counters only once.
     pub const MappingScan = struct {
@@ -274,6 +307,7 @@ pub const Cache = struct {
         window_end: usize = std.math.maxInt(usize),
         hits: u64 = 0,
         misses: u64 = 0,
+        positions: MappingStats = .{},
 
         pub fn copy(self: *MappingScan, page: usize, ordinals: []const u32, ids: []u64) union(enum) { hit, miss, admit: Mapping } {
             // Visit each slot at most once. Wrapping can evict the scan's
@@ -297,7 +331,8 @@ pub const Cache = struct {
                 if (first < 2 and self.cache.mappingPriority(alternate, key) > first)
                     key.hash = alternate;
             }
-            const found = self.cache.copyMapping(key, ids);
+            const stats = if (self.cache.manager.trace_ordinal_io) &self.positions else null;
+            const found = self.cache.lookup(0, 0, 0, std.mem.sliceAsBytes(ids), true, key, stats);
             if (found == .hit) {
                 self.hits += 1;
                 return .hit;
@@ -325,6 +360,24 @@ pub const Cache = struct {
             self.* = undefined;
         }
     };
+
+    // Placement depends on the proof. A new proof can point an entire
+    // warmed scan at *empty* slots, so slot miss reasons alone cannot
+    // identify invalidations. Compare consecutive observations separately.
+    pub fn observeProof(self: *Cache, source: []const u8, index: []const u8) ?bool {
+        if (!self.manager.trace_ordinal_io or source.len > self.trace_previous.len or
+            !std.mem.endsWith(u8, source, index) or !self.trace_lock.tryLock()) return null;
+        defer self.trace_lock.unlock();
+        const previous = self.trace_previous[0..self.trace_len];
+        const changed: ?bool = if (previous.len > 0 and self.trace_index_len == index.len and std.mem.endsWith(u8, previous, index))
+            !std.mem.eql(u8, previous, source)
+        else
+            null;
+        @memcpy(self.trace_previous[0..source.len], source);
+        self.trace_len = source.len;
+        self.trace_index_len = index.len;
+        return changed;
+    }
 
     pub fn mappingScan(self: *Cache, source: []const u8, ordinals: []const u32) MappingScan {
         return .{ .cache = self, .source = source, .base = Mapping.placement(source, ordinals) };
@@ -390,16 +443,22 @@ pub const Cache = struct {
 
     fn copyMapping(self: *Cache, key: Mapping, ids: []u64) Lookup {
         std.debug.assert(key.source.len != 0 and key.ordinals.len == ids.len);
-        return self.lookup(0, 0, 0, std.mem.sliceAsBytes(ids), true, key);
+        return self.lookup(0, 0, 0, std.mem.sliceAsBytes(ids), true, key, null);
     }
 
-    fn lookup(self: *Cache, file: u64, offset: usize, within: usize, out: []u8, comptime exact: bool, key: anytype) Lookup {
+    fn lookup(self: *Cache, file: u64, offset: usize, within: usize, out: []u8, comptime exact: bool, key: anytype, stats: ?*MappingStats) Lookup {
         const mapping = @TypeOf(key) == Mapping;
         const hash = if (mapping) key.hash else fingerprint(file, offset);
         const slot = if (mapping) self.mappingEntry(hash) else self.entry(file, offset);
-        if (!slot.tryPin()) return .miss;
+        if (!slot.tryPin()) {
+            if (mapping) if (stats) |s| {
+                s.busy += key.ordinals.len;
+            };
+            return .miss;
+        }
         if (slot.bytes) |bytes| {
             const hit = if (mapping) key.matches(slot, bytes, out) else slot.contains(file, offset, within, out.len);
+            if (mapping) if (stats) |s| s.record(key, slot, bytes, hit);
             // A resident window with holes has already passed admission.
             // Refill it only after a successful authoritative lookup.
             if (mapping and !hit and key.window != null and key.windowMatches(slot, bytes)) {
@@ -415,6 +474,8 @@ pub const Cache = struct {
                 if (!mapping) _ = self.hits.fetchAdd(1, .monotonic);
                 return .hit;
             }
+        } else if (mapping) {
+            if (stats) |s| s.empty += key.ordinals.len;
         }
         if (!mapping) _ = self.misses.fetchAdd(1, .monotonic);
         // Different page keys can share a placement sample. Count repeat
@@ -601,6 +662,45 @@ test "projection page cache identity, probation, and pressure reclamation" {
     try std.testing.expectEqual(@as(u64, page_size), Cache.reclaim(cache, 1));
     try std.testing.expectEqual(@as(u64, 0), cache.resident.load(.monotonic));
     try std.testing.expectEqual(.miss, cache.copy(1, 0, 0, &out));
+}
+
+test "projection page cache ordinal diagnostics distinguish conflicting selections and incomplete windows" {
+    if (std.heap.pageSize() > page_size) return error.SkipZigTest;
+    var manager = resources.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.trace_ordinal_io = true;
+    manager.ordinal_two_way = false;
+    const cache = try Cache.create(&manager);
+    defer cache.deinit();
+    try std.testing.expect(cache.observeProof("1/vec", "vec") == null);
+    try std.testing.expect(!cache.observeProof("1/vec", "vec").?);
+    try std.testing.expect(cache.observeProof("2/vec", "vec").?);
+    try std.testing.expect(cache.observeProof("2/other", "other") == null);
+    var scan = cache.windowScan("one", &.{ 0, 1 });
+    defer scan.finish();
+    var ids: [2]u64 = undefined;
+    _ = scan.copy(0, &.{ 0, 1 }, &ids);
+    cache.putMapping(.{ .source = "one", .window = 0, .ordinals = &.{0}, .hash = scan.base }, &.{100});
+    try std.testing.expect(scan.copy(0, &.{ 0, 1 }, &ids) == .admit);
+    try std.testing.expect(scan.copy(0, &.{0}, ids[0..1]) == .hit);
+    const slot = cache.mappingEntry(scan.base);
+    try std.testing.expect(slot.tryClaim(0));
+    const busy = scan.copy(0, &.{ 0, 1 }, &ids);
+    slot.publish();
+    try std.testing.expect(busy == .miss);
+    scan.source = "two";
+    _ = scan.copy(0, &.{ 0, 1 }, &ids);
+    scan.source = "one";
+    scan.base -%= 1;
+    _ = scan.copy(1, &.{ Cache.Mapping.width, Cache.Mapping.width + 1 }, &ids);
+    try std.testing.expectEqualDeep(Cache.MappingStats{
+        .empty = 2,
+        .busy = 2,
+        .hit = 1,
+        .different_source = 2,
+        .conflict = 2,
+        .incomplete = 2,
+    }, scan.positions);
 }
 
 test "projection page cache first fill reuses dense windows without displacing a racing publication" {

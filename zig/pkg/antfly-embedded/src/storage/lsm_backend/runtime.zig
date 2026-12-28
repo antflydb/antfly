@@ -3469,10 +3469,23 @@ pub const ReadVersion = struct {
         return self.cache_id.cmpxchgStrong(0, fresh, .monotonic, .monotonic) orelse fresh;
     }
 
+    // Only decoded prefix point values can share a proof across a lossless
+    // rewrite. Never retain a previous version, directory or table handle.
+    pub const PrefixIdentity = struct { source: u64, id: u64 };
+
+    pub fn prefixIdentity(self: *ReadVersion) ?PrefixIdentity {
+        return self.inherited_prefix orelse self.physicalIdentity();
+    }
+
+    fn physicalIdentity(self: *ReadVersion) ?PrefixIdentity {
+        return .{ .source = @intFromPtr(self.serials), .id = self.cacheId() orelse return null };
+    }
+
     // Readers can reside in other linked runtime units. Always allocate
     // from, and identify, the same process-lifetime serial source.
     serials: *AtomicId = &next_id,
     cache_id: AtomicId = .init(0),
+    inherited_prefix: ?PrefixIdentity = null,
     build_mu: std.Io.Mutex = .init,
     build_fallback_mu: std.atomic.Mutex = .unlocked,
     prepared: bool = true,
@@ -3879,7 +3892,8 @@ pub fn BoundReadTxn(comptime BackendType: type) type {
 
         /// A projected key proves only inline point values under this prefix.
         /// LSM deletes are point tombstones in the same ordered entry set.
-        /// Keep the full run version fence, even for unrelated compactions.
+        /// A verified lossless compaction may carry the point-value proof.
+        /// Flushes and other changes to the persisted sources always fence it.
         pub fn snapshotPrefixCacheKey(self: *const @This(), prefix: []const u8, dst: []u8) ?[]const u8 {
             if (prefix.len == 0 or prefix.len > std.math.maxInt(u16)) return null;
             return self.cacheKey(dst, prefix);
@@ -3899,8 +3913,9 @@ pub fn BoundReadTxn(comptime BackendType: type) type {
             const name = self.namespace.name orelse "";
             const count = self.immutable_memtables.len;
             if (dst.len < 33 or name.len > dst.len - 33 or count > (dst.len - 33 - name.len) / 8) return null;
-            std.mem.writeInt(u64, dst[0..8], @intFromPtr(version.serials), .little);
-            std.mem.writeInt(u64, dst[8..16], version.cacheId() orelse return null, .little);
+            const identity = (if (prefix != null) version.prefixIdentity() else version.physicalIdentity()) orelse return null;
+            std.mem.writeInt(u64, dst[0..8], identity.source, .little);
+            std.mem.writeInt(u64, dst[8..16], identity.id, .little);
             const mutable = self.mutable_snapshot.snapshot_id;
             if ((mutable == 0 and self.mutable_snapshot.entryCount() != 0) or mutable == std.math.maxInt(u64)) return null;
             const keep_mutable = if (prefix) |p| self.coversPrefix(self.mutable_snapshot, p) else true;

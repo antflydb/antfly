@@ -6897,6 +6897,12 @@ fn mergeRunWindow(
     }
 
     read_budget = MergeReadBudget.acquire(backend, cursors);
+    const paced = yield_for_foreground_queries and manager != null and manager.?.lsm_merge_pacing;
+    var pacer: MergePacer = undefined;
+    if (paced) {
+        pacer = .{ .manager = manager.?, .stop = optionalMergeStop(backend) };
+        for (cursors) |*cursor| cursor.pacer = &pacer;
+    }
     var runs = std.ArrayListUnmanaged(Run).empty;
     errdefer discardOutputRuns(BackendType, backend, &runs);
     var output: PersistedOutputRunBuilder(BackendType) = undefined;
@@ -6915,7 +6921,7 @@ fn mergeRunWindow(
         // Duplicate keys can advance several input cursors at once.
         if (consumed_entries >= next_check) {
             try checkPersistedMergeActive(backend, yield_for_foreground_queries);
-            if (yield_for_foreground_queries) if (manager) |rm|
+            if (yield_for_foreground_queries and !paced) if (manager) |rm|
                 rm.yieldOptionalMaintenanceForForegroundQuery();
             next_check = consumed_entries +| 256;
         }
@@ -7476,7 +7482,39 @@ pub fn reconcileTombstonesStep(backend: anytype) anyerror!bool {
     return true;
 }
 
+// One budget per optional merge, shared by every input (including a
+// series of intermediate runs). Count file requests, not decoded rows.
+// Large values cannot consume a whole device burst between row checks.
+// Recheck foreground pressure before the first read and each new quantum.
+const MergePacer = struct {
+    manager: *resource_manager_mod.ResourceManager,
+    stop: ?*const std.atomic.Value(bool),
+    bytes_left: usize = 0,
+    reads_left: usize = 0,
+    const quantum = MergeReadBudget.per_stream;
+    const requests = 8;
+
+    fn stopped(self: *const @This()) bool {
+        return (self.stop != null and self.stop.?.load(.acquire)) or
+            self.manager.physical_maintenance_stopping.load(.acquire);
+    }
+
+    pub fn beforeRead(self: *@This(), len: usize) !void {
+        if (self.stopped()) return error.Canceled;
+        if (self.reads_left == 0 or len > self.bytes_left) {
+            self.manager.yieldOptionalMaintenanceForForegroundQuery();
+            if (self.stopped()) return error.Canceled;
+            self.bytes_left = quantum;
+            self.reads_left = requests;
+        }
+        // An indivisible oversized block gets a turn of its own.
+        self.bytes_left -|= len;
+        self.reads_left -= 1;
+    }
+};
+
 const PersistedRunCursor = struct {
+    pacer: ?*MergePacer = null,
     read_window: @import("merge_read_window.zig") = .{},
     block_scratch: ?resource_manager_mod.Lifetime.Region = null,
     allocator: std.mem.Allocator,
@@ -7568,6 +7606,7 @@ const PersistedRunCursor = struct {
             next.series_storage = self.series_storage;
             // Reuse the scratch, never the cached offsets from another run.
             next.read_window.buffer = self.read_window.buffer;
+            next.pacer = self.pacer;
             next.block_scratch = self.block_scratch;
             self.deinit();
             self.* = next;
@@ -7623,12 +7662,15 @@ const PersistedRunCursor = struct {
         // duplicates. Only recycle this stream at the next block request.
         self.releaseBlock();
         const block_alloc = self.blockAllocator();
-        const borrowed = try self.read_window.read(&self.reader, self.index.entry_data_start, self.index.blocks, self.block_index);
-        const payload = borrowed orelse try self.reader.readRangeAlloc(
-            block_alloc,
-            @as(u64, @intCast(self.index.entry_data_start)) + window.physicalRelativeOffset(),
-            window.physicalLen(),
-        );
+        const borrowed = try self.read_window.readPaced(&self.reader, self.index.entry_data_start, self.index.blocks, self.block_index, self.pacer);
+        const payload = borrowed orelse blk: {
+            if (self.pacer) |p| try p.beforeRead(window.physicalLen());
+            break :blk try self.reader.readRangeAlloc(
+                block_alloc,
+                @as(u64, @intCast(self.index.entry_data_start)) + window.physicalRelativeOffset(),
+                window.physicalLen(),
+            );
+        };
         defer if (borrowed == null) block_alloc.free(payload);
         self.loaded_bytes = try lsm_table_file.decodeBlockPayloadAlloc(
             block_alloc,
@@ -8825,6 +8867,172 @@ test "persisted merge scratch resets at block boundaries and leaves peer keys pi
     try std.testing.expectEqual(0, manager.lifetimes.current.load(.monotonic));
 }
 
+// Linux-only device experiment. The two input runs and the serving probe
+// are private temporary files. Never drop the machine's shared page cache.
+test "persisted merge interference on a cold serving file" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const platform = @import("antfly_platform");
+    if (!platform.env.getenvBool("ANTFLY_BENCH_MERGE_IO")) return error.SkipZigTest;
+    const device = @import("../benchmark_device_io.zig");
+    const Backend = @import("mod.zig").Backend;
+    const now = platform.time.monotonicNs;
+    const io = std.testing.io;
+    const alloc = std.heap.smp_allocator;
+    var rm = resource_manager_mod.ResourceManager.init(.{});
+    defer rm.deinit(alloc);
+    rm.lsm_merge_reads = true;
+    const solo = platform.env.getenvBool("ANTFLY_BENCH_MERGE_SOLO");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/store", .{tmp.sub_path});
+    defer alloc.free(root);
+    var backend = try Backend.open(alloc, root, .{
+        .resource_manager = &rm,
+        .flush_threshold = 16384,
+        .compact_threshold_runs = 16,
+        .foreground_soft_compaction = false,
+    });
+    defer backend.close();
+    var docs = try backend.runtimeStore(alloc, .{});
+    defer docs.deinit();
+    var rand = std.Random.DefaultPrng.init(17);
+    const rows = 2048;
+    for (0..2) |version| {
+        var txn = try docs.beginWrite();
+        errdefer txn.abort();
+        for (0..rows) |i| {
+            var key: [4]u8 = undefined;
+            var value: [4096]u8 = undefined;
+            std.mem.writeInt(u32, &key, @intCast(i), .big);
+            rand.random().bytes(&value);
+            std.mem.writeInt(u64, value[0..8], version * rows + i, .little);
+            try txn.put(&key, &value);
+        }
+        try txn.commit();
+        try backend.flushBufferedWritesWithOptions(.{ .compact = false });
+    }
+    try std.testing.expectEqual(2, backend.runs.count());
+    for (0..2) |i| {
+        const path = backend.runs.at(i).path.?;
+        const run = try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer run.close(io);
+        const map = try std.posix.mmap(null, (try run.stat(io)).size, .{ .READ = true }, .{ .TYPE = .SHARED }, run.handle, 0);
+        defer std.posix.munmap(map);
+        _ = try device.evictSyncedFixture(alloc, run, map);
+    }
+    const size = std.heap.pageSize();
+    const count = platform.env.getenvUsize("ANTFLY_BENCH_MERGE_PROBES") orelse 512;
+    if (!std.math.isPowerOfTwo(count) or count < 512 or count > 32768) return error.InvalidProbeCount;
+    const serving = try tmp.dir.createFile(io, "probe", .{ .read = true });
+    defer serving.close(io);
+    const page = try alloc.alloc(u8, size);
+    defer alloc.free(page);
+    @memset(page, 17);
+    for (0..count) |i| {
+        std.mem.writeInt(u64, page[0..8], i, .little);
+        try serving.writeStreamingAll(io, page);
+    }
+    const map = try std.posix.mmap(null, count * size, .{ .READ = true }, .{ .TYPE = .SHARED }, serving.handle, 0);
+    defer std.posix.munmap(map);
+    try std.posix.madvise(map.ptr, map.len, std.posix.MADV.RANDOM);
+    _ = try device.evictSyncedFixture(alloc, serving, map);
+    const Worker = struct {
+        backend: *Backend,
+        failure: ?anyerror = null,
+        elapsed: u64 = 0,
+        fn run(self: *@This()) void {
+            const t = now();
+            defer self.elapsed = now() -| t;
+            const locked = runtime_mod.lockBackend(Backend, self.backend);
+            defer runtime_mod.unlockBackend(Backend, self.backend, locked);
+            compactPlanAtOptionalMaintenance(Backend, self.backend, .{
+                .source_level = 0,
+                .source_start = 0,
+                .source_len = 2,
+                .target_start = 2,
+                .target_len = 0,
+                .output_level = 1,
+            }) catch |err| {
+                self.failure = err;
+            };
+        }
+    };
+    var worker = Worker{ .backend = &backend };
+    const start_io = try device.Device.baseline() orelse return error.MissingDeviceCounter;
+    const elapsed = try alloc.alloc(u64, count);
+    defer alloc.free(elapsed);
+    const start = now();
+    var foreground_io: device.Device = undefined;
+    var foreground_ns: u64 = 0;
+    {
+        const thread = if (!solo) try std.Thread.spawn(.{}, Worker.run, .{&worker}) else null;
+        defer if (thread) |t| t.join();
+        for (elapsed, 0..) |*ns, i| {
+            rm.beginForegroundQuery();
+            defer rm.finishForegroundQuery();
+            const offset = (i * 73 % count) * size;
+            const t = now();
+            try std.testing.expectEqual(i * 73 % count, std.mem.readInt(u64, map[offset..][0..8], .little));
+            ns.* = now() -| t;
+        }
+        foreground_ns = now() -| start;
+        foreground_io = try (try device.Device.sample()).?.difference(start_io);
+    }
+    if (worker.failure) |err| return err;
+    if (!solo) try std.testing.expectEqual(1, backend.compaction_stats.compactions);
+    const finish_io = (try device.Device.sample()).?;
+    // Read the same pages again after publication, before checking the DB.
+    const repeat = now();
+    for (0..count) |i| try std.testing.expectEqual(i, std.mem.readInt(u64, map[i * size ..][0..8], .little));
+    const repeat_ns = now() -| repeat;
+    const repeat_io = try (try device.Device.sample()).?.difference(finish_io);
+    var check = try docs.beginRead();
+    defer check.abort();
+    for (0..rows) |i| {
+        var key: [4]u8 = undefined;
+        std.mem.writeInt(u32, &key, @intCast(i), .big);
+        const value = try check.get(&key);
+        try std.testing.expectEqual(rows + i, std.mem.readInt(u64, value[0..8], .little));
+    }
+    std.mem.sort(u64, elapsed, {}, std.sort.asc(u64));
+    std.debug.print("merge_io {f}\n", .{std.json.fmt(.{
+        .solo = solo,
+        .paced = rm.lsm_merge_pacing,
+        .probes = count,
+        .foreground_ns = foreground_ns,
+        .p95_ns = elapsed[(count * 95 + 99) / 100 - 1],
+        .p99_ns = elapsed[(count * 99 + 99) / 100 - 1],
+        .max_ns = elapsed[count - 1],
+        .merge_ns = worker.elapsed,
+        .foreground_io = foreground_io,
+        .total_io = try finish_io.difference(start_io),
+        .repeat_io = repeat_io,
+        .repeat_ns = repeat_ns,
+    }, .{})});
+}
+
+test "persisted merge rechecks optional pressure by bytes and requests and respects owner stop" {
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    var stop = std.atomic.Value(bool).init(false);
+    var pacer = MergePacer{ .manager = &manager, .stop = &stop };
+    for (0..MergePacer.requests) |_| try pacer.beforeRead(1);
+    try std.testing.expectEqual(0, pacer.reads_left);
+    try pacer.beforeRead(1);
+    try std.testing.expectEqual(MergePacer.requests - 1, pacer.reads_left);
+    try pacer.beforeRead(MergePacer.quantum);
+    try std.testing.expectEqual(MergePacer.requests - 1, pacer.reads_left);
+    try std.testing.expectEqual(0, pacer.bytes_left);
+    try pacer.beforeRead(MergePacer.quantum + 1);
+    try std.testing.expectEqual(0, pacer.bytes_left);
+    try pacer.beforeRead(1);
+    stop.store(true, .release);
+    try std.testing.expectError(error.Canceled, pacer.beforeRead(1));
+    stop.store(false, .release);
+    manager.physical_maintenance_stopping.store(true, .release);
+    try std.testing.expectError(error.Canceled, pacer.beforeRead(1));
+}
+
 test "persisted merge verifies prefetched compressed blocks individually" {
     const a = std.testing.allocator;
     var memory = @import("storage_io.zig").MemoryStorage.init(a);
@@ -8844,6 +9052,10 @@ test "persisted merge verifies prefetched compressed blocks individually" {
     defer cursor.deinit();
     var buffer: [128 * 1024]u8 = undefined;
     cursor.read_window.buffer = &buffer;
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(a);
+    var pacer = MergePacer{ .manager = &manager, .stop = null };
+    cursor.pacer = &pacer;
     try std.testing.expectEqual(2, cursor.index.blocks.len);
     const one = cursor.index.blocks[0].window;
     const two = cursor.index.blocks[1].window;
@@ -8856,6 +9068,8 @@ test "persisted merge verifies prefetched compressed blocks individually" {
     buffer[one.physicalLen()] ^= 1;
     try cursor.advance();
     try std.testing.expectError(error.TableBlockChecksumMismatch, cursor.currentEntry());
+    try std.testing.expectEqual(MergePacer.requests - 1, pacer.reads_left);
+    try std.testing.expectEqual(MergePacer.quantum - cursor.read_window.loaded, pacer.bytes_left);
 }
 
 test "persisted merge read budget respects aggregate limits and releases on allocation failure" {

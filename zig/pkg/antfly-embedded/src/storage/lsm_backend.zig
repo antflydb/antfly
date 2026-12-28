@@ -1913,6 +1913,7 @@ pub const Backend = struct {
     recovery_replaying_wal: bool = false,
     runs: RunStore = .{ .destroy_run = destroyOwnedRun },
     read_version: ?*runtime_mod.ReadVersion = null,
+    inherited_prefix: ?runtime_mod.ReadVersion.PrefixIdentity = null,
     run_directory: ?*RunDirectory = null,
     manifest_directory: ?*RunDirectory = null,
     manifest_journal: repository_mod.ManifestJournal = .{},
@@ -6966,6 +6967,7 @@ pub const Backend = struct {
     }
 
     pub fn invalidateReadVersion(self: *Backend) void {
+        self.inherited_prefix = null;
         self.run_directory_dirty = true;
         self.run_directory_generation +%= 1;
         if (self.domain_index) |index| index.destroy(self.allocator);
@@ -7151,6 +7153,7 @@ pub const Backend = struct {
         errdefer directory.destroy(self.allocator);
         const version = try self.allocator.create(runtime_mod.ReadVersion);
         version.* = .{ .allocator = self.allocator, .directory = directory, .prepared = false, .registered = true, .live_next = self.live_read_versions };
+        version.inherited_prefix = self.inherited_prefix;
         self.live_read_versions = version;
         self.read_version = version;
         self.syncTrackedInMemoryStateUsageCurrentLocked();
@@ -16553,6 +16556,68 @@ fn implementationTests() type {
             try std.testing.expect(backend.runs.count() > 0);
             try std.testing.expectEqualStrings(value[0..], try read.get(.{ .name = "docs" }, "doc:a"));
             try std.testing.expectEqualStrings("doc:a", (try cursor.seekAtOrAfter("doc:a")).?.key);
+        }
+
+        test "persisted merge carries only scoped ordinal proofs across verified rewrites" {
+            const a = std.testing.allocator;
+            for ([_]bool{ false, true }) |preserve| {
+                var rm = resource_manager_mod.ResourceManager.init(.{});
+                defer rm.deinit(a);
+                rm.ordinal_compaction = preserve;
+                rm.lsm_merge_reads = true;
+                var storage = storage_io.MemoryStorage.init(a);
+                defer storage.deinit();
+                var backend = try Backend.open(a, "/lsm-ordinal-merge", .{
+                    .storage = storage.storage(),
+                    .resource_manager = &rm,
+                    .flush_threshold = 1,
+                    .compact_threshold_runs = 16,
+                    .foreground_soft_compaction = false,
+                });
+                defer backend.close();
+                var docs = try backend.runtimeStore(a, .{ .name = "docs" });
+                defer docs.deinit();
+                for ([_][]const u8{ "first", "second", "third" }) |value| {
+                    var w = try docs.beginWrite();
+                    try w.put("ord:1", value);
+                    try w.put("ord:2", "keep");
+                    try w.commit();
+                    try backend.sync(true);
+                }
+                try std.testing.expect(backend.runs.count() >= 2);
+                var pinned = try docs.beginRead();
+                defer pinned.abort();
+                var scoped: [128]u8 = undefined;
+                var full: [128]u8 = undefined;
+                var tmp: [128]u8 = undefined;
+                const original = pinned.snapshotPrefixCacheKey("ord:", &scoped).?;
+                const physical = pinned.snapshotCacheKey(&full).?;
+                {
+                    const locked = runtime_mod.lockBackend(Backend, &backend);
+                    defer runtime_mod.unlockBackend(Backend, &backend, locked);
+                    try backend.compactOldestPair();
+                }
+                try std.testing.expect(backend.compaction_stats.compactions > 0);
+                var after = try docs.beginRead();
+                defer after.abort();
+                try std.testing.expect(!std.mem.eql(u8, physical, after.snapshotCacheKey(&tmp).?));
+                try std.testing.expectEqual(preserve, std.mem.eql(u8, original, after.snapshotPrefixCacheKey("ord:", &tmp).?));
+                try std.testing.expectEqualStrings("third", try after.get("ord:1"));
+                try std.testing.expectEqualStrings("keep", try after.get("ord:2"));
+                for ([_]?[]const u8{ "updated", null, "reinserted" }) |value| {
+                    var w = try docs.beginWrite();
+                    if (value) |v| try w.put("ord:1", v) else try w.delete("ord:1");
+                    try w.commit();
+                    try backend.sync(true);
+                    var r = try docs.beginRead();
+                    defer r.abort();
+                    try std.testing.expect(!std.mem.eql(u8, original, r.snapshotPrefixCacheKey("ord:", &tmp).?));
+                    if (value) |v| try std.testing.expectEqualStrings(v, try r.get("ord:1")) else try std.testing.expectError(error.NotFound, r.get("ord:1"));
+                    try std.testing.expectEqualSlices(u8, original, pinned.snapshotPrefixCacheKey("ord:", &tmp).?);
+                    try std.testing.expectEqualStrings("third", try pinned.get("ord:1"));
+                    try std.testing.expectEqualStrings("third", try after.get("ord:1"));
+                }
+            }
         }
 
         test "lifetime scratch ordinal prefix proof ignores unrelated entries and fences tombstones" {

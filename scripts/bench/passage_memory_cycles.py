@@ -34,6 +34,8 @@ ORDINAL_CASES = {
     "ordinal_control": (),
     "ordinal_expand": ("EXPAND",),
     "ordinal_fill": ("EXPAND", "FIRST_FILL"),
+    "ordinal_scoped": ("EXPAND", "FIRST_FILL", "SCOPE"),
+    "ordinal_preserved": ("EXPAND", "FIRST_FILL", "SCOPE", "COMPACTION"),
     "ordinal_cursor": ("EXPAND", "FIRST_FILL", "INTERLEAVED"),
     "ordinal_prefix": ("EXPAND", "FIRST_FILL", "INTERLEAVED", "WINDOW_PREFIX"),
 }
@@ -53,7 +55,14 @@ def ordinal_environment(base, name):
     }
     env["ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS"] = "1"
     env["ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES"] = "1"
-    for k in ("EXPAND", "FIRST_FILL", "INTERLEAVED", "WINDOW_PREFIX"):
+    for k in (
+        "EXPAND",
+        "FIRST_FILL",
+        "INTERLEAVED",
+        "WINDOW_PREFIX",
+        "SCOPE",
+        "COMPACTION",
+    ):
         env["ANTFLY_EXPERIMENT_ORDINAL_" + k] = "1" if k in ORDINAL_CASES[name] else "0"
     return env
 
@@ -61,6 +70,7 @@ def ordinal_environment(base, name):
 MERGE_CASES = {
     "collect": (False, False),
     "merge_reads": (True, False),
+    "merge_paced": (True, False),
     "merge_scratch": (False, True),
     "merge_both": (True, True),
 }
@@ -137,6 +147,7 @@ def merge_environment(base, name):
     reads, scratch = MERGE_CASES.get(name, (False, False))
     return base | {
         "ANTFLY_EXPERIMENT_LSM_MERGE_READS": str(int(reads)),
+        "ANTFLY_EXPERIMENT_LSM_MERGE_PACING": str(int(name == "merge_paced")),
         "ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH": str(int(scratch)),
     }
 
@@ -379,10 +390,15 @@ def summarize(
 
 
 def transition_summary(lines, count, release, *, interleaved_rows=None):
-    from passage_transition_io import maintenance_summary, verify_intervals
+    from passage_transition_io import (
+        maintenance_summary,
+        ordinal_summary,
+        verify_intervals,
+    )
 
     intervals = []
     maintenance = []
+    ordinals = []
     truth = []
     passes = []
     filters = []
@@ -390,6 +406,8 @@ def transition_summary(lines, count, release, *, interleaved_rows=None):
     for line in lines:
         if "maintenance_io {" in line:
             maintenance.append(line)
+        elif "ordinal_io {" in line:
+            ordinals.append(line)
         elif "memory_interval {" in line:
             intervals.append(json.loads(line.split("memory_interval ", 1)[1]))
         elif "memory_transition_truth {" in line:
@@ -459,12 +477,15 @@ def transition_summary(lines, count, release, *, interleaved_rows=None):
         raise ValueError("unexpected interleaved run")
     before, after = passes[1]["anon_after"], passes[2]["anon_before"]
     measurements = verify_intervals(intervals, truth, count)
-    if maintenance:
+    if maintenance or ordinals:
         bounds = {
             phase: (event["start_unix_ns"], event["end_unix_ns"])
             for phase, event in measurements.get("intervals", {}).items()
         }
-        measurements["maintenance"] = maintenance_summary(maintenance, bounds)
+        if maintenance:
+            measurements["maintenance"] = maintenance_summary(maintenance, bounds)
+        if ordinals:
+            measurements["ordinals"] = ordinal_summary(ordinals, bounds)
     return {
         "passes": passes,
         **measurements,
@@ -1126,6 +1147,7 @@ def main():
                         "TRANSIENT_ADMISSION",
                         "FLEX_REPLAY",
                         "LSM_MERGE_READS",
+                        "LSM_MERGE_PACING",
                         "LSM_MERGE_SCRATCH",
                         "COMPACT_METADATA_READS",
                         "ORDERED_POSTING_READS",
@@ -1140,6 +1162,7 @@ def main():
                         "ORDINAL_MIB",
                         "ORDINAL_PARTIAL",
                         "ORDINAL_SCOPE",
+                        "ORDINAL_COMPACTION",
                         "ORDINAL_TWO_WAY",
                     )
                 }

@@ -222,6 +222,10 @@ def run(args):
         LIMIT_MIB=args.limit_mib,
         RATE=args.rate,
         ANTFLY_EXPERIMENT_LSM_MERGE_READS=int(args.grouped),
+        ANTFLY_EXPERIMENT_LSM_MERGE_PACING=int(args.pace_merges),
+        ANTFLY_EXPERIMENT_ORDINAL_SCOPE=int(args.ordinal_scope),
+        ANTFLY_EXPERIMENT_ORDINAL_COMPACTION=int(args.ordinal_compaction),
+        ANTFLY_BENCH_ORDINAL_IO=int(args.trace_ordinals),
         ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH=int(args.scratch),
         ANTFLY_EXPERIMENT_COMPACT_METADATA_READS=int(args.compact),
     )
@@ -312,6 +316,10 @@ if __name__ == "__main__":
         "retain",
         "defer-rewrite",
         "grouped",
+        "pace-merges",
+        "ordinal-scope",
+        "ordinal-compaction",
+        "trace-ordinals",
         "scratch",
         "compact",
     ):
