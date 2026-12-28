@@ -19,6 +19,7 @@ import base64
 import hashlib
 import json
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -344,7 +345,7 @@ def _advance_rotation(
     indirect=True,
 )
 def test_distributed_maintenance_jobs_reject_recreated_table_after_issuer_restart(
-    three_by_three_backup_cluster, replicated_api, pdf_ocr_e2e_server
+    three_by_three_backup_cluster, replicated_api, pdf_ocr_e2e_server, request
 ):
     cluster = three_by_three_backup_cluster
     assert cluster.backend == cluster.data_backend
@@ -400,7 +401,7 @@ def test_distributed_maintenance_jobs_reject_recreated_table_after_issuer_restar
             ]
             return dict(job.result() for job in jobs)
 
-    def hidden(gateway, jobs):
+    def hidden(gateway, jobs, counts):
         for status, job in jobs.items():
             for method, action in (
                 ("GET", ""),
@@ -419,6 +420,7 @@ def test_distributed_maintenance_jobs_reject_recreated_table_after_issuer_restar
                     '"table_id"',
                 ):
                     assert private not in response.text
+                counts[f"{action.lstrip('/') or 'get'}_{response.status_code}"] += 1
 
     original = wait_until(topology, timeout_s=90)
     assert original, cluster.debug_logs()
@@ -427,8 +429,9 @@ def test_distributed_maintenance_jobs_reject_recreated_table_after_issuer_restar
     issued = queue(api, "private-job-issuer")
     peer = queue(gateways[1], "private-job-peer")
     assert issued.keys().isdisjoint(peer)
-    hidden(gateways[1], issued)
-    hidden(api, peer)
+    wrong_issuer = Counter()
+    hidden(gateways[1], issued, wrong_issuer)
+    hidden(api, peer, wrong_issuer)
 
     issuer = cluster.data_procs[0]
     issuer.kill()
@@ -447,18 +450,29 @@ def test_distributed_maintenance_jobs_reject_recreated_table_after_issuer_restar
         for part in embedded_markers(f"private-job-issuer-{field}".encode())
     ]
     assert_no_cleartext(replica, markers)
-    _rewrap_stopped_groups(
+    rotated, _ = _rewrap_stopped_groups(
         cluster, replica, original[1], ring, successor, expect_issuer=True
     )
+    store_ids = sorted({store["store_id"] for store in rotated.values()})
+    assert len(store_ids) == len(rotated) == 4 and all(store_ids)
     assert_no_cleartext(replica, markers)
     cluster.voter_primary_keyrings[node] = successor
     cluster.restart_crashed_node(metadata=False, index=0)
-    assert wait_until(topology, timeout_s=90) == original, cluster.debug_logs()
+    reopened = wait_until(topology, timeout_s=90)
+    assert reopened == original, cluster.debug_logs()
+
     # Compare the entire persisted state before deleting anything. Losing
     # the issuer's store would otherwise also make stale requests return 404.
-    for gateway, jobs in ((api, issued), (gateways[1], peer)):
+    def restored(gateway, jobs):
+        counts = Counter()
         for status, job in jobs.items():
-            assert gateway.get(status) == job
+            observed = gateway.get(status)
+            assert observed == job
+            counts[observed["phase"]] += 1
+        return counts
+
+    recovered = restored(api, issued)
+    unchanged = restored(gateways[1], peer)
 
     _delete_cluster_table_and_observe(cluster, api.s, table, *original)
     _rotation_generator(api, server, table)
@@ -467,13 +481,37 @@ def test_distributed_maintenance_jobs_reject_recreated_table_after_issuer_restar
     fresh = queue(api, "private-job-replacement")
     old = issued | peer
     assert fresh.keys().isdisjoint(old)
+    detached = Counter()
     for gateway in gateways:
-        hidden(gateway, old)
+        hidden(gateway, old, detached)
+    controls = Counter()
     for status, job in fresh.items():
         assert api.get(status) == job
         cancelled = api.post(status + "/cancel", {})
         assert cancelled["job_id"] == job["job_id"]
         assert cancelled["phase"] == "cancelled" and "owner_table_id" not in cancelled
+        controls[cancelled["phase"]] += 1
+
+    # Commit only to the set of verified store identities. The rotation plan
+    # and job responses contain local paths, key references and private bounds.
+    receipt = {
+        "case": request.node.name,
+        "backend": cluster.data_backend,
+        "table_ids": [original[0], reopened[0], replacement[0]],
+        "stopped_voter": node,
+        "verified_directories": len(store_ids),
+        "store_ids_sha256": hashlib.sha256(
+            json.dumps(store_ids, separators=(",", ":")).encode()
+        ).hexdigest(),
+        "recovered": recovered,
+        "peer": unchanged,
+        "fresh": controls,
+        "wrong_issuer": wrong_issuer,
+        "detached": detached,
+    }
+    request.node.user_properties.append(
+        ("maintenance_job_recovery", json.dumps(receipt, separators=(",", ":")))
+    )
 
 
 @both_replication_backends

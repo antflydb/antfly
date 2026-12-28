@@ -199,6 +199,13 @@ SECONDARY_CASES = {
     for case, variants in SECONDARY_PROFILES.items()
     for parameter, profile in variants.items()
 }
+MAINTENANCE_JOB_TEST = (
+    "test_distributed_maintenance_jobs_reject_recreated_table_after_issuer_restart"
+)
+MAINTENANCE_JOB_CASES = {
+    f"test_distributed_artifact_replay.py::{MAINTENANCE_JOB_TEST}[{backend}]": backend
+    for backend in ("raft", "quepaxa")
+}
 MIXED_SPLIT = "test_encrypted_mixed_split.py::test_encrypted_mixed_split_cold_restart"
 MIXED_MERGE = "test_encrypted_mixed_merge.py::test_encrypted_mixed_merge_rejoin"
 MIXED_REJOIN = "test_encrypted_mixed_rejoin.py::test_encrypted_mixed_index_rejoin"
@@ -674,10 +681,7 @@ FOCUSED = {
     },
     REPLICA_FOCUS: {
         "test_distributed_artifact_replay": {
-            "test_distributed_maintenance_jobs_reject_recreated_table_after_issuer_restart": (
-                "raft",
-                "quepaxa",
-            ),
+            MAINTENANCE_JOB_TEST: ("raft", "quepaxa"),
         },
         "test_encrypted_direct_merge": {
             "test_encrypted_direct_merge_cold_restart": ("raft", "quepaxa"),
@@ -1565,6 +1569,57 @@ def managed_sql_grants(case, unmatched):
     return {"checks": checks, "elapsed_seconds": elapsed}
 
 
+def maintenance_job_recovery(case, name, unmatched):
+    """One stopped issuer, two job families and three gateways per backend."""
+    error = f"invalid maintenance job recovery evidence: {name}"
+    props = case.findall("./properties/property[@name='maintenance_job_recovery']")
+    if (
+        len(props) != 1
+        or case.find("./properties/property[@name='index_storage_only']") is not None
+    ):
+        raise ValueError(error)
+    try:
+        row = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
+        observed = json.dumps(row, sort_keys=True)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(error) from exc
+    if not isinstance(row, dict):
+        raise ValueError(error)
+    tables = row.get("table_ids")
+    stores = row.get("store_ids_sha256")
+    if (
+        not isinstance(tables, list)
+        or len(tables) != 3
+        or any(type(t) is not int or not 0 < t < 2**64 for t in tables)
+        or tables[0] != tables[1]
+        or tables[1] == tables[2]
+        or not valid_nonempty_pin(stores)
+        or stores == canonical_json_sha256([])
+    ):
+        raise ValueError(error)
+
+    # Each issuer rejects the other's two jobs. After replacement every
+    # gateway must reject all four jobs for each action. Compare JSON to
+    # reject boolean or floating-point substitutions for integer counts.
+    expected = {
+        "case": case.get("name"),
+        "backend": MAINTENANCE_JOB_CASES[name],
+        "table_ids": tables,
+        "stopped_voter": 4,
+        "verified_directories": 4,
+        "store_ids_sha256": stores,
+        "recovered": {"queued": 2},
+        "peer": {"queued": 2},
+        "fresh": {"cancelled": 2},
+        "wrong_issuer": {"get_404": 4, "advance_404": 4, "cancel_404": 4},
+        "detached": {"get_404": 12, "advance_404": 12, "cancel_404": 12},
+    }
+    if observed != json.dumps(expected, sort_keys=True):
+        raise ValueError(error)
+    unmatched.remove(props[0])
+    return expected
+
+
 def mixed_index_recovery(case, name, unmatched):
     """Reconcile stopped stores, interrupted quorums and the final cold reads."""
     message = f"invalid mixed index recovery evidence: {name}"
@@ -1881,6 +1936,7 @@ CASE_EVIDENCE = {
     "native_manifest_": "native manifest",
     "loopback_s3_": "loopback S3 TLS",
     "managed_sql_grant": "managed SQL grant",
+    "maintenance_job_recovery": "maintenance job recovery",
     "mixed_index_recovery": "mixed index recovery",
     "quepaxa_restore": "QuePaxa restore",
     "quepaxa_statement_grants": "QuePaxa statement grant",
@@ -2096,6 +2152,17 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             for prop in case.findall("./properties/property")
             if prop.get("name") == "local_managed_rotation"
         ]
+        if name in MAINTENANCE_JOB_CASES:
+            jobs = timings.setdefault("maintenance_job_recovery", {})
+            receipt = maintenance_job_recovery(
+                case, name, pending["maintenance_job_recovery"]
+            )
+            if any(
+                row["store_ids_sha256"] == receipt["store_ids_sha256"]
+                for row in jobs.values()
+            ):
+                raise ValueError("reused maintenance job recovery store inventory")
+            jobs[name] = receipt
         if name in MIXED_INDEX_CASES:
             timings.setdefault("mixed_index_recovery", {})[name] = mixed_index_recovery(
                 case, name, pending["mixed_index_recovery"]

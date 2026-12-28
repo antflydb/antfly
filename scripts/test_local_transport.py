@@ -165,6 +165,23 @@ def replacement_evidence(catalog):
     }
 
 
+def maintenance_job_evidence(name):
+    backend = "raft" if name.endswith("[raft]") else "quepaxa"
+    return {
+        "case": name.split("::")[1],
+        "backend": backend,
+        "table_ids": [91, 91, 37],
+        "stopped_voter": 4,
+        "verified_directories": 4,
+        "store_ids_sha256": canonical_json_sha256([f"{backend}-{i}" for i in range(4)]),
+        "recovered": {"queued": 2},
+        "peer": {"queued": 2},
+        "fresh": {"cancelled": 2},
+        "wrong_issuer": {"get_404": 4, "advance_404": 4, "cancel_404": 4},
+        "detached": {"get_404": 12, "advance_404": 12, "cancel_404": 12},
+    }
+
+
 def mixed_index_evidence(name):
     # Deliberately use nonmonotonic group IDs and independent fixture counts.
     split = "split" in name
@@ -286,6 +303,13 @@ def results(path, names, *, volume=False):
                 "property",
                 name="secondary_index_recovery",
                 value=f"{backend}:{voters}:{profile}",
+            )
+        if name in local.MAINTENANCE_JOB_CASES:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="maintenance_job_recovery",
+                value=json.dumps(maintenance_job_evidence(name)),
             )
         if name in local.MIXED_INDEX_CASES:
             ET.SubElement(
@@ -1408,6 +1432,7 @@ def test_exact_rerun_keeps_original_evidence_and_scope(tools, monkeypatch, focus
         selection = sorted(local.REPLACEMENT_CASES, reverse=True)
     elif focus == local.REPLICA_FOCUS:
         selection = sorted(local.MIXED_INDEX_CASES, reverse=True)[:2]
+        selection.extend(local.MAINTENANCE_JOB_CASES)
     commands = []
 
     def run(command, *, cwd, env, **kwargs):
@@ -1437,7 +1462,12 @@ def test_exact_rerun_keeps_original_evidence_and_scope(tools, monkeypatch, focus
     elif focus == "managed-encrypted-checkpoints":
         assert set(report["managed_checkpoint_replacement"]) == {"raft", "quepaxa"}
     elif focus == local.REPLICA_FOCUS:
-        assert set(report["mixed_index_recovery"]) == set(selection)
+        assert set(report["mixed_index_recovery"]) == set(selection).intersection(
+            local.MIXED_INDEX_CASES
+        )
+        assert report["maintenance_job_recovery"] == {
+            name: maintenance_job_evidence(name) for name in local.MAINTENANCE_JOB_CASES
+        }
     elif focus == local.SECONDARY_FOCUS:
         assert set(report["secondary_index_recovery"]) == set(selection)
     elif focus == local.MANAGED_SQL_FOCUS:
@@ -2170,6 +2200,9 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         assert report["quepaxa_session_continuity"] == continuity_metrics("quepaxa")
         assert "signed_recovery" not in report
     if focus == local.REPLICA_FOCUS:
+        assert report["maintenance_job_recovery"] == {
+            name: maintenance_job_evidence(name) for name in local.MAINTENANCE_JOB_CASES
+        }
         assert report["mixed_index_recovery"] == {
             name: mixed_index_evidence(name) for name in local.MIXED_INDEX_CASES
         }
@@ -2180,6 +2213,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             )
         }
     else:
+        assert "maintenance_job_recovery" not in report
         assert "mixed_index_recovery" not in report
     if focus in (local.REPLICA_FOCUS, local.SESSION_FOCUS):
         assert report["raft_session_expiry"] == expiry_metrics("raft")
@@ -2913,6 +2947,107 @@ def test_index_rejoin_is_required_for_replica_recovery(
     results(path, expected - {case}, volume=True)
     with pytest.raises(ValueError, match=f"missing required tests.*{case_name}"):
         local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("name", sorted(local.MAINTENANCE_JOB_CASES))
+def test_maintenance_job_receipt_is_scoped_to_one_selected_backend(tmp_path, name):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    results(path, [name], volume=True)
+    seen, report = local.verify_results(path, matrix, selection=[name])
+    assert seen == [name]
+    assert report["maintenance_job_recovery"] == {name: maintenance_job_evidence(name)}
+
+
+@pytest.mark.parametrize("selected", [False, True], ids=["full", "selected"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing",
+        "duplicate",
+        "misplaced",
+        "wrong-case",
+        "duplicate-field",
+        "storage-only",
+        "reuse",
+    ],
+)
+def test_maintenance_job_receipts_require_distinct_issuers(tmp_path, selected, change):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    cases = sorted(local.MAINTENANCE_JOB_CASES)
+    selection = cases if selected else None
+    suite = results(
+        path, selection or sorted(local.expected_cases(matrix)), volume=True
+    )
+    first, second = [
+        suite.find(f"./testcase[@name='{name.split('::')[1]}']/properties")
+        for name in cases
+    ]
+    prop = first.find("property[@name='maintenance_job_recovery']")
+    other = second.find("property[@name='maintenance_job_recovery']")
+    if change == "missing":
+        first.remove(prop)
+    elif change == "duplicate":
+        ET.SubElement(first, "property", prop.attrib)
+    elif change == "misplaced":
+        ET.SubElement(ET.SubElement(suite, "properties"), "property", prop.attrib)
+    elif change == "wrong-case":
+        prop.set("value", other.get("value"))
+    elif change == "duplicate-field":
+        prop.set("value", '{"stopped_voter":4,' + prop.get("value")[1:])
+    elif change == "storage-only":
+        ET.SubElement(first, "property", name="index_storage_only", value="quepaxa")
+    else:
+        row = json.loads(prop.get("value"))
+        row["store_ids_sha256"] = json.loads(other.get("value"))["store_ids_sha256"]
+        prop.set("value", json.dumps(row))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="maintenance job recovery"):
+        local.verify_results(path, matrix, selection=selection)
+
+
+@pytest.mark.parametrize(
+    "field,invalid",
+    [
+        ("case", "wrong"),
+        ("backend", "quepaxa"),
+        ("table_ids", [91, 91, 91]),
+        ("table_ids", [91, 90, 37]),
+        ("table_ids", [91, 91]),
+        ("table_ids", [True, 1, 37]),
+        ("table_ids", [91, 91, 0]),
+        ("table_ids", [91, 91, 2**64]),
+        ("stopped_voter", 5),
+        ("verified_directories", 3),
+        ("verified_directories", 4.0),
+        ("store_ids_sha256", "0" * 64),
+        ("store_ids_sha256", canonical_json_sha256([])),
+        ("store_ids_sha256", hashlib.sha256(b"").hexdigest()),
+        ("recovered", {"queued": 1}),
+        ("peer", {"queued": 1, "cancelled": 1}),
+        ("fresh", {"queued": 2}),
+        ("wrong_issuer", {"get_404": 4, "advance_404": 4, "cancel_200": 4}),
+        ("detached", {"get_404": 12, "advance_404": 12, "cancel_404": 8}),
+        ("extra", "private"),
+    ],
+)
+def test_maintenance_job_receipt_reconciles_rotation_and_statuses(
+    tmp_path, field, invalid
+):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    name = next(n for n, b in local.MAINTENANCE_JOB_CASES.items() if b == "raft")
+    suite = results(path, [name], volume=True)
+    prop = suite.find(
+        "./testcase/properties/property[@name='maintenance_job_recovery']"
+    )
+    row = json.loads(prop.get("value"))
+    row[field] = invalid
+    prop.set("value", json.dumps(row))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="maintenance job recovery"):
+        local.verify_results(path, matrix, selection=[name])
 
 
 @pytest.mark.parametrize("name", sorted(local.MIXED_INDEX_CASES))
