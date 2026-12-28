@@ -1048,6 +1048,44 @@ test "execution separates queue and serial waves including missing tail CPU" {
     try std.testing.expectEqual(7, stats.longest_wave_last_shard.?);
 }
 
+const availability_messages = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "group leader unavailable", "group_leader_unavailable" },
+    .{ "retained read source unavailable", "retained_source_unavailable" },
+    .{ "retained read owner unavailable", "retained_owner_unavailable" },
+    .{ "request body capacity exhausted", "request_capacity_exhausted" },
+    .{ "request deadline exceeded", "deadline_exceeded" },
+    .{ "metadata leader unavailable", "metadata_leader_unavailable" },
+    .{ "metadata leader unavailable; retry later", "metadata_leader_unavailable" },
+    .{ "assignment unavailable", "statement_assignment_unavailable" },
+    .{ "installation unavailable", "statement_installation_unavailable" },
+    .{ "decision delivery unavailable", "decision_delivery_unavailable" },
+    .{ "statement participant busy", "statement_participant_busy" },
+    .{ "statement participant unavailable", "statement_participant_unavailable" },
+    .{ "storage read temporarily unavailable", "storage_read_unavailable" },
+    .{ "storage maintenance unavailable", "storage_maintenance_unavailable" },
+    .{ "transaction unavailable", "transaction_unavailable" },
+    .{ "transaction owner unavailable before dispatch", "transaction_owner_unavailable" },
+    .{ "transaction ownership changed; retry this transaction id", "transaction_owner_changed" },
+    .{ "transaction ownership or execution changed; reconcile this transaction id", "transaction_execution_changed" },
+    .{ "transaction preflight changed; retry this transaction id", "transaction_preflight_changed" },
+    .{ "transaction preparation temporarily unavailable", "transaction_prepare_unavailable" },
+    .{ "transaction authority unavailable; reconcile this transaction id", "transaction_authority_unavailable" },
+    .{ "transaction capability unavailable", "transaction_capability_unavailable" },
+    .{ "transaction capability unavailable; retry this transaction id", "transaction_capability_unavailable" },
+    .{ "transaction status unavailable; retry this transaction id", "transaction_status_unavailable" },
+    .{ "transaction changed; reconcile this transaction id", "transaction_changed" },
+    .{ "transaction admission requires reconciliation; retry this transaction id", "transaction_reconciliation_required" },
+    .{ "transaction rejection persistence unavailable; reconcile this transaction id", "transaction_rejection_unavailable" },
+    .{ "transaction rejection persistence unavailable; reconcile this transaction id before retrying", "transaction_rejection_unavailable" },
+    .{ "transaction outcome is unknown; reconcile this transaction id before retrying", "transaction_outcome_unknown" },
+    .{ "transaction outcome unknown", "transaction_outcome_unknown" },
+    .{ "transaction preparation deadline exceeded before commit", "transaction_prepare_timeout" },
+    .{ "transaction request deadline exceeded", "transaction_request_timeout" },
+    .{ "request deadline exceeded before commit", "precommit_deadline_exceeded" },
+    .{ "query embedding temporarily unavailable", "query_embedding_unavailable" },
+    .{ "query embedding timed out", "query_embedding_timeout" },
+});
+
 // Match the fixed wire format produced by the public error constructors.
 // Never serialize a path, a message, a header or an untrusted JSON field.
 pub fn availabilityCause(comptime UnavailableReason: type, status: u16, body: []const u8) []const u8 {
@@ -1058,11 +1096,7 @@ pub fn availabilityCause(comptime UnavailableReason: type, status: u16, body: []
         if (std.mem.startsWith(u8, body, "{\"code\":\"" ++ name ++ "\",") or
             std.mem.eql(u8, body, "{\"error\":\"" ++ name ++ "\"}")) return name;
     }
-    if (std.mem.eql(u8, body, "group leader unavailable")) return "group_leader_unavailable";
-    if (std.mem.eql(u8, body, "retained read source unavailable")) return "retained_source_unavailable";
-    if (std.mem.eql(u8, body, "retained read owner unavailable")) return "retained_owner_unavailable";
-    if (std.mem.eql(u8, body, "request body capacity exhausted")) return "request_capacity_exhausted";
-    if (std.mem.eql(u8, body, "request deadline exceeded")) return "deadline_exceeded";
+    if (availability_messages.get(body)) |cause| return cause;
     return if (status == 504) "unclassified_timeout" else "unclassified_unavailable";
 }
 
@@ -1077,6 +1111,11 @@ test "execution separates queue diagnostics from redacted availability causes" {
     try std.testing.expectEqualStrings("query_timeout", availabilityCause(enum { index_rebuilding }, 504, "{\"code\":\"query_timeout\",\"retryable\":true}"));
     try std.testing.expectEqualStrings("unclassified_unavailable", availabilityCause(enum { index_rebuilding }, 503, "{\"code\":\"index_rebuilding_private\",\"query\":\"secret\"}"));
     try std.testing.expectEqualStrings("unclassified_timeout", availabilityCause(enum { index_rebuilding }, 504, "secret"));
+    try std.testing.expectEqualStrings("statement_participant_busy", availabilityCause(enum { index_rebuilding }, 503, "statement participant busy"));
+    try std.testing.expectEqualStrings("storage_read_unavailable", availabilityCause(enum { index_rebuilding }, 503, "storage read temporarily unavailable"));
+    try std.testing.expectEqualStrings("transaction_outcome_unknown", availabilityCause(enum { index_rebuilding }, 504, "transaction outcome unknown"));
+    try std.testing.expectEqualStrings("unclassified_timeout", availabilityCause(enum { index_rebuilding }, 504, "transaction outcome unknown: private"));
+    try std.testing.expectEqualStrings("unclassified_unavailable", availabilityCause(enum { index_rebuilding }, 503, "statement participant busy secret"));
 }
 
 pub fn writePrometheus(writer: *std.Io.Writer) !void {

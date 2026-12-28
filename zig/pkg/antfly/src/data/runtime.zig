@@ -24624,7 +24624,7 @@ pub const DataServer = struct {
     fn inspectStatementOwner(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, digest: [32]u8, deadline: u64, drain: bool) anyerror!ActivationControl.OwnerProof {
         return inspectStatementPhase(ptr, group, table, table_id, digest, deadline, drain, true, false) catch |err| {
             if (trace_statement_rounds)
-                std.log.warn("statement discovery owner group={d} drain={} err={s}", .{ group, drain, @errorName(err) });
+                std.log.warn("statement discovery owner group={d} deadline={d} drain={} err={s}", .{ group, deadline, drain, @errorName(err) });
             return err;
         };
     }

@@ -7350,7 +7350,7 @@ pub const AntflyApiHandler = struct {
         const installer = self.api_server.cfg.statement_install orelse return textResponse(ctx, 503, "installation unavailable");
         const ack = distributed_txn.installStatement(installer, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| {
             if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
-                std.log.warn("statement installation deferred err={s}", .{@errorName(err)});
+                std.log.warn("statement installation deferred group={d} deadline={d} err={s}", .{ params.group_id, deadline_ns, @errorName(err) });
             switch (err) {
                 error.InvalidInstallRequest => return textResponse(ctx, 400, "invalid installation request"),
                 error.TopologyChanged, error.CatalogGenerationChanged, error.InvalidTableTransitionFence => return textResponse(ctx, 409, "topology changed"),

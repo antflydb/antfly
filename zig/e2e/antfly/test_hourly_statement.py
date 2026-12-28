@@ -1465,10 +1465,44 @@ def test_recovery_evidence():
     }
 
 
+def test_admission_waits_validate_owner_to_handler_errors():
+    owner = "statement discovery owner group=7 deadline=200 drain=false err=NotLeader"
+    handler = "statement installation deferred group=7 deadline=200 err=NotLeader"
+    assert not admission_wait_counts([owner, handler])["callback_error"]
+    changed = handler.replace("NotLeader", "InvalidRelationalPredicate")
+    sibling = changed.replace("group=7", "group=8")
+    assert not admission_wait_counts([owner, sibling, handler])["callback_error"]
+    assert not admission_wait_counts([owner, changed.replace("=200", "=201")])[
+        "callback_error"
+    ]
+    assert admission_wait_counts([owner, sibling, changed])["callback_error"] == 1
+
+
 def admission_wait_counts(lines):
     """Keep only bounded categories from the local fixture after timing."""
     counts = Counter()
+    # Synchronous owner inspection and its receiver use the same local
+    # deadline. Compare only matching trace pairs, even across interleaved
+    # requests. Raw error ids are local to a runtime and can silently alias.
+    inspections = {}
     for line in lines:
+        if (
+            "statement discovery owner " in line
+            or "statement installation deferred " in line
+        ):
+            callback = re.search(
+                r"statement (discovery owner|installation deferred) group=(\d{1,20}) "
+                r"deadline=(\d{1,20}) (?:drain=(?:true|false) )?err=(\w{1,96})\s*$",
+                line,
+            )
+            if callback:
+                key = callback[2], callback[3]
+                if callback[1] == "discovery owner":
+                    if len(inspections) >= 128:
+                        inspections.pop(next(iter(inspections)))
+                    inspections[key] = callback[4]
+                elif inspections.pop(key, callback[4]) != callback[4]:
+                    counts["callback_error"] += 1
         apply = "data apply backlog " in line
         if apply or "data read-index backlog " in line:
             prefix = "apply_" if apply else ""
