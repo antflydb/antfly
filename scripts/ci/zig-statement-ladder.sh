@@ -182,6 +182,12 @@ require_test_passed() {
 # Include the root "server" test so Zig discovers the listener regressions.
 # Use a separate invocation to keep the other suites' filters unchanged.
 if [[ "$stage" == release ]]; then
+    # Rollback has a distinct policy. A second copy of the fresh binary
+    # would silently admit new tables, even if existing ones recover.
+    recover_prefix="$reports/recover"
+    "${build[@]}" antfly --prefix "$recover_prefix" -Dstatement-timeline=recover \
+        -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/recover-build.log"
+    [[ -x "$recover_prefix/bin/antfly" ]]
     # The CLI inventory audits every requested filter. Runtime/storage
     # filters belong only to their own suites.
     "${build[@]}" antfly-cmd-test -Dstatement-timeline=fresh -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/cli.log"
@@ -730,6 +736,10 @@ unset ANTFLY_HOURLY_CRASH_DECISION
     for action in owner_replacement restore_forks_timeline catalog_activation; do
         run_case "test_hourly_$action" "$action" test_hourly_failover
     done
+    if [[ "$stage" == release ]]; then
+        ANTFLY_HOURLY_RECOVER_BIN="$recover_prefix/bin/antfly" \
+            run_case test_hourly_recover_owner_replacement recovery-only test_hourly_failover
+    fi
     run_case 'test_hourly_remote_proposal[transaction_resolve]' remote-proposal test_hourly_participant_loss
     run_case 'test_hourly_lost_receipt_proposal[transaction_resolve]' lost-receipt-proposal test_hourly_participant_loss
     for transition in unchanged index_ddl; do

@@ -146,19 +146,55 @@ def hourly_fixture(name):
     reason="requires the opt-in timeline qualification binary",
 )
 def test_hourly_owner_replacement(replicated_cluster):
-    cluster = replicated_cluster
+    """Keep the default-to-default control independent of the recovery build."""
+    _owner_replacement(replicated_cluster)
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
+    reason="requires the isolated Raft qualification cluster",
+)
+def test_hourly_recover_owner_replacement(replicated_cluster):
+    """Rollback must serve existing timelines without reserving new ones."""
+    recover = os.environ.get("ANTFLY_HOURLY_RECOVER_BIN")
+    assert recover and os.path.isabs(recover), "set ANTFLY_HOURLY_RECOVER_BIN"
+    assert os.path.isfile(recover) and os.access(recover, os.X_OK)
+    for prefix in (
+        replicated_cluster.data_command_prefix,
+        replicated_cluster.metadata_command_prefix,
+    ):
+        assert not os.path.samefile(recover, prefix[0]), (
+            "expected a separate recover build"
+        )
+    _owner_replacement(replicated_cluster, recover=recover)
+
+
+def _statement_ready(session, url, name, table_id):
+    # The public table projection only sets statement_ready for marked tables.
+    observed = session.get(url, timeout=10)
+    assert observed.status_code == 200, observed.status_code
+    table = observed.json()
+    assert table["name"] == name and int(table["table_id"]) == table_id
+    return table.get("statement_ready")
+
+
+def _owner_replacement(cluster, *, recover=None):
     name = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
     assert re.fullmatch(r"hourly_[a-z0-9_]+", name)
     assert cluster.host == "127.0.0.1"
     config, table, query = hourly_fixture(name)
     with requests.Session() as s:
         s.headers["Connection"] = "close"
-        backup._create_cluster_table_when_admitted(cluster, s, name, config)
-        deadline = time.monotonic() + 90
-        while not (topology := cluster.fully_replicated_topology(name)):
-            assert time.monotonic() < deadline, "replication did not converge"
-            time.sleep(0.5)
-        _, groups = topology
+
+        def create(table_name):
+            backup._create_cluster_table_when_admitted(cluster, s, table_name, config)
+            deadline = time.monotonic() + 90
+            while not (topology := cluster.fully_replicated_topology(table_name)):
+                assert time.monotonic() < deadline, "replication did not converge"
+                time.sleep(0.5)
+            return topology
+
+        table_id, groups = create(name)
         print("hourly replicated", flush=True)
         urls = [u + table for u in cluster.data_api_urls]
         activation_started = time.monotonic()
@@ -211,14 +247,7 @@ def test_hourly_owner_replacement(replicated_cluster):
 
         # Reuse the victim's Raft directory. A recovery-only replacement
         # must serve the timeline installed by the fresh CREATE build.
-        recover = os.getenv("ANTFLY_HOURLY_RECOVER_BIN")
         if recover:
-            assert os.path.isabs(recover) and os.access(recover, os.X_OK)
-            for prefix in (
-                cluster.data_command_prefix,
-                cluster.metadata_command_prefix,
-            ):
-                assert not os.path.samefile(recover, prefix[0])
             cluster.data_command_prefix = (recover, "data")
             cluster.metadata_command_prefix = (recover, "metadata")
 
@@ -279,6 +308,26 @@ def test_hourly_owner_replacement(replicated_cluster):
             cluster.restart_crashed_node(metadata=True, index=metadata_id - 1)
         verify((victim + 2) % 3, third, newest)
         if recover:
+            # Reopening a follower alone does not exercise metadata leadership.
+            # Reopen every voter on its original disk so any election, including
+            # during CREATE, can only choose a recovery-only leader.
+            cluster.restart_cold_majority(metadata=True, voters=(0, 1, 2))
+            assert cluster.metadata_leader_id(timeout_s=60) in (1, 2, 3)
+            assert all(recover in proc.args for proc in cluster.metadata_procs)
+            assert recover in cluster.data_procs[victim].args
+
+            # Compare identical definitions on the same API process. A copied
+            # fresh binary also serves the old table, but would mark the new one.
+            control = name + "_recover"
+            control_url = f"{cluster.data_api_urls[victim]}/tables/{control}"
+            control_id, control_groups = create(control)
+            assert control_id != table_id
+            assert _statement_ready(s, urls[victim], name, table_id) is True
+            assert _statement_ready(s, control_url, control, control_id) is None
+            probe = s.post(control_url + "/query", json=query, timeout=30)
+            state = activated_read(probe, len(control_groups), mode="published")
+            assert state == "legacy", state
+
             fourth = "2026-12-01T11:00:00Z"
             write(victim, fourth)
             final = verify(victim, fourth, newest)
