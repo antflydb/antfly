@@ -75783,8 +75783,12 @@ fn consumerTests() type {
             try std.testing.expectEqual(6, point.downloads);
             // Even a reconfirmed token is insufficient if the original
             // job belongs to a different topology.
+            point.unsupported = false;
+            const prior_tokens = point.tokens;
             recovery_peers.fence.topology_epoch +%= 1;
             try std.testing.expectError(error.TopologyChanged, recovery_peers.deliveryRoute(group));
+            try std.testing.expectEqual(prior_tokens + 1, point.tokens);
+            try std.testing.expectEqual(6, point.downloads);
             recovery_peers.deadline = platform_time.monotonicNs();
             try std.testing.expectError(error.Timeout, recovery_peers.deliveryRoute(group));
         }
