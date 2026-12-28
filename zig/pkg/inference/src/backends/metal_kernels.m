@@ -6386,14 +6386,66 @@ static void antfly_metal_roofline_record_barrier(uint8_t scope, uint8_t reason) 
 - (void)antfly_metal_debug_memoryBarrierWithScope:(MTLBarrierScope)scope;
 - (void)antfly_metal_debug_memoryBarrierWithResources:(id<MTLResource> const *)resources
                                                  count:(NSUInteger)count;
+- (void)antfly_metal_debug_setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (void)antfly_metal_debug_setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index;
+- (void)antfly_metal_debug_setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index;
 @end
+
+// ANTFLY_METAL_TRACE_DISPATCH_ARGS=1 prints every dispatch with its pipeline,
+// grid, threadgroup size, and the buffers (offset, length), constant bytes
+// and threadgroup memory bound at that point: two schedules running the same
+// pipelines can be diffed argument by argument.
+#define ANTFLY_METAL_TRACE_ARG_SLOTS 32u
+typedef struct antfly_metal_trace_arg {
+    uint8_t kind; // 0 unset, 1 buffer, 2 bytes
+    NSUInteger offset;
+    NSUInteger length;
+    uint8_t bytes[32];
+} antfly_metal_trace_arg;
+static antfly_metal_trace_arg antfly_metal_trace_args[ANTFLY_METAL_TRACE_ARG_SLOTS];
+static NSUInteger antfly_metal_trace_threadgroup_memory[4];
+
+static bool antfly_metal_trace_dispatch_args_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *value = getenv("ANTFLY_METAL_TRACE_DISPATCH_ARGS");
+        cached = value != NULL && value[0] == '1' ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+static const char *antfly_metal_debug_dispatch_profile_pipeline_label(id<MTLComputePipelineState> pipeline);
+static void antfly_metal_trace_dispatch_args(MTLSize grid, MTLSize threads, bool threadgroups) {
+    if (!antfly_metal_trace_dispatch_args_enabled()) return;
+    id<MTLComputePipelineState> pipeline = antfly_metal_debug_dispatch_profile_current_pipeline;
+    const char *label = pipeline != nil ? antfly_metal_debug_dispatch_profile_pipeline_label(pipeline) : NULL;
+    if (label == NULL && pipeline != nil) label = pipeline.label.UTF8String;
+    char line[2048];
+    int at = snprintf(line, sizeof(line), "metal_dispatch_args: %s grid=%lux%lux%lu tg=%lux%lux%lu %s tgmem=%lu",
+        label != NULL ? label : "?", (unsigned long)grid.width, (unsigned long)grid.height, (unsigned long)grid.depth,
+        (unsigned long)threads.width, (unsigned long)threads.height, (unsigned long)threads.depth,
+        threadgroups ? "groups" : "threads", (unsigned long)antfly_metal_trace_threadgroup_memory[0]);
+    for (uint32_t index = 0; index < ANTFLY_METAL_TRACE_ARG_SLOTS && at > 0 && at < (int)sizeof(line) - 96; ++index) {
+        const antfly_metal_trace_arg *arg = &antfly_metal_trace_args[index];
+        if (arg->kind == 1) {
+            at += snprintf(line + at, sizeof(line) - (size_t)at, " b%u=%lu/%lu", index, (unsigned long)arg->offset, (unsigned long)arg->length);
+        } else if (arg->kind == 2) {
+            at += snprintf(line + at, sizeof(line) - (size_t)at, " c%u=", index);
+            const NSUInteger shown = arg->length < sizeof(arg->bytes) ? arg->length : sizeof(arg->bytes);
+            for (NSUInteger byte = 0; byte < shown && at < (int)sizeof(line) - 4; ++byte)
+                at += snprintf(line + at, sizeof(line) - (size_t)at, "%02x", arg->bytes[byte]);
+        }
+    }
+    fprintf(stderr, "%s\n", line);
+}
 
 static IMP antfly_metal_debug_dispatch_profile_original_imp(id encoder, size_t selector_index);
 
 @implementation NSObject (AntflyMetalDebugDispatchProfile)
 - (void)antfly_metal_debug_setComputePipelineState:(id<MTLComputePipelineState>)pipeline {
     if (antfly_metal_debug_dispatch_profile_recording || antfly_metal_roofline_capture_active() ||
-        antfly_metal_encoder_timing_enabled() || antfly_metal_dispatch_repeat_enabled()) {
+        antfly_metal_encoder_timing_enabled() || antfly_metal_dispatch_repeat_enabled() ||
+        antfly_metal_trace_dispatch_args_enabled()) {
         antfly_metal_debug_dispatch_profile_current_pipeline = pipeline;
     }
     IMP original = antfly_metal_debug_dispatch_profile_original_imp(self, 0);
@@ -6410,6 +6462,7 @@ static IMP antfly_metal_debug_dispatch_profile_original_imp(id encoder, size_t s
                          threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     antfly_metal_roofline_record_dispatch();
     antfly_metal_debug_dispatch_profile_record(threadgroupsPerGrid, true);
+    antfly_metal_trace_dispatch_args(threadgroupsPerGrid, threadsPerThreadgroup, true);
     antfly_metal_encoder_timing_note_dispatch(self);
     IMP original = antfly_metal_debug_dispatch_profile_original_imp(self, 1);
     const unsigned long repeats = antfly_metal_dispatch_repeat_for_current_pipeline();
@@ -6427,6 +6480,7 @@ static IMP antfly_metal_debug_dispatch_profile_original_imp(id encoder, size_t s
                       threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     antfly_metal_roofline_record_dispatch();
     antfly_metal_debug_dispatch_profile_record(threadsPerGrid, false);
+    antfly_metal_trace_dispatch_args(threadsPerGrid, threadsPerThreadgroup, false);
     antfly_metal_encoder_timing_note_dispatch(self);
     IMP original = antfly_metal_debug_dispatch_profile_original_imp(self, 2);
     const unsigned long repeats = antfly_metal_dispatch_repeat_for_current_pipeline();
@@ -6467,12 +6521,39 @@ static IMP antfly_metal_debug_dispatch_profile_original_imp(id encoder, size_t s
         );
     }
 }
+
+- (void)antfly_metal_debug_setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index < ANTFLY_METAL_TRACE_ARG_SLOTS) {
+        antfly_metal_trace_args[index].kind = 1;
+        antfly_metal_trace_args[index].offset = offset;
+        antfly_metal_trace_args[index].length = buffer != nil ? buffer.length : 0;
+    }
+    IMP original = antfly_metal_debug_dispatch_profile_original_imp(self, 5);
+    if (original != NULL) ((void (*)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger))original)(self, @selector(setBuffer:offset:atIndex:), buffer, offset, index);
+}
+
+- (void)antfly_metal_debug_setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (index < ANTFLY_METAL_TRACE_ARG_SLOTS) {
+        antfly_metal_trace_arg *arg = &antfly_metal_trace_args[index];
+        arg->kind = 2;
+        arg->length = length;
+        memcpy(arg->bytes, bytes, length < sizeof(arg->bytes) ? length : sizeof(arg->bytes));
+    }
+    IMP original = antfly_metal_debug_dispatch_profile_original_imp(self, 6);
+    if (original != NULL) ((void (*)(id, SEL, const void *, NSUInteger, NSUInteger))original)(self, @selector(setBytes:length:atIndex:), bytes, length, index);
+}
+
+- (void)antfly_metal_debug_setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (index < 4) antfly_metal_trace_threadgroup_memory[index] = length;
+    IMP original = antfly_metal_debug_dispatch_profile_original_imp(self, 7);
+    if (original != NULL) ((void (*)(id, SEL, NSUInteger, NSUInteger))original)(self, @selector(setThreadgroupMemoryLength:atIndex:), length, index);
+}
 @end
 
 #define ANTFLY_METAL_DEBUG_DISPATCH_PROFILE_ENCODER_CLASS_CAPACITY 8u
 typedef struct antfly_metal_debug_dispatch_profile_encoder_class {
     Class cls;
-    IMP original_imps[5];
+    IMP original_imps[8];
 } antfly_metal_debug_dispatch_profile_encoder_class;
 
 static antfly_metal_debug_dispatch_profile_encoder_class
@@ -6481,7 +6562,7 @@ static antfly_metal_debug_dispatch_profile_encoder_class
 static _Atomic(size_t) antfly_metal_debug_dispatch_profile_encoder_class_count = 0;
 
 static IMP antfly_metal_debug_dispatch_profile_original_imp(id encoder, size_t selector_index) {
-    if (encoder == nil || selector_index >= 5) return NULL;
+    if (encoder == nil || selector_index >= 8) return NULL;
     for (Class encoder_class = object_getClass(encoder);
          encoder_class != Nil;
          encoder_class = class_getSuperclass(encoder_class))
@@ -6526,7 +6607,8 @@ static void antfly_metal_debug_dispatch_profile_install_on_encoder(
 ) {
     if (encoder == nil ||
         (!antfly_metal_debug_dispatch_profile_enabled() && !antfly_metal_roofline_capture_active() &&
-            !antfly_metal_encoder_timing_enabled() && !antfly_metal_dispatch_repeat_enabled())) return;
+            !antfly_metal_encoder_timing_enabled() && !antfly_metal_dispatch_repeat_enabled() &&
+            !antfly_metal_trace_dispatch_args_enabled())) return;
     @synchronized ([NSObject class]) {
     Class encoder_class = object_getClass(encoder);
     if (encoder_class == Nil) return;
@@ -6545,6 +6627,9 @@ static void antfly_metal_debug_dispatch_profile_install_on_encoder(
         @selector(dispatchThreads:threadsPerThreadgroup:),
         @selector(memoryBarrierWithScope:),
         @selector(memoryBarrierWithResources:count:),
+        @selector(setBuffer:offset:atIndex:),
+        @selector(setBytes:length:atIndex:),
+        @selector(setThreadgroupMemoryLength:atIndex:),
     };
     const SEL profile_selectors[] = {
         @selector(antfly_metal_debug_setComputePipelineState:),
@@ -6552,6 +6637,9 @@ static void antfly_metal_debug_dispatch_profile_install_on_encoder(
         @selector(antfly_metal_debug_dispatchThreads:threadsPerThreadgroup:),
         @selector(antfly_metal_debug_memoryBarrierWithScope:),
         @selector(antfly_metal_debug_memoryBarrierWithResources:count:),
+        @selector(antfly_metal_debug_setBuffer:offset:atIndex:),
+        @selector(antfly_metal_debug_setBytes:length:atIndex:),
+        @selector(antfly_metal_debug_setThreadgroupMemoryLength:atIndex:),
     };
     const IMP inherited_profile_imp = method_getImplementation(
         class_getInstanceMethod([NSObject class], profile_selectors[0]));
@@ -6561,14 +6649,14 @@ static void antfly_metal_debug_dispatch_profile_install_on_encoder(
         antfly_metal_roofline_note_barrier_hooks(encoder);
         return;
     }
-    Method original_methods[5] = { NULL, NULL, NULL, NULL, NULL };
-    Method profile_methods[5] = { NULL, NULL, NULL, NULL, NULL };
-    for (size_t index = 0; index < 5; ++index) {
+    Method original_methods[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+    Method profile_methods[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+    for (size_t index = 0; index < 8; ++index) {
         Method original = class_getInstanceMethod(encoder_class, original_selectors[index]);
         Method profile = class_getInstanceMethod([NSObject class], profile_selectors[index]);
         if (original == NULL || profile == NULL) {
-            // Pipeline/dispatch hooks are required. Barrier selectors vary by
-            // OS/device family and are therefore independently optional.
+            // Pipeline/dispatch hooks are required. Barrier and binding
+            // selectors vary by OS/device family and are optional.
             if (index < 3) return;
             continue;
         }
@@ -6580,7 +6668,7 @@ static void antfly_metal_debug_dispatch_profile_install_on_encoder(
             antfly_metal_debug_dispatch_profile_encoder_class_count];
     memset(entry, 0, sizeof(*entry));
     entry->cls = encoder_class;
-    for (size_t index = 0; index < 5; ++index) {
+    for (size_t index = 0; index < 8; ++index) {
         if (original_methods[index] == NULL || profile_methods[index] == NULL) continue;
         entry->original_imps[index] = method_getImplementation(original_methods[index]);
     }
@@ -6588,7 +6676,7 @@ static void antfly_metal_debug_dispatch_profile_install_on_encoder(
     // encoder on another thread can enter a wrapper as soon as replacement
     // occurs and must always be able to forward to the real implementation.
     antfly_metal_debug_dispatch_profile_encoder_class_count += 1;
-    for (size_t index = 0; index < 5; ++index) {
+    for (size_t index = 0; index < 8; ++index) {
         if (original_methods[index] == NULL || profile_methods[index] == NULL) continue;
         (void)class_addMethod(
             encoder_class,
