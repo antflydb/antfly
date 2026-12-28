@@ -4403,6 +4403,17 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
             h for h in canonical if literal in h["text"]
         ]
     assert members("MISSING") == []
+    # Filters qualify the parent. A matching parent must retain both pages
+    # on the same cursor, even when the literal hint also restricts members.
+    visible = {"equals": "two.pdf", "field": "filename"}
+    hidden = {"equals": "other.pdf", "field": "filename"}
+    assert members(predicate=visible) == canonical
+    assert members(predicate=hidden) == []
+    assert members("PAGE", visible) == members("PAGE")
+    assert members("PAGE", hidden) == []
+    assert (
+        members(predicate={"equals": canonical[0]["unit_id"], "field": "unit_id"}) == []
+    )
     assert members("PAGE", {"equals": "hidden", "field": "source_id"}) == []
     for predicate in [
         {"contains": "IRS", "field": "text"},
