@@ -12983,6 +12983,97 @@ def test_frozen_checkpoint_setup_requires_explicit_nonapplication(monkeypatch, c
     assert all(call == db.execute.call_args for call in db.execute.call_args_list)
 
 
+_FROZEN_ADMISSION = (
+    "A consistent SQL statement read is temporarily unavailable. "
+    "Retry the complete statement after a bounded delay."
+)
+
+
+def _begin_frozen_transfer(cluster, db):
+    """A new voter can still be admitting the table after the first SELECT."""
+    psycopg = pytest.importorskip("psycopg")
+    state = psycopg.pq.TransactionStatus
+    assert db.autocommit and db.info.transaction_status == state.IDLE
+    for attempt in range(3):
+        db.execute("BEGIN")
+        try:
+            db.execute("TRUNCATE frozen_transfer")
+            return
+        except psycopg.errors.TooManyConnections as exc:
+            # Only the first statement can be retried, before COPY. Require
+            # an explicit admission refusal and a confirmed abort of the
+            # entire empty transaction. Never repeat an uncertain import.
+            detail = json.loads(exc.diag.message_detail or "{}")
+            if (
+                attempt == 2
+                or exc.sqlstate != "53300"
+                or exc.diag.message_primary != _FROZEN_ADMISSION
+                or not isinstance(detail, dict)
+                or detail.keys() != {"retryable"}
+                or detail["retryable"] is not True
+                or db.info.transaction_status not in (state.INTRANS, state.INERROR)
+            ):
+                raise
+            _finish_transaction_once(cluster, db, "ROLLBACK")
+            assert db.info.transaction_status == state.IDLE
+            time.sleep(0.25 * (attempt + 1))
+
+
+@pytest.mark.parametrize(
+    "case", ["admitted", "persistent", "uncertain", "other", "receipt", "rollback"]
+)
+def test_frozen_transfer_restarts_only_after_confirmed_abort(monkeypatch, case):
+    from types import SimpleNamespace
+
+    psycopg = pytest.importorskip("psycopg")
+    state = psycopg.pq.TransactionStatus
+    detail = {"retryable": True}
+    if case == "receipt":
+        detail["transaction_id"] = "a" * 32
+
+    class Refused(psycopg.errors.TooManyConnections):
+        diag = SimpleNamespace(
+            message_primary="other" if case == "other" else _FROZEN_ADMISSION,
+            message_detail=json.dumps(detail),
+        )
+
+    calls = []
+    info = SimpleNamespace(transaction_status=state.IDLE)
+
+    def execute(statement):
+        calls.append(statement)
+        if statement == "BEGIN":
+            assert info.transaction_status == state.IDLE
+            info.transaction_status = state.INTRANS
+        elif statement == "ROLLBACK":
+            if case == "rollback":
+                raise psycopg.OperationalError()
+            info.transaction_status = state.IDLE
+        else:
+            assert statement == "TRUNCATE frozen_transfer"
+            if case == "uncertain":
+                raise psycopg.errors.StatementCompletionUnknown()
+            if len(calls) == 2 or case == "persistent":
+                info.transaction_status = state.INERROR
+                raise Refused()
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    db = SimpleNamespace(autocommit=True, info=info, execute=execute)
+    start = ["BEGIN", "TRUNCATE frozen_transfer"]
+    abort = start + ["ROLLBACK"]
+    if case == "admitted":
+        _begin_frozen_transfer(None, db)
+        assert info.transaction_status == state.INTRANS
+        assert calls == abort + start
+    else:
+        with pytest.raises(psycopg.Error):
+            _begin_frozen_transfer(None, db)
+        if case == "persistent":
+            assert calls == abort * 2 + start
+        else:
+            assert calls == (abort if case == "rollback" else start)
+
+
 def _commit_frozen_once(cluster, db):
     _finish_transaction_once(cluster, db, "COMMIT")
 
@@ -14812,8 +14903,7 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                 older.execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY")
                 assert older.execute("SELECT 1::BIGINT").fetchall() == [(1,)]
                 reader_idle_since = time.monotonic()
-                db.execute("BEGIN")
-                db.execute("TRUNCATE frozen_transfer")
+                _begin_frozen_transfer(cluster, db)
                 with db.cursor().copy(
                     "COPY frozen_transfer FROM STDIN WITH (FORMAT CSV, FREEZE)"
                 ) as stream:
@@ -15380,8 +15470,7 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                     "CREATE TABLE frozen_transfer (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)"
                 )
                 approved_groups = _placed_raft_groups(cluster)
-                db.execute("BEGIN")
-                db.execute("TRUNCATE frozen_transfer")
+                _begin_frozen_transfer(cluster, db)
                 with db.cursor().copy(
                     "COPY frozen_transfer FROM STDIN WITH (FORMAT CSV, FREEZE)"
                 ) as stream:
