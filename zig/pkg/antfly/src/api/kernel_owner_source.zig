@@ -16601,14 +16601,16 @@ fn qualifyVolatileFailedClose(abandon_at_deadline: bool) !void {
     mutable_descriptor.initial_child_bootstrap_json = "not a bootstrap";
     mutable_descriptor.table_storage = .{ .dense_embeddings = .primary_lsm };
     mutable_descriptor.initial_range = .{ .start = "left", .end = "right" };
-    // The child publication is an identity proof, unlike the mutable
-    // schema and index hints. Never adopt a malformed child as an ordinary root.
+    // Only the verified child plan supplies an identity proof during adoption.
+    // Reject malformed proof bytes, then check that the same bytes in the
+    // mutable descriptor alone do not affect ordinary root recovery.
     const adoption: ProvisionedKernelOwnerSource.ReadControls = .{
         .native_adoption = .{ .host = host, .boot = recovery_boot },
         .allow_deferred_catalog = true,
     };
-    try std.testing.expectError(error.InvalidArgument, next_source.acquireDescriptorWithMode(172, "rows", path, mutable_descriptor, true, .transient, adoption));
-    mutable_descriptor.initial_child_bootstrap_json = "";
+    var malformed = adoption;
+    malformed.native_adoption.?.verified_child_bootstrap = mutable_descriptor.initial_child_bootstrap_json;
+    try std.testing.expectError(error.InvalidArgument, next_source.acquireDescriptorWithMode(172, "rows", path, mutable_descriptor, true, .transient, malformed));
     var recovery = try next_source.acquireDescriptorWithMode(172, "rows", path, mutable_descriptor, true, .transient, adoption);
     const adopted_binding = try recovery.owner().nativeRelationBinding(a, "rows");
     try std.testing.expect(adopted_binding.descriptor.eql(descriptor.sql_persistence.?));
