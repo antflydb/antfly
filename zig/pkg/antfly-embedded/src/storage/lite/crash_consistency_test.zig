@@ -2133,6 +2133,53 @@ test "WS4 phase 2 round 2: a synchronous full_text write lands in one native com
     }
 }
 
+test "statement repair native graph publication cannot acknowledge a paused worker's older edge" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testAflitePath(a, tmp);
+    defer a.free(path);
+    var handle = try openDbWithIo(a, path, std.testing.io, true);
+    defer handle.close();
+    const db = &handle.db;
+    try db.addIndex(.{ .name = "gr_idx", .kind = .graph, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{.{ .key = "seed", .value = "{}" }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const entry = db.core.graphIndex("gr_idx") orelse return error.CrashConsistencyMissingGraphIndex;
+    try std.testing.expect(entry.index.forwardCatalogScope() != null and entry.index.reverseCatalogScope() != null);
+    try std.testing.expect(db.executor.hasWorkers());
+    {
+        try std.testing.expect(try db.executor.pauseWorker("gr_idx"));
+        defer db.executor.resumeWorker("gr_idx");
+        const prior = try db.core.loadAppliedSequence(a, "gr_idx");
+        try db.batch(.{ .writes = &.{
+            .{ .key = "older", .value = "{\"_edges\":{\"gr_idx\":{\"links\":[{\"target\":\"one\"}]}}}" },
+            .{ .key = "one", .value = "{}" },
+        }, .sync_level = .write });
+        const gap = db.core.nextDerivedSequence();
+        try std.testing.expect(gap > prior);
+        try std.testing.expectEqual(gap, try db.managedIndexReplayTargetSequence(a, "gr_idx", .graph, prior));
+        // Separate post-commit visibility from the primary commit so the test
+        // can inspect the checkpoint before resuming the paused consumer.
+        try db.batchInternal(.{ .writes = &.{
+            .{ .key = "newer", .value = "{\"_edges\":{\"gr_idx\":{\"links\":[{\"target\":\"two\"}]}}}" },
+            .{ .key = "two", .value = "{}" },
+        }, .sync_level = .full_index }, null, .{ .wait_for_sync_level = false });
+        const next = db.core.nextDerivedSequence();
+        try std.testing.expect(next > gap);
+        try std.testing.expect(try db.core.loadAppliedSequence(a, "gr_idx") < gap);
+        try std.testing.expectEqual(next, try db.managedIndexReplayTargetSequence(a, "gr_idx", .graph, prior));
+    }
+    try db.runUntilIdle();
+    for ([_][]const u8{ "older", "newer" }, [_][]const u8{ "one", "two" }) |source, target| {
+        const edges = try db.getEdges(a, "gr_idx", source, "links", .out);
+        defer graph_mod.GraphIndex.freeEdges(a, edges);
+        try std.testing.expectEqual(@as(usize, 1), edges.len);
+        try std.testing.expectEqualStrings(target, edges[0].target);
+    }
+}
+
 test "WS4-for-graph: a synchronous graph edge write lands in one native commit and is queryable immediately" {
     // Graph analog of the full_text round 2 test above (lite-single-
     // commit-write-path.md §3.3a's graph extension): default Lite

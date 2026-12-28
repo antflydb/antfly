@@ -260,10 +260,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             };
         }
 
-        /// Inline publication and the no-worker post-commit apply both install
-        /// only this mutation but advance progress through the whole prefix.
+        // A queued publication contributes one mutation and advances
+        // durable progress through its sequence. A post-install cursor
+        // CAS cannot repair an earlier hole after its hint is gone.
+        // The workerless path proves the same condition at a storage cut.
+        fn workerPrecedes(self: *S.PreparedBatchOwner, index_name: []const u8, sequence: u64) bool {
+            const previous = S.ownerField(self, "executor").*.appliedSequence(index_name) orelse return false;
+            return sequence != 0 and previous == sequence - 1;
+        }
+
         /// Leave the entire batch on the journal if any synchronous consumer
-        /// still owes earlier work. Probe only under apply; never replay here.
+        /// still owes earlier work. Probe only under apply. Never replay here.
         fn needsSynchronousReplay(self: *S.PreparedBatchOwner, names: []const []const u8, sequence: u64) !bool {
             if (names.len == 0 or sequence <= 1) return false;
             const core = S.ownerField(self, "core").*;
@@ -4437,7 +4444,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 materialized_derived_batch.?.graph_deletes.len == 0 and
                 materialized_derived_batch.?.graph_doc_clears.len == 0 and
                 (materialized_derived_batch.?.changed_artifact_keys.len == 0 or graph_changed_artifacts_are_own_edge) and
-                materialized_derived_batch.?.deleted_keys.len == 0;
+                materialized_derived_batch.?.deleted_keys.len == 0 and
+                (!inline_executor_has_workers or workerPrecedes(self, materialized_derived_batch.?.graph_writes[0].index_name, sequence));
             if (graph_write_batch and !graph_gate_ok) {
                 if (!append_derived_replay) wal_trace.recordOp(.graph_inline_gate_not_append_derived_replay);
                 if (effective_req.sync_level != .full_index) wal_trace.recordOp(.graph_inline_gate_sync_level_not_full_index);
@@ -4500,7 +4508,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 opts.transaction_resolution == null and materialized_derived_batch != null and
                 materialized_derived_batch.?.sparse_embeddings.len == 1 and
                 materialized_derived_batch.?.deleted_keys.len == 0 and
-                inlineVectorWriteOnlyTouchesItself(materialized_derived_batch.?, materialized_derived_batch.?.sparse_embeddings[0].doc_key, materialized_derived_batch.?.sparse_embeddings[0].artifact_key))
+                inlineVectorWriteOnlyTouchesItself(materialized_derived_batch.?, materialized_derived_batch.?.sparse_embeddings[0].doc_key, materialized_derived_batch.?.sparse_embeddings[0].artifact_key) and
+                (!inline_executor_has_workers or workerPrecedes(self, materialized_derived_batch.?.sparse_embeddings[0].index_name, sequence)))
             {
                 const write = materialized_derived_batch.?.sparse_embeddings[0];
                 const index_ref: index_manager_mod.ManagedIndexRef = .{ .name = write.index_name, .kind = .sparse_vector };
@@ -4543,7 +4552,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 opts.transaction_resolution == null and materialized_derived_batch != null and
                 materialized_derived_batch.?.dense_embeddings.len == 1 and
                 materialized_derived_batch.?.deleted_keys.len == 0 and
-                inlineVectorWriteOnlyTouchesItself(materialized_derived_batch.?, materialized_derived_batch.?.dense_embeddings[0].doc_key, materialized_derived_batch.?.dense_embeddings[0].artifact_key))
+                inlineVectorWriteOnlyTouchesItself(materialized_derived_batch.?, materialized_derived_batch.?.dense_embeddings[0].doc_key, materialized_derived_batch.?.dense_embeddings[0].artifact_key) and
+                (!inline_executor_has_workers or workerPrecedes(self, materialized_derived_batch.?.dense_embeddings[0].index_name, sequence)))
             {
                 var write = materialized_derived_batch.?.dense_embeddings[0];
                 // `buildDerivedBatch` deliberately zeroes `.vector` whenever
