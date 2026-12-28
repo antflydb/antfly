@@ -9926,15 +9926,52 @@ The planned session now forgets each prompt shape's recordings after the
 prompt (they held a device arena each); the rest of the growth was not yet
 attributed.
 
+### The vision attention through cuDNN, 2026-12-28
+
+Same bench, all engines re-measured this round (each arm after a quiet GPU;
+the ops rows are plan, the resident rows non-plan; "ops + cuDNN" sets
+`ANTFLY_INFERENCE_CUDA_CUDNN_LIBRARY` to PyTorch's wheel copy, the GB10 has
+no system cuDNN). Time to first token, ms, medians of three; device MiB of
+the ops session in brackets:
+
+| Image (tokens) | Ops, plan | Ops + cuDNN, plan | Resident, non-plan | vLLM | llama.cpp (r1) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 640×480 (225) | 272 [20,532] | 258 [20,439] | 1,234 | **194** | 412 |
+| 1000×750 (508) | 466 [20,705] | 401 [20,624] | 2,794 | **305** | 617 |
+| invoice (296) | 326 [21,380] | 308 [21,188] | 1,731 | **233** | 475 |
+| two images (275) | 319 [20,775] | 301 [20,783] | 1,543 | **202** | 565 |
+| 1280×960 (801) | 767 [23,495] | 568 [21,538] | 4,509 | **413** | 929 |
+| 2048×1536 (2,061) | 2,754 [26,714] | 1,531 [27,494] | 12,542 | **1,104** | 2,389 |
+| 4096×4096 (10,642) | 40,300 [22,841] | **6,267** [22,724] | 94,845 | 6,617 | 5,491 (4,129 tokens) |
+
+With cuDNN's fused attention the ops session beats the resident session by
+4.8–15×, llama.cpp at every equal-token size and vLLM at 4096×4096, and is
+1.3–1.4× vLLM at the rest. The stage profile at 2048×1536: vision attention
+1,346 ms on the tile stage against 98 ms through cuDNN; the remaining decoder
+time is experts 415–465 ms, inputs 205–220 ms, paged attention 143–169 ms,
+projections 97–101 ms.
+
+The dependency-free route is the BF16 flash tiles of the encoder attention
+family (`attention_unmasked.tilesBf16`): the patch stage already calls
+`launchAttentionTilesBf16` for 16 heads of 64, which returns false until
+`tile_bf16_widths` includes 64 (it has 72 only) and the CUDA images are
+regenerated, the lib/tile agent's step.
+
+Memory is still over the bar at 1280×960 and up (23.5–27.5 GB against
+llama.cpp's 19.5). `ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB` of 1,024, 2,048 or
+4,096 changed nothing (27.2–31.4 GB in the planned CLI at 2048×1536 and
+4096×4096). The CUDA ledger
+(`ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN=1`, eager CLI, 2048×1536) shows
+the forward adding about 3.4 GB of unattributed live allocations of
+129 MiB and smaller during the prompt, released only after it; which
+temporaries those are was not attributed.
+
 ### Not done
 
-- **Parity.** Not reached on CUDA: the expert tile order (above) is the
-  first gap; after it, the per-part attention projections of a wide append
-  (one GEMM a part instead of one stacked projection), the fused relative
-  projection of the resident prefill attention, and the copies the vision
-  stages make for in-place tile entries (rotary, residual) remain to be
-  compared per kernel. The vision attention itself (about 29 s of 23 layers
-  at 42,437 rows) is the lib/tile agent's.
+- **Parity with vLLM.** Below 4096×4096 the ops session is 1.3–1.4× vLLM
+  with cuDNN and 1.4–2.5× without. The first gap is the vision attention
+  without cuDNN (above); then the routed experts (about 31 TFLOP/s at 2,060
+  rows), the depth mixes and controllers, and the paged attention.
 - **Default and deletion.** The resident image path is the default and was
   not deleted.
 - **Metal.** Not built or run (stinkbug short of disk all day; the laptop
