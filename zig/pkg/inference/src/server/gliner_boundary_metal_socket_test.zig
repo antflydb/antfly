@@ -87,7 +87,7 @@ fn inspectionControl(node: *Node) !Control {
 }
 
 /// No execution or model handle may remain after the transport has become
-/// idle. Model and workspace leases retain their own scratch, reconciled
+/// idle. Model leases retain their own scratch, reconciled
 /// separately from request-local storage.
 fn idle(node: *Node) !memory.AdmissionAmounts {
     try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
@@ -106,10 +106,7 @@ fn idle(node: *Node) !memory.AdmissionAmounts {
             try std.testing.expectEqual(.metal, loaded.session.backend());
             const lease = loaded.resource_lease orelse return error.MissingModelResourceLease;
             try std.testing.expect(lease.controller != null);
-            // No active handle exists and this cache lock excludes new ones.
-            // The workspace reader copies scalars, without taking a GPU lease.
             retained = try retained.merge(lease.amounts);
-            retained = try retained.merge(factory.glinerBoundaryWorkspaceAdmissionAmounts(loaded.session));
             const mutex = loaded.targetInferenceExecutionMutex() orelse return error.MissingMetalExecutionMutex;
             try control.lock(mutex);
             mutex.unlock();
@@ -132,9 +129,7 @@ fn idle(node: *Node) !memory.AdmissionAmounts {
 const CachedIdentity = struct {
     model: usize,
     generation: u64,
-    workspace_generation: u64,
     model_bytes: usize,
-    workspace_bytes: usize,
 };
 
 fn cachedModel(node: *Node, directory: []const u8, pins: pipeline.PublishedModelFiles) !CachedIdentity {
@@ -163,15 +158,12 @@ fn cachedModel(node: *Node, directory: []const u8, pins: pipeline.PublishedModel
     try std.testing.expect(lease.amounts.backend_weight_bytes >= pins.@"model.safetensors".size_bytes);
     const resident = try factory.glinerBoundaryResidentStats(loaded.session);
     try std.testing.expect(resident.ready);
-    try std.testing.expect(resident.generation != 0 and resident.workspace_generation != 0);
-    try std.testing.expect(resident.model_live_bytes > 0 and resident.workspace_live_bytes > 0);
-    try std.testing.expectEqual(resident.workspace_capacity_bytes, resident.workspace_live_bytes);
+    try std.testing.expect(resident.generation != 0);
+    try std.testing.expect(resident.model_live_bytes > 0);
     return .{
         .model = @intFromPtr(loaded),
         .generation = resident.generation,
-        .workspace_generation = resident.workspace_generation,
         .model_bytes = resident.model_live_bytes,
-        .workspace_bytes = resident.workspace_live_bytes,
     };
 }
 
@@ -301,7 +293,7 @@ test "gliner boundary socket pinned small Metal managed HTTP success atomic reco
             defer response.deinit();
             try shared.errorResponse(a, &response, 413, "EXTRACTION_LIMIT_EXCEEDED", "tokenizing", 1);
             try transport.idle();
-            // Whole-request workspace geometry rejects the second item before
+            // Whole-request geometry rejects the second item before
             // either row reaches a CB. No new allocation, view, transfer or
             // learned result may appear on this atomic failure path.
             try std.testing.expectEqual(before_failure, metal_tensor.memoryStatsSnapshot());

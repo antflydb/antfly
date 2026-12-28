@@ -77,7 +77,6 @@ const Trace = struct {
     enabled: bool = false,
     layer_stages: bool = false,
     role: TraceRole = .head,
-    scope_start: device.ScopeStats = .{},
 };
 
 fn count(values: []const usize) !usize {
@@ -172,16 +171,13 @@ pub const Context = struct {
 
     pub fn configure(self: *Context, policy: ExecutionPolicy) void {
         self.resident_weights = policy == .optimized_v2;
-        self.packed_qkv_enabled = policy == .optimized_v2 and self.cb.kind() == .metal and self.cb.vtable.boundaryPackedQkv != null and
-            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_PACKED_QKV");
+        self.packed_qkv_enabled = policy == .optimized_v2 and self.cb.kind() == .metal and self.cb.vtable.boundaryPackedQkv != null;
+        // The fused FFN's switch is the family parity test's reference arm.
         self.fused_ffn_enabled = ((policy == .optimized_v2 and self.cb.kind() == .metal) or self.cb.kind() == .cuda) and
             self.encoder_precision == .f32 and self.cb.boundaryFusedFfnAvailable() and
-            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN") and
-            !platform.env.getenvBool("ANTFLY_INFERENCE_GLINER_PLAN_SEPARATE_FFN");
-        self.qkv_composite = !self.packed_qkv_enabled and self.encoder_precision == .f32 and self.cb.vtable.boundaryQkv != null and
-            !platform.env.getenvBool("ANTFLY_INFERENCE_GLINER_PLAN_SEPARATE_QKV");
-        self.stage_downloads = self.cb.vtable.stageReadback != null and
-            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_STAGED_DOWNLOADS");
+            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN");
+        self.qkv_composite = !self.packed_qkv_enabled and self.encoder_precision == .f32 and self.cb.vtable.boundaryQkv != null;
+        self.stage_downloads = self.cb.vtable.stageReadback != null;
         if (platform.env.getenvBool("ANTFLY_METAL_TRACE_GLINER_STAGES")) self.trace.enabled = true;
     }
 

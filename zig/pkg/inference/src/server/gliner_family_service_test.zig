@@ -80,7 +80,6 @@ fn ownershipSnapshot(node: *Node) OwnershipSnapshot {
                 }
                 result.weight_cache = result.weight_cache.merge(cache.amounts) catch result.weight_cache;
             }
-            result.workspace = result.workspace.merge(factory.glinerBoundaryWorkspaceAdmissionAmounts(loaded.session)) catch result.workspace;
         }
     }
     result.tokenizer_cache = node.model_manager.tokenizerCacheAdmissionAmounts() catch .{};
@@ -293,7 +292,6 @@ fn expectIdle(node: *Node) !memory.AdmissionAmounts {
                 }
                 retained = try retained.merge(cache.amounts);
             }
-            retained = try retained.merge(factory.glinerBoundaryWorkspaceAdmissionAmounts(loaded.session));
         }
     }
     retained = try retained.merge(try node.model_manager.tokenizerCacheAdmissionAmounts());

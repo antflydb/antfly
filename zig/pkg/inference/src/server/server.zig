@@ -15032,22 +15032,23 @@ pub const Node = struct {
         // This pass uses the held immutable tokenizer and exact prepared items
         // and windows under the existing request heap. Observe its real CPU
         // phase while keeping decoded-item and window counters quiet. No CB or
-        // model work precedes physical workspace admission.
+        // model work precedes device admission.
         var boundary_preparations = boundary_executor.PreparationStore.init(scratch);
         defer boundary_preparations.deinit();
         execution_options.preparations = &boundary_preparations;
-        const workspace_tokens = if (execution_options.metal_execution_policy == .optimized_v2) tokens: {
+        // The resident path tokenizes here, outside the model's locks; the
+        // reference path does so while planning its encoder bytes below.
+        if (execution_options.metal_execution_policy == .optimized_v2) {
             failure.* = .{ .stage = "tokenizing" };
             if (observer) |active| active.emit(.{ .phase = .tokenizing });
-            const count = try boundary_executor.workspaceGeometry(scratch, &config, loaded.getTokenizer(), request, execution_options);
+            _ = try boundary_executor.requestGeometry(scratch, &config, loaded.getTokenizer(), request, execution_options);
             // Later cancellation or admission failure belongs to the model
             // queue, rather than the last item visited by the quiet planner.
             failure.* = .{ .stage = "model" };
             if (observer) |active| active.emit(.{ .phase = .model });
-            break :tokens count;
-        } else 0;
-        // The reference device path has no resident workspace to size from
-        // tokens, so plan its encoder bytes from the exact prepared request.
+        }
+        // The reference device path plans its encoder bytes from the exact
+        // prepared request.
         const reference_encoder_bytes: ?usize = if ((backend == .metal or backend == .cuda) and execution_options.metal_execution_policy != .optimized_v2) bytes: {
             failure.* = .{ .stage = "tokenizing" };
             const planned = try boundary_executor.referenceEncoderDeviceBytes(if (backend == .cuda) .cuda else .metal, scratch, &config, loaded.getTokenizer(), request, execution_options);
@@ -15056,8 +15057,7 @@ pub const Node = struct {
         } else null;
         const execution_mutex = loaded.targetInferenceExecutionMutex();
         const effective = control orelse InferenceExecutionControl{};
-        // A waiting GPU boundary request cannot use the session workspace
-        // yet. Admit its device ceiling only when it reaches the front of the
+        // A waiting GPU boundary request cannot run yet. Admit its device ceiling only when it reaches the front of the
         // model queue; otherwise concurrent waiters reserve duplicate device
         // capacity and fail before the already-serialized execution can drain.
         // This is distinct from the execution/provider lock: admission may
@@ -15067,19 +15067,9 @@ pub const Node = struct {
         const admission_mutex = if (backend == .cuda or backend == .metal) &loaded.gliner_boundary_admission_lock else null;
         if (admission_mutex) |mutex| try effective.lock(mutex);
         defer if (admission_mutex) |mutex| mutex.unlock();
-        while (true) {
+        {
             try effective.check();
-            var workspace_plan: ?session_factory.GlinerBoundaryWorkspacePlan = null;
-            if (workspace_tokens != 0) {
-                // Snapshot only. Admission can evict other models and must not
-                // run while an execution/provider lock is held.
-                if (execution_mutex) |mutex| try effective.lock(mutex);
-                defer if (execution_mutex) |mutex| mutex.unlock();
-                workspace_plan = try session_factory.planGlinerBoundaryWorkspace(loaded.session, 1, workspace_tokens);
-            }
             var request_options = execution_options;
-            var workspace_permit: ?runtime.tier.memory.AdmissionLease = null;
-            defer if (workspace_permit) |*owned| owned.release();
             var device_lease: ?runtime.tier.memory.AdmissionLease = null;
             defer if (device_lease) |*owned| owned.release();
             if (backend == .metal or backend == .cuda) {
@@ -15091,23 +15081,12 @@ pub const Node = struct {
                     working_bytes,
                     execution_options.device.head.max_device_bytes,
                 );
-                var ceiling_options = execution_options;
-                ceiling_options.device.max_encoder_device_bytes = encoder_ceiling;
-                if (workspace_plan) |plan| {
-                    request_options.device.max_encoder_device_bytes = try plan.requestEncoderLimit(encoder_ceiling);
-                    request_options.profile_encoder_device_limit = execution_options.device.max_encoder_device_bytes;
-                } else if (reference_encoder_bytes) |needed| {
-                    // Size the encoder owner to this request instead of the
-                    // configured ceiling; the profile keeps the declared one.
-                    request_options.device.max_encoder_device_bytes = needed;
-                    request_options.profile_encoder_device_limit = execution_options.device.max_encoder_device_bytes;
-                }
-                const request_device_bytes = try boundary_executor.deviceScratchUpperBound(request_options);
-                // The optimized path's per-run ceiling includes the whole
-                // borrowed workspace, which the controller owns through a
-                // separate persistent lease. The reference path has none, so
-                // its run reserves only what this request plans to use.
-                const run_device_bytes = if (workspace_plan == null) request_device_bytes else try boundary_executor.deviceScratchUpperBound(ceiling_options);
+                // The reference path sizes the encoder owner to this request;
+                // the resident path, whose weights have their own model lease,
+                // to the ceiling. The profile keeps the declared one.
+                request_options.device.max_encoder_device_bytes = reference_encoder_bytes orelse encoder_ceiling;
+                request_options.profile_encoder_device_limit = execution_options.device.max_encoder_device_bytes;
+                const run_device_bytes = try boundary_executor.deviceScratchUpperBound(request_options);
                 const device_limits = try runtime.tier.memory.withAutomaticScratchFloor(
                     self.config.generation_budget_overrides.apply(self.defaultGenerationLimits(.gpu)),
                     self.config.generation_budget_overrides.scratch_limit_bytes,
@@ -15117,10 +15096,7 @@ pub const Node = struct {
                 budget.* = runtime.tier.memory.RunBudget.init(device_limits);
                 try budget.reserveEstimate(.{ .prompt_tokens = 0, .retained_tokens = 0, .kv_bytes = 0, .kv_tier = .host, .scratch_bytes = working_bytes, .scratch_tier = .host });
                 try budget.reserveEstimate(.{ .prompt_tokens = 0, .retained_tokens = 0, .kv_bytes = 0, .kv_tier = .backend, .scratch_bytes = run_device_bytes, .scratch_tier = .backend });
-                if (workspace_plan) |plan| if (plan.replacement_amounts) |amounts| {
-                    workspace_permit = try self.model_manager.acquireRunResourceAmounts(.gpu, device_limits, amounts);
-                };
-                device_lease = self.model_manager.acquireRunResourceAmounts(.gpu, device_limits, .{ .backend_scratch_bytes = request_device_bytes }) catch |err| {
+                device_lease = self.model_manager.acquireRunResourceAmounts(.gpu, device_limits, .{ .backend_scratch_bytes = run_device_bytes }) catch |err| {
                     if (execution_options.brokered_request and (err == error.ResourceLimitExceeded or err == error.ResourceTemporarilyUnavailable)) return error.BoundaryMicrobatchCapacity;
                     return err;
                 };
@@ -15130,17 +15106,10 @@ pub const Node = struct {
             else
                 null;
             defer if (bulk) |scope| scope.end();
-            // Keep the existing model lock through CB and workspace-view
-            // cleanup. Every retry first unlocks and releases both permits.
+            // Keep the model lock through backend cleanup.
             if (execution_mutex) |mutex| try effective.lock(mutex);
             defer if (execution_mutex) |mutex| mutex.unlock();
-            var managed = if (workspace_plan) |plan|
-                session_factory.getManagedGlinerBoundaryComputeBackend(loaded.session, scratch, budget, control, plan, if (workspace_permit) |*permit| permit else null) catch |err| {
-                    if (err == error.GlinerBoundaryWorkspacePlanChanged) continue;
-                    return err;
-                }
-            else
-                try session_factory.getManagedComputeBackend(loaded.session, scratch, budget, control);
+            var managed = try session_factory.getManagedComputeBackend(loaded.session, scratch, budget, control);
             defer managed.deinit();
             started.* = true;
             const json = if (test_qualification)

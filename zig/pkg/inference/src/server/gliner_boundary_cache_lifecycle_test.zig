@@ -97,7 +97,6 @@ const Entry = struct {
     last_used_ns: u64,
     aliases: usize,
     lease: memory.AdmissionAmounts,
-    workspace_lease: memory.AdmissionAmounts,
     resident: factory.GlinerBoundaryResidentStats,
 };
 const Snapshot = struct {
@@ -167,14 +166,10 @@ fn inspect(node: *Node, directory: []const u8, pins: pipeline.PublishedModelFile
             const storage = try factory.TestGlinerBoundaryMetalOwner.snapshot(loaded.session, std.testing.io);
             try expectPersistentOwner(storage, pins);
             const resident = try factory.glinerBoundaryResidentStats(loaded.session);
-            const workspace_lease = factory.glinerBoundaryWorkspaceAdmissionAmounts(loaded.session);
             try std.testing.expect(resident.ready);
-            try std.testing.expect(resident.generation != 0 and resident.workspace_generation != 0);
-            try std.testing.expect(resident.model_live_bytes > 0 and resident.workspace_live_bytes > 0);
+            try std.testing.expect(resident.generation != 0);
+            try std.testing.expect(resident.model_live_bytes > 0);
             try std.testing.expectEqual(resident.model_live_bytes, lease.amounts.backend_weight_bytes);
-            try std.testing.expectEqual(resident.workspace_capacity_bytes, resident.workspace_live_bytes);
-            try std.testing.expectEqual(resident.workspace_live_bytes, workspace_lease.backend_scratch_bytes);
-            try std.testing.expect(workspace_lease.host_scratch_bytes > 0);
             entry = .{
                 .model_address = @intFromPtr(loaded),
                 .session_address = @intFromPtr(loaded.session.ptr),
@@ -183,13 +178,12 @@ fn inspect(node: *Node, directory: []const u8, pins: pipeline.PublishedModelFile
                 .last_used_ns = loaded.last_used_ns,
                 .aliases = node.model_manager.loaded_aliases.count(),
                 .lease = lease.amounts,
-                .workspace_lease = workspace_lease,
                 .resident = resident,
             };
         }
     }
     const amounts = domain.admission.snapshot();
-    const retained = if (entry) |loaded| try loaded.lease.merge(loaded.workspace_lease) else memory.AdmissionAmounts{};
+    const retained = if (entry) |loaded| loaded.lease else memory.AdmissionAmounts{};
     try std.testing.expectEqual(retained.host_scratch_bytes, amounts.host_scratch_bytes);
     try std.testing.expectEqual(retained.backend_scratch_bytes, amounts.backend_scratch_bytes);
     try std.testing.expectEqual(@as(usize, 0), amounts.host_kv_bytes);
@@ -260,16 +254,15 @@ fn sameCachedOwner(expected: Entry, actual: Entry) !void {
     try std.testing.expectEqual(expected.close_ticket_address, actual.close_ticket_address);
     try std.testing.expectEqual(expected.storage.identity, actual.storage.identity);
     try std.testing.expectEqual(expected.resident, actual.resident);
-    try std.testing.expectEqual(expected.workspace_lease, actual.workspace_lease);
 }
 
-/// A cold load retains exactly its immutable tensors and single workspace.
+/// A cold load retains exactly its immutable tensors.
 /// All other physical storage created by loading and inference must be freed.
 /// This is MetalTensor ownership accounting, not an OS/RSS observation.
 fn expectResidentTensorWork(expected: metal.MemoryStats, entry: Entry) !void {
     const actual = metal.memoryStatsSnapshot();
-    const retained_bytes: u64 = try std.math.add(u64, entry.resident.model_live_bytes, entry.resident.workspace_live_bytes);
-    const retained_buffers: u64 = try std.math.add(u64, entry.storage.identity.source_tensor_count, resident_owner.max_derived + 1);
+    const retained_bytes: u64 = entry.resident.model_live_bytes;
+    const retained_buffers: u64 = try std.math.add(u64, entry.storage.identity.source_tensor_count, resident_owner.max_derived);
     try std.testing.expectEqual(try std.math.add(u64, expected.device_owned_live_bytes, retained_bytes), actual.device_owned_live_bytes);
     try std.testing.expectEqual(
         try std.math.add(u64, actual.device_owned_bytes_released - expected.device_owned_bytes_released, retained_bytes),
@@ -356,7 +349,7 @@ pub fn exercise(maintenance: Maintenance) !void {
         try std.testing.expect(warm.amounts.backend_weight_bytes >= pins.@"model.safetensors".size_bytes);
         try std.testing.expectEqual(empty.domain_address, warm.domain_address);
         // The request's CB and transient tensors have drained. Immutable GPU
-        // tensors, the reusable workspace, mapped source and provider remain
+        // tensors, mapped source and provider remain
         // owned by the cached session until the later TTL eviction.
         try expectResidentTensorWork(initial_tensors, warm.entry.?);
         var held = node.model_manager.acquireLoadedModel(directory) orelse return error.MissingCachedModel;

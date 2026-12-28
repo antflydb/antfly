@@ -5120,7 +5120,6 @@ pub const CudaCompute = struct {
     qualified_decide_q8: bool = false,
     laya_optimizations: bool = false,
     laya_fusion: bool = false,
-    boundary_scope: ops.gliner_boundary_device.ScopeAccounting = .{},
     /// Training retains many small gradients alongside large model tensors.
     /// Exact reuse avoids pinning a large cached allocation to a scalar.
     resident_training_cache: bool = false,

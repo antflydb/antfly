@@ -111,19 +111,7 @@ const Extraction = struct {
 };
 
 const RuntimeStats = struct {
-    actual_weight_upload_bytes: u64 = 0,
-    scope_submissions: u64 = 0,
-    scope_wait_nanos: u64 = 0,
-    scope_gpu_nanos: u64 = 0,
-    peak_pending_device_bytes: usize = 0,
     pending_device_bytes: usize = 0,
-    workspace_live_bytes: usize = 0,
-    workspace_products: u64 = 0,
-    workspace_product_bytes: u64 = 0,
-    workspace_oversized_products: u64 = 0,
-    workspace_drains: u64 = 0,
-    workspace_pending_bytes: usize = 0,
-    workspace_peak_pending_bytes: usize = 0,
     phase_timings_ns: ?PhaseTimings = null,
 };
 
@@ -195,7 +183,7 @@ fn checkBackend(cb: *const inference.ops.ComputeBackend) !void {
     try cb.checkExecutionControl();
 }
 
-pub fn extract(a: Allocator, session: Session, controller: *admission_memory.AdmissionController, config: *const model.Config, tokenizer: inference.tokenizer.Tokenizer, case: *const Case, schema_json: []const u8, capture_tokens: bool, options: Options, control: Control) !Extraction {
+pub fn extract(a: Allocator, session: Session, config: *const model.Config, tokenizer: inference.tokenizer.Tokenizer, case: *const Case, schema_json: []const u8, capture_tokens: bool, options: Options, control: Control) !Extraction {
     try control.check();
     var phase = PhaseTimings{};
     const schema_start = try diagnosticNow(options.diagnostics);
@@ -231,24 +219,8 @@ pub fn extract(a: Allocator, session: Session, controller: *admission_memory.Adm
     errdefer if (attention_mask) |mask| a.free(mask);
     const backend_start = try diagnosticNow(options.diagnostics);
     phase.processor = backend_start - processor_start;
-    var limits = device.Limits{};
-    const workspace_plan: ?factory.GlinerBoundaryWorkspacePlan = if (options.execution_policy == .optimized_v2)
-        try factory.planGlinerBoundaryWorkspace(session, batch, prepared.sequence_length)
-    else
-        null;
-    var workspace_permit: ?admission_memory.AdmissionLease = null;
-    defer if (workspace_permit) |*permit| permit.release();
-    if (workspace_plan) |plan| {
-        limits.max_encoder_device_bytes = try plan.requestEncoderLimit(limits.max_encoder_device_bytes);
-        if (plan.replacement_amounts) |amounts| workspace_permit = try controller.tryAcquire(.gpu, .{
-            .backend_limit_bytes = (device.Limits{}).max_combined_device_bytes,
-            .scratch_limit_bytes = (device.Limits{}).max_combined_device_bytes,
-        }, amounts, false);
-    }
-    var managed = if (workspace_plan) |plan|
-        try factory.getManagedGlinerBoundaryComputeBackend(session, a, null, control, plan, if (workspace_permit) |*permit| permit else null)
-    else
-        try factory.getManagedComputeBackend(session, a, null, control);
+    const limits = device.Limits{};
+    var managed = try factory.getManagedComputeBackend(session, a, null, control);
     var managed_open = true;
     defer if (managed_open) managed.deinit();
     try checkBackend(&managed.backend);
@@ -265,27 +237,12 @@ pub fn extract(a: Allocator, session: Session, controller: *admission_memory.Adm
     try control.check();
     // run() already released encoder/head owners. The managed backend,
     // prepared batch and schema also unwind before the caller stops its clock.
-    // Requests run through plans; the request scope these counters described
-    // is gone.
-    const measured: inference.ops.gliner_boundary_device.ScopeStats = .{};
     const cleanup_start = try diagnosticNow(options.diagnostics);
     phase.device = cleanup_start - device_start;
     managed.deinit();
     managed_open = false;
     phase.backend_cleanup = (try diagnosticNow(options.diagnostics)) - cleanup_start;
     return .{ .result = result, .input_ids = tokens, .attention_mask = attention_mask, .input_shape = .{ batch, prepared.sequence_length }, .runtime_stats = .{
-        .actual_weight_upload_bytes = measured.actual_weight_upload_bytes,
-        .scope_submissions = measured.submissions,
-        .scope_wait_nanos = measured.wait_nanos,
-        .scope_gpu_nanos = measured.gpu_nanos,
-        .peak_pending_device_bytes = measured.peak_pending_device_bytes,
-        .pending_device_bytes = measured.pending_device_bytes,
-        .workspace_products = measured.workspace_products,
-        .workspace_product_bytes = measured.workspace_product_bytes,
-        .workspace_oversized_products = measured.workspace_oversized_products,
-        .workspace_drains = measured.workspace_drains,
-        .workspace_pending_bytes = measured.workspace_pending_bytes,
-        .workspace_peak_pending_bytes = measured.workspace_peak_pending_bytes,
         .phase_timings_ns = if (options.diagnostics) phase else null,
     } };
 }
@@ -295,16 +252,15 @@ fn memoryDelta(before: u64, after: u64) !u64 {
 }
 
 fn transientBytes(snapshot: MemoryStats, owners: factory.GlinerBoundaryResidentStats) !u64 {
-    return std.math.sub(u64, snapshot.device_owned_live_bytes, try std.math.add(u64, owners.model_live_bytes, owners.workspace_live_bytes)) catch error.BenchmarkMemoryOwnerMismatch;
+    return std.math.sub(u64, snapshot.device_owned_live_bytes, owners.model_live_bytes) catch error.BenchmarkMemoryOwnerMismatch;
 }
 
 fn verifyRequestCleanup(before: MemoryStats, after: MemoryStats, before_owners: factory.GlinerBoundaryResidentStats, after_owners: factory.GlinerBoundaryResidentStats) !void {
-    const growth = try memoryDelta(before_owners.workspace_live_bytes, after_owners.workspace_live_bytes);
     if (before_owners.model_live_bytes != after_owners.model_live_bytes or
         try transientBytes(before, before_owners) != 0 or try transientBytes(after, after_owners) != 0 or
         before.host_mirror_live_bytes != 0 or after.host_mirror_live_bytes != 0 or
-        (growth == 0 and try memoryDelta(before.device_owned_buffers_created, after.device_owned_buffers_created) != try memoryDelta(before.device_owned_buffers_released, after.device_owned_buffers_released)) or
-        try memoryDelta(before.device_owned_bytes_created, after.device_owned_bytes_created) != try std.math.add(u64, growth, try memoryDelta(before.device_owned_bytes_released, after.device_owned_bytes_released)) or
+        try memoryDelta(before.device_owned_buffers_created, after.device_owned_buffers_created) != try memoryDelta(before.device_owned_buffers_released, after.device_owned_buffers_released) or
+        try memoryDelta(before.device_owned_bytes_created, after.device_owned_bytes_created) != try memoryDelta(before.device_owned_bytes_released, after.device_owned_bytes_released) or
         try memoryDelta(before.host_mirror_allocations, after.host_mirror_allocations) != try memoryDelta(before.host_mirror_frees, after.host_mirror_frees))
         return error.BenchmarkRequestDeviceLeak;
 }
@@ -366,8 +322,6 @@ fn closeSession(session: Session, watchdog: *Watchdog) void {
 pub fn main(init: std.process.Init) !void {
     const a = std.heap.c_allocator;
     const options = try parseArgs(init);
-    var workspace_admission = admission_memory.AdmissionController{};
-    defer workspace_admission.deinit();
     try verifyEnvironment();
     const bytes = try inference.util.c_file.readFileMax(a, options.cases_path, 2 * 1024 * 1024);
     defer a.free(bytes);
@@ -460,10 +414,6 @@ pub fn main(init: std.process.Init) !void {
             .required_outputs = if (options.execution_policy == .optimized_v2) "schema_required" else "all_enabled",
         },
         .model_live_bytes = ready_owners.model_live_bytes,
-        .workspace_live_bytes = ready_owners.workspace_live_bytes,
-        .workspace_capacity_bytes = if (options.execution_policy == .optimized_v2) (device.Limits{}).max_encoder_device_bytes else 0,
-        .workspace_capacity_semantics = "hard_admission_upper_bound",
-        .workspace_generation = ready_owners.workspace_generation,
         .timing_boundary = timing_boundary,
         .model = fixture.model,
         .model_id = fixture.model_id,
@@ -516,9 +466,7 @@ pub fn main(init: std.process.Init) !void {
             session_open = false;
             const stopped_memory = inference.metal_tensor.memoryStatsSnapshot();
             if (stopped_memory.device_owned_live_bytes != process_memory_baseline.device_owned_live_bytes or stopped_memory.host_mirror_live_bytes != process_memory_baseline.host_mirror_live_bytes) return error.BenchmarkSessionDeviceLeak;
-            const stopped_admission = workspace_admission.snapshot();
-            if (stopped_admission.backendTotalBytes() != 0 or stopped_admission.hostTotalBytes() != 0) return error.BenchmarkWorkspaceAdmissionLeak;
-            try emit(a, &stdout.interface, .{ .event = "stopped", .arm = arm, .request_id = cmd.request_id, .runtime_contract_version = 2, .execution_policy = @tagName(options.execution_policy), .owned_memory = stopped_memory, .model_live_bytes = 0, .workspace_live_bytes = 0, .transient_live_bytes = 0, .pending_device_bytes = 0 });
+            try emit(a, &stdout.interface, .{ .event = "stopped", .arm = arm, .request_id = cmd.request_id, .runtime_contract_version = 2, .execution_policy = @tagName(options.execution_policy), .owned_memory = stopped_memory, .model_live_bytes = 0, .transient_live_bytes = 0, .pending_device_bytes = 0 });
             return;
         }
         var case_index: ?usize = null;
@@ -533,13 +481,12 @@ pub fn main(init: std.process.Init) !void {
         const memory_before = inference.metal_tensor.memoryStatsSnapshot();
         const owners_before = try factory.glinerBoundaryResidentStats(session);
         const started = try nowNs();
-        var result = try extract(a, session, &workspace_admission, &config, tokenizer.tokenizer(), &fixture.cases[i], schemas[i], cmd.op == .validate, options, control);
+        var result = try extract(a, session, &config, tokenizer.tokenizer(), &fixture.cases[i], schemas[i], cmd.op == .validate, options, control);
         defer result.deinit(a);
         const elapsed = (try nowNs()) - started;
         const memory_after = inference.metal_tensor.memoryStatsSnapshot();
         const owners_after = try factory.glinerBoundaryResidentStats(session);
         try verifyRequestCleanup(memory_before, memory_after, owners_before, owners_after);
-        result.runtime_stats.workspace_live_bytes = owners_after.workspace_live_bytes;
         const stats = result.result.stats;
         const gpu_work_submitted = stats.encoder.device_dispatches != 0 or if (stats.head) |head| head.device_dispatches != 0 else false;
         if (elapsed == 0 or result.result.outputs.samples.len != @as(usize, if (scaling) fixture.cases[i].items.len else 1) or !gpu_work_submitted) return error.InvalidBenchmarkResult;
@@ -566,7 +513,6 @@ pub fn main(init: std.process.Init) !void {
                 .before = memory_before,
                 .after = memory_after,
                 .model = .{ .before_live_bytes = owners_before.model_live_bytes, .after_live_bytes = owners_after.model_live_bytes },
-                .workspace = .{ .before_live_bytes = owners_before.workspace_live_bytes, .after_live_bytes = owners_after.workspace_live_bytes, .generation = owners_after.workspace_generation },
                 .transient = .{ .before_live_bytes = try transientBytes(memory_before, owners_before), .after_live_bytes = try transientBytes(memory_after, owners_after), .pending_after_bytes = result.runtime_stats.pending_device_bytes },
             },
             .host_fallback_evidence = .{

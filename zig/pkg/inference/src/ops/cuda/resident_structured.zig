@@ -309,13 +309,11 @@ fn kernelInto(self: *Compute, request: boundary.Kernel, output: CT) !void {
         if (try cuda.gliner25NormMirror(self, out.buffer, norm_inputs, request.dims[0], request.dims[1], request.scalars[0], if (request.kind == .norm) 0 else 1)) |generation| {
             out.gliner_norm_generation = generation.generation;
             self.stats.launch_other += 1;
-            self.boundary_scope.stats.dispatches +|= 1;
             return;
         }
     }
     try self.launchGlinerBoundaryKernel(inputs, out.buffer, params, layout.work_items);
     self.stats.launch_other += 1;
-    self.boundary_scope.stats.dispatches +|= 1;
 }
 
 fn kernel(self: *Compute, request: boundary.Kernel) !CT {
@@ -378,7 +376,6 @@ fn scatter(self: *Compute, values: CT, indices: CT, input_shape: []const i64, ou
     if (reduction != .serial_v1) {
         try self.training_math.?.launchScatter(&self.ctx, tensor(result).buffer, source.buffer, tensor(rows).buffer, tensor(offsets).buffer, tensor(order).buffer, groups.rows.len, @intCast(output_shape[1]), index.elem_count, @intCast(output_shape[0]), reduction, padding_index);
         self.stats.launch_other += 1;
-        self.boundary_scope.stats.dispatches +|= 1;
     } else try kernelInto(self, request, result);
     return setShape(self, result, output_shape, limits);
 }
@@ -434,7 +431,6 @@ pub fn elementwiseLossGradient(ctx: *anyopaque, request: *const ops.elementwise_
     if (request.control) |control| try control.check();
     try math.launchElementwiseVjp(&self.ctx, tensor(result).buffer, tensor(x).buffer, tensor(y).buffer, tensor(seed).buffer, n, request.settings);
     self.stats.launch_other += 1;
-    self.boundary_scope.stats.dispatches +|= 1;
     try glinerBoundaryDownload(self, result, request.cotangents);
     for (request.cotangents) |value| if (!std.math.isFinite(value)) return error.NonFiniteElementwiseLossMath;
     if (request.control) |control| try control.check();
@@ -470,7 +466,6 @@ pub fn consistencyLossGradient(ctx: *anyopaque, request: *const ops.consistency_
     if (request.control) |control| try control.check();
     try math.launchConsistencyPrepare(&self.ctx, .{ buffers[14], buffers[15], buffers[0], buffers[1] }, n);
     self.stats.launch_other += 1;
-    self.boundary_scope.stats.dispatches +|= 1;
     for (0..2) |d| {
         if (request.control) |control| try control.check();
         const base = 2 + d * 6;
@@ -480,11 +475,9 @@ pub fn consistencyLossGradient(ctx: *anyopaque, request: *const ops.consistency_
         try math.launchScatter(&self.ctx, buffers[17 + d], buffers[15], buffers[base + 3], buffers[base + 4], buffers[base + 5], request.groups[d].rows.len, 1, n, m, .pytorch_gather_v1, null);
         try math.launchConsistencyBoundary(&self.ctx, .{ buffers[19 + d], buffers[21 + d], buffers[17 + d], buffers[base + 1], buffers[base + 2] }, m, request.counts[d], request.weight);
         self.stats.launch_other += 2;
-        self.boundary_scope.stats.dispatches +|= 2;
     }
     try math.launchConsistencyPair(&self.ctx, .{ buffers[16], buffers[14], buffers[19], buffers[20], buffers[2], buffers[8], buffers[1] }, n, m);
     self.stats.launch_other += 1;
-    self.boundary_scope.stats.dispatches +|= 1;
     for ([_]usize{ 16, 21, 22 }, request.gradients) |index, output| {
         try glinerBoundaryDownload(self, owned[index].?, output);
         for (output) |value| if (!std.math.isFinite(value)) return error.NonFiniteConsistencyLossMath;
@@ -532,7 +525,6 @@ pub fn listwiseLossGradient(ctx: *anyopaque, request: *const ops.listwise_loss_m
         launches += if (plan.config.ctas > 1) @as(usize, 2) else 1;
     }
     self.stats.launch_other += launches;
-    self.boundary_scope.stats.dispatches +|= launches;
     try glinerBoundaryDownload(self, owned[if (query_plan != null) 10 else 8].?, request.gradient);
     for (request.gradient) |value| if (!std.math.isFinite(value)) return error.NonFiniteListwiseLossMath;
     if (request.control) |control| try control.check();
@@ -570,7 +562,6 @@ pub fn recordLossGradient(ctx: *anyopaque, request: *const ops.record_loss_math.
     try math.launchRecord(&self.ctx, .mask, &.{ buffers[8], buffers[1], buffers[3] }, rows, request.width);
     const launches: usize = 5 + @as(usize, if (plan.row.config.ctas > 1) 2 else 1);
     self.stats.launch_other += launches;
-    self.boundary_scope.stats.dispatches +|= launches;
     try glinerBoundaryDownload(self, owned[8].?, request.gradient);
     try glinerBoundaryDownload(self, owned[9].?, request.losses);
     for (request.gradient) |value| if (!std.math.isFinite(value)) return error.NonFiniteRecordLossMath;
@@ -709,7 +700,6 @@ fn boundaryRequest(ctx: *anyopaque, request: *const boundary.Request) anyerror!C
             errdefer api.freeTensor(self, value);
             const t = try check(self, value, .f32, .{});
             if (!std.mem.eql(i64, t.shape, r.shape)) return error.InvalidGlinerBoundaryWeightShape;
-            self.boundary_scope.stats.resident_weight_acquires +|= 1;
             break :blk value;
         },
         .load_matrix => |r| blk: {
@@ -762,7 +752,6 @@ fn boundaryRequest(ctx: *anyopaque, request: *const boundary.Request) anyerror!C
             const result = try api.linear(ctx, r.input, r.weight, r.bias, r.rows, r.in_dim, r.out_dim);
             tensor(result).resident_owner = self;
             tensor(result).strict_resident_training = true;
-            self.boundary_scope.stats.dispatches +|= 1;
             break :blk result;
         },
         else => error.UnsupportedGlinerBoundaryDevice,
@@ -806,11 +795,9 @@ fn pytorchTrainingNorm(ctx: *anyopaque, inputs: []const resident.NormInput, limi
         const output = buffer.DeviceBuffer{ .ptr = tensor(values).buffer.ptr + i * 4, .len = 4 };
         try math.launchNorm(&self.ctx, .finish, output, tensor(partial).buffer, count);
         self.stats.launch_other += 2;
-        self.boundary_scope.stats.dispatches +|= 2;
     }
     try math.launchNorm(&self.ctx, .total, tensor(result).buffer, tensor(values).buffer, inputs.len);
     self.stats.launch_other += 1;
-    self.boundary_scope.stats.dispatches +|= 1;
     var scalar: [1]f32 = undefined;
     try glinerBoundaryDownload(ctx, result, &scalar);
     if (control) |c| try c.check();
@@ -855,7 +842,6 @@ pub fn residentTrainingValidate(ctx: *anyopaque, inputs: []const resident.Valida
         const output = buffer.DeviceBuffer{ .ptr = partials.ptr + offset * 4, .len = blocks * 4 };
         try self.kernels.launchTrainingValidation(&self.ctx, output, &batch, end - start, blocks);
         self.stats.launch_other += 1;
-        self.boundary_scope.stats.dispatches +|= 1;
         offset += blocks;
         start = end;
     }
@@ -863,7 +849,6 @@ pub fn residentTrainingValidate(ctx: *anyopaque, inputs: []const resident.Valida
     if (control) |c| try c.check();
     try self.kernels.finishTrainingValidation(&self.ctx, result, partials, chunks);
     self.stats.launch_other += 1;
-    self.boundary_scope.stats.dispatches +|= 1;
     var flags: u32 = 0;
     try api.copyToHostTracked(self, result, std.mem.asBytes(&flags));
     try api.synchronizeAndDrainDeferredDeviceFrees(self);
@@ -956,7 +941,6 @@ pub fn trainingAdamWManyF32(ctx: *anyopaque, inputs: []const ops.TrainingAdamWBa
                 device_buffer.* = t.buffer;
             }
             try math.launchAdamW(&self.ctx, buffers, input.elem_count, input.adam_step, profile.lr, profile.optimizer);
-            self.boundary_scope.stats.dispatches +|= 1;
         }
     } else try api.trainingAdamWManyF32(ctx, inputs, options);
     if (strict) for (inputs) |input| {
