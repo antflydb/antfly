@@ -9966,6 +9966,35 @@ the forward adding about 3.4 GB of unattributed live allocations of
 129 MiB and smaller at the prompt's peak (19.9 to 23.3 GB); which
 temporaries those are was not attributed.
 
+### Memory of the wide appends, 2026-12-28
+
+The ops forward now labels its device allocations by stage
+(`memory_site`: weights, media encoder, prompt prefill, then residual
+mixes, projections, attention, routed experts inside a visit). With the
+ledger (`ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN=1`, Debug CLI, 2048×1536)
+the peak was 23.5 GB eager and 27.2 GB planned, of which 18.6 GB weights.
+Over the weights, eager: routed experts 2.4 GB (sixteen 129 MiB expert
+workspaces live at once), residual mixes 1.2 GB (the controllers' F32
+planes), attention 0.6 GB; planned: residual mixes 3.5–4.1 GB and routed
+experts 2.7–3.8 GB.
+
+Cause (measured by the ledger, mechanism read in code): the three ops with
+large per-call workspaces (`gatedResidual`, the block-scaled
+`moeRoutedExperts`, `pagedRelativeAttention`) took a temporary each call;
+released temporaries past the 1 GiB cache wait for the next
+synchronization, so a 2,060-row append kept one per visit live. A larger
+cache (1–4 GiB) did not help. Fix: one grow-only scratch region per op
+kind (`opScratch`), reused call after call in stream order (temporaries
+still serve calls inside an execution scope or a graph capture).
+
+| 2048×1536, Debug CLI, ledger peak | Before | After |
+| --- | ---: | ---: |
+| eager | 23,548 MiB | 20,824 MiB |
+| planned | 27,222 MiB | 20,749 MiB |
+
+The weights are 18,621 MiB of it; llama.cpp's whole process was 19,486 MiB.
+The released-weight Debug tests pass (4 of 4) with the shared regions.
+
 ### Not done
 
 - **Parity with vLLM.** Below 4096×4096 the ops session is 1.3–1.4× vLLM
