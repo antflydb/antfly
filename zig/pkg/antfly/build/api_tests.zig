@@ -1746,6 +1746,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "time series temporal owner fanout bounds waves",
         "external lake native reader pool amortizes",
         "distributed join retries only rejected admission",
+        "distributed join rejects delivery when the request ends during retained snapshot release",
         "distributed join finalizer refuses to replace",
         "distributed join binding preserves deadline",
         "distributed query reacquires authoritative routing",

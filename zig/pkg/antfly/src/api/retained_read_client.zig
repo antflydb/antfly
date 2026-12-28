@@ -819,7 +819,11 @@ pub const Client = struct {
         }
 
         pub fn combine(alloc: std.mem.Allocator, views: []const reads.RelationalReadView, primary_order: bool) !reads.RelationalReadView {
-            return Set.createWithCleanup(@This(), alloc, views, primary_order);
+            return combineWithBudget(alloc, views, primary_order, .{});
+        }
+
+        pub fn combineWithBudget(alloc: std.mem.Allocator, views: []const reads.RelationalReadView, primary_order: bool, budget: @import("antfly_local_sources").api_routing_budget.RouteBudget) !reads.RelationalReadView {
+            return Set.createWithCleanup(@This(), alloc, views, primary_order, budget);
         }
 
         pub fn releaseViews(views: []const reads.RelationalReadView) void {
@@ -868,7 +872,7 @@ pub const Client = struct {
 
         // Fences can hold back writers. Always attempt to release those, even on
         // cancellation. Only immutable forks may fall back to server-side expiry.
-        fn finishLeases(self: *@This(), deadline_ns: ?u64, cancellation: ?@import("antfly_cancellation").CancellationToken) void {
+        pub fn finishLeases(self: *@This(), deadline_ns: ?u64, cancellation: ?@import("antfly_cancellation").CancellationToken) void {
             var budget = @import("search_cohort.zig").Cleanup{ .remaining = self.count, .deadline_ns = deadline_ns };
             // A fence can stop apply. Give each one a chance before spending
             // any remaining allowance on immutable cursor and snapshot leases.

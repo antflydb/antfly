@@ -19,10 +19,14 @@
 const std = @import("std");
 const View = @import("antfly_local_sources").storage_relational_read_view.View;
 const types = @import("antfly_local_sources").storage_db_types;
+const RouteBudget = @import("antfly_local_sources").api_routing_budget.RouteBudget;
 
 pub const Set = struct {
     alloc: std.mem.Allocator,
     owners: []Owner,
+    // A one-shot join owns the request until all cursors have closed.
+    // Reusable SQL snapshots never retain their opening request.
+    budget: RouteBudget = .{},
     heap: []usize,
     heap_len: usize = 0,
     initialized: bool = false,
@@ -43,13 +47,14 @@ pub const Set = struct {
     /// Ownership of views transfers only on success; the input slice remains
     /// owned by the caller. All allocations use the caller's request budget.
     pub fn create(alloc: std.mem.Allocator, views: []const View, primary_order: bool) !View {
-        return createWithCleanup(LocalCleanup, alloc, views, primary_order);
+        return createWithCleanup(LocalCleanup, alloc, views, primary_order, .{});
     }
 
     // The transport owns cleanup policy. Storage owns the row pages and
     // the child views. Hand them back together even after a partial scan.
     pub const max_owners = 256;
-    pub fn createWithCleanup(comptime Cleanup: type, alloc: std.mem.Allocator, views: []const View, primary_order: bool) !View {
+    pub fn createWithCleanup(comptime Cleanup: type, alloc: std.mem.Allocator, views: []const View, primary_order: bool, budget: RouteBudget) !View {
+        try budget.check();
         if (views.len == 0 or views.len > max_owners) return error.SqlProgramLimitExceeded;
         const required_indexes_digest = views[0].required_indexes_digest;
         for (views) |view| if (!std.meta.eql(required_indexes_digest, view.required_indexes_digest)) return error.UnsupportedSqlExecution;
@@ -62,7 +67,7 @@ pub const Set = struct {
         errdefer alloc.free(owners);
         const heap = try alloc.alloc(usize, views.len);
         for (owners, views) |*owner, view| owner.* = .{ .view = view };
-        self.* = .{ .alloc = alloc, .owners = owners, .heap = heap, .primary_order = primary_order, .fetch_rows = @intCast(@max(1, 256 / views.len)) };
+        self.* = .{ .alloc = alloc, .budget = budget, .owners = owners, .heap = heap, .primary_order = primary_order, .fetch_rows = @intCast(@max(1, 256 / views.len)) };
         return .{ .text_filter_digest = text_digest, .required_indexes_digest = required_indexes_digest, .ptr = self, .vtable = &Disposal(Cleanup).vtable };
     }
 
@@ -95,6 +100,7 @@ pub const Set = struct {
             if (owner.done) return false;
             self.fetched_pages += 1;
             if (self.fetched_pages > 4096) return error.SqlProgramLimitExceeded;
+            try self.budget.check();
             owner.page = try owner.view.next(self.alloc, self.fetch_rows);
             owner.position = 0;
             if (owner.page.?.rows.len > self.fetch_rows) return error.InvalidSqlBackendResponse;
@@ -167,6 +173,7 @@ pub const Set = struct {
     fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !View.Page {
         const self: *Set = @ptrCast(@alignCast(ptr));
         if (self.failed) return error.InvalidSqlCursor;
+        try self.budget.check();
         if (limit == 0 or limit > 4096) return error.InvalidSqlLimit;
         // An error after consumption poisons the cursor; retrying must never
         // silently skip rows whose previous output page was discarded.
@@ -198,6 +205,7 @@ pub const Set = struct {
             try self.advance(index, id);
         }
         const more = (try self.selected()) != null;
+        try self.budget.check();
         self.failed = false;
         return .{ .arena = arena, .rows = rows.items, .retained_pages = retained.items, .after = if (more) rows.items[rows.items.len - 1].id else null };
     }
@@ -213,7 +221,7 @@ pub const Set = struct {
         pub fn collectViews(_: *@This(), views: []const View) void {
             for (views) |view| view.deinit();
         }
-        pub fn finish(_: *@This()) void {}
+        pub fn finishLeases(_: *@This(), _: ?u64, _: ?types.CancellationToken) void {}
     };
 
     fn Disposal(comptime Cleanup: type) type {
@@ -221,9 +229,13 @@ pub const Set = struct {
             const vtable = View.VTable{ .count_rows = countRows, .next = next, .close = close, .normalize = normalize };
 
             fn close(ptr: *anyopaque) void {
+                // Capture controls in the creating runtime before draining frees
+                // the set. The foreign caller needs only the ordinary close ABI.
+                const self: *Set = @ptrCast(@alignCast(ptr));
+                const budget = self.budget;
                 var cleanup = Cleanup{};
                 drain(ptr, &cleanup);
-                cleanup.finish();
+                cleanup.finishLeases(budget.clock.deadline_ns, budget.cancellation);
             }
 
             fn drain(ptr: *anyopaque, cleanup: *Cleanup) void {
@@ -246,6 +258,9 @@ pub const Set = struct {
         const D = Disposal(@TypeOf(cleanup.*));
         const local = View{ .ptr = view.ptr, .vtable = &D.vtable };
         if (view.boundary_dispatch != local.boundary_dispatch or view.vtable != local.vtable) return false;
+        const owned: *Set = @ptrCast(@alignCast(view.ptr));
+        // Never absorb a request-bound set into an unbounded parent cleanup.
+        if (owned.budget.clock.deadline_ns != null or owned.budget.cancellation != null) return false;
         D.drain(view.ptr, cleanup);
         return true;
     }

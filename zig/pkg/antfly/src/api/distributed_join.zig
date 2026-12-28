@@ -1781,7 +1781,7 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
         try unbound_ctx.ensureExecutionDeadline();
-        return executeJoinedAttempt(unbound_ctx, job_store, backing, unbound_source, table_name, body, row_filter_json, join, foreign_sources) catch |err| switch (err) {
+        const response = executeJoinedAttempt(unbound_ctx, job_store, backing, unbound_source, table_name, body, row_filter_json, join, foreign_sources) catch |err| switch (err) {
             error.JoinAdmissionDisplaced => {
                 if (attempt >= 3 or unbound_ctx.routing_session != null or unbound_source.route_fence != null)
                     return error.DistributedQueryUnavailable;
@@ -1789,6 +1789,18 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
             },
             else => |other| return other,
         };
+        // Destroying the binding releases remote snapshots after the last
+        // renewal. Recheck both original scopes after those calls complete.
+        errdefer backing.free(response);
+        if (unbound_source.route_fence) |fence| {
+            const admission = RouteBudget{
+                .clock = .{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io },
+                .cancellation = fence.admission_cancellation,
+            };
+            try admission.check();
+        }
+        try unbound_ctx.ensureExecutionDeadline();
+        return response;
     }
 }
 
@@ -10404,6 +10416,85 @@ test "distributed join retries only rejected admission after releasing the entir
         try std.testing.expectEqual(expected, fixture.calls);
         try std.testing.expectEqual(expected, fixture.acquired);
         try std.testing.expectEqual(expected, fixture.released);
+    }
+}
+
+test "distributed join rejects delivery when the request ends during retained snapshot release" {
+    const End = enum { live, cancel, expire };
+    const Fixture = struct {
+        generation: *table_catalog.RoutingGeneration,
+        session: table_catalog.RoutingSession = undefined,
+        view: table_reads.JoinReadView = undefined,
+        signal: std.atomic.Value(bool) = .init(false),
+        now_ns: u64 = 0,
+        renewals: usize = 0,
+        releases: usize = 0,
+        end: End,
+
+        const deadline = 30 * std.time.ns_per_s;
+        fn now(ptr: *anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.now_ns;
+        }
+        fn source(self: *@This()) table_reads.TableReadSource {
+            return .{ .ptr = self, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .acquire_join_view = acquire } };
+        }
+        fn acquire(ptr: *anyopaque, a: std.mem.Allocator, budget: RouteBudget) !*table_reads.JoinReadView {
+            try budget.check();
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.generation.retain();
+            self.session = self.generation.session(a, undefined, true);
+            self.view = .{ .source = self.source(), .destroy = destroy, .routing_session = @ptrCast(&self.session) };
+            return &self.view;
+        }
+        fn destroy(view: *table_reads.JoinReadView) void {
+            const self: *@This() = @fieldParentPtr("view", view);
+            if (view.joined_snapshot) |snapshot| snapshot.deinit();
+            self.session.deinit();
+        }
+        fn plain(ptr: *anyopaque, a: std.mem.Allocator, _: table_reads.TableReadSource, _: []const u8, _: []const u8, _: ?[]const u8, _: ?u64, _: ?CancellationToken) !query_api.QueryResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.view.joined_snapshot = .{ .ptr = self, .vtable = &.{ .renew = renew, .open = undefined, .close = close } };
+            return .{ .json = try a.dupe(u8, "{\"responses\":[{\"hits\":{\"hits\":[]}}]}") };
+        }
+        fn renew(ptr: *anyopaque, _: ?u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.renewals += 1;
+        }
+        fn close(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.releases += 1;
+            switch (self.end) {
+                .live => {},
+                .cancel => self.signal.store(true, .release),
+                .expire => self.now_ns = deadline,
+            }
+        }
+    };
+    const a = std.testing.allocator;
+    const generation = try table_catalog.RoutingGeneration.create(a, .{ .metadata_group_id = 91, .metadata_incarnation = null, .catalog_revision = 1, .tables = &.{}, .ranges = &.{} }, .{});
+    defer generation.release();
+    const join = SupportedJoinRequest{ .right_table = @constCast("customers"), .left_field = @constCast("id"), .right_field = @constCast("_id"), .join_type = .left };
+    for ([_]End{ .live, .cancel, .expire }) |end| {
+        var fixture = Fixture{ .generation = generation, .end = end };
+        var jobs = JoinJobStore.init(a, .{});
+        defer jobs.deinit();
+        const ctx = JoinContext{ .ptr = &fixture, .execution_deadline_ns = Fixture.deadline, .cancellation = .fromAtomic(&fixture.signal), .vtable = &.{
+            .acquire_planning = undefined,
+            .monotonic_now_ns = Fixture.now,
+            .execute_plain_query = Fixture.plain,
+            .execute_query_dispatch = undefined,
+            .build_owned_search_request = undefined,
+            .ensure_foreign_registry = undefined,
+        } };
+        const result = executeSupportedJoinedPublicTableQueryRequest(ctx, &jobs, a, fixture.source(), "orders", "{}", null, join, .{});
+        switch (end) {
+            .live => a.free(try result),
+            .cancel => try std.testing.expectError(error.Cancelled, result),
+            .expire => try std.testing.expectError(error.Timeout, result),
+        }
+        try std.testing.expectEqual(1, fixture.renewals);
+        try std.testing.expectEqual(1, fixture.releases);
     }
 }
 

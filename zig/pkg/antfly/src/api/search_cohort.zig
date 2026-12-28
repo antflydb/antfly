@@ -1184,7 +1184,9 @@ pub const Cleanup = struct {
     }
 
     fn at(self: *@This(), now: u64) u32 {
-        if (self.deadline_ns == null) self.deadline_ns = now +| limit_ns;
+        // A statement can outlive the cleanup slice. The caller's deadline
+        // shortens the group allowance but can never grant extra time.
+        self.deadline_ns = @min(self.deadline_ns orelse std.math.maxInt(u64), now +| limit_ns);
         const available = (self.deadline_ns.? -| now) / std.time.ns_per_ms;
         const share = available / self.remaining;
         self.remaining -= 1;
@@ -1204,6 +1206,12 @@ test "retained read client search cohort shares cleanup across unreachable owner
     budget = .{ .remaining = 8 };
     try std.testing.expectEqual(64, budget.at(0));
     try std.testing.expectEqual(73, budget.at(std.time.ns_per_ms));
+    try std.testing.expectEqual(1, budget.at(std.time.ns_per_s));
+    budget = .{ .remaining = 8, .deadline_ns = std.time.ns_per_s };
+    try std.testing.expectEqual(64, budget.at(0));
+    try std.testing.expectEqual(Cleanup.limit_ns, budget.deadline_ns.?);
+    budget = .{ .remaining = 8, .deadline_ns = 24 * std.time.ns_per_ms };
+    try std.testing.expectEqual(3, budget.at(0));
     try std.testing.expectEqual(1, budget.at(std.time.ns_per_s));
 }
 
