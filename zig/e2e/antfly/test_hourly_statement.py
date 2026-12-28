@@ -1818,7 +1818,9 @@ def scan_cpu_sample(scan, thread_ns):
     return {k: cpu[k] for k in SCAN_DURATIONS}
 
 
-def slow_operation_summary(stream, *, pair_commit=False, projection_samples=None):
+def slow_operation_summary(
+    stream, *, pair_commit=False, projection_samples=None, execution_observer=None
+):
     # Keep the CPU, wall and wait measurements from the *same* event.
     # Never aggregate across statements to infer critical path attribution.
     worst = {}
@@ -1874,6 +1876,8 @@ def slow_operation_summary(stream, *, pair_commit=False, projection_samples=None
         # can be the worst offender when it waited seconds for dispatch.
         if "wall_ns" not in sample:
             continue
+        if execution_observer is not None and op == "ranked_execution":
+            execution_observer(event)
         if projection_samples is not None and op == "temporal_scan":
             # Count only complete scan events inside the caller's measurement
             # window. These describe logged work, not all server activity.
@@ -2116,26 +2120,51 @@ def observed_fields(fields):
 
 
 def check_execution_clocks(record):
+    """Partition a successful terminal event without adding concurrent workers."""
     stats = record["execution"]
     prep = observed_fields(stats["preparation"])
+    handoff = observed_fields(stats["handoff"])
+    assert {"readers_ns", "release_ns"} <= handoff.keys()
     assert prep.get("identity_ns", 0) <= prep["preflight_ns"]
-    previous = sum(
-        prep.get(k, 0)
+    phases = {
+        k: prep[k]
         for k in (
             "ingress_policy_ns",
             "routing_session_ns",
             "routed_span_ns",
             "preflight_ns",
         )
+        if k in prep
+    }
+    phases["admission_ns"] = stats["admission"]["elapsed_ns"]
+    phases["other_before_ns"] = stats["before_execution_ns"] - sum(phases.values())
+    phases["wave_ns"] = stats["wave_wall_ns"]
+    phases["merge_ns"] = stats["merge_ns"]
+    phases["other_execution_ns"] = (
+        stats["execution_ns"] - stats["merge_ns"] - stats["wave_wall_ns"]
     )
-    assert previous + stats["admission"]["elapsed_ns"] <= stats["before_execution_ns"]
-    assert (
-        record["inclusive_wall_ns"] == record["wall_ns"] + stats["before_execution_ns"]
+    delivery = {
+        "handoff_" + k: handoff[k]
+        for k in ("readers_ns", "authority_ns", "policy_ns", "release_ns")
+        if k in handoff
+    }
+    phases.update(delivery)
+    phases["other_delivery_ns"] = (
+        record["wall_ns"] - stats["execution_ns"] - sum(delivery.values())
     )
-    assert stats["merge_ns"] + stats["wave_wall_ns"] <= stats["execution_ns"]
-    handoff = observed_fields(stats["handoff"])
-    assert {"readers_ns", "release_ns"} <= handoff.keys()
-    assert stats["execution_ns"] + sum(handoff.values()) <= record["wall_ns"]
+    assert all(
+        type(n) is int and 0 <= n < 2**64
+        for n in (
+            *phases.values(),
+            prep.get("identity_ns", 0),
+            stats["execution_ns"],
+            stats["before_execution_ns"],
+            record["wall_ns"],
+            record["inclusive_wall_ns"],
+        )
+    )
+    assert sum(phases.values()) == record["inclusive_wall_ns"]
+    return phases
 
 
 def test_coordinator_stage_clocks_are_disjoint_in_compact_and_explicit_logs():

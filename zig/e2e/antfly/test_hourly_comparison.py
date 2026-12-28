@@ -45,6 +45,7 @@ from test_hourly_statement import (
     confirm_batch,
     enroll_local_owner,
     execution_timings,
+    check_execution_clocks,
     temporal_coverage,
     measured_log_lines,
     measured_log_records,
@@ -343,8 +344,62 @@ def retirement_observations(*groups):
     return rows
 
 
+class LoggedExecution:
+    """Post-run attribution of logged requests only. Never a client percentile."""
+
+    def __init__(self):
+        self.counts = Counter()
+        self.bins = defaultdict(lambda: defaultdict(Counter))
+
+    def observe(self, event):
+        self.counts["observed"] += 1
+        if event.get("detail_truncated"):
+            self.counts["truncated"] += 1
+            return
+        if event.get("cause") is not None:
+            self.counts["failed"] += 1
+            return
+        try:
+            phases = check_execution_clocks(event)
+        except (AssertionError, KeyError, TypeError, AttributeError):
+            # Older controls do not expose the preflight and delivery clocks.
+            self.counts["unattributed"] += 1
+            return
+        self.counts["complete"] += 1
+        route = event["execution"].get("aggregation_route")
+        if route not in ("materialized_temporal", "scan"):
+            route = "other"
+        for key, ns in phases.items():
+            self.bins[route][key][duration_bin_us(ns)] += 1
+
+    def report(self):
+        return dict(
+            counts=dict(self.counts),
+            milliseconds={
+                route: phase_quantiles(parts) for route, parts in self.bins.items()
+            },
+        )
+
+
+def phase_quantiles(bins_by_phase):
+    return {
+        key.removesuffix("_ns"): {
+            "samples": bins.total(),
+            **latency_quantiles(bins),
+        }
+        for key, bins in bins_by_phase.items()
+    }
+
+
 def workload_slow_operations(
-    path, start, end, *, pair_commit=False, worker_io=None, projection_samples=None
+    path,
+    start,
+    end,
+    *,
+    pair_commit=False,
+    worker_io=None,
+    projection_samples=None,
+    execution_observer=None,
 ):
     def records():
         for line in measured_log_records(path, start, end):
@@ -354,7 +409,67 @@ def workload_slow_operations(
 
     if pair_commit:
         return paired_write_summary(records())
-    return slow_operation_summary(records(), projection_samples=projection_samples)
+    return slow_operation_summary(
+        records(),
+        projection_samples=projection_samples,
+        execution_observer=execution_observer,
+    )
+
+
+def test_logged_execution_separates_delivery_and_reports_missing_clocks(tmp_path):
+    ms = 1_000_000
+    stats = dict(
+        preparation=dict(preflight_ns=4 * ms, identity_ns=2 * ms, ingress_policy_ns=0),
+        admission=dict(elapsed_ns=8 * ms),
+        before_execution_ns=13 * ms,
+        execution_ns=7 * ms,
+        merge_ns=ms,
+        wave_wall_ns=4 * ms,
+        handoff=dict(readers_ns=ms, policy_ns=5 * ms, release_ns=ms),
+        aggregation_route="materialized_temporal",
+    )
+    event = dict(
+        event="slow_operation",
+        operation="ranked_execution",
+        wall_ns=18 * ms,
+        inclusive_wall_ns=31 * ms,
+        execution=stats,
+    )
+    path = tmp_path / "trace"
+    rows = [
+        event,
+        dict(event, execution=dict(stats, aggregation_route="scan")),
+        dict(event, execution=dict(stats, handoff=None)),
+        dict(event, cause="Timeout"),
+        dict(event, execution=None, detail_truncated=True),
+        dict(event, execution=dict(stats, merge_ns=4 * ms)),
+        dict(
+            event,
+            execution=dict(
+                stats,
+                aggregation_route="private",
+                handoff=dict(readers_ns=0, release_ns=ms),
+            ),
+        ),
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    logged = LoggedExecution()
+    workload_slow_operations(
+        path, 0, path.stat().st_size, execution_observer=logged.observe
+    )
+    result = logged.report()
+    assert result["counts"] == dict(
+        observed=7, complete=3, failed=1, truncated=1, unattributed=2
+    )
+    assert "private" not in json.dumps(result)
+    times = result["milliseconds"]
+    for key in ("materialized_temporal", "scan"):
+        assert times[key]["other_execution"]["p99_ms"] == 2
+        assert times[key]["other_delivery"]["p99_ms"] == 4
+        assert times[key]["other_before"]["p99_ms"] == 1
+        assert times[key]["handoff_policy"]["p99_ms"] == 5
+        assert times[key]["ingress_policy"]["samples"] == 1
+    assert "handoff_policy" not in times["other"]
 
 
 def test_scan_projection_counts_cover_logged_interval_not_just_slowest(tmp_path):
@@ -3098,13 +3213,7 @@ class NativePhases:
             "client_misses": {k: dict(v) for k, v in self.client_misses.items()},
             "admission_paths": paths(self.admission_paths),
             "admission_miss_paths": paths(self.admission_miss_paths),
-            "milliseconds": {
-                key.removesuffix("_ns"): {
-                    "samples": bins.total(),
-                    **latency_quantiles(bins),
-                }
-                for key, bins in self.bins.items()
-            },
+            "milliseconds": phase_quantiles(self.bins),
         }
 
 
@@ -5308,6 +5417,7 @@ def test_hourly_comparison(stateful_api):
     pause_ns = sum(item["elapsed_ns"] for item in pauses)
     worker_io = Counter()
     projection_samples = Counter()
+    logged_execution = LoggedExecution()
     report = dict(
         active_batches_s=batches.total()
         * 1e9
@@ -5424,7 +5534,9 @@ def test_hourly_comparison(stateful_api):
             read_end,
             worker_io=worker_io,
             projection_samples=projection_samples,
+            execution_observer=logged_execution.observe,
         ),
+        logged_execution=logged_execution.report(),
         logged_worker_io=worker_io,
         logged_scan_projections=projection_samples,
         outcomes=outcomes,
