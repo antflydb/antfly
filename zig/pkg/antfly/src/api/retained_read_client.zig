@@ -192,6 +192,19 @@ pub const Client = struct {
             self.* = undefined;
         }
 
+        /// The coordinator has allotted one slice of its cleanup budget
+        /// to this owner. Both immutable leases must share that deadline,
+        /// even when the graph transport is unresponsive.
+        pub fn deinitWithGraph(self: *@This(), graph: ?RetainedSnapshot) void {
+            const child = graph orelse return self.deinit();
+            const end = time.monotonicNs() +| @as(u64, self.client.cleanup_timeout_ms) * std.time.ns_per_ms;
+            var cleanup = SnapshotCleanup{};
+            cleanup.enqueue(self.client);
+            cleanup.collect(&.{child});
+            self.* = undefined;
+            cleanup.finishUntil(end);
+        }
+
         fn invoke(self: *@This(), a: std.mem.Allocator, request: rpc.Request) !http.HttpResponse {
             if (self.cancelled) |token| try token.check();
             var response = try self.client.callAllocWithCancellation(a, request, self.cancelled);
@@ -1150,6 +1163,67 @@ fn consumerTests() type {
                 }
                 for ([_][]const u8{ "RetainedReadExpired", "ReadUnavailable\n", "Backpressured\n" }) |reason| {
                     try std.testing.expect(unpublishedAdmissionError(operation, 503, true, reason) == null);
+                }
+            }
+        }
+
+        test "retained read client search cohort bounds graph and ranked cleanup to one owner allowance" {
+            const Fixture = struct {
+                local: usize = 0,
+                graph: usize = 0,
+                ranked: usize = 0,
+                graph_ms: ?u32 = null,
+                ranked_ms: ?u32 = null,
+                unexpected: bool = false,
+
+                fn release(raw: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (self.ranked != 0) self.unexpected = true;
+                    self.local += 1;
+                }
+
+                fn execute(raw: *anyopaque, _: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (request.cancellation != null) self.unexpected = true;
+                    if (std.mem.startsWith(u8, request.uri, "http://graph/")) {
+                        if (self.ranked != 0) self.unexpected = true;
+                        self.graph += 1;
+                        self.graph_ms = request.timeout_ms;
+                    } else {
+                        self.ranked += 1;
+                        self.ranked_ms = request.timeout_ms;
+                    }
+                    return error.ConnectionResetByPeer;
+                }
+            };
+            const a = std.testing.allocator;
+            var fixture = Fixture{};
+            const executor = http.RequestExecutor{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } };
+            const route = metadata.CatalogRouteFence{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } } };
+            // A rejected owner and a completed query use the same path.
+            // Expired immutable leases must still release all local memory.
+            for ([_]bool{ false, true }) |expired| {
+                for ([_]bool{ false, true }) |local| {
+                    fixture = .{};
+                    const rank = try Client.create(a, executor, "http://ranked", "rows", route, 5, 0);
+                    rank.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
+                    rank.cleanup_timeout_ms = if (expired) 0 else 80;
+                    var ranked = Client.Ranked{ .client = rank, .proof = undefined };
+                    const graph: Client.RetainedSnapshot = if (local)
+                        .{ .ptr = &fixture, .vtable = &.{ .open = undefined, .release = Fixture.release } }
+                    else child: {
+                        const client = try Client.create(a, executor, "http://graph", "rows", route, 5, 0);
+                        client.token = .{ .incarnation = 1, .sequence = 2, .slot = 1 };
+                        break :child Client.localSnapshot(client);
+                    };
+                    ranked.deinitWithGraph(graph);
+                    try std.testing.expect(!fixture.unexpected);
+                    try std.testing.expectEqual(@as(usize, @intFromBool(local)), fixture.local);
+                    try std.testing.expectEqual(@as(usize, @intFromBool(!expired and !local)), fixture.graph);
+                    try std.testing.expectEqual(@as(usize, @intFromBool(!expired)), fixture.ranked);
+                    if (expired) continue;
+                    if (!local) try std.testing.expect(fixture.graph_ms.? > 0 and fixture.graph_ms.? <= 40);
+                    try std.testing.expect(fixture.ranked_ms.? > 0 and fixture.ranked_ms.? <= 80);
                 }
             }
         }

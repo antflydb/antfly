@@ -3685,6 +3685,7 @@ pub const ProvisionedTableReadSource = struct {
         admission_deadline_ns: ?u64,
         descriptors: ?table_read_source.StatementDescriptors = null,
         prepared_remote: ?Client.Ranked = null,
+        failed_graph: ?@import("antfly_local_sources").storage_statement_read_fence.Snapshot = null,
         held: ?@import("antfly_local_sources").api_table_read_source.StatementReadFence = null,
 
         fn get(raw: *anyopaque) *@This() {
@@ -3735,9 +3736,15 @@ pub const ProvisionedTableReadSource = struct {
             return .{ .ctx = self, .group_id = self.catalog_fence.route.group_id, .admit = admit, .capture = capture, .pin = pin, .recapturable = recapturable, .position_hint = if (self.publishedLocal()) &self.position_hint else null, .wait_position = if (self.publishedLocal() and self.source.read_safety_barrier.vtable.wait_published_progress != null) waitPosition else null, .pin_published = pinPublished, .validate_interval = if (can_certify) RoutedRankedPin.validateInterval else null };
         }
 
-        fn deinit(self: *@This()) void {
+        fn releasePreparation(self: *@This()) void {
             std.debug.assert(self.held == null);
-            if (self.prepared_remote) |*remote| remote.deinit();
+            if (self.prepared_remote) |*remote| remote.deinitWithGraph(self.failed_graph);
+            self.prepared_remote = null;
+            self.failed_graph = null;
+        }
+
+        fn deinit(self: *@This()) void {
+            self.releasePreparation();
             self.route.deinit(self.alloc);
         }
 
@@ -3755,10 +3762,7 @@ pub const ProvisionedTableReadSource = struct {
                     const executor = self.source.distributedInternalExecutor();
                     // A failed capture can leave an unconsumed remote
                     // preparation. A successful pin transferred ownership.
-                    if (self.prepared_remote) |*prior| {
-                        prior.deinit();
-                        self.prepared_remote = null;
-                    }
+                    self.releasePreparation();
                     self.prepared_remote = try Client.Ranked.prepareTraced(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation, self.graph_indexes.len != 0, self.telemetry_statement_id);
                     // Preparation negotiates capabilities and holds no reader.
                     // Older owners still need quorum admission before capture.
@@ -3808,13 +3812,18 @@ pub const ProvisionedTableReadSource = struct {
             // Both readers belong to this single owner fence. Traversal
             // starts only after the cohort releases every acquisition fence.
             const graph = if (self.graph_indexes.len == 0) null else try self.held.?.captureSnapshotWithGraphs(a, self.graph_indexes);
-            errdefer if (graph) |read| read.deinit();
             if (self.prepared_remote) |*remote| {
-                try remote.pin(self.held.?);
+                remote.pin(self.held.?) catch |err| {
+                    // Release the apply fence before either cleanup RPC.
+                    // Retry and final unwind both retire this preparation.
+                    self.failed_graph = graph;
+                    return err;
+                };
                 const reader = sc.Reader(RoutedRankedPin){ .proof = remote.proof, .value = .{ .request = req, .graph = graph, .owner = .{ .remote = remote.* } } };
                 self.prepared_remote = null;
                 return reader;
             }
+            errdefer if (graph) |read| read.deinit();
             const f = self.catalog_fence;
             const native = try self.held.?.captureRanked(a, .{ .table = self.table, .table_id = f.table_id, .schema_version = null, .request = req });
             return .{ .value = .{ .request = req, .graph = graph, .owner = .{ .local = native } }, .proof = .{
@@ -12543,10 +12552,12 @@ const RoutedRankedPin = struct {
     }
 
     pub fn deinit(self: *@This()) void {
-        if (self.graph) |read| read.deinit();
         switch (self.owner) {
-            .local => |read| read.deinit(),
-            .remote => |*read| read.deinit(),
+            .local => |read| {
+                if (self.graph) |graph| graph.deinit();
+                read.deinit();
+            },
+            .remote => |*read| read.deinitWithGraph(self.graph),
         }
         self.* = undefined;
     }
@@ -24920,6 +24931,76 @@ fn consumerTests() type {
             var pruner_req = dense_only;
             pruner_req.pruner = .{ .min_score_ratio = 0.5 };
             try std.testing.expect(profiledDenseQuery(pruner_req) == null);
+        }
+
+        test "retained read client search cohort releases a failed graph pin after its fence and before readmission" {
+            const Group = ProvisionedTableReadSource.RankedGroup;
+            const Snapshot = @import("antfly_local_sources").storage_statement_read_fence.Snapshot;
+            const Fixture = struct {
+                step: u8 = 0,
+                bad_order: bool = false,
+
+                fn graph(raw: *anyopaque, _: std.mem.Allocator, _: []const []const u8) !Snapshot {
+                    return .{ .ptr = raw, .vtable = &.{ .open = undefined, .release = releaseGraph } };
+                }
+
+                fn releaseFence(raw: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (self.step != 0) self.bad_order = true;
+                    self.step += 1;
+                }
+
+                fn releaseGraph(raw: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (self.step != 1) self.bad_order = true;
+                    self.step += 1;
+                }
+
+                fn execute(raw: *anyopaque, _: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (self.step != 2) self.bad_order = true;
+                    self.step += 1;
+                    return error.ConnectionResetByPeer;
+                }
+            };
+            const a = std.testing.allocator;
+            for ([_]bool{ false, true }) |readmit| {
+                var fixture = Fixture{};
+                const client = try a.create(Group.Client);
+                client.* = .{
+                    .alloc = a,
+                    .executor = .{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } },
+                    .uri = try a.dupe(u8, "http://ranked/"),
+                    .route = try a.dupe(u8, "{}"),
+                    .schema_version = 1,
+                    .deadline_ns = 0,
+                    .token = .{ .incarnation = 1, .sequence = 1, .slot = 0 },
+                    .connection = 2,
+                };
+                // An already consumed preparation rejects the new pin
+                // deterministically after the child has been acquired.
+                var group = Group{
+                    .alloc = a,
+                    .source = undefined,
+                    .table = "docs",
+                    .route = .{ .remote = .{ .node_id = 2, .base_uri = try a.dupe(u8, "http://ranked") } },
+                    .catalog_fence = undefined,
+                    .consistency = .read_index,
+                    .request = &.{},
+                    .encoded = "",
+                    .graph_indexes = &.{"links"},
+                    .admission_deadline_ns = null,
+                    .prepared_remote = .{ .client = client, .proof = undefined, .pinned = true },
+                    .held = .{ .ptr = &fixture, .vtable = &.{ .validate = undefined, .open = undefined, .capture_snapshot_with_graphs = Fixture.graph, .release = Fixture.releaseFence } },
+                };
+                const attempt = Group.pin(&group, a, .{ .ptr = &group, .validate_fn = undefined, .release_fn = Group.release });
+                Group.release(&group);
+                if (readmit) group.releasePreparation();
+                group.deinit();
+                try std.testing.expectError(error.RetainedReadSequenceMismatch, attempt);
+                try std.testing.expect(!fixture.bad_order);
+                try std.testing.expectEqual(3, fixture.step);
+            }
         }
 
         test "distributed query rejects a stale physical range before evaluating any hits" {

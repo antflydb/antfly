@@ -340,6 +340,8 @@ for required in \
     "aligns sparse logical windows in bounded waves" \
     "retained read client search cohort counts work against retry cadence" \
     "retained read client search cohort isolates installing bounds and rediscovers displaced owners" \
+    "retained read client search cohort bounds graph and ranked cleanup to one owner allowance" \
+    "retained read client search cohort releases a failed graph pin after its fence and before readmission" \
     "retained read client search cohort keeps one pin when its completed prefix advances" \
     "retained read client search cohort bounds completed prefix refresh to one Raft mount" \
     "worker IO counters measure span deltas across wrap" \
