@@ -12895,20 +12895,24 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
         .body = input,
         .trace_id = if (statement_id.stats) |stats| stats.statement_id else null,
     };
-    // Reserve one reader per lane before submission since async may execute
-    // inline. Keep dispatch work-conserving across sparse and skewed ranges.
-    // Output stays in keyspace order for overlap checks and deterministic folds.
+    // The same admission and reduction dispatch policy preserves reserved
+    // first tasks, including failures on siblings of a rejected transfer.
     var group: std.Io.Group = .init;
+    var wave = @import("search_cohort.zig").WaveSubmission.begin();
     const dispatch = if (timed) platform_time.monotonicNs() else 0;
     for (lanes, 0..) |*lane, i| {
         if (timed) {
             lane.submitter = std.Thread.getCurrentId();
             lane.submitted = platform_time.monotonicNs();
         }
-        if (plan.parallel) group.async(io_impl.?.io(), Lane.run, .{ lane, &work, i }) else lane.run(&work, i);
+        if (plan.parallel) wave.offer(&group, io_impl.?.io(), i, Lane.run, .{ lane, &work, i });
         if (timed) max_submit = @max(max_submit, platform_time.monotonicNs() -| lane.submitted);
     }
-    if (plan.parallel) try group.await(io_impl.?.io());
+    if (plan.parallel) {
+        var eager = wave.finish();
+        while (eager.toggleFirstSet()) |i| lanes[i].run(&work, i);
+        try group.await(io_impl.?.io());
+    } else lanes[0].run(&work, 0);
     if (timed) {
         if (statement_id.stats) |stats| {
             var tail = &lanes[0];
@@ -13234,7 +13238,8 @@ fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
             },
             else => return err,
         };
-        statementPhase(platform_time, start, "pushed", planFanout(.query, io_impl, readers.len).width);
+        const scans = if (mixed) |fold| readers.len - fold.coverage.materialized_shards else readers.len;
+        statementPhase(platform_time, start, "pushed", planFanout(.query, io_impl, scans).width);
         const labels = try alloc.alloc(aggregation_contract.SearchAggregationResult, requests.len);
         @memset(labels, .{ .name = "", .type = "", .field = "" });
         meta.aggregation_results = labels;
@@ -37508,6 +37513,7 @@ fn implementationTests() type {
             const Worker = struct {
                 const State = struct {
                     io: std.Io,
+                    traced: bool = true,
                     reached: std.atomic.Value(bool) = .init(false),
                     running: std.atomic.Value(usize) = .init(0),
                     peak: std.atomic.Value(usize) = .init(0),
@@ -37523,7 +37529,7 @@ fn implementationTests() type {
                     defer _ = self.state.running.fetchSub(1, .release);
                     _ = self.state.peak.fetchMax(n, .monotonic);
                     self.calls += 1;
-                    try std.testing.expectEqual(self.index + 1, trace.shard);
+                    try std.testing.expectEqual(if (self.state.traced) self.index + 1 else 0, trace.shard);
                     if (self.index == 0) {
                         const until = platform_time.monotonicNs() + 2 * std.time.ns_per_s;
                         while (!self.state.reached.load(.acquire)) {
@@ -37559,6 +37565,45 @@ fn implementationTests() type {
             for (payloads, list, 0..) |bytes, entry, i| {
                 try std.testing.expectEqual(1, entry.value.calls);
                 try std.testing.expectEqualSlices(u8, &.{@as(u8, 'a') + @as(u8, @intCast(i))}, bytes);
+            }
+            // Simulate saturation on the first submission only. That owner
+            // waits for the fifth range. The other lanes must be submitted
+            // before the caller starts work even without profiling enabled.
+            const FirstEager = struct {
+                inner: std.Io,
+                offers: usize = 0,
+
+                fn submit(raw: ?*anyopaque, group: *std.Io.Group, bytes: []const u8, alignment: std.mem.Alignment, start: *const fn (*const anyopaque) void) void {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    self.offers += 1;
+                    if (self.offers == 1) return start(bytes.ptr);
+                    self.inner.vtable.groupAsync(self.inner.userdata, group, bytes, alignment, start);
+                }
+
+                fn join(raw: ?*anyopaque, group: *std.Io.Group, token: *anyopaque) std.Io.Cancelable!void {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    try self.inner.vtable.groupAwait(self.inner.userdata, group, token);
+                }
+            };
+            var backend = FirstEager{ .inner = io.io() };
+            var vtable = backend.inner.vtable.*;
+            vtable.groupAsync = FirstEager.submit;
+            vtable.groupAwait = FirstEager.join;
+            const eager_io = FanoutIo{ .backend = .{ .userdata = &backend, .vtable = &vtable }, .async_limit = .limited(4) };
+            shared.traced = false;
+            shared.reached.store(false, .release);
+            transfer.remaining_bytes = list.len;
+            const repeated = try pinnedTemporalPayloads(.{}, alloc, .{}, list[0..], .{}, &transfer, null, eager_io);
+            defer {
+                for (repeated) |bytes| alloc.free(bytes);
+                alloc.free(repeated);
+            }
+            shared.traced = true;
+            try std.testing.expectEqual(4, backend.offers);
+            try std.testing.expectEqual(0, shared.running.load(.acquire));
+            for (repeated, payloads, list) |actual, expected, entry| {
+                try std.testing.expectEqualSlices(u8, expected, actual);
+                try std.testing.expectEqual(2, entry.value.calls);
             }
             // A transfer denial drains all submitted lanes and reclaims
             // outputs already copied from their scratch arenas.

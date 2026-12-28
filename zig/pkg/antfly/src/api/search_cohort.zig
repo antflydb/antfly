@@ -513,6 +513,40 @@ const CaptureCost = struct {
     }
 };
 
+/// Group.async may run a callback synchronously when the executor is
+/// saturated. An inline worker must not drain the queue or wait on an
+/// owner while its siblings haven't even been submitted. Reserve the
+/// same first task per lane, then run eager returns on the caller before
+/// joining. Never exceed the existing width or bypass the async limit.
+pub const WaveSubmission = struct {
+    const Mask = std.bit_set.Integer(8);
+    const issued: u8 = 1 << 7;
+
+    caller: std.Thread.Id,
+    pending: std.atomic.Value(u8) = .init(0),
+
+    pub fn begin() WaveSubmission {
+        return .{ .caller = std.Thread.getCurrentId() };
+    }
+
+    pub fn offer(self: *WaveSubmission, group: *std.Io.Group, io: std.Io, index: usize, comptime run: anytype, args: std.meta.ArgsTuple(@TypeOf(run))) void {
+        const Task = struct {
+            fn start(wave: *WaveSubmission, bit: u8, payload: @TypeOf(args)) void {
+                // An executor can also resume work on this thread later.
+                // Exactly one of the callback and the caller owns that task.
+                if (std.Thread.getCurrentId() == wave.caller and wave.pending.fetchOr(bit, .monotonic) & issued == 0) return;
+                @call(.auto, run, payload);
+            }
+        };
+        std.debug.assert(index < 7);
+        group.async(io, Task.start, .{ self, @as(u8, 1) << @intCast(index), args });
+    }
+
+    pub fn finish(self: *WaveSubmission) Mask {
+        return .{ .mask = self.pending.fetchOr(issued, .monotonic) };
+    }
+};
+
 const CaptureSet = union(enum) {
     // Build a compact prefix for the caller's partial-acquisition unwind.
     open: *usize,
@@ -564,17 +598,18 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
     };
     const Lane = struct {
         turn: CaptureQueue.Turn = .{},
+        submitted: ?u64 = null,
         failure: ?anyerror = null,
         failed_index: usize = 0,
         finished: u64 = 0,
         longest: CaptureCost = .{},
         longest_group: u64 = 0,
 
-        fn run(lane: *@This(), work: *Work, first: usize, config: Options, a: std.mem.Allocator, submitted: ?u64) void {
+        fn run(lane: *@This(), work: *Work, first: usize, config: Options, a: std.mem.Allocator) void {
             var local = config;
             local.capture_turn = &lane.turn;
             var index = first;
-            var queued = submitted;
+            var queued = lane.submitted;
             var head: ?usize = null;
             var tail: ?usize = null;
             var draining = false;
@@ -667,10 +702,13 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
     var work = Work{ .parts = participants, .destinations = readers, .selected = selection, .tasks = tasks, .next = .init(width) };
     var lanes: [4]Lane = @splat(.{});
     var group: std.Io.Group = .init;
+    var wave = WaveSubmission.begin();
     for (lanes[0..width], 0..) |*lane, i| {
-        const submitted = if (profile) time.monotonicNs() else null;
-        group.async(pool.io, Lane.run, .{ lane, &work, i, opts, a, submitted });
+        lane.submitted = if (profile) time.monotonicNs() else null;
+        wave.offer(&group, pool.io, i, Lane.run, .{ lane, &work, i, opts, a });
     }
+    var eager = wave.finish();
+    while (eager.toggleFirstSet()) |i| lanes[i].run(&work, i, opts, a);
     var failure: ?anyerror = null;
     group.await(pool.io) catch |err| {
         failure = err;
