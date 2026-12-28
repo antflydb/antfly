@@ -13157,7 +13157,7 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
     const selected_count = selection.count(readers.len);
     const verbose = trace_statement_phases and std.c.getenv("ANTFLY_STATEMENT_PHASES") != null;
     const timed = verbose or statement_id.stats != null;
-    const started = if (timed) platform_time.monotonicNs() else 0;
+    const started = if (verbose) platform_time.monotonicNs() else 0;
     var worker_cpu: u64 = 0;
     var measured: usize = 0;
     var max_dispatch: u64 = 0;
@@ -13210,7 +13210,7 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
             lane.submitted = platform_time.monotonicNs();
         }
         if (plan.parallel) wave.offer(&group, io_impl.?.io(), i, Lane.run, .{ lane, &work, i });
-        if (timed) max_submit = @max(max_submit, platform_time.monotonicNs() -| lane.submitted);
+        if (verbose) max_submit = @max(max_submit, platform_time.monotonicNs() -| lane.submitted);
     }
     if (plan.parallel) {
         var eager = wave.finish();
@@ -13232,6 +13232,7 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
                 query_contract.operation_trace.worker(stats.statement_id, entry.proof.group_id, slot.trace.start, slot.trace.start -| slot.trace.submitted, slot.trace.elapsed, slot.trace.cpu, slot.failure != null);
                 stats.observe(entry.proof.group_id, slot.trace.start -| slot.trace.submitted, slot.trace.elapsed, slot.trace.cpu, slot.trace.same_thread, slot.trace.backend_ns);
             }
+            if (!verbose) continue;
             if (slot.failure == null) finished += 1;
             max_dispatch = @max(max_dispatch, slot.trace.start -| dispatch);
             max_worker = @max(max_worker, slot.trace.elapsed);
