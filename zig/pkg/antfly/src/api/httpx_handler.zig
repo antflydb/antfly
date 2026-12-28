@@ -9963,6 +9963,7 @@ pub const AntflyApiHandler = struct {
             body_data,
             ctx.header("idempotency-key"),
             authenticated_identity,
+            operationContext(ctx, authenticated_identity),
         );
         return respondOwnedContextualResponse(ctx, &resp, self.api_server.alloc);
     }
@@ -14413,6 +14414,7 @@ pub const AntflyApiHandler = struct {
             parsed.value,
             ctx.header("idempotency-key"),
             authenticated_identity,
+            operationContext(ctx, authenticated_identity),
         );
         return respondOwnedContextualResponse(ctx, &resp, self.api_server.alloc);
     }

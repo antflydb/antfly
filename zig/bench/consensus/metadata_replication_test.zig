@@ -3992,7 +3992,7 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     const RestoreJobs = antfly.metadata.quepaxa_restore_jobs.Store(Catalog);
     const guard = RestoreJobs.executionGuard(&first);
     try std.testing.expect(guard.is_current(guard.ptr, initial.generation));
-    try std.testing.expectEqualDeep(initial, try guard.capture.?(guard.ptr, initial.generation));
+    try std.testing.expectEqualDeep(initial, try guard.capture.?(guard.ptr, initial.generation, .{}));
     const first_jobs = RestoreJobs.persistence(&first);
     const second_jobs = RestoreJobs.persistence(&second);
     const key = "\x00\x00__api_restore_jobs__:000000000000002a";
@@ -4079,8 +4079,8 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     try std.testing.expectError(error.NotLeader, first.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = initial }));
     try std.testing.expectEqualDeep(handback_cut, try first.readCut());
     try std.testing.expect(!guard.is_current(guard.ptr, initial.generation));
-    try std.testing.expectError(error.NotLeader, guard.capture.?(guard.ptr, initial.generation));
-    try std.testing.expectEqualDeep(handback, try guard.capture.?(guard.ptr, handback.generation));
+    try std.testing.expectError(error.NotLeader, guard.capture.?(guard.ptr, initial.generation, .{}));
+    try std.testing.expectEqualDeep(handback, try guard.capture.?(guard.ptr, handback.generation, .{}));
     try std.testing.expectEqual(initial.node, handback.node);
     try std.testing.expect(initial.generation < successor.generation and successor.generation < handback.generation);
     try std.testing.expectError(error.CatalogOwnerChanged, first.claimWork(0));

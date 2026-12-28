@@ -2487,6 +2487,17 @@ pub fn runCatalogRequest(comptime T: type, group: anytype, request: operation.Re
     return AdapterFor(@TypeOf(group.*)).runRequest(T, group, request, call, args);
 }
 
+/// Only the ownership read crosses this deadline. Repair of a missing read
+/// slot can interrupt a session, restore or catalog worker before submission.
+/// Preserve the proposal path's separate proof of any subsequent submission.
+pub fn readWorkOwner(group: anytype, request: operation.RequestContext) !WorkToken {
+    const Group = @TypeOf(group.*);
+    const owner = runCatalogRequest(WorkToken, group, request, Group.acquireWork, .{group}) catch |err|
+        return readAvailabilityError(err);
+    try request.ensureActive();
+    return owner;
+}
+
 pub fn captureAdminSnapshot(group: anytype, request: operation.RequestContext, cut: *?Catalog.ReadCut) !api.AdminSnapshot {
     return AdapterFor(@TypeOf(group.*)).adminSnapshotAtCut(group, request, cut);
 }

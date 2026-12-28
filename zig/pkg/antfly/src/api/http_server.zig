@@ -4213,13 +4213,32 @@ pub const ApiHttpServer = struct {
         return @import("sql/session/data_locks.zig").authorize(self, input.alloc, input.context, input.group, input.table, input.command);
     }
 
+    /// SQL connections stay on their issuer across a metadata handoff. Only
+    /// operations that need the local restore queue acquire its assignment.
+    /// The store checks this exact token again under its admission lock.
+    pub fn restoreAdmissionControl(self: *ApiHttpServer, context: api_operation.RequestContext) !restore_jobs.Control {
+        try context.ensureActive();
+        var control = restore_jobs.Control.fromRequest(context);
+        if (self.restore_job_store.replicated == null) return control;
+        try self.ensureRestoreActive(null);
+        const guard = self.cfg.restore_execution_guard orelse return control;
+        const generation = self.restore_leadership_term.load(.acquire);
+        const owner = (try guard.acquireControlled(generation, context)) orelse return control;
+        if (owner.generation != generation or generation == 0) return error.NotLeader;
+        if (context.restore_work) |expected| if (!std.meta.eql(expected, owner)) return error.NotLeader;
+        if (context.metadata_work) |expected| if (!std.meta.eql(expected, owner)) return error.NotLeader;
+        control.owner = owner;
+        return control;
+    }
+
     pub fn executeQueryPopulationJob(self: *ApiHttpServer, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("../metadata/query_population_job.zig").Request) ![]u8 {
         if (!context.setting_admin) return error.Forbidden;
         try context.ensureActive();
         try request.validate(a);
         if (self.restore_job_store.replicated == null) return error.AsyncRestoreUnavailable;
-        try self.ensureRestoreActive(null);
-        return @import("catalog_population.zig").execute(self, a, context, request);
+        var owned = context;
+        owned.restore_work = (try self.restoreAdmissionControl(context)).owner;
+        return @import("catalog_population.zig").execute(self, a, owned, request);
     }
 
     pub fn attachRestoreJobRuntimeStore(self: *ApiHttpServer, store: *backend_erased.Store) !void {
@@ -22100,6 +22119,7 @@ pub const ApiHttpServer = struct {
         try ensureTableOperationActive(context);
         if (policies.column_transforms.len != 0 and !std.mem.eql(u8, policies.expression_schema, before.schema_json)) return error.SchemaVersionChanged;
         if (self.cfg.auth_enabled and identity == null) return contextualJsonErrorResponse(self.alloc, 403, "schema rewrite requires table administrator authorization");
+        const control = try self.restoreAdmissionControl(context);
         var snapshot = (try self.source.adminSnapshot()) orelse return contextualRetryableJsonErrorResponse(self.alloc, 503, "schema rewrite metadata is unavailable");
         defer self.source.freeAdminSnapshot(&snapshot);
         try context.checkMetadataIncarnation(snapshot.status.metadata_incarnation);
@@ -22146,7 +22166,7 @@ pub const ApiHttpServer = struct {
         std.crypto.hash.Blake3.hash(encoded_request, &digest, .{});
         const backup_id = try alloc.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
         var start: restore_jobs.StartRequest = .{ .scope = .cluster, .source_kind = .schema_rewrite, .expected_incarnation = context.expectedMetadataIncarnation(), .routine_actor = if (try @import("sql/triggers/restore.zig").needsActorForTables(alloc, cohort)) try @import("sql/triggers/restore.zig").actorForAdmission(self, identity) else null, .backup_id = backup_id, .location = try std.fmt.allocPrint(alloc, "metadata://schema-rewrite/{s}", .{std.fmt.bytesToHex(plan_id, .lower)}), .connection = "internal", .restore_mode = "overwrite", .table_names = names, .idempotency_namespace = namespace, .idempotency_key = key, .destination_authorization_principal = storedDestinationPrincipal(identity) };
-        if (try self.restore_job_store.existingRewriteAdmission(self.alloc, start)) |existing| {
+        if (try self.restore_job_store.existingGenerationAdmissionAssigned(self.alloc, start, control.owner)) |existing| {
             defer self.alloc.free(existing);
             if (context.sql_completion_submission) |observed| observed.* = true;
             return self.restoreJobResponse(202, existing);
@@ -22173,7 +22193,7 @@ pub const ApiHttpServer = struct {
         try admission.bindSequenceHandoffs(self, alloc, context, &plan);
         start.rewrite_plan_json = try std.json.Stringify.valueAlloc(alloc, plan, .{});
         try ensureTableOperationActive(context);
-        const accepted = self.restore_job_store.startRecoverableObserved(self.alloc, start, true, context.sql_completion_submission) catch |err| {
+        const accepted = self.restore_job_store.startControlled(self.alloc, start, true, control) catch |err| {
             if (err == error.CatalogGenerationChanged) return err;
             return restoreJobStartErrorResponse(self.alloc, err);
         };
@@ -31114,7 +31134,7 @@ pub const ApiHttpServer = struct {
     ) !contextual_operations.OwnedResponse {
         const parsed = backups_api.parseRestoreRequest(self.alloc, body) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid restore request");
         defer parsed.deinit();
-        return self.handleParsedPublicTableRestore(table_name, parsed.value, idempotency_key, authenticated_identity);
+        return self.handleParsedPublicTableRestore(table_name, parsed.value, idempotency_key, authenticated_identity, .{});
     }
 
     pub fn handleParsedPublicTableRestore(
@@ -31123,11 +31143,12 @@ pub const ApiHttpServer = struct {
         restore_request: backups_api.RestoreRequest,
         idempotency_key: ?[]const u8,
         authenticated_identity: ?AuthenticatedIdentity,
+        context: api_operation.RequestContext,
     ) !contextual_operations.OwnedResponse {
         if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and !self.restoreExecutionPermitted())
             return try contextualJsonErrorResponse(self.alloc, 503, "hot-standby restore authority is not ready");
         if (restore_request.destination_primary_key_policy_id != null)
-            return self.handlePublicNativeBackupRestore(table_name, restore_request, idempotency_key, authenticated_identity);
+            return self.handlePublicNativeBackupRestore(table_name, restore_request, idempotency_key, authenticated_identity, context);
         backups_api.validateBackupId(restore_request.backup_id) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid backup id");
         const connection = restore_request.connection;
         var location = backups_api.openBackupLocationWithOptions(self.alloc, restore_request.location, .{
@@ -31140,6 +31161,9 @@ pub const ApiHttpServer = struct {
         }) catch |err| return try contextualJsonErrorResponse(self.alloc, 400, backups_api.backupLocationErrorMessage(err) orelse "invalid restore location");
         defer location.deinit(self.alloc);
         self.ensureAsyncRestoreWorker() catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
+        // Retain the accepting worker across repository I/O. A former owner
+        // cannot publish the manifest after a handoff back to this server.
+        const control = self.restoreAdmissionControl(context) catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
         var source_kind: restore_jobs.SourceKind = .table_snapshot;
         var admitted_digest: ?[64]u8 = null;
         var admitted_ordinal: [1]u16 = undefined;
@@ -31263,7 +31287,7 @@ pub const ApiHttpServer = struct {
         defer if (admitted_child) |bytes| self.alloc.free(bytes);
         const admitted_children = if (admitted_child) |bytes| try std.json.Stringify.valueAlloc(self.alloc, &.{bytes}, .{}) else null;
         defer if (admitted_children) |bytes| self.alloc.free(bytes);
-        const admission = self.restore_job_store.startRecoverableGuarded(self.alloc, .{
+        const admission = self.restore_job_store.startControlled(self.alloc, .{
             .scope = .table,
             .source_kind = source_kind,
             .cluster_binding = if (admitted_digest) |*digest| .{ .manifest_sha256 = digest, .selected_ordinals = &admitted_ordinal, .recovery_manifests_json = admitted_children } else null,
@@ -31278,7 +31302,7 @@ pub const ApiHttpServer = struct {
             .idempotency_key = idempotency_key,
             .destination_authorization_fingerprint = destination_authorization_fingerprint,
             .destination_authorization_principal = storedDestinationPrincipal(authenticated_identity),
-        }, !portable_guarded) catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
+        }, !portable_guarded, control) catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
         const encoded = switch (admission) {
             .accepted => |value| value,
             .unknown => |value| {
@@ -31300,6 +31324,7 @@ pub const ApiHttpServer = struct {
         request: backups_api.RestoreRequest,
         idempotency_key: ?[]const u8,
         identity: ?AuthenticatedIdentity,
+        context: api_operation.RequestContext,
     ) !contextual_operations.OwnedResponse {
         if ((self.cfg.auth_enabled and identity == null) or !try tablePermissionCurrentlyAllowed(identity, table_name, .admin))
             return try contextualJsonErrorResponse(self.alloc, 403, "forbidden");
@@ -31323,7 +31348,8 @@ pub const ApiHttpServer = struct {
             .idempotency_key = idempotency_key,
             .destination_authorization_principal = storedDestinationPrincipal(identity),
         };
-        if (self.restore_job_store.existingNativeBackupAdmission(self.alloc, admission, policy.bytes) catch |err|
+        var control = self.restoreAdmissionControl(context) catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
+        if (self.restore_job_store.existingNativeBackupAdmission(self.alloc, admission, policy.bytes, control.owner) catch |err|
             return try restoreJobStartErrorResponse(self.alloc, err)) |existing|
         {
             defer self.alloc.free(existing);
@@ -31386,13 +31412,14 @@ pub const ApiHttpServer = struct {
             .retention_owner = owner,
             .manifest_policy = pin.manifest_policy,
         };
-        const result = self.restore_job_store.startRecoverableObserved(self.alloc, admission, true, &may_be_admitted) catch |err| {
+        control.submitted = &may_be_admitted;
+        const result = self.restore_job_store.startControlled(self.alloc, admission, true, control) catch |err| {
             if (err == error.IdempotencyConflict) {
                 // A concurrent identical admission may have pinned the ref
                 // before it moved. Recover that first job using the request.
                 var unbound = admission;
                 unbound.native_backup = null;
-                if (self.restore_job_store.existingNativeBackupAdmission(self.alloc, unbound, policy.bytes) catch |lookup_err|
+                if (self.restore_job_store.existingNativeBackupAdmission(self.alloc, unbound, policy.bytes, control.owner) catch |lookup_err|
                     return try restoreJobStartErrorResponse(self.alloc, lookup_err)) |existing|
                 {
                     defer self.alloc.free(existing);
@@ -31438,12 +31465,14 @@ pub const ApiHttpServer = struct {
         body: []const u8,
         idempotency_key: ?[]const u8,
         authenticated_identity: ?AuthenticatedIdentity,
+        context: api_operation.RequestContext,
     ) !contextual_operations.OwnedResponse {
         var req = backups_api.parseClusterRestoreRequest(self.alloc, body) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid restore request");
         defer backups_api.freeClusterRestoreRequest(self.alloc, &req);
         const connection = req.connection orelse return try contextualJsonErrorResponse(self.alloc, 400, "restore requires a named external_io connection");
         const restore_mode = backups_api.validateClusterRestoreMode(req.restore_mode) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid restore mode");
         self.ensureAsyncRestoreWorker() catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
+        const control = self.restoreAdmissionControl(context) catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
         const idempotency_namespace = try restoreIdempotencyNamespaceAlloc(
             self.alloc,
             transactionPrincipal(authenticated_identity),
@@ -31469,7 +31498,7 @@ pub const ApiHttpServer = struct {
         // The store checks the key and new-job gate under one mutex.
         var admission: ?restore_jobs.Store.Admission = null;
         if (idempotency_key != null) {
-            admission = self.restore_job_store.startRecoverableGuarded(self.alloc, start_request, false) catch |err| switch (err) {
+            admission = self.restore_job_store.startControlled(self.alloc, start_request, false, control) catch |err| switch (err) {
                 error.RestoreNewAdmissionGuarded => null,
                 else => return try restoreJobStartErrorResponse(self.alloc, err),
             };
@@ -31549,7 +31578,7 @@ pub const ApiHttpServer = struct {
                 @import("sql/recovery/preparation_authority_keys.zig").requireConfiguration(self.cfg) catch return try contextualJsonErrorResponse(self.alloc, 503, "restore requires SQL preparation authority: configure antfly.sql_preparation.secret and antfly.sql_preparation.issuer, or the persisted antfly.sql_preparation.authority bundle");
                 if (self.cfg.auth_enabled and start_request.routine_actor == null) return try contextualJsonErrorResponse(self.alloc, 422, "restoring trigger attachments requires durable Basic or API-key authentication");
             }
-            admission = self.restore_job_store.startRecoverableGuarded(self.alloc, start_request, !guarded) catch |err|
+            admission = self.restore_job_store.startControlled(self.alloc, start_request, !guarded, control) catch |err|
                 return try restoreJobStartErrorResponse(self.alloc, err);
         }
         const encoded = switch (admission.?) {
@@ -33637,6 +33666,8 @@ fn clusterPortableForeignKeyRestoreGuarded(
 }
 
 fn restoreJobStartErrorResponse(alloc: std.mem.Allocator, err: anyerror) !contextual_operations.OwnedResponse {
+    if (err == error.Canceled or err == error.DeadlineExceeded)
+        return try contextualJsonErrorResponse(alloc, 504, "restore admission interrupted");
     if (metadata_authority.isRetryableError(err)) return try contextualRetryableJsonErrorResponse(alloc, 503, "metadata leader unavailable");
     return switch (err) {
         error.InvalidIdempotencyKey => try contextualJsonErrorResponse(alloc, 400, "invalid idempotency key"),

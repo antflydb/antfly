@@ -26,17 +26,7 @@ const runCatalogRequest = catalog_http.runCatalogRequest;
 const WorkToken = @import("job_state.zig").WorkToken;
 const records = @import("transaction_session_record.zig");
 
-/// Opening a read or checking the generation before a session CAS has not
-/// submitted the session command. Translate quorum repair failures here,
-/// before they cross the storage callback ABI. The proposal path separately
-/// records submission, including when its result cannot be read.
-fn sessionOwner(catalog: anytype, context: Context) !WorkToken {
-    const Group = @TypeOf(catalog.*);
-    const owner = runCatalogRequest(WorkToken, catalog, context, Group.acquireWork, .{catalog}) catch |err|
-        return catalog_http.readAvailabilityError(err);
-    try context.ensureActive();
-    return owner;
-}
+const sessionOwner = catalog_http.readWorkOwner;
 
 pub fn host(group: anytype) Host {
     const Group = @TypeOf(group.*);
@@ -107,18 +97,30 @@ test "QuePaxa session authority reports a transient quorum repair before submiss
     const Group = struct {
         peer: struct { io: std.Io } = .{ .io = std.testing.io },
         failure: anyerror,
+        reads: u32 = 0,
 
         pub fn acquireWork(self: *@This()) !WorkToken {
+            self.reads += 1;
             return self.failure;
+        }
+
+        pub fn locallyHoldsWork(_: *@This(), generation: u64) bool {
+            return generation == 1;
         }
     };
     var group: Group = .{ .failure = error.ReadSlotUnavailable };
+    const restore = @import("quepaxa_restore_jobs.zig").Store(Group).executionGuard(&group);
+    try std.testing.expectError(error.DeadlineExceeded, sessionOwner(&group, .{ .deadline_ns = 0 }));
+    try std.testing.expectError(error.DeadlineExceeded, restore.acquireControlled(1, .{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(@as(u32, 0), group.reads);
     for ([_]anyerror{ error.ReadSlotUnavailable, error.QuorumUnavailable, error.PayloadUnavailable, error.ReadApplyBudgetExhausted, error.ProposalBudgetExhausted }) |err| {
         group.failure = err;
         try std.testing.expectError(error.MetadataSnapshotUnavailable, sessionOwner(&group, .{}));
+        try std.testing.expectError(error.MetadataSnapshotUnavailable, restore.acquire(1));
     }
     for ([_]anyerror{ error.NotLeader, error.DeadlineExceeded, error.Canceled, error.MetadataMutationOutcomeUnknown, error.InvalidData }) |err| {
         group.failure = err;
         try std.testing.expectError(err, sessionOwner(&group, .{}));
+        try std.testing.expectError(err, restore.acquire(1));
     }
 }

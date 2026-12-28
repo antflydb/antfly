@@ -48,7 +48,7 @@ pub const Workers = struct {
         owns: *const fn (*anyopaque, u64) bool,
         capture: *const fn (*anyopaque, u64, Operation.RequestContext) anyerror!Operation.GroupWorkToken,
         restore_current: *const fn (*anyopaque, u64) bool,
-        restore_capture: *const fn (*anyopaque, u64) anyerror!Operation.GroupWorkToken,
+        restore_capture: *const fn (*anyopaque, u64, Operation.RequestContext) anyerror!Operation.GroupWorkToken,
     };
 
     pub fn bind(ptr: *anyopaque, comptime methods: Methods, progress: *const Generation, cleanup: ?*const Generation) Workers {
@@ -313,7 +313,7 @@ test "hosted catalog rejects scheduling hints without publication fences and bin
         fn capture(_: *anyopaque, _: u64, _: Operation.RequestContext) !Operation.GroupWorkToken {
             return error.NotLeader;
         }
-        fn restore(_: *anyopaque, _: u64) !Operation.GroupWorkToken {
+        fn restore(_: *anyopaque, _: u64, _: Operation.RequestContext) !Operation.GroupWorkToken {
             return error.NotLeader;
         }
     };

@@ -947,9 +947,9 @@ fn captureCatalogWork(ptr: *anyopaque, group: u64, request: api_operation.Reques
     return svc.acquireCatalogWork(request);
 }
 
-fn captureRestoreWork(ptr: *anyopaque, generation: u64) !api_operation.GroupWorkToken {
+fn captureRestoreWork(ptr: *anyopaque, generation: u64, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    const current = try svc.acquireCatalogWork(.{});
+    const current = try svc.acquireCatalogWork(request);
     if (current.generation != generation) return error.NotLeader;
     return current;
 }
@@ -964,7 +964,7 @@ const RaftRestoreSession = struct {
 
     pub fn begin(ptr: *anyopaque, term: u64, command: metadata_storage.TransitionCommand, admission: restore_persistence.Admission) !@This() {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        const owner = try captureRestoreWork(ptr, term);
+        const owner = try captureRestoreWork(ptr, term, .{});
         const request: api_operation.RequestContext = .{ .metadata_work = owner };
         if (command == .create_restore_job_with_staging)
             try service.ensureQueryPopulationDecoderWithContext(svc, command.create_restore_job_with_staging.plan_json, request);
@@ -2255,7 +2255,7 @@ test "metadata public api server carries auth and restore configuration" {
         paused,
     ));
     const restore_guard = server.owned_public_http_server.?.cfg.restore_execution_guard.?;
-    try std.testing.expectError(error.NotLeader, restore_guard.capture.?(restore_guard.ptr, paused.metadata_work.?.generation));
+    try std.testing.expectError(error.NotLeader, restore_guard.capture.?(restore_guard.ptr, paused.metadata_work.?.generation, .{}));
     try std.testing.expectError(error.NotLeader, server.owned_public_http_server.?.source.applyRestoreStaging(
         std.testing.allocator,
         "{\"action\":\"imported\"}",
