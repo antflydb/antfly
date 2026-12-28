@@ -140,7 +140,7 @@ def _rotate_rejoining_consensus(cluster, node, group, markers):
     assert {path / "directory.key" for path, *_ in inventory} == set(
         root.rglob("directory.key")
     )
-    ids = {role: f"rejoined-{role}" for role in roles}
+    ids = {role: f"rejoined-{node}-{role}" for role in roles}
     successors = {
         role: keyring(cluster.root / f"{ids[role]}.json", ids[role]) for role in roles
     }
@@ -161,6 +161,147 @@ def _rotate_rejoining_consensus(cluster, node, group, markers):
         {setting: str(successors[role]) for role, setting in settings.items()}
     )
     return receipts, {successors[role]: ids[role] for role in roles}
+
+
+def _rotate_mixed_voter(cluster, group, node, markers, key_ids):
+    """Rewrap both storage layers while this voter is durably stopped."""
+    assert node not in cluster.voter_primary_keyrings
+    replica = cluster._data_volume(node) / f"data-{node}-replicas"
+    primary = replica / f"group-{group}/table-db"
+    ring = Path(
+        cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
+    )
+    consensus, consensus_ids = _rotate_rejoining_consensus(
+        cluster, node, group, markers
+    )
+    key_id = f"rejoined-{node}-primary"
+    successor = keyring(cluster.root / f"{key_id}.json", key_id)
+    receipts, inspect = backups._rewrap_replacement_primary(
+        cluster, group, node, ring, successor
+    )
+    assert len(consensus) == len(receipts) == 3
+    cluster.voter_primary_keyrings[node] = successor
+    key_ids[successor] = key_id
+    key_ids.update(consensus_ids)
+
+    def audit_rotation():
+        for path, digest in consensus.items():
+            assert file_sha256(path).hex() == digest
+        for name, receipt in receipts.items():
+            assert (
+                file_sha256(replica / name / "directory.key").hex() == receipt["sha256"]
+            )
+        copies = json.loads(inspect("--inventory-profile", "rotated"))["copies"]
+        assert any(
+            row["format"] == "directory_index_control"
+            and row["kind"] == "hbc_posting"
+            and row.get("index_name") == "generated"
+            for row in copies
+        )
+        backups.verify_vector_inventory([primary], copies)
+        backups.verify_leann_inventory(
+            [primary],
+            copies,
+            "profiles",
+            replicated=cluster.backend == "quepaxa",
+            binary=cluster.cli_binary,
+            keyring_profiles={"rotated": {"keyring": successor}},
+        )
+        _, report = backups._audit_rotated_copies(
+            cluster,
+            copies,
+            [replica / "api-transaction-sessions", primary],
+            successor,
+            key_id,
+        )
+        backups._assert_independent_journals(
+            copies, {row["ref"]: row for row in report["copies"]}
+        )
+
+    return audit_rotation, len(consensus) + len(receipts)
+
+
+def _finish_mixed_rotation(cluster, rotate, check, surviving):
+    """After 5 and 6 reopen, rotate 4, then stop 5 only after 4 catches up."""
+    steps = []
+    for index in (0, 1):
+        if index == 1:
+            cluster.data_procs[index].kill()
+            cluster.data_procs[index].wait(timeout=10)
+            surviving = check((0, 2))
+        node = cluster.data_node_ids[index]
+        count = rotate(node)
+        cluster.restart_crashed_node(metadata=False, index=index)
+        steps.append(
+            dict(
+                voter=node,
+                envelopes=count,
+                surviving=surviving,
+                reopened=check((0, 1, 2)),
+            )
+        )
+    return steps
+
+
+@pytest.mark.parametrize("failure", [None, "rotate", "reopen", "read", "quorum"])
+def test_mixed_rejoin_rotation_requires_recovery_before_next_stop(failure):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    live = {1, 2}
+    calls = []
+
+    def stop():
+        assert live == {0, 1, 2}
+        live.remove(1)
+        calls.append("stop 5")
+
+    def rotate(node):
+        assert node - 4 not in live and len(live) == 2
+        calls.append(f"rotate {node}")
+        if failure == "rotate":
+            raise ValueError(failure)
+        return 6
+
+    def reopen(*, metadata, index):
+        assert not metadata and index not in live
+        calls.append(f"reopen {index + 4}")
+        if failure == "reopen":
+            raise ValueError(failure)
+        live.add(index)
+
+    def check(voters):
+        assert live == set(voters)
+        calls.append("quorum" if len(live) == 2 else "read")
+        if failure == calls[-1]:
+            raise ValueError(failure)
+        return [4 + voter for voter in voters]
+
+    cluster = SimpleNamespace(
+        data_node_ids=(4, 5, 6),
+        data_procs=[None, Mock(kill=stop), None],
+        restart_crashed_node=reopen,
+    )
+    if failure:
+        with pytest.raises(ValueError, match=failure):
+            _finish_mixed_rotation(cluster, rotate, check, [5, 6])
+        assert "rotate 5" not in calls
+        assert ("stop 5" in calls) == (failure == "quorum")
+        return
+    assert _finish_mixed_rotation(cluster, rotate, check, [5, 6]) == [
+        dict(voter=4, envelopes=6, surviving=[5, 6], reopened=[4, 5, 6]),
+        dict(voter=5, envelopes=6, surviving=[4, 6], reopened=[4, 5, 6]),
+    ]
+    assert calls == [
+        "rotate 4",
+        "reopen 4",
+        "read",
+        "stop 5",
+        "quorum",
+        "rotate 5",
+        "reopen 5",
+        "read",
+    ]
 
 
 def _recover_mixed_indexes(cluster, session, provider):
@@ -271,24 +412,34 @@ def _recover_mixed_indexes(cluster, session, provider):
     initial = provider.stats()["successful_requests"]
     assert initial > 0
 
-    # The third voter misses both changes. Rewrap only its stores and
-    # interrupt publication on its stopped journal.
+    key_ids = {
+        Path(
+            cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_{role}_KEYRING"]
+        ): "test"
+        for role in ("PRIMARY", "WAL", "DATA")
+    }
+    audits = {}
+
+    def rotate(node):
+        assert node not in audits
+        audit, count = _rotate_mixed_voter(cluster, group, node, markers, key_ids)
+        audits[node] = audit
+        return count
+
+    def audit_rotation():
+        assert set(audits) == set(cluster.data_node_ids)
+        for audit in audits.values():
+            audit()
+
+    # Voter 6 misses both replacements. Verify the surviving majority
+    # before rotating its six directories and interrupting its journal.
     node = cluster.data_node_ids[2]
     cluster.data_procs[2].kill()
     cluster.data_procs[2].wait(timeout=10)
+    surviving = check((0, 1))
+    envelope_count = rotate(node)
     replica = cluster._data_volume(node) / f"data-{node}-replicas"
     primary = replica / f"group-{group}/table-db"
-    ring = Path(
-        cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
-    )
-    consensus, consensus_ids = _rotate_rejoining_consensus(
-        cluster, node, group, markers
-    )
-    successor = keyring(cluster.root / "rejoined.json", "rejoined")
-    receipts, inspect = backups._rewrap_replacement_primary(
-        cluster, group, node, ring, successor
-    )
-    cluster.voter_primary_keyrings[node] = successor
     staged = _interrupt_journal_publication(primary)
     assert_voter_no_cleartext(cluster._data_volume(node), node, markers)
 
@@ -313,61 +464,25 @@ def _recover_mixed_indexes(cluster, session, provider):
     second = check((1, 2))
     assert provider.stats() == cut
 
-    def audit_rotation():
-        for path, digest in consensus.items():
-            assert file_sha256(path).hex() == digest
-        for name, receipt in receipts.items():
-            assert (
-                file_sha256(replica / name / "directory.key").hex() == receipt["sha256"]
-            )
-        copies = json.loads(inspect("--inventory-profile", "rotated"))["copies"]
-        assert any(
-            row["format"] == "directory_index_control"
-            and row["kind"] == "hbc_posting"
-            and row.get("index_name") == "generated"
-            for row in copies
-        )
-        backups.verify_vector_inventory([primary], copies)
-        backups.verify_leann_inventory(
-            [primary],
-            copies,
-            "profiles",
-            replicated=cluster.backend == "quepaxa",
-            binary=cluster.cli_binary,
-            keyring_profiles={"rotated": {"keyring": successor}},
-        )
-        _, report = backups._audit_rotated_copies(
-            cluster,
-            copies,
-            [replica / "api-transaction-sessions", primary],
-            successor,
-            "rejoined",
-        )
-        backups._assert_independent_journals(
-            copies, {row["ref"]: row for row in report["copies"]}
-        )
+    rotation_checks = [
+        dict(voter=node, envelopes=envelope_count, surviving=surviving, reopened=first)
+    ]
 
     def check_reopened(voters):
         postings = check(voters)
         assert provider.stats() == cut
         return postings
 
-    raft_ids = None
-    if cluster.backend == "raft":
-        raft_ids = {
-            Path(cluster.process_env[f"ANTFLY_RAFT_{role}_KEYRING"]): "test"
-            for role in ("PRIMARY", "WAL", "DATA")
-        }
-        raft_ids[successor] = "rejoined"
-        raft_ids.update(consensus_ids)
-
+    rotation_checks.extend(
+        _finish_mixed_rotation(cluster, rotate, check_reopened, second)
+    )
     recovery = _recover_placement_indexes(
         cluster,
         topology[1],
         markers,
         check_reopened,
         audit_rotation=audit_rotation,
-        raft_key_ids=raft_ids,
+        raft_key_ids=key_ids if cluster.backend == "raft" else None,
     )
     restored = wait_until(
         lambda: cluster.fully_replicated_topology(table, shard_count=1), timeout_s=90
@@ -375,7 +490,10 @@ def _recover_mixed_indexes(cluster, session, provider):
     assert restored == topology, cluster.debug_logs()
     assert _ranges(cluster, restored) == ranges
     cluster.mixed_index_recovery = dict(
-        recovery, groups=list(ranges), quorums=[first, second]
+        recovery,
+        groups=list(ranges),
+        quorums=[first, second],
+        rotation_checks=rotation_checks,
     )
     return cut
 
@@ -824,7 +942,7 @@ def test_mixed_rejoin_mounts_verified_consensus_keys(
             directory.mkdir(parents=True)
             (directory / "directory.key").touch()
             rotated = node == 6 and role != "primary"
-            name = f"rejoined-{role}" if rotated else f"{role}-keyring"
+            name = f"rejoined-{node}-{role}" if rotated else f"{role}-keyring"
             expected[directory] = (
                 tmp_path / f"{name}.json",
                 name if rotated else "test",
@@ -873,7 +991,10 @@ def test_mixed_rejoin_mounts_verified_consensus_keys(
     assert {call.args[1] / "directory.key" for call in rewrap.call_args_list} == set(
         receipts
     )
-    assert len(receipts) == 3 and set(ids.values()) == {"rejoined-data", "rejoined-wal"}
+    assert len(receipts) == 3 and set(ids.values()) == {
+        "rejoined-6-data",
+        "rejoined-6-wal",
+    }
     if backend == "raft":
         assert snapshot.call_count == 3
         assert {call.args[1] for call in snapshot.call_args_list} == {retained}

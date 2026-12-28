@@ -176,16 +176,28 @@ def mixed_index_evidence(name):
         quorums.append([[42, n, {"profiles": 2, "generated": 2}] for n in (4, 6)])
     if not split or "-rejoin]" in name or "row_grants" in name:
         quorums.append([v for v in cold if v[1] in (5, 6)])
-    return {
+    result = {
         "case": name.split("::")[1],
         "backend": "raft" if "[raft" in name else "quepaxa",
         "groups": [g for g, _ in layout],
         "restarts": 2,
         "stopped": [v[:2] for v in cold],
-        "rotated": [[42, 6]] if rotation else [],
+        "rotated": [[42, n] for n in (4, 5, 6)] if rotation else [],
         "quorums": quorums,
         "cold": cold,
     }
+    if rotation:
+        result["rotation_checks"] = [
+            {
+                "voter": 6,
+                "envelopes": 6,
+                "surviving": [[42, n, {"profiles": 2, "generated": 2}] for n in (4, 5)],
+                "reopened": quorums[0],
+            },
+            {"voter": 4, "envelopes": 6, "surviving": cold[1:], "reopened": cold},
+            {"voter": 5, "envelopes": 6, "surviving": cold[::2], "reopened": cold},
+        ]
+    return result
 
 
 def restore_evidence(name):
@@ -2465,6 +2477,11 @@ def test_each_mixed_recovery_requires_its_own_cold_evidence(tmp_path, name, chan
         "float",
         "wrong-rotation",
         "missing-rotation",
+        "partial-rotation",
+        "reordered-rotation",
+        "old-key-count",
+        "offline-peer",
+        "missing-return",
         "unexpected-rotation",
         "old-quorum",
         "missing-quorum",
@@ -2484,7 +2501,17 @@ def test_mixed_recovery_reconciles_placement_and_ownership(tmp_path, change):
     name = (
         f"{local.MIXED_REJOIN}[quepaxa]"
         if change
-        in ("missing-rotation", "wrong-rotation", "quorum-order", "old-quorum")
+        in (
+            "missing-rotation",
+            "wrong-rotation",
+            "partial-rotation",
+            "reordered-rotation",
+            "old-key-count",
+            "offline-peer",
+            "missing-return",
+            "quorum-order",
+            "old-quorum",
+        )
         else f"{local.MIXED_SPLIT}[raft-rejoin]"
     )
     props = suite.find(f"./testcase[@name='{name.split('::')[1]}']/properties")
@@ -2511,9 +2538,19 @@ def test_mixed_recovery_reconciles_placement_and_ownership(tmp_path, change):
             change
         ]
     elif change == "wrong-rotation":
-        row["rotated"][0][1] = 4
+        row["rotated"][0][1] = 5
     elif change == "missing-rotation":
         row["rotated"].clear()
+    elif change == "partial-rotation":
+        row["rotated"] = [[42, 6]]
+    elif change == "reordered-rotation":
+        row["rotation_checks"].reverse()
+    elif change == "old-key-count":
+        row["rotation_checks"][1]["envelopes"] = 3
+    elif change == "offline-peer":
+        row["rotation_checks"][2]["surviving"][0][1] = 5
+    elif change == "missing-return":
+        row["rotation_checks"][1]["reopened"].pop(0)
     elif change == "unexpected-rotation":
         row["rotated"].append(row["stopped"][0])
     elif change == "old-quorum":

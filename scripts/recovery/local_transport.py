@@ -1534,10 +1534,28 @@ def mixed_index_recovery(case, name, unmatched):
         "groups": groups,
         "restarts": restarts,
         "stopped": [probe[:2] for probe in cold],
-        "rotated": [[groups[0], 6]] if phase == "rotation" else [],
+        "rotated": [probe[:2] for probe in cold] if phase == "rotation" else [],
         "quorums": quorums,
         "cold": cold,
     }
+    if phase == "rotation":
+        # Require a readable surviving pair at each stop, then verify the
+        # returning replica before another voter can lose its old key.
+        expected["rotation_checks"] = [
+            {
+                "voter": 6,
+                "envelopes": 6,
+                "surviving": postings((4, 5), before_insert=True),
+                "reopened": quorums[0],
+            },
+            {"voter": 4, "envelopes": 6, "surviving": quorums[1], "reopened": cold},
+            {
+                "voter": 5,
+                "envelopes": 6,
+                "surviving": postings((4, 6)),
+                "reopened": cold,
+            },
+        ]
     if observed != json.dumps(expected, sort_keys=True):
         raise ValueError(message)
     unmatched.remove(props[0])
