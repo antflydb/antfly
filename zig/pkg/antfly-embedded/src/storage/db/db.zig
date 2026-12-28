@@ -69222,7 +69222,7 @@ pub const DB = struct {
         const cuts = try scratch.alloc(*index_manager_mod.IndexManager.TextCut, lists.len);
         const target = self.core.nextDerivedSequence();
         for (lists, entries) |list, *entry| {
-            if (list.index_name.len == 0 or (list.query != .term and list.query != .phrase and list.query != .match)) return error.UnsupportedQueryRequest;
+            if (list.index_name.len == 0 or !statementTextSupported(list.query, false, 32)) return error.UnsupportedQueryRequest;
             entry.* = self.core.textIndexEntry(list.index_name) orelse return error.IndexNotFound;
             const owner = entry.*;
             if (owner.isPrivacyProjection() or owner.chunk_name != null or owner.source_artifact_names.len != 0) return error.UnsupportedQueryRequest;
@@ -69332,6 +69332,13 @@ pub const DB = struct {
         if (direct != null) shape.query = .{ .match_all = {} };
         shape.full_text = null;
         shape.full_text_queries = &.{};
+        // A single pinned text reader can count matches without a
+        // reduction. Keep count_only on the executing request so its
+        // include/exclude sets and visible-row mask govern the count.
+        // The generic dense capability check does not implement this.
+        if (!multi_text and req.dense_queries.len == 0 and
+            (direct != null or req.full_text_queries.len == 1 or (req.full_text != null and req.full_text.? != .match_all)))
+            shape.count_only = false;
         if (req.list_filters.len != 0) {
             if (fence == null) return error.UnsupportedQueryRequest;
             try RankedStatement.validateLists(req);
@@ -142825,6 +142832,9 @@ test "statement repair publishes its sealed text window before an observer can f
     };
     var observer = Observer{ .db = &db, .target = first };
     const opts = DB.ReplayDrainOptions{ .visibility_cut = .{ .through = first, .wait = .{} } };
+    // The injected observer error is reported at persistence and at
+    // the replay cursor. Account for those two records only.
+    @import("antfly_test_error_logs").expectErrorLogs(2);
     try std.testing.expectError(error.InjectedProgressFailure, replayPendingDerivedBatches(&db, &observer, Observer.run, opts));
     try std.testing.expectEqual(first, try db.core.loadAppliedSequence(a, "ft"));
     try replayPendingDerivedBatches(&db, null, null, opts);
@@ -157066,6 +157076,14 @@ fn checkStatementAggregates(comptime lite: bool) !void {
                 try std.testing.expectEqual(@as(u32, 1), total.total_hits);
                 if (pass == 0) try std.testing.expectEqual(@as(i64, 1), total.statement_aggregations[0].buckets[0].count);
             }
+            phrase_count.full_text = null;
+            phrase_count.query = .{ .match_phrase = .{ .field = "body", .text = "archive" } };
+            var direct_count = try db.search(a, phrase_count);
+            defer direct_count.deinit();
+            try std.testing.expectEqual(@as(?u64, 1), direct_count.read_revision);
+            try std.testing.expectEqual(@as(usize, 0), direct_count.hits.len);
+            try std.testing.expectEqual(@as(u32, 2), direct_count.total_hits);
+            try std.testing.expectEqual(@as(usize, 0), direct_count.statement_aggregations.len);
         }
         {
             var page = req;
@@ -177258,6 +177276,9 @@ test "statement repair no worker visibility deadline bounds replay snapshot admi
     };
     var held = db.core.snapshot_replay_admission.acquireCapture();
     defer held.release();
+    // The blocked journal apply reports its deadline at apply and
+    // iteration. The subsequent unrestricted replay must be clean.
+    @import("antfly_test_error_logs").expectErrorLogs(2);
     var waiter: Waiter = .{ .database = &db, .target = through };
     const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
     const stop = monotonicTimeNs() +| 3 * std.time.ns_per_s;

@@ -265,6 +265,14 @@ pub fn simpleTextQuery(query: types.Query) ?types.TextQuery {
             .analyzer = match.analyzer,
             .boost = match.boost,
         } },
+        .match_phrase => |phrase| .{ .match_phrase = .{
+            .field = phrase.field,
+            .text = phrase.text,
+            .analyzer = phrase.analyzer,
+            .max_edits = phrase.max_edits,
+            .auto_fuzzy = phrase.auto_fuzzy,
+            .boost = phrase.boost,
+        } },
         else => null,
     };
 }
