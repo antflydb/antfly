@@ -8967,6 +8967,19 @@ extern "C" __global__ void antfly_gqa_attention_prefill_turbo3_mma_m32_f32(ANTFL
 }
 // tile-codegen:end attention.direct.27 family
 
+// A split decode's chunk size. With the top bit set, `chunk_size` is the
+// minimum and the size follows the live length, as the host partition of
+// an eager step over `live` keys picks it (at most 128 chunks): a recorded
+// step then splits every later length as the eager decode does, with its
+// grid sized for the capacity and the chunks past the live ones empty.
+__device__ __forceinline__ unsigned int antfly_split_chunk_size(unsigned int chunk_size, unsigned int live, const unsigned int* decode_scalars) {
+    if ((chunk_size & 0x80000000u) == 0u) return chunk_size;
+    if (decode_scalars != 0) live = decode_scalars[2];
+    unsigned int minimum = chunk_size & 0x7fffffffu;
+    unsigned int grown = (live + 127u) / 128u;
+    return grown > minimum ? grown : minimum;
+}
+
 // Opt-in E4B F16 decode: independent warp softmax avoids per-key CTA barriers.
 // Each CTA emits the existing split-attention partial ABI. Window-relative
 // partitioning must be paired with the host's fixed visible-window capacity.
@@ -9357,6 +9370,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) antfly_gqa_attention_decode
     unsigned int chunk_size,
     unsigned int chunk_count
 ) {
+    chunk_size = antfly_split_chunk_size(chunk_size, kv_seq_len, decode_scalars);
     if (decode_scalars) {
         kv_seq_len = decode_scalars[2];
         query_position_offset = decode_scalars[1];
@@ -9403,6 +9417,7 @@ extern "C" __global__ void antfly_gqa_attention_decode_f16_warp_stage1_f32(
     unsigned int chunk_size,
     unsigned int chunk_count
 ) {
+    chunk_size = antfly_split_chunk_size(chunk_size, kv_seq_len, decode_scalars);
     if (head_dim == 256) antfly_gqa_attention_decode_f16_warp_stage1_body<256>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
     else if (head_dim == 512) antfly_gqa_attention_decode_f16_warp_stage1_body<512>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
@@ -9490,18 +9505,21 @@ __device__ __forceinline__ void antfly_tq_split_stage1_impl(ANTFLY_CUDA_TQ_SPLIT
 
 // tile-codegen:begin attention.direct.28 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_decode_turbo3_split_stage1_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
+    chunk_size = antfly_split_chunk_size(chunk_size, kv_seq_len, decode_scalars);
     antfly_tq_split_stage1_impl<false, true>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
 // tile-codegen:end attention.direct.28 family
 
 // tile-codegen:begin attention.direct.13 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_decode_turboquant_split_stage1_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
+    chunk_size = antfly_split_chunk_size(chunk_size, kv_seq_len, decode_scalars);
     antfly_tq_split_stage1_impl<false >(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
 // tile-codegen:end attention.direct.13 family
 
 // tile-codegen:begin attention.direct.14 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_decode_turboquant_split_stage1_polar4_int8_identity_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
+    chunk_size = antfly_split_chunk_size(chunk_size, kv_seq_len, decode_scalars);
     antfly_tq_split_stage1_impl<true >(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
 // tile-codegen:end attention.direct.14 family
@@ -9518,6 +9536,7 @@ extern "C" __global__ void antfly_gqa_attention_decode_turboquant_split_stage2_f
     unsigned int chunk_size,
     unsigned int chunk_count
 ) {
+    chunk_size = antfly_split_chunk_size(chunk_size, kv_seq_len, decode_scalars);
     if (decode_scalars != 0) {
         kv_seq_len = decode_scalars[2];
     }

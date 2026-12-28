@@ -34938,7 +34938,17 @@ fn gqaPagedAttentionInto(
         // split kernel: falling back to the serial per-key decode kernel is
         // a multi-x cliff for long-generation runs with large forced KV
         // capacities.
-        const partition = @import("runtime_policy.zig").SplitAttention.select(split_capacity, configured_chunk_size, warp_f16, attention.sliding_window != 0) orelse break :split_attention_blk;
+        const SplitAttention = @import("runtime_policy.zig").SplitAttention;
+        // A planned step's split follows the live length on the device
+        // (`SplitAttention.live`), so its recording relaunches at any depth
+        // with the eager decode's partition.
+        // The forward that records the arena's layout runs unframed: it
+        // takes the same partition, so its allocations are the steps'.
+        const planned_split = step_split or (plan_arena.active(self) and (native_warp_decode or a4b_warp_decode));
+        const partition = (if (planned_split)
+            SplitAttention.live(split_capacity, configured_chunk_size, warp_f16, attention.sliding_window != 0)
+        else
+            SplitAttention.select(split_capacity, configured_chunk_size, warp_f16, attention.sliding_window != 0)) orelse break :split_attention_blk;
         if (scalar_graph and !std.meta.eql(partition, self.bounded_decode_graph.scalar_partition.?)) return error.InvalidExecutionPlan;
         const chunk_size = partition.chunk_size;
         const chunk_count = partition.chunk_count;

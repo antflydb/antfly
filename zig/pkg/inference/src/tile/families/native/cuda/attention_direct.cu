@@ -856,10 +856,12 @@ extern "C" __global__ void antfly_gqa_attention_prefill_turboquant_mma_m32_f32(A
 }
 // native-program:entry antfly_gqa_attention_decode_turboquant_split_stage1_f32
 extern "C" __global__ void antfly_gqa_attention_decode_turboquant_split_stage1_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
+    chunk_size = antfly_split_chunk_size(chunk_size, kv_seq_len, decode_scalars);
     antfly_tq_split_stage1_impl<false >(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
 // native-program:entry antfly_gqa_attention_decode_turboquant_split_stage1_polar4_int8_identity_f32
 extern "C" __global__ void antfly_gqa_attention_decode_turboquant_split_stage1_polar4_int8_identity_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
+    chunk_size = antfly_split_chunk_size(chunk_size, kv_seq_len, decode_scalars);
     antfly_tq_split_stage1_impl<true >(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
 // native-program:entry antfly_gqa_attention_decode_turboquant_split_stage2_f32
@@ -874,6 +876,7 @@ extern "C" __global__ void antfly_gqa_attention_decode_turboquant_split_stage2_f
     unsigned int chunk_size,
     unsigned int chunk_count
 ) {
+    chunk_size = antfly_split_chunk_size(chunk_size, kv_seq_len, decode_scalars);
     if (decode_scalars != 0) {
         kv_seq_len = decode_scalars[2];
     }
@@ -1505,6 +1508,7 @@ extern "C" __global__ void antfly_gqa_attention_decode_f16_warp_stage1_f32(
     unsigned int chunk_size,
     unsigned int chunk_count
 ) {
+    chunk_size = antfly_split_chunk_size(chunk_size, kv_seq_len, decode_scalars);
     if (head_dim == 256) antfly_gqa_attention_decode_f16_warp_stage1_body<256>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
     else if (head_dim == 512) antfly_gqa_attention_decode_f16_warp_stage1_body<512>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
@@ -1540,6 +1544,7 @@ extern "C" __global__ void antfly_gqa_attention_prefill_turbo3_mma_m32_f32(ANTFL
 }
 // native-program:entry antfly_gqa_attention_decode_turbo3_split_stage1_f32
 extern "C" __global__ void antfly_gqa_attention_decode_turbo3_split_stage1_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
+    chunk_size = antfly_split_chunk_size(chunk_size, kv_seq_len, decode_scalars);
     antfly_tq_split_stage1_impl<false, true>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
 // native-program:entry antfly_sdpa_f32_hd72_scores_q8k32
@@ -1992,6 +1997,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) antfly_gqa_attention_decode
     unsigned int chunk_size,
     unsigned int chunk_count
 ) {
+    chunk_size = antfly_split_chunk_size(chunk_size, kv_seq_len, decode_scalars);
     if (decode_scalars) {
         kv_seq_len = decode_scalars[2];
         query_position_offset = decode_scalars[1];
