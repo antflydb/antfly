@@ -32618,16 +32618,23 @@ pub const DataServer = struct {
     }
 
     fn readTransactionBarrier(self: *DataServer, group_id: u64, deadline_ns: u64) !*RaftTableApplyStateMachine {
-        return readTransactionBarrierControlled(self, group_id, deadline_ns, .none);
+        return readTransactionBarrierControlled(self, group_id, deadline_ns, .none, null);
     }
 
-    fn readTransactionBarrierControlled(self: *DataServer, group_id: u64, deadline_ns: u64, cancellation: antfly.db.types.CancellationToken) !*RaftTableApplyStateMachine {
+    fn readTransactionBarrierControlled(
+        self: *DataServer,
+        group_id: u64,
+        deadline_ns: u64,
+        cancellation: antfly.db.types.CancellationToken,
+        participant_before: ?*antfly.raft.ReadSafetyBarrier.FrozenProof,
+    ) !*RaftTableApplyStateMachine {
         const barrier_start = platform_time.monotonicNs();
         self.statement_stats.add(.peer_barriers, 1);
         defer self.statement_stats.add(.peer_barrier_ns, platform_time.monotonicNs() -| barrier_start);
         try cancellation.check();
-        const raft = self.data_raft orelse return error.UnsupportedOperation;
-        const apply_sm = self.data_raft_apply orelse return error.UnsupportedOperation;
+        const missing = if (participant_before != null) error.NotLeader else error.UnsupportedOperation;
+        const raft = self.data_raft orelse return missing;
+        const apply_sm = self.data_raft_apply orelse return missing;
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
         const request_id = try apply_sm.registerReadBarrier(group_id);
         defer apply_sm.finishReadBarrier(request_id);
@@ -32638,28 +32645,39 @@ pub const DataServer = struct {
             .{ RaftTableApplyStateMachine.read_barrier_context_prefix, apply_sm.read_barriers.incarnation, request_id },
         );
 
-        if (!try statementLockControlled(&self.data_raft_mutex, deadline_ns, cancellation)) return error.ReadUnavailable;
-        if (!raft.host.http_host.host.isLocalLeader(group_id)) {
-            self.data_raft_mutex.unlock();
-            return error.LeaderUnavailable;
+        var before: antfly.raft.ReadSafetyBarrier.FrozenProof = undefined;
+        if (participant_before != null) {
+            if (self.quepaxa_shards) |shards| switch (shards.route(group_id)) {
+                .raft => {},
+                else => return error.ReadUnavailable,
+            };
         }
-        self.seedCompletedDataReadIndexLocked(group_id) catch |err| {
-            self.data_raft_mutex.unlock();
-            return err;
-        };
-        raft.requestReadIndex(group_id, request_ctx) catch |err| {
-            self.data_raft_mutex.unlock();
-            return switch (err) {
+        {
+            if (!try statementLockControlled(&self.data_raft_mutex, deadline_ns, cancellation)) return error.ReadUnavailable;
+            defer self.data_raft_mutex.unlock();
+            if (participant_before != null) {
+                // Registration only reserves a waiter. Open the proof on that
+                // same owner under the lock that submits its ReadIndex.
+                if (self.data_raft != raft or self.data_raft_apply != apply_sm) return error.NotLeader;
+                before = try self.captureFrozenReadProofLocked(group_id);
+                // Fallible lease checkpoints must stay outside the driver lock.
+                if (cancellation.is_cancelled_fn != null and cancellation.isCancelled()) return error.Canceled;
+                if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
+            } else {
+                if (!raft.host.http_host.host.isLocalLeader(group_id)) return error.LeaderUnavailable;
+                try self.seedCompletedDataReadIndexLocked(group_id);
+            }
+            raft.requestReadIndex(group_id, request_ctx) catch |err| return switch (err) {
                 error.NotLeader => error.LeaderUnavailable,
                 else => err,
             };
-        };
-        self.data_raft_mutex.unlock();
+        }
 
         apply_sm.waitReadBarrier(request_id, deadline_ns, cancellation) catch |err| return switch (err) {
             error.Timeout => error.LeaderUnavailable,
             else => err,
         };
+        if (participant_before) |out| out.* = before;
         return apply_sm;
     }
 
@@ -32771,8 +32789,8 @@ pub const DataServer = struct {
         };
         // No frozen apply lock is held here. Wait within the read budget
         // rather than throwing away a quorum read on a transient driver miss.
-        const before = try self.captureStatementProofControlled(group_id, deadline_ns, cancellation);
-        const apply = try self.readTransactionBarrierControlled(group_id, deadline_ns, cancellation);
+        var before: antfly.raft.ReadSafetyBarrier.FrozenProof = undefined;
+        const apply = try self.readTransactionBarrierControlled(group_id, deadline_ns, cancellation, &before);
         if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
         var desc = try owner.loadDescriptorWithContext(alloc, group_id, table_name, controls);
         defer desc.deinit(alloc);
@@ -74898,6 +74916,52 @@ fn consumerTests() type {
                 server.data_raft_protocol_capabilities.deinit(a);
             }
             _ = owner.withReadSafetyBarrier(server.dataReadSafetyBarrier());
+            {
+                // Drive the participant's ReadIndex from its first checkpoint
+                // after submission, before the background worker starts.
+                const ParticipantProbe = struct {
+                    server: *DataServer,
+                    submitted: usize,
+                    cancel: bool = true,
+
+                    fn checkpoint(ptr: *const anyopaque) !void {
+                        const probe: *const @This() = @ptrCast(@alignCast(ptr));
+                        try std.testing.expect(probe.server.data_raft_mutex.tryLock());
+                        defer probe.server.data_raft_mutex.unlock();
+                        const raft = probe.server.data_raft.?;
+                        if (raft.metrics.read_index_requests == probe.submitted) return;
+                        if (probe.cancel) return error.Canceled;
+                        const driver = raft.host.http_host.host;
+                        _ = try driver.runProgressRoundBounded(64, 64);
+                        // Simulate a remount after quorum, before sampling.
+                        driver.runtime_host.group_incarnations.getPtr(601).?.* += 1;
+                    }
+                };
+                const expected = try server.captureStatementProof(601, null);
+                defer host.runtime_host.group_incarnations.getPtr(601).?.* = expected.local_mount.?;
+                var probe = ParticipantProbe{ .server = server, .submitted = managed.metrics.read_index_requests };
+                const token: antfly.db.types.CancellationToken = .{ .ptr = &probe, .check_fn = ParticipantProbe.checkpoint };
+                const deadline = platform_time.monotonicNs() + 2 * std.time.ns_per_s;
+                var opening: antfly.raft.ReadSafetyBarrier.FrozenProof = .{};
+                try std.testing.expectError(error.Timeout, server.readTransactionBarrierControlled(601, 0, token, &opening));
+                try std.testing.expectError(error.NotLeader, server.readTransactionBarrierControlled(602, deadline, token, &opening));
+                try std.testing.expectEqual(probe.submitted, managed.metrics.read_index_requests);
+                try std.testing.expectEqual(0, sm.read_barriers_active.load(.acquire));
+                try std.testing.expectError(error.Canceled, server.readTransactionBarrierControlled(601, deadline, token, &opening));
+                try std.testing.expectEqual(probe.submitted + 1, managed.metrics.read_index_requests);
+                try std.testing.expectEqual(0, opening.term);
+                try std.testing.expectEqual(0, sm.read_barrier_waiters.count());
+
+                probe.submitted = managed.metrics.read_index_requests;
+                probe.cancel = false;
+                try std.testing.expect(try server.readTransactionBarrierControlled(601, deadline, token, &opening) == &sm);
+                try std.testing.expectEqual(probe.submitted + 1, managed.metrics.read_index_requests);
+                try std.testing.expectEqualDeep(expected, opening);
+                const sample = try server.captureStatementProof(601, null);
+                try std.testing.expectError(error.NotLeader, @import("statement_recovery.zig").checkParticipantReadStart(opening, sample));
+                try std.testing.expectEqual(0, sm.read_barriers_active.load(.acquire));
+                try std.testing.expectEqual(0, sm.read_barrier_waiters.count());
+            }
             const Progress = struct {
                 server: *DataServer,
                 host: *antfly.raft.host.Host,
