@@ -1860,7 +1860,8 @@ fn AdapterFor(comptime Group: type) type {
             const self: *Group = @ptrCast(@alignCast(raw));
             var session = CatalogMutation.init(self, request);
             const node_id = registration.node.?.node_id;
-            try session.ensureLinearizableReadWithContext(request);
+            session.ensureLinearizableReadWithContext(request) catch |err|
+                return @import("authority.zig").beforeTopologyIntent(err);
             const cut = session.cut.?;
             var source: RegistrationSource = .{ .store = self.store, .alloc = a, .metadata_group_id = cut.group };
             const nodes = try self.store.listNodes(a, cut.group);

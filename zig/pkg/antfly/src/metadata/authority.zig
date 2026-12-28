@@ -61,8 +61,8 @@ pub fn isMutationNotAdmittedError(err: anyerror) bool {
     };
 }
 
-/// Only for snapshot, lease and placement checks before the caller hands
-/// a split or merge to reconciliation. A lease renewal can itself have
+/// Only for snapshot, lease and placement checks before the first topology
+/// mutation (including node registration). A lease renewal can itself have
 /// committed, but no command for this transition has been submitted.
 pub fn beforeTopologyIntent(err: anyerror) anyerror {
     return switch (err) {

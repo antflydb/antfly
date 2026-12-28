@@ -5323,6 +5323,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = antfly_test_mod,
         .filters = &.{
             "metadata node lifecycle preserves non-admission proof only before its first mutation",
+            "metadata node registration separates its initial snapshot",
             "metadata node registration distinguishes definite decoder preflight from unknown rejection",
             "metadata reconciliation sequential plans fence rejection proofs after a transition",
             "metadata mutation non-admission classification excludes ambiguous authority failures",
