@@ -1490,6 +1490,13 @@ pub const Model = struct {
             thread.join();
         } else waiter.run();
         if (waiter.failure) |err| return err;
+        if (platform.env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_TRACE", false)) {
+            var prepared_taken: usize = 0;
+            for (jobs.items[0..own]) |job| if (job.window.hidden.len == 0) {
+                prepared_taken += 1;
+            };
+            std.debug.print("parakeet call: own={d} prepared_taken={d} batched={d} ahead={d} next_windows={d} prepared_run={} encode_ahead={}\n", .{ own, prepared_taken, batched.count, ahead_count, next_windows.len, prepared_run, ahead != null });
+        }
         transcript.timing.decode_ns += platform.time.monotonicNs() -| decode_start;
         for (jobs.items[0..own], starts.items) |job, piece_start| {
             const tokens = try job.result.tokens;
