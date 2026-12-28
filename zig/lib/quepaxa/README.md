@@ -1373,7 +1373,8 @@ An unavailable observation leaves the outcome unresolved. A committed
 zero-row result remains final even if a matching row appears later.
 The [checkpoint runner](../../e2e/antfly/README.md#packaged-transport-and-recovery-qualification)
 checks the default and AES-GCM file ciphers under both catalogs. The
-managed cohort uses Raft in each case.
+QuePaxa catalog cases run with both Raft and QuePaxa ordinary shard hosts.
+In all three profiles, the protected files have a separate Raft cohort.
 
 The [paired catalog tests](../../e2e/antfly/test_system_catalog.py) cover
 cold recovery for these SQL payloads. Connected subscriptions require
@@ -1513,6 +1514,39 @@ issuer offline. Raft keeps its session on the issuer's disk, so a surviving
 gateway must reject rollback until that process reopens. Both cases roll
 back the second increment, commit and retry through another gateway. The
 final balance must include the first increment exactly once.
+
+The [remote journal](../../pkg/antfly/src/metadata/remote_transaction_sessions.zig)
+checks a cached SQL session with a point read of at most 128 bytes. The
+catalog reads the session prefix and its cache watermark together. An
+unrelated heartbeat can advance the journal while the gateway is admitting
+a rollback. In that case the catalog must prove the requested key stayed
+unchanged through every intervening epoch. The lease still has to match
+the original owner and tenure. A missing change record, a replaced key or
+a wider scan invalidates the stale read. Only admission can start again
+from a fresh cut. The gateway cannot replay a statement on this evidence.
+
+For a scoped rollback the [SQL coordinator](../../pkg/antfly/src/api/sql/session/prepared_coordinator.zig)
+checks the retained seal, the terminal decision and the release acknowledgment
+in one durable observation. A previously aborted session can still own locks.
+The coordinator must finish that release before detaching the transaction.
+Once both steps succeed a second journal read could expire and falsely
+report an unknown outcome. The gateway uses the completed rollback directly.
+
+Once a statement has durably published a rollback command, a gateway can
+observe that command again after losing its reply. It checks the original
+ticket, principal and execution instance before advancing the outbox.
+The owner, command source and work marker share one catalog read. A change
+to any observed key still invalidates the write. All delivery attempts
+share the cleanup deadline. The [lock ownership scenario](../../e2e/antfly/test_sql_population.py)
+passed on both engines at `a734928d74` with four statement timeouts,
+rollback, a prepared transaction and a cold majority restart.
+
+For [distributed transactions](../../pkg/antfly/src/api/distributed_txn.zig)
+the first participant holds the decision. After a committed decision,
+acknowledging follower delivery uses the remaining foreground budget,
+including any fallback to individual acknowledgements. If delivery cannot
+be confirmed, the coordinator retains the participants for recovery. It
+can report pending propagation without inviting a new transaction.
 
 The [catalog session test](../../e2e/antfly/test_system_catalog.py) stages
 a write, renames its table and creates a replacement under the original name.
@@ -1806,6 +1840,72 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 28 table creation and resolver retirement
+
+The [catalog reply tests](../../e2e/antfly/test_metadata_mutation_discovery.py)
+passed all four creation cases on stripped Debug servers. The proxy drops
+the catalog's successful reply after commit. The gateway checks the exact
+scoped table binding against the per-request physical name. When the proxy
+also withholds this read, the gateway reports an unknown outcome. Both
+engines recovered the same table ID on a cold quorum without resubmission.
+Restore cleanup still requires the original creation receipt.
+
+An entity promotion can re-enter the storage registry to check the
+source document and discover a newer schema. Retirement pauses new
+proposals and cancels outstanding reads before the control worker closes
+the owner. Waiting for the last callback outside that callback prevents
+the worker from joining itself. The [retired resolver tests](../../e2e/antfly/test_resolver_curation.py)
+passed five Raft runs of both namespace variants. The [shared source
+scenario](../../e2e/antfly/test_source_knowledge_recovery.py) passed twice
+on each backend.
+
+The recipe migration case also changes generated extraction relations
+before merging two entities. A replica can repair a graph with dynamic
+edge types from its committed inputs. It must still verify the current
+source revision before making the graph visible. A refusal to publish
+on a follower delays only publication. If a concurrent apply holds the
+writer, the [scheduler](../../pkg/antfly-embedded/src/storage/db/artifact_producer_scheduler.zig)
+retries the interrupted verification page on the next active maintenance
+tick. A completed sweep without progress keeps the idle retry interval.
+
+If a publication registers a document behind a persisted scan cursor, the
+receiver checks the enrollment revision at the end of the sweep and starts
+another pass. A [stream completion](../../pkg/antfly-embedded/src/storage/db/artifact_completion_progress.zig)
+can also clear local debt at apply. The receiver captures the pending
+revision with each verified producer requirement. It rechecks the witnesses
+and retires only those exact revisions in the checkpoint transaction. New
+obligations, including concurrent changes to the same document, stay pending.
+
+### December 28 encrypted backups and vector recovery
+
+The [encrypted recovery suite](../../e2e/antfly/test_backup_restore.py)
+passed ten cases on stripped Debug servers on macOS arm64. Both backends
+restored document and relational backups after the original disks and
+keys were removed. Both also reopened encrypted vector indexes after
+immediate creation, backfill and a restart with a resident index.
+
+Four additional volume-loss cases passed on both engines with encrypted
+generated vectors alongside LEANN's exact buffer or persisted graph. After
+a crash a read can succeed through another voter while a local writer is
+still recovering. The [volume-loss test](../../e2e/antfly/test_backup_restore.py)
+waits for each affected writer to advance before stopping the process
+again. It then verifies the authenticated WAL extent against the stopped
+files and checks that recovery made no new embedding requests.
+
+A backup can freeze writes while a replica still needs to finish its
+local index projection. The [storage owner](../../pkg/antfly/src/api/kernel_owner_source.zig)
+now drains that work while holding the backup lease. A follower may
+reconstruct the index from committed vectors. It cannot call an embedding
+provider or publish a new schema under that lease.
+
+The [encrypted split drill](../../bench/consensus/packaged_voter_recovery.py)
+also passed for both QuePaxa storage layouts on CLI `a4350c33b155`.
+The audit covered 30 live stores and eight retained copies across four
+data roots in each layout. It reported 40 dependencies on the retiring
+keys before rotation and none after cold verification. The corresponding
+Raft two-shard outage drill checked the session, apply and consensus WAL
+controls on the replacement voter.
+
 ### December 28 mixed-version writes and replica readiness
 
 The [rolling Raft upgrade](../../e2e/antfly/test_backup_restore.py)
@@ -1895,6 +1995,12 @@ read. After a lost completion, the fixture can resubmit the same ticket
 only if a successful lookup explicitly reports an unknown outcome.
 It requires a committed, applied receipt before advancing.
 
+With QuePaxa serving both the catalog and ordinary shards, four more
+checkpoint transfers passed for document and relational tables. Eight
+other enrollment cases passed on those hosts, including leader loss,
+separate field roles and local compaction. Each protected file still
+uses its own three-voter Raft group.
+
 The [resolver recovery tests](../../e2e/antfly/test_resolver_curation.py)
 replace a retired graph index and check its edges on all three data
 voters before and after restarting them together. Both engines passed
@@ -1931,10 +2037,11 @@ TLS. These process-level checks use stripped Debug builds. Performance
 measurements use separate optimized binaries.
 
 The [recovery matrix](../../e2e/antfly/replication_recovery_matrix.txt)
-includes manual and size-triggered splits and a requested merge with
-three replicas. Each pair must exercise a common public route on the
-same role with identical binaries. The single-replica scaling fixture
-does not contribute to that comparison.
+includes manual and size-triggered splits, a requested merge with three
+replicas, generated DAG publication across shards, cold changefeed replay
+and interrupted native and portable backups. Each pair must exercise a
+common public route on the same role with identical binaries. The
+single-replica scaling fixture and internal-only store reports run separately.
 
 ### December 25 restore and rolling restart checks
 
