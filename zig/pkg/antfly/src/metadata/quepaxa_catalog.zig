@@ -917,11 +917,6 @@ pub fn Group(comptime Peer: type) type {
         pub fn proposeAfterObserved(self: *Self, owner: ?jobs.WorkToken, cut: ReadCut, request_id: u128, command: storage.TransitionCommand, submitted: ?*bool) !CommittedReceipt {
             if (owner) |token| try self.requireWorkAfter(token, cut);
             try self.requireReadCut(cut, .historical);
-            // Enroll before the first irreversible reservation. The enrollment
-            // consumes a slot, so the caller must rederive the create against
-            // the new prefix. No user request has been submitted in that case.
-            if (try command.reservesStatementTimeline(self.peer.alloc) and try self.enrollDecoderCapabilityAt(cut, statement_decoder_key, topology_protocol.quepaxa_statement_activation_version))
-                return error.PrefixChanged;
             if (command == .apply_transaction_sessions and owner == null) {
                 // Remote compares must match the exact observed projection.
                 // Plain proposals and maintenance work cannot use this path.
@@ -1131,7 +1126,7 @@ pub fn Group(comptime Peer: type) type {
             try request.ensureActive();
             const cut = try self.readWorkCut(token);
             if (expected) |observed| if (!std.meta.eql(cut, observed)) return error.PrefixChanged;
-            try self.validateUserProposal(cut.index, command, true);
+            try self.admitUserProposal(cut.index, command, true);
             try self.applyObservedAfterInContext(cut, command, request);
         }
 
@@ -1160,11 +1155,11 @@ pub fn Group(comptime Peer: type) type {
         }
 
         fn proposeUserAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, owns_work: bool, submitted: ?*bool) !CommittedReceipt {
-            try self.validateUserProposal(prefix, command, owns_work);
+            try self.admitUserProposal(prefix, command, owns_work);
             return self.proposeAtObserved(prefix, request_id, command, submitted);
         }
 
-        fn validateUserProposal(self: *Self, prefix: ?u64, command: storage.TransitionCommand, owns_work: bool) !void {
+        fn admitUserProposal(self: *Self, prefix: ?u64, command: storage.TransitionCommand, owns_work: bool) !void {
             if (command == .remove_job_state_if_matches or
                 (command == .compare_and_set_job_state and jobs.isAgentStateKey(command.compare_and_set_job_state.key)))
             {
@@ -1192,6 +1187,14 @@ pub fn Group(comptime Peer: type) type {
                 .complete_replication_source_retirement,
                 => if (!owns_work or prefix == null) return error.NotLeader,
                 else => {},
+            }
+            // Both journaled and ordinary mutations can reserve a timeline.
+            // Enrollment consumes a slot without submitting the user's CREATE.
+            // Require its caller to rederive authorization at the new cut.
+            if (try command.reservesStatementTimeline(self.peer.alloc)) {
+                const cut = try self.cutAt(prefix orelse return error.ApplicationDecoderUnavailable);
+                if (try self.enrollDecoderCapabilityAt(cut, statement_decoder_key, topology_protocol.quepaxa_statement_activation_version))
+                    return error.PrefixChanged;
             }
         }
 
@@ -1615,7 +1618,7 @@ pub fn Group(comptime Peer: type) type {
             if (command == .apply_transaction_sessions) return error.NotLeader;
             // Journaled proposals have a request identity but no worker
             // assignment. Enforce the same admission rules before sending.
-            try self.validateUserProposal(cut.index, command, false);
+            try self.admitUserProposal(cut.index, command, false);
             const encoded = try self.encodeProposalAt(cut.index, command);
             defer self.peer.alloc.free(encoded);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };

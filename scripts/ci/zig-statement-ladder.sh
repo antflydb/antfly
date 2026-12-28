@@ -488,6 +488,7 @@ for required in \
     "cold coordinator rejects a partial batch and recovers one instant" \
     "QuePaxa scheduled followers share bounded executor capacity across shards" \
     "QuePaxa scheduled voters cannot occupy every worker behind a stalled shard" \
+    "QuePaxa journaled CREATE enrolls timeline support before submission and reuses it after restart" \
     "QuePaxa routed rows survive a linked owner restart" \
     "QuePaxa mounted votes and artifact controls reject stale projections before dispatch" \
     "QuePaxa mounted baseline checks exact prefix and recovers a lost protocol response" \

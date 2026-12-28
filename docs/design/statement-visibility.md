@@ -1190,6 +1190,13 @@ incarnation, route and predecessor. They cannot prove visibility for a
 new query.
 
 In fresh mode CREATE queues the eligible table ID with its definition.
+Raft and QuePaxa check the reservation even when the topology change
+is nested in a system catalog command. QuePaxa enrolls the voter
+configuration before either an ordinary or a journaled proposal.
+Enrollment itself advances the prefix. No user request was submitted,
+so admission must start from a new cut. A restart can reuse the
+enrollment only for the same configuration and a capable quorum.
+
 Before PREPARE the metadata leader rechecks identity, eligibility, locks
 and ownership. The queue cannot activate another incarnation, an incomplete
 restore or an unmarked existing table. A recovery-only leader alternates

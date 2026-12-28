@@ -280,6 +280,14 @@ test "QuePaxa metadata history survives a linked owner restart" {
 }
 
 test "QuePaxa graph receipt decoder activation survives a linked catalog restart" {
+    try checkCatalogDecoderRestart(.graph);
+}
+
+test "QuePaxa journaled CREATE enrolls timeline support before submission and reuses it after restart" {
+    try checkCatalogDecoderRestart(.reservation);
+}
+
+fn checkCatalogDecoderRestart(comptime scenario: enum { graph, reservation }) !void {
     const qp = @import("quepaxa");
     const storage = @import("storage/wal_runtime.zig");
     const metadata = @import("metadata/storage/mod.zig");
@@ -318,7 +326,7 @@ test "QuePaxa graph receipt decoder activation survives a linked catalog restart
             .key = @splat(37),
             .max_frame_bytes = 1 << 20,
             .request_timeout_ms = 2000,
-            .decoder_version = protocol.graph_request_receipt_version,
+            .decoder_version = if (scenario == .reservation) protocol.quepaxa_statement_activation_version else protocol.graph_request_receipt_version,
         });
         defer voter.deinit();
         var router = transport.QuePaxaRouter(qp.wire){ .io = io, .alloc = a };
@@ -326,6 +334,47 @@ test "QuePaxa graph receipt decoder activation survives a linked catalog restart
         const registration = try voter.mount(&genesis, &router);
         defer registration.unmount() catch unreachable;
         try voter.catalog.activate();
+
+        if (scenario == .reservation) {
+            const topology = metadata.raft_apply_store.TableTopologyMutation{ .create = .{
+                .expected_transition_generation = 0,
+                .table = .{ .table_id = 7, .name = "events", .min_ranges = 1, .requires_statement_timeline = true },
+                .ranges = &.{.{ .table_id = 7, .group_id = 301, .range_id = 301, .start_key = "" }},
+            } };
+            const envelope: metadata.raft_apply_store.SystemCatalogCommand = .{
+                .expected_revision = 0,
+                .mutation = .{ .kind = .table, .action = .create, .name = "events", .table_id = 7, .storage_name = "events" },
+                .topology = topology,
+            };
+            const payload = try std.json.Stringify.valueAlloc(a, envelope, .{});
+            defer a.free(payload);
+            const nested = metadata.TransitionCommand{ .apply_system_catalog = payload };
+            const before = try voter.catalog.readCut();
+            var submitted = false;
+            voter.peer.config.decoder_version = protocol.quepaxa_statement_activation_version - 1;
+            try std.testing.expectError(error.ApplicationDecoderUnavailable, voter.catalog.proposeJournaledAfterObserved(before, nested, &submitted));
+            try std.testing.expectError(error.ApplicationDecoderUnavailable, voter.catalog.proposeAfterObserved(null, before, 49, nested, &submitted));
+            try std.testing.expect(!submitted);
+            try std.testing.expectEqual(before.index, log.committed);
+            voter.peer.config.decoder_version = protocol.quepaxa_statement_activation_version;
+            var after: u64 = 0;
+            try std.testing.expect(try store.nextFreshStatement(group, &after, .{}) == null);
+            if (pass == 0) {
+                try std.testing.expectError(error.PrefixChanged, voter.catalog.proposeJournaledAfterObserved(before, nested, &submitted));
+                try std.testing.expect(!submitted);
+                try std.testing.expectEqual(before.index + 1, log.committed);
+                try std.testing.expect(try store.nextFreshStatement(group, &after, .{}) == null);
+            } else {
+                // The enrollment survives. The other proposal path can now
+                // install the reservation in exactly one additional slot.
+                const created = try voter.catalog.proposeAfter(before, 49, .{ .apply_table_topology = topology });
+                _ = try voter.catalog.waitForApplied(created);
+                try std.testing.expectEqual(before.index + 1, created.index);
+                try std.testing.expectEqual(@as(?u64, 7), try store.nextFreshStatement(group, &after, .{}));
+                try std.testing.expect(try store.nextFreshStatement(group, &after, .{}) == null);
+            }
+            continue;
+        }
 
         const required = voter.catalog.topologyActivation(protocol.graph_request_receipt_version);
         if (pass == 0) {
