@@ -276,6 +276,29 @@ class _CheckpointDocumentReceipts:
         return tuple(dict.fromkeys((*sample, *sorted(self._unknown))))
 
 
+def _checkpoint_metadata(cluster, deadline: float) -> dict | None:
+    # Refresh the owner on each poll. Only the raw voter reports and catalog
+    # incarnation are needed here, never table-name lookups on the data nodes.
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        owner = cluster.metadata_work_owner_once(request_timeout_s=min(1, remaining))
+        remaining = deadline - time.monotonic()
+        if owner is None or remaining <= 0:
+            return None
+        response = cluster.metadata_snapshot_response(
+            owner, request_timeout_s=min(3, remaining)
+        )
+    except (requests.Timeout, requests.ConnectionError):
+        return None
+    if response.status_code in (503, 504):
+        return None
+    response.raise_for_status()
+    snapshot = response.json()
+    return snapshot if time.monotonic() < deadline else None
+
+
 def test_checkpoint_data_leader_refreshes_owner_after_a_transient_probe():
     cluster = Mock(spec=ManagedEnrollmentCluster)
     cluster.metadata_work_owner_once.side_effect = [0, 1, 2, 1]
@@ -332,6 +355,61 @@ def test_checkpoint_data_leader_surfaces_failed_authorization():
     with pytest.raises(requests.HTTPError):
         ManagedEnrollmentCluster.checkpoint_data_leader(cluster, 23)
     cluster.metadata_snapshot_response.assert_called_once()
+
+
+def test_checkpoint_reopen_refreshes_reports_and_requires_a_new_term(tmp_path):
+    cluster = Mock(spec=ManagedEnrollmentCluster)
+    artifact = tmp_path / "state-4100-5.snap"
+    artifact.touch()
+    cluster.metadata_work_owner_once.side_effect = [0, 1, 2, 0, 1]
+
+    def observed(term, applied):
+        report = {
+            "group_id": 23,
+            "local_voter": True,
+            "raft_term": term,
+            "raft_applied_index": applied,
+        }
+        response = Mock(status_code=200)
+        response.json.return_value = {
+            "stores": [{"store_id": 4, "group_statuses": [report]}]
+        }
+        return response
+
+    cluster.metadata_snapshot_response.side_effect = [
+        requests.ReadTimeout(),
+        Mock(status_code=503),
+        observed(5, 4101),
+        observed(6, 4099),
+        observed(6, 4100),
+    ]
+    ManagedEnrollmentCluster.require_reopened_checkpoint(cluster, 23, 4, artifact)
+    assert [c.args[0] for c in cluster.metadata_snapshot_response.call_args_list] == [
+        0,
+        1,
+        2,
+        0,
+        1,
+    ]
+    cluster.metadata_snapshot.assert_not_called()
+
+
+def test_checkpoint_prefix_requires_all_voters_in_one_report():
+    cluster = Mock(spec=ManagedEnrollmentCluster)
+    cluster.checkpoint_voter_indexes.side_effect = [
+        {},
+        {4: 99, 5: 100, 6: 100},
+        {4: 110, 5: 110},
+        {4: 111, 6: 110},
+        {4: 112, 5: 110, 6: 111},
+    ]
+    prefix = ManagedEnrollmentCluster.require_checkpoint_prefix(
+        cluster, 23, 4, minimum=100, peers=(5, 6)
+    )
+    assert prefix == 110
+    calls = cluster.checkpoint_voter_indexes.call_args_list
+    assert len(calls) == 5
+    assert len({c.args[1] for c in calls}) == 1
 
 
 def test_checkpoint_document_reconciles_only_explicit_unknowns_after_restart():
@@ -1163,30 +1241,10 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
 
         def observed_leader():
             nonlocal last_reports
-            # A single timed-out read during cold catch-up cannot tell us
-            # whether the new term has been published. Refresh the owner as
-            # well as its report, keeping both probes within the same wait.
-            try:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return None
-                metadata = self.metadata_work_owner_once(
-                    request_timeout_s=min(1, remaining)
-                )
-                remaining = deadline - time.monotonic()
-                if metadata is None or remaining <= 0:
-                    return None
-                response = self.metadata_snapshot_response(
-                    metadata, request_timeout_s=min(1, remaining)
-                )
-            except (requests.Timeout, requests.ConnectionError):
+            snapshot = _checkpoint_metadata(self, deadline)
+            if snapshot is None:
                 return None
-            if response.status_code in (503, 504):
-                return None
-            response.raise_for_status()
-            stores = response.json()["stores"]
-            if time.monotonic() >= deadline:
-                return None
+            stores = snapshot["stores"]
             reports = [
                 (int(store["store_id"]), report)
                 for store in stores
@@ -1242,7 +1300,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         assert route is not None, self.debug_logs()
         assert int(route["scope"]["table_id"]) == table_id, route
         group = int(route["range"]["group_id"])
-        snapshot = self.metadata_snapshot(self.wait_for_metadata_work_owner())
+        deadline = time.monotonic() + 30
+        snapshot = wait_until(
+            lambda: _checkpoint_metadata(self, deadline), timeout_s=30
+        )
+        assert snapshot is not None, self.debug_logs()
         self.checkpoint_data_leader(group)
         request = {
             "metadata_incarnation": snapshot["status"]["metadata_incarnation"],
@@ -1665,20 +1727,51 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         verify_receipt()
         return local_urls.index(url), verify_receipt
 
-    def checkpoint_voter_applied(self, group: int, voter: int) -> int | None:
-        metadata = self.metadata_work_owner_once(request_timeout_s=1)
-        if metadata is None:
-            return None
-        return next(
-            (
-                int(report["raft_applied_index"])
-                for store in self.metadata_snapshot(metadata)["stores"]
-                if int(store["store_id"]) == voter
-                for report in store.get("group_statuses", ())
-                if int(report["group_id"]) == group and report["local_voter"]
-            ),
-            None,
+    def checkpoint_voter_indexes(self, group: int, deadline: float) -> dict[int, int]:
+        snapshot = _checkpoint_metadata(self, deadline)
+        if snapshot is None:
+            return {}
+        return {
+            int(store["store_id"]): int(report["raft_applied_index"])
+            for store in snapshot["stores"]
+            for report in store.get("group_statuses", ())
+            if int(report["group_id"]) == group and report["local_voter"]
+        }
+
+    def require_checkpoint_prefix(
+        self,
+        group: int,
+        voter: int,
+        *,
+        minimum: int = 1,
+        peers: tuple[int, ...] = (),
+        timeout_s: float = 30,
+    ) -> int:
+        deadline = time.monotonic() + timeout_s
+        prefix = None
+        applied = {}
+
+        def caught_up():
+            nonlocal prefix, applied
+            applied = self.checkpoint_voter_indexes(group, deadline)
+            if prefix is None and applied.get(voter, 0) >= minimum:
+                # Fix the first eligible prefix so further writes cannot keep
+                # moving the target while the other voters catch up.
+                prefix = applied[voter]
+            return prefix is not None and all(
+                applied.get(node, 0) >= prefix for node in (voter, *peers)
+            )
+
+        assert wait_until(caught_up, timeout_s=timeout_s, interval_s=0.5), (
+            group,
+            voter,
+            minimum,
+            prefix,
+            applied,
+            self.debug_logs(),
         )
+        assert prefix is not None
+        return prefix
 
     def retain_lagging_checkpoint_voter(self, group: int, voter: int) -> Path:
         replica = self.data_volumes[voter - 4] / f"data-{voter}-replicas"
@@ -1707,13 +1800,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         assert self.checkpoint_data_leader(group) == donor, self.debug_logs()
         _, cut_index, cut_term = artifact.stem.split("-")
         cut = int(cut_index)
-        applied_before = wait_until(
-            lambda: self.checkpoint_voter_applied(group, donor),
-            ready_when=lambda applied: applied is not None and applied >= cut,
-            timeout_s=30,
-            interval_s=0.5,
-        )
-        assert applied_before is not None, self.debug_logs()
+        self.require_checkpoint_prefix(group, donor, minimum=cut)
         replica = self.data_volumes[voter - 4] / f"data-{voter}-replicas"
         offset = self.cohort_tls_log.stat().st_size
         # Restoring a prior disk image invalidates the old leader's remembered
@@ -1750,6 +1837,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         trigger = "checkpoint-after-restore"
         write_row(trigger)
         selection = replica / f"group-{group}/node-{voter}/cohort-selection.afse"
+        deadline = time.monotonic() + 120
 
         def caught_up():
             if not selection.is_file():
@@ -1771,7 +1859,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             )
             if not (offer and fetch):
                 return None
-            applied = self.checkpoint_voter_applied(group, voter)
+            applied = self.checkpoint_voter_indexes(group, deadline).get(voter)
             return applied if applied is not None and applied >= cut else None
 
         recovered = wait_until(caught_up, timeout_s=120, interval_s=0.5)
@@ -1783,12 +1871,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         for index in range(suffix_writes):
             suffix = f"checkpoint-after-transfer-{index}"
             write_row(suffix)
-        assert wait_until(
-            lambda: self.checkpoint_voter_applied(group, voter),
-            ready_when=lambda applied: applied is not None and applied > recovered,
-            timeout_s=30,
-            interval_s=0.5,
-        ), self.debug_logs()
+        self.require_checkpoint_prefix(group, voter, minimum=recovered + 1)
         assert selection.read_bytes() == selected
         return trigger, suffix
 
@@ -1871,17 +1954,18 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         self, group: int, donor: int, artifact: Path
     ) -> None:
         _, cut_index, cut_term = artifact.stem.split("-")
+        deadline = time.monotonic() + 45
 
         def reopened():
-            metadata = self.metadata_work_owner_once(request_timeout_s=1)
-            if metadata is None:
+            snapshot = _checkpoint_metadata(self, deadline)
+            if snapshot is None:
                 return False
             return any(
                 int(report["group_id"]) == group
                 and report["local_voter"]
                 and int(report["raft_term"]) > int(cut_term)
                 and int(report["raft_applied_index"]) >= int(cut_index)
-                for store in self.metadata_snapshot(metadata)["stores"]
+                for store in snapshot["stores"]
                 if int(store["store_id"]) == donor
                 for report in store.get("group_statuses", ())
             )
@@ -6499,15 +6583,9 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
 
     assert wait_until(read, timeout_s=30) == private_row, cluster.debug_logs()
     assert cluster.checkpoint_data_leader(group) == leader, cluster.debug_logs()
-    written_index = cluster.checkpoint_voter_applied(group, leader)
-    assert written_index is not None and written_index > 0
-    assert wait_until(
-        lambda: all(
-            (cluster.checkpoint_voter_applied(group, voter) or 0) >= written_index
-            for voter in (target, other)
-        ),
-        timeout_s=30,
-    ), cluster.debug_logs()
+    written_index = cluster.require_checkpoint_prefix(
+        group, leader, peers=(target, other)
+    )
 
     def replica_path(voter):
         return (
@@ -6648,15 +6726,13 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
     cluster.restart_crashed_node(metadata=False, index=leader - 4)
     for voter in (other, leader):
         assert cluster.checkpoint_data_leader(group) == target
-        prefix = cluster.checkpoint_voter_applied(group, target)
-        assert prefix and prefix > written_index
-        assert wait_until(
-            lambda: all(
-                (cluster.checkpoint_voter_applied(group, node) or 0) >= prefix
-                for node in (other, leader)
-            ),
+        cluster.require_checkpoint_prefix(
+            group,
+            target,
+            minimum=written_index + 1,
+            peers=(other, leader),
             timeout_s=45,
-        ), cluster.debug_logs()
+        )
         previous = selection_bytes(voter)
         assert wait_until(
             lambda: phase(voter),
@@ -6682,8 +6758,9 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
         ), (voter, last, cluster.debug_logs())
     # The first post-recovery write must reach the entire roster,
     # including the voter whose old wrappers were withdrawn last.
-    prefix = cluster.checkpoint_voter_applied(group, recovered_leader)
-    assert prefix and prefix > written_index
+    prefix = cluster.require_checkpoint_prefix(
+        group, recovered_leader, minimum=written_index + 1
+    )
     private_row["visits"] += 1
     assert wait_until(insert, timeout_s=30), cluster.debug_logs()
     assert wait_until(read, timeout_s=30) == private_row, cluster.debug_logs()
@@ -6695,12 +6772,13 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
         assert wait_until(lambda row=row: insert(row), timeout_s=30), (
             cluster.debug_logs()
         )
+    deadline = time.monotonic() + 45
     applied = {}
 
     def recovered_prefix():
-        for voter in voters:
-            applied[voter] = cluster.checkpoint_voter_applied(group, voter)
-        return all((index or 0) > prefix for index in applied.values())
+        nonlocal applied
+        applied = cluster.checkpoint_voter_indexes(group, deadline)
+        return all(applied.get(voter, 0) > prefix for voter in voters)
 
     assert wait_until(recovered_prefix, timeout_s=45), (
         recovered_leader,
