@@ -540,34 +540,63 @@ func linearMergeRequestSize(records LinearMergeRecords, lastMergedID string, dry
 	return int64(body.Len()), nil
 }
 
-// WaitForTable polls the table status until at least one shard is ready
-// to accept writes. This is typically called after CreateTable to wait
-// for Raft leader election to complete.
+// WaitForTable waits for a visible shard and any required statement timeline.
+// Older tables and Lite omit statement_ready and use the legacy election delay.
 func (c *AntflyClient) WaitForTable(ctx context.Context, tableName string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return c.waitForTable(ctx, tableName, "", true)
+}
+
+func (c *AntflyClient) waitForTable(ctx context.Context, name, id string, requireShards bool) error {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-
-	pollCount := 0
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-			pollCount++
-			if time.Now().After(deadline) {
-				return fmt.Errorf("timeout waiting for table %q shards to be ready", tableName)
+	marked := false
+	for poll := 1; ; poll++ {
+		if requireShards || poll > 1 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-ticker.C:
 			}
+		}
+		status, err := c.GetTable(ctx, name)
+		if done := ctx.Err(); done != nil {
+			return done
+		}
+		if err != nil {
+			var api *APIError
+			if errors.As(err, &api) {
+				switch api.StatusCode {
+				case 404, 408, 425, 429, 500, 502, 503, 504:
+					continue
+				default:
+					return err
+				}
+			}
+			// Preserve retries for temporary transport and admission failures.
+			continue
+		}
 
-			status, err := c.GetTable(ctx, tableName)
-			if err != nil {
+		// A pending owner cannot be replaced by an unmarked table or
+		// by a later CREATE that happens to use the same name.
+		if status.Name != name || (id != "" && status.TableId != id) {
+			return fmt.Errorf("table %q changed identity while waiting for readiness", name)
+		}
+		id = status.TableId
+		if status.StatementReady != nil {
+			if id == "" {
+				return fmt.Errorf("missing physical identity for marked table %q", name)
+			}
+			marked = true
+			if !*status.StatementReady {
 				continue
 			}
-
-			// Wait for shards to appear and leader election to propagate
-			if len(status.Shards) > 0 && pollCount >= 6 {
-				return nil
-			}
+		} else if marked {
+			return fmt.Errorf("table %q lost its statement readiness marker", name)
+		}
+		if !requireShards || (len(status.Shards) > 0 && (marked || poll >= 6)) {
+			return nil
 		}
 	}
 }

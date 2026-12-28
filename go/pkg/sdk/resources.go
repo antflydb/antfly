@@ -38,11 +38,14 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"time"
 
 	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
 )
 
-// CreateTable creates a new table
+// CreateTable submits one CREATE. For a pending receipt it observes the table
+// for up to 30 seconds, bounded by ctx. Inspect the table on timeout rather
+// than submitting another CREATE. Use WaitForTable to wait for shard readiness.
 func (c *AntflyClient) CreateTable(ctx context.Context, tableName string, req CreateTableRequest) error {
 	indexNames := make([]string, 0, len(req.Indexes))
 	for indexName := range req.Indexes {
@@ -59,9 +62,55 @@ func (c *AntflyClient) CreateTable(ctx context.Context, tableName string, req Cr
 	if err != nil {
 		return fmt.Errorf("creating table: %w", err)
 	}
+	if resp.StatusCode == http.StatusAccepted {
+		return c.observeTableCreate(ctx, tableName, resp)
+	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("creating table: %w", readErrorResponse(resp))
+	}
+	return nil
+}
+
+func (c *AntflyClient) observeTableCreate(ctx context.Context, name string, resp *http.Response) error {
+	// Release the POST's admission slot before opening the first status read.
+	body, truncated, err := readLimitedBody(resp.Body, DefaultWriteMaxResponseBytes)
+	_ = resp.Body.Close()
+	if err != nil {
+		return fmt.Errorf("reading accepted table creation receipt for %q: %w", name, err)
+	}
+	var receipt struct {
+		oapi.CommittedMutationOutcome
+		Code    string `json:"code"`
+		State   string `json:"state"`
+		TableID string `json:"table_id"`
+	}
+	if truncated || json.Unmarshal(body, &receipt) != nil {
+		return fmt.Errorf("invalid accepted table creation receipt for %q", name)
+	}
+	switch receipt.Status {
+	case oapi.CommittedMutationOutcomeStatusCommittedVisibilityPending,
+		oapi.CommittedMutationOutcomeStatusCommittedRepairRequired:
+	case oapi.CommittedMutationOutcomeStatusCommittedRepairUnavailable,
+		oapi.CommittedMutationOutcomeStatusCommittedSuperseded:
+		return &APIError{
+			StatusCode: http.StatusAccepted,
+			Code:       string(receipt.Status),
+			Message:    fmt.Sprintf("creating table %q: %s", name, receipt.Status),
+			RawBody:    body,
+		}
+	default:
+		// Initial foreign-key publication has a distinct pending receipt
+		// that already identifies the reserved physical child.
+		if receipt.Status != "" || receipt.Code != "fk_initial_create_publication" ||
+			receipt.State != "pending" || receipt.TableID == "" {
+			return fmt.Errorf("unconfirmed table creation outcome for %q", name)
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := c.waitForTable(ctx, name, receipt.TableID, false); err != nil {
+		return fmt.Errorf("table %q creation accepted, check status without resubmitting CREATE: %w", name, err)
 	}
 	return nil
 }
