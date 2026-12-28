@@ -34715,38 +34715,35 @@ pub const ApplyStore = struct {
             if (!std.meta.eql(expected, actual)) return error.CheckpointActivationChanged;
         }
         if (activation != null and (pins[0] == null or pins[1] == null)) return error.StoreRootEnrollmentChanged;
-        const summary = .{
+        var policy: checkpoint_policy.Authority = .{
             .cohort = commitment,
             .file_plan_digest = try managed_file.ReservationOffer.digest(a, ticket.file.entry.plan),
             .policy_revision = if (activation) |active| active.revision else null,
             .local = pins[0],
             .remote = pins[1],
         };
+        // Keep the ordinary response compact. Transfer and activation add
+        // evidence to the exact same reservation and pin pair.
+        if (!transfer and !include_intent) return std.json.Stringify.valueAlloc(alloc, .{
+            .cohort = policy.cohort,
+            .file_plan_digest = policy.file_plan_digest,
+            .policy_revision = policy.policy_revision,
+            .local = policy.local,
+            .remote = policy.remote,
+        }, .{});
         if (transfer) return std.json.Stringify.valueAlloc(alloc, checkpoint_policy.TransferAuthority{
             .plan = ticket.file.entry.plan,
             .reporter = ticket.file.reporter,
             .peer = peer,
-            .policy = .{
-                .cohort = summary.cohort,
-                .policy_revision = summary.policy_revision,
-                .local = summary.local,
-                .remote = summary.remote,
-            },
+            .policy = policy,
         }, .{});
-        if (!include_intent) return std.json.Stringify.valueAlloc(alloc, summary, .{});
-        return std.json.Stringify.valueAlloc(alloc, checkpoint_policy.Authority{
-            .cohort = summary.cohort,
-            .file_plan_digest = summary.file_plan_digest,
-            .policy_revision = summary.policy_revision,
-            .local = summary.local,
-            .remote = summary.remote,
-            .pending_activation = current_intent,
-            .next_activation_voter = if (current_intent) |cut| next: {
-                const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, cut.data_group)) orelse return error.CheckpointActivationChanged;
-                const roster = try self.checkpointVotersTxn(a, &txn, group, authority.pending.placement.?.role, members.value.replicas, null, null);
-                break :next try checkpoint_rollout.nextVoter(&txn, group, cut, roster.voters);
-            } else null,
-        }, .{});
+        policy.pending_activation = current_intent;
+        if (current_intent) |cut| {
+            const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, cut.data_group)) orelse return error.CheckpointActivationChanged;
+            const roster = try self.checkpointVotersTxn(a, &txn, group, authority.pending.placement.?.role, members.value.replicas, null, null);
+            policy.next_activation_voter = try checkpoint_rollout.nextVoter(&txn, group, cut, roster.voters);
+        }
+        return std.json.Stringify.valueAlloc(alloc, policy, .{});
     }
 
     fn requireManagedFileStoreTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !metadata.StoreRecord {
@@ -49811,9 +49808,9 @@ pub const ApplyStore = struct {
         defer outcome.deinit();
     }
 
-    /// Applies one committed Raft batch and returns only projection changes
-    /// that actually mutated durable state. Listener signals are dispatched
-    /// after commit and before this method returns.
+    /// Returns the projection changes committed by this call. Dependent
+    /// reconciliation steps can commit a prefix before a later proof yields.
+    /// Listeners run after each commit. Redelivery skips the durable prefix.
     pub fn applyCommittedBatch(
         self: *ApplyStore,
         group_id: u64,
@@ -49928,15 +49925,15 @@ pub const ApplyStore = struct {
         var start: usize = 0;
         if (history == null and decoded.len > 1) {
             // Validate the complete envelope before committing a prefix.
+            while (start < decoded.len and decoded[start].index <= initial_index) start += 1;
             var previous = initial_index;
-            for (decoded) |entry| {
-                if (entry.index <= initial_index) continue;
+            for (decoded[start..]) |entry| {
                 if (entry.index <= previous or entry.index > commit_index) return error.InvalidMetadataApplyBatch;
                 previous = entry.index;
             }
             var changes_preparation = false;
-            for (decoded, 0..) |entry, i| {
-                if (entry.index <= initial_index or entry.entry_type != .normal) continue;
+            for (decoded[start..], start..) |entry, i| {
+                if (entry.entry_type != .normal) continue;
                 const tag = transitionFrameTag(entry.data) orelse continue;
                 if (tag == @backingInt(TransitionTag.apply_relation_reconciliation)) {
                     if (changes_preparation) {
@@ -92739,11 +92736,14 @@ test "metadata replay catalog revision is independent of relation control delive
     var log = Log{ .alloc = scratch };
     const source = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/leader", .{tmp.sub_path});
     var expected: r.LiveRoot = undefined;
+    var signals: T.Capture = .{};
     {
         var leader = try ApplyStore.init(a, .{ .root_dir = source });
         defer leader.deinit();
+        try signals.register(&leader);
         try log.append(&leader, .{ .initialize_metadata_incarnation = T.incarnation });
         try log.append(&leader, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, activation, .{}) });
+        try log.append(&leader, .{ .upsert_restore_job = .{ .key = "\x00\x00__api_restore_jobs__:000000000000002a", .value = "retained" } });
         try log.control(&leader, .{ .adopt = activation });
         const epoch = (try leader.relationReconciliationWork(group)).epoch.?;
         const first = try r.State.initWithCoverage(group, try r.nextJobId(null), epoch, .constraint_names);
@@ -92763,21 +92763,49 @@ test "metadata replay catalog revision is independent of relation control delive
         try std.testing.expectEqual(@as(u64, 1), expected.claims);
     }
 
+    try std.testing.expect(signals.begins > 0 and signals.keys > 0);
+    try std.testing.expectEqual(signals.begins, signals.ends);
     // Each command was proposed only after the previous one applied. A
     // lagging voter can receive those same entries in a single Ready.
     for ([_]usize{ 2, log.entries.items.len }) |width| {
         const root = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/follower-{d}", .{ tmp.sub_path, width });
+        var observed: T.Capture = .{};
         {
             var follower = try ApplyStore.init(a, .{ .root_dir = root });
             defer follower.deinit();
-            var begin: usize = 0;
-            while (begin < log.entries.items.len) : (begin += width) {
-                try Log.apply(&follower, log.entries.items[begin..@min(log.entries.items.len, begin + width)]);
+            try observed.register(&follower);
+            if (width == log.entries.items.len) {
+                const entries = log.entries.items;
+                // A stale index between two new controls would move a cut
+                // backwards. Reject the envelope before applying any prefix.
+                try std.testing.expectError(error.InvalidMetadataApplyBatch, T.apply(&follower, group, &.{
+                    entries[0], entries[1], entries[2], entries[3], .{ .term = 1, .index = 0 }, entries[4],
+                }));
+                try std.testing.expectEqual(@as(u64, 0), try follower.durableAppliedIndex(group));
+                try std.testing.expectEqualDeep(T.Capture{}, observed);
+                // Crash after the first bounded verification pass. Reopen
+                // and retry the entire Ready, including the committed cuts.
+                const encoded = try @import("../../raft/state_machine/entries.zig").encodeCommittedEntries(scratch, entries);
+                try std.testing.expectError(error.CatalogPublicationProofPending, follower.snapshotBuilder().applyBatch(.{
+                    .group_id = group,
+                    .commit_index = entries.len,
+                    .entries_bytes = encoded,
+                }));
+                try std.testing.expectEqual(entries.len - 2, try follower.durableAppliedIndex(group));
+                try std.testing.expect(observed.keys > 0);
+            } else {
+                var begin: usize = 0;
+                while (begin < log.entries.items.len) : (begin += width) {
+                    try Log.apply(&follower, log.entries.items[begin..@min(log.entries.items.len, begin + width)]);
+                }
             }
         }
         var reopened = try ApplyStore.init(a, .{ .root_dir = root });
         defer reopened.deinit();
+        try observed.register(&reopened);
         try Log.apply(&reopened, log.entries.items);
+        try Log.apply(&reopened, log.entries.items);
+        try std.testing.expectEqualDeep(signals, observed);
         var read = try reopened.store.beginReadTxn();
         defer read.abort();
         const live = (try r.LiveStore(docstore.DocStore.Txn).open(&read, group)) orelse return error.TestExpectedPublishedRoot;
@@ -109605,14 +109633,14 @@ fn runManagedHiddenTableRecovery() !void {
             const reply = try store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = transfer_query });
             try std.testing.expect(reply.len <= checkpoint_policy.TransferAuthority.max_wire_bytes);
             const binding = try std.json.parseFromSliceLeaky(checkpoint_policy.TransferAuthority, scratch, reply, .{});
-            try binding.requireCurrent(tickets[0].file.entry.plan, requests[0].reporter, proof_query.peer);
+            try binding.requireCurrent(scratch, tickets[0].file.entry.plan, requests[0].reporter, proof_query.peer);
             try std.testing.expectEqual(active, binding.policy);
             try std.testing.expectEqual(tickets[1].file.entry.plan.identity, binding.peer);
             var stale_file_plan = binding.plan;
             stale_file_plan.expected.file_id[0] ^= 1;
-            try std.testing.expectError(error.StoreRootEnrollmentChanged, binding.requireCurrent(stale_file_plan, binding.reporter, proof_query.peer));
-            try std.testing.expectError(error.StoreRootEnrollmentChanged, binding.requireCurrent(binding.plan, binding.reporter + 1, proof_query.peer));
-            try std.testing.expectError(error.StoreRootEnrollmentChanged, binding.requireCurrent(binding.plan, binding.reporter, requests[2].identity.node_id));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, binding.requireCurrent(scratch, stale_file_plan, binding.reporter, proof_query.peer));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, binding.requireCurrent(scratch, binding.plan, binding.reporter + 1, proof_query.peer));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, binding.requireCurrent(scratch, binding.plan, binding.reporter, requests[2].identity.node_id));
             transfer_query.include_activation_intent = true;
             try std.testing.expectError(error.StoreRootEnrollmentChanged, store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = transfer_query }));
         }

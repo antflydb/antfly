@@ -92,11 +92,10 @@ pub const TransferAuthority = struct {
     reporter: u64,
     peer: @import("store_root_enrollment.zig").Identity,
 
-    pub fn requireCurrent(self: *const TransferAuthority, plan: @import("managed_table_file.zig").Plan, reporter: u64, peer: u64) !void {
-        const commitment = plan.cohort_digest orelse return error.StoreRootEnrollmentChanged;
-        if (!std.meta.eql(self.plan, plan) or self.reporter != reporter or self.peer.node_id != peer or
-            peer == plan.identity.node_id or !std.crypto.timing_safe.eql([32]u8, self.policy.cohort, commitment))
+    pub fn requireCurrent(self: *const TransferAuthority, a: std.mem.Allocator, plan: @import("managed_table_file.zig").Plan, reporter: u64, peer: u64) !void {
+        if (!std.meta.eql(self.plan, plan) or self.reporter != reporter or self.peer.node_id != peer or peer == plan.identity.node_id)
             return error.StoreRootEnrollmentChanged;
+        try self.policy.requirePlan(a, plan);
     }
 };
 
@@ -342,37 +341,48 @@ test "managed checkpoint activation transfer requires the current reservation an
     remote.node_id -= 1;
     remote.store_id -= 1;
     const pin: enrollment.PqPin = .{ .key_id = @splat(255), .public_key = @splat(255) };
+    const file = @import("managed_table_file.zig");
+    const plan: file.Plan = .{
+        .identity = local_identity,
+        .group = .{
+            .metadata_incarnation = local_identity.metadata_incarnation,
+            .metadata_group_id = wide,
+            .group_id = wide - 1,
+            .namespace = .{ .table_id = wide, .shard_id = wide, .range_id = wide },
+        },
+        .replica_id = wide,
+        .primary_policy = @splat(255),
+        .policy_id = @splat(255),
+        .policy_digest = @splat(255),
+        .expected = .{ .file_id = @splat(255), .owner_binding = @splat(255), .installed_digest = @splat(255) },
+        .cohort_digest = @splat(255),
+    };
     const reply: TransferAuthority = .{
-        .policy = .{ .cohort = @splat(255), .policy_revision = wide, .local = pin, .remote = pin },
+        .policy = .{
+            .cohort = @splat(255),
+            .file_plan_digest = try file.ReservationOffer.digest(a, plan),
+            .policy_revision = wide,
+            .local = pin,
+            .remote = pin,
+        },
         .reporter = wide,
         .peer = remote,
-        .plan = .{
-            .identity = local_identity,
-            .group = .{
-                .metadata_incarnation = local_identity.metadata_incarnation,
-                .metadata_group_id = wide,
-                .group_id = wide - 1,
-                .namespace = .{ .table_id = wide, .shard_id = wide, .range_id = wide },
-            },
-            .replica_id = wide,
-            .primary_policy = @splat(255),
-            .policy_id = @splat(255),
-            .policy_digest = @splat(255),
-            .expected = .{ .file_id = @splat(255), .owner_binding = @splat(255), .installed_digest = @splat(255) },
-            .cohort_digest = @splat(255),
-        },
+        .plan = plan,
     };
     const bytes = try std.json.Stringify.valueAlloc(a, reply, .{});
     defer a.free(bytes);
     try std.testing.expect(bytes.len <= TransferAuthority.max_wire_bytes);
     const parsed = try std.json.parseFromSlice(TransferAuthority, a, bytes, .{});
     defer parsed.deinit();
-    try parsed.value.requireCurrent(reply.plan, wide, remote.node_id);
+    try parsed.value.requireCurrent(a, reply.plan, wide, remote.node_id);
+    var stale = parsed.value;
+    stale.policy.file_plan_digest[0] ^= 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, stale.requireCurrent(a, reply.plan, wide, remote.node_id));
     var other = reply.plan;
     other.expected.file_id[0] ^= 1;
-    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(other, wide, remote.node_id));
-    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(reply.plan, wide - 1, remote.node_id));
-    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(reply.plan, wide, local_identity.node_id));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(a, other, wide, remote.node_id));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(a, reply.plan, wide - 1, remote.node_id));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(a, reply.plan, wide, local_identity.node_id));
     const ordinary = try std.json.Stringify.valueAlloc(a, reply.policy, .{});
     defer a.free(ordinary);
     try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(TransferAuthority, a, ordinary, .{}));

@@ -17230,7 +17230,7 @@ pub const DataServer = struct {
         if (bytes.len == 0 or bytes.len > policy.TransferAuthority.max_wire_bytes) return error.InvalidCheckpointVerifier;
         const live = try std.json.parseFromSlice(policy.TransferAuthority, self.alloc, bytes, .{});
         defer live.deinit();
-        try live.value.requireCurrent(plan, request.reporter, peer);
+        try live.value.requireCurrent(self.alloc, plan, request.reporter, peer);
         const revision = live.value.policy.policy_revision orelse return error.CheckpointProofDowngrade;
         try publication.floor.retained.observe(revision);
         if (revision != active.revision or !std.meta.eql(live.value.policy.cohort, active.cohort))
@@ -23608,7 +23608,7 @@ pub const DataServer = struct {
         if (authority_bytes.len == 0 or authority_bytes.len > checkpoint_policy.TransferAuthority.max_wire_bytes) return error.InvalidCheckpointVerifier;
         const policy = try std.json.parseFromSlice(checkpoint_policy.TransferAuthority, a, authority_bytes, .{});
         defer policy.deinit();
-        try policy.value.requireCurrent(mounted.plan, mounted.reporter, peer);
+        try policy.value.requireCurrent(a, mounted.plan, mounted.reporter, peer);
         const verified = &policy.value.policy;
         const revision = verified.policy_revision orelse return error.CheckpointProofDowngrade;
         const peers: [2]Retention.Enrollment = if (role == .source)
