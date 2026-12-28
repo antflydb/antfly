@@ -70,21 +70,21 @@ pub const ReaderIo = struct {
     pub fn sample() ReaderIo {
         const io = WorkerIo.get();
         var result: ReaderIo = undefined;
-        inline for (std.meta.fields(ReaderIo)) |field|
-            @field(result, field.name) = @field(io.*, field.name);
+        inline for (@typeInfo(ReaderIo).@"struct".field_names) |field|
+            @field(result, field) = @field(io.*, field);
         return result;
     }
 
     pub fn elapsed(start: ReaderIo) ReaderIo {
         var result = sample();
-        inline for (std.meta.fields(ReaderIo)) |field|
-            @field(result, field.name) -%= @field(start, field.name);
+        inline for (@typeInfo(ReaderIo).@"struct".field_names) |field|
+            @field(result, field) -%= @field(start, field);
         return result;
     }
 
     pub fn add(self: *ReaderIo, other: ReaderIo) void {
-        inline for (std.meta.fields(ReaderIo)) |field|
-            @field(self.*, field.name) +|= @field(other, field.name);
+        inline for (@typeInfo(ReaderIo).@"struct".field_names) |field|
+            @field(self.*, field) +|= @field(other, field);
     }
 };
 
