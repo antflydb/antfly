@@ -461,6 +461,74 @@ pub const PreparedRetirement = struct {
     }
 };
 
+test "ordered artifact inventory full text backfill selects only published chunks across scopes" {
+    const a = std.testing.allocator;
+    const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/chunk-backfill", .{tmp.sub_path});
+    defer a.free(path);
+    var db = try db_mod.DB.open(a, path, .{ .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.setSchemaJson(a, "{}");
+    try db.addEnrichment(.{ .name = "chunks", .kind = .chunk, .field = "text", .chunk_size = 64 });
+    try db.addEnrichment(.{ .name = "default_chunks", .kind = .chunk, .field = "text", .chunk_size = 64, .full_text_index = true });
+    try db.addIndex(.{ .name = "implicit", .kind = .full_text, .config_json = "{\"field\":\"text\"}" });
+    try db.addIndex(.{ .name = "parts", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"chunks\"}]}" });
+    const store = db.core.store;
+    const doc = "doc\x00x";
+    const authority: publication.Authority = .{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) };
+    const rows = [_][]const u8{
+        "{\"text\":\"selected first\",\"_mime_type\":\"text/plain\"}",
+        "{\"text\":\"obsolete\",\"_mime_type\":\"image/png\"}",
+        "{\"text\":\"selected last\",\"_mime_type\":\"text/plain\"}",
+    };
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try @import("../source_authority.zig").bind(&txn, .native, authority.namespace);
+        try publication.stageAuthority(&txn, .{ .mode = .activate, .namespace = authority.namespace, .authority_epoch = authority.epoch, .catalog_digest = authority.catalog_digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) });
+        const included = try keys.chunkArtifactKeyAlloc(a, doc, "default_chunks", 0);
+        defer a.free(included);
+        try txn.put(included, rows[0]);
+        const media = try keys.chunkArtifactKeyAlloc(a, doc, "default_chunks", 1);
+        defer a.free(media);
+        try txn.put(media, rows[1]);
+        for ([_]?[]const u8{ null, "a\x00b", "empty", "legacy" }) |unit| {
+            const stale = if (unit) |id| try keys.documentUnitChunkArtifactKeyAlloc(a, doc, "chunks", id, 10) else try keys.chunkArtifactKeyAlloc(a, doc, "chunks", 10);
+            defer a.free(stale);
+            const legacy = unit != null and std.mem.eql(u8, unit.?, "legacy");
+            try txn.put(stale, if (legacy) rows[0] else "{\"text\":\"obsolete\"}");
+            if (legacy) continue;
+            const scope = try manifest.scopedKeyAlloc(a, doc, "chunks", unit);
+            defer a.free(scope);
+            const empty = unit != null and std.mem.eql(u8, unit.?, "empty");
+            for (1..3) |incarnation| {
+                var builder = manifest.Builder.init();
+                if (!empty) for (rows, 0..) |row, i| try builder.append(@intCast(i), row);
+                var plan = try generations.Plan.init(a, scope, try generations.Spec.init(authority, scope, @splat(3), builder.finish(), incarnation));
+                defer plan.deinit();
+                _ = try plan.begin(&txn);
+                if (!empty) {
+                    var append = try generations.PreparedAppend.init(a, &plan, try plan.load(&txn), &rows);
+                    defer append.deinit();
+                    _ = try append.stage(&plan, &txn);
+                }
+                if (incarnation == 1) _ = try plan.publish(&txn, null, struct {
+                    pub fn validate(_: @This(), _: anytype) !void {}
+                }{});
+            }
+        }
+        try txn.commit();
+    }
+    try std.testing.expectEqual(5, try db.core.index_manager.resetFullTextIndexForArtifactRebuild(store, "parts"));
+    var result = try db.search(a, .{ .return_mode = .member, .index_name = "parts", .full_text = .{ .match = .{ .field = "text", .text = "selected" } }, .limit = 8 });
+    defer result.deinit();
+    try std.testing.expectEqual(5, result.total_hits);
+    // Only default_chunks opted in, and its binary member is a text deletion.
+    try std.testing.expectEqual(1, try db.core.index_manager.resetFullTextIndexForArtifactRebuild(store, "implicit"));
+}
+
 test "ordered artifact inventory named extraction directory resumes lookup enumeration and metadata-only retirement" {
     const alloc = std.testing.allocator;
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
