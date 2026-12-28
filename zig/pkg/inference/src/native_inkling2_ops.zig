@@ -403,8 +403,9 @@ fn hostLogits(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, logit
 
 /// `--check-rows N`: decode greedily one row a step on one sequence, then
 /// feed the same tokens to a second sequence in steps of up to N rows that
-/// commit varying prefixes, and compare every row's logits with the one-row
-/// step's bit for bit. Prints the first mismatches and a summary.
+/// commit varying prefixes, with other tokens in the rows past each prefix,
+/// and compare every kept row's logits with the one-row step's bit for bit.
+/// Prints the first mismatches and a summary.
 fn checkRows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model: *const inkling2.Model, prompt: []const i32, max_tokens: usize, rows: u32) !void {
     const vocab: usize = model.text.unpadded_vocab_size;
     const total = prompt.len + max_tokens;
@@ -445,11 +446,19 @@ fn checkRows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model:
     position = 0;
     while (position < tokens.items.len) {
         const take: u32 = @intCast(@min(rows, tokens.items.len - position));
-        var pending = try inkling2.stepRows(cb, allocator, model, &multi, tokens.items[position..][0..take], null);
+        const keep_options = [_]u32{ 1, rows, rows -| 1, rows / 2, 2 };
+        const keep: u32 = @max(1, @min(take, keep_options[pattern % keep_options.len]));
+        pattern += 1;
+        // Rows past the kept prefix carry other tokens, as a rejected
+        // speculative block does: what they leave behind must not reach the
+        // kept rows or later steps.
+        var fed: [inkling2.max_step_rows]u32 = undefined;
+        for (fed[0..take], tokens.items[position..][0..take], 0..) |*t, id, r| t.* = if (r < keep) id else (id + 1 + @as(u32, @intCast(r))) % @as(u32, @intCast(vocab));
+        var pending = try inkling2.stepRows(cb, allocator, model, &multi, fed[0..take], null);
         defer pending.deinit();
         const values = try hostLogits(cb, allocator, pending.logits.?);
         defer allocator.free(values);
-        for (0..take) |r| {
+        for (0..keep) |r| {
             const expected = reference.items[position + r];
             const got = values[r * vocab ..][0..vocab];
             compared_rows += 1;
@@ -468,9 +477,6 @@ fn checkRows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model:
             if (best_a != best_b) argmax_mismatches += 1;
             max_diff = @max(max_diff, row_diff);
         }
-        const keep_options = [_]u32{ 1, rows, rows -| 1, rows / 2, 2 };
-        const keep: u32 = @max(1, @min(take, keep_options[pattern % keep_options.len]));
-        pattern += 1;
         try pending.commit(keep);
         position += keep;
     }
