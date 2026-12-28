@@ -76,11 +76,14 @@ def comparable(load, previous, cpus):
     return max(loads) <= cpus / 2 and max(loads) - min(loads) <= cpus / 4
 
 
-def qualification_kind(size, layout, reader_period_ms, data_control_tick_ms):
+def qualification_kind(
+    size, layout, reader_period_ms, data_control_tick_ms, *, unique_documents=False
+):
     # A lower request rate can hide stalls. Only the original fixed-rate
     # and saturation workloads have release targets. Keep controls separate.
     if (
         size != "release"
+        or unique_documents
         or reader_period_ms not in (0, 100)
         or data_control_tick_ms not in (5, 100)
     ):
@@ -391,6 +394,11 @@ def main():
         help="preserve the original sparse hot ranges or seed all initial ranges evenly",
     )
     parser.add_argument(
+        "--unique-documents",
+        action="store_true",
+        help="diagnostic only, give each row a distinct time within its original hour",
+    )
+    parser.add_argument(
         "--release-line",
         type=Path,
         help="additional clean origin/v0.3.x checkout for upgrade comparisons",
@@ -436,7 +444,11 @@ def main():
     if args.reader_period_ms < 0:
         parser.error("Reader cadence cannot be negative")
     scope = qualification_kind(
-        args.size, args.layout, args.reader_period_ms, args.data_control_tick_ms
+        args.size,
+        args.layout,
+        args.reader_period_ms,
+        args.data_control_tick_ms,
+        unique_documents=args.unique_documents,
     )
     check_targets = scope != "diagnostic"
     baseline, output = args.baseline.resolve(), args.output.resolve()
@@ -475,6 +487,7 @@ def main():
         candidate=candidate,
         size=args.size,
         layout=args.layout,
+        unique_documents=args.unique_documents,
         workload="serial"
         if args.serial
         else "isolated"
@@ -641,6 +654,7 @@ def main():
                     ANTFLY_READER_PERIOD_MS=str(args.reader_period_ms),
                     ANTFLY_COMPARISON_SIZE=args.size,
                     ANTFLY_COMPARISON_LAYOUT=args.layout,
+                    ANTFLY_COMPARISON_UNIQUE_DOCUMENTS=str(int(args.unique_documents)),
                     ANTFLY_COMPARISON_REPORT=str(report),
                 ),
                 stdout=log,

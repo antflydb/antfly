@@ -4159,6 +4159,56 @@ def comparison_fields(layout):
     return hours, prefixes
 
 
+def comparison_documents(hours, prefixes, ids, shift, *, unique_documents=False):
+    if unique_documents:
+        ids = tuple(ids)
+    docs = hourly_documents(hours, prefixes, ids, shift)
+    if unique_documents:
+        # An absolute row ID in centiseconds survives seed chunk boundaries
+        # and partial replacements. Add three bytes, keep the same hour and
+        # leave /other unchanged for the two forced scan predicates.
+        for i, doc in zip(ids, docs.values(), strict=True):
+            seconds, fraction = divmod(i, 100)
+            minute, second = divmod(seconds, 60)
+            assert 0 <= minute < 60
+            doc["at"] = f"{doc['at'][:14]}{minute:02}:{second:02}.{fraction:02}Z"
+    return docs
+
+
+@pytest.mark.parametrize("layout", ["skewed", "balanced"])
+def test_unique_comparison_preserves_hourly_workload(layout):
+    hours, prefixes = comparison_fields(layout)
+    scope = comparison_runner()["qualification_kind"]
+    for period in (0, 100):
+        kind = scope("release", layout, period, 5, unique_documents=True)
+        assert kind == "diagnostic"
+
+    ordinary, unique = {}, {}
+    # Include seed chunk and minute boundaries, both batch sizes and the
+    # final single-row sentinel. Check the entire mixed population each time.
+    for ids, shift in (
+        (range(120), 0),
+        ([4999, 5000, 5999], 0),
+        ([6000, 119999], 0),
+        (range(24), 1),
+        (range(120), 2),
+        ([0], 3),
+    ):
+        docs = comparison_documents(hours, prefixes, ids, shift)
+        assert docs == hourly_documents(hours, prefixes, ids, shift)
+        ordinary.update(docs)
+        unique.update(
+            comparison_documents(hours, prefixes, ids, shift, unique_documents=True)
+        )
+        assert unique.keys() == ordinary.keys()
+        assert len({doc["at"] for doc in unique.values()}) == len(ordinary)
+        for key, doc in unique.items():
+            stamp = time.strptime(doc["at"], "%Y-%m-%dT%H:%M:%S.%fZ")
+            assert time.strftime("%Y-%m-%dT%H:00:00Z", stamp) == ordinary[key]["at"]
+            assert doc["other"] == ordinary[key]["other"]
+            assert len(doc["at"]) == len(ordinary[key]["at"]) + 3
+
+
 def initial_boundaries(shards):
     # tables.zig compares raw key bytes with lowercase ASCII hex boundaries.
     # Both comparison shard counts divide 256 so the low byte is omitted.
@@ -4632,6 +4682,9 @@ def test_hourly_comparison(stateful_api):
         os.environ["ANTFLY_COMPARISON_SIZE"]
     ]
     layout = os.getenv("ANTFLY_COMPARISON_LAYOUT", "skewed")
+    unique = os.getenv("ANTFLY_COMPARISON_UNIQUE_DOCUMENTS", "0")
+    assert unique in ("0", "1")
+    unique_documents = unique == "1"
     hours, prefixes = comparison_fields(layout)
     seed_rows_by_range = [0] * shards
     expected = Counter({h: rows // 24 for h in hours})
@@ -4686,7 +4739,9 @@ def test_hourly_comparison(stateful_api):
         nonlocal seed_keys
         # Keep setup and the final visibility sentinel fully indexed.
         # Only the timed replacement loop varies the acknowledgment level.
-        docs = hourly_documents(hours, prefixes, ids, shift)
+        docs = comparison_documents(
+            hours, prefixes, ids, shift, unique_documents=unique_documents
+        )
         confirm_batch(
             api,
             name,
@@ -4711,6 +4766,7 @@ def test_hourly_comparison(stateful_api):
                         rows=rows,
                         shards=shards,
                         layout=layout,
+                        unique_documents=unique_documents,
                         seed_rows_by_range=seed_rows_by_range,
                         seed_receipts=seed_receipts,
                         stopped=dict(failure, seed_offset=start),
@@ -4727,7 +4783,11 @@ def test_hourly_comparison(stateful_api):
         count_seed_ranges(seed_rows_by_range, seed_keys)
         seed_keys = None
 
-    print(f"layout={layout} seed_rows_by_range={seed_rows_by_range}", flush=True)
+    print(
+        f"layout={layout} seed_rows_by_range={seed_rows_by_range} "
+        f"unique_documents={unique_documents}",
+        flush=True,
+    )
     assert sum(seed_rows_by_range) == rows
     if layout == "balanced":
         assert seed_rows_by_range == [rows // shards] * shards
@@ -5068,6 +5128,7 @@ def test_hourly_comparison(stateful_api):
         pause_seconds=pause_ns / 1e9,
         replacement_sync=sync,
         layout=layout,
+        unique_documents=unique_documents,
         seed_rows_by_range=seed_rows_by_range,
         reader_mode=reader_mode,
         pauses=pauses,
