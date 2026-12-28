@@ -99801,7 +99801,19 @@ test "db text totals require presence for distinct native members in bounded mem
             try std.testing.expectEqual(1, try countPresentTextMembers(owner, alloc, snap, docs, .{}, &.{ .filter_query_json = term }));
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Check.run, .{ &db, snapshot, &subset });
+    // Arena reset may try to consolidate spare capacity. If the
+    // remaining work fits without that optional allocation, require
+    // exactly the same two totals. Every injected failure must balance.
+    var stable = @import("antfly_platform").allocator.StableTestAllocator{ .backing = a };
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(stable.allocator(), .{ .fail_index = fail_index });
+        Check.run(failing.allocator(), &db, snapshot, &subset) catch |err| {
+            if (err != error.OutOfMemory or !failing.has_induced_failure) return err;
+        };
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) break;
+    }
 
     // Sharing a body or deduplicating the final identity must not bypass
     // per-candidate verification work or the bounded known-key waiver.
