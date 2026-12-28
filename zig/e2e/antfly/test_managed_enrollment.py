@@ -7500,8 +7500,11 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
 
     def command(prefix):
         attempts[prefix.split()[0]] += 1
+        # Only the ticket request has stable SQL. EXECUTE and OBSERVE each
+        # embed a fresh ticket, so naming both for every row would fill the
+        # server's prepared-statement slots halfway through checkpoint replay.
         return writer.execute(
-            f"MANAGED WRITE {prefix} {statement}", params, prepare=True
+            f"MANAGED WRITE {prefix} {statement}", params, prepare=prefix == "PREPARE"
         )
 
     def receipt(prefix):
@@ -7622,7 +7625,11 @@ def test_managed_update_ticket_recovery(statement, params, tag, outcome):
             with pytest.raises(error):
                 _verified_managed_write(writer, statement, params, tag=tag)
         assert writer.execute.call_args_list == [
-            call(f"MANAGED WRITE {prefix} {statement}", params, prepare=True)
+            call(
+                f"MANAGED WRITE {prefix} {statement}",
+                params,
+                prepare=prefix == "PREPARE",
+            )
             for prefix, _ in steps
         ]
 
@@ -7663,6 +7670,41 @@ def test_managed_update_ticket_recovery(statement, params, tag, outcome):
         [prepare, lost, (observe, psycopg.errors.InsufficientPrivilege())],
         psycopg.errors.InsufficientPrivilege,
     )
+
+
+def test_checkpoint_suffix_reuses_only_the_ticket_request():
+    """Keep the post-transfer writer alive across a durable watermark."""
+    pytest.importorskip("psycopg")
+    writer = Mock()
+    receipt = Mock(description=[Mock()])
+    receipt.description[0].name = "managed_write"
+    applied = Mock(statusmessage="INSERT 0 1")
+    named = set()
+    statement = "INSERT INTO enrolled_records (_id, visits, notes) VALUES (%s, %s, %s)"
+
+    def execute(sql, params, *, prepare):
+        if prepare:
+            named.add(sql)
+        key = params[0]
+        if sql == f"MANAGED WRITE EXECUTE '{key}' {statement}":
+            return applied
+        if sql == f"MANAGED WRITE PREPARE {statement}":
+            result = {"state": "prepared", "ticket": key}
+        else:
+            assert sql == f"MANAGED WRITE OBSERVE '{key}' {statement}"
+            result = {"state": "committed", "outcome": "applied", "term": 3, "index": 7}
+        receipt.fetchall.return_value = [(json.dumps(result),)]
+        return receipt
+
+    writer.execute.side_effect = execute
+    for i in range(65):
+        assert (
+            _verified_managed_write(
+                writer, statement, (f"row-{i}", 31, b"notes"), tag="INSERT 0 1"
+            )
+            == 7
+        )
+    assert named == {f"MANAGED WRITE PREPARE {statement}"}
 
 
 def test_clustered_managed_relational_range_reads(
