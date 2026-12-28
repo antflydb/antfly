@@ -619,6 +619,20 @@ test "catalog delegation binds only the authority of the verified command" {
     try ordinary.authorizeDelegation(.{});
     try std.testing.expectEqual(ServiceToken.inherited, ordinary.serviceToken());
     try std.testing.expectEqual(ServiceToken.policy_status, publication.serviceToken());
+    const install: Call = .{ .policy_install_snapshot = .{
+        .table_id = 5,
+        .expected_generation = 1,
+        .expected_catalog_epoch = 7,
+        .expected_phase = .pending_install,
+        .owner_group_id = 8,
+        .expected_descriptor_digest = @splat(9),
+    } };
+    try std.testing.expectError(error.Forbidden, install.authorizeDelegation(.{}));
+    try std.testing.expectError(error.Forbidden, install.authorizeDelegation(grant));
+    const owner: Context = .{ .row_policy_install_authority = true };
+    try install.authorizeDelegation(owner);
+    try std.testing.expectError(error.Forbidden, fk.authorizeDelegation(owner));
+    try std.testing.expectError(error.Forbidden, index.authorizeDelegation(owner));
     const mount: Call = .{ .native_primary_preparation_cut = undefined };
     try std.testing.expectEqual(ServiceToken.preparation, mount.serviceToken());
     const receipt: Call = .{ .sql_catalog_outcome = undefined };

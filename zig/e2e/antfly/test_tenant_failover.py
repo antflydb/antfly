@@ -199,9 +199,10 @@ def _tenant_cluster(
         )
     elif mode == "quepaxa-protected":
         # Always use private fixture keys, including on hosts with default rings.
-        from test_backup_restore import _quepaxa_session_keys
+        from test_backup_restore import _isolate_session_auth, _quepaxa_session_keys
 
         work = protected_work or request.getfixturevalue("tmp_path").resolve()
+        _isolate_session_auth(monkeypatch, work)
         _quepaxa_session_keys(monkeypatch, work)
         cluster = TenantCluster(
             binary, backend="quepaxa", root_parent=work, protect_quepaxa_replica=True
@@ -292,6 +293,12 @@ def test_tenant_fixture_profile(monkeypatch, tmp_path, backend, protected):
             roles = ["PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT"]
             if backend == "quepaxa":
                 roles.append("METADATA")
+                auth = Path(cluster.process_env["ANTFLY_AUTH_DIRECTORY_KEYRING"])
+                assert auth == tmp_path / "AUTH.json" and auth.is_file()
+                assert auth.stat().st_mode & 0o077 == 0
+                assert not auth.samefile(
+                    cluster.process_env["ANTFLY_QUEPAXA_METADATA_KEYRING"]
+                )
             for role in roles:
                 ring = Path(
                     cluster.process_env[f"ANTFLY_{backend.upper()}_{role}_KEYRING"]
@@ -634,7 +641,10 @@ def _install_tenant_policy(
         )
         ddl(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
 
+    last_publication = None
+
     def serving():
+        nonlocal last_publication
         response = requests.post(
             base + "/internal/v1/system-catalog",
             json={"policy_publication_status": table_id},
@@ -653,9 +663,14 @@ def _install_tenant_policy(
             response.status_code == 503
             and response.text == "MetadataSnapshotUnavailable"
         ):
+            last_publication = (response.status_code, response.text)
             return None
         assert response.ok, (response.status_code, response.text[:200])
         stamp = response.json()
+        last_publication = stamp and {
+            field: stamp.get(field)
+            for field in ("phase", "table_id", "generation", "catalog_epoch")
+        }
         if stamp and stamp["phase"] == "active" and int(stamp["table_id"]) == table_id:
             return {
                 "table_id": table_id,
@@ -665,7 +680,12 @@ def _install_tenant_policy(
             }
 
     pin = wait_until(serving, timeout_s=60)
-    assert pin
+    if not pin:
+        failures = Counter(re.findall(r"row policy [^\n]*?err=(\w+)", c.debug_logs()))
+        pytest.fail(
+            f"tenant policy for {table_id} did not activate, "
+            f"last publication {last_publication!r}, errors {failures.most_common(5)}"
+        )
     if declarative:
         ddl(f"ALTER TABLE {table} SET TENANT KEY ({column})")
         assert serving() == pin
@@ -9610,14 +9630,31 @@ def test_tenant_catalog_replacement(tenant_cluster, monkeypatch):
                     offline_metadata=0,
                     timeout_s=45,
                 )
-                groups = {
-                    record["group_id"] for record in _recovery_snapshot(c, 2)["ranges"]
+                # A committed write needs a majority. The stopped inventory
+                # also needs the new apply store and primary on every voter.
+                from test_backup_restore import _assert_local_rows_at
+
+                current = wait_until(lambda: _recovery_snapshot(c, 2), timeout_s=45)
+                assert current is not None
+                table_id = c.table_ids["after_rebuild"]
+                probe_groups = {
+                    record["group_id"]
+                    for record in current["ranges"]
+                    if record["table_id"] == table_id
                 }
+                _assert_local_rows_at(
+                    c,
+                    current,
+                    c.data_urls,
+                    (table_id, probe_groups),
+                    {"probe": {"value": "committed"}},
+                )
+                groups = {record["group_id"] for record in current["ranges"]}
     finally:
         if not protected:
             c.restart_crashed_node(metadata=True, index=0)
     if protected:
-        from test_backup_restore import _rotate_stopped_metadata
+        from test_backup_restore import _rotate_stopped_metadata, _session_auth_roots
 
         # Only the replacement can carry the new commit to the cold quorum.
         stop_processes(c.data_procs, grace_s=30)
@@ -9640,6 +9677,7 @@ def test_tenant_catalog_replacement(tenant_cluster, monkeypatch):
             prior_root=parked,
             fleet_scopes=fleet_scopes,
             voter_generation=c.voter_generation,
+            auth_roots=_session_auth_roots(c),
         )
         check_data = _rotate_tenant_consensus(c, groups, rings)
         rejected = subprocess.run(

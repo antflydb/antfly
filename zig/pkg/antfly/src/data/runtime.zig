@@ -17463,17 +17463,16 @@ pub const DataServer = struct {
         if (page.value.next_key) |next| @memcpy(self.initial_fk_retirement_cursor[0..next.len], next);
     }
 
-    fn fetchRowPolicyInstallSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("antfly_local_sources").system_catalog_policies.InstallRequest) ![]u8 {
-        const self: *DataServer = @ptrCast(@alignCast(ptr));
+    fn fetchRowPolicyInstallSnapshot(self: *DataServer, alloc: std.mem.Allocator, request: @import("antfly_local_sources").system_catalog_policies.InstallRequest) ![]u8 {
         if (request.table_id == 0 or request.expected_generation == 0 or request.expected_catalog_epoch == 0 or request.owner_group_id == 0)
             return error.InvalidRowPolicyPublication;
         const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
-        // The local standalone catalog has no network service identity. This
-        // callback is reachable only from the private owner install path and
-        // carries its internal authority into that in-process catalog read.
+        // Only the validated owner install path may delegate this read.
+        // The remote catalog checks the same narrow grant as the local
+        // catalog before it signs the request with its service identity.
         const bytes = try self.status_source.systemCatalog(alloc, .{
             .deadline_ns = deadline,
-            .row_policy_install_authority = self.api_server_cfg.deployment_mode == .standalone,
+            .row_policy_install_authority = true,
         }, .{ .policy_install_snapshot = request });
         errdefer alloc.free(bytes);
         if (bytes.len == 0 or bytes.len > @import("antfly_local_sources").system_catalog_policies.max_install_snapshot_bytes)
@@ -27088,7 +27087,7 @@ pub const DataServer = struct {
         const scratch = arena.allocator();
         // The receiving voter fetches the exact immutable metadata decision.
         // Every replica applies those same bytes without consulting metadata.
-        const snapshot = fetchRowPolicyInstallSnapshot(self, scratch, request) catch |err| {
+        const snapshot = self.fetchRowPolicyInstallSnapshot(scratch, request) catch |err| {
             std.log.warn("row policy owner snapshot failed table_id={} err={s}", .{ request.table_id, @errorName(err) });
             return err;
         };
