@@ -386,7 +386,7 @@ pub const Module = struct {
         output: DeviceBuffer,
     };
 
-    const pair_outputs = 4;
+    const pair_outputs = 2;
     const gate_threads = 256;
 
     pub fn controllerAdmits(width: u32, rank: u32) bool {

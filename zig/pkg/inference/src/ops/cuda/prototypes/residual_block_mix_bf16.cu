@@ -753,7 +753,7 @@ extern "C" __global__ void antfly_normalized_pair_row_rms_accumulate_input_vjp_f
 }
 namespace antfly_residual_row8 {
 constexpr unsigned max_warps = 32u;
-constexpr unsigned pair_outputs = 4u;
+constexpr unsigned pair_outputs = 2u;
 constexpr unsigned gate_threads = 256u;
 
 // Sums `count` (at most N) values over the block. `partial` holds
@@ -770,14 +770,15 @@ __device__ __forceinline__ void row8_sum(float (&value)[N], unsigned count, floa
             if (k < count) partial[k * max_warps + warp] = value[k];
     }
     __syncthreads();
+    // The warp partials sum with the same shuffle-down tree, every warp
+    // reading them at once, so the block sum costs one more warp sum.
     const unsigned warps = blockDim.x >> 5;
     #pragma unroll
-    for (unsigned k = 0; k < N; ++k) {
-        if (k >= count) continue;
-        float total = 0.0f;
-        for (unsigned w = 0; w < warps; ++w) total += partial[k * max_warps + w];
-        value[k] = total;
-    }
+    for (unsigned k = 0; k < N; ++k)
+        value[k] = k < count && lane < warps ? partial[k * max_warps + lane] : 0.0f;
+    #pragma unroll
+    for (unsigned k = 0; k < N; ++k)
+        if (k < count) value[k] = __shfl_sync(0xffffffffu, antfly_row_warp_sum(value[k]), 0);
 }
 
 __device__ __forceinline__ void load8(const __nv_bfloat16* source, float (&value)[8]) {

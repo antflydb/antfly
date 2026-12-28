@@ -1168,8 +1168,8 @@ pub const cuda_source =
 /// 16-byte load per BF16 source (two for F32), and the block has `width / 8`
 /// threads rounded up to whole warps (288 at hidden 2,304). A row sum is
 /// the thread's eight terms in order, the shuffle-down warp sum, then the
-/// warp partials added in warp order by every thread, so a row's bits do
-/// not depend on how many rows a launch carries. Each kernel reads its
+/// same shuffle-down sum over the warp partials (every warp reads them at
+/// once), so a row's bits do not depend on how many rows a launch carries. Each kernel reads its
 /// sources once and holds them in registers between its reductions.
 ///
 /// - `antfly_mix_residual_blocks_row8_bf16`: the depth mix of up to eight
@@ -1177,7 +1177,7 @@ pub const cuda_source =
 ///   out, one pass.
 /// - `antfly_controller_pair_down_row8_bf16`: the two-source bank mix, the
 ///   RMS pair of destination and message rounded to BF16, and the rank
-///   projection of that pair (`down`, `[rank, 2 * width]`), four rank
+///   projection of that pair (`down`, `[rank, 2 * width]`), two rank
 ///   outputs a block; the first block of a row also publishes the message
 ///   (and, when asked, the BF16 pair).
 /// - `antfly_controller_gates_blend_f32`: the gain and forget projections of
@@ -1189,7 +1189,7 @@ pub const cuda_source =
 pub const cuda_row8_source =
     \\namespace antfly_residual_row8 {
     \\constexpr unsigned max_warps = 32u;
-    \\constexpr unsigned pair_outputs = 4u;
+    \\constexpr unsigned pair_outputs = 2u;
     \\constexpr unsigned gate_threads = 256u;
     \\
     \\// Sums `count` (at most N) values over the block. `partial` holds
@@ -1206,14 +1206,15 @@ pub const cuda_row8_source =
     \\            if (k < count) partial[k * max_warps + warp] = value[k];
     \\    }
     \\    __syncthreads();
+    \\    // The warp partials sum with the same shuffle-down tree, every warp
+    \\    // reading them at once, so the block sum costs one more warp sum.
     \\    const unsigned warps = blockDim.x >> 5;
     \\    #pragma unroll
-    \\    for (unsigned k = 0; k < N; ++k) {
-    \\        if (k >= count) continue;
-    \\        float total = 0.0f;
-    \\        for (unsigned w = 0; w < warps; ++w) total += partial[k * max_warps + w];
-    \\        value[k] = total;
-    \\    }
+    \\    for (unsigned k = 0; k < N; ++k)
+    \\        value[k] = k < count && lane < warps ? partial[k * max_warps + lane] : 0.0f;
+    \\    #pragma unroll
+    \\    for (unsigned k = 0; k < N; ++k)
+    \\        if (k < count) value[k] = __shfl_sync(0xffffffffu, antfly_row_warp_sum(value[k]), 0);
     \\}
     \\
     \\__device__ __forceinline__ void load8(const __nv_bfloat16* source, float (&value)[8]) {
