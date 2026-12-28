@@ -15,6 +15,7 @@
 
 """Recover an activated write after losing an unresolved participant's leader."""
 
+import json
 import os
 import re
 import shutil
@@ -356,6 +357,126 @@ class ParticipantGate(split.DebtGate):
             groups = {group for _, group in self.blocked_resolutions}
             assert coordinator not in groups
             return min(map(int, groups))
+
+
+def handoff_stages(paths, group):
+    # A failed enqueue and a missed reply after enqueue may both be HTTP 503.
+    # This fixture submits one proposal. Its indexed seed has no handoff.
+    pattern = re.compile(
+        r"statement_handoff side=(owner|coordinator) "
+        r"stage=(observation|validation|enqueue|receipt|submit) group=(\d+) "
+        r"(?:elapsed_ns=(\d{1,20}) )?cause=([A-Za-z0-9_]{1,80})\s*$",
+        re.MULTILINE,
+    )
+    for node, path in enumerate(paths):
+        try:
+            with path.open("rb") as stream:
+                stream.seek(max(0, path.stat().st_size - 65536))
+                tail = stream.read(65536).decode(errors="replace")
+        except OSError:
+            continue
+        for match in pattern.finditer(tail):
+            side, stage, target, elapsed, cause = match.groups()
+            if target == group:
+                yield dict(
+                    node=node,
+                    side=side,
+                    stage=stage,
+                    elapsed_ns=int(elapsed) if elapsed else None,
+                    cause=cause,
+                )
+
+
+def handoff_evidence(fault, frontend, voters, dropped, paths=()):
+    # drop_reply is called only after a 2xx response. Correlate the actual
+    # wire attempt with the current decision, excluding the indexed seed.
+    # Reuse the proxy's bounded, redacted evidence without adding RPCs.
+    result = {"frontend": frontend - 4, "dropped": list(dropped)}
+    with fault.lock:
+        if len(fault.committed_decisions) != 1:
+            return dict(result, phase="decision_unconfirmed")
+        (decision,) = fault.committed_decisions
+        group = fault.transaction_coordinators[decision]
+    trace = fault.resolution_evidence
+    with trace.lock:
+        txn = trace.alias("txn", json.loads(decision))
+        coordinator = trace.alias("group", group)
+    if txn is None or coordinator is None:
+        return dict(result, phase="identity_unavailable")
+    peers = sorted(node - 4 for node in voters.get(int(group), ()))
+    rows = [row for row in trace.snapshot() if row["txn"] == txn]
+    handoffs = [row for row in rows if row.get("probe") == "handoff"]
+    result.update(
+        txn=txn,
+        coordinator=coordinator,
+        coordinator_peers=peers,
+        resolutions=[row for row in rows if row["op"] == "txn-resolve"][:4],
+        observations=[row for row in rows if row.get("probe") == "participant"][-4:],
+        handoffs=handoffs[:4],
+        requests=len(handoffs),
+        stages=list(handoff_stages(paths, group))[-6:],
+    )
+    if not handoffs:
+        return dict(result, phase="handoff_unobserved")
+    if len(handoffs) != 1:
+        return dict(result, phase="handoff_redispatched")
+    (event,) = handoffs
+    if event["group"] != coordinator or event["owner"] not in peers:
+        return dict(result, phase="wrong_coordinator")
+    # Rejection and a lost reply are different observations. A 503 does
+    # not by itself establish whether a recovery job was enqueued.
+    if "owner_http" not in event:
+        return dict(result, phase="no_owner_response")
+    if event["owner_http"] != 200:
+        return dict(result, phase="owner_non_200")
+    if dropped != [event["owner"]] or event["transport"] != "reply_dropped":
+        return dict(result, phase="receipt_not_dropped")
+    return dict(result, phase="receipt_dropped")
+
+
+def test_handoff_evidence_separates_owner_failure_from_lost_receipt(tmp_path):
+    fault = split.recovery.OwnerLinkFault("transaction_resolve")
+    trace = fault.resolution_evidence
+    decision = "a" * 32
+    fault.committed_decisions.add(json.dumps(decision))
+    fault.transaction_coordinators[json.dumps(decision)] = "73"
+    voters = {73: {5, 6, 8}, 81: {4, 7, 10}}
+    path = "/internal/v1/groups/73/tables/private/txn-status"
+    headers = {"X-Antfly-Statement-Participant": "handoff-1"}
+
+    def request(txn, peer=1):
+        body = {"coordinator": {"participant_id_hex": list(txn.encode())}}
+        return trace.begin(peer, path, headers, body)
+
+    request("b" * 32)
+    assert handoff_evidence(fault, 9, voters, [])["phase"] == "handoff_unobserved"
+    event = request(decision)
+    assert handoff_evidence(fault, 9, voters, [])["phase"] == "no_owner_response"
+    reply = requests.Response()
+    reply.status_code = 503
+    reply._content = b"decision delivery unavailable"
+    trace.mark(event, "reply_sent", reply)
+    log = tmp_path / "owner.log"
+    log.write_text(
+        "statement_handoff side=owner stage=enqueue group=73 elapsed_ns=100 cause=TimelineHintActive\n"
+        "statement_handoff side=owner stage=receipt group=81 cause=Timeout\n"
+        "statement_handoff side=coordinator stage=submit group=73 cause=Timeout private\n"
+    )
+    evidence = handoff_evidence(fault, 9, voters, [], [log])
+    assert evidence["phase"] == "owner_non_200" and evidence["requests"] == 1
+    (failed,) = evidence["stages"]
+    assert failed["stage"] == "enqueue" and failed["cause"] == "TimelineHintActive"
+    assert failed["elapsed_ns"] == 100
+    assert evidence["handoffs"][0]["cause"] == "delivery_unavailable"
+    assert "private" not in repr(evidence) and decision not in repr(evidence)
+    request(decision)
+    assert handoff_evidence(fault, 9, voters, [1])["phase"] == "handoff_redispatched"
+
+    for peer, phase in ((0, "wrong_coordinator"), (1, "receipt_dropped")):
+        trace = fault.resolution_evidence = split.recovery.ResolutionEvidence()
+        event = request(decision, peer)
+        trace.mark(event, "reply_dropped", owner_http=200)
+        assert handoff_evidence(fault, 9, voters, [peer])["phase"] == phase
 
 
 def test_disjoint_commit_requires_current_decision_on_each_coordinator_voter(tmp_path):
@@ -848,10 +969,20 @@ def exercise_participant_loss(
                 )
             finally:
                 owner_link_fault.drop_reply = original_drop
+                if cut == "lost_ack":
+                    evidence = handoff_evidence(
+                        owner_link_fault,
+                        frontend,
+                        voters,
+                        attempts,
+                        cluster.data_log_paths,
+                    )
+                    print("proposal handoff", evidence, flush=True)
             if cut == "lost_ack":
                 # A successful enqueue with an ambiguous response still owns
                 # the original decision. Never redispatch the handoff.
-                assert len(attempts) == 1, attempts
+                assert len(attempts) == 1, evidence
+                assert evidence["phase"] == "receipt_dropped", evidence
             if cut in ("proposal", "lost_ack"):
                 # The blocked follower keeps the coordinator decision live.
                 # A lost reply must recover its floor by readback alone.
