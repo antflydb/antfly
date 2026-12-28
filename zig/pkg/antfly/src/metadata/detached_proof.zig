@@ -38,6 +38,18 @@ pub fn validateSignatureEncoding(signature: *const EncodedSignature) !void {
     _ = try decodeSignature(signature);
 }
 
+fn requiredBytes(encoded: ?[]const u8) !*const EncodedSignature {
+    const bytes = encoded orelse return error.Forbidden;
+    if (bytes.len != @sizeOf(EncodedSignature)) return error.Forbidden;
+    return bytes[0..@sizeOf(EncodedSignature)];
+}
+
+/// Borrow a variable-length receipt field before the catalog can resolve
+/// its key. The catalog still verifies the original bytes against enrollment.
+pub fn requireCanonicalSlice(encoded: ?[]const u8) !void {
+    try validateSignatureEncoding(try requiredBytes(encoded));
+}
+
 pub const Family = enum {
     index_owner_ack,
     index_target_claim,
@@ -251,9 +263,7 @@ pub const Family = enum {
     }
 
     pub fn requireSlice(self: Family, public: *const signing.PqPublicKey, encoded: ?[]const u8) !Evidence {
-        const bytes = encoded orelse return error.Forbidden;
-        if (bytes.len != @sizeOf(EncodedSignature)) return error.Forbidden;
-        return self.bind(public, bytes[0..@sizeOf(EncodedSignature)]);
+        return self.bind(public, try requiredBytes(encoded));
     }
 
     pub fn require(self: Family, public: *const signing.PqPublicKey, encoded: *const ?EncodedSignature) !Evidence {
@@ -283,6 +293,7 @@ comptime {
 }
 
 test "detached proof families preserve wire domains and reject substitution" {
+    try std.testing.expectError(error.Forbidden, requireCanonicalSlice(null));
     const families = comptime std.meta.tags(Family).*;
     const public = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(51))).public_key.toBytes();
     const pq: signing.PqIdentity = .{ .seed = @splat(51), .root_incarnation = 5, .key_id = signing.pqKeyId(&public) };
@@ -305,6 +316,9 @@ test "detached proof families preserve wire domains and reject substitution" {
         try std.testing.expectError(error.Forbidden, families[(i + 1) % families.len].bind(&public, &encoded).verify("receipt"));
         var malformed = encoded;
         malformed[0] = '!';
+        try requireCanonicalSlice(&encoded);
+        try std.testing.expectError(error.Forbidden, requireCanonicalSlice(encoded[1..]));
+        try std.testing.expectError(error.Forbidden, requireCanonicalSlice(&malformed));
         try std.testing.expectError(error.Forbidden, decodeSignature(&malformed));
     }
 }

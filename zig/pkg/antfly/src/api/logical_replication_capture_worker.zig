@@ -79,6 +79,16 @@ pub const ReceiptKind = enum {
         };
     }
 
+    pub fn requireLiveEncoding(comptime self: @This(), result: self.Result()) !void {
+        switch (self) {
+            .capacity => try result.requireLiveEncoding(),
+            .outbox => if (result) |receipt| try receipt.requireLiveEncoding(),
+            .terminal => if (result) |terminal| switch (terminal) {
+                inline else => |receipt| try receipt.requireLiveEncoding(),
+            },
+        }
+    }
+
     pub fn suffix(self: @This()) []const u8 {
         return switch (self) {
             .capacity => capacity_suffix,
@@ -122,13 +132,23 @@ pub const Driver = struct {
             .outbox_page => "read_page",
         };
         const callback = if (kind == .capture) self.methods.execute else @field(self.methods, name) orelse return error.UnsupportedOperation;
-        return Boundary.call(name, self.boundary_dispatch, callback, .{ self.ptr, a, table, request, context });
+        const result = try Boundary.call(name, self.boundary_dispatch, callback, .{ self.ptr, a, table, request, context });
+        switch (kind) {
+            .capture => switch (result) {
+                inline else => |receipt| try receipt.requireLiveEncoding(),
+            },
+            .collection => try result.requireLiveEncoding(),
+            .outbox_page => {},
+        }
+        return result;
     }
 
     pub fn observe(self: Driver, comptime kind: ReceiptKind, a: std.mem.Allocator, table: []const u8, request: anytype, context: Context) !kind.Result() {
         const name = "observe_" ++ @tagName(kind);
         const callback = @field(self.methods, name) orelse return error.UnsupportedOperation;
-        return Boundary.call(name, self.boundary_dispatch, callback, .{ self.ptr, a, table, request, context });
+        const result = try Boundary.call(name, self.boundary_dispatch, callback, .{ self.ptr, a, table, request, context });
+        try kind.requireLiveEncoding(result);
+        return result;
     }
 };
 
