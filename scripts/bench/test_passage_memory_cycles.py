@@ -114,6 +114,7 @@ class MemoryCycles(unittest.TestCase):
                 "passage_selected_read bytes=41",
                 "passage_output_admission kind=tables bytes=4096",
                 "passage_output_admission kind=postings bytes=8192",
+                "passage_output_admission kind=vector_directory bytes=12288",
                 "passage_ordered_reads calls=3 bytes=159 span=262144",
                 "passage_selected_read bytes=7",
             ]
@@ -127,6 +128,7 @@ class MemoryCycles(unittest.TestCase):
                 ordered_bytes=159,
                 tables_bytes=4096,
                 postings_bytes=8192,
+                vector_directory_bytes=12288,
             ),
         )
 

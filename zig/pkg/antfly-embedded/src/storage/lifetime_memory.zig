@@ -101,30 +101,70 @@ const OutputBudget = struct {
     until_ns: Atomic = .init(0),
 
     fn take(self: *@This(), now: u64, bytes: usize) bool {
-        if (bytes == 0 or bytes > burst) return false;
-        const cost = (@as(u64, bytes) * std.time.ns_per_s + refill - 1) / refill;
+        return self.claim(now, bytes, null) != 0;
+    }
+
+    // Full grants for the original writers. A trailing directory may use
+    // just the remaining whole pages, including after a large scan section.
+    fn claim(self: *@This(), now: u64, bytes: usize, page: ?usize) usize {
+        if (bytes == 0 or bytes > burst) return 0;
         const limit = now +| (burst / refill * std.time.ns_per_s);
         var seen = self.until_ns.load(.monotonic);
         while (true) {
             const start = @max(now, seen);
-            if (limit -| start < cost) return false;
-            seen = self.until_ns.cmpxchgWeak(seen, start + cost, .monotonic, .monotonic) orelse return true;
+            const room = limit -| start;
+            const grant = if (page) |unit|
+                std.mem.alignBackward(usize, @min(bytes, room * refill / std.time.ns_per_s), unit)
+            else
+                bytes;
+            if (grant == 0) return 0;
+            const cost = (@as(u64, grant) * std.time.ns_per_s + refill - 1) / refill;
+            if (room < cost) return 0;
+            seen = self.until_ns.cmpxchgWeak(seen, start + cost, .monotonic, .monotonic) orelse return grant;
         }
     }
 };
 
-pub const Output = enum { postings, tables };
+pub const Output = enum {
+    postings,
+    tables,
+    vector_directory,
+
+    fn budget(self: Output) *OutputBudget {
+        return switch (self) {
+            .postings, .vector_directory => &output_budgets[0],
+            .tables => &output_budgets[1],
+        };
+    }
+};
 var output_budgets: [2]OutputBudget = @splat(.{});
+
+test "lifetime pressure directory retention uses residual posting credit in whole pages" {
+    try std.testing.expect(Output.postings.budget() == Output.vector_directory.budget());
+    try std.testing.expect(Output.tables.budget() != Output.vector_directory.budget());
+    var budget: OutputBudget = .{};
+    const now = std.time.ns_per_s;
+    try std.testing.expect(budget.take(now, 15 * MiB));
+    try std.testing.expectEqual(MiB, budget.claim(now, 4 * MiB, 4096));
+    try std.testing.expectEqual(0, budget.claim(now, 4096, 4096));
+    try std.testing.expectEqual(0, budget.claim(now + std.time.ns_per_ms, 4096, 4096));
+    try std.testing.expectEqual(4096, budget.claim(now + 2 * std.time.ns_per_ms, 8192, 4096));
+    var ledger = Ledger{};
+    try std.testing.expectEqual(0, ledger.claimOutput(.vector_directory, 4096));
+    ledger.retain_vector_directory = true;
+    ledger.pressured.store(true, .release);
+    try std.testing.expectEqual(0, ledger.claimOutput(.vector_directory, 4096));
+}
 
 test "lifetime pressure output admission declines both writers under pressure" {
     var ledger = Ledger{};
-    try std.testing.expect(!ledger.admitOutput(.tables, 4096));
-    try std.testing.expect(!ledger.admitOutput(.postings, 4096));
+    try std.testing.expectEqual(0, ledger.claimOutput(.tables, 4096));
+    try std.testing.expectEqual(0, ledger.claimOutput(.postings, 4096));
     ledger.retain_postings = true;
     ledger.retain_tables = true;
     ledger.pressured.store(true, .release);
-    try std.testing.expect(!ledger.admitOutput(.tables, 4096));
-    try std.testing.expect(!ledger.admitOutput(.postings, 4096));
+    try std.testing.expectEqual(0, ledger.claimOutput(.tables, 4096));
+    try std.testing.expectEqual(0, ledger.claimOutput(.postings, 4096));
 }
 
 test "lifetime pressure output admission limits bursts and recovers without timers" {
@@ -150,6 +190,7 @@ pub const Ledger = struct {
     adaptive_blocks: bool = false,
     merge_scratch: bool = false,
     retain_postings: bool = false,
+    retain_vector_directory: bool = false,
     retain_tables: bool = false,
     // Only the synthetic observer can opt its counting wrapper into the
     // separate page ledger. Never bypass a quota or failing allocator.
@@ -172,6 +213,7 @@ pub const Ledger = struct {
             .adaptive_blocks = perf.enabled("ANTFLY_EXPERIMENT_TRANSIENT_ADMISSION"),
             .merge_scratch = perf.enabled("ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH"),
             .retain_postings = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_POSTING_PAGES"),
+            .retain_vector_directory = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_VECTOR_DIRECTORY"),
             .retain_tables = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES"),
             .flex_windows = perf.enabled("ANTFLY_EXPERIMENT_FLEX_REPLAY"),
             .enabled = .{
@@ -196,13 +238,15 @@ pub const Ledger = struct {
         return self.pressured.load(.monotonic) and self.freshAt(@import("antfly_platform").time.monotonicNs());
     }
 
-    pub fn admitOutput(self: *const Ledger, kind: Output, bytes: usize) bool {
-        if (builtin.os.tag != .linux or self.underPressure()) return false;
+    pub fn claimOutput(self: *const Ledger, kind: Output, bytes: usize) usize {
+        if (builtin.os.tag != .linux or self.underPressure()) return 0;
         if (!(switch (kind) {
             .postings => self.retain_postings,
             .tables => self.retain_tables,
-        })) return false;
-        return output_budgets[@backingInt(kind)].take(@import("antfly_platform").time.monotonicNs(), bytes);
+            .vector_directory => self.retain_vector_directory,
+        })) return 0;
+        const unit = if (kind == .vector_directory) std.heap.pageSize() else null;
+        return kind.budget().claim(@import("antfly_platform").time.monotonicNs(), bytes, unit);
     }
 
     pub fn blockAdmissionLevel(self: *const Ledger) u64 {

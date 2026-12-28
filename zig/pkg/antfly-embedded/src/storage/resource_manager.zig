@@ -2308,7 +2308,7 @@ pub const ResourceManager = struct {
 
     pub fn monitorFilePressure(self: *const ResourceManager) bool {
         return self.file_pressure or self.lifetimes.io_signal or self.lifetimes.adaptive_blocks or self.lifetimes.flex_windows or
-            self.lifetimes.retain_postings or self.lifetimes.retain_tables;
+            self.lifetimes.retain_postings or self.lifetimes.retain_vector_directory or self.lifetimes.retain_tables;
     }
 
     pub fn trimDuringQueries(self: *ResourceManager) u64 {

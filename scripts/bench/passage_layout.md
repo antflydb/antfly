@@ -857,8 +857,10 @@ directory-priming controls in the child. Each case runs in a fresh process.
 | `posting_adaptive` | `ANTFLY_EXPERIMENT_ADAPTIVE_POSTING_READS=1` |
 | `posting_keep` | `ANTFLY_EXPERIMENT_RETAIN_POSTING_PAGES=1` |
 | `table_keep` | `ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES=1` |
-| `keep_both` | Both retention settings |
-| `posting_combined` | Both retention settings plus adaptive reads |
+| `directory_keep` | `ANTFLY_EXPERIMENT_RETAIN_VECTOR_DIRECTORY=1` |
+| `keep_with_directory` | `keep_both` plus `ANTFLY_EXPERIMENT_RETAIN_VECTOR_DIRECTORY=1` |
+| `keep_both` | Posting and table retention |
+| `posting_combined` | Posting and table retention plus adaptive reads |
 
 For example, run the mirrored comparison on a dedicated Linux filesystem
 and cgroup. Set the device number to the backing volume's major and minor.
@@ -881,17 +883,75 @@ across gaps in the selection. The original mapped entry remains authoritative
 for checksum validation and scoring.
 
 The retention settings exempt recently written clean pages from discard.
-Each output class has a process-wide 16 MiB burst allowance that refills at
-2 MiB/s. The writer skips admission under measured memory pressure, respects
-existing file limits and only considers bytes still in its last writeback
-window. Pages remain evictable. The rate limits describe cache advice,
-not guaranteed resident memory.
+Tables and postings each have a process-wide 16 MiB burst allowance
+that refills at 2 MiB/s. The vector directory shares the posting allowance.
+The directory writer may retain a page-aligned suffix using the remaining
+credit after the quantized output. The suffix contains the directory root
+and nearby lookup blocks. The writer never fetches discarded data. The
+crossover driver exposes directory retention separately with
+`--retain-directory`. The writer skips admission under measured memory
+pressure, respects existing file limits and only considers bytes still in
+its last writeback window. The kernel can evict these pages at any time.
 
 Compare `posting_activity` against the device counters. Zero calls indicate
 that the corresponding read treatment was inactive. Count consolidation,
 quiet time and the following search together to catch I/O shifted to earlier
 phases. Check the first request, p95, p99, warm pass, bytes, memory and exact
 order separately. The measured I/O includes concurrent work on the device.
+
+### Attributing device reads in the embedded fixture
+
+Use a dedicated Linux guest and a fresh disposable Docker volume. The
+sampler needs access to tracefs and the volume's backing filesystem.
+Run `passage_cycle_reads.py capture VOLUME --seconds 60` inside the guest
+during ingestion, before the first measured search. Supply a 64-character
+anonymous volume ID and save stdout to a local file. Let Docker remove the
+volume when the process exits. The collector stops when the volume
+disappears or the time limit expires. It uses its own tracing instance and
+does not flush the filesystem or change the global trace settings.
+
+For the 66,560-row reproduction, set the following in the container
+running `memory-cycle-bench --require-no-skips`. Pin four CPUs, set the
+read limit on the volume's device to 300 IOPS, and replace the device
+number with the one reported by the guest. Keep the same binary and query
+order across arms.
+
+```sh
+export ANTFLY_BENCH_MEMORY_ROWS=66560 ANTFLY_BENCH_MEMORY_CYCLES=1
+export ANTFLY_BENCH_MEMORY_TRANSITION_QUERIES=96 ANTFLY_BENCH_MEMORY_IDLE_MS=2000
+export ANTFLY_BENCH_MEMORY_FILTERED=1 ANTFLY_BENCH_MEMORY_INTERLEAVED=1
+export ANTFLY_BENCH_MEMORY_TRUTH=1 ANTFLY_BENCH_MEMORY_CHECK_ORDER=1
+export ANTFLY_BENCH_DENSE_IO_DEVICE=253:16 ANTFLY_BENCH_ORDINAL_IO=1
+export ANTFLY_BENCH_MAINTENANCE_IO=1 ANTFLY_EXPERIMENT_ORDINAL_COMPACTION=1
+export ANTFLY_EXPERIMENT_LSM_MERGE_READS=1 ANTFLY_EXPERIMENT_COMPACT_METADATA_READS=1
+export ANTFLY_EXPERIMENT_RETAIN_POSTING_PAGES=1 ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES=1
+export ANTFLY_EXPERIMENT_DEFER_SERVING_REWRITE=1
+export ANTFLY_BENCH_MEMORY_SYNC=1 ANTFLY_BENCH_MEMORY_COLLECT=1
+export ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM=1
+```
+
+Compare `ANTFLY_EXPERIMENT_RETAIN_VECTOR_DIRECTORY=0` and `1`, then
+reverse the arm order. For a diagnostic that omits explicit sync, collection
+and reclamation, set the final three switches above to zero in both arms.
+Preserve normal sync in qualification. Check the sum of reads across
+indexed, consolidation, quiet, post-idle and repeat phases to detect
+work moving between intervals. Verify the first ordered digest against
+the control in addition to checking all five passes within each run.
+
+```sh
+python3 passage_cycle_reads.py summary capture.json fixture.log
+```
+
+Only reads wholly within one unchanged physical extent in snapshots on
+both sides of issue are attributed. The collector retains at most 64 small
+posting file handles and parses their directory checksums after sampling.
+A request spanning posting families is mixed. Missing ownership remains
+unclassified. The collector emits no paths, sector addresses or document
+identifiers. Keep event timing files inside the guest and export only
+aggregates. Compare issue counts and bytes against the cgroup in each
+phase. Nonzero deltas can reflect unrelated activity, request merging
+or timing near a boundary. Treat those windows as approximate. Compare
+identical arms without tracing before making a production decision.
 
 ### Optional full rewrites while serving
 

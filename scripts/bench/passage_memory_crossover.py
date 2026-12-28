@@ -228,6 +228,7 @@ def run(args):
         ANTFLY_BENCH_ORDINAL_IO=int(args.trace_ordinals),
         ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH=int(args.scratch),
         ANTFLY_EXPERIMENT_COMPACT_METADATA_READS=int(args.compact),
+        ANTFLY_EXPERIMENT_RETAIN_VECTOR_DIRECTORY=int(args.retain_directory),
     )
     if args.defer_rewrite:
         settings["ANTFLY_EXPERIMENT_DEFER_SERVING_REWRITE"] = 1
@@ -314,6 +315,7 @@ if __name__ == "__main__":
         "transient",
         "owners",
         "retain",
+        "retain-directory",
         "defer-rewrite",
         "grouped",
         "pace-merges",

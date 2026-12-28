@@ -121,7 +121,11 @@ pub const AtomicWriteSink = struct {
         const native: *NativeAtomicWriteSink = @ptrCast(@alignCast(self.ptr));
         if (!native.cache_intent.discardClean() or offset > native.bytes_written or size > native.bytes_written - offset) return;
         const page = std.heap.pageSize();
-        const start = @max(native.edges.drained, std.mem.alignBackward(usize, offset, page));
+        var start = @max(native.edges.drained, std.mem.alignBackward(usize, offset, page));
+        // A flattening writer may have retained a prefix from its repack
+        // allowance. Charge only the remaining, undrained suffix.
+        if (kind == .vector_directory and native.edges.keep.items.len > native.edges.cursor)
+            start = @max(start, native.edges.keep.items[native.edges.keep.items.len - 1].end);
         const end = offset + size;
         if (start >= end or end > std.math.maxInt(usize) - page) return;
         if (native.edges.keep.items.len > native.edges.cursor and native.edges.keep.items[native.edges.keep.items.len - 1].start > start) return;
@@ -129,11 +133,14 @@ pub const AtomicWriteSink = struct {
         // containing the new directory, without displacing reserved edges.
         const stop = std.mem.alignForward(usize, end, page);
         const available = std.mem.alignBackward(usize, native.edges.remaining -| native.edges.reserved, page);
-        const bytes = @min(stop - start, available, @import("../lifetime_memory.zig").output_burst);
-        if (bytes == 0 or !rm.lifetimes.admitOutput(kind, bytes)) return;
+        const request = @min(stop - start, available, @import("../lifetime_memory.zig").output_burst);
+        if (request == 0) return;
+        const bytes = rm.lifetimes.claimOutput(kind, request);
+        if (bytes == 0) return;
+        const before = native.edges.advised;
         native.edges.note(native.allocator, stop - bytes, bytes, bytes, page);
         if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_MAINTENANCE_IO"))
-            std.debug.print("passage_output_admission kind={s} bytes={d}\n", .{ @tagName(kind), bytes });
+            std.debug.print("passage_output_admission kind={s} bytes={d}\n", .{ @tagName(kind), native.edges.advised - before });
     }
 
     pub fn capEdgeBudgetForTest(self: *AtomicWriteSink, limit: usize) void {
