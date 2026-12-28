@@ -278,9 +278,9 @@ def wait_for_schema_validation(client, path, token, logs, *, failure=False):
                 timeout=min(10, remaining),
             )
         except (requests.ConnectionError, requests.Timeout):
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.1)
+            # Retain the most recent receipt and voter diagnostics when the
+            # final read consumes the deadline.
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
             continue
         last_response = observed.status_code
         if observed.status_code in (503, 504) and time.monotonic() < deadline:

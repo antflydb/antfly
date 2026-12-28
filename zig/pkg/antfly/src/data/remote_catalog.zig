@@ -352,6 +352,13 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             const invalidates_catalog = systemCatalogInvalidatesCatalog(self, input);
             defer if (invalidates_catalog) self.invalidateCache();
             const direct_owner = input.policy().route == .assigned_worker;
+            // An enclosing SQL statement can already have submitted another
+            // operation. Track this delivery separately across discovery and
+            // forwarding, then monotonically propagate its witness.
+            var possible_submission = false;
+            var tracked = request;
+            tracked.sql_completion_submission = &possible_submission;
+            defer if (possible_submission) request.markSQLSubmission();
             return self.withMetadataMutationApiClientControlled([]u8, struct {
                 fn call(
                     remote: *RemoteMetadataSource,
@@ -388,11 +395,11 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                     }
                     return ctx.alloc.dupe(u8, bytes) catch return error.MetadataMutationOutcomeUnknown;
                 }
-            }.call, .{ .alloc = alloc, .request = request, .input = input }, request, .{
+            }.call, .{ .alloc = alloc, .request = tracked, .input = input }, tracked, .{
                 .routing = if (direct_owner) .assigned_worker else .forwardable,
                 .invalidation = .caller_managed,
                 .retry = input.policy().retry,
-            }) catch |err| return input.routedMutationError(err);
+            }) catch |err| return input.routedMutationError(err, possible_submission);
         }
 
         fn remoteCreateTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: antfly.public_api.tables.CreateTableRequest) !void {

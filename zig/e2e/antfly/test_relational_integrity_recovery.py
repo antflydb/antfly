@@ -1298,13 +1298,22 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
             f"ALTER TABLE {child} VALIDATE CONSTRAINT parent_fk",
         )
         assert validation is not None, cluster.debug_logs()
-        assert validation.status_code in (200, 202), (
-            validation.text,
-            cluster.debug_logs(),
-        )
-
+        # A lost admission response may still have submitted the DDL.
+        # Accept only its exact recovery identity for observation. The
+        # terminal proof and the public schema below are still required.
+        if validation.status_code == 409:
+            pending = validation.json()
+            assert pending["command_tag"] == "DDL PENDING", pending
+            assert pending["ddl_receipt"]["state"] == "admission_unknown", pending
+        else:
+            assert validation.status_code in (200, 202), (
+                validation.text,
+                cluster.debug_logs(),
+            )
         receipt = validation.json()["ddl_receipt"]
+        assert receipt["table"] == child
         assert int(receipt["table_id"]) == cluster.table_ids[child]
+        assert receipt["schema_validation_token"]
         wait_for_schema_validation(
             session,
             f"{cluster.data_api_urls[0]}/tables/{child}",

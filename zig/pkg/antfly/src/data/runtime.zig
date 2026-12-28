@@ -74695,6 +74695,70 @@ fn consumerTests() type {
             try std.testing.expect(!RemoteMetadataSource.isSystemCatalogMutation(catalog.Call{ .policy_publication_work = 7 }));
         }
 
+        test "remote metadata mutation distinguishes a rejected validation deadline from a lost reply" {
+            const ledger = @import("../metadata/schema_validation/ledger.zig");
+            const Probe = struct {
+                calls: usize = 0,
+                lose_reply: bool = false,
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    const wire = @import("../metadata/http_routes.zig").Routes;
+                    if (request.method == .GET) return .{
+                        .status = 200,
+                        .body = try std.json.Stringify.valueAlloc(alloc, antfly.metadata_api.MetadataRuntimeTopology{
+                            .metadata_group_id = 9,
+                            .metadata_incarnation = @splat('1'),
+                            .catalog_endpoint = .command,
+                        }, .{}),
+                    };
+                    try std.testing.expect(std.mem.endsWith(u8, request.uri, wire.internal_schema_validation));
+                    self.calls += 1;
+                    if (self.lose_reply) return error.Timeout;
+                    const headers = try alloc.alloc(antfly.common.http.Header, 1);
+                    errdefer alloc.free(headers);
+                    const name = try alloc.dupe(u8, wire.raft_mutation_outcome_header);
+                    errdefer alloc.free(name);
+                    headers[0] = .{ .name = name, .value = try alloc.dupe(u8, wire.raft_mutation_outcome_not_proposed) };
+                    errdefer alloc.free(headers[0].value);
+                    return .{ .status = 503, .body = try alloc.dupe(u8, "DeadlineExceeded"), .headers = headers };
+                }
+            };
+            const a = std.testing.allocator;
+            var clock = try @import("vopr").vopr_io.VoprIo.init(.{});
+            defer clock.deinit();
+            var probe: Probe = .{};
+            var source = try RemoteMetadataSource.initWithRequestExecutors(
+                a,
+                &.{ "http://first.test", "http://second.test" },
+                &.{.{ .ptr = &probe, .vtable = &.{ .execute = Probe.execute } }},
+                clock.io(),
+            );
+            defer source.deinit();
+            source.setting_authority_secret = "validation-test-secret";
+            source.setting_authority_issuer = "validation-test";
+            const command = try std.json.Stringify.valueAlloc(a, ledger.Command{ .cancel = .{
+                .decision = .{
+                    .lookup = .{ .group = 9, .metadata_incarnation = @splat('1'), .table = 7, .id = @splat(1), .plan_digest = @splat(2) },
+                    .revision = 1,
+                },
+                .failure = .requested,
+            } }, .{});
+            defer a.free(command);
+            var submitted = false;
+            const ctx = antfly.public_api.operation.RequestContext{ .schema_validation_authority = true, .sql_completion_submission = &submitted };
+            for ([_]bool{ false, true }) |previous| {
+                submitted = previous;
+                try std.testing.expectError(error.MetadataMutationNotApplied, source.statusSource().systemCatalog(a, ctx, .{ .schema_validation_submit = command }));
+                try std.testing.expectEqual(previous, submitted);
+            }
+            submitted = false;
+            probe = .{ .lose_reply = true };
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.statusSource().systemCatalog(a, ctx, .{ .schema_validation_submit = command }));
+            try std.testing.expect(submitted);
+            try std.testing.expectEqual(@as(usize, 1), probe.calls);
+        }
+
         test "remote metadata mutation retains the operation retry contract at every gateway" {
             const Direct = struct {
                 calls: usize = 0,
