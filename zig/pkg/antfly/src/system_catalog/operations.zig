@@ -2659,7 +2659,7 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
     if (!context.fk_generation_publication_authority) return error.Forbidden;
     try requested.validateShape();
     if (requested.child_receipt) |receipt| {
-        if (receipt.root_attestation != null and (receipt.action == .cancel or !requested.hasHybridChildProof()))
+        if (receipt.root_attestation != null and (!receipt.action.attestsChildRoot() or !requested.hasHybridChildProof()))
             return error.InitialChildRootReceiptChanged;
     }
     try context.ensureActive();

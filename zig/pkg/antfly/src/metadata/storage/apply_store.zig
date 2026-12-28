@@ -33007,7 +33007,7 @@ pub const ApplyStore = struct {
                     try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, native.binding, previous.native_child_resumed);
                 } else if (native_publication) {
                     try self.requireHiddenFkReceiptTxn(a, txn, group_id, previous, receipt);
-                } else if (previous.plan.retirement_scope == .hosted_store and receipt.action != .cancel) {
+                } else if (previous.plan.retirement_scope == .hosted_store and receipt.action.attestsChildRoot()) {
                     try self.requireInitialChildRootReceiptTxn(txn, group_id, receipt);
                 }
             };

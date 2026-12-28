@@ -10949,16 +10949,31 @@ pub const DataServer = struct {
     }
 
     fn readColdInitialFkRecord(self: *DataServer, alloc: std.mem.Allocator, group_path: []const u8) !?@import("antfly_local_sources").storage_db_relational_initial_child_publication.Record {
+        const observed = try self.readColdInitialFkState(alloc, group_path, null) orelse return null;
+        return observed.publication;
+    }
+
+    // Only a verified admission supplies an expected namespace. An ordinary
+    // record lookup cannot certify that an absent publication is safe to retire.
+    fn readColdInitialFkState(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        group_path: []const u8,
+        expected: ?@import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace,
+    ) !?@import("antfly_local_sources").storage_db_relational_initial_child_publication.ColdRetirementState {
         if (comptime linked_storage) {
             const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-            return try owner.readColdInitialChildRetirementRecordAtPath(alloc, group_path);
+            if (expected) |namespace|
+                return try owner.inspectColdInitialChildRetirementAtPath(alloc, group_path, namespace);
+            const record = try owner.readColdInitialChildRetirementRecordAtPath(alloc, group_path) orelse return null;
+            return .{ .publication = record };
         } else {
             const runtime = self.backend_runtime orelse return error.BackendRuntimeUnavailable;
             const io = runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
             const path = try std.fs.path.join(alloc, &.{ group_path, "table-db" });
             defer alloc.free(path);
             _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => return null,
+                error.FileNotFound => return if (expected != null) .unprovisioned else null,
                 else => return err,
             };
             var db = try antfly.db.DB.open(alloc, path, .{
@@ -10969,7 +10984,13 @@ pub const DataServer = struct {
                 .start_optional_runtimes = false,
             });
             defer db.close();
-            return try db.readInitialChildPublicationRecord();
+            if (expected) |namespace| {
+                var txn = try db.core.store.beginReadTxn();
+                defer txn.abort();
+                return try @import("antfly_local_sources").storage_db_relational_initial_child_publication.inspectColdRetirement(&txn, namespace);
+            }
+            const record = try db.readInitialChildPublicationRecord() orelse return null;
+            return .{ .publication = record };
         }
     }
 
@@ -11023,36 +11044,37 @@ pub const DataServer = struct {
     fn observeInitialFkRetirement(ptr: *anyopaque, ticket: @import("fk_retirement_worker.zig").Ticket, group_path: []const u8) !@import("fk_retirement_worker.zig").Observation {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const worker = @import("fk_retirement_worker.zig");
-        if (comptime linked_storage) {
-            if (try self.hasQuePaxaInitialFkAdmission(ticket, group_path)) {
-                const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-                const observed = try owner.inspectColdInitialChildRetirementAtPath(self.alloc, group_path, .{
-                    .table_id = ticket.replica.child_table_id,
-                    .shard_id = ticket.replica.group_id,
-                    .range_id = ticket.replica.range_id,
-                });
-                return .{
-                    .replica = worker.QuePaxaAdmission.fromTicket(ticket).replica,
-                    .publication = if (observed == .publication) observed.publication else null,
-                    .unprovisioned = observed == .unprovisioned,
-                };
-            }
-        }
-        const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
-        var point = blk: {
+        const replica: worker.ReplicaIdentity = if (linked_storage and try self.hasQuePaxaInitialFkAdmission(ticket, group_path))
+            worker.QuePaxaAdmission.fromTicket(ticket).replica
+        else blk: {
+            const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
-            break :blk (try raft.host.http_host.host.readReplicaCatalogRecord(self.alloc, ticket.replica.group_id)) orelse
+            var point = (try raft.host.http_host.host.readReplicaCatalogRecord(self.alloc, ticket.replica.group_id)) orelse
                 return error.ReplicaCatalogUnavailable;
+            defer point.deinit(self.alloc);
+            const record = point.record orelse return error.InitialFkRetirementProofUnavailable;
+            if (!initialFkReplicaMatches(record, ticket)) return error.InitialFkRetirementWorkChanged;
+            break :blk .{
+                .group_id = record.group_id,
+                .replica_id = record.replica_id,
+                .node_id = record.local_node_id,
+                .root_generation = record.initial_fk_root_generation,
+            };
         };
-        defer point.deinit(self.alloc);
-        const replica: ?worker.ReplicaIdentity = if (point.record) |record| .{
-            .group_id = record.group_id,
-            .replica_id = record.replica_id,
-            .node_id = record.local_node_id,
-            .root_generation = record.initial_fk_root_generation,
-        } else null;
-        return .{ .replica = replica, .publication = try self.readColdInitialFkRecord(self.alloc, group_path) };
+        // A voter can have durable admission but miss the provision entry.
+        // Both engines require the same cold inspection of identity, schema,
+        // rows and transaction state, repeated after the owner is quiesced.
+        const observed = try self.readColdInitialFkState(self.alloc, group_path, .{
+            .table_id = ticket.replica.child_table_id,
+            .shard_id = ticket.replica.group_id,
+            .range_id = ticket.replica.range_id,
+        }) orelse return error.InitialFkRetirementProofUnavailable;
+        return .{
+            .replica = replica,
+            .publication = if (observed == .publication) observed.publication else null,
+            .unprovisioned = observed == .unprovisioned,
+        };
     }
 
     fn quiesceInitialFkRetirement(ptr: *anyopaque, ticket: @import("fk_retirement_worker.zig").Ticket, group_path: []const u8, action: @import("fk_retirement_worker.zig").Action) !void {
@@ -24127,13 +24149,8 @@ pub const DataServer = struct {
             .applied_term = if (request.action == .provision) status.provision_term else status.phase_term,
             .applied_index = if (request.action == .provision) status.provision_index else status.phase_index,
         };
-        if (local_work != null or quepaxa != null) {
+        if (local_work != null or quepaxa != null) attest: {
             const registration = self.store_registration orelse return error.StoreRegistrationUnavailable;
-            const runtime = try self.ensureBackendRuntime();
-            const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-            const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
-            var root = try signing.load(scratch, io, self.write_source.replica_root_dir);
-            defer std.crypto.secureZero(u8, &root.seed);
             const replica_id, const root_generation = if (quepaxa_host != null and quepaxa != null) .{
                 try quepaxa_host.?.initialChildReplicaId(group_id, mount_generation),
                 @as(u64, 1), // Fixed for an immutable QuePaxa genesis.
@@ -24149,6 +24166,14 @@ pub const DataServer = struct {
                     return error.InitialChildPublicationChanged;
                 break :blk .{ record.replica_id, record.initial_fk_root_generation };
             };
+            // Recheck the mount or Raft work even for an already-applied cancel.
+            // Its receipt carries the phase position without a publishable root.
+            if (!request.action.attestsChildRoot()) break :attest;
+            const runtime = try self.ensureBackendRuntime();
+            const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+            const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+            var root = try signing.load(scratch, io, self.write_source.replica_root_dir);
+            defer std.crypto.secureZero(u8, &root.seed);
             const logical_digest = receipt.digest();
             var pq = (try signing.loadPqIdentity(scratch, io, self.write_source.replica_root_dir, root.root_incarnation)) orelse
                 return error.StoreRootEnrollmentChanged;
@@ -41412,39 +41437,6 @@ pub const DataServer = struct {
                         try fenced_hidden_removals.append(self.alloc, admitted.record.group_id);
                 }
             }
-        } else if (self.replica_catalog_path != null) {
-            // The in-memory admission cache is lost on restart. A durable
-            // initial-child marker identifies possible retirement debt, but
-            // it does not record the physical root UUID that admitted it. Do
-            // not synthesize an owner on this root, or interpret omission as
-            // permission to unlink it. Snapshot once for the whole cold
-            // round; the ordinary siblings still reconcile independently.
-            var catalog_snapshot = blk: {
-                lockAtomic(&self.data_raft_mutex);
-                defer self.data_raft_mutex.unlock();
-                break :blk (try raft.host.http_host.host.snapshotReplicaCatalog(self.alloc)) orelse
-                    return error.ReplicaCatalogUnavailable;
-            };
-            defer catalog_snapshot.deinit(self.alloc);
-            for (catalog_snapshot.records) |record| {
-                if (record.initial_fk_root_generation == 0 or
-                    findRangeByGroupId(snapshot.ranges, record.group_id) != null) continue;
-                const still_assigned = for (snapshot.placement_intents) |intent| {
-                    if (intent.record.group_id == record.group_id and
-                        intent.record.replica_id == record.replica_id and
-                        intent.record.local_node_id == registration.node_id and
-                        intent.store_id == registration.store_id) break true;
-                } else false;
-                if (still_assigned) continue;
-                const observation = readInitialChildRetirementObservation(self, self.alloc, record.group_id) catch null;
-                if (observation) |value| {
-                    if (value.record) |publication| {
-                        if (publication.phase == .released) continue;
-                    }
-                }
-                try fenced_hidden_removals.append(self.alloc, record.group_id);
-                std.log.warn("quarantined omitted initial-FK owner after cold restart group={d}: exact root-bound retirement ticket required", .{record.group_id});
-            }
         }
 
         // Compare the inputs that built the admitted plan, including remote
@@ -41742,6 +41734,21 @@ pub const DataServer = struct {
         };
         defer reconcile.deinit();
 
+        // A durable initial-child identity survives the placement cache. A
+        // cold voter may see several new placements before its retirement
+        // ticket arrives. Reclassify every actual removal against the exact
+        // catalog snapshot, including groups that are no longer mounted.
+        for (fenced_hidden_removals.items) |group_id| try reconcile.retainCatalogRecordOnRemoval(group_id);
+        for (reconcile.initial_fk_removals) |group_id| {
+            if (findRangeByGroupId(snapshot.ranges, group_id) != null or
+                groupIdInSlice(fenced_hidden_removals.items, group_id)) continue;
+            const observed = readInitialChildRetirementObservation(self, self.alloc, group_id) catch null;
+            if (observed) |value| if (value.record) |publication| {
+                if (publication.phase == .released) continue;
+            };
+            try reconcile.retainCatalogRecordOnRemoval(group_id);
+        }
+
         // Restore, descriptor construction, and catalog fsync happen here,
         // outside the Raft owner lock. The dedicated progress driver can keep
         // elections, heartbeats, committed apply, and transport moving.
@@ -41752,10 +41759,7 @@ pub const DataServer = struct {
             return err;
         };
 
-        var ordinary_retirement_count: usize = 0;
-        for (reconcile.removals) |group_id| {
-            if (!groupIdInSlice(fenced_hidden_removals.items, group_id)) ordinary_retirement_count += 1;
-        }
+        const ordinary_retirement_count = reconcile.catalogRemovals().len;
         const retirement_source = if (ordinary_retirement_count > 0)
             if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else null
         else
@@ -41765,16 +41769,13 @@ pub const DataServer = struct {
                 antfly.public_api.ProvisionedTableWriteSource.ReplicaRetirementTarget,
                 ordinary_retirement_count,
             );
-            var target_index: usize = 0;
-            for (reconcile.removals) |group_id| {
-                if (groupIdInSlice(fenced_hidden_removals.items, group_id)) continue;
+            for (reconcile.catalogRemovals(), 0..) |group_id, target_index| {
                 const table_name = replicaRetirementTableName(
                     snapshot,
                     &self.last_data_raft_group_table_names,
                     group_id,
                 );
                 targets[target_index] = .{ .group_id = group_id, .table_name = table_name };
-                target_index += 1;
             }
             break :blk targets;
         } else &.{};
@@ -77439,6 +77440,8 @@ fn implementationTests() type {
             try server.prepareInitialFkRetirementOwner();
             try std.testing.expect(server.kernel_owner_source == null);
             try std.testing.expectEqualDeep(record, (try server.readColdInitialFkRecord(alloc, group_path)).?);
+            const admitted = (try server.readColdInitialFkState(alloc, group_path, record.namespace)).?;
+            try std.testing.expectEqualDeep(record, admitted.publication);
             var stale = record;
             stale.plan_digest = @splat(9);
             try std.testing.expectError(error.InitialChildPublicationChanged, server.cancelColdInitialFkRecord(alloc, group_path, stale, 19));
@@ -77448,6 +77451,26 @@ fn implementationTests() type {
             const canceled = (try server.readColdInitialFkRecord(alloc, group_path)).?;
             try std.testing.expectEqual(hidden.Phase.canceled, canceled.phase);
             try std.testing.expectEqual(@as(u64, 19), canceled.phase_index);
+            // A missing publication alone cannot authorize physical cleanup.
+            // The ticket path must distinguish an empty root from one with rows.
+            for ([_]u64{ 0, 1 }) |rows| {
+                {
+                    var db = try antfly.db.DB.open(alloc, path, .{ .backend_runtime = &runtime, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false });
+                    defer db.close();
+                    var txn = try db.core.store.beginWriteTxn();
+                    errdefer txn.abort();
+                    if (rows == 0) try txn.delete(hidden.key);
+                    const catalog: table_catalog.Catalog = .{ .row_count = rows };
+                    try txn.put(table_catalog.key, &catalog.encode());
+                    try txn.commit();
+                }
+                try std.testing.expect(try server.readColdInitialFkRecord(alloc, group_path) == null);
+                if (rows == 0) {
+                    try std.testing.expect((try server.readColdInitialFkState(alloc, group_path, record.namespace)).? == .unprovisioned);
+                } else {
+                    try std.testing.expectError(error.InitialChildPublicationChanged, server.readColdInitialFkState(alloc, group_path, record.namespace));
+                }
+            }
             try std.testing.expect(server.kernel_owner_source == null);
         }
 

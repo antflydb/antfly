@@ -2243,7 +2243,6 @@ def test_publish_not_valid_fk_with_existing_rows(
 @pytest.mark.parametrize(
     "owner_link_fault,offline_mode",
     [
-        pytest.param("initial_fk_parent_receipt", "active_decoder", id="provisioned"),
         pytest.param("initial_fk_child_provision", "lagging", id="unprovisioned"),
         pytest.param(
             "initial_fk_child_provision", "missing_root", id="missing-local-root"
@@ -2265,7 +2264,26 @@ def test_publish_not_valid_fk_with_existing_rows(
 def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
     owner_link_fault, three_by_three_backup_cluster, offline_mode
 ):
-    cluster = three_by_three_backup_cluster
+    _cancel_initial_fk_with_offline_replica(
+        owner_link_fault, three_by_three_backup_cluster, offline_mode
+    )
+
+
+@pytest.mark.parametrize(
+    "owner_link_fault",
+    ["initial_fk_parent_receipt", "initial_fk_child_provision"],
+    indirect=True,
+)
+@backups._replication_backends(auth_enabled=True)
+def test_cancel_initial_fk_with_offline_replica(
+    owner_link_fault, three_by_three_backup_cluster
+):
+    _cancel_initial_fk_with_offline_replica(
+        owner_link_fault, three_by_three_backup_cluster, "active_decoder"
+    )
+
+
+def _cancel_initial_fk_with_offline_replica(owner_link_fault, cluster, offline_mode):
     cluster._enroll_store_roots()
     writer = cluster.data_api_urls[0]
     with requests.Session() as session:
@@ -2286,6 +2304,12 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
         child = int(response.json()["table_id"])
         assert wait_until(owner_link_fault.observed, timeout_s=60), cluster.debug_logs()
 
+        target = 0
+        if cluster.backend == "raft":
+            leader = cluster.metadata_stable_leader_id(timeout_s=30)
+            assert leader is not None, cluster.debug_logs()
+            target = leader - 1
+
         def catalog_call(command, *, admin=False):
             body = json.dumps(command, separators=(",", ":")).encode()
             headers = {
@@ -2297,7 +2321,7 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
                 "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
             }
             return session.post(
-                cluster.metadata_admin_urls[0] + "/internal/v1/system-catalog",
+                cluster.metadata_admin_urls[target] + "/internal/v1/system-catalog",
                 data=body,
                 headers=headers,
                 timeout=6,
@@ -2329,7 +2353,10 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
         assert wait_until(
             lambda: all(
                 (path / "table-db").is_dir()
-                and any(path.glob(".antfly-quepaxa-initial-fk-v1-*"))
+                and (
+                    cluster.backend == "raft"
+                    or any(path.glob(".antfly-quepaxa-initial-fk-v1-*"))
+                )
                 for path in group_dirs
             ),
             timeout_s=20,
@@ -2366,11 +2393,15 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
         backups._check_response(canceled)
         terminal = wait_until(lambda: publication_at("canceled"), timeout_s=60)
         assert terminal, cluster.debug_logs()
-        assert terminal.get("unpublished_cancellation", False) == (
-            phase == "provisioning_child"
-        )
-        if phase == "provisioning_child":
+        if terminal.get("unpublished_cancellation", False):
+            assert phase == "provisioning_child"
             assert terminal["parent_canceled"] == terminal["child_canceled"] == []
+        else:
+            assert phase != "provisioning_child" or cluster.backend == "raft"
+            (receipt,) = terminal["child_canceled"]
+            assert int(receipt["group_id"]) == group
+            assert any(receipt["digest"])
+            assert terminal["parent_canceled"]
         # The catalog may become terminal while physical cleanup still owes
         # exact acknowledgements from individual store roots.
         if offline_mode in ("missing_decoder", "hidden_child"):

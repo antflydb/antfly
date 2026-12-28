@@ -6366,7 +6366,7 @@ pub const ApiHttpServer = struct {
                     .child_table_name = value.child_table_name,
                     .child_group_id = child.group_id,
                     .action = child.action,
-                    .request_mldsa87 = child.action != .cancel and value.request_mldsa87,
+                    .request_mldsa87 = child.action.attestsChildRoot() and value.request_mldsa87,
                 };
                 const receipt = self.executeFkInitialChild(alloc, value.child_table_name, child.group_id, request, context) catch |err| {
                     if (builtin.mode == .debug) std.log.debug("initial FK child deferred action={s} err={s}", .{ @tagName(child.action), @errorName(err) });
