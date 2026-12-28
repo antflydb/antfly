@@ -5072,6 +5072,49 @@ def test_fleet_retirement_rejects_active_write_on_cold_close(
     assert call("--verify-phase", "verified")["verified_members"] == 2
 
 
+def replace_during_inventory_confirmation(table, source):
+    # The second key read starts the blocking confirmation of the SDK
+    # inventory. Neither its file ID nor the presence flag changes here.
+    table.key_dependencies.reset_mock()
+
+    def confirm(**kwargs):
+        if table.key_dependencies.call_count == 2:
+            replacement = source.with_suffix(".replacement")
+            replacement.write_bytes(source.read_bytes())
+            replacement.replace(source)
+        return table.key_dependencies.return_value
+
+    table.key_dependencies.side_effect = confirm
+
+
+@pytest.mark.parametrize("kind", ["recover", "retire"])
+def test_fleet_pins_history_before_inventory_confirmation(tmp_path, monkeypatch, kind):
+    call, _, state, files, removals, left, _ = mock_history_fleet(
+        tmp_path, monkeypatch, kind
+    )
+    assert call()["cursor"] == 1
+    assert call()["phase"] == "verifying"
+    flags = []
+    if kind == "retire":
+        assert call()["phase"] == "verified"
+        flags = ["--reclaim"]
+
+    previous = (state / "fleet.json").read_bytes()
+    replace_during_inventory_confirmation(left, files[0])
+    with pytest.raises(ValueError, match="managed predecessor changed"):
+        call(*flags)
+    assert (state / "fleet.json").read_bytes() == previous
+    assert not removals and files[0].is_file()
+    left.reclaim_retired_file.assert_not_called()
+
+    left.key_dependencies.side_effect = None
+    if kind == "retire":
+        assert call(*flags)["cursor"] == 1
+        assert removals == [files[0]]
+    else:
+        assert call()["phase"] == "complete"
+
+
 @pytest.mark.parametrize(
     "kind,version,fault",
     [
@@ -7155,6 +7198,12 @@ def test_fleet_rewrap_pins_predecessor_through_cold_reopen(
     assert call()["cursor"] == 1
     assert call()["phase"] == "verifying"
     previous = (state / "fleet.json").read_bytes()
+
+    replace_during_inventory_confirmation(left, source)
+    with pytest.raises(ValueError, match="managed predecessor changed"):
+        call()
+    assert (state / "fleet.json").read_bytes() == previous
+    left.key_dependencies.side_effect = None
 
     def change_peer(**kwargs):
         replacement = tmp_path / "replacement"

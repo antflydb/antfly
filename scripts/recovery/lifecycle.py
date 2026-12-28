@@ -801,9 +801,9 @@ def require_finished_rewrap(policy):
     _require(policy.get("file_rewrap") is None, "unfinished file rewrap")
 
 
-def _active(
-    table, expected, secret, *, allow_pending=False, pin_active=None, check_cutover=None
-):
+@contextmanager
+def _active_inventory(table, expected, secret, *, allow_pending=False, pin_active=None):
+    """Pin operation-specific files before the second blocking SDK inventory."""
     keys = table.key_dependencies(operator_secret=secret, include_descriptors=True)
     _require(keys["file_id"] == expected, "active file changed")
     inventory = table.file_inventory(operator_secret=secret)
@@ -831,16 +831,15 @@ def _active(
             "managed table identity mismatch",
         )
         pin_active(inventory["table_id"], active[0]["version"])
-    if check_cutover is not None:
-        # Inventory records a suffix and presence, not the underlying inode.
-        # Pin the retained source before repeating the blocking SDK reads.
-        check_cutover(active[0]["version"], files, policy)
+    # Inventory records a suffix and presence, not the underlying inode.
+    # Hold the retained file (or its absence) across the same checks as the
+    # active file. No caller may publish or mutate inside this observation.
+    yield keys, files, policy, active[0]
     confirm_inventory(table, secret, keys, inventory, policy)
     if pin_active is not None:
         # Offline inventory closes the active writer before authentication.
         # Keep that cut through both reads, publication and database close.
         pin_active(inventory["table_id"], active[0]["version"])
-    return keys, files, policy
 
 
 def migration_reservations(db, secret):
@@ -886,9 +885,15 @@ def _verified_stage_digest(db, plan, receipt, secret, pin_stage=None):
 def _published_migration(db, table, plan, state, secret, pin_active=None):
     # The table handle may predate publication. Confirm catalog visibility
     # after reading the active generation on initial completion and on retry.
-    active, _, _ = _active(table, state["file_id"], secret, pin_active=pin_active)
+    with _active_inventory(table, state["file_id"], secret, pin_active=pin_active) as (
+        active,
+        _,
+        _,
+        _,
+    ):
+        receipt = _bind_active(state, active)
     _require(plan["table"] in db.list_tables(), "migration no longer published")
-    return _bind_active(state, active)
+    return receipt
 
 
 def _migrate(db, plan, state, secret, check, pin_active, pin_stage):
@@ -1094,14 +1099,22 @@ def _rewrap_observation(
     require_source=True,
 ):
     """Identify the original pair or the authorized successor, including native fences."""
-    scope = plan["scope"]
-    active, files, policy = _active(
+    with _active_inventory(
         table,
         plan["expected_file_id"],
         secret,
         allow_pending=True,
         pin_active=pin_active,
-    )
+    ) as inventory:
+        return _rewrap_state(
+            inventory, plan, pin_predecessor, cancellation, require_source
+        )
+
+
+def _rewrap_state(inventory, plan, pin_predecessor, cancellation, require_source):
+    active, files, policy, current = inventory
+    version = current["version"]
+    scope = plan["scope"]
     managed_descriptors([dict(active, table=plan["table"])], required=True)
     details = active["key_dependencies"]
     other = ("field" if scope == "file" else "file") + "_envelope_sha256"
@@ -1122,7 +1135,6 @@ def _rewrap_observation(
         len({item["version"] for item in files}) == len(files),
         "duplicate rewrap generation",
     )
-    version = next(item["version"] for item in files if item["role"] == "active")
     previous = plan["version"]
     retained = None
     if scope == "file" and published:
@@ -1429,23 +1441,23 @@ def _cancelled_version(policy, plan):
 
 def _cancelled_generation(table, plan, secret, pin_active, pin_predecessor):
     """Verify the signed cancellation and physical removal without repeating cleanup."""
-    active, files, policy = _active(
+    with _active_inventory(
         table, plan["expected_file_id"], secret, pin_active=pin_active
-    )
-    version = _cancelled_version(policy, plan)
-    if version is not None:
-        matches = [f for f in files if f["version"] == version]
-        _require(
-            len(matches) == 1
-            and matches[0]["role"] == "cancelled"
-            and matches[0]["presence"] == "missing",
-            "cancelled generation cleanup unverified",
-        )
-        # An acknowledged cleanup must remain true through SDK close and
-        # fleet publication, just like an already reclaimed predecessor.
-        if pin_predecessor is not None:
-            pin_predecessor(policy["policy"]["table_id"], version, "missing")
-    return version, active
+    ) as (active, files, policy, _):
+        version = _cancelled_version(policy, plan)
+        if version is not None:
+            matches = [f for f in files if f["version"] == version]
+            _require(
+                len(matches) == 1
+                and matches[0]["role"] == "cancelled"
+                and matches[0]["presence"] == "missing",
+                "cancelled generation cleanup unverified",
+            )
+            # An acknowledged cleanup must remain true through SDK close and
+            # fleet publication, just like an already reclaimed predecessor.
+            if pin_predecessor is not None:
+                pin_predecessor(policy["policy"]["table_id"], version, "missing")
+        return version, active
 
 
 def _raw(value):
@@ -1484,9 +1496,14 @@ def _verify_successor(
 ):
     _require(file_id != plan["expected_file_id"], "rotation did not publish")
 
-    def check_cutover(version, files, policy):
+    with _active_inventory(table, file_id, secret, pin_active=pin_active) as (
+        keys,
+        files,
+        policy,
+        current,
+    ):
         _require(
-            _rotation_file(policy, plan, rows=rows) == file_id == version,
+            _rotation_file(policy, plan, rows=rows) == file_id == current["version"],
             "published rotation successor changed",
         )
         prior = _rotation_predecessor(policy, files, plan["expected_file_id"])
@@ -1501,9 +1518,6 @@ def _verify_successor(
                 policy["policy"]["table_id"], prior["version"], prior["presence"]
             )
 
-    keys, _, _ = _active(
-        table, file_id, secret, pin_active=pin_active, check_cutover=check_cutover
-    )
     for scope in ("file", "field"):
         _require(
             keys[scope + "_wrapping_key_id"] == plan[scope + "_key_id"],
@@ -1516,30 +1530,31 @@ def _predecessor_observation(
     table, plan, secret, pin=None, *, removed=False, pin_active=None
 ):
     version = plan["version"]
-    active, files, policy = _active(
+    with _active_inventory(
         table, plan["expected_file_id"], secret, pin_active=pin_active
-    )
-    history = policy.get("retired_generations") or {}
-    matches = [item for item in files if item["version"] == version]
-    _require(
-        len(matches) == 1 and matches[0]["role"] == "retired", "unknown predecessor"
-    )
-    digest = bytes.fromhex(plan["envelope_sha256"])
+    ) as (active, files, policy, _):
+        history = policy.get("retired_generations") or {}
+        matches = [item for item in files if item["version"] == version]
+        _require(
+            len(matches) == 1 and matches[0]["role"] == "retired", "unknown predecessor"
+        )
+        digest = bytes.fromhex(plan["envelope_sha256"])
 
-    entries = [
-        item
-        for item in history.get("files", [])
-        if (None if item["version"] is None else _raw(item["version"]).hex()) == version
-    ]
-    _require(
-        len(entries) == 1
-        and _raw(entries[0]["keys"]["file_envelope_sha256"]) == digest,
-        "predecessor digest changed",
-    )
-    presence = matches[0]["presence"]
-    if pin is not None:
-        pin(policy["policy"]["table_id"], version, presence, removed=removed)
-    return presence, active
+        entries = [
+            item
+            for item in history.get("files", [])
+            if (None if item["version"] is None else _raw(item["version"]).hex())
+            == version
+        ]
+        _require(
+            len(entries) == 1
+            and _raw(entries[0]["keys"]["file_envelope_sha256"]) == digest,
+            "predecessor digest changed",
+        )
+        presence = matches[0]["presence"]
+        if pin is not None:
+            pin(policy["policy"]["table_id"], version, presence, removed=removed)
+        return presence, active
 
 
 def _historical(
