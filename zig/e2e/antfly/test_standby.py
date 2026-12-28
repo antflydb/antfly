@@ -30,7 +30,7 @@ import tempfile
 import threading
 import time
 import zlib
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -907,8 +907,8 @@ class HACluster:
         return f"[primary]\n{self.primary.debug_logs()}\n[standby]\n{self.standby.debug_logs()}"
 
 
-@pytest.fixture
-def standby_storage(request):
+@contextmanager
+def _standby_storage(request):
     if os.environ.get(
         "ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"
     ) != "1" or request.node.name not in (
@@ -930,7 +930,7 @@ def standby_storage(request):
 
 
 @pytest.fixture
-def ha_cluster(request: pytest.FixtureRequest, standby_storage) -> HACluster:
+def ha_cluster(request: pytest.FixtureRequest) -> HACluster:
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     if not Path(binary).exists():
         pytest.skip(f"Antfly binary not found: {binary}")
@@ -941,19 +941,21 @@ def ha_cluster(request: pytest.FixtureRequest, standby_storage) -> HACluster:
             f"Antfly binary does not expose HA standalone flags; rebuild current Zig binary: {binary}"
         )
 
-    workspace, volume = standby_storage
-    cluster = HACluster(binary, workspace=workspace)
-    try:
-        if workspace:
-            assert cluster.root.stat().st_dev == workspace.stat().st_dev
-            cluster.verifier_volume = volume
-        yield cluster
-    finally:
-        report = getattr(request.node, "rep_call", None)
-        test_failed = bool(report and report.failed)
-        if test_failed:
-            print(cluster.debug_logs())
-        cluster.close(test_failed=test_failed)
+    # Other suites import this fixture directly. Keep storage lifetime with
+    # the cluster so those suites need no additional fixture registration.
+    with _standby_storage(request) as (workspace, volume):
+        cluster = HACluster(binary, workspace=workspace)
+        try:
+            if workspace:
+                assert cluster.root.stat().st_dev == workspace.stat().st_dev
+                cluster.verifier_volume = volume
+            yield cluster
+        finally:
+            report = getattr(request.node, "rep_call", None)
+            test_failed = bool(report and report.failed)
+            if test_failed:
+                print(cluster.debug_logs())
+            cluster.close(test_failed=test_failed)
 
 
 def _wait_for_standby_applied(
