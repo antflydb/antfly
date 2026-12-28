@@ -13291,6 +13291,7 @@ pub const DataServer = struct {
 
     // Release acquisition leases before waiting. A verified replay can
     // name an exact source cut. A new proposal only knows the owning root.
+    const StatementPoint = antfly.public_api.ProvisionedKernelOwnerSource.StatementPoint;
     const AppliedTarget = @import("visibility_wait.zig").AppliedTarget;
     const StatementAdmission = union(enum) { proposal: StatementWrite, replayed: AppliedTarget };
 
@@ -13368,7 +13369,7 @@ pub const DataServer = struct {
     }
 
     // No mutation has been submitted while sampling the owner and its peers.
-    fn sampleStatementAdmission(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, fence: antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute, deadline_ns: u64) !StatementAdmission {
+    fn sampleStatementAdmission(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, fence: antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute, deadline_ns: u64, first_point: ?StatementPoint) !StatementAdmission {
         // Charge each attempt, including a stale prefix or a terminal
         // observation. End before proposal locking or projection waits.
         const WorkerTimer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer;
@@ -13379,7 +13380,7 @@ pub const DataServer = struct {
         var sample = probe: {
             const timer = WorkerTimer.begin();
             defer timer.end(.admission_probe_ns);
-            break :probe try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline, route.visibility_cancellation);
+            break :probe try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline, route.visibility_cancellation, first_point);
         };
         if (req.transaction) |txn| {
             const id = transaction_id.?;
@@ -13465,7 +13466,7 @@ pub const DataServer = struct {
                     // Include retry backoff in the refresh, outside of decision fanout.
                     const timer = WorkerTimer.begin();
                     defer timer.end(.admission_refresh_ns);
-                    break self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline, route.visibility_cancellation) catch |err| {
+                    break self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline, route.visibility_cancellation, null) catch |err| {
                         try self.waitForStatementObservation(&budget, err);
                         continue;
                     };
@@ -13491,7 +13492,7 @@ pub const DataServer = struct {
         return .{ .proposal = sample };
     }
 
-    fn prepareStatementWrite(self: *DataServer, alloc: std.mem.Allocator, group: u64, table: []const u8, fence: *const antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, id: ?[16]u8, deadline: u64, cancellation: antfly.db.types.CancellationToken) !StatementWrite {
+    fn prepareStatementWrite(self: *DataServer, alloc: std.mem.Allocator, group: u64, table: []const u8, fence: *const antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, id: ?[16]u8, deadline: u64, cancellation: antfly.db.types.CancellationToken, point: ?StatementPoint) !StatementWrite {
         try cancellation.check();
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
         if (group != fence.route.group_id) return error.InvalidTimelineOwner;
@@ -13522,7 +13523,7 @@ pub const DataServer = struct {
         };
         const before = try captureFrozenReadProof(self, group);
         if (before.quepaxa != null) return error.ReadUnavailable;
-        const observed = try owner.observeStatement(group, table, desc, timeline.lineage, id, deadline, cancellation, null);
+        const observed = try owner.observeStatement(group, table, desc, timeline.lineage, id, deadline, cancellation, point);
         return .{ .before = before, .probe = observed.progress, .participant = observed.participant, .replay_sequence = observed.replay_sequence, .digest = digest, .route_digest = route_digest };
     }
 
@@ -13647,16 +13648,19 @@ pub const DataServer = struct {
         const before = raft_proof orelse return error.ReadUnavailable;
         const commands = @import("statement_entry.zig");
         const target: commands.Target = .{ .table = table, .fence = &fence, .descriptor = desc.view() };
-        const digest = try target.admissionDigest(self.alloc);
+        try target.validate();
         const remaining = deadline -| self.dataRaftMonotonicNs();
         visit.enter(.observe, self.dataRaftMonotonicNs());
-        const probe = (try owner.observeStatement(group, table, desc, timeline.lineage, null, platform_time.monotonicNs() +| remaining, .none, snapshot)).progress;
+        const owner_point = if (point != null) StatementPoint.bind(owner, table, fence, &desc) else null;
+        const probe = (try owner.observeStatement(group, table, desc, timeline.lineage, null, platform_time.monotonicNs() +| remaining, .fromAtomic(&self.background_jobs_shutdown), owner_point)).progress;
         // Encode and revalidate the catalog outside the Raft critical section.
         self.statement_closes.observeProgress(table, probe.progress);
         const through = try goal.through(probe.progress) orelse {
             self.statement_stats.add(.close_suppressed, 1);
             return;
         };
+        // An already-covered participant needs no encoded proof or command.
+        const digest = try target.admissionDigest(self.alloc);
         const encoded = try commands.encode(self.alloc, target, .{ .close = through }, null);
         defer self.alloc.free(encoded);
         visit.enter(.admission, self.dataRaftMonotonicNs());
@@ -31521,7 +31525,7 @@ pub const DataServer = struct {
                 .allow_remote_forward = false,
                 .forwarded_participant_only = authority == .forwarded_catalog,
                 .expired_coordinator = if (recovery) |operation| operation.expired else null,
-            }, deadline) catch |err| {
+            }, deadline, null) catch |err| {
                 desc.deinit(alloc);
                 if (recovery_api.beforeMountedProposal(err) != error.MountedOwnerPending) return err;
                 try self.waitForStatementObservation(&budget, error.MountedOwnerPending);
@@ -35354,6 +35358,7 @@ pub const DataServer = struct {
                     return error.InvalidTimelineDecision;
             }
             var storage_owner_descriptor: ?antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor = null;
+            var decision_point: ?StatementPoint = null;
             defer if (storage_owner_descriptor) |*descriptor| descriptor.deinit(alloc);
             var restore_owner_descriptor: ?antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor = null;
             defer if (restore_owner_descriptor) |*descriptor| descriptor.deinit(alloc);
@@ -35745,7 +35750,9 @@ pub const DataServer = struct {
                                 budget.deadline_ns = @min(budget.deadline_ns.?, budget.deadlineFrom(.{ .deadline_ns = completion_context.deadline_ns, .io = completion_context.deadline_io }) orelse std.math.maxInt(u64), budget.nowNs() +| 5 * std.time.ns_per_s);
                             }
                             budget.cancellation = if (completion_command) completion_context.cancellation else route.visibility_cancellation;
-                            break :decision try owner_source.loadDecisionDescriptor(alloc, table_name, &proposal_fence.?, .{ .admitted_revision = routed_write_admission.?.decision_revision }, budget);
+                            const descriptor = try owner_source.loadDecisionDescriptor(alloc, table_name, &proposal_fence.?, .{ .admitted_revision = routed_write_admission.?.decision_revision }, budget);
+                            decision_point = StatementPoint.bind(owner_source, table_name, proposal_fence.?, &descriptor);
+                            break :decision descriptor;
                         } else if (completion_command)
                             try owner_source.loadCompletionDescriptor(alloc, group_id, table_name, completion_context)
                         else
@@ -35800,7 +35807,7 @@ pub const DataServer = struct {
                 // Reject before submission through the public typed error.
                 if (route.write_identity != null) return error.IdentifiedBatchUnsupported;
                 const desc = storage_owner_descriptor orelse return error.StorageKernelOwnerUnavailable;
-                const sample = self.sampleStatementAdmission(alloc, group_id, table_name, fence, desc, req, route, deadline_ns) catch |err| {
+                const sample = self.sampleStatementAdmission(alloc, group_id, table_name, fence, desc, req, route, deadline_ns, decision_point) catch |err| {
                     if (!retryStatementObservation(err)) return err;
                     resample_admission = true;
                     continue :proposal_attempt;

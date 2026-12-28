@@ -11918,23 +11918,51 @@ pub const ProvisionedKernelOwnerSource = struct {
         replay_sequence: u64 = 0,
     };
 
+    /// A synchronous borrow of a descriptor already loaded from this
+    /// owner's validated decision or authoritative close projection.
+    /// Discard before peer I/O. Never construct one from replicated bytes.
+    pub const StatementPoint = struct {
+        source: *const ProvisionedKernelOwnerSource,
+        group: u64,
+        table: []const u8,
+        path: [*]const u8,
+        token: metadata_api.CatalogRoutingChangeToken,
+
+        pub fn bind(source: *const ProvisionedKernelOwnerSource, table: []const u8, fence: metadata_api.CatalogRouteFence, descriptor: *const LoadedDescriptor) ?StatementPoint {
+            const token = descriptor.catalog_observation orelse return null;
+            const ns = fence.route.identity_namespace;
+            if (token.revision == 0 or token.revision != fence.catalog_revision or
+                !token.authorityEql(.{ .metadata_group_id = fence.metadata_group_id, .metadata_incarnation = fence.metadata_incarnation }) or
+                fence.route.execution != .replicated or descriptor.sql_persistence != null or descriptor.restore != null or
+                fence.route.range_id != ns.range_id or ns.table_id != fence.table_id or descriptor.identity.table_id != ns.table_id or
+                descriptor.identity.shard_id != ns.shard_id or descriptor.identity.range_id != ns.range_id) return null;
+            return .{ .source = source, .table = table, .group = fence.route.group_id, .path = descriptor.path.ptr, .token = token };
+        }
+
+        fn borrow(self: StatementPoint, source: *const ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: *const LoadedDescriptor) ?ReadPoint {
+            if (self.source != source or self.group != group or self.path != descriptor.path.ptr or
+                !std.mem.eql(u8, table, self.table) or !self.token.eql(descriptor.catalog_observation orelse return null)) return null;
+            return descriptor.readPoint();
+        }
+    };
+
     /// Admission may join a cold open. Keep one descriptor-matched lease
     /// for both probes, never across peer I/O or proposal serialization.
-    /// A close pass can additionally share its authoritative table cut on
-    /// the first descriptor lookup, with ordinary stale-watermark refresh.
-    pub fn observeStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, deadline: u64, cancellation: db_types.CancellationToken, cut: ?*const table_catalog.AuthoritativeTableRoutingSnapshot) !StatementObservation {
+    pub fn observeStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, deadline: u64, cancellation: db_types.CancellationToken, point: ?StatementPoint) !StatementObservation {
         const controls = ReadControls{ .execution_deadline_ns = deadline, .recovery = .join, .cancellation = cancellation };
-        var lease = try self.acquireStatementOwner(group, table, descriptor, controls, if (cut) |snap| snap.authoritativePoint(self.catalog) else null);
+        var lease = try self.acquireStatementOwner(group, table, descriptor, controls, point);
         defer lease.deinit();
         return observeLeasedStatement(&lease, group, table, lineage, id, controls);
     }
 
-    fn acquireStatementOwner(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, controls: ReadControls, point: ?*const metadata_api.CatalogRoutingSnapshot) !Lease {
+    fn acquireStatementOwner(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, controls: ReadControls, point: ?StatementPoint) !Lease {
         try controls.check();
-        var supplied = if (point) |cut| try self.loadDescriptorFromRoutingSnapshot(self.alloc, group, table, cut.*) else null;
-        defer if (supplied) |*owned| owned.deinit(self.alloc);
-        var lease = try self.acquireWithQueryTrace(group, table, controls, null, null, if (supplied) |*owned| owned.readPoint() else null);
+        const supplied = if (point) |cut| cut.borrow(self, group, table, &descriptor) else null;
+        if (supplied != null and self.visibleRootGeneration(group) != descriptor.generation) return error.InvalidTimelineOwner;
+        var lease = try self.acquireWithQueryTrace(group, table, controls, null, null, supplied);
         errdefer lease.deinit();
+        if (supplied != null and self.visibleRootGeneration(group) != descriptor.generation) return error.InvalidTimelineOwner;
+        try controls.check();
         lock(&self.mutex.state);
         defer self.mutex.unlock();
         if (lease.entry.frozen_population_scope != null or !residentObservationMatches(lease.entry, &descriptor)) return error.InvalidTimelineOwner;
@@ -19494,6 +19522,22 @@ test "owner descriptor admission shares physical definitions while sampling root
         try std.testing.expect(try batch.borrow(left_route, 3, "docs", &left_path) == null);
         try std.testing.expectEqual(@as(usize, 2), fixture.samples);
         try std.testing.expectEqual(@as(usize, 0), fixture.releases);
+
+        var desc = try source.loadDescriptorFromRoutingSnapshot(alloc, 2, "docs", batch.cut.snapshot.value);
+        defer desc.deinit(alloc);
+        const cut = Source.StatementPoint.bind(&source, "docs", left_route, &desc).?;
+        try std.testing.expect(cut.borrow(&source, 2, "docs", &desc) != null);
+        try std.testing.expect(cut.borrow(&source, 2, "other", &desc) == null);
+        try std.testing.expect(cut.borrow(&source, 3, "docs", &desc) == null);
+        try std.testing.expect(Source.StatementPoint.bind(&source, "docs", right_route, &desc) == null);
+        var changed = left_route;
+        changed.metadata_group_id += 1;
+        try std.testing.expect(Source.StatementPoint.bind(&source, "docs", changed, &desc) == null);
+        changed = left_route;
+        changed.catalog_revision += 1;
+        try std.testing.expect(Source.StatementPoint.bind(&source, "docs", changed, &desc) == null);
+        fixture.generation += 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, source.acquireStatementOwner(2, "docs", desc, .{}, cut));
     }
     try std.testing.expectEqual(@as(usize, 1), fixture.captures);
     try std.testing.expectEqual(@as(usize, 1), fixture.releases);
@@ -19555,12 +19599,12 @@ test "owner descriptor admission refreshes stale point captures once before exec
         }
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
     };
-    for (0..6) |mode| {
+    for (0..7) |mode| {
         var fixture: Fixture = .{ .keep_stale = mode == 1, .cancel = mode == 2, .missing = mode == 3 };
         var source = Source.init(std.testing.allocator, "/unused", .{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free, .table_routing_snapshot = Fixture.capture, .table_routing_snapshot_with_budget = Fixture.budgeted, .refresh_applied_table = Fixture.refresh, .linearizable_table_routing_snapshot = Fixture.confirm, .free_routing_snapshot = Fixture.freeRouting } }, read_gate.alreadyReadSafeBarrier());
         // Local and legacy sources can still recapture the applied cut.
         var vtable = source.catalog.vtable.*;
-        if (mode >= 4) vtable.refresh_applied_table = null;
+        if (mode == 4 or mode == 5) vtable.refresh_applied_table = null;
         if (mode == 4) vtable.table_routing_snapshot_with_budget = null;
         if (mode == 5) vtable.table_routing_snapshot = null;
         source.catalog.vtable = &vtable;
@@ -19586,6 +19630,53 @@ test "owner descriptor admission refreshes stale point captures once before exec
         try source.entries.append(std.testing.allocator, &entry);
         try source.catalog_observations.put(std.testing.allocator, 2, .{ .metadata_group_id = 11, .revision = 42 });
         const controls: Source.ReadControls = .{ .cancellation = .fromAtomic(&fixture.canceled) };
+        if (mode == 6) {
+            const a = std.testing.allocator;
+            const shared = (try Source.DescriptorBatch.open(&source, a, "docs", .{})).?;
+            defer shared.release(shared.ptr);
+            const batch: *const Source.DescriptorBatch = @ptrCast(@alignCast(shared.ptr));
+            var route = batch.cut.fenceForRoute(batch.cut.routeForRange(batch.cut.ranges[0]));
+            var stale = try source.loadDescriptorFromRoutingSnapshot(a, 2, "docs", batch.cut.snapshot.value);
+            defer stale.deinit(a);
+            const cut = Source.StatementPoint.bind(&source, "docs", route, &stale).?;
+            // The one refresh can admit the new owner, but must not let a
+            // statement prepared against the old definition use its lease.
+            try std.testing.expectError(error.InvalidTimelineOwner, source.acquireStatementOwner(2, "docs", stale, controls, cut));
+            try std.testing.expectEqual(@as(usize, 1), fixture.refreshes);
+            route.catalog_revision = 42;
+            var fresh = try source.loadDescriptorFromRoutingSnapshot(a, 2, "docs", Fixture.snapshot(42, true));
+            defer fresh.deinit(a);
+            const current = Source.StatementPoint.bind(&source, "docs", route, &fresh).?;
+            try std.testing.expect(cut.borrow(&source, 2, "docs", &fresh) == null);
+            {
+                var admitted = try source.acquireStatementOwner(2, "docs", fresh, controls, current);
+                defer admitted.deinit();
+                try std.testing.expect(admitted.entry == &entry);
+            }
+            const other = Source.init(a, "/unused", source.catalog, read_gate.alreadyReadSafeBarrier());
+            try std.testing.expect(current.borrow(&other, 2, "docs", &fresh) == null);
+            // A replacement may complete between the initial generation
+            // check and acquiring the owner. Discard the lease in that case.
+            const Swap = struct {
+                generation: u64,
+                samples: usize = 0,
+                fn visible(ptr: *anyopaque, _: u64) u64 {
+                    const state: *@This() = @ptrCast(@alignCast(ptr));
+                    state.samples += 1;
+                    return if (state.samples == 1) state.generation else state.generation ^ 1;
+                }
+            };
+            var swap: Swap = .{ .generation = fresh.generation };
+            source.group_visible_root_generation = .{ .ptr = &swap, .visible_root_generation_for_group = Swap.visible };
+            try std.testing.expectError(error.InvalidTimelineOwner, source.acquireStatementOwner(2, "docs", fresh, controls, current));
+            try std.testing.expectEqual(@as(usize, 2), swap.samples);
+            fixture.canceled.store(true, .release);
+            try std.testing.expectError(error.Cancelled, source.acquireStatementOwner(2, "docs", fresh, controls, current));
+            try std.testing.expectEqual(@as(usize, 2), fixture.captures);
+            try std.testing.expectEqual(@as(usize, 0), fixture.confirmations);
+            try std.testing.expectEqual(@as(usize, 1), entry.active_users);
+            continue;
+        }
         if (mode == 0) {
             const shared = (try Source.DescriptorBatch.open(&source, std.testing.allocator, "docs", .{})).?;
             defer shared.release(shared.ptr);
