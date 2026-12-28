@@ -70,7 +70,13 @@ pub const Receipt = struct {
     pub fn reconcile(self: Receipt, probe: anytype, failure: anyerror) !usize {
         for (0..5) |attempt| {
             if (attempt != 0) probe.pause(@as(u32, 10) << @intCast(attempt - 1)) catch return failure;
-            if (probe.read() catch return failure) |saved| {
+            const observed = probe.read() catch |err| {
+                // A failed read cannot establish absence. Spend only the
+                // remaining observations, without going back to the writer.
+                if (failure == error.SqlMutationOutcomeUnknown and err == error.SqlStatementReadUnavailable) continue;
+                return failure;
+            };
+            if (observed) |saved| {
                 try saved.validate(self);
                 return saved.rows;
             }
@@ -86,10 +92,14 @@ test "tenant transaction reconciles a concurrent winner only with the exact rece
         saved: ?Receipt = null,
         reads: usize = 0,
         visible_after: usize = 1,
+        first_error: ?anyerror = null,
+        unavailable: bool = false,
         cancelled: bool = false,
 
         fn read(self: *@This()) !?Receipt {
             self.reads += 1;
+            if (self.unavailable) return error.SqlStatementReadUnavailable;
+            if (self.reads == 1) if (self.first_error) |err| return err;
             return if (self.reads >= self.visible_after) self.saved else null;
         }
 
@@ -103,6 +113,23 @@ test "tenant transaction reconciles a concurrent winner only with the exact rece
     probe = .{ .saved = expected, .visible_after = 3 };
     try std.testing.expectEqual(@as(usize, 4096), try expected.reconcile(&probe, error.SqlMutationOutcomeUnknown));
     try std.testing.expectEqual(@as(usize, 3), probe.reads);
+    probe = .{ .saved = expected, .visible_after = 3, .first_error = error.SqlStatementReadUnavailable };
+    try std.testing.expectEqual(@as(?usize, 4096), try expected.resolveAttempt(&probe, error.CommitDecisionUnknown, 0));
+    try std.testing.expectEqual(@as(usize, 3), probe.reads);
+    probe = .{ .saved = expected, .unavailable = true };
+    try std.testing.expectError(error.SqlMutationOutcomeUnknown, expected.resolveAttempt(&probe, error.CommitDecisionUnknown, 0));
+    try std.testing.expectEqual(@as(usize, 5), probe.reads);
+    probe = .{ .saved = expected, .unavailable = true };
+    try std.testing.expectError(error.IntentConflict, expected.resolveAttempt(&probe, error.IntentConflict, 0));
+    try std.testing.expectEqual(@as(usize, 1), probe.reads);
+    for ([_]anyerror{ error.Forbidden, error.Canceled, error.InvalidSqlBackendResponse, error.DeadlineExceeded }) |err| {
+        probe = .{ .saved = expected, .first_error = err };
+        try std.testing.expectError(error.SqlMutationOutcomeUnknown, expected.resolveAttempt(&probe, error.CommitDecisionUnknown, 0));
+        try std.testing.expectEqual(@as(usize, 1), probe.reads);
+    }
+    probe = .{ .saved = expected, .first_error = error.SqlStatementReadUnavailable };
+    try std.testing.expectError(error.SqlStatementReadUnavailable, expected.resolveAttempt(&probe, error.TransactionPrepareAbortedUnavailable, 0));
+    try std.testing.expectEqual(@as(usize, 1), probe.reads);
     for ([_]Receipt{ Receipt.init("other", &.{"grant-a"}, 4096), Receipt.init("batch", &.{"grant-b"}, 4096), Receipt.init("batch", &.{"grant-a"}, 1) }) |other| {
         probe = .{ .saved = other };
         try std.testing.expectError(error.VersionConflict, expected.reconcile(&probe, error.SqlMutationOutcomeUnknown));

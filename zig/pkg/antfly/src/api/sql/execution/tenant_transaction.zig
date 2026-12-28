@@ -30,6 +30,7 @@ const Request = local.api_distributed_txn_contract.TableCommitRequest;
 const Statement = struct { statement: S, parameters: []const Json = &.{} };
 const Payload = struct { id: S, statements: []const Statement };
 const Receipt = @import("tenant_receipt.zig").Receipt;
+var receipt_diagnostic_gate: local.api_bounded_diagnostic_gate.Gate = .{};
 const Participant = struct {
     name: S,
     x: docs.Access,
@@ -56,7 +57,8 @@ const ReceiptProbe = struct {
     key: S,
 
     pub fn read(self: ReceiptProbe) !?Receipt {
-        const prior = (try docs.Stream.read(self.access, self.control, self.key)) orelse return null;
+        const prior = (docs.Stream.read(self.access, self.control, self.key) catch |err|
+            return local.sql_errors.catalogReadError(err)) orelse return null;
         return try std.json.parseFromSliceLeaky(Receipt, self.access.a, prior.json, .{});
     }
 
@@ -186,7 +188,12 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         var commit_arena = std.heap.ArenaAllocator.init(x.scratchAllocator());
         defer commit_arena.deinit();
         const commit = commitOnce(x, commit_arena.allocator(), requests) catch |err| {
-            if (try receipt.resolveAttempt(probe, err, attempt)) |rows|
+            const reconciled = receipt.resolveAttempt(probe, err, attempt) catch |resolution| {
+                if (resolution == error.SqlMutationOutcomeUnknown and receipt_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
+                    std.log.warn("tenant transaction outcome unresolved attempt={} err={s}", .{ attempt + 1, @errorName(err) });
+                return resolution;
+            };
+            if (reconciled) |rows|
                 return respond(x, input.id, rows, "recorded");
             continue;
         };
