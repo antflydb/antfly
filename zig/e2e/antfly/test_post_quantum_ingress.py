@@ -1003,7 +1003,10 @@ def peer_disk(monkeypatch):
 
 
 def _require_peer_listeners(log, route, listeners, *, offset=0):
+    observed = set()
+
     def served_all():
+        nonlocal observed
         with log.open("rb") as trace:
             trace.seek(offset)
             observed = {
@@ -1012,7 +1015,10 @@ def _require_peer_listeners(log, route, listeners, *, offset=0):
             }
         return listeners <= observed
 
-    assert wait_until(served_all, timeout_s=15), log.read_text()[-2000:]
+    assert wait_until(served_all, timeout_s=15), (
+        f"{log} missing {route!r} from {sorted(listeners - observed)}\n"
+        f"{log.read_text()[-2000:]}"
+    )
 
 
 def test_recovered_peer_requires_fresh_tls_on_the_expected_listener(
@@ -1645,10 +1651,15 @@ def _exercise_peer_certificate_rotation(tmp_path, engine, rolling, peer_disk, re
 
             def _data_command(self, index):
                 command = super()._data_command(index)
-                for at, flag in enumerate(command):
-                    if flag == "--metadata-api":
-                        node = self.metadata_admin_urls.index(command[at + 1])
-                        command[at + 1] = self.control_urls[node]
+                # A gateway sticks to its first healthy read endpoint. Start
+                # each on the listener it must exercise after rotation and
+                # keep the full set of fallback voters for the outage probes.
+                seeds = self.control_urls[index:] + self.control_urls[:index]
+                positions = [
+                    i + 1 for i, flag in enumerate(command) if flag == "--metadata-api"
+                ]
+                for at, url in zip(positions, seeds, strict=True):
+                    command[at] = url
                 return [
                     *command,
                     "--raft-advertise-url",
@@ -1983,8 +1994,8 @@ def _exercise_peer_certificate_rotation(tmp_path, engine, rolling, peer_disk, re
                         )
                     )
                     if role == "control":
-                        # Cached connections to other catalog members may
-                        # serve every read. Force a fresh catalog client.
+                        # Reopen the gateway seeded with this listener so
+                        # a cached connection cannot satisfy the probe.
                         voter = cluster.data_procs[index]
                         voter.kill()
                         voter.wait(timeout=10)

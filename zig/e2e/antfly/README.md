@@ -839,9 +839,12 @@ engines. Both data profiles open a
 SQL connection on one gateway and send a statement through another.
 The issuing gateway must receive the forwarded request over its advertised
 HTTPS endpoint. During rolling replacement each catalog listener must
-serve authenticated capability and discovery requests. Raft gateways
-can direct catalog version reads to the leader. QuePaxa gateways check
-the catalog version on each voter.
+serve authenticated capability and discovery requests. Each data gateway
+starts with a different catalog voter first in its endpoint list and retains
+the other two for failover. This makes a fresh gateway exercise the listener
+whose certificate just changed even when other connections remain healthy.
+Raft gateways can direct catalog version reads to the leader. QuePaxa
+gateways check the catalog version on each voter.
 HAProxy terminates TLS and
 forwards HTTP to loopback peers. Deployment checks must cover each actual
 proxy leg and client identity separately.
