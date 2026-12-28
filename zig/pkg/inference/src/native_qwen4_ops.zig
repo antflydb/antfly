@@ -362,13 +362,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         return err;
     };
     seq.nvfp4_experts = is_nvfp4;
-    seq.packed_experts = !is_nvfp4 and backend != .native and !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_PER_EXPERT");
     // Frames: 3.3 -> 13.3 tok/s on an M4 Max, same tokens.
     seq.frames = !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_NO_FRAMES");
-    // The NVFP4 routed-experts op reads top-8 ids/weights already selected
-    // on the host (`moeSeparateGateUp`); there is no device-side route
-    // selection for its plain-softmax (not sigmoid-biased) scoring.
-    seq.device_routes = seq.packed_experts and !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_HOST_ROUTES");
     defer seq.deinit(cb);
     if (prepared_image) |prepared| {
         const projector_path = try findProjectorGguf(allocator, io, dir);
@@ -398,9 +393,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             return err;
         };
         defer warm_seq.deinit(cb);
-        warm_seq.packed_experts = seq.packed_experts;
         warm_seq.frames = warm_rows > 1 and seq.frames;
-        warm_seq.device_routes = seq.device_routes;
         warm_seq.nvfp4_experts = seq.nvfp4_experts;
         if (warm_rows > 1) {
             const wide_ids = try allocator.alloc(i64, prompt_ids.len);

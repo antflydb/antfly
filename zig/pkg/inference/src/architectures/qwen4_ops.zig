@@ -317,19 +317,11 @@ pub const Sequence = struct {
     /// Constant rows `scale` multiplies by when the backend has no scalar
     /// multiply, uploaded once.
     scale_rows: std.ArrayList(ScaleRow) = .empty,
-    /// Whether routed experts go through `mulMatId` on the packed tensors
-    /// (the backend's weights carry packed-expert views over the mapped
-    /// checkpoint); cleared when the backend declines one.
-    packed_experts: bool = false,
-    /// Whether routes are chosen and consumed on the device
-    /// (`moeDeviceRouted`); cleared when the backend declines.
-    device_routes: bool = false,
     /// Whether routed experts are three independent NVFP4 matrices
     /// (`blk.L.ffn_{gate,up,down}_exps.{weight,scales,weight_scale_2,
     /// input_scale}`, the ModelOpt checkpoint's own layout) read through
     /// `ComputeBackend.moeRoutedExperts` with `separate_gate_up = true`,
-    /// instead of the packed GGUF quantized tensors `moePerExpert`/
-    /// `mulMatId` read. Set once by the caller from which checkpoint
+    /// instead of the packed GGUF quantized tensors. Set once by the caller from which checkpoint
     /// format opened the session; never toggled at runtime.
     nvfp4_experts: bool = false,
     /// Whether each step encodes into backend frames, submitted only at the
@@ -385,16 +377,6 @@ pub const Sequence = struct {
         }
     }
 };
-
-/// `ANTFLY_QWEN4_OPS_TRACE=1`: print the host top-8 route selection (the
-/// same ids/weights `moeSeparateGateUp`/`moePerExpert`/the packed path all
-/// receive) beside the tensor stage stats, to tell "wrong experts chosen"
-/// from "right experts, wrong math" when `moe_out` diverges.
-fn traceRoutes(pos: usize, layer: usize, ids: *const [top_k]u32, weights: *const [top_k]f32) void {
-    const env = @import("antfly_platform").env;
-    if (!env.getenvBool("ANTFLY_QWEN4_OPS_TRACE") or pos != (env.getenvUsize("ANTFLY_QWEN4_OPS_TRACE_POS") orelse 0)) return;
-    std.debug.print("qwen4 trace: layer={d} route_ids={any} route_weights={any}\n", .{ layer, ids.*, weights.* });
-}
 
 /// `ANTFLY_QWEN4_OPS_TRACE=1`: print each stage's tensor statistics at
 /// position 0, to find where two backends part.
@@ -868,158 +850,44 @@ const Step = struct {
     }
 
     /// Top 8 of 256 experts by router logit, weighted by a softmax over
-    /// the eight, plus the shared expert scaled by `sigmoid(shared_gate)`.
+    /// the eight, plus the shared expert scaled by `sigmoid(shared_gate)`:
+    /// the routes chosen and consumed on the device (`moeSelectRoutesTensor`,
+    /// `moeRoutedExperts`) for the packed GGUF and the NVFP4 experts alike.
     fn moe(self: *Step, layer: usize, mixed: CT) !CT {
         errdefer std.log.err("qwen4 ops: MoE failed", .{});
         const router = try self.project(mixed, layer, "ffn_gate_inp.weight", hidden, experts);
         defer self.cb.free(router);
         trace(self.cb, self.allocator, self.pos, "router_logits", layer, router);
-        if (self.seq.device_routes) {
-            if (try self.moeDeviceRouted(layer, mixed, router)) |routed| {
-                defer self.cb.free(routed);
-                const shared = try self.sharedExpert(layer, mixed);
-                defer self.cb.free(shared);
-                return self.cb.add(shared, routed);
-            }
-            std.log.warn("qwen4 ops: device-routed experts declined; routing on the host", .{});
-            self.seq.device_routes = false;
-        }
-        if (self.rows > 1) return self.moeHostRoutedChunk(layer, mixed, router);
-        return self.moeHostRouted(layer, mixed, router);
+        const routes = (try self.cb.moeSelectRoutesTensor(&.{
+            .layer_index = layer,
+            .router_logits = router,
+            .total = self.rows,
+            .num_experts = experts,
+            .top_k = top_k,
+        })) orelse return error.UnsupportedOperation;
+        defer self.cb.free(routes.ids);
+        defer self.cb.free(routes.weights);
+        const routed = if (self.seq.nvfp4_experts)
+            try self.moeSeparateGateUp(layer, mixed, routes)
+        else
+            try self.moePacked(layer, mixed, routes);
+        defer self.cb.free(routed);
+        return self.addShared(layer, mixed, routed);
     }
 
-    /// `mixed`/`router` cover more than one row and device routing is off
-    /// (or was just declined): host routing picks each row's experts by
-    /// reading its router logits back one row at a time, so route each row
-    /// of the chunk through the single-row host path below rather than
-    /// batching the rare, degraded fallback too.
-    fn moeHostRoutedChunk(self: *Step, layer: usize, mixed: CT, router: CT) !CT {
-        const saved_rows = self.rows;
-        defer self.rows = saved_rows;
-        var output: ?CT = null;
-        errdefer if (output) |tensor| self.cb.free(tensor);
-        for (0..saved_rows) |r| {
-            const mixed_row = try self.cb.sliceRows2D(self.allocator, mixed, r, 1, hidden);
-            defer self.cb.free(mixed_row);
-            const router_row = try self.cb.sliceRows2D(self.allocator, router, r, 1, experts);
-            defer self.cb.free(router_row);
-            self.rows = 1;
-            const row_result = try self.moeHostRouted(layer, mixed_row, router_row);
-            self.rows = saved_rows;
-            defer self.cb.free(row_result);
-            if (output == null) {
-                const zeros = try self.allocator.alloc(f32, saved_rows * hidden);
-                defer self.allocator.free(zeros);
-                @memset(zeros, 0);
-                output = try deviceF32(self.cb, zeros, saved_rows, hidden);
-            }
-            if (!try self.cb.copyRows2D(self.allocator, output.?, r, row_result, 0, 1, hidden)) return error.UnsupportedOperation;
-        }
-        return output.?;
-    }
-
-    /// Single-row host routing: read `router`'s 256 logits back, pick the
-    /// top 8, and combine them (packed `mulMatId` when available, else one
-    /// linear per expert).
-    fn moeHostRouted(self: *Step, layer: usize, mixed: CT, router: CT) !CT {
-        const logits = try self.readback(router);
-        defer self.allocator.free(logits);
-        var ids: [top_k]u32 = undefined;
-        var chosen: [top_k]f32 = undefined;
-        var taken: [experts]bool = @splat(false);
-        for (&ids, &chosen) |*id, *value| {
-            var best: usize = 0;
-            var best_value = -std.math.inf(f32);
-            for (logits, 0..) |logit, e| if (!taken[e] and logit > best_value) {
-                best = e;
-                best_value = logit;
-            };
-            taken[best] = true;
-            id.* = @intCast(best);
-            value.* = best_value;
-        }
-        var weights: [top_k]f32 = undefined;
-        var total: f32 = 0;
-        for (&weights, chosen) |*w, value| {
-            w.* = @exp(value - chosen[0]);
-            total += w.*;
-        }
-        for (&weights) |*w| w.* /= total;
-        traceRoutes(self.pos, layer, &ids, &weights);
-
-        if (self.seq.nvfp4_experts) return self.moeSeparateGateUp(layer, mixed, &ids, &weights);
-        if (!self.seq.packed_experts) return self.moePerExpert(layer, mixed, &ids, &weights);
-        const repeated = blk: {
-            var rows = try self.cb.concat(mixed, mixed, 1, hidden, hidden);
-            errdefer self.cb.free(rows);
-            var width: usize = 2;
-            while (width < top_k) : (width *= 2) {
-                const next = try self.cb.concat(rows, rows, 1, width * hidden, width * hidden);
-                self.cb.free(rows);
-                rows = next;
-            }
-            const shaped = (try self.cb.reshape2d(rows, top_k, hidden)) orelse return error.UnsupportedOperation;
-            self.cb.free(rows);
-            break :blk shaped;
-        };
-        defer self.cb.free(repeated);
+    /// The packed GGUF experts (`blk.L.ffn_{gate,up,down}_exps.weight`).
+    fn moePacked(self: *Step, layer: usize, mixed: CT, routes: ops.MoeRoutes) !CT {
         const gate_w = try self.weight(layer, "ffn_gate_exps.weight");
         defer self.cb.free(gate_w);
         const up_w = try self.weight(layer, "ffn_up_exps.weight");
         defer self.cb.free(up_w);
         const down_w = try self.weight(layer, "ffn_down_exps.weight");
         defer self.cb.free(down_w);
-        const gate = (try self.cb.mulMatId(&.{ .input = repeated, .expert_ids = &ids, .weight = gate_w, .rows = top_k, .in_dim = hidden, .out_dim = expert_width })) orelse {
-            std.log.warn("qwen4 ops: mulMatId over packed experts declined; one linear per expert", .{});
-            self.seq.packed_experts = false;
-            return self.moePerExpert(layer, mixed, &ids, &weights);
-        };
-        defer self.cb.free(gate);
-        const up = (try self.cb.mulMatId(&.{ .input = repeated, .expert_ids = &ids, .weight = up_w, .rows = top_k, .in_dim = hidden, .out_dim = expert_width })) orelse return error.UnsupportedOperation;
-        defer self.cb.free(up);
-        const activated = try self.swiglu(gate, up);
-        defer self.cb.free(activated);
-        const down = (try self.cb.mulMatId(&.{ .input = activated, .expert_ids = &ids, .weight = down_w, .rows = top_k, .in_dim = expert_width, .out_dim = hidden })) orelse return error.UnsupportedOperation;
-        defer self.cb.free(down);
-        // The shared expert plus the route-weighted rows in one scatter-add
-        // where the backend has it.
-        {
-            const shared = try self.sharedExpert(layer, mixed);
-            defer self.cb.free(shared);
-            const zero_rows: [top_k]u32 = @splat(0);
-            if (try self.cb.moeScatterAdd(shared, &zero_rows, &weights, down, top_k, hidden)) |combined| return combined;
-        }
-        // The route-weighted sum of the eight expert rows.
-        var routed: ?CT = null;
-        errdefer if (routed) |tensor| self.cb.free(tensor);
-        for (weights, 0..) |route_weight, j| {
-            const row = try self.cb.sliceRows2D(self.allocator, down, j, 1, hidden);
-            defer self.cb.free(row);
-            const term = try self.scale(row, route_weight, hidden);
-            if (routed) |prior| {
-                defer self.cb.free(term);
-                routed = try self.cb.add(prior, term);
-                self.cb.free(prior);
-            } else routed = term;
-        }
-
-        defer self.cb.free(routed.?);
-        return self.addShared(layer, mixed, routed.?);
-    }
-
-    /// Routes chosen and consumed on the device (no readback): the
-    /// backend's `moeDeviceRouted` over the packed expert tensors.
-    fn moeDeviceRouted(self: *Step, layer: usize, mixed: CT, router: CT) !?CT {
-        const gate_w = try self.weight(layer, "ffn_gate_exps.weight");
-        defer self.cb.free(gate_w);
-        const up_w = try self.weight(layer, "ffn_up_exps.weight");
-        defer self.cb.free(up_w);
-        const down_w = try self.weight(layer, "ffn_down_exps.weight");
-        defer self.cb.free(down_w);
-        return self.cb.moeDeviceRouted(&.{
+        return (try self.cb.moeRoutedExperts(&.{
             .layer_index = layer,
             .input = mixed,
-            .router_logits = router,
+            .route_ids = routes.ids,
+            .route_weights = routes.weights,
             .w1 = gate_w,
             .w3 = up_w,
             .w2 = down_w,
@@ -1030,51 +898,15 @@ const Step = struct {
             .num_experts = experts,
             .top_k = top_k,
             .activation = .silu,
-        });
-    }
-
-    /// Each selected expert as its own linear over a per-expert view of the
-    /// packed tensor (`blk.L.ffn_*_exps.weight#e`), for a backend whose
-    /// `mulMatId` does not take the packed quantization.
-    fn moePerExpert(self: *Step, layer: usize, mixed: CT, ids: *const [top_k]u32, weights: *const [top_k]f32) !CT {
-        var routed: ?CT = null;
-        defer if (routed) |tensor| self.cb.free(tensor);
-        var key_buf: [128]u8 = undefined;
-        for (ids, weights) |id, route_weight| {
-            const gate = try self.project(mixed, layer, try std.fmt.bufPrint(&key_buf, "ffn_gate_exps.weight#{d}", .{id}), hidden, expert_width);
-            defer self.cb.free(gate);
-            const up = try self.project(mixed, layer, try std.fmt.bufPrint(&key_buf, "ffn_up_exps.weight#{d}", .{id}), hidden, expert_width);
-            defer self.cb.free(up);
-            const activated = try self.swiglu(gate, up);
-            defer self.cb.free(activated);
-            const down = try self.project(activated, layer, try std.fmt.bufPrint(&key_buf, "ffn_down_exps.weight#{d}", .{id}), expert_width, hidden);
-            defer self.cb.free(down);
-            const term = try self.scale(down, route_weight, hidden);
-            if (routed) |prior| {
-                defer self.cb.free(term);
-                routed = try self.cb.add(prior, term);
-                self.cb.free(prior);
-            } else routed = term;
-        }
-        return self.addShared(layer, mixed, routed.?);
+        })) orelse error.UnsupportedOperation;
     }
 
     /// The routed (top-8 of 256) experts as three independent NVFP4
     /// matrices (the ModelOpt checkpoint's own layout; see
     /// `architectures/qwen4_nvfp4_weights.zig`'s `experts`), through the
     /// generic block-scaled routed-experts op with
-    /// `separate_gate_up = true`. `ids`/`weights` are the same host top-8
-    /// softmax selection `moeHostRouted` already computed; this just
-    /// uploads them so `ComputeBackend.moeRoutedExperts`'s `selected`
-    /// bypass skips its own (sigmoid-biased, device-side) route selection,
-    /// which does not match Qwen4's plain softmax over raw router logits.
-    fn moeSeparateGateUp(self: *Step, layer: usize, mixed: CT, ids: *const [top_k]u32, weights: *const [top_k]f32) !CT {
-        var ids_i32: [top_k]i32 = undefined;
-        for (&ids_i32, ids) |*dst, id| dst.* = @intCast(id);
-        const route_ids = (try self.cb.fromInt32Shape(&ids_i32, &.{top_k})) orelse return error.UnsupportedOperation;
-        defer self.cb.free(route_ids);
-        const route_weights = try deviceF32(self.cb, weights, 1, top_k);
-        defer self.cb.free(route_weights);
+    /// `separate_gate_up = true`, on the routes `moe` selected.
+    fn moeSeparateGateUp(self: *Step, layer: usize, mixed: CT, routes: ops.MoeRoutes) !CT {
         const gate_w = try self.weight(layer, "ffn_gate_exps.weight");
         defer self.cb.free(gate_w);
         const gate_s = try self.weight(layer, "ffn_gate_exps.scales");
@@ -1101,16 +933,16 @@ const Step = struct {
         defer self.cb.free(down_in);
         const denominator = try self.weight(null, "ffn_exps.denominator");
         defer self.cb.free(denominator);
-        const routed = (try self.cb.moeRoutedExperts(&.{
+        return (try self.cb.moeRoutedExperts(&.{
             .layer_index = layer,
             .input = mixed,
-            .route_ids = route_ids,
-            .route_weights = route_weights,
+            .route_ids = routes.ids,
+            .route_weights = routes.weights,
             .w1 = gate_w,
             .w3 = up_w,
             .w2 = down_w,
             .expert_scale = null,
-            .total = 1,
+            .total = self.rows,
             .hidden_size = hidden,
             .inter_size = expert_width,
             .num_experts = experts,
@@ -1139,9 +971,7 @@ const Step = struct {
             // activation against a calibration scale sized for the
             // unweighted one and most of the signal underflows to zero.
             .weight_after_projection = true,
-        })) orelse return error.UnsupportedOperation;
-        defer self.cb.free(routed);
-        return self.addShared(layer, mixed, routed);
+        })) orelse error.UnsupportedOperation;
     }
 
     /// `routed + shared_expert(mixed) * sigmoid(shared_gate(mixed))`.
