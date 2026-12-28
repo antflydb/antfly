@@ -1802,7 +1802,7 @@ pub fn missingContactLabels(text: []const u8) bool {
     const counts = contactCounts(text);
     return counts.images >= 4 and counts.labels < (counts.images + 1) / 2;
 }
-fn numberedLabel(word: []const u8) bool {
+pub fn numberedLabel(word: []const u8) bool {
     const dot = std.mem.lastIndexOfScalar(u8, word, '.') orelse return false;
     if (dot == 0 or !std.ascii.isDigit(word[dot - 1])) return false;
     for ([_][]const u8{ "jpg", "jpeg", "png", "tif", "tiff", "gif", "bmp", "heic", "webp", "cr2", "cr3", "nef", "arw", "dng", "psd" }) |ext| {
@@ -1873,6 +1873,15 @@ fn nextContactToken(input: *[]const u8) ?[]const u8 {
 
 pub fn hasNumberedPhotoLabels(text: []const u8) bool {
     return contactCounts(text).labels >= 4;
+}
+
+/// A strict fall in the number of printed labels is evidence of loss
+/// even when the reader produced a syntactically successful answer.
+/// Ignore placeholder targets. A count alone never authorizes replacement.
+pub fn contactLabelsLost(before: []const u8, after: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, before, '.') == null) return false;
+    const frozen = contactCounts(before);
+    return frozen.labels >= 4 and frozen.images >= 4 and contactCounts(after).labels < frozen.labels;
 }
 
 fn contactCounts(text: []const u8) struct { images: usize, labels: usize } {

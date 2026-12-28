@@ -688,7 +688,7 @@ fn confirmPage(a: std.mem.Allocator, unit: document.Unit, literal: []const u8, f
         // independently decoded identifier. Leave that conflict for review.
         if (code.len != 0 and !d.corroborated) return false;
     }
-    if (failed) return receipt.calls == 1 and page.missing.len == 0 and page.ambiguous_table.len == 0 and
+    if (failed) return item.detail == null and receipt.calls == 1 and page.missing.len == 0 and page.ambiguous_table.len == 0 and
         !page.rejected_visual and literal.len != 0 and std.mem.eql(u8, literal, item.text);
     return sameLiteral(literal, item.text);
 }

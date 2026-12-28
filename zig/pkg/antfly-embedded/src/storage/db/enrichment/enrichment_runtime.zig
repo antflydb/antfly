@@ -23794,6 +23794,18 @@ const ExtractionReprocess = struct {
         return self.only_incomplete and !self.digest_only and !self.review_only and published.failed_ocr != 0 and config.ocr_mode != .visual_descriptions;
     }
 
+    // A consumer or a transient retry can revisit a partial PDF without
+    // an explicit reprocess intent. Once the downloaded bytes and recipe
+    // are bound, reuse the same strict resume path as an incomplete retry.
+    // A fresh source, full operator request, model change or page repair
+    // must retain its own semantics.
+    fn resumeUnrequested(self: @This(), config: document_extraction_mod.Config, published: extraction_completion.Snapshot, prior: *const extraction_completion.ManifestHeader, fingerprint: []const u8, digest: *const [64]u8) bool {
+        return !self.pending and !self.only_incomplete and self.model == null and config.ocr_enabled and
+            config.ocr_mode != .visual_descriptions and published.failed_ocr != 0 and
+            published.pdf_sha256 != null and published.matchesPdf(digest) and
+            prior.source_fingerprint.len != 0 and std.mem.eql(u8, prior.source_fingerprint, fingerprint);
+    }
+
     fn fromReceipt(raw: []const u8, sequence: u64) @This() {
         const intent = @import("../artifact_reprocess_intent.zig");
         const ordered = intent.orderedDigest(raw) != null;
@@ -24745,8 +24757,10 @@ fn processDocumentExtractionAsset(
         published.generation != 0 and prior.unit_count != 0 and
         std.mem.eql(u8, prior.route_type orelse "", "pdf") and std.mem.eql(u8, prior.source_url, source_url);
     if (previous_binding != null and !preserve_publication) return error.OcrResumeRequiresFullReprocess;
-    const retry_literal = reprocess.retryLiteralPages(config, published);
-    const protect_ocr = retry_literal or reprocess.digest_only or (reprocess.only_incomplete and (published.retained_ocr orelse 1) != 0);
+    const protect_partial = !reprocess.pending and published.failed_ocr != 0 and
+        std.mem.eql(u8, prior.route_type orelse "", "pdf") and std.mem.eql(u8, prior.source_url, source_url);
+    const requested_retry = reprocess.retryLiteralPages(config, published);
+    const protect_request = requested_retry or reprocess.digest_only or (reprocess.only_incomplete and (published.retained_ocr orelse 1) != 0);
 
     // A prior owner may have crashed after spilling finalized units. Scavenge
     // under the current lease epoch before either fingerprint fast path so an
@@ -24826,7 +24840,7 @@ fn processDocumentExtractionAsset(
         if (!isEnrichmentControlError(err) and isRetryableEnrichmentError(err))
             noteExtractionRetry(runtime, requestFailureFingerprint(request), .source_fetch, err, null);
         if (pending_repair or try scope.shouldYield(runtime, err)) return err;
-        if (protect_ocr or preserve_publication) return err;
+        if (protect_request or preserve_publication or protect_partial) return err;
         try writeDocumentExtractionFailureManifest(
             &reuse,
             &source_guard,
@@ -24854,7 +24868,7 @@ fn processDocumentExtractionAsset(
             if (pending_repair) return error.RemoteDocumentFetchFailed;
             const message = try std.fmt.allocPrint(runtime.alloc, "{s}: HTTP {d}", .{ http_error.message, http_error.status });
             defer runtime.alloc.free(message);
-            if (protect_ocr or preserve_publication) return error.RemoteDocumentFetchFailed;
+            if (protect_request or preserve_publication or protect_partial) return error.RemoteDocumentFetchFailed;
             try writeDocumentExtractionFailureManifest(
                 &reuse,
                 &source_guard,
@@ -24883,7 +24897,7 @@ fn processDocumentExtractionAsset(
     // matches what is actually at the source.
     document_extraction_mod.verifyChecksumDigest(config, &prepared_source.content_sha256) catch |raw_err| {
         if (pending_repair) return raw_err;
-        if (protect_ocr or preserve_publication) return raw_err;
+        if (protect_request or preserve_publication or protect_partial) return raw_err;
         try writeDocumentExtractionFailureManifest(
             &reuse,
             &source_guard,
@@ -24922,8 +24936,14 @@ fn processDocumentExtractionAsset(
     // bytes before reusing a generation, even when metadata was unchanged.
     const pdf_sha256 = std.fmt.bytesToHex(prepared_source.content_sha256, .lower);
     const same_pdf = published.matchesPdf(&pdf_sha256);
-    if (protect_ocr and !same_pdf) return error.OcrResumeRequiresFullReprocess;
+    if (protect_request and !same_pdf) return error.OcrResumeRequiresFullReprocess;
     const source_is_pdf = document_extraction_mod.resolvesToPdf(config, source_url, if (config.content_type.len > 0) config.content_type else downloaded.content_type, downloaded.data);
+    // A fresh partial seed intentionally removed the previous state. Apply
+    // its supplied pages in the seed sink, never restore the displaced ones.
+    const replacing_seed = partial_pages.len != 0 and existing_state == null;
+    const resume_partial = !replacing_seed and !pending_repair and source_is_pdf and reprocess.resumeUnrequested(config, published, prior, source_fingerprint, &pdf_sha256);
+    const retry_literal = requested_retry or resume_partial;
+    const protect_ocr = protect_request or resume_partial;
     if (ordered != null and source_is_pdf and config.ocr_enabled and config.ocr_mode != .visual_descriptions and
         (config.max_ocr_recovery_regions orelse 0) != 0 and !reprocess.digest_only and !reprocess.review_only)
         recovery_ready = try prepareOcrRecovery(runtime, ordered.?);
@@ -24949,7 +24969,7 @@ fn processDocumentExtractionAsset(
         if (!try extraction_completion.repairStateMatches(collection_alloc, existing_state, source_fingerprint, pages)) return error.InvalidDocumentExtractionState;
     }
     const repair_publication: ?RepairPublication = if (repair_retained) .{ .generation = from_generation, .source_fingerprint = source_fingerprint } else null;
-    const retained_route: ?[]const u8 = if (repair_retained) "pdf" else if (!force_reprocess and same_pdf and request.execution_json.len == 0) try @import("document_extraction_completion.zig").retainedOcrRoute(collection_alloc, existing_state, existing_manifest, source_fingerprint) else null;
+    const retained_route: ?[]const u8 = if (repair_retained) "pdf" else if (!resume_partial and !force_reprocess and same_pdf and request.execution_json.len == 0) try @import("document_extraction_completion.zig").retainedOcrRoute(collection_alloc, existing_state, existing_manifest, source_fingerprint) else null;
     // Any remote asset producer (PDF/image OCR, audio transcription, or a
     // future document transform) can exceed the ordinary lease TTL. Keep the
     // current tenure alive through materialization and publication;
@@ -25096,13 +25116,13 @@ fn processDocumentExtractionAsset(
 
     var previous_state = RuntimeDocumentExtractionPreviousState{};
     defer previous_state.deinit(runtime.alloc);
-    const resume_pdf = reprocess.only_incomplete and source_is_pdf and same_pdf and !repair_retained and existing_state != null and existing_manifest != null and
+    const resume_pdf = (reprocess.only_incomplete or resume_partial) and source_is_pdf and same_pdf and !repair_retained and existing_state != null and existing_manifest != null and
         try resumablePdfState(collection_alloc, existing_state.?, source_fingerprint) and
         (if (reprocess.digest_only)
             try extraction_completion.canRepairPageDigests(collection_alloc, existing_manifest.?, request.doc_key, artifact_name, source_url, source_fingerprint, &pdf_sha256)
         else
             try extraction_completion.canResumePdf(collection_alloc, existing_manifest.?, source_fingerprint));
-    const compare_pdf = preserve_publication and same_pdf and !repair_retained;
+    const compare_pdf = !resume_partial and preserve_publication and same_pdf and !repair_retained;
     if (previous_binding != null and !compare_pdf) return error.OcrResumeRequiresFullReprocess;
     if (compare_pdf and (!source_is_pdf or published.pdf_sha256 == null or existing_state == null or
         !std.mem.eql(u8, prior._parent_doc_key, request.doc_key) or !std.mem.eql(u8, prior._artifact_name, artifact_name) or
@@ -33695,6 +33715,60 @@ fn checkRetriedPage(a: Allocator, saved: document_extraction_mod.Unit, candidate
         !try preservesTranscript(a, saved, candidate)) return error.OcrEvidenceRegression;
 }
 
+test "content aware OCR replay verifies terminal PDF page ownership and inventory" {
+    const a = std.testing.allocator;
+    const base =
+        \\{"manifest_version":2,"_artifact_name":"units","_parent_doc_key":"doc","unit_count":3,"generation":3,"source_fingerprint":"fp","route_type":"pdf","merge_plan":{"status":"converged"},"incomplete_unit_count":2,"ocr_failed_count":2,"ocr_failed_pages_truncated":false,"ocr_failed_page_numbers":[1,3],"ocr_failure_details":[{"page_number":1,"error_code":"DocumentUnresolved","retryable":false},{"page_number":3,"error_code":"InvalidVisualDescription","retryable":false}],"execution":{"tokens":4000}}
+    ;
+    const same = "{\"tokens\":4000}";
+    try std.testing.expect(try extraction_completion.reusableForUnchangedSource(a, base, "fp", same));
+    for ([_][2][]const u8{
+        .{ "[1,3]", "[1,1]" },                        .{ "[1,3]", "[1]" },                          .{ "[1,3]", "[]" },
+        .{ "truncated\":false", "truncated\":true" }, .{ "retryable\":false", "retryable\":null" }, .{ "retryable\":false", "retryable\":true" },
+        .{ "DocumentUnresolved", "UnknownError" },    .{ "converged", "in_progress" },              .{ "unit_count\":3", "unit_count\":2" },
+    }) |change| {
+        const raw = try std.mem.replaceOwned(u8, a, base, change[0], change[1]);
+        defer a.free(raw);
+        try std.testing.expect(!try extraction_completion.reusableForUnchangedSource(a, raw, "fp", same));
+    }
+}
+
+test "content aware OCR replay preserves frozen terminal failure inventories" {
+    const path = platform.env.getenv("ANTFLY_TEST_TERMINAL_INVENTORIES") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const input = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(16 * 1024 * 1024));
+    defer a.free(input);
+    const Row = struct { raw: []const u8, execution: []const u8, fingerprint: []const u8 };
+    const parsed = try std.json.parseFromSlice([]const Row, a, input, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.len > 0);
+    for (parsed.value) |row| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        try std.testing.expect(try extraction_completion.reusableForUnchangedSource(scratch, row.raw, row.fingerprint, row.execution));
+        try std.testing.expect(!try extraction_completion.reusableForUnchangedSource(scratch, row.raw, row.fingerprint, "{}"));
+        try std.testing.expectEqual(extraction_completion.PublicationState.failed, try extraction_completion.publicationState(scratch, row.raw));
+    }
+}
+
+test "content aware OCR background replay preserves siblings only on a matching PDF and recipe" {
+    const digest: [64]u8 = @splat('a');
+    const changed: [64]u8 = @splat('b');
+    const cfg = document_extraction_mod.Config{ .ocr_enabled = true };
+    const header = extraction_completion.ManifestHeader{ .source_fingerprint = "fp", .unit_count = 25 };
+    const partial = extraction_completion.Snapshot{ .failed_ocr = 1, .retained_ocr = 10, .pdf_sha256 = digest };
+    const background = ExtractionReprocess{};
+    try std.testing.expect(background.resumeUnrequested(cfg, partial, &header, "fp", &digest));
+    try std.testing.expect(!background.resumeUnrequested(cfg, partial, &header, "fp", &changed));
+    try std.testing.expect(!background.resumeUnrequested(cfg, partial, &header, "new", &digest));
+    try std.testing.expect(!background.resumeUnrequested(cfg, .{ .failed_ocr = 1 }, &header, "fp", &digest));
+    try std.testing.expect(!background.resumeUnrequested(cfg, .{ .pdf_sha256 = digest }, &header, "fp", &digest));
+    try std.testing.expect(!background.resumeUnrequested(.{ .ocr_enabled = true, .ocr_mode = .visual_descriptions }, partial, &header, "fp", &digest));
+    const full = ExtractionReprocess{ .pending = true };
+    try std.testing.expect(!full.resumeUnrequested(cfg, partial, &header, "fp", &digest));
+}
+
 test "content aware OCR incomplete retries protect fallback text even when every page failed" {
     const a = std.testing.allocator;
     const intent = ExtractionReprocess{ .pending = true, .only_incomplete = true };
@@ -33770,6 +33844,24 @@ test "content aware OCR incomplete retry checks the persisted page before stagin
     defer a.free(bytes);
     try storePutWithRetry(&runtime, key, bytes);
 
+    // The next page was successful and is already searchable. Even if the
+    // new classifier requests OCR, the batch must carry its prior reading.
+    var sibling = saved;
+    sibling.unit_id = @constCast("page:000002");
+    sibling.page_number = 2;
+    sibling.method = @constCast("ocr_retained");
+    sibling.ocr_used = true;
+    sibling.extraction_status = @constCast("completed");
+    sibling.text = @constCast("preserved sibling invoice total 42");
+    sibling.ocr_output_quality = @constCast("{\"retained_literal\":{\"literal_disagreement\":true}}");
+    const sibling_key = try internal_keys.documentUnitArtifactKeyAlloc(a, "doc", "pages", sibling.unit_id);
+    defer a.free(sibling_key);
+    const sibling_fp = try documentExtractionUnitFingerprintAlloc(a, sibling);
+    defer a.free(sibling_fp);
+    const sibling_bytes = try @import("document_unit_payload.zig").encodeAlloc(a, "doc", "pages", sibling, sibling_fp, "source.pdf", "application/pdf", .{ .range_id = "r" });
+    defer a.free(sibling_bytes);
+    try storePutWithRetry(&runtime, sibling_key, sibling_bytes);
+
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var keys: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -33789,7 +33881,8 @@ test "content aware OCR incomplete retry checks the persisted page before stagin
         .retry_literal = true,
         .expected_failed_pages = 1,
         .fresh_pdf_sha256 = digest,
-        .resume_units = &.{.{ .key = key, .fingerprint = fp }},
+        .expected_resumed = 1,
+        .resume_units = &.{ .{ .key = key, .fingerprint = fp }, .{ .key = sibling_key, .fingerprint = sibling_fp } },
         .batch_policy = .{ .max_items = 4, .max_bytes = 1024 * 1024 },
         .desired_unit_keys = &keys,
         .desired_unit_fingerprints = &fingerprints,
@@ -33805,6 +33898,17 @@ test "content aware OCR incomplete retry checks the persisted page before stagin
     try RuntimeDocumentExtractionCollectContext.onUnit(&ctx, &native);
     try std.testing.expectEqual(1, ctx.reconciled_failed_pages);
     try std.testing.expectEqual(1, ctx.pending_generated_units.items.len);
+    var reclassified = native;
+    reclassified.unit_id = sibling.unit_id;
+    reclassified.page_number = 2;
+    try RuntimeDocumentExtractionCollectContext.onUnit(&ctx, &reclassified);
+    try std.testing.expectEqual(1, ctx.resumed);
+    try std.testing.expectEqual(2, ctx.verified_pages);
+    try std.testing.expectEqualSlices(bool, &.{ true, false }, ctx.pending_generated_mask.items);
+    const carried = ctx.pending_generated_units.items[1];
+    try std.testing.expectEqualStrings(sibling.text, carried.text);
+    try std.testing.expectEqualStrings(sibling.method, carried.method);
+    try std.testing.expectEqualStrings(sibling.ocr_output_quality.?, carried.ocr_output_quality.?);
     var result = native;
     result.ocr_attempted = true;
     result.ocr_used = true;
@@ -34016,6 +34120,13 @@ const LiteralSelection = enum { migration, review };
 
 /// Select one complete transcript. Never concatenate witnesses or splice cells.
 /// All slices in the result are borrowed until the synchronous spool append.
+fn missingContactReceipt(old: document_extraction_mod.Unit, current: document_extraction_mod.Unit, name: []const u8, generation: u64, fingerprint: []const u8, digest: [64]u8) !?LiteralComparison {
+    if (!old.ocr_used or !std.mem.eql(u8, old.extraction_status orelse "", "completed") or
+        !document_extraction_mod.contactLabelsLost(old.text, current.text)) return null;
+    if (try compareLiteralWitness(old, current, digest) != .differs) return null;
+    return .{ .artifact = name, .generation = generation, .unit_fingerprint = fingerprint, .result = .differs };
+}
+
 fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_extraction_mod.Unit, next: document_extraction_mod.Unit, name: []const u8, generation: u64, fingerprint: []const u8, digest: [64]u8) !?document_extraction_mod.Unit {
     const doc = document_extraction_mod;
     var prior = baseline;
@@ -34025,6 +34136,7 @@ fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_e
         (prior.page_rotation orelse 0) != (next.page_rotation orelse 0)) return error.OcrEvidenceRegression;
     const source_digest = prior.source_sha256 orelse return null;
     if (!std.mem.eql(u8, source_digest, &digest)) return error.OcrEvidenceRegression;
+    if (next.source_sha256) |current| if (!std.mem.eql(u8, current, &digest)) return error.OcrEvidenceRegression;
     if (@hasField(doc.Unit, "page_review") and (prior.page_review != null or next.page_review != null)) return null;
     // Verification-only reads never authorize a machine substitution.
     // Independent witnesses still participate in literal comparison.
@@ -34053,6 +34165,11 @@ fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_e
         !(std.mem.eql(u8, next.method, "pdf_text") or std.mem.eql(u8, next.method, "ocr_text")) or
         pdf_evidence.hasImageMarkup(next.text)) return null;
     prior.text = try pdf_evidence.legacyLiteral(a, baseline.text);
+    if (pdf_evidence.hasImageMarkup(prior.text)) {
+        if (selection != .migration or failed or disputed_hybrid or !next.ocr_used or prior.text.len != baseline.text.len or
+            doc.pageQuality(baseline).status != .accepted or doc.pageQuality(next).status != .accepted) return null;
+        prior.text = try pdf_evidence.frozenContactGrid(a, baseline.text, next.text) orelse return null;
+    }
     const projected = prior.text.len != baseline.text.len;
     // Never reuse spans or scores whose source text has changed.
     if (projected and (prior.text_regions.len != 0 or prior.text_blocks.len != 0 or prior.ocr_bbox != null or
@@ -34934,13 +35051,20 @@ const RuntimeDocumentExtractionCollectContext = struct {
                 receipt.result = try compareLiteralWitness(previous.?.unit, candidate.*, self.fresh_pdf_sha256 orelse return error.OcrEvidenceRegression);
             }
             if (!preserve) break :chosen candidate;
-            retained = try retainLiteral(arena.allocator(), if (self.review_only) .review else .migration, previous.?.unit, candidate.*, reference.name, reference.generation, descriptor.fingerprint, self.fresh_pdf_sha256 orelse return error.OcrEvidenceRegression) orelse break :chosen candidate;
+            retained = try retainLiteral(arena.allocator(), if (self.review_only) .review else .migration, previous.?.unit, candidate.*, reference.name, reference.generation, descriptor.fingerprint, self.fresh_pdf_sha256 orelse return error.OcrEvidenceRegression) orelse {
+                // A grid can lose its labels without triggering a detector
+                // warning. If fallback is unsafe, surface the disagreement
+                // even when only preserve_from was configured.
+                if (!compare and self.shouldCompare(candidate, generated))
+                    primary = try missingContactReceipt(previous.?.unit, candidate.*, reference.name, reference.generation, descriptor.fingerprint, self.fresh_pdf_sha256 orelse return error.OcrEvidenceRegression);
+                break :chosen candidate;
+            };
             break :chosen &retained;
         } else candidate;
         var compared: document_extraction_mod.Unit = undefined;
-        const unit = if (self.literal_witnesses.len != 0) blk: {
+        const unit = if (self.literal_witnesses.len != 0 or primary != null) blk: {
             compared = selected.*;
-            try self.compareWitnesses(arena.allocator(), &compared, compare, primary);
+            try self.compareWitnesses(arena.allocator(), &compared, compare or primary != null, primary);
             break :blk &compared;
         } else selected;
         unit.char_start = std.math.cast(u32, self.resolved_char_cursor) orelse return error.DocumentExtractionOffsetOverflow;
@@ -70562,6 +70686,22 @@ test "content aware OCR retains a verified literal without contaminating groundi
     candidate.text = @constCast("ABCD00000012");
     candidate.reader_model = @constCast("new");
     candidate.grounded_page_json = @constCast("{\"generated\":[{\"text\":\"description\"}]}");
+    {
+        var old = prior;
+        const tile = "![image](image_1.png) ";
+        old.text = @constCast(tile ++ tile ++ tile ++ tile ++ "01.JPG 02.JPG 03.JPG 04.JPG");
+        var abbreviated = candidate;
+        abbreviated.text = @constCast("Album of photographs 01.JPG 02.JPG 03-partial");
+        const lost = (try missingContactReceipt(old, abbreviated, "units", 7, "fp", digest)).?;
+        try recordLiteralComparisons(a, &abbreviated, &.{lost});
+        try std.testing.expect(doc.pageQuality(abbreviated).status == .needs_review);
+        try std.testing.expect(doc.pageTasks(abbreviated).?.ocr == .partial);
+        try std.testing.expectEqualStrings("Album of photographs 01.JPG 02.JPG 03-partial", abbreviated.text);
+        abbreviated.text = @constCast("01.JPG 02.JPG 03.JPG 04.JPG");
+        try std.testing.expect(try missingContactReceipt(old, abbreviated, "units", 7, "fp", digest) == null);
+        old.source_sha256 = null;
+        try std.testing.expect(try missingContactReceipt(old, candidate, "units", 7, "fp", digest) == null);
+    }
     const pinned = "gs://bucket/objects/sha256/" ++ ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ++ ".pdf";
     if (@hasDecl(scraping, "parseGcsLocationAlloc")) {
         try std.testing.expect(try LiteralReference.pinnedLegacySource(a, pinned ++ "?generation=7", digest));
@@ -70577,6 +70717,7 @@ test "content aware OCR retains a verified literal without contaminating groundi
     suggestion.ocr_rendered_height = 700;
     suggestion.ocr_recovery = doc.Recovery.init("alternate", 1, .quality_retry, .review);
     for ([_]struct { text: []const u8, disputed: bool, width: u32 = 600, reader: []const u8 = "alternate", code: ?[]const u8 = null, confirmed: bool = true }{
+        .{ .text = prior.text, .disputed = false },
         .{ .text = prior.text, .code = "ABCD00000012", .disputed = false },
         .{ .text = prior.text, .code = "ABCD0000001", .disputed = true },
         .{ .text = prior.text, .code = "BCD00000012", .disputed = true },
@@ -70605,7 +70746,7 @@ test "content aware OCR retains a verified literal without contaminating groundi
         failed.ocr_failure_retryable = false;
         failed.extraction_warning = @constCast("ocr_text failed: DocumentUnresolved; region_recovery=review_only; region_calls=1");
         const fallback = try retainLiteral(a, .migration, prior, failed, "units", 7, "fp", digest);
-        if (std.mem.eql(u8, case.text, prior.text) and !case.disputed) {
+        if (std.mem.eql(u8, case.text, prior.text) and case.code == null and !case.disputed) {
             const saved = fallback orelse return error.TestUnexpectedResult;
             try std.testing.expectEqualStrings(prior.text, saved.text);
             try std.testing.expect(doc.pageTasks(saved).?.ocr == .partial);
@@ -70737,6 +70878,7 @@ test "content aware OCR replays migration evidence against frozen transcripts" {
         prior: document_extraction_mod.Unit,
         next: document_extraction_mod.Unit,
         expected: enum { unchanged, retained, disputed },
+        expected_literal: ?[]const u8 = null,
     };
     const parsed = try std.json.parseFromSlice([]const Row, a, input, .{});
     defer parsed.deinit();
@@ -70752,7 +70894,7 @@ test "content aware OCR replays migration evidence against frozen transcripts" {
         std.debug.print("literal-check {d} {s} {s} {s}\n", .{ row.id, unit.method, @tagName(tasks.ocr.?), if (quality.reasons.len == 0) "ok" else quality.reasons[0] });
         try std.testing.expectEqual(row.expected != .unchanged, result != null);
         if (result != null) {
-            try std.testing.expectEqualStrings(try pdf_evidence.legacyLiteral(scratch.allocator(), row.prior.text), unit.text);
+            try std.testing.expectEqualStrings(row.expected_literal orelse try pdf_evidence.legacyLiteral(scratch.allocator(), row.prior.text), unit.text);
             try std.testing.expectEqualStrings(row.next.grounded_page_json.?, unit.grounded_page_json.?);
             try std.testing.expectEqual(row.expected == .disputed, tasks.ocr == .partial);
         }

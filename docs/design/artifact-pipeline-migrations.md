@@ -345,6 +345,23 @@ The worker batches disjoint documents. If another build selects a document
 already in the batch, the worker ends the batch before the new selection.
 Each parked retry can then recover its exact scope from one journal entry.
 A new consumer that depends on a delayed producer shares its retry deadline.
+
+An index scan may encounter an already published PDF with failed pages.
+For the same source and execution configuration, reuse a converged
+publication when its inventory accounts for every terminal failure.
+An unresolved reading or invalid visual description requires an explicit
+nonretryable result. A truncated diagnostic sample cannot establish that
+all failures are terminal. Retain failure status, repair visibility and
+the option to retry explicitly. Index completion alone cannot qualify OCR.
+
+When a background retry does need inference for the same bound PDF,
+resume incomplete pages. Check the PDF digest, source fingerprint,
+descriptors and page sequence before replacing the publication. Reuse
+successful siblings, including native pages and reviewed text. Check
+failed pages against any existing fallback text before publication.
+Reject a broken binding or evidence regression. A changed source or
+explicit full reprocess follows its own extraction policy.
+
 An explicit reprocess also includes the requested producer's
 downstream consumers. An ordinary source mutation still runs the full plan.
 Opening the table after a catalog change does not start a second scan.
