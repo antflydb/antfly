@@ -643,6 +643,12 @@ pub const Fence = struct {
                 }
                 const progress = txn.get(directory.progress) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
                 if (!std.mem.eql(u8, progress, &spec.output.encode())) return error.ArtifactCatalogCorrupt;
+                if (spec.output.count == 0) {
+                    // The omission command compares the old receipt and
+                    // retires its intent atomically with the head.
+                    if (!try @import("artifact_catalog_activation.zig").repairFenced(txn, spec.authority)) return error.EnrichmentSourceChanged;
+                    return;
+                }
                 // A fresh extraction may race explicit replay or page repair
                 // even when the primary revision and prior head are unchanged.
                 if (directory.sequence != 0) {
@@ -655,17 +661,20 @@ pub const Fence = struct {
                     // Later source edits inherit a completed replay sequence.
                     // Only the guarded prior root can prove it already applied.
                     if (requested < directory.generation and directory.prior_sequence != directory.sequence) return error.EnrichmentSourceChanged;
-                    // Every accepted edit now changes the ordered receipt
-                    // in the same transaction. Its guarded digest authorizes
-                    // publication and subsequent replays without rereading
-                    // the accumulated page record under the writer.
-                    if (directory.renewal != null or try @import("artifact_catalog_activation.zig").repairFenced(txn, spec.authority)) return;
+                } else {
+                    for ([_][]const u8{ directory.intent, directory.receipt }) |key| {
+                        _ = txn.get(key) catch |err| if (err == error.NotFound) continue else return err;
+                        return error.EnrichmentSourceChanged;
+                    }
                 }
-                const absent = [_][]const u8{ directory.intent, directory.receipt, directory.repair };
-                for (absent[if (directory.sequence == 0) @as(usize, 0) else 2..]) |key| {
-                    _ = txn.get(key) catch |err| if (err == error.NotFound) continue else return err;
-                    return error.EnrichmentSourceChanged;
-                }
+                // Every new correction changes the receipt in the same
+                // transaction. Its guarded value or absence fences the
+                // repair, including after omission retires the request but
+                // preserves the old source-bound input. Older readers
+                // still require the repair itself to be absent.
+                if (directory.renewal != null or try @import("artifact_catalog_activation.zig").repairFenced(txn, spec.authority)) return;
+                _ = txn.get(directory.repair) catch |err| if (err == error.NotFound) return else return err;
+                return error.EnrichmentSourceChanged;
             }
             return;
         }

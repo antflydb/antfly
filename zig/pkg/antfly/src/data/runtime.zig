@@ -21944,7 +21944,7 @@ pub const DataServer = struct {
         const apply_sm = self.data_raft_apply orelse return error.NotLeader;
         if (comptime linked_storage) {
             const owner = try self.ensureKernelOwnerSource();
-            owner.waitForCurrentSyncGroupLocalWithCancellation(group_id, table_name, .full_index, bounded_cancellation) catch |err| return deadline.classify(err);
+            owner.waitForQuorumReadVisibility(group_id, table_name, bounded_cancellation) catch |err| return deadline.classify(err);
         } else {
             apply_sm.write_source.syncReplicatedBatchGroupLocalWithCancellation(
                 alloc,

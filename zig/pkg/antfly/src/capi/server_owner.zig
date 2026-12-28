@@ -9435,6 +9435,7 @@ pub fn storageOwnerWaitForSync(
         @backingInt(kernel_owner_abi.SyncLevel.full_text) => .full_text,
         @backingInt(kernel_owner_abi.SyncLevel.enrichments) => .enrichments,
         @backingInt(kernel_owner_abi.SyncLevel.full_index) => .full_index,
+        @backingInt(kernel_owner_abi.SyncLevel.quorum_read) => if (request.target != null) .full_index else return .invalid_argument,
         else => return .invalid_argument,
     };
     switch (sync_level) {
@@ -9456,7 +9457,10 @@ pub fn storageOwnerWaitForSync(
             target.sequence = handle.db.core.nextDerivedSequence();
             const timeout_ms = if (handle.db.enrichment_runtime) |runtime| runtime.syncWaitTimeoutMs() else 5 * std.time.ms_per_min;
             target.deadline_ns = antfly.platform_time.monotonicNs() +| (std.math.mul(u64, timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64));
-            target.captured = 1;
+            target.captured = if (request.sync_level == @backingInt(kernel_owner_abi.SyncLevel.quorum_read))
+                handle.db.quorumReadSyncPhase() catch |err| return storageOwnerStatusFromError(err)
+            else
+                1;
         } else if ((target.captured != 1 and target.captured != 2) or std.mem.readInt(u128, &target.root_incarnation_le, .little) != root) return storageOwnerStatusFromError(error.StorageKernelOwnerStaleDescriptor);
         if (antfly.platform_time.monotonicNs() >= target.deadline_ns) return storageOwnerStatusFromError(error.Timeout);
         handle.db.waitForResolvedTransactionSyncTargetWithCancellation(sync_level, &target.sequence, &target.captured, cancellation) catch |err| return storageOwnerStatusFromError(err);

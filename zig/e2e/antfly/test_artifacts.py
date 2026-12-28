@@ -34,6 +34,19 @@ from helpers import assert_created_index, read_committed_document, wait_until
 DOCUMENT_UNITS_ARTIFACT = "document_units_v1"
 DEFAULT_FULL_TEXT_INDEX = "full_text_index_v0"
 
+# The standalone fixture already permits its local HTTP fixtures. In Raft
+# mode scope remote PDF fetches to the loopback server for these tests.
+_LOOPBACK_CONTENT = {
+    "remote_content": {
+        "security": {"allowed_hosts": ["127.0.0.1"], "block_private_ips": False}
+    }
+}
+_loopback_pdf = pytest.mark.fresh_antfly_process(
+    raft_data_config=_LOOPBACK_CONTENT
+    if os.environ.get("ANTFLY_E2E_STATEFUL_RAFT") == "1"
+    else None
+)
+
 
 def _document_artifact_path(table_name: str, doc_key: str, artifact_name: str) -> str:
     return (
@@ -2238,9 +2251,7 @@ def test_generator_seed_overlap(stateful_api, pdf_ocr_e2e_server, mode):
         assert current() == seed and model("b") not in calls()
 
 
-@pytest.mark.fresh_antfly_process(
-    raft_data_config={"remote_content": {"security": {"block_private_ips": False}}}
-)
+@pytest.mark.fresh_antfly_process(raft_data_config=_LOOPBACK_CONTENT)
 def test_generator_rotation_seed_validates_without_refetching_old_input(
     stateful_api, pdf_ocr_e2e_server
 ):
@@ -3422,9 +3433,9 @@ def test_managed_pdf_repair_only_reads_failed_page(
     [
         (1, 5, "FOOTER", [1], False),
         (1, 5, "FOOTER", [], False),
-        (2, None, "FIRST PAGE", [1], False),
-        (2, 2, "FIRST PAGE", [], False),
-        (2, 2, "FIRST", [1], False),
+        pytest.param(2, None, "FIRST PAGE", [1], False, marks=_loopback_pdf),
+        pytest.param(2, 2, "FIRST PAGE", [], False, marks=_loopback_pdf),
+        pytest.param(2, 2, "FIRST", [1], False, marks=_loopback_pdf),
         (25, 5, "MATCH", [17], False),
         pytest.param(
             25,
@@ -3668,6 +3679,7 @@ def _assert_pdf_region_recovery(
     assert len({img["sha256"] for img in images if not img.get("crop")}) == pages
 
 
+@_loopback_pdf
 def test_pdf_ocr_inline_url_paged_chunks_and_inline_jpeg_e2e(
     stateful_api, pdf_ocr_e2e_server
 ):
@@ -3921,6 +3933,7 @@ def test_pdf_ocr_inline_url_paged_chunks_and_inline_jpeg_e2e(
     assert len(png_hashes) == 3
 
 
+@_loopback_pdf
 def test_pdf_auto_ocr_only_renders_pages_without_usable_embedded_text_e2e(
     stateful_api, pdf_ocr_e2e_server
 ):
@@ -4902,13 +4915,6 @@ def test_artifact_index_migration_keeps_serving_and_isolates_replay(stateful_api
             )
         )
 
-    def ready(index):
-        status = api.get_index(table, index)["status"]
-        return (
-            status["milestones"]["complete"]["reached"]
-            and status.get("doc_count", 0) > 0
-        )
-
     def document(text):
         return {
             "url": "data:text/plain;base64," + base64.b64encode(text.encode()).decode(),
@@ -4931,7 +4937,43 @@ def test_artifact_index_migration_keeps_serving_and_isolates_replay(stateful_api
     docs = {f"row{i}": document(f"word {i}") for i in range(129)}
     docs["original"] = document("migrationcanary")
     api.batch_write(table, inserts=docs, sync_level="full_index")
-    assert wait_until(lambda: ready(old), timeout_s=60, interval_s=0.25)
+
+    def wait_for_indexes(indexes: tuple[str, ...], stall_s: int):
+        # Keep the multi-page corpus on both paths. Ordered shards replicate
+        # each stream and its closure. Allow extra time only while the
+        # projection or its committed replay cursor is still advancing.
+        peaks: dict[tuple[str, str], int] = {}
+        last_progress = time.monotonic()
+        ordered = api.uses_stateful_raft
+
+        def check():
+            nonlocal last_progress
+            if len(indexes) > 1:
+                assert search() == ["original"]
+            complete = True
+            for index in indexes:
+                status = api.get_index(table, index)["status"]
+                count = status.get("doc_count", 0)
+                if not status["milestones"]["complete"]["reached"] or not count:
+                    complete = False
+                for counter in ("doc_count", "replay_applied_sequence"):
+                    value = status.get(counter) or 0
+                    if value > peaks.get((index, counter), 0):
+                        peaks[index, counter] = value
+                        last_progress = time.monotonic()
+            assert time.monotonic() - last_progress < stall_s, peaks
+            return complete
+
+        # Bound the total run as well, in case unrelated replay continues
+        # to advance while a producer stops publishing.
+        budget_s = stall_s + 20 * len(docs) if ordered else stall_s
+        assert wait_until(
+            check,
+            timeout_s=budget_s,
+            interval_s=1.0 if ordered else 0.25,
+        ), peaks
+
+    wait_for_indexes((old,), 60)
     bind(old, "initial")
     assert search() == ["original"]
     baseline = _manifest_ready(api, table, "original")
@@ -4953,17 +4995,15 @@ def test_artifact_index_migration_keeps_serving_and_isolates_replay(stateful_api
     )
     api.restart_server()
 
-    def migrated():
-        assert search() == ["original"]
-        return ready(pages) and ready(new) and ready(old)
-
-    assert wait_until(migrated, timeout_s=90, interval_s=0.25)
+    wait_for_indexes((pages, new, old), 90)
     assert (
         _manifest_ready(api, table, "original")["generation"] == baseline["generation"]
     )
-    # The historical document must not acquire an unrelated extraction.
-    # The concurrent source write must still receive the full producer plan.
-    for key, expected in (("original", 404), ("late", 200)):
+    # Standalone consumer scans isolate their dependency graph. An
+    # ordered catalog also establishes historical work for every sibling.
+    # Both must run the full plan on the concurrent source write.
+    historical = 200 if api.uses_stateful_raft else 404
+    for key, expected in (("original", historical), ("late", 200)):
         response = api._request("GET", _document_artifact_path(table, key, sibling))
         assert response.status_code == expected, response.text[:500]
     # One pre-admission chunk can be missing even with complete producer
@@ -5653,13 +5693,18 @@ def test_artifact_coverage_terminal_outcomes_by_policy_after_restart(
     for policy in ("strict", "partial", "best_effort"):
         table_name = f"artifact_terminal_{policy}_{time.time_ns()}"
         tables[policy] = table_name
-        created = stateful_api.post(
-            f"/tables/{table_name}",
-            {"num_shards": 1, "indexes": indexes_for_policy(policy)},
+        created = stateful_api.create_table(
+            table_name, num_shards=1, indexes=indexes_for_policy(policy)
         )
         assert (
             created.get("name") == table_name or created.get("table_name") == table_name
         )
+        if stateful_api.uses_stateful_raft:
+            # The first merge needs a routable shard. Observe its initial
+            # quorum read before submitting the cursor-advancing operation.
+            read_committed_document(
+                stateful_api, f"/tables/{table_name}/documents/produced", 404
+            )
         merged = stateful_api.linear_merge(
             table_name, records=records, sync_level="full_index"
         )
@@ -5712,6 +5757,54 @@ def test_artifact_coverage_terminal_outcomes_by_policy_after_restart(
         assert settled is not None, json.dumps(
             stateful_api.get_index(table_name, "document_vectors"), sort_keys=True
         )
+
+    # A selected directory can become empty, acquire pages again, then
+    # disappear with its primary. Check the public postings and the
+    # vector census across each boundary, including after restart.
+    table = tables["strict"]
+    path = _document_artifact_path(table, "produced", DOCUMENT_UNITS_ARTIFACT)
+
+    def matches(total, produced, skipped):
+        current = stateful_api.get_index(table, "document_vectors")["status"]
+        coverage = current.get("coverage", {})
+        if not (
+            coverage.get("source_total") == total
+            and coverage.get("produced") == produced
+            and coverage.get("skipped") == skipped
+            and coverage.get("terminal_failed") == 2
+            and coverage.get("pending") == 0
+            and coverage.get("observation_complete") is True
+        ):
+            return False
+        result = stateful_api.query_table(
+            table,
+            {
+                "full_text_index": "document_text",
+                "full_text_search": {"field": "text", "match": "coverage"},
+            },
+        )
+        return _query_source_ids(result) == (["produced"] if produced else [])
+
+    for row, expected in (
+        (records["skipped"], (4, 0, 2)),
+        (records["produced"], (4, 1, 1)),
+        (None, (3, 0, 1)),
+    ):
+        stateful_api.batch_write(
+            table,
+            inserts={"produced": row} if row else None,
+            deletes=None if row else ["produced"],
+            sync_level="write",
+        )
+        assert wait_until(
+            lambda expected=expected: matches(*expected),
+            timeout_s=90,
+            interval_s=0.5,
+        ), stateful_api.get_index(table, "document_vectors")
+        response = stateful_api._request("GET", path)
+        assert response.status_code == (200 if expected[1] else 404), response.text[
+            :500
+        ]
 
 
 @pytest.mark.parametrize(
@@ -6375,6 +6468,7 @@ def _assert_artifact_chunk_vector_replacement(
     )
 
 
+@_loopback_pdf
 def test_unreachable_pdf_error_identity_and_successful_repair_clear_debt(stateful_api):
     _assert_repair_clears_debt(stateful_api)
 

@@ -1754,6 +1754,18 @@ test "native relation bindings translate normalized deadlines back to the catalo
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 }
 
+test "source owner visibility wait resumes graph recovery only for an established quorum cut" {
+    const retry = ProvisionedKernelOwnerSource.visibilityRetryDelay;
+    const status = kernel_error_identity.statusFromError(error.EnrichmentRetryInProgress);
+    const failure = if (kernel_error_identity.statusToError(status)) return error.TestUnexpectedResult else |err| err;
+    try std.testing.expectEqual(std.time.ns_per_ms, try retry(.quorum_read, 2, failure, 0));
+    try std.testing.expectEqual(8 * std.time.ns_per_ms, try retry(.quorum_read, 2, failure, 8 * std.time.ns_per_ms));
+    try std.testing.expectError(error.EnrichmentRetryInProgress, retry(.quorum_read, 1, failure, 0));
+    try std.testing.expectError(error.EnrichmentRetryInProgress, retry(.full_index, 2, failure, 0));
+    try std.testing.expectError(error.EnrichmentWorkerFailed, retry(.quorum_read, 2, error.EnrichmentWorkerFailed, 0));
+    try std.testing.expectEqual(std.time.ns_per_ms, try retry(.full_index, 1, error.EnrichmentWaitCanceled, 0));
+}
+
 test "source owner visibility wait bounds descriptor acquisition" {
     const Fixture = struct {
         deadline: u64,
@@ -5231,9 +5243,46 @@ pub const ProvisionedKernelOwnerSource = struct {
             .enrichments => .enrichments,
             .full_index => .full_index,
         };
+        return self.waitForVisibility(group_id, table_name, owner_sync_level, original);
+    }
+
+    pub fn waitForQuorumReadVisibility(
+        self: *ProvisionedKernelOwnerSource,
+        group_id: u64,
+        table_name: []const u8,
+        cancellation: db_types.CancellationToken,
+    ) !void {
+        return self.waitForVisibility(group_id, table_name, .quorum_read, .{ .cancellation = cancellation });
+    }
+
+    fn visibilityRetryDelay(level: abi.SyncLevel, phase: u8, failure: anyerror, previous_ns: u64) !u64 {
+        switch (failure) {
+            // Cancellation of a local slice yields the lease. The outer
+            // request still owns cancellation of the barrier.
+            error.Canceled, error.EnrichmentWaitCanceled => return std.time.ns_per_ms,
+            error.EnrichmentRetryInProgress => {
+                // After the publication cut, the health check can race a
+                // page of graph recovery. Let that worker acquire the owner
+                // and resume the same cut within its original deadline.
+                if (level == .quorum_read and phase == 2)
+                    return std.math.clamp(previous_ns *| 2, std.time.ns_per_ms, 8 * std.time.ns_per_ms);
+            },
+            else => {},
+        }
+        return failure;
+    }
+
+    fn waitForVisibility(
+        self: *ProvisionedKernelOwnerSource,
+        group_id: u64,
+        table_name: []const u8,
+        owner_sync_level: abi.SyncLevel,
+        original: request_operation.RequestContext,
+    ) !void {
         const context = try platformDeadlineContext(original);
         const cancellation = context.cancellation;
         var target: abi.SyncTarget = .{};
+        var delay_ns: u64 = 0;
         const Slice = struct {
             outer: db_types.CancellationToken,
             until: u64,
@@ -5250,26 +5299,20 @@ pub const ProvisionedKernelOwnerSource = struct {
                 context.deadline_ns;
             if (deadline) |limit| if (platform_time.monotonicNs() >= limit) return error.Timeout;
             const controls: ReadControls = .{ .execution_deadline_ns = deadline, .cancellation = cancellation };
-            const complete = blk: {
+            delay_ns = blk: {
                 // Owner transitions may be prerequisites of derived progress.
                 // Keep a fixed replay target, but never retain this lease for
                 // the entire visibility wait and block those transitions.
                 var lease = try self.acquireWithControls(group_id, table_name, controls);
                 defer lease.deinit();
                 const slice = Slice{ .outer = cancellation, .until = @min(platform_time.monotonicNs() +| 50 * std.time.ns_per_ms, deadline orelse std.math.maxInt(u64)) };
-                lease.owner().waitForSyncTargetWithCancellation(table_name, owner_sync_level, &target, .{ .ptr = &slice, .is_cancelled_fn = Slice.cancelled }) catch |err| switch (err) {
-                    // The storage owner preserves enrichment cancellation's
-                    // typed identity across the native boundary. An expired
-                    // local slice must yield the lease and resume; only the
-                    // outer request token may cancel the whole barrier.
-                    error.Canceled, error.EnrichmentWaitCanceled => break :blk false,
-                    else => return err,
-                };
-                break :blk true;
+                lease.owner().waitForSyncTargetWithCancellation(table_name, owner_sync_level, &target, .{ .ptr = &slice, .is_cancelled_fn = Slice.cancelled }) catch |err|
+                    break :blk try visibilityRetryDelay(owner_sync_level, target.captured, err, delay_ns);
+                return;
             };
-            if (complete) return;
             try context.ensureActive();
-            platform_time.sleepNs(std.time.ns_per_ms);
+            const until = @min(deadline orelse std.math.maxInt(u64), if (target.captured == 0) std.math.maxInt(u64) else target.deadline_ns);
+            platform_time.sleepNs(@min(delay_ns, until -| platform_time.monotonicNs()));
         }
     }
 

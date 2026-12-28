@@ -2356,6 +2356,9 @@ pub const SyncLevel = enum(u32) {
     full_text = 2,
     enrichments = 3,
     full_index = 4,
+    /// Internal read barrier after an applied quorum ReadState. Requires
+    /// a target. This is never an acknowledgement level for mutations.
+    quorum_read = 5,
 };
 
 /// Fixed visibility target, borrowed across bounded waits. A later slice

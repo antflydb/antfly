@@ -421,11 +421,25 @@ pub const Command = struct {
             @import("artifact_seed_chunks.zig").isRepairKey(self.artifact_sources[0].key);
     }
 
+    pub fn omitsExtraction(self: Command) bool {
+        return self.mode == .publish and self.chunk_generation != null and self.mutations.len == 2 and
+            self.mutations[0].value == null and keys.isAssetArtifactKey(self.mutations[0].key);
+    }
+
+    /// Omission can retire an old replay receipt in the same transaction.
+    /// The accepted proof observes the resulting absence. Preparation
+    /// requires the original receipt in the sorted output preconditions
+    /// and the writer checks those as well.
+    pub fn priorArtifactInputs(self: Command) []const ArtifactSource {
+        if (self.omitsExtraction() and self.mutation_preconditions.len == 3) return &.{};
+        return self.artifact_sources;
+    }
+
     /// Retained unit references and proofs over an older directory
     /// require the same reader floor as ordered page repair. This applies
     /// to whole commands and to the beginning of a fragmented upload.
     pub fn requiresRepairReader(self: Command) bool {
-        if (self.adoptsRepair()) return true;
+        if (self.adoptsRepair() or self.omitsExtraction()) return true;
         const page = self.chunk_generation orelse return false;
         if (self.mode == .append_chunks)
             return (@import("artifact_chunk_staging.zig").retainedAppendBytes(self) catch return true) != 0;
@@ -1129,10 +1143,9 @@ pub fn stageArtifactRevisions(alloc: std.mem.Allocator, txn: anytype, command: C
     }
 }
 
-/// Adoption of an absent output can create its first local tombstone witness
-/// without replaying a donor mutation. The caller must CAS both absence and
-/// missing revision before staging this in the same writer transaction.
-pub fn stageArtifactTombstoneRevision(txn: anytype, namespace: Namespace, artifact_key: []const u8, position: Position) !void {
+/// Bind a guarded auxiliary record (or tombstone) to its ordered write.
+/// The caller compares the prior value and revision in this transaction.
+pub fn stageArtifactRevision(txn: anytype, namespace: Namespace, artifact_key: []const u8, position: Position) !void {
     if (!guardedArtifactKey(artifact_key)) return error.InvalidBatchRequest;
     try position.requireNamespace(namespaceFromBytes(namespace));
     const encoded = try position.encode();
@@ -1862,6 +1875,7 @@ pub const PreparedEffects = struct {
     coverage: []const Coverage = &.{},
     chunk_fence: ?@import("artifact_chunk_publication.zig").Fence = null,
     extraction_arena: ?std.heap.ArenaAllocator = null,
+    empty_extraction: ?*@import("artifact_extraction_generation.zig").Plan = null,
     extraction_projection: []const @import("../docstore.zig").KVPair = &.{},
     extraction_deletes: []const []const u8 = &.{},
     extraction_text: ?struct {
@@ -1966,6 +1980,7 @@ pub const PreparedEffects = struct {
     }
 
     pub fn deinit(self: *@This()) void {
+        if (self.empty_extraction) |plan| plan.deinit();
         if (self.extraction_arena) |*arena| arena.deinit();
         self.arena.deinit();
         self.* = undefined;

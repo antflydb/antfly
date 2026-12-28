@@ -20727,7 +20727,7 @@ fn processAsset(
         // A selected extraction head and a current acceptance proof make
         // unselected private generations eligible for bounded retirement.
         if (work == .granted) if (context) |*token| {
-            if (token.reads.items.len == 1 and internal_keys.isAssetReprocessReceiptKey(token.reads.items[0].key)) {
+            if (isOrderedExtraction(token)) {
                 const generation_scope = try @import("../artifact_generation_scope.zig").extractionKeyAlloc(runtime.alloc, request.doc_key, requestArtifactName(request));
                 defer runtime.alloc.free(generation_scope);
                 pruneOrderedChunkGenerations(runtime, token, generation_scope) catch |err| return FailureScope.assetPublicationFailure(scope, err);
@@ -20771,6 +20771,7 @@ fn processAsset(
             const artifact = requestArtifactName(request);
             const output_key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, request.doc_key, "asset", artifact);
             defer runtime.alloc.free(output_key);
+            if (isOrderedExtraction(value)) return publishOmittedExtraction(runtime, request, value, output_key);
             try enqueueAssetProducerOutput(runtime, request, value, output_key, null, scope);
         } else if (@import("../group_source_identity.zig").isAnchor(request.doc_key)) {
             // A retired group unit has no primary row whose deletion cascades
@@ -20816,7 +20817,7 @@ fn processAsset(
             try extractEnrichmentSource(runtime, extractAssetSourceValue, runtime.alloc, raw, request);
         defer if (source) |value| runtime.alloc.free(value);
         if (source == null or source.?.len == 0) {
-            if (context) |*value| return enqueueAssetProducerOutput(runtime, request, value, key, null, scope);
+            if (context) |*value| return publishOmittedExtraction(runtime, request, value, key);
             const state_key = try assetStateKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
             defer runtime.alloc.free(state_key);
             if (receipt) {
@@ -40180,7 +40181,7 @@ fn driveOrderedChunkVectorCensus(runtime: *EnrichmentRuntime, alloc: Allocator, 
     defer if (encoded) |bytes| alloc.free(bytes);
     var namespace: ordered_publication.Namespace = undefined;
     var flight: ?PublicationFlights.Flight = null;
-    {
+    prepare_page: {
         if (runtime.coverage_apply_mutex) |mutex| mutex.lockShared();
         defer if (runtime.coverage_apply_mutex) |mutex| mutex.unlockShared();
         var read = try runtime.store.beginRead();
@@ -40209,6 +40210,7 @@ fn driveOrderedChunkVectorCensus(runtime: *EnrichmentRuntime, alloc: Allocator, 
         };
         defer prepared.deinit();
         if (optional_dispatcher) |*active| active.work_token = try work.require();
+        if (try progress.needsFailureReader(alloc, &borrowed, request, plan.plan(), &prepared)) break :prepare_page;
         const command = try progress.commandFor(&prepared, request, plan.plan(), limits);
         namespace = command.namespace;
         encoded = try encodeOrderedPublication(alloc, command, publication);
@@ -40217,6 +40219,10 @@ fn driveOrderedChunkVectorCensus(runtime: *EnrichmentRuntime, alloc: Allocator, 
     }
     // Release the pinned read, immutable plan and ownership/apply fence before
     // touching the dispatcher. Queue refusal leaves durable progress unchanged.
+    if (encoded == null) {
+        _ = try proposeReaderFloor(runtime, @import("../artifact_inventory.zig").ordered_repair_protocol);
+        return .pending;
+    }
     const dispatcher = optional_dispatcher orelse return error.ArtifactCatalogDrift;
     if (flight) |witness| {
         try runtime.publication_flights.submit(runtime, dispatcher, witness, encoded.?, null);
@@ -44420,6 +44426,63 @@ const OrderedExtractionUnits = struct {
     }
 };
 
+fn isOrderedExtraction(token: *const @import("../artifact_producer_context.zig").Token) bool {
+    return token.reads.items.len == 1 and internal_keys.isAssetReprocessReceiptKey(token.reads.items[0].key);
+}
+
+/// No source is an accepted empty set. Publish the tombstone and its
+/// empty directory together so unit consumers can retire old scopes.
+/// No spool, private append or model invocation is needed.
+fn publishOmittedExtraction(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, token: *@import("../artifact_producer_context.zig").Token, root: []const u8) !void {
+    if (!isOrderedExtraction(token) or token.preconditions.items.len != 2) return error.ArtifactCatalogDrift;
+    const floor = @import("../artifact_inventory.zig").ordered_repair_protocol;
+    if (token.effect_protocol < floor) {
+        _ = try proposeReaderFloor(runtime, floor);
+        return error.ArtifactPublicationPending;
+    }
+    const owner = logicalRequestFingerprint(request);
+    if (comptime builtin.os.tag != .freestanding) {
+        if (try runtime.publication_flights.awaitingTrackedReceipt(runtime, owner)) return error.ArtifactPublicationPending;
+    }
+    const a = runtime.alloc;
+    const generations = @import("../artifact_chunk_generation.zig");
+    const name = requestArtifactName(request);
+    const scope = try @import("../artifact_generation_scope.zig").extractionKeyAlloc(a, request.doc_key, name);
+    defer a.free(scope);
+    const head = try @import("../artifact_extraction_generation.zig").headKeyAlloc(a, request.doc_key, name);
+    defer a.free(head);
+    var command = token.inputCommand();
+    // Retire any old request under its exact compare-and-swap guard.
+    // The accepted proof must depend on its absence after the commit.
+    var observed = command.artifact_sources[0];
+    var guards: [3]ordered_publication.ArtifactSource = undefined;
+    if (observed.content_digest != null) {
+        var i: usize = 0;
+        while (i < 2 and std.mem.lessThan(u8, command.mutation_preconditions[i].key, observed.key)) : (i += 1)
+            guards[i] = command.mutation_preconditions[i];
+        guards[i] = observed;
+        @memcpy(guards[i + 1 ..], command.mutation_preconditions[i..]);
+        command.mutation_preconditions = &guards;
+        observed.content_digest = null;
+        command.artifact_sources = (&observed)[0..1];
+    }
+    const authority = command.planAuthority();
+    const incarnation = blk: {
+        var read = try runtime.store.beginProbe();
+        defer read.abort();
+        break :blk try generations.proposeIncarnation(a, &read, authority, scope);
+    };
+    const spec = try generations.Spec.init(authority, scope, command.inputDigest(), @import("../artifact_chunk_manifest.zig").Builder.init().finish(), incarnation);
+    const encoded = spec.encode();
+    command.mutations = &.{
+        .{ .family = .document_artifact, .key = root, .value = null, .source_index = 0 },
+        .{ .family = .document_artifact, .key = head, .value = &encoded, .source_index = 0 },
+    };
+    command.chunk_generation = .{ .spec = encoded };
+    try submitChunkGenerationCommand(runtime, token, &command, .{ .budget_error = error.PublicationEncoderAdmissionDenied, .flight_owner = owner });
+    return error.ArtifactPublicationPending;
+}
+
 /// A sealed directory needs one guarded selection, including when
 /// re-establishing the publication proof after a catalog transition.
 fn selectOrderedExtraction(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, token: *@import("../artifact_producer_context.zig").Token, root: []const u8, manifest: []const u8, head: []const u8, spec: @import("../artifact_chunk_generation.zig").Spec) !void {
@@ -44450,7 +44513,8 @@ fn resumeStagedExtraction(runtime: *EnrichmentRuntime, request: enrichment_types
         var page = try recovery.discover(a, store, scope, cursor, .{});
         defer page.deinit();
         for (page.states) |state| {
-            if (state.retiring or !std.meta.eql(state.progress, state.spec.output) or
+            // A certified omission has no staged root to resume.
+            if (state.retiring or state.spec.output.count == 0 or !std.meta.eql(state.progress, state.spec.output) or
                 !std.meta.eql(state.spec.authority, authority) or !std.mem.eql(u8, &state.spec.input_digest, &input)) continue;
             if (page.selected) |selected| if (std.mem.eql(u8, &selected, &state.spec.id())) continue;
             var plan = try @import("../artifact_extraction_generation.zig").Plan.init(a, scope, state.spec);
@@ -58847,6 +58911,212 @@ test "content aware OCR ordered artifact inventory model replay distinguishes ex
 
 test "content aware OCR ordered artifact inventory model replay waits for the initial Raft revision" {
     try testOrderedAssetLifecycle(true, false, .enroll);
+}
+
+test "ordered artifact inventory omitted extraction selects a certified empty directory and fences stale retirement" {
+    const a = std.testing.allocator;
+    const codec = @import("../artifact_publication_transport_codec.zig");
+    const directories = @import("../artifact_producer_provenance.zig");
+    const Harness = struct {
+        commands: [8][]u8 = undefined,
+        submissions: usize = 0,
+        fn enqueue(ptr: *anyopaque, _: ordered_publication.Namespace, raw: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.submissions == self.commands.len) return error.TestUnexpectedResult;
+            self.commands[self.submissions] = try std.testing.allocator.dupe(u8, raw);
+            self.submissions += 1;
+        }
+    };
+    var queue: Harness = .{};
+    defer for (queue.commands[0..queue.submissions]) |raw| a.free(raw);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/omitted-source", .{tmp.sub_path});
+    defer a.free(path);
+    const DBImpl = @import("antfly_source_root").antfly_sources.physical_db.DB;
+    var db = try DBImpl.open(a, path, .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .artifact_publication_dispatcher = .{ .ptr = &queue, .enqueue = Harness.enqueue },
+    });
+    defer db.close();
+    try db.setSchemaJson(a, "{}");
+    try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .content_type = "application/json", .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}" });
+    // Simulate a previously completed page correction, retained as a
+    // source-bound input through an unrelated primary edit.
+    const seeds = @import("../artifact_seed_chunks.zig");
+    const repair_key = try seeds.repairKeyAlloc(a, "doc", "units");
+    defer a.free(repair_key);
+    const prior_repair = try seeds.mergeRepairAlloc(a, null, "old-pdf", "old-recipe",
+        \\{"repair":{"generation":1,"source_fingerprint":"old"},"units":[{"page_number":1,"text":"one","reader_model":"small","reader_revision":"v1"}]}
+    );
+    defer a.free(prior_repair);
+    try seeds.stampRepairSequence(prior_repair, 1);
+    try db.core.store.put(repair_key, prior_repair);
+    var catalog = try db.artifactInventoryCommand(a);
+    defer catalog.catalogs.deinit(a);
+    catalog.binding.effect_protocol = @import("../artifact_inventory.zig").ordered_repair_protocol;
+    try server_test_adapter.applyOrdered(&db, .{ .artifact_catalog = catalog }, .{ .term = 1, .index = 1 });
+    var activation: ordered_publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
+    activation.publication_digest = activation.digest();
+    try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = activation }, .{ .term = 1, .index = 2 });
+    try server_test_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"url\":\"\"}" }}, .timestamp_ns = 100 }, .{ .term = 1, .index = 3 });
+    try db.reconfigureEnrichmentRuntimePaused(.{ .enable_without_producers = true });
+    const runtime = db.enrichment_runtime orelse return error.TestUnexpectedResult;
+    try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
+    var plan = try db.core.index_manager.acquireWritePlanSnapshot();
+    defer plan.release();
+    var request = plan.plan().generated_templates[0];
+    request.doc_key = "doc";
+    const root = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "units");
+    defer a.free(root);
+    var window = GeneratedReplayWindow{ .alloc = runtime.alloc };
+    defer window.deinit();
+    var batch: PreparedAssetBatch = .{};
+    defer batch.deinit(runtime.alloc);
+    var prepared_sources = PreparedDocumentSourceCache.init(runtime);
+    defer prepared_sources.deinit();
+    var failure: FailureScope = .{};
+    const head = try @import("../artifact_extraction_generation.zig").headKeyAlloc(a, "doc", "units");
+    defer a.free(head);
+    for (0..2) |i| {
+        request.sequence += 1;
+        try std.testing.expectError(error.ArtifactPublicationPending, processAsset(runtime, request, &batch, &prepared_sources, &window, &failure));
+        try std.testing.expectEqual(i + 1, queue.submissions);
+        var decoded = try codec.decodeBorrowed(a, queue.commands[queue.submissions - 1]);
+        defer decoded.deinit();
+        const cmd = decoded.command;
+        try std.testing.expectEqual(.publish, cmd.mode);
+        try std.testing.expect(cmd.requiresRepairReader());
+        try std.testing.expectEqual(2, cmd.mutations.len);
+        try std.testing.expectEqualStrings(root, cmd.mutations[0].key);
+        try std.testing.expect(cmd.mutations[0].value == null);
+        try std.testing.expectEqualStrings(head, cmd.mutations[1].key);
+        if (i == 0) {
+            // Compare against the primary, even when the public root and
+            // the private head both remain absent.
+            try server_test_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{}" }}, .timestamp_ns = 101 }, .{ .term = 1, .index = 4 });
+        }
+        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = cmd }, .{ .term = 1, .index = 5 + i });
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectError(error.NotFound, read.get(root));
+        if (i == 0) {
+            try std.testing.expectError(error.NotFound, read.get(head));
+            continue;
+        }
+        try ordered_publication.validateSources(a, &read, cmd.namespace, cmd.sources);
+        var accepted = try directories.AcceptedDirectory(@TypeOf(&read)).open(a, &read, cmd.planAuthority(), "doc", "units");
+        defer accepted.deinit();
+        try std.testing.expectEqual(0, accepted.view.plan.core.spec.output.count);
+        var closure = try @import("../artifact_stream_progress.zig").prepareExtractionClosure(a, &read, db.root_incarnation, request, plan.plan());
+        defer closure.deinit();
+        try closure.requireCurrent(&read, db.root_incarnation);
+    }
+    try processAsset(runtime, request, &batch, &prepared_sources, &window, &failure);
+    try std.testing.expectEqual(2, queue.submissions);
+
+    // The primary and the empty directory do not change between
+    // requests. Only the new ordered receipt fences a late cancellation.
+    const replay = @import("../artifact_extraction_request.zig");
+    const intent = @import("../artifact_reprocess_intent.zig");
+    const receipt_key = try intent.receiptKeyAlloc(a, "doc", "units");
+    defer a.free(receipt_key);
+    const target_key = try intent.keyAlloc(a, "doc", "units");
+    defer a.free(target_key);
+    var requested: [2]ordered_publication.Digest = undefined;
+    for (0..2) |i| {
+        {
+            var current = try db.core.store.beginReadTxn();
+            defer current.abort();
+            var token = try replay.capture(a, &current, "doc", "units");
+            defer token.deinit();
+            const command = try replay.unconditionalRequest(&token);
+            requested[i] = command.publication_digest;
+            try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = command }, .{ .term = 1, .index = 7 + i });
+        }
+        request.sequence += 1;
+        if (i == 0) {
+            try std.testing.expectError(error.ArtifactPublicationPending, processAsset(runtime, request, &batch, &prepared_sources, &window, &failure));
+            try std.testing.expectEqual(3, queue.submissions);
+        }
+    }
+    var stale = try codec.decodeBorrowed(a, queue.commands[queue.submissions - 1]);
+    {
+        defer stale.deinit();
+        try std.testing.expectEqual(3, stale.command.mutation_preconditions.len);
+        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = stale.command }, .{ .term = 1, .index = 9 });
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqual(@as(?u64, 8), intent.receiptSequence(try read.get(receipt_key), try read.get(target_key)));
+    }
+    try std.testing.expectError(error.ArtifactPublicationPending, processAsset(runtime, request, &batch, &prepared_sources, &window, &failure));
+    try std.testing.expectEqual(4, queue.submissions);
+    {
+        var fresh = try codec.decodeBorrowed(a, queue.commands[queue.submissions - 1]);
+        defer fresh.deinit();
+        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = fresh.command }, .{ .term = 1, .index = 10 });
+        // Redelivery is idempotent even though the preimage was retired.
+        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = fresh.command }, .{ .term = 1, .index = 11 });
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectError(error.NotFound, read.get(receipt_key));
+        try std.testing.expectError(error.NotFound, read.get(target_key));
+        try std.testing.expect((try ordered_publication.rejected(&read, fresh.command)) == null);
+        // The API yields its owner lease between submission and its
+        // first poll. Both acceptance and omission can finish meanwhile.
+        try std.testing.expectEqual(@as(?u64, 7), try replay.observe(a, &read, "doc", "units", requested[0]));
+        try std.testing.expectEqual(@as(?u64, 8), try replay.observe(a, &read, "doc", "units", requested[1]));
+        try std.testing.expectEqual(null, try replay.observeCurrent(a, &read, "doc", "units", requested[1]));
+        try std.testing.expectEqual(null, try replay.observe(a, &read, "other", "units", requested[1]));
+        try std.testing.expectEqual(null, try replay.observe(a, &read, "doc", "other", requested[1]));
+        try std.testing.expectEqual(null, try replay.observe(a, &read, "doc", "units", @splat(0)));
+        var captured = try replay.capture(a, &read, "doc", "units");
+        defer captured.deinit();
+        try std.testing.expect(try captured.accepted(a, &read));
+        const next = try replay.unconditionalRequest(&captured);
+        try std.testing.expectEqual(null, try replay.observe(a, &read, "doc", "units", next.publication_digest));
+    }
+
+    // A retained correction for an old source cannot prevent a fresh
+    // generation or supply pages to the new source.
+    try server_test_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"url\":\"data:text/plain,silver%20submarine\"}" }}, .timestamp_ns = 102 }, .{ .term = 1, .index = 12 });
+    request.sequence += 1;
+    try std.testing.expectError(error.ArtifactPublicationPending, processAsset(runtime, request, &batch, &prepared_sources, &window, &failure));
+    try std.testing.expectEqual(6, queue.submissions);
+    for (queue.commands[4..6], 13..) |raw, index| {
+        var output = try codec.decodeBorrowed(a, raw);
+        defer output.deinit();
+        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = output.command }, .{ .term = 1, .index = index });
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqual(null, try ordered_publication.rejected(&read, output.command));
+        if (index == 14) {
+            try std.testing.expect((try read.get(root)).len != 0);
+            var accepted = try directories.AcceptedDirectory(@TypeOf(&read)).open(a, &read, output.command.planAuthority(), "doc", "units");
+            defer accepted.deinit();
+            try std.testing.expect(accepted.view.plan.core.spec.output.count > 1);
+        }
+    }
+
+    try server_test_adapter.applyOrdered(&db, .{ .deletes = &.{"doc"}, .timestamp_ns = 103 }, .{ .term = 1, .index = 15 });
+    request.sequence += 1;
+    try std.testing.expectError(error.ArtifactPublicationPending, processAsset(runtime, request, &batch, &prepared_sources, &window, &failure));
+    try std.testing.expectEqual(7, queue.submissions);
+    var tombstone = try codec.decodeBorrowed(a, queue.commands[6]);
+    defer tombstone.deinit();
+    try std.testing.expect(!tombstone.command.sources[0].exists);
+    try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = tombstone.command }, .{ .term = 1, .index = 16 });
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expectError(error.NotFound, read.get(root));
+    try std.testing.expectEqual(null, try ordered_publication.rejected(&read, tombstone.command));
+    var retired = try directories.AcceptedDirectory(@TypeOf(&read)).open(a, &read, tombstone.command.planAuthority(), "doc", "units");
+    defer retired.deinit();
+    try std.testing.expectEqual(0, retired.view.plan.core.spec.output.count);
 }
 
 test "content aware OCR ordered artifact inventory resumes a refused middle append from the sealed spool" {

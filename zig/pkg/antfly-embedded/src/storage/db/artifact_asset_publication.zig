@@ -68,13 +68,6 @@ pub fn capture(alloc: std.mem.Allocator, txn: anytype, request: requests.Generat
         if (!std.mem.eql(u8, expected, logical)) return error.EnrichmentSourceChanged;
     } else if (observed != null) return error.EnrichmentSourceChanged;
     const name = if (request.artifact_name.len != 0) request.artifact_name else request.index_name;
-    if (request.kind == .asset and authorized.requirement.scope == .producer_defined) {
-        if (!source.exists) return error.OnlineMergeArtifactTailsUnsupported;
-        var token = try @import("artifact_extraction_request.zig").capture(alloc, txn, request.doc_key, name);
-        token.effect_protocol = authorized.effect_protocol;
-        arena.deinit();
-        return token;
-    }
     const owned_name = try owned.dupe(u8, name);
     var token: context.Token = .{
         .arena = arena,
@@ -94,6 +87,10 @@ pub fn capture(alloc: std.mem.Allocator, txn: anytype, request: requests.Generat
     // state even on failure (do not deinitialize the stale local arena copy).
     arena_owned = false;
     errdefer token.deinit();
+    if (request.kind == .asset and authorized.requirement.scope == .producer_defined) {
+        try @import("artifact_extraction_request.zig").observeOutputs(alloc, txn, &token, null);
+        return token;
+    }
     const output_key = if (request.kind == .chunk_text)
         try @import("artifact_chunk_manifest.zig").keyAlloc(token.arena.allocator(), request.doc_key, name)
     else

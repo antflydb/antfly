@@ -52,6 +52,16 @@ pub fn captureForReplay(a: Allocator, txn: anytype, document: []const u8, produc
     token.producer_name = try owned.dupe(u8, producer);
     token.artifact_name = token.producer_name;
     token.source = try publication.capturePrimarySource(owned, txn, authority.namespace, document);
+    try observeOutputs(a, txn, &token, recipe);
+    return token;
+}
+
+/// The producer has already captured and materialized the primary in
+/// this snapshot. Reuse that observation, including a primary tombstone.
+pub fn observeOutputs(a: Allocator, txn: anytype, token: *Token, recipe: ?[]const u8) !void {
+    const document = token.source.document_key;
+    const producer = token.producer_name;
+    const owned = token.arena.allocator();
     const root = try keys.artifactNamedPrefixAlloc(owned, document, "asset", producer);
     const head = try extraction.headKeyAlloc(owned, document, producer);
     const receipt = try intent.receiptKeyAlloc(owned, document, producer);
@@ -66,10 +76,9 @@ pub fn captureForReplay(a: Allocator, txn: anytype, document: []const u8, produc
             };
         }
     };
-    try token.observePrecondition(root, manifest, try publication.artifactRevision(txn, authority.namespace, root));
-    try token.observePrecondition(head, try optional(txn, head), try publication.artifactRevision(txn, authority.namespace, head));
-    try token.observe(receipt, current, try publication.artifactRevision(txn, authority.namespace, receipt));
-    return token;
+    try token.observePrecondition(root, manifest, try publication.artifactRevision(txn, token.namespace, root));
+    try token.observePrecondition(head, try optional(txn, head), try publication.artifactRevision(txn, token.namespace, head));
+    try token.observe(receipt, current, try publication.artifactRevision(txn, token.namespace, receipt));
 }
 
 /// An older ordered write stamped both the edit and receipt with a
@@ -133,9 +142,35 @@ pub fn unconditionalRequest(token: *Token) !publication.Command {
     return command;
 }
 
+// Admission and pending work have different lifetimes. A publication
+// can retire a request before the submitter reacquires its owner lease.
+// Share the bounded admission history with invocation replays, preserving
+// the document and producer checks even after the receipt is gone.
+fn acceptance(key: []const u8, digest: publication.Digest) publication.ReplayProbe {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly-extraction-acceptance-v1\x00");
+    hash.update(&digest);
+    hash.update(key);
+    var result: publication.Digest = undefined;
+    hash.final(&result);
+    return .{ .digest = result };
+}
+
 pub fn observe(a: Allocator, txn: anytype, document: []const u8, producer: []const u8, digest: publication.Digest) !?u64 {
     const key = try intent.receiptKeyAlloc(a, document, producer);
     defer a.free(key);
+    if (try activeReceipt(a, txn, document, producer, key, digest)) |index| return index;
+    const index = try acceptance(key, digest).acceptedIndex(txn);
+    return if (index == 0) null else index;
+}
+
+pub fn observeCurrent(a: Allocator, txn: anytype, document: []const u8, producer: []const u8, digest: publication.Digest) !?u64 {
+    const key = try intent.receiptKeyAlloc(a, document, producer);
+    defer a.free(key);
+    return activeReceipt(a, txn, document, producer, key, digest);
+}
+
+fn activeReceipt(a: Allocator, txn: anytype, document: []const u8, producer: []const u8, key: []const u8, digest: publication.Digest) !?u64 {
     const raw = (try optional(txn, key)) orelse return null;
     if (!std.meta.eql(intent.orderedDigest(raw) orelse return null, digest)) return null;
     const target_key = try intent.keyAlloc(a, document, producer);
@@ -227,6 +262,15 @@ pub const Prepared = struct {
             .target_key = key,
             .target = target,
         };
+    }
+
+    // Only the protocol that advances the receipt revision may retain
+    // admission history. Even an absent -> pending -> absent cycle now
+    // changes the digest of the next request against the same primary.
+    pub fn stageAcceptance(self: *const @This(), txn: anytype, term: u64, index: u64) !void {
+        const key = self.receipt_guard.key;
+        try publication.stageArtifactRevision(txn, self.command.namespace, key, .{ .raft = .{ .term = term, .index = index } });
+        if (self.repair_digest == null) try acceptance(key, self.command.publication_digest).stage(txn, index);
     }
 
     pub fn stage(self: *const @This(), a: Allocator, txn: anytype, index: u64) !void {

@@ -13569,35 +13569,62 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             root: []const u8,
             document: []const u8,
             producer: []const u8,
-            manifest: []const u8,
+            manifest: ?[]const u8,
             sequence: u64,
             timestamp: u64,
             writes: *std.ArrayListUnmanaged(docstore_mod.KVPair),
             deletes: *std.ArrayListUnmanaged([]const u8),
         ) !void {
             const extraction = @import("enrichment/document_extraction_completion.zig");
-            const state = try extraction.publicationState(a, manifest);
+            // An accepted omission also clears a prior extraction failure.
+            const state = if (manifest) |raw| try extraction.publicationState(a, raw) else .complete;
             if (state == .pending) return error.InvalidBatchRequest;
             const failed = state == .failed;
             const diagnosis = if (failed) blk: {
                 const header = try std.json.parseFromSliceLeaky(struct {
                     last_error: ?std.json.Value = null,
-                }, a, manifest, .{ .ignore_unknown_fields = true });
+                }, a, manifest.?, .{ .ignore_unknown_fields = true });
                 if (header.last_error) |detail| if (detail == .object) {
                     if (detail.object.get("code")) |code| if (code == .string and code.string.len != 0) break :blk code.string;
                 };
                 break :blk "DocumentExtractionFailed";
             } else "";
+            // Before the first index attaches, the empty index owns the
+            // failure. Always observe it so that the next publication can
+            // transfer or retire it. Encoded components preserve byte order.
+            const indexes = try a.alloc([]const u8, consumers.len + 1);
+            indexes[0] = "";
+            @memcpy(indexes[1..], consumers);
+            std.mem.sortUnstable([]const u8, indexes[1..], {}, struct {
+                fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+                    return std.mem.lessThan(u8, lhs, rhs);
+                }
+            }.lessThan);
             const id = try bytesToHexAlloc(a, root);
+            const keys = try a.alloc([]const u8, indexes.len);
+            for (keys, indexes) |*key, index| key.* = try internal_keys.artifactRepairIssueKeyAlloc(a, index, "asset", id);
+            // Apply and the repair mutex serialize the ledger. One transient
+            // probe handles the healthy path without loading a completion
+            // fence or opening a separate transaction for every consumer.
+            const values = try a.alloc(?[]const u8, keys.len);
+            var probe = try ctx.store.beginProbeTxnWithBlockCacheAdmission(.transient);
+            defer probe.abort();
+            try probe.getManySorted(keys, values);
+            if (!failed) {
+                for (values) |value| {
+                    if (value != null) break;
+                } else return;
+            }
             const completion_key = try internal_keys.artifactRepairCompletionKeyAlloc(a, "asset", id);
             var completion = (try loadArtifactRepairCompletionStateFromStore(a, ctx.store, completion_key)) orelse ArtifactRepairCompletionState{};
             var owned_keys = std.ArrayListUnmanaged([]const u8).empty;
             var counter: u64 = 0;
             var changed = false;
-            for (consumers) |index| {
-                const key = try internal_keys.artifactRepairIssueKeyAlloc(a, index, "asset", id);
-                const loaded = try loadArtifactRepairIssueFromStoreByKey(a, ctx.store, key);
-                var issue = loaded orelse types.ArtifactRepairIssue{
+            for (indexes, keys, values) |index, key, raw| {
+                const retired = index.len == 0 and consumers.len != 0;
+                const record_failure = failed and !retired;
+                if (!record_failure and raw == null) continue;
+                var issue = if (raw) |bytes| try decodeArtifactRepairIssueValueAlloc(a, bytes) else types.ArtifactRepairIssue{
                     .artifact_kind = .asset,
                     .index_name = index,
                     .doc_key = document,
@@ -13606,15 +13633,20 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .first_seen_ns = timestamp,
                 };
                 const pending = issue.reason == .enrichment_failed;
-                if (issue.sequence > sequence or (!failed and !pending)) continue;
+                if (issue.sequence > sequence) continue;
+                // Only a live consumer with a published root can recheck
+                // its own missing or corrupt diagnosis on the next read.
+                if (!failed and !pending and manifest != null and !retired) continue;
                 const kind_key = try artifactRepairIssueKindKeyForIssueAlloc(a, issue);
                 const failure_key = try internal_keys.artifactRepairEnrichmentFailureKeyAlloc(a, index, key);
                 changed = true;
-                if (!failed) {
+                if (!record_failure) {
                     try deletes.appendSlice(a, &.{ key, kind_key, failure_key });
-                    try appendEnrichmentTerminalFailureMarkerDeletesForIssue(a, ctx.store, key, deletes, &owned_keys, true);
-                    completion.pending_issues -|= 1;
-                    completion.completed_sequence = @max(completion.completed_sequence, sequence);
+                    if (pending) {
+                        try appendEnrichmentTerminalFailureMarkerDeletesForIssue(a, ctx.store, key, deletes, &owned_keys, true);
+                        completion.pending_issues -|= 1;
+                        if (!failed) completion.completed_sequence = @max(completion.completed_sequence, sequence);
+                    }
                     continue;
                 }
                 const marker = try EnrichmentTerminalFailureMarkerWrite.initForBatch(a, ctx.store, key, if (pending) issue.sequence else null, sequence, deletes, &owned_keys, &counter);
@@ -13638,7 +13670,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 completion.completed_sequence = 0;
             }
             if (!changed) return;
-            if (failed) {
+            if (counter != 0) {
                 const value = try a.create([8]u8);
                 execution_resources.encodeEnrichmentTerminalFailureGeneration(value, counter);
                 try writes.append(a, .{ .key = &internal_keys.enrichment_terminal_failure_generation_counter_key, .value = value });

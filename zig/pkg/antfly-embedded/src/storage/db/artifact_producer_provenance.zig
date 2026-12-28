@@ -1376,7 +1376,7 @@ pub fn stageAdoptedIndexed(txn: anytype, proof: Proof, encoded_proof: []const u8
     }
     for (proof.effects, positions) |effect, maybe_position| {
         if (maybe_position == null and (try publication.artifactRevision(txn, proof.namespace, effect.key)) == null)
-            try publication.stageArtifactTombstoneRevision(txn, proof.namespace, effect.key, adoption_position);
+            try publication.stageArtifactRevision(txn, proof.namespace, effect.key, adoption_position);
     }
     const owners = try selectedOwners(proof);
     const command = proof.inputCommand();

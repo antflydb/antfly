@@ -270,9 +270,12 @@ boundary change separately before sending content.
    Bind serving reads to the original physical stream or a stable alias before
    adding another producer. Upgrade all query coordinators and workers first.
    An older worker may reject the concrete unit selector.
-2. Register the new extraction and chunk producers in dependency order. Defer
-   consumer creation so index backfill cannot start a corpus-wide extraction
-   before the pilot. Registration can process incoming writes immediately.
+2. Register the new extraction and chunk producers in dependency order.
+   Registration can process incoming writes immediately. On standalone
+   tables, defer consumer creation to avoid starting a full index backfill
+   before the pilot. On ordered shards, pilot on a separate small table.
+   Registering a producer can start historical work across the whole table
+   before the first job advance, even without an attached consumer.
 3. Start a durable artifact reprocess job with `advance=false` and
    `selection=incomplete`. Missing output qualifies, so an empty candidate
    receives a full pass. Test a small key interval first. Each explicit advance
@@ -305,7 +308,13 @@ boundary change separately before sending content.
 
 ## Creating indexes on a populated table
 
-Managed admission records one resumable source scan for each new consumer.
+On ordered shards the catalog establishes obligations for every producer
+on historical documents. Budget for other producers in the same catalog,
+including those outside the new index's dependency graph. Key bounds and
+pausing a reprocess job control only the work requested by that job.
+
+On standalone tables, managed admission records one resumable source
+scan for each new consumer.
 Each scan selects the requested page or chunk outputs and their transitive
 inputs. The journal preserves that selection across restart. A page index
 does not request every chunk, embedding or caption derived from the page.

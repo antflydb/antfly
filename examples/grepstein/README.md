@@ -1546,6 +1546,13 @@ Use a sealed, generation-pinned GCS publication and a source-only table with
 unique keys. Upgrade all servers first. The [migration design](../../docs/design/artifact-pipeline-migrations.md)
 covers cost, concurrency, failure recovery and retirement. Run one operator at
 a time. Budget for both pipelines and for new writes to trigger both readers.
+
+**Before staging on ordered shards**, run the pilot on a separate table
+containing only the pilot documents. Registering an OCR or caption producer
+can schedule historical extraction across the table immediately. Key bounds,
+batch size and cancellation apply only to the explicit job. Confirm the
+inference budget for the full table before running `stage`.
+
 The example uses a pinned 0.8B reader with 4B on eligible recovery crops,
 150 dpi bounded to 1600 pixels on the long edge and 2 MP, one image per batch,
 8192 output tokens per item and up to four recovery regions. This policy

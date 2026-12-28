@@ -373,7 +373,10 @@ fn extractionSelection(command: publication.Command) bool {
 /// An initial directory and its public manifest become visible atomically.
 /// A replacement needs the previous state's retention and repair guards.
 fn prepareExtractionSelection(a: Allocator, command: publication.Command, catalogs: inventory.Catalogs) !publication.PreparedEffects {
-    if (command.sources.len != 1 or !command.sources[0].exists or command.mutation_preconditions.len != 2 or command.mutations.len != 2) return error.InvalidBatchRequest;
+    const omitted = command.omitsExtraction();
+    const retiring_request = omitted and command.mutation_preconditions.len == 3;
+    if (command.sources.len != 1 or (!command.sources[0].exists and !omitted) or
+        (!retiring_request and command.mutation_preconditions.len != 2) or command.mutations.len != 2) return error.InvalidBatchRequest;
     var arena = std.heap.ArenaAllocator.init(a);
     errdefer arena.deinit();
     const owned = arena.allocator();
@@ -389,10 +392,13 @@ fn prepareExtractionSelection(a: Allocator, command: publication.Command, catalo
     defer plan.deinit();
     const root = try keys.artifactNamedPrefixAlloc(owned, document, "asset", config.name);
     const head = try owned.dupe(u8, plan.core.head_key);
+    if (omitted and (renewal or !std.meta.eql(spec.output, chunks.Builder.init().finish()) or
+        !std.mem.eql(u8, command.mutations[0].key, root))) return error.InvalidBatchRequest;
     var generation: u64 = 0;
     var sequence: u64 = 0;
     for (command.mutations) |effect| {
         if (effect.source_index != 0 or effect.family != .document_artifact) return error.InvalidBatchRequest;
+        if (omitted and std.mem.eql(u8, effect.key, root)) continue;
         const raw = effect.value orelse return error.InvalidBatchRequest;
         if (std.mem.eql(u8, effect.key, root)) {
             try requireExtractionEntry(a, raw, document, config.name, null, spec.output.count);
@@ -405,7 +411,16 @@ fn prepareExtractionSelection(a: Allocator, command: publication.Command, catalo
             sequence = snapshot.reprocess_sequence;
         } else if (!std.mem.eql(u8, effect.key, head) or !std.mem.eql(u8, raw, &spec.encode())) return error.InvalidBatchRequest;
     }
+    const intent = @import("artifact_reprocess_intent.zig");
+    const receipt_key = try intent.receiptKeyAlloc(owned, document, config.name);
+    if (command.artifact_sources.len != 1 or !std.mem.eql(u8, command.artifact_sources[0].key, receipt_key) or
+        (command.artifact_sources[0].content_digest != null) != (sequence != 0)) return error.InvalidBatchRequest;
     for (command.mutation_preconditions) |guard| {
+        if (retiring_request and std.mem.eql(u8, guard.key, receipt_key)) {
+            if (guard.content_digest == null or !std.meta.eql(guard.input_position, command.artifact_sources[0].input_position))
+                return error.InvalidBatchRequest;
+            continue;
+        }
         if (std.mem.eql(u8, guard.key, root)) {
             if (generation > 1 and guard.content_digest == null) return error.EnrichmentSourceChanged;
         } else if (!std.mem.eql(u8, guard.key, head)) return error.InvalidBatchRequest;
@@ -413,10 +428,6 @@ fn prepareExtractionSelection(a: Allocator, command: publication.Command, catalo
         // can instead have a public root with physical units and no head.
         // Authenticate either transition against the captured pair below.
     }
-    const intent = @import("artifact_reprocess_intent.zig");
-    const receipt_key = try intent.receiptKeyAlloc(owned, document, config.name);
-    if (command.artifact_sources.len != 1 or !std.mem.eql(u8, command.artifact_sources[0].key, receipt_key) or
-        (command.artifact_sources[0].content_digest != null) != (sequence != 0)) return error.InvalidBatchRequest;
     const fence: @import("artifact_chunk_publication.zig").Fence = .{
         .key = root,
         .member_count = 0,
@@ -725,11 +736,65 @@ const PhysicalUnits = struct {
     }
 };
 
+/// A selected zero-row directory proves absence to downstream jobs.
+/// It has no staging phase. Prepare retirement against the old directory
+/// and create the new state and clock only in the guarded writer.
+fn bindOmission(a: Allocator, txn: anytype, command: publication.Command, catalogs: inventory.Catalogs, prepared: *publication.PreparedEffects, scope: []const u8) !void {
+    const fence = prepared.chunk_fence.?;
+    const spec = fence.generation_spec.?;
+    if (!try @import("artifact_catalog_activation.zig").repairFenced(txn, spec.authority)) return error.EnrichmentSourceChanged;
+    const document = command.sources[0].document_key;
+    const producer = command.producer_name;
+    const owned = prepared.extractionAllocator(a);
+    const empty = try owned.create(extraction.Plan);
+    empty.* = try extraction.Plan.init(a, scope, spec);
+    errdefer empty.deinit();
+    var prior = try extraction.View(@TypeOf(txn.*)).open(a, txn, scope);
+    defer if (prior) |*view| view.deinit();
+    const old_root = txn.get(fence.key) catch |err| if (err == error.NotFound) null else return err;
+    var unit_count: u32 = 0;
+    var physical: ?PhysicalUnits = null;
+    if (old_root) |raw| {
+        const header = try std.json.parseFromSlice(PriorManifest, a, raw, .{ .ignore_unknown_fields = true });
+        defer header.deinit();
+        unit_count = header.value.unit_count;
+        const selected = if (prior) |*view| view.plan.core.spec.output.count > 0 and try view.matchesRoot(a, raw) else false;
+        if (selected and prior.?.plan.core.spec.output.count - 1 != unit_count) return error.ArtifactCatalogCorrupt;
+        if (!selected and prepared.extraction_text != null) {
+            physical = .{ .keys_in_order = try extraction.physicalUnitKeysAlloc(owned, txn, document, producer) };
+        }
+        try header.value.requireLocalChildren(a, producer, catalogs, if (selected) prior.?.plan.core.spec.authority else spec.authority, spec.authority);
+    }
+    if (prepared.extraction_text != null) {
+        try bindUnitReplay(a, prepared, if (prior) |*view| view else null, document, producer, &.{}, null);
+        if (physical) |rows| prepared.batch.deleted_keys = try rows.retiredKeys(a, owned, &.{}, prepared.batch.deleted_keys);
+    }
+    // Seeds and page corrections belong to the primary input. Even a
+    // delete of a missing seed advances its input revision, which would
+    // invalidate the proof and every sibling immediately. Only retire
+    // generated state and the guarded request. The primary mutation owns
+    // seed lifetime and the records carry their source and recipe binding.
+    const directory = fence.extraction_directory.?;
+    var deletes: std.ArrayList([]const u8) = .empty;
+    try deletes.appendSlice(owned, &.{
+        try keys.assetStateKeyAlloc(owned, document, producer),
+        try keys.documentUnitNavigationSummaryKeyAlloc(owned, document, producer),
+        directory.intent,
+        directory.receipt,
+    });
+    const blocks = @import("../hierarchy_navigation.zig").blockCount(unit_count);
+    try deletes.ensureUnusedCapacity(owned, blocks);
+    for (0..blocks) |ordinal| deletes.appendAssumeCapacity(try keys.documentUnitNavigationBlockKeyAlloc(owned, document, producer, @intCast(ordinal)));
+    prepared.extraction_deletes = deletes.items;
+    prepared.empty_extraction = empty;
+}
+
 pub fn bindSelection(a: Allocator, txn: anytype, command: publication.Command, catalogs: inventory.Catalogs, prepared: *publication.PreparedEffects) !void {
     if (prepared.chunk_fence) |fence| if (fence.extraction_directory) |directory| {
         try publication.validateArtifactSources(a, txn, command.namespace, command.sources, command.mutation_preconditions);
         const scope = try @import("artifact_generation_scope.zig").extractionKeyAlloc(a, command.sources[0].document_key, command.producer_name);
         defer a.free(scope);
+        if (command.omitsExtraction()) return bindOmission(a, txn, command, catalogs, prepared, scope);
         var plan = try extraction.Plan.init(a, scope, fence.generation_spec.?);
         defer plan.deinit();
         // The queue can deliver selection before its last append. Until
@@ -1689,7 +1754,9 @@ test "ordered artifact inventory staged extraction binds page order, producer an
                 try std.testing.expectEqualStrings("sibling", (try extraction.readUnit(fixture, &replaced, sibling)).?);
             }
         };
-        try std.testing.checkAllAllocationFailures(a, Replacement.run, .{ db.core.store, selection.extraction_projection[2], directory.receipt, retired, hidden, unit, other });
+        // The JSON inventory and tombstone lists grow during the sweep.
+        // Keep remaps and arena padding independent of prior test runs.
+        try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Replacement.run, .{ db.core.store, selection.extraction_projection[2], directory.receipt, retired, hidden, unit, other });
     }
     txn = try db.core.store.beginWriteTxn();
     txn_open = true;
