@@ -118,7 +118,7 @@ test "SQL statement read admission distinguishes availability from corruption an
         try std.testing.expectEqual(error.DeadlineExceeded, statementFailure(expired, err));
         try std.testing.expectEqual(error.Canceled, statementFailure(stopped, err));
     }
-    for ([_]anyerror{ error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader, error.UnknownGroup, error.TopologyChanged, error.ReadIndexTimeout, error.ReadUnavailable, error.ConnectionRefused, error.AddressUnavailable, error.StorageReadTemporarilyUnavailable, error.SqlStatementReadUnavailable }) |err| {
+    for ([_]anyerror{ error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader, error.UnknownGroup, error.TopologyChanged, error.ReadIndexTimeout, error.ReadUnavailable, error.ConnectionRefused, error.AddressUnavailable, error.ConcurrencyUnavailable, error.ResourceTemporarilyUnavailable, error.StorageReadTemporarilyUnavailable, error.SqlStatementReadUnavailable }) |err| {
         try std.testing.expectEqual(err, statementFailure(live, err));
         try std.testing.expectEqual(error.DeadlineExceeded, statementFailure(expired, err));
         try std.testing.expectEqual(error.Canceled, statementFailure(stopped, err));

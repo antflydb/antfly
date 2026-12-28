@@ -10621,7 +10621,7 @@ pub const AntflyApiHandler = struct {
             defer self.adapter.tenant_policies = null;
             const grants = @import("sql/execution/tenant_grant.zig");
             const grant = if (self.adapter.server.tenantTraffic(self.adapter.identity.*))
-                try grants.capture(grant_arena.allocator(), self.adapter.server, self.adapter.identity.* orelse return error.Forbidden, self.adapter.context)
+                try grants.captureForAdmission(grant_arena.allocator(), self.adapter.server, self.adapter.identity.* orelse return error.Forbidden, self.adapter.context)
             else
                 null;
             const quota = @import("sql/execution/tenant_quota.zig");

@@ -102,6 +102,14 @@ pub fn keyAlloc(a: Allocator, tenant: []const u8, principal: []const u8) ![]u8 {
     return bytes;
 }
 
+/// This first grant read happens before SQL execution can publish any
+/// effects. The post-execution recheck must use capture directly because
+/// losing its read lane says nothing about a write's outcome.
+pub fn captureForAdmission(a: Allocator, server: *http.ApiHttpServer, identity: http.AuthenticatedIdentity, request: local.api_operation.RequestContext) !Cut {
+    return capture(a, server, identity, request) catch |err|
+        return @import("execution.zig").statementReadAdmissionError(request, err);
+}
+
 pub fn capture(a: Allocator, server: *http.ApiHttpServer, identity: http.AuthenticatedIdentity, request: local.api_operation.RequestContext) !Cut {
     try request.ensureActive();
     try checkCredential(identity, server);

@@ -4284,7 +4284,7 @@ const Job = struct {
                 const deadline = @import("antfly_platform").time.monotonicNs() +| @as(u64, ms) * std.time.ns_per_ms;
                 context.deadline_ns = @min(context.deadline_ns orelse deadline, deadline);
             }
-            const before = try tenant_grants.capture(self.alloc, server, identity.?, context);
+            const before = try tenant_grants.captureForAdmission(self.alloc, server, identity.?, context);
             if ((writable_begin or block != null) and !before.sql_transactions) return error.Forbidden;
             if (self.request.session_id != null) {
                 const pin = self.credential.tenant_transaction orelse return error.Forbidden;

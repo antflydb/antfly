@@ -815,7 +815,12 @@ def test_distributed_sql_native_indexes_survive_cold_majority(
             )
 
         def read_index(origin, name):
-            response = session.get(f"{origin}{table_path}/indexes/{name}", timeout=5)
+            try:
+                response = session.get(
+                    f"{origin}{table_path}/indexes/{name}", timeout=5
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                return None
             if response.status_code in (404, 409, 503, 504):
                 return None
             response.raise_for_status()
@@ -852,16 +857,21 @@ def test_distributed_sql_native_indexes_survive_cold_majority(
 
         def expect_text(origin, word, title):
             def search():
-                response = session.post(
-                    origin + table_path + "/query",
-                    json={
-                        "full_text_index": text_index,
-                        "full_text_search": {"match": word, "field": "title"},
-                        "fields": ["title"],
-                        "limit": 5,
-                    },
-                    timeout=5,
-                )
+                try:
+                    response = session.post(
+                        origin + table_path + "/query",
+                        json={
+                            "full_text_index": text_index,
+                            "full_text_search": {"match": word, "field": "title"},
+                            "fields": ["title"],
+                            "limit": 5,
+                        },
+                        timeout=5,
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    # A missing read response supplies no evidence about
+                    # visibility. Keep polling within the original budget.
+                    return None
                 if response.status_code in (404, 409, 503, 504):
                     return None
                 response.raise_for_status()
