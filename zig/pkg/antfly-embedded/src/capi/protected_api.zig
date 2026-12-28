@@ -368,6 +368,8 @@ fn pendingMigrations(root: *h.Handle, secret: []const u8, out: *Buffer) !void {
         file_sha256: ?[]const u8,
         state: enum { copying, cancelling, verified },
         file_id: []const u8,
+        // The offline coordinator pins the exact private stage through close.
+        stage_id: []const u8,
 
         fn less(_: void, x: @This(), y: @This()) bool {
             return x.table_id < y.table_id;
@@ -391,6 +393,7 @@ fn pendingMigrations(root: *h.Handle, secret: []const u8, out: *Buffer) !void {
             .file_sha256 = if (job.file_sha256) |digest| try std.fmt.allocPrint(a, "{x}", .{&digest}) else null,
             .state = if (job.cancelling) .cancelling else if (job.file_sha256 == null) .copying else .verified,
             .file_id = try std.fmt.allocPrint(a, "{x}", .{&entry.value.reservation.file_id}),
+            .stage_id = try std.fmt.allocPrint(a, "{x}", .{&job.stage}),
         });
     }
     std.mem.sort(Item, items.items, {}, Item.less);

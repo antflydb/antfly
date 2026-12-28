@@ -182,6 +182,7 @@ class StorePin:
         self.predecessor = None
         self.active = None
         self.active_read_only = False
+        self.stage = None
 
     @staticmethod
     def _generation(path):
@@ -192,6 +193,53 @@ class StorePin:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("expected independent managed predecessor")
         return file_generation(info)
+
+    def _stage_generation(self, directory, final):
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            identity = staged = None
+        else:
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError("invalid migration stage directory")
+            identity = info.st_dev, info.st_ino
+            staged = self._generation(directory / "table.aflite")
+        return identity, staged, self._generation(final)
+
+    def pin_stage(self, table_id, stage_id, *, cancelled=False):
+        """Hold both possible locations of one authenticated native reservation."""
+        if (
+            not self.migration
+            or not isinstance(stage_id, str)
+            or not ID.fullmatch(stage_id)
+        ):
+            raise ValueError("invalid migration stage identity")
+        tables = self.directory / "embedded/tables"
+        directory = tables / (".antfly-protected-" + stage_id)
+        final = tables / _filename(table_id, None)
+        current = self._stage_generation(directory, final)
+        identity, staged, installed = current
+        if cancelled:
+            # Native cleanup syncs removal of the directory and any sidecars
+            # before dropping the catalog reservation.
+            if identity is not None or installed is not None:
+                raise ValueError("cancelled migration stage reappeared")
+        elif (staged is None) == (installed is None):
+            # An interruption between rename and catalog commit can leave
+            # the verified copy in its final location, never in both.
+            raise ValueError("missing or ambiguous migration stage")
+        self.stage = directory, final, current
+
+    def _check_stage(self, occupied=None):
+        if self.stage is None:
+            return
+        directory, final, expected = self.stage
+        if self._stage_generation(directory, final) != expected:
+            raise ValueError("migration stage changed during verification")
+        if occupied is not None and expected[0] is not None:
+            if expected[0] in occupied:
+                raise ValueError("aliased migration stage directory")
+            occupied.add(expected[0])
 
     def pin_active(self, table_id, version):
         """Hold the verified successor through peer checks and publication."""
@@ -218,6 +266,7 @@ class StorePin:
         self.active_read_only = True
 
     def confirm_active_close(self):
+        self._check_stage()
         # The SDK may still own a source writer. The file pinned for
         # publication has already been closed by the native operation.
         if self.active is not None:
@@ -267,6 +316,7 @@ class StorePin:
         ):
             raise ValueError("managed store changed during operation")
         self.tables = tables
+        self._check_stage(occupied)
         if self.active is not None:
             path, generation = self.active
             if self._generation(path) != generation:

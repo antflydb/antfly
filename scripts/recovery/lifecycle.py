@@ -203,7 +203,8 @@ def _validate_member(state, initial):
     elif kind == "migrate" and phase in ("cancelling", "cancelled"):
         # There is no active table or dependency receipt on cancellation.
         valid = (
-            extras == {"file_id", "table_id"}
+            extras == {"file_id", "table_id", "stage_id"}
+            and _hex(state["stage_id"], 32)
             and state["file_id"] != "00" * 16
             and type(state["table_id"]) is int
             and 0 < state["table_id"] < 2**64
@@ -425,7 +426,9 @@ def _validate_transition(previous, progress):
         )
     if previous["operation"] == "migrate" and phase == "cancelling":
         _require(
-            all(previous[k] == progress[k] for k in ("file_id", "table_id")),
+            all(
+                previous[k] == progress[k] for k in ("file_id", "table_id", "stage_id")
+            ),
             "migration cancellation identity changed",
         )
     if previous["operation"] == "rewrap" and phase == "cancelling":
@@ -834,12 +837,26 @@ def _active(table, expected, secret, *, allow_pending=False, pin_active=None):
     return keys, files, policy
 
 
-def _verified_stage_digest(db, plan, receipt, secret):
+def migration_reservations(db, secret):
+    """Require the native stage identity even on discovery and publication retries."""
+    jobs = db.pending_plaintext_migrations(operator_secret=secret)
+    _require(isinstance(jobs, list), "missing native migration inventory")
+    for job in jobs:
+        _require(
+            isinstance(job, dict)
+            and isinstance(job.get("stage_id"), str)
+            and re.fullmatch("[0-9a-f]{32}", job["stage_id"]),
+            "missing or invalid migration stage ID",
+        )
+    return jobs
+
+
+def _verified_stage_digest(db, plan, receipt, secret, pin_stage=None):
     # The native catalog authenticates this digest along with the reservation.
     # Reading it needs neither the plaintext source nor a second file scan.
     jobs = [
         job
-        for job in db.pending_plaintext_migrations(operator_secret=secret)
+        for job in migration_reservations(db, secret)
         if job["table"] == plan["table"]
     ]
     _require(len(jobs) == 1, "migration reservation changed")
@@ -852,7 +869,12 @@ def _verified_stage_digest(db, plan, receipt, secret):
         and job["rows"] == receipt["rows"],
         "migration reservation changed",
     )
-    return _hex(job.get("file_sha256"), 64)
+    digest = _hex(job.get("file_sha256"), 64)
+    if pin_stage is not None:
+        # Discovery authenticates the reservation without opening its file.
+        # Hold the native stage through close and fleet acknowledgement.
+        pin_stage(job.get("table_id"), job["stage_id"])
+    return digest
 
 
 def _published_migration(db, table, plan, state, secret, pin_active=None):
@@ -863,7 +885,7 @@ def _published_migration(db, table, plan, state, secret, pin_active=None):
     return _bind_active(state, active)
 
 
-def _migrate(db, plan, state, secret, check, pin_active):
+def _migrate(db, plan, state, secret, check, pin_active, pin_stage):
     name = plan["table"]
     table = db.protected_table(name)
     stage = state["phase"] == "planned"
@@ -899,7 +921,9 @@ def _migrate(db, plan, state, secret, check, pin_active):
                 phase="staged",
                 file_id=file_id,
                 rows=receipt["rows"],
-                staged_file_sha256=_verified_stage_digest(db, plan, receipt, secret),
+                staged_file_sha256=_verified_stage_digest(
+                    db, plan, receipt, secret, pin_stage
+                ),
             )
         _require(
             state["file_id"] == file_id and state["rows"] == receipt["rows"],
@@ -912,16 +936,13 @@ def _migrate(db, plan, state, secret, check, pin_active):
     )
 
 
-def _copy_reservation(db, plan, secret, file_id, check, table_id=None):
+def _copy_reservation(db, plan, secret, file_id, check, table_id=None, stage_id=None):
     """Resolve an unverified import by both its catalog name and reserved file."""
-    jobs = db.pending_plaintext_migrations(operator_secret=secret)
+    jobs = migration_reservations(db, secret)
     check()
     tables = db.list_tables()
     check()
-    _require(
-        isinstance(jobs, list) and isinstance(tables, list),
-        "missing native migration inventory",
-    )
+    _require(isinstance(tables, list), "missing native migration inventory")
     _require(plan["table"] not in tables, "cannot cancel published migration")
     matches = [
         job
@@ -929,6 +950,7 @@ def _copy_reservation(db, plan, secret, file_id, check, table_id=None):
         if job["table"] == plan["table"]
         or job["file_id"] == file_id
         or (table_id is not None and job["table_id"] == table_id)
+        or (stage_id is not None and job["stage_id"] == stage_id)
     ]
     if not matches:
         return None
@@ -941,32 +963,56 @@ def _copy_reservation(db, plan, secret, file_id, check, table_id=None):
         and type(job["table_id"]) is int
         and 0 < job["table_id"] < 2**64
         and (table_id is None or job["table_id"] == table_id)
+        and (stage_id is None or job["stage_id"] == stage_id)
         and job["state"] in ("copying", "cancelling")
         and job["file_sha256"] is None,
         "migration reservation changed or already verified",
     )
-    return job["table_id"]
+    return job["table_id"], job["stage_id"]
 
 
 def _cancel_copy(
-    db, plan, state, secret, file_id, save, check, confirm_checkpoint, pin_predecessor
+    db,
+    plan,
+    state,
+    secret,
+    file_id,
+    save,
+    check,
+    confirm_checkpoint,
+    pin_predecessor,
+    pin_stage,
 ):
     """Discard only a pinned native copy. A lost reply may leave no reservation."""
     first = state["phase"] == "planned"
     if first:
-        table_id = _copy_reservation(db, plan, secret, file_id, check)
-        _require(table_id is not None, "missing interrupted migration")
+        found = _copy_reservation(db, plan, secret, file_id, check)
+        _require(found is not None, "missing interrupted migration")
+        table_id, stage_id = found
     else:
-        file_id, table_id = state["file_id"], state["table_id"]
+        file_id, table_id, stage_id = (
+            state["file_id"],
+            state["table_id"],
+            state["stage_id"],
+        )
     if pin_predecessor is not None:
         pin_predecessor(table_id, None, "missing")
     if first:
         state = save(
-            dict(state, phase="cancelling", file_id=file_id, table_id=table_id)
+            dict(
+                state,
+                phase="cancelling",
+                file_id=file_id,
+                table_id=table_id,
+                stage_id=stage_id,
+            )
         )
 
     def still_pending():
-        return _copy_reservation(db, plan, secret, file_id, check, table_id) is not None
+        return (
+            _copy_reservation(db, plan, secret, file_id, check, table_id, stage_id)
+            is not None
+        )
 
     # The coordinator and the native catalog each persist a cancellation
     # intent before unlink. If the native catalog already dropped the name,
@@ -975,12 +1021,16 @@ def _cancel_copy(
     confirm_checkpoint(state, "migration cancellation intent changed")
     if state["phase"] == "cancelled":
         _require(not pending, "cancelled migration reappeared")
-        return state
     _require(pending or not first, "migration disappeared before cancellation")
     if pending:
         db.cancel_plaintext_copy(plan["table"], file_id=file_id, operator_secret=secret)
         check()
         _require(not still_pending(), "migration cancellation not confirmed")
+    if pin_stage is not None:
+        pin_stage(table_id, stage_id, cancelled=True)
+    if state["phase"] == "cancelled":
+        check()
+        return state
     return save(dict(state, phase="cancelled"))
 
 
@@ -1798,6 +1848,7 @@ def advance_offline(
             else None,
             pin_active=store_pin.pin_cold_active if store_pin is not None else None,
             pin_candidate=store_pin.pin_active if store_pin is not None else None,
+            pin_stage=store_pin.pin_stage if store_pin is not None else None,
         )
 
 
@@ -1819,6 +1870,7 @@ def advance(
     pin_predecessor=None,
     pin_active=None,
     pin_candidate=None,
+    pin_stage=None,
 ):
     """Validate a plan or advance one durable step. Cancel only before publication."""
     # The caller may retain and edit the plan while opening a table or
@@ -1940,6 +1992,7 @@ def advance(
                 check,
                 confirm_checkpoint,
                 pin_predecessor,
+                pin_stage,
             )
         if kind == "rewrap":
             check()
@@ -2079,7 +2132,9 @@ def advance(
         # Recheck the caller's authority after the sync, before native work.
         check()
         if kind == "migrate":
-            result = _migrate(db, plan, state, operator_secret, check, pin_active)
+            result = _migrate(
+                db, plan, state, operator_secret, check, pin_active, pin_stage
+            )
         elif kind == "rotate":
             table = db.protected_table(plan["table"])
             if cancel:

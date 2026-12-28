@@ -1831,7 +1831,13 @@ def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
     db.migrate_plaintext_table.return_value = receipt
     db.list_tables.return_value = []
     db.pending_plaintext_migrations.return_value = [
-        dict(receipt, table="docs", state="verified", file_sha256="ef" * 32)
+        dict(
+            receipt,
+            table="docs",
+            stage_id="af" * 16,
+            state="verified",
+            file_sha256="ef" * 32,
+        )
     ]
     table.key_dependencies.return_value = dict(file_id=receipt["file_id"])
     table.file_inventory.return_value = dict(
@@ -1872,6 +1878,8 @@ def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
 @pytest.mark.parametrize(
     "change",
     [
+        {"stage_id": None},
+        {"stage_id": "incomplete"},
         {"state": "copying", "file_sha256": None},
         {"state": "copying"},
         {"state": "cancelling"},
@@ -1905,7 +1913,13 @@ def test_migration_resume_requires_verified_native_stage(tmp_path, change):
         file_generations=[dict(role="active", presence="file")]
     )
     table.policy.return_value = {}
-    verified = dict(receipt, table="docs", state="verified", file_sha256="ef" * 32)
+    verified = dict(
+        receipt,
+        table="docs",
+        stage_id="af" * 16,
+        state="verified",
+        file_sha256="ef" * 32,
+    )
     # A native return without a matching authenticated catalog reservation
     # must leave the durable intent retryable, never advance it to staged.
     db.pending_plaintext_migrations.return_value = [dict(verified, file_sha256=None)]
@@ -1946,7 +1960,13 @@ def test_migration_confirms_publication_after_inventory(tmp_path, lost_reply):
     receipt = {"file_id": "cd" * 16, "source_sha256": plan["source_sha256"], "rows": 3}
     db.migrate_plaintext_table.return_value = receipt
     db.pending_plaintext_migrations.return_value = [
-        dict(receipt, table="docs", state="verified", file_sha256="ef" * 32)
+        dict(
+            receipt,
+            table="docs",
+            stage_id="af" * 16,
+            state="verified",
+            file_sha256="ef" * 32,
+        )
     ]
     table = db.protected_table.return_value
     table.key_dependencies.return_value = {"file_id": receipt["file_id"]}
@@ -3321,6 +3341,79 @@ def test_fleet_staging_reply_matches_durable_member(tmp_path, monkeypatch, fault
     assert preview["targets"][0]["progress"] == stage
 
 
+@pytest.mark.parametrize("installed", [False, True], ids=["staged", "installed"])
+@pytest.mark.parametrize(
+    "fault", [None, "missing", "replace", "write", "move", "duplicate", "link"]
+)
+def test_fleet_migration_pins_the_exact_candidate_through_close(
+    tmp_path, monkeypatch, installed, fault
+):
+    from contextlib import contextmanager
+
+    call, state, source = mock_migration_fleet(tmp_path)
+    db, af = Mock(), Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    tables = tmp_path / "left/embedded/tables"
+    stage_id = "98" * 16
+    stage = tables / (".antfly-protected-" + stage_id)
+    stage.mkdir(parents=True, mode=0o700)
+    candidate, other = stage / "table.aflite", tables / "4.aflite"
+    if installed:
+        # A prior native publish can lose its reply between rename and
+        # catalog installation. The verified reservation still owns this file.
+        candidate, other = other, candidate
+    payload = b"verified staging bytes"
+    receipt = dict(
+        file_id="bc" * 16,
+        rows=3,
+        source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+    )
+    db.pending_plaintext_migrations.return_value = [
+        dict(
+            receipt,
+            table="docs",
+            table_id=4,
+            stage_id=stage_id,
+            state="verified",
+            file_sha256=hashlib.sha256(payload).hexdigest(),
+        )
+    ]
+    db.migrate_plaintext_table.return_value = receipt
+    if fault != "missing":
+        candidate.write_bytes(payload)
+
+    @contextmanager
+    def opened(directory, **kwargs):
+        assert directory == tmp_path / "left"
+        yield db
+        if fault == "replace":
+            fresh = tmp_path / "replacement"
+            fresh.write_bytes(payload)
+            fresh.replace(candidate)
+        elif fault == "write":
+            candidate.write_bytes(b"changed during close")
+        elif fault == "move":
+            candidate.rename(other)
+        elif fault == "duplicate":
+            other.write_bytes(payload)
+        elif fault == "link":
+            stage.rename(tmp_path / "original")
+            stage.symlink_to(tmp_path / "original")
+
+    af.open.side_effect = opened
+    if fault:
+        with pytest.raises(ValueError, match="migration stage"):
+            call()
+        assert json.loads((state / "fleet.json").read_bytes())["phase"] == "planned"
+        member = json.loads((state / "members/0.json").read_bytes())
+        assert member["phase"] == ("planned" if fault == "missing" else "staged")
+    else:
+        result = call()
+        assert result["pending"] and result["step"]["phase"] == "staged"
+        assert result["pending_file_sha256"] == hashlib.sha256(payload).hexdigest()
+    db.migrate_plaintext_table.assert_called_once()
+
+
 def test_fleet_migration_rechecks_a_lost_publication_before_advancing(
     tmp_path, monkeypatch
 ):
@@ -3330,14 +3423,23 @@ def test_fleet_migration_rechecks_a_lost_publication_before_advancing(
     db, af = Mock(), Mock()
     monkeypatch.setitem(sys.modules, "antfly_embedded", af)
     active = tmp_path / "left/embedded/tables/4.aflite"
-    active.parent.mkdir()
+    stage_id = "ac" * 16
+    staged = active.parent / (".antfly-protected-" + stage_id) / "table.aflite"
+    staged.parent.mkdir(parents=True, mode=0o700)
     receipt = dict(
         file_id="bc" * 16,
         rows=3,
         source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
     )
     db.pending_plaintext_migrations.return_value = [
-        dict(receipt, table="docs", state="verified", file_sha256="ef" * 32)
+        dict(
+            receipt,
+            table="docs",
+            table_id=4,
+            stage_id=stage_id,
+            state="verified",
+            file_sha256=hashlib.sha256(b"published").hexdigest(),
+        )
     ]
     db.list_tables.return_value = []
     table = db.protected_table.return_value
@@ -3349,8 +3451,10 @@ def test_fleet_migration_rechecks_a_lost_publication_before_advancing(
     )
 
     def migrate(*args, stage_only, **kwargs):
-        if not stage_only:
-            active.write_bytes(b"published")
+        if stage_only:
+            staged.write_bytes(b"published")
+        else:
+            staged.rename(active)
             db.list_tables.return_value = ["docs"]
         return receipt
 
@@ -3374,6 +3478,66 @@ def test_fleet_migration_rechecks_a_lost_publication_before_advancing(
     active.write_bytes(b"published")
     assert call()["cursor"] == 1
     assert db.migrate_plaintext_table.call_count == 2
+
+
+def test_pending_migrations_cli_requires_the_native_stage_id(tmp_path, monkeypatch):
+    import managed_lifecycle
+
+    mock_migration_fleet(tmp_path)
+    db, af = Mock(), Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    command = [
+        "--directory",
+        str(tmp_path / "left"),
+        "--options",
+        str(tmp_path / "options"),
+        "--operator-secret-file",
+        str(tmp_path / "secret"),
+        "pending-migrations",
+    ]
+    job = dict(
+        table="docs",
+        table_id=4,
+        state="copying",
+        rows=0,
+        file_sha256=None,
+        source_sha256="ab" * 32,
+        file_id="cd" * 16,
+        stage_id="ef" * 16,
+    )
+    db.pending_plaintext_migrations.return_value = [job]
+    assert managed_lifecycle.run(command) == {"pending_migrations": [job]}
+    del job["stage_id"]
+    with pytest.raises(ValueError, match="migration stage ID"):
+        managed_lifecycle.run(command)
+
+
+@pytest.mark.parametrize("phase", ["cancelling", "cancelled"])
+def test_fleet_rejects_cancel_checkpoint_missing_stage_id(tmp_path, monkeypatch, phase):
+    import managed_fleet
+
+    call, state, _ = mock_migration_fleet(tmp_path)
+    file_id = "ac" * 16
+
+    def interrupted(member, *, checkpoint_pin, **kwargs):
+        # The member signature alone cannot establish which private stage
+        # must be absent before the coordinator acknowledges cleanup.
+        publish_member_receipt(
+            member, checkpoint_pin, phase=phase, table_id=4, file_id=file_id
+        )
+        raise OSError("lost reply")
+
+    monkeypatch.setattr(managed_fleet.Member, "step", interrupted)
+    with pytest.raises(OSError, match="lost reply"):
+        call()
+    previous = (state / "fleet.json").read_bytes()
+    opened = Mock(side_effect=AssertionError("unexpected SDK call"))
+    monkeypatch.setattr(managed_fleet.Member, "step", opened)
+    with pytest.raises(ValueError, match="invalid lifecycle checkpoint phase"):
+        call("--cancel", "--copy-file-id", file_id)
+    assert (state / "fleet.json").read_bytes() == previous
+    opened.assert_not_called()
 
 
 def test_fleet_stop_before_first_migration_intent(tmp_path, monkeypatch):
@@ -5343,6 +5507,7 @@ def test_migration_checkpoint_covers_exact_schema_sent_to_native(tmp_path):
         dict(
             db.migrate_plaintext_table.return_value,
             table="docs",
+            stage_id="af" * 16,
             state="verified",
             file_sha256="ef" * 32,
         )
@@ -5370,6 +5535,7 @@ def interrupted_migration(tmp_path):
     job = dict(
         table=plan["table"],
         table_id=9,
+        stage_id="92" * 16,
         file_id="ba" * 16,
         source_sha256=plan["source_sha256"],
         file_sha256=None,
@@ -5401,6 +5567,7 @@ def interrupted_migration(tmp_path):
         "table_id",
         "duplicate",
         "changed_before_cleanup",
+        "stage_changed_before_cleanup",
     ],
 )
 def test_cancel_copy_requires_exact_unverified_reservation(
@@ -5419,8 +5586,13 @@ def test_cancel_copy_requires_exact_unverified_reservation(
         db.pending_plaintext_migrations.return_value.append(
             dict(job, file_id="cd" * 16)
         )
-    elif fault == "changed_before_cleanup":
-        db.pending_plaintext_migrations.side_effect = [[job], [dict(job, table_id=10)]]
+    elif fault in {"changed_before_cleanup", "stage_changed_before_cleanup"}:
+        change = (
+            dict(table_id=10)
+            if fault == "changed_before_cleanup"
+            else dict(stage_id="e1" * 16)
+        )
+        db.pending_plaintext_migrations.side_effect = [[job], [dict(job, **change)]]
     else:
         job.update(
             {
@@ -5437,10 +5609,57 @@ def test_cancel_copy_requires_exact_unverified_reservation(
     db.cancel_plaintext_copy.assert_not_called()
     if fault == "no_intent":
         assert not path.exists()
-    elif fault == "changed_before_cleanup":
+    elif fault in {"changed_before_cleanup", "stage_changed_before_cleanup"}:
         assert step(dry_run=True, **action)["phase"] == "cancelling"
     else:
         assert path.read_bytes() == old
+
+
+def test_cancel_copy_lost_reply_keeps_private_stage_absent(
+    tmp_path, interrupted_migration
+):
+    from recovery.managed import StorePin
+
+    step, path, job, db = interrupted_migration
+    root = tmp_path / "store"
+    tables = root / "embedded/tables"
+    tables.mkdir(parents=True)
+    stage = tables / (".antfly-protected-" + job["stage_id"])
+    stage.mkdir(mode=0o700)
+    payload = stage / "table.aflite"
+    payload.write_bytes(b"orphan")
+
+    def resume():
+        store = StorePin(root, None, migration=True)
+        return step(
+            cancel=True,
+            copy_file_id=job["file_id"],
+            check_current=store.check,
+            pin_stage=store.pin_stage,
+            pin_predecessor=store.pin_predecessor,
+        )
+
+    def lose_reply(*args, **kwargs):
+        db.pending_plaintext_migrations.return_value = []
+        raise OSError("interrupted")
+
+    db.cancel_plaintext_copy.side_effect = lose_reply
+    with pytest.raises(OSError, match="interrupted"):
+        resume()
+    intent = path.read_bytes()
+    assert json.loads(intent)["stage_id"] == job["stage_id"]
+    # An empty native inventory alone cannot confirm physical cleanup.
+    with pytest.raises(ValueError, match="migration stage"):
+        resume()
+    assert path.read_bytes() == intent and payload.read_bytes() == b"orphan"
+    stage.rename(tmp_path / "isolated")
+    cancelled = resume()
+    assert cancelled["phase"] == "cancelled"
+    assert resume() == cancelled
+    (tmp_path / "isolated").rename(stage)
+    with pytest.raises(ValueError, match="migration stage"):
+        resume()
+    db.cancel_plaintext_copy.assert_called_once()
 
 
 def test_cancel_copy_retry_never_redispatches_a_completed_removal(
@@ -5569,6 +5788,7 @@ def test_cancel_interrupted_release_copy_without_source(tmp_path, monkeypatch, f
             "--expect-progress", str(approval), "--cancel", "--copy-file-id", "dd" * 16
         )
     (candidate,) = (root / "embedded/tables").glob(".antfly-protected-*/table.aflite")
+    assert candidate.parent.name == ".antfly-protected-" + job["stage_id"]
     # Interrupt after the native unlink. A sibling outside the managed
     # inventory must survive. Reopening the same intent can finish cleanup.
     sibling = candidate.parent / "unexpected"
@@ -5629,6 +5849,11 @@ def test_cancel_interrupted_release_copy_without_source(tmp_path, monkeypatch, f
             == result
         )
     assert not candidate.parent.exists()
+    candidate.parent.mkdir(mode=0o700)
+    candidate.write_bytes(b"orphan")
+    with pytest.raises(ValueError, match="migration stage"):
+        step(*flags)
+    assert candidate.read_bytes() == b"orphan"
     assert (
         not source.exists()
         and hashlib.sha256(offline.read_bytes()).hexdigest() == digest
@@ -6248,9 +6473,15 @@ def test_migration_pins_table_mounts_for_entire_invocation(
             tables.mkdir()
         return nullcontext(db)
 
+    stage_id = "89" * 16
+
     def stage(*args, **kwargs):
         assert kwargs["stage_only"]
-        if fault != "create":
+        if fault == "create":
+            root = tmp_path / "left/embedded/tables" / (".antfly-protected-" + stage_id)
+            root.mkdir(mode=0o700, parents=True)
+            (root / "table.aflite").write_bytes(b"staged")
+        else:
             tables.rename(tmp_path / "displaced")
             if fault != "remove":
                 tables.mkdir()
@@ -6260,8 +6491,10 @@ def test_migration_pins_table_mounts_for_entire_invocation(
     db.pending_plaintext_migrations.return_value = [
         dict(
             table="docs",
+            table_id=4,
+            stage_id=stage_id,
             state="verified",
-            file_sha256="ef" * 32,
+            file_sha256=hashlib.sha256(b"staged").hexdigest(),
             rows=1,
             file_id="ab" * 16,
             source_sha256=digest,

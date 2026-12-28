@@ -54,7 +54,7 @@ def run(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser(
         "pending-migrations",
-        help="list authenticated import reservations and their file IDs without opening the sources",
+        help="list authenticated import reservations with file_id and stage_id without opening the sources",
     )
     inspect = commands.add_parser("inspect")
     inspect.add_argument(
@@ -109,7 +109,7 @@ def run(argv=None):
     action.add_argument("--reclaim", action="store_true")
     step.add_argument(
         "--copy-file-id",
-        help="required with --cancel for an interrupted unverified migration, from pending-migrations",
+        help="use file_id from pending-migrations with --cancel for an interrupted unverified migration",
     )
     args = parser.parse_args(argv)
     mount = {}
@@ -191,7 +191,7 @@ def run(argv=None):
     check()
     if args.command == "pending-migrations":
         with lifecycle.open_offline(directory, mount, options, secret, check) as db:
-            jobs = db.pending_plaintext_migrations(operator_secret=secret)
+            jobs = lifecycle.migration_reservations(db, secret)
         return checked(dict(pending_migrations=jobs))
     if args.command == "inspect":
         return checked(

@@ -466,6 +466,22 @@ for the active generation. Keep both historical wrapping keys available for
 verification. A missing or unverifiable predecessor cannot establish that a
 key is safe to retire.
 
+### Recovering a plaintext migration
+
+`db.pending_plaintext_migrations(operator_secret=secret)` and the
+`pending-migrations` command in `scripts/managed_lifecycle.py` report each
+candidate's `file_id` and its private staging directory's `stage_id`.
+To abandon an unverified copy, pass its `file_id` to `db.cancel_plaintext_copy`
+or use `--cancel --copy-file-id` with the single-store or fleet runner.
+The runner records `stage_id` to confirm cleanup after an interruption.
+A verified copy can be published with the original schema and source digest
+even when the source is offline.
+
+Migration supports released plaintext stores. Partial encrypted state from
+intermediate PR builds is unsupported. In particular, cancellation checkpoints
+without `stage_id` cannot resume. Keep the source and keys available while
+reconciling those copies before starting a new operation.
+
 ### Verifying an offline fleet
 
 From an Antfly source checkout with the embedded package installed, keep

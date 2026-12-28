@@ -339,7 +339,7 @@ def run(argv=None):
     )
     parser.add_argument(
         "--copy-file-id",
-        help="required with --cancel for an interrupted unverified migration copy",
+        help="use the current member's file_id from pending-migrations with --cancel for an interrupted copy",
     )
     actions.add_argument(
         "--verify-phase",
