@@ -74321,11 +74321,12 @@ fn consumerTests() type {
             }
             const LatePublicationFence = struct {
                 const Barrier = antfly.raft.read_gate.ReadSafetyBarrier;
-                const Mode = enum { ready, lagging, unmounted, cancel };
+                const Mode = enum { ready, lagging, unmounted, replaced, cancel };
                 inner: Barrier,
                 mode: Mode = .ready,
                 waits: usize = 0,
                 candidates: usize = 0,
+                validation_attempts: usize = 0,
                 validations: usize = 0,
                 canceled: std.atomic.Value(bool) = .init(false),
                 fn wait(ptr: *anyopaque, group: u64, ctx: []const u8) !void {
@@ -74346,6 +74347,9 @@ fn consumerTests() type {
                     // the ready case always measures an actual local capture.
                     var proof = (try self.inner.vtable.try_capture_raft.?(self.inner.ptr, group)) orelse return error.ReadUnavailable;
                     if (self.mode == .unmounted) proof.local_mount = null;
+                    // A nonzero candidate for a different mount must be
+                    // rejected before opening an owner or falling back.
+                    if (self.mode == .replaced) proof.local_mount = if (proof.local_mount.? == 1) 2 else 1;
                     if (self.mode == .cancel) self.canceled.store(true, .release);
                     return proof;
                 }
@@ -74355,6 +74359,7 @@ fn consumerTests() type {
                 }
                 fn validate(ptr: *anyopaque, group: u64, proof: Barrier.FrozenProof, deadline: ?u64, cancellation: antfly.db.types.CancellationToken) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.validation_attempts += 1;
                     try self.inner.vtable.validate_frozen.?(self.inner.ptr, group, proof, deadline, cancellation);
                     self.validations += 1;
                     if (self.validations == 2) return error.NotLeader;
@@ -74372,11 +74377,12 @@ fn consumerTests() type {
                 _ = owner.withReadSafetyBarrier(admission_loss.barrier());
                 defer _ = owner.withReadSafetyBarrier(original_barrier);
                 const binding = @import("../metadata/changefeed_control.zig").tableBinding((try Catalog.snapshot(&catalog_context)).tables[0]);
-                for ([_]LatePublicationFence.Mode{ .ready, .lagging, .unmounted, .cancel }) |mode| {
+                for ([_]LatePublicationFence.Mode{ .ready, .lagging, .unmounted, .replaced, .cancel }) |mode| {
                     admission_loss.mode = mode;
                     const until = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
                     while (true) {
                         if (platform_time.monotonicNs() >= until) return error.Timeout;
+                        admission_loss.validation_attempts = 0;
                         admission_loss.validations = 0;
                         admission_loss.candidates = 0;
                         admission_loss.waits = 0;
@@ -74396,7 +74402,13 @@ fn consumerTests() type {
                     }
                     try std.testing.expectEqual(1, admission_loss.candidates);
                     try std.testing.expectEqual(@as(usize, @intFromBool(mode == .lagging or mode == .unmounted)), admission_loss.waits);
-                    try std.testing.expectEqual(@as(usize, if (mode == .cancel) 0 else 2), admission_loss.validations);
+                    const attempts: usize = switch (mode) {
+                        .cancel => 0,
+                        .replaced => 1,
+                        else => 2,
+                    };
+                    try std.testing.expectEqual(attempts, admission_loss.validation_attempts);
+                    try std.testing.expectEqual(@as(usize, if (mode == .cancel or mode == .replaced) 0 else 2), admission_loss.validations);
                 }
             }
             var namespace: [24]u8 = undefined;
