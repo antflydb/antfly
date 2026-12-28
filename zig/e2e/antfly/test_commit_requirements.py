@@ -23,9 +23,6 @@ import time
 import requests
 import test_backup_restore as backups
 from helpers import PhaseTimings, wait_until
-
-three_by_three_backup_cluster = backups.three_by_three_backup_cluster
-
 from test_artifacts import DOCUMENT_UNITS_ARTIFACT, _provision_artifact_full_text
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
@@ -137,6 +134,7 @@ def test_distributed_direct_enrichment_gate(three_by_three_backup_cluster):
                 create_table,
                 reopen_data_majority,
                 timings,
+                gateways=cluster.data_api_urls,
             )
         except (AssertionError, requests.RequestException) as error:
             error.add_note(cluster.debug_logs())
@@ -144,7 +142,7 @@ def test_distributed_direct_enrichment_gate(three_by_three_backup_cluster):
 
 
 def _exercise_direct_enrichment_gate(
-    client, url, create_table, reopen_data=None, timings=None
+    client, url, create_table, reopen_data=None, timings=None, *, gateways=()
 ):
     def call(method, path, body=None, headers=None):
         response = client.request(
@@ -229,29 +227,31 @@ def _exercise_direct_enrichment_gate(
 
     # A partial seed leaves extraction to replay. Admitting it would commit
     # the other changes before this required producer had succeeded.
-    partial = client.post(
-        f"{url}/tables/{table}/batch",
-        json={
-            "commit_requires": "direct_enrichments",
-            "sync_level": "write",
-            "inserts": {
-                "deferred": {
-                    "url": "gs://bucket/report.pdf",
-                    "_artifacts": {
-                        "extraction": {
-                            "value": {
-                                "partial": True,
-                                "units": [{"page_number": 2, "text": "seeded"}],
-                            }
+    invalid_batch = {
+        "commit_requires": "direct_enrichments",
+        "sync_level": "write",
+        "inserts": {
+            "deferred": {
+                "url": "gs://bucket/report.pdf",
+                "_artifacts": {
+                    "extraction": {
+                        "value": {
+                            "partial": True,
+                            "units": [{"page_number": 2, "text": "seeded"}],
                         }
-                    },
-                }
-            },
-            "deletes": ["victim"],
+                    }
+                },
+            }
         },
-        timeout=15,
-    )
-    assert partial.status_code == 400, partial.text
+        "deletes": ["victim"],
+    }
+    # Exercise both owner and forwarded admission. Only a definite rejection
+    # permits sending the same deliberately invalid batch to another gateway.
+    for gateway in gateways or (url,):
+        partial = client.post(
+            f"{gateway}/tables/{table}/batch", json=invalid_batch, timeout=15
+        )
+        assert partial.status_code == 400, (gateway, partial.status_code, partial.text)
     assert lookup(table, "victim")["counter"] == 1
     absent = client.get(f"{url}/tables/{table}/documents/deferred", timeout=15)
     assert absent.status_code == 404, absent.text

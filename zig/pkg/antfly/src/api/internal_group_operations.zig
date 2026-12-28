@@ -88,6 +88,7 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     TransactionPreDecisionOutcomeUnknown,
     RaftBatchWriteOutcomeUnknown,
     IdentifiedBatchUnsupported,
+    UnsupportedCommitRequirement,
     IdentifiedGraphRequired,
     RequestConflict,
     RequestExpired,
@@ -815,7 +816,10 @@ pub const Operations = struct {
             error.OnlineMergeArtifactCatalogUncoordinated => return error.OnlineMergeArtifactCatalogUncoordinated,
             error.OnlineSourcePinPending => return error.RaftBatchWriteOutcomeUnknown,
             error.RetainedEffectsFull => return retainedBatchPressure(input),
-            error.InvalidBatchRequest => return error.InvalidArgument,
+            // The owner prepares direct producers before proposing the
+            // batch. Preserve the same validation response as local dispatch.
+            error.InvalidBatchRequest, error.CommitRequirementFailed, error.CommitRequirementTooLarge => return error.InvalidArgument,
+            error.UnsupportedCommitRequirement => return error.UnsupportedCommitRequirement,
             error.RelationalCheckViolation => return error.RelationalCheckViolation,
             error.HistoryFull => return if (input.transaction == null) error.HistoryFull else retainedBatchPressure(input),
             // Only the backup begin preflight proves that the owner
@@ -2452,6 +2456,15 @@ fn consumerTests() type {
             }
             // None of the rejected requests reached the proposal callback.
             try std.testing.expectEqual(@as(usize, 9), state.calls);
+            const direct: db_mod.types.BatchRequest = .{ .commit_requires = .direct_enrichments };
+            for ([_]anyerror{ error.CommitRequirementFailed, error.CommitRequirementTooLarge }) |failure| {
+                state.visibility_error = failure;
+                try std.testing.expectError(error.InvalidArgument, operations.routedBatch(std.testing.allocator, request, 17, "documents", direct, forwarding));
+            }
+            for ([_]anyerror{ error.UnsupportedCommitRequirement, error.RaftBatchWriteOutcomeUnknown }) |failure| {
+                state.visibility_error = failure;
+                try std.testing.expectError(failure, operations.routedBatch(std.testing.allocator, request, 17, "documents", direct, forwarding));
+            }
             for ([_]anyerror{ error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced, error.PreparedReadSetChanged }) |failure| {
                 state.visibility_error = failure;
                 try std.testing.expectError(failure, operations.routedBatch(std.testing.allocator, request, 17, "documents", .{}, forwarding));

@@ -1745,7 +1745,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const api_internal_batch_outcome_tests = @import("linked_tests.zig").add(b, .{
         .name = "api-internal-batch-outcome-tests",
         .root_module = api_table_writes_docid_test_mod,
-        .filters = &.{"api http client requires explicit not-proposed marker and tracks delivery phase"},
+        .filters = &.{
+            "api http client requires explicit not-proposed marker and tracks delivery phase",
+            "api http client preserves committed visibility outcomes for forwarded raft batches",
+        },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-internal-batch-outcome-test", "Run forwarded batch outcome and admission classification regressions")

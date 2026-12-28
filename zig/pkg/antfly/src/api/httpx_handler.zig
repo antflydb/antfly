@@ -7084,6 +7084,7 @@ pub const AntflyApiHandler = struct {
             error.RetainedEffectsFull => retainedPressureResponse(ctx, true),
             error.HistoryFull => historyPressureResponse(ctx),
             error.InvalidArgument => textResponse(ctx, 400, internal_batch_forwarding.invalid_batch_body),
+            error.UnsupportedCommitRequirement => textResponse(ctx, 400, @errorName(err)),
             error.IdentifiedBatchUnsupported => textResponse(ctx, 400, "IdentifiedBatchUnsupported"),
             error.IdentifiedGraphRequired => blk: {
                 try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_not_proposed_v1);
