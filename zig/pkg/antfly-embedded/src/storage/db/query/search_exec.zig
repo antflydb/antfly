@@ -17851,11 +17851,13 @@ fn searchTextQueryScoped(
             });
             out.sort_profile.?.text_ranking_passes = candidate_iterations;
         }
-        if (effective_req.include_stored and !chunk_backed) {
+        // A default text index can return primaries and members together.
+        // Load only the remaining primary bodies, after selecting the page.
+        if (effective_req.include_stored and !group_chunk_parents) {
             const source_profile = try loadMissingProjectedTextHitDocuments(alloc, effective_req, executor, out.hits);
             applyProjectedSourceLoadProfileToSortProfile(&out, source_profile);
             logBenchProjectedSourceLoadProfile(effective_req, if (requires_field_sort) field_sort_plan else .{ .kind = .score_top_k }, "text", source_profile);
-            try dropMissingStoredSearchHits(alloc, &out, "text");
+            if (!chunk_backed) try dropMissingStoredSearchHits(alloc, &out, "text");
         }
         if (bench_query_profile) {
             std.log.info(
@@ -18114,11 +18116,6 @@ fn storedDocumentMatchesPublicDocIdFilterAlloc(
         defer artifact_ref.deinit(alloc);
         return doc_ids.contains(artifact_ref.document_id);
     }
-    if (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, stored_id)) |decoded| {
-        var artifact_ref = decoded;
-        defer artifact_ref.deinit(alloc);
-        return doc_ids.contains(artifact_ref.document_id);
-    }
     return false;
 }
 
@@ -18156,6 +18153,10 @@ test "text doc id conversion resolves source ids to derived artifacts" {
     defer seg_writer.deinit();
     try seg_writer.addStoredDoc(artifact_id, "{\"text\":\"alpha\"}");
     try seg_writer.addStoredDoc("doc:b", "{\"text\":\"beta\"}");
+    var member = try artifact_ids.resolvePublicArtifactIdentityAlloc(alloc, artifact_id);
+    defer member.deinit(alloc);
+    try seg_writer.addStoredDoc(member.id, "{}");
+    try seg_writer.addStoredDoc("af1:bad", "{}");
     const seg_bytes = try seg_writer.build();
     defer alloc.free(seg_bytes);
 
@@ -18167,6 +18168,9 @@ test "text doc id conversion resolves source ids to derived artifacts" {
     const mapped = try textDocNumsForDocIdsAlloc(alloc, .{}, snapshot, &.{"doc:a"});
     defer alloc.free(mapped);
     try std.testing.expectEqualSlices(u32, &.{0}, mapped);
+    const exact = try textDocNumsForDocIdsAlloc(alloc, .{}, snapshot, &.{ member.id, "af1:bad" });
+    defer alloc.free(exact);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 3 }, exact);
 }
 
 pub fn collectSearchRequestTextStats(
@@ -21164,7 +21168,7 @@ fn loadMissingProjectedDenseHitDocuments(
     executor: DenseSearchExecutor,
     hits: []types.SearchHit,
 ) !ProjectedSourceLoadProfile {
-    if (executor.load_projected_documents) |load_many| return loadMissingProjectedHitBatches(alloc, req, executor.ctx, load_many, hits);
+    if (executor.load_projected_documents) |load_many| return loadMissingProjectedHitBatches(.all, alloc, req, executor.ctx, load_many, hits);
     const start_ns = platform_time.monotonicNs();
     var profile = ProjectedSourceLoadProfile{};
     try checkSearchRequestDeadline(req);
@@ -22012,9 +22016,21 @@ fn applyProjectedSourceLoadProfileToSortProfile(
 const LoadProjectedDocuments = *const fn (?*anyopaque, Allocator, types.SearchRequest, []const []const u8) anyerror![]?[]u8;
 const projected_source_batch_size = 256;
 
+const ProjectedSources = enum {
+    all,
+    // Text members already used their physical key in hierarchy hydration.
+    // Never retry a missing member as a primary with the same public id.
+    primaries,
+
+    fn missing(comptime self: @This(), hit: *const types.SearchHit) bool {
+        return hit.stored_data == null and (self == .all or hit.artifact_ref == null);
+    }
+};
+
 // Amortize view/lease admission without holding a storage view or allocating
 // temporary key/value arrays for the entire aggregation candidate set.
 fn loadMissingProjectedHitBatches(
+    comptime sources: ProjectedSources,
     alloc: Allocator,
     req: types.SearchRequest,
     ctx: ?*anyopaque,
@@ -22032,7 +22048,7 @@ fn loadMissingProjectedHitBatches(
         const end = cursor + @min(hits.len - cursor, projected_source_batch_size);
         var count: usize = 0;
         while (cursor < end) : (cursor += 1) {
-            if (hits[cursor].stored_data != null) continue;
+            if (!sources.missing(&hits[cursor])) continue;
             keys[count] = hits[cursor].id;
             positions[count] = cursor;
             count += 1;
@@ -22067,7 +22083,7 @@ fn loadMissingProjectedMatchAllHitDocuments(
     executor: MatchAllExecutor,
     hits: []types.SearchHit,
 ) !ProjectedSourceLoadProfile {
-    return loadMissingProjectedHitDocuments(alloc, req, executor, hits);
+    return loadMissingProjectedHitDocuments(.all, alloc, req, executor, hits);
 }
 
 fn loadMissingProjectedTextHitDocuments(
@@ -22076,17 +22092,18 @@ fn loadMissingProjectedTextHitDocuments(
     executor: SearchTextQueryExecutor,
     hits: []types.SearchHit,
 ) !ProjectedSourceLoadProfile {
-    return loadMissingProjectedHitDocuments(alloc, req, executor, hits);
+    return loadMissingProjectedHitDocuments(.primaries, alloc, req, executor, hits);
 }
 
 fn loadMissingProjectedHitDocuments(
+    comptime sources: ProjectedSources,
     alloc: Allocator,
     req: types.SearchRequest,
     executor: anytype,
     hits: []types.SearchHit,
 ) !ProjectedSourceLoadProfile {
     if (executor.load_projected_documents) |load_many| {
-        return loadMissingProjectedHitBatches(alloc, req, executor.ctx, load_many, hits);
+        return loadMissingProjectedHitBatches(sources, alloc, req, executor.ctx, load_many, hits);
     }
     const start_ns = platform_time.monotonicNs();
     var profile = ProjectedSourceLoadProfile{};
@@ -22094,8 +22111,8 @@ fn loadMissingProjectedHitDocuments(
 
     try checkSearchRequestDeadline(req);
     var missing_count: usize = 0;
-    for (hits) |hit| {
-        if (hit.stored_data == null) missing_count += 1;
+    for (hits) |*hit| {
+        if (sources.missing(hit)) missing_count += 1;
     }
     profile.requested_count = missing_count;
     if (missing_count == 0) {
@@ -22104,7 +22121,7 @@ fn loadMissingProjectedHitDocuments(
     }
 
     for (hits, 0..) |*hit, i| {
-        if (hit.stored_data != null) continue;
+        if (!sources.missing(hit)) continue;
         if (i % 1024 == 0) try checkSearchRequestDeadline(req);
         // Orphaned posting (issue #929): the index still points at this
         // key but its stored row is gone. Leave stored_data null and count
@@ -36641,18 +36658,18 @@ test "projected source batches clean up malformed missing and failed loads" {
         defer for (hits) |hit| if (hit.stored_data) |value| alloc.free(value);
         switch (mode.mode) {
             .short => {
-                try std.testing.expectError(error.InvalidSearchResult, loadMissingProjectedHitBatches(alloc, .{}, &harness, Harness.load, &hits));
+                try std.testing.expectError(error.InvalidSearchResult, loadMissingProjectedHitBatches(.all, alloc, .{}, &harness, Harness.load, &hits));
                 try std.testing.expect(hits[1].stored_data == null);
             },
             .failure => {
-                try std.testing.expectError(error.InjectedFailure, loadMissingProjectedHitBatches(alloc, .{}, &harness, Harness.load, &hits));
+                try std.testing.expectError(error.InjectedFailure, loadMissingProjectedHitBatches(.all, alloc, .{}, &harness, Harness.load, &hits));
                 try std.testing.expect(hits[1].stored_data == null);
             },
             .missing => {
                 // Issue #929: an orphaned posting (no backing stored row)
                 // leaves that hit's stored_data null instead of failing
                 // the whole batch.
-                const profile = try loadMissingProjectedHitBatches(alloc, .{}, &harness, Harness.load, &hits);
+                const profile = try loadMissingProjectedHitBatches(.all, alloc, .{}, &harness, Harness.load, &hits);
                 try std.testing.expectEqual(@as(usize, 1), profile.loaded_count);
                 try std.testing.expectEqual(@as(usize, 1), profile.missing_count);
                 try std.testing.expectEqualStrings("a", hits[0].stored_data.?);
@@ -36685,7 +36702,7 @@ test "projected source batches observe cancellation before publishing loaded val
     var harness = Harness{};
     var hits = [_]types.SearchHit{ .{ .id = @constCast("a") }, .{ .id = @constCast("b") } };
     defer for (hits) |hit| if (hit.stored_data) |value| alloc.free(value);
-    try std.testing.expectError(error.Cancelled, loadMissingProjectedHitBatches(alloc, .{
+    try std.testing.expectError(error.Cancelled, loadMissingProjectedHitBatches(.all, alloc, .{
         .cancellation = .{ .ptr = &harness, .is_cancelled_fn = Harness.isCancelled },
     }, &harness, Harness.load, &hits));
     try std.testing.expectEqual(@as(usize, 1), harness.calls);
@@ -40974,8 +40991,7 @@ test "highlight cloning cleans up every allocation failure and owns copied data"
 fn attachMemberArtifactRefs(alloc: Allocator, hits: []types.SearchHit) !void {
     for (hits) |*hit| {
         if (hit.artifact_ref != null) continue;
-        hit.artifact_ref = (try artifact_ids.decodeArtifactRefAlloc(alloc, hit.id)) orelse
-            try artifact_ids.decodeArtifactPublicIdAlloc(alloc, hit.id);
+        hit.artifact_ref = try artifact_ids.decodeArtifactRefAlloc(alloc, hit.id);
     }
 }
 
