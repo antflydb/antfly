@@ -23243,8 +23243,10 @@ pub const DB = struct {
             // The parser binds an inline asset to the same single named
             // source as a separately declared producer. Both require a
             // complete producer ledger before this replica can project.
-            if (graph.artifact_sources.len == 0 or
-                graph.ttl_duration_ns != 0 or graph.edge_type_configs.len == 0) return false;
+            // Extraction relations can supply their own edge types. With no
+            // declarations they use ordinary adjacency. A declared constraint
+            // or field still requires the topology or row projection path.
+            if (graph.artifact_sources.len == 0 or graph.ttl_duration_ns != 0) return false;
             for (graph.edge_type_configs) |edge| {
                 if (edge.topology != .graph or edge.field_name != null) return false;
             }
@@ -48883,7 +48885,7 @@ pub const DB = struct {
         return self.independentMaintenanceNowNs();
     }
 
-    fn advanceArtifactProducerBudgetedPage(ptr: *anyopaque) !bool {
+    fn advanceArtifactProducerBudgetedPage(ptr: *anyopaque, mode: @import("artifact_producer_scheduler.zig").Scheduler.Mode) !bool {
         const self: *DB = @ptrCast(@alignCast(ptr));
         var budget = if (self.core.index_manager.resource_manager) |manager|
             resource_manager_mod.BudgetedAllocator.init(manager, .relational_preparation_working_set, self.alloc, 1)
@@ -48891,7 +48893,7 @@ pub const DB = struct {
             null;
         defer if (budget) |*value| value.deinit();
         const scratch = if (budget) |*value| value.allocator() else self.alloc;
-        return self.advanceArtifactProducerWorkPageWithAllocator(scratch) catch |err| {
+        return self.advanceArtifactProducerWorkPageWithAllocator(scratch, mode) catch |err| {
             if (err == error.OutOfMemory) if (budget) |*value| if (value.denied()) return error.ResourceBudgetExceeded;
             return err;
         };
@@ -49105,8 +49107,9 @@ pub const DB = struct {
         return try @import("artifact_publication.zig").authority(&read) != null;
     }
 
-    fn advanceArtifactProducerWorkPageWithAllocator(self: *DB, scratch: Allocator) !bool {
+    fn advanceArtifactProducerWorkPageWithAllocator(self: *DB, scratch: Allocator, mode: @import("artifact_producer_scheduler.zig").Scheduler.Mode) !bool {
         if (!try self.hasOrderedArtifactAuthority()) {
+            if (mode == .readiness) return false;
             // A consumer admitted after its producer published needs the same
             // bounded receipt recovery as startup. Wait for active replay;
             // audit each catalog generation only after its producer is idle.
@@ -49123,7 +49126,14 @@ pub const DB = struct {
         }
         var plan = try self.core.index_manager.acquireWritePlanSnapshot();
         defer plan.release();
-        const readiness_progress = try self.advanceArtifactProducerReadiness(scratch, plan.plan());
+        const readiness_progress = self.advanceArtifactProducerReadiness(scratch, plan.plan()) catch |err| {
+            if (err == error.WriterLocked) self.artifact_producer_scheduler.interruptedReadiness(mode);
+            return err;
+        };
+        if (mode == .readiness) return readiness_progress;
+        // Publishing the next completion can fail on a follower. That must
+        // back off only the producer, not a productive local witness scan.
+        errdefer if (readiness_progress) self.artifact_producer_scheduler.resumeReadiness();
         var durable_round: ?u64 = null;
         const obligations = @import("artifact_producer_obligations.zig");
         var page = blk: {
@@ -106206,11 +106216,13 @@ test "ordered artifact inventory replica cannot substitute local vector counters
 }
 
 test "db query repair gate projects inline graph sources only after ordered activation and enrollment" {
-    try expectReplicaGraphSources(.catalog_admission);
-    try expectReplicaGraphSources(.replay_artifact_unavailable);
+    inline for (.{ true, false }) |declared_types| {
+        try expectReplicaGraphSources(.catalog_admission, declared_types);
+        try expectReplicaGraphSources(.replay_artifact_unavailable, declared_types);
+    }
 }
 
-fn expectReplicaGraphSources(trigger: index_repair_state.Trigger) !void {
+fn expectReplicaGraphSources(trigger: index_repair_state.Trigger, comptime declared_types: bool) !void {
     const alloc = std.testing.allocator;
     var directory = try TestDirectory.init("graph-follower");
     defer directory.cleanup();
@@ -106222,17 +106234,19 @@ fn expectReplicaGraphSources(trigger: index_repair_state.Trigger) !void {
         .start_optional_runtimes = false,
     });
     defer db.close();
+    // Source knowledge recipes take the edge type from each relation and
+    // omit edge_types. Both forms require the same activation evidence.
+    const edges = if (declared_types) "\"edge_types\":[{\"name\":\"uses\"}]," else "";
+    const config = "{" ++ edges ++
+        \\  "source":{"artifact":"relations","path":"$.relations[*]","format":"extraction_relation"},
+        \\  "artifact":{"name":"relations","kind":"asset","source":{"type":"field","value":"relations"},"content_type":"application/json"}
+        \\}
+    ;
     try db.addIndex(.{
         .name = "knowledge",
         .kind = .graph,
         .coverage_generation = 13,
-        .config_json =
-        \\{
-        \\  "edge_types":[{"name":"uses"}],
-        \\  "source":{"artifact":"relations","path":"$.relations[*]","format":"extraction_relation"},
-        \\  "artifact":{"name":"relations","kind":"asset","source":{"type":"field","value":"relations"},"content_type":"application/json"}
-        \\}
-        ,
+        .config_json = config,
     });
     const cfg = db.core.index_manager.get("knowledge") orelse return error.TestUnexpectedResult;
     const id = try db.createGenerationRepairIntentAtTarget(alloc, cfg.*, trigger, 0, 0, null, null, .pending, .initial_build);

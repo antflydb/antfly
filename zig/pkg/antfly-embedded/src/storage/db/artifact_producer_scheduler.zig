@@ -24,6 +24,9 @@ pub const Scheduler = struct {
     pub const quantum_ns = 2 * std.time.ns_per_ms;
     running: std.atomic.Value(bool) = .init(false),
     wake_requested: std.atomic.Value(bool) = .init(false),
+    // A receiver may have several pages of local witnesses to verify even
+    // when the same sweep was refused permission to publish to the group.
+    readiness_requested: std.atomic.Value(bool) = .init(false),
     pending: std.atomic.Value(bool) = .init(false),
     retry_after_ns: std.atomic.Value(u64) = .init(0),
     cursor: ?obligations.WorkCursor = null,
@@ -31,13 +34,15 @@ pub const Scheduler = struct {
     producer_retry_after_ns: ?u64 = null,
     retry_round: ?struct { number: u64, more: bool = false } = null,
 
+    pub const Mode = enum { full, readiness };
     pub const Port = struct {
         ptr: *anyopaque,
         now: *const fn (*anyopaque) u64,
-        page: *const fn (*anyopaque) anyerror!bool,
+        page: *const fn (*anyopaque, Mode) anyerror!bool,
     };
     pub fn advance(self: *Scheduler, port: Port) !bool {
-        if (!self.wake_requested.load(.acquire) and port.now(port.ptr) < self.retry_after_ns.load(.acquire)) return false;
+        if (!self.wake_requested.load(.acquire) and !self.readiness_requested.load(.acquire) and
+            port.now(port.ptr) < self.retry_after_ns.load(.acquire)) return false;
         return self.advanceAfterCadenceCheck(port);
     }
     fn advanceAfterCadenceCheck(self: *Scheduler, port: Port) !bool {
@@ -45,14 +50,34 @@ pub const Scheduler = struct {
         defer self.running.store(false, .release);
         // A prior flight may have installed backoff after the optimistic check
         // but before this caller acquired admission.
-        if (!self.wake_requested.swap(false, .acq_rel) and port.now(port.ptr) < self.retry_after_ns.load(.acquire)) return false;
+        const readiness = self.readiness_requested.swap(false, .acq_rel);
+        if (!self.wake_requested.swap(false, .acq_rel) and port.now(port.ptr) < self.retry_after_ns.load(.acquire)) {
+            if (!readiness) return false;
+            // Local verification shares the flight guard and scratch budget,
+            // but must not reset the producer cursor, retry round or deadline.
+            const progressed = try port.page(port.ptr, .readiness);
+            self.readiness_requested.store(progressed, .release);
+            return progressed;
+        }
         errdefer {
             self.pending.store(false, .release);
             self.retry_after_ns.store(port.now(port.ptr) +| poll_interval_ns, .release);
         }
         self.pending.store(false, .release);
         self.retry_after_ns.store(port.now(port.ptr) +| poll_interval_ns, .release);
-        return port.page(port.ptr);
+        return port.page(port.ptr, .full);
+    }
+    pub fn resumeReadiness(self: *Scheduler) void {
+        self.readiness_requested.store(true, .release);
+    }
+    /// Fighting a concurrent apply for the local writer is not an exhausted
+    /// sweep. Try the same work on the next active maintenance tick. A local
+    /// page running during publication backoff cannot wake the publisher.
+    pub fn interruptedReadiness(self: *Scheduler, mode: Mode) void {
+        switch (mode) {
+            .full => self.wake(),
+            .readiness => self.resumeReadiness(),
+        }
     }
     /// An accepted completion prefix makes the next one discoverable now.
     /// Readiness backoff exists for sweeps that cannot progress; it must not
@@ -61,7 +86,8 @@ pub const Scheduler = struct {
         self.wake_requested.store(true, .release);
     }
     pub fn active(self: *const Scheduler, now_ns: u64) bool {
-        return self.wake_requested.load(.acquire) or (self.pending.load(.acquire) and now_ns >= self.retry_after_ns.load(.acquire));
+        return self.wake_requested.load(.acquire) or self.readiness_requested.load(.acquire) or
+            (self.pending.load(.acquire) and now_ns >= self.retry_after_ns.load(.acquire));
     }
     pub fn deinit(self: *Scheduler, alloc: std.mem.Allocator) void {
         std.debug.assert(!self.running.load(.acquire));
@@ -156,7 +182,7 @@ test "producer scheduler backs off failures and empty sweeps and prevents reentr
         fn now(ptr: *anyopaque) u64 {
             return (@as(*@This(), @ptrCast(@alignCast(ptr)))).now_ns;
         }
-        fn page(ptr: *anyopaque) !bool {
+        fn page(ptr: *anyopaque, _: Scheduler.Mode) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expect(!self.in_page);
             self.in_page = true;
@@ -258,7 +284,7 @@ test "producer scheduler rechecks backoff after admission handoff" {
         fn now(ptr: *anyopaque) u64 {
             return (@as(*@This(), @ptrCast(@alignCast(ptr)))).now_ns;
         }
-        fn page(ptr: *anyopaque) !bool {
+        fn page(ptr: *anyopaque, _: Scheduler.Mode) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
             return error.Refused;
@@ -284,6 +310,58 @@ test "producer scheduler rechecks backoff after admission handoff" {
     fixture.now_ns = deadline;
     try std.testing.expectError(error.Refused, scheduler.advance(fixture.port()));
     try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+}
+
+test "producer scheduler coverage keeps local verification running when publication loses ownership" {
+    const Fixture = struct {
+        scheduler: Scheduler = .{},
+        publications: usize = 0,
+        local_pages: usize = 0,
+        locked: bool = true,
+        fn now(_: *anyopaque) u64 {
+            return 100;
+        }
+        fn page(ptr: *anyopaque, mode: Scheduler.Mode) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.locked) {
+                self.scheduler.interruptedReadiness(mode);
+                return error.WriterLocked;
+            }
+            if (mode == .full) {
+                self.publications += 1;
+                self.scheduler.resumeReadiness();
+                return error.NotLeader;
+            }
+            self.local_pages += 1;
+            return self.local_pages < 3;
+        }
+    };
+    var f: Fixture = .{};
+    const port: Scheduler.Port = .{ .ptr = &f, .now = Fixture.now, .page = Fixture.page };
+    try std.testing.expectError(error.WriterLocked, f.scheduler.advance(port));
+    try std.testing.expect(f.scheduler.active(100));
+    f.locked = false;
+    try std.testing.expectError(error.NotLeader, f.scheduler.advance(port));
+    const retry_at = f.scheduler.retry_after_ns.load(.acquire);
+    f.locked = true;
+    for (0..2) |_| {
+        try std.testing.expectError(error.WriterLocked, f.scheduler.advance(port));
+        try std.testing.expect(f.scheduler.active(100));
+        try std.testing.expectEqual(retry_at, f.scheduler.retry_after_ns.load(.acquire));
+    }
+    f.locked = false;
+    for (0..3) |i| {
+        try std.testing.expect(f.scheduler.active(100));
+        try std.testing.expectEqual(i < 2, try f.scheduler.advance(port));
+        try std.testing.expectEqual(retry_at, f.scheduler.retry_after_ns.load(.acquire));
+    }
+    try std.testing.expect(!f.scheduler.active(100));
+    try std.testing.expect(!try f.scheduler.advance(port));
+    try std.testing.expectEqual(1, f.publications);
+    try std.testing.expectEqual(3, f.local_pages);
+    f.scheduler.wake();
+    try std.testing.expectError(error.NotLeader, f.scheduler.advance(port));
+    try std.testing.expectEqual(2, f.publications);
 }
 
 test "producer scheduler coverage makes progress without spinning on unresolved witnesses" {
