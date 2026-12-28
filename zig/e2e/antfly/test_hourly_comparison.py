@@ -1490,6 +1490,9 @@ def metadata_read_sample(server):
                 "antfly_metadata_read_joins_total",
                 "antfly_metadata_read_submissions_total",
                 "antfly_metadata_read_retries_total",
+                "antfly_metadata_read_runtime_waits_total",
+                "antfly_metadata_read_runtime_wait_ns_total",
+                "antfly_metadata_read_coalesced_waits_total",
                 "antfly_service_read_index_requests_total",
             )
             and value.isdecimal()

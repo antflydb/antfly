@@ -6290,6 +6290,32 @@ const LinearizableMetadataReadTracker = struct {
         return self.barriers.pending(token, self.nowNs());
     }
 
+    // A read has a local deadline even if its caller supplied none. Do not
+    // queue uncancelably behind an apply or compete for runtime ownership
+    // once another member has submitted our shared barrier. Only submission
+    // can be coalesced. Standalone owners must still drive Raft progress.
+    fn lockReadTurn(self: *@This(), mutex: *std.Io.Mutex, request: api_operation.RequestContext, deadline_ns: u64, submission: ?AppliedReadTracker.Token) !bool {
+        try request.ensureActive();
+        const start = self.nowNs();
+        if (start >= deadline_ns) return false;
+        if (mutex.tryLock()) return true;
+        var coalesced = false;
+        defer self.barriers.noteReadWait(self.nowNs() -| start, coalesced);
+        while (true) {
+            try request.ensureActive();
+            const now = self.nowNs();
+            if (now >= deadline_ns) return false;
+            if (submission) |token| {
+                if (!(try self.barriers.pending(token, now)).due) {
+                    coalesced = true;
+                    return false;
+                }
+            }
+            if (mutex.tryLock()) return true;
+            try self.io.sleep(.fromNanoseconds(@intCast(@min(deadline_ns - now, 100 * std.time.ns_per_us))), .awake);
+        }
+    }
+
     fn claimLocked(self: *@This(), token: AppliedReadTracker.Token, deadline_ns: u64, request: api_operation.RequestContext) !bool {
         try request.ensureDeadlineActive();
         const now = self.nowNs();
@@ -8120,7 +8146,7 @@ pub const MetadataService = struct {
         while (tracker.nowNs() < deadline_ns) {
             const progress = try tracker.poll(registration.token, request);
             if (progress.index != null) return requireCatalogReadAssignment(self, request);
-            try lockProposalRuntime(self, request);
+            if (!try tracker.lockReadTurn(&self.runtime_mutex, request, deadline_ns, null)) break;
             {
                 defer self.unlockRuntime();
                 if (progress.due and try tracker.claimLocked(registration.token, deadline_ns, request)) {
@@ -15713,9 +15739,9 @@ pub const MetadataHttpService = struct {
     /// Waiting for ReadIndex must not contend with the owner servicing it.
     /// Only standalone hosts drive the runtime on the request thread. Recheck
     /// after admission in case a managed owner registered while we waited.
-    fn progressReadBarrier(self: *MetadataHttpService, request: api_operation.RequestContext, passive: bool) !?MetadataRaftDiagnosticsSnapshot {
+    fn progressReadBarrier(self: *MetadataHttpService, request: api_operation.RequestContext, passive: bool, deadline_ns: u64) !?MetadataRaftDiagnosticsSnapshot {
         if (self.proposal_progress_driver.notifyManagedOwner() or passive) return null;
-        try self.lockRuntimeForRequest(request);
+        if (!try self.linearizable_read_tracker.lockReadTurn(&self.runtime_mutex, request, deadline_ns, null)) return null;
         defer self.unlockRuntime();
         if (!try self.runRequestRaftProgressLocked()) return null;
         return self.raftDiagnosticsSnapshotLocked();
@@ -15743,8 +15769,7 @@ pub const MetadataHttpService = struct {
                 try requireCatalogReadAssignment(self, request);
                 return index;
             }
-            if (progress.due) {
-                try self.lockRuntimeForRequest(request);
+            if (progress.due and try tracker.lockReadTurn(&self.runtime_mutex, request, deadline_ns, registration.token)) {
                 defer self.unlockRuntime();
                 if (try tracker.claimLocked(registration.token, deadline_ns, request)) {
                     request_attempts += 1;
@@ -15757,7 +15782,7 @@ pub const MetadataHttpService = struct {
                     latest_raft_diagnostics_snapshot = self.raftDiagnosticsSnapshotLocked();
                 }
             }
-            if (try self.progressReadBarrier(request, passive)) |raft_diagnostics_snapshot| {
+            if (try self.progressReadBarrier(request, passive, deadline_ns)) |raft_diagnostics_snapshot| {
                 latest_raft_diagnostics_snapshot = raft_diagnostics_snapshot;
                 raft_rounds += 1;
                 if (raft_diagnostics_snapshot.last_runtime_round) |round| {
@@ -27864,6 +27889,30 @@ test "metadata http service linearizable reads leave elections to the cadence dr
     for (0..20) |_| try svc.runRaftRoundOnly();
     try std.testing.expect(svc.raft.host.http_host.host.isLocalLeader(2910));
     const before_read = svc.raft.host.http_host.host.runtime_host.virtualTimeMs();
+    {
+        // Keep the driver busy beyond a short local budget. The caller has
+        // no deadline of its own. A joined waiter should also leave without
+        // acquiring the driver once its peer has submitted the read.
+        const tracker = svc.linearizable_read_tracker;
+        const before_wait = svc.readAdmissionCounts();
+        svc.lockRuntime();
+        defer svc.unlockRuntime();
+        try std.testing.expect(!try tracker.lockReadTurn(&svc.runtime_mutex, .{}, tracker.nowNs() + std.time.ns_per_ms, null));
+        var buffer: [96]u8 = undefined;
+        const registration = try tracker.barriers.registerPending(svc.metadata_group_id, &buffer);
+        defer tracker.barriers.cancel(registration.token);
+        try std.testing.expect(try tracker.barriers.claimPending(registration.token, tracker.nowNs(), std.time.ns_per_s, std.time.ns_per_s));
+        try std.testing.expect(!try tracker.lockReadTurn(&svc.runtime_mutex, .{}, tracker.nowNs() + std.time.ns_per_s, registration.token));
+        const after_wait = svc.readAdmissionCounts();
+        // A descheduled client may observe the first deadline before it
+        // ever attempts to lock. The shared wait must still be accounted.
+        try std.testing.expect(after_wait.runtime_waits > before_wait.runtime_waits);
+        try std.testing.expectEqual(before_wait.coalesced_waits + 1, after_wait.coalesced_waits);
+        if (after_wait.runtime_waits == before_wait.runtime_waits + 2) {
+            try std.testing.expect(after_wait.runtime_wait_ns > before_wait.runtime_wait_ns);
+        }
+        try std.testing.expectError(error.DeadlineExceeded, tracker.lockReadTurn(&svc.runtime_mutex, .{ .deadline_ns = 0 }, std.math.maxInt(u64), null));
+    }
     try svc.ensureLinearizableRead();
     var executor = try @import("vopr").vopr_io.VoprIo.init(.{});
     defer executor.deinit();
@@ -27958,8 +28007,8 @@ test "metadata http service linearizable reads leave elections to the cadence dr
 
     // The standalone fallback still services ReadIndex without advancing
     // election time. A passive request never inherits this responsibility.
-    try std.testing.expect(try svc.progressReadBarrier(.{}, true) == null);
-    try std.testing.expect(try svc.progressReadBarrier(.{}, false) != null);
+    try std.testing.expect(try svc.progressReadBarrier(.{}, true, std.math.maxInt(u64)) == null);
+    try std.testing.expect(try svc.progressReadBarrier(.{}, false, std.math.maxInt(u64)) != null);
     try std.testing.expectEqual(before_read, svc.raft.host.http_host.host.runtime_host.virtualTimeMs());
 
     const WakeProbe = struct {
@@ -27982,7 +28031,7 @@ test "metadata http service linearizable reads leave elections to the cadence dr
         svc.lockRuntime();
         defer svc.unlockRuntime();
         const request = api_operation.RequestContext{ .deadline_ns = platform_time.monotonicNs() + 20 * std.time.ns_per_ms };
-        try std.testing.expect(try svc.progressReadBarrier(request, false) == null);
+        try std.testing.expect(try svc.progressReadBarrier(request, false, std.math.maxInt(u64)) == null);
         try std.testing.expectEqual(before + 1, wake_probe.calls);
     }
     const applied_before = svc.raft.host.http_host.host.raftStatus(2910).?.applied_index;

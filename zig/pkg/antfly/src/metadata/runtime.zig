@@ -425,6 +425,9 @@ pub const HealthSource = struct {
         try append(writer, "antfly_metadata_read_joins_total", "counter", "Reads joined before quorum submission", reads.joins);
         try append(writer, "antfly_metadata_read_submissions_total", "counter", "Metadata quorum submission attempts including retries", reads.submissions);
         try append(writer, "antfly_metadata_read_retries_total", "counter", "Retransmissions of closed metadata read batches", reads.retries);
+        try append(writer, "antfly_metadata_read_runtime_waits_total", "counter", "Contended metadata read runtime turns", reads.runtime_waits);
+        try append(writer, "antfly_metadata_read_runtime_wait_ns_total", "counter", "Time waiting for metadata read runtime turns in nanoseconds", reads.runtime_wait_ns);
+        try append(writer, "antfly_metadata_read_coalesced_waits_total", "counter", "Waiters that observed another member submit before acquiring the runtime", reads.coalesced_waits);
         try append(writer, "antfly_service_split_transitions_queued", "gauge", "Queued split transitions", @intCast(svc_metrics.queued_split_transitions));
         try append(writer, "antfly_service_split_transitions_completed_total", "counter", "Completed split transitions", @intCast(svc_metrics.completed_split_transitions));
         try append(writer, "antfly_service_merge_transitions_queued", "gauge", "Queued merge transitions", @intCast(svc_metrics.queued_merge_transitions));

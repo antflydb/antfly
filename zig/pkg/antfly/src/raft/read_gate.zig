@@ -65,6 +65,9 @@ pub const AppliedReadTracker = struct {
         joins: u64 = 0,
         submissions: u64 = 0,
         retries: u64 = 0,
+        runtime_waits: u64 = 0,
+        runtime_wait_ns: u64 = 0,
+        coalesced_waits: u64 = 0,
     };
 
     counts: ReadCounts = .{},
@@ -144,6 +147,14 @@ pub const AppliedReadTracker = struct {
             return;
         }
         _ = self.waiters.remove(token);
+    }
+
+    pub fn noteReadWait(self: *AppliedReadTracker, ns: u64, coalesced: bool) void {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        self.counts.runtime_waits +|= 1;
+        self.counts.runtime_wait_ns +|= ns;
+        if (coalesced) self.counts.coalesced_waits +|= 1;
     }
 
     pub fn readCounts(self: *AppliedReadTracker) ReadCounts {
