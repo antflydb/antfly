@@ -1295,19 +1295,33 @@ pub fn Group(comptime Peer: type) type {
             _ = try self.enrollDecoderCapabilityAt(try self.readCut(), unpublished_fk_cancel_decoder_key, version);
         }
 
+        /// Only decoder observations precede this error. The user's command
+        /// hasn't been submitted and a missing reply is not a version mismatch.
+        fn requireProofDecoders(self: *Self, version: u16, comptime threshold: enum { every, quorum }) !void {
+            const result = switch (threshold) {
+                .every => self.peer.requireProofDecoderVersion(version),
+                .quorum => self.peer.requireProofDecoderQuorum(version),
+            };
+            result catch |err| switch (err) {
+                error.DecoderProbeUnavailable => return error.MetadataMutationNotApplied,
+                else => return err,
+            };
+        }
+
         fn enrollDecoderCapabilityAt(self: *Self, cut: ReadCut, key: []const u8, version: u16) !bool {
             const cfg = self.peer.log.config;
             const a = self.peer.alloc;
             const expected = self.decoderCapability(version);
             const previous = try self.store.getJobState(a, cfg.group, key);
             defer if (previous) |bytes| a.free(bytes);
+            const statement = std.mem.eql(u8, key, statement_decoder_key);
             if (previous) |bytes| {
                 if (std.mem.eql(u8, bytes, &expected)) {
-                    try self.peer.requireDecoderQuorum(version);
+                    if (statement) try self.requireProofDecoders(version, .quorum) else try self.peer.requireDecoderQuorum(version);
                     return false;
                 }
             }
-            try self.peer.requireDecoderVersion(version);
+            if (statement) try self.requireProofDecoders(version, .every) else try self.peer.requireDecoderVersion(version);
             const previous_digest = if (previous) |bytes| jobs.digest(bytes) else undefined;
             const index = try self.commitObservedAfter(cut, .{ .compare_and_set_job_state = .{
                 .key = key,
@@ -1339,7 +1353,7 @@ pub fn Group(comptime Peer: type) type {
             if (needs_timeline) {
                 const version = topology_protocol.quepaxa_statement_activation_version;
                 if (prefix == null or !try self.decoderCapabilityReady(statement_decoder_key, version)) return error.ApplicationDecoderUnavailable;
-                try self.peer.requireDecoderQuorum(version);
+                try self.requireProofDecoders(version, .quorum);
             }
             switch (command) {
                 .advance_statement_split => |step| {
@@ -1390,10 +1404,7 @@ pub fn Group(comptime Peer: type) type {
                     if (std.mem.indexOfScalar(u16, &ProofPolicy.enrollment_versions, activation.version) != null) {
                         // No proposal has been encoded or dispatched. A failed
                         // probe must reacquire a cut, never lower the proof floor.
-                        self.peer.requireProofDecoderVersion(decoder) catch |err| switch (err) {
-                            error.DecoderProbeUnavailable => return error.MetadataMutationNotApplied,
-                            else => return err,
-                        };
+                        try self.requireProofDecoders(decoder, .every);
                     } else try self.peer.requireDecoderVersion(decoder);
                 }
             }

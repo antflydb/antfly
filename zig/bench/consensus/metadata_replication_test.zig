@@ -1515,6 +1515,92 @@ fn waitForReaders(io: std.Io, registered: *const std.atomic.Value(u64), target: 
     }
 }
 
+const CatalogProbe = struct {
+    const fixture = @import("http_cluster.zig");
+    const Http = antfly.raft.transport.http_common;
+
+    inner: Http.RequestExecutor,
+    key: [32]u8,
+    refuse: bool = false,
+    only: ?u64 = null,
+
+    fn exchange(ptr: *anyopaque, alloc: std.mem.Allocator, req: Http.HttpRequest) !Http.HttpResponse {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        const frame = try fixture.Log.PeerProtocol.decode(&self.key, 1 << 20, req.body);
+        if (frame.message == .decoder_probe and (self.only == null or self.only.? == frame.to)) {
+            if (self.refuse) return error.ConnectionRefused;
+            return .{ .status = 503 };
+        }
+        return self.inner.execute(alloc, req);
+    }
+
+    fn decoder(voter: *fixture.Group, value: u16) void {
+        voter.mutex.lockUncancelable(voter.io);
+        defer voter.mutex.unlock(voter.io);
+        voter.config.decoder_version = value;
+    }
+};
+
+test "QuePaxa HTTP timeline enrollment needs every voter and a retry needs a live decoder quorum" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const version = antfly.metadata.topology_protocol.quepaxa_statement_activation_version;
+    const group = 41;
+    const incarnation: antfly.metadata.MetadataClusterIncarnation = @splat('v');
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, incarnation);
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    const peer = &cluster.peers[0];
+    var mounted = try catalog.Group(fixture.Group).open(peer, &store, .enroll);
+    try mounted.activate();
+    for (&cluster.peers) |*voter| CatalogProbe.decoder(voter, version);
+    const create: antfly.metadata.TransitionCommand = .{ .apply_table_topology = .{ .create = .{
+        .expected_transition_generation = 0,
+        .table = .{ .table_id = 7, .name = "events", .min_ranges = 1, .requires_statement_timeline = true },
+        .ranges = &.{.{ .table_id = 7, .range_id = 301, .group_id = 301, .start_key = "" }},
+    } } };
+    const before = try mounted.readCut();
+    var submitted = false;
+    CatalogProbe.decoder(&cluster.peers[2], version - 1);
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.proposeJournaledAfterObserved(before, create, &submitted));
+    CatalogProbe.decoder(&cluster.peers[2], version);
+    var fault: CatalogProbe = .{ .inner = peer.transport, .key = peer.log.config.peerKey(peer.config.key), .only = fixture.members[2] };
+    const broken: @TypeOf(peer.transport) = .{ .ptr = &fault, .vtable = &.{ .execute = CatalogProbe.exchange } };
+    defer peer.transport = fault.inner;
+    peer.transport = broken;
+    for ([_]bool{ false, true }) |refuse| {
+        fault.refuse = refuse;
+        try std.testing.expectError(error.MetadataMutationNotApplied, mounted.proposeJournaledAfterObserved(before, create, &submitted));
+        try std.testing.expect(!submitted);
+    }
+    peer.transport = fault.inner;
+    try std.testing.expectEqualDeep(before, try mounted.readCut());
+    try std.testing.expectError(error.PrefixChanged, mounted.proposeJournaledAfterObserved(before, create, &submitted));
+    try std.testing.expect(!submitted);
+    const enrolled = try mounted.readCut();
+    try std.testing.expectEqual(before.index + 1, enrolled.index);
+
+    // Missing replies cannot count toward a quorum. A confirmed majority
+    // can proceed after enrollment even with the third voter unreachable.
+    fault.only = null;
+    peer.transport = broken;
+    try std.testing.expectError(error.MetadataMutationNotApplied, mounted.proposeJournaledAfterObserved(enrolled, create, &submitted));
+    try std.testing.expect(!submitted);
+    try std.testing.expectEqualDeep(enrolled, try mounted.readCut());
+    fault.only = fixture.members[2];
+    const receipt = try mounted.proposeJournaledAfterObserved(enrolled, create, &submitted);
+    try std.testing.expect(submitted);
+    _ = try mounted.waitForApplied(receipt);
+    try std.testing.expectEqual(enrolled.index + 1, receipt.index);
+    var after: u64 = 0;
+    try std.testing.expectEqual(@as(?u64, 7), try store.nextFreshStatement(group, &after, .{}));
+    try std.testing.expect(try store.nextFreshStatement(group, &after, .{}) == null);
+}
+
 test "QuePaxa HTTP root enrollment distinguishes missing probes from an older voter before submission" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;
@@ -1536,28 +1622,7 @@ test "QuePaxa HTTP root enrollment distinguishes missing probes from an older vo
     var mounted = try catalog.Group(fixture.Group).open(peer, &store, .enroll);
     try mounted.activate();
 
-    const Http = antfly.raft.transport.http_common;
-    const Probe = struct {
-        inner: Http.RequestExecutor,
-        key: [32]u8,
-        refuse: bool = false,
-
-        fn exchange(ptr: *anyopaque, alloc: std.mem.Allocator, req: Http.HttpRequest) !Http.HttpResponse {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            const frame = try fixture.Log.PeerProtocol.decode(&self.key, 1 << 20, req.body);
-            if (frame.message == .decoder_probe) {
-                if (self.refuse) return error.ConnectionRefused;
-                return .{ .status = 503 };
-            }
-            return self.inner.execute(alloc, req);
-        }
-
-        fn decoder(voter: *fixture.Group, value: u16) void {
-            voter.mutex.lockUncancelable(voter.io);
-            defer voter.mutex.unlock(voter.io);
-            voter.config.decoder_version = value;
-        }
-    };
+    const Probe = CatalogProbe;
     for (&cluster.peers) |*voter| Probe.decoder(voter, version);
     Probe.decoder(&cluster.peers[2], version - 1);
     const seed: [32]u8 = @splat(42);

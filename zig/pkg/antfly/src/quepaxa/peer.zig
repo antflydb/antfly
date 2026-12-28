@@ -1791,6 +1791,12 @@ pub fn Peer(comptime Log: type) type {
 
         /// Confirm a majority of the current configuration using only the
         /// supplied voters. Reconfiguration can exclude retiring voters.
+        /// Preserve the distinction between a decoder mismatch and a voter
+        /// which could not be observed. A missing probe is never a yes vote.
+        pub fn requireProofDecoderQuorum(self: *Self, required: u16) !void {
+            return self.requireProbeQuorum(required, &self.log.config.members, .proof_activation);
+        }
+
         pub fn requireDecoderQuorumAmong(self: *Self, required: u16, eligible: []const u64) !void {
             return self.requireProbeQuorum(required, eligible, .capability);
         }
@@ -1807,13 +1813,24 @@ pub fn Peer(comptime Log: type) type {
                 calls.start(.{ self, voter, required, purpose });
                 probes += 1;
             }
-            if (!try self.decoderReady(self.log.local, required, .capability)) return error.ApplicationDecoderUnavailable;
+            const local_purpose: ProbePurpose = if (purpose == .proof_activation) .proof_activation else .capability;
+            if (!try self.decoderReady(self.log.local, required, local_purpose)) return error.ApplicationDecoderUnavailable;
             var ready: usize = @intFromBool(std.mem.indexOfScalar(u64, eligible, self.log.config.node) != null);
+            var missing: usize = 0;
             for (0..probes) |_| {
                 if (ready > n / 2) return;
-                if (try (try calls.next()).reply) ready += 1;
+                const decoded = (try calls.next()).reply catch |err| switch (err) {
+                    error.DecoderProbeUnavailable => {
+                        missing += 1;
+                        continue;
+                    },
+                    else => return err,
+                };
+                if (decoded) ready += 1;
             }
-            if (ready <= n / 2) return error.ApplicationDecoderUnavailable;
+            if (ready > n / 2) return;
+            if (ready + missing > n / 2) return error.DecoderProbeUnavailable;
+            return error.ApplicationDecoderUnavailable;
         }
 
         /// A draining voter keeps serving but stops counting toward other

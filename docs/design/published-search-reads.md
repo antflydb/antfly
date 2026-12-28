@@ -163,12 +163,13 @@ appear to meet the materialized target with a single fast reply.
 Each balanced run is a control and cannot qualify the original
 skewed workload. The 5 ms maintenance tick is the comparison reference.
 The 100 ms serving default has its own control label. Other cadences
-are diagnostic. During the concurrent release run require both normal
-and forced replies delivered strictly between the first and last
-confirmed replacements. For the native arm, both a materialized reply
-and a forced scan must show a higher seeded row revision during that
-interval. A later quiet read cannot substitute for this evidence.
-The paced reader drops overdue slots. Report scheduled, issued, drained
+are diagnostic. For every concurrent release run, require both a
+materialized reply and a forced scan strictly between the first and last
+confirmed replacements. On the native arm each of those responses must
+advance every populated shard past its seed revision. Both batch sizes
+touch every populated shard. An idle shard closing its frontier or a
+later quiet read cannot substitute for this evidence.
+The paced reader drops overdue slots and rejects duplicate dispatches. Report scheduled, issued, drained
 and missed slots per stream alongside latency for completed requests.
 Require each stream to issue at least the nearest rank of the offered
 p99. For 100 slots that is 99 requests. A reader issuing only four of

@@ -1196,6 +1196,12 @@ configuration before either an ordinary or a journaled proposal.
 Enrollment itself advances the prefix. No user request was submitted,
 so admission must start from a new cut. A restart can reuse the
 enrollment only for the same configuration and a capable quorum.
+Probe every voter for the initial marker. After enrollment, check a live
+quorum once when encoding the reservation. A timeout or a voter in
+recovery contributes no vote. If the missing responses could change the
+result, retry admission without reporting an upgrade requirement. An
+observed version mismatch that rules out the required votes still blocks
+the operation. A lost reply after dispatch still has an unknown outcome.
 
 Before PREPARE the metadata leader rechecks identity, eligibility, locks
 and ownership. The queue cannot activate another incarnation, an incomplete

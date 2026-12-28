@@ -45,6 +45,7 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
+        "QuePaxa HTTP timeline enrollment needs every voter and a retry needs a live decoder quorum"
         "time series pinned replay preserves contributions and progress on unreadable prior facts"
         "algebraic index rebuilds materialized expression cache from aggregate materialization"
         "algebraic index executes proven docfact bucket fold tensor program"
