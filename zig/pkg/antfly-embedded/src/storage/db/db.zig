@@ -25076,7 +25076,7 @@ pub const DB = struct {
             return result;
         }
         if (result.repaired != 0) {
-            self.runDerivedUntil(self.core.nextDerivedSequence()) catch |err| switch (err) {
+            self.runDerivedUntilWithOptions(self.core.nextDerivedSequence(), .{}) catch |err| switch (err) {
                 error.ArtifactRepairRequired => {},
                 else => return err,
             };
@@ -48295,6 +48295,9 @@ pub const DB = struct {
 
     pub fn runDerivedUntil(self: *DB, sequence: u64) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("runDerivedUntil", .{ self, sequence });
+        // A public barrier must account for every relevant record through
+        // its requested cut. Recovery and maintenance use explicit options.
+        if (!self.executor.hasWorkers()) return self.runDerivedUntilWithVisibilityWait(sequence, .{});
         try self.runDerivedUntilWithOptions(sequence, .{});
     }
 
@@ -89485,7 +89488,7 @@ fn maintenanceDriverPendingWorkStats(ptr: *anyopaque) db_core.PendingWorkStats {
 
 fn maintenanceDriverRunDerivedUntil(ptr: *anyopaque, sequence: u64) !void {
     const self: *DB = @ptrCast(@alignCast(ptr));
-    return try self.runDerivedUntil(sequence);
+    return try self.runDerivedUntilWithOptions(sequence, .{});
 }
 
 fn maintenanceDriverRunEnrichmentUntil(ptr: *anyopaque, sequence: u64) !void {
@@ -174867,6 +174870,7 @@ test "statement repair no worker graph suffix cannot certify an untrusted checkp
         // Neither a context drain, a selected barrier nor its numeric
         // already-at-target fast path can legitimize an unrelated cursor.
         try std.testing.expectError(error.ArtifactRepairRequired, runDerivedUntilContext(&ctx, target));
+        try std.testing.expectError(error.ArtifactRepairRequired, db.runDerivedUntil(target));
         try std.testing.expectError(error.ArtifactRepairRequired, db.runDerivedUntilTargets(target, &.{"g"}));
         try std.testing.expectEqualDeep(damaged, try apply_state.loadProjectionCheckpoint(a, db.core.store, "g"));
 
