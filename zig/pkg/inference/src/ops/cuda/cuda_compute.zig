@@ -17590,6 +17590,29 @@ test "CUDA idle temporaries retire oldest first without waiting for the device" 
     try std.testing.expectEqual(@as(usize, 4 << 20), compute.temp_buffers.bytes);
 }
 
+test "CUDA plan rehearsal gives an unframed segment the step words and reserved KV of its frame" {
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const ctx: *anyopaque = &compute;
+    try std.testing.expectEqual(@as(?buffer_mod.DeviceBuffer, null), plan_frame_mod.stepAttentionScalars(&compute, 9, 9));
+    try std.testing.expect(!plan_frame_mod.coverReserved(&compute));
+    try plan_frame_mod.rehearse(ctx, .{ .position = 8, .length = 9 });
+    const bank = plan_frame_mod.stepAttentionScalars(&compute, 9, 9) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(plan_frame_mod.coverReserved(&compute));
+    try std.testing.expect(plan_frame_mod.stepScalars(&compute, 8) != null);
+    try std.testing.expect(plan_frame_mod.stepWriteScalars(&compute, 9, 1) != null);
+    // Another length takes no step words, as in the frame.
+    try std.testing.expectEqual(@as(?buffer_mod.DeviceBuffer, null), plan_frame_mod.stepAttentionScalars(&compute, 5, 9));
+    var words: [5]u32 = undefined;
+    try compute.ctx.synchronize();
+    try bank.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&words));
+    try std.testing.expectEqualSlices(u32, &.{ 8, 8, 9, 9, 0 }, &words);
+    try plan_frame_mod.rehearse(ctx, null);
+    try std.testing.expect(!plan_frame_mod.coverReserved(&compute));
+    try std.testing.expectEqual(@as(?buffer_mod.DeviceBuffer, null), plan_frame_mod.stepAttentionScalars(&compute, 9, 9));
+    try std.testing.expectEqual(@as(u64, 1), compute.plan_frame.stats.rehearsed);
+}
+
 test "CUDA idle temporaries retire past the deferred-free budget without a forced drain" {
     if (!cudaDeferredFreeEnabled()) return error.SkipZigTest;
     var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
@@ -35332,10 +35355,10 @@ fn gqaPagedAttentionInto(
         const SplitAttention = @import("runtime_policy.zig").SplitAttention;
         // A planned step's split follows the live length on the device
         // (`SplitAttention.live`), so its recording relaunches at any depth
-        // with the eager decode's partition.
-        // The forward that records the arena's layout runs unframed: it
-        // takes the same partition, so its allocations are the steps'.
-        const planned_split = step_split or (plan_arena.active(self) and (native_warp_decode or a4b_warp_decode));
+        // with the eager decode's partition. The forward that records the
+        // arena's layout rehearses the step (`plan_frame.rehearse`), so it
+        // splits alike and its allocations are the steps'.
+        const planned_split = step_split;
         const partition = (if (planned_split)
             SplitAttention.live(split_capacity, configured_chunk_size, warp_f16, attention.sliding_window != 0)
         else
@@ -40017,6 +40040,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .submit = &@import("plan_frame.zig").submitFrame,
             .cancel = &@import("plan_frame.zig").cancelFrame,
             .relaunch = &@import("plan_frame.zig").relaunchFrame,
+            .rehearse = &@import("plan_frame.zig").rehearse,
             .step_ops = &.{ "rope", "ropeScaled", "rmsNormHeadsRope", "cacheAppendAttention", "cacheAttention", "kvCacheWrite", "cacheWrite", "sliceRows2D", "crossAttention" },
             .begin_forward = &@import("plan_arena.zig").beginForward,
             .end_forward = &@import("plan_arena.zig").endForward,

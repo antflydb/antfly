@@ -2475,6 +2475,12 @@ test "CUDA Whisper decode steps through a plan relaunch one recording and match 
     // write and attention read the step's row and length from the device.
     try std.testing.expect(compute.plan_frame.stats.relaunched > relaunched_before);
     try std.testing.expect(diverged <= 2);
+    // The step forward that recorded the arena's layout ran its segments as
+    // their frames do, and no replayed step parted from it.
+    try std.testing.expect(compute.plan_frame.stats.rehearsed > 0);
+    const parted = @import("../ops/cuda/plan_arena.zig").divergence(compute);
+    if (parted.first) |first| std.debug.print("arena divergence: {any}\n", .{first});
+    try std.testing.expectEqual(@as(u64, 0), parted.count);
 }
 
 test "a rewound decode cache decodes another continuation as a fresh cache does" {

@@ -3433,6 +3433,14 @@ pub const ComputeBackend = struct {
         /// Entries, by name, whose position and length operands a recorded
         /// frame reads from the device when its frame carries a `step`.
         step_ops: []const []const u8 = &.{},
+        /// Run the next segment unframed as a frame carrying `step` would
+        /// run it, or stop with null. The plan calls it around each segment
+        /// of a forward whose device allocations are being recorded
+        /// (`begin_forward` returned false) that a replayed forward could
+        /// relaunch: the calls take the routes and sizes they take inside
+        /// the frame, so the layout recorded here is the one the frames
+        /// replay, allocation for allocation.
+        rehearse: ?*const fn (ctx: *anyopaque, step: ?PlanStep) anyerror!void = null,
         /// Bracket a guided forward under `key`, as the host arena is: a
         /// backend can plan the forward's device allocations. `begin_forward`
         /// returns false while it records them; segments of that forward,

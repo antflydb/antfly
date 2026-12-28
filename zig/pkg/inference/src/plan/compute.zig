@@ -1737,6 +1737,14 @@ pub const PlanCompute = struct {
         const framed = continued or (may_frame and self.beginFrame(nodes, &frame));
         if (self.options.profile) self.stats.frame_begin_ns += monotonicNs() -| begin_start;
         errdefer if (framed) self.cancelFrame();
+        // The forward that records the device arena's layout runs unframed;
+        // its step segments run as their frames will (`rehearse`), so the
+        // replayed steps ask for what it recorded.
+        const rehearsing = !framed and self.rehearses(nodes) and rehearse: {
+            self.inner.vtable.regions.plan_segment.rehearse.?(self.inner.ptr, self.step) catch break :rehearse false;
+            break :rehearse true;
+        };
+        defer if (rehearsing) self.inner.vtable.regions.plan_segment.rehearse.?(self.inner.ptr, null) catch {};
 
         var failure: ?anyerror = null;
         var failed_op: ?Op = null;
@@ -1904,6 +1912,16 @@ pub const PlanCompute = struct {
             std.log.info("plan: segment not offered for relaunch: only {d} live node(s) of {d}", .{ live, nodes.len });
         }
         return live >= 2;
+    }
+
+    /// Whether a segment of a forward recording the device arena runs as a
+    /// decode step's frame would (`PlanSegmentRegion.rehearse`): a guided
+    /// step segment a replayed forward may relaunch.
+    fn rehearses(self: *PlanCompute, nodes: []*Node) bool {
+        if (self.step == null or self.frames_ready or !self.options.device_arena or !self.options.frames) return false;
+        if (self.key == null or self.options.executor.begin_segment != null) return false;
+        if (self.inner.vtable.regions.plan_segment.rehearse == null or self.inner.vtable.regions.plan_segment.relaunch == null) return false;
+        return self.segmentStatic(nodes);
     }
 
     /// The key of a relaunchable frame: the segment's place in its forward
