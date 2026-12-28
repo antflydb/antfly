@@ -12356,13 +12356,19 @@ pub const DataServer = struct {
                 const route = self.statementCloseRoute(visit.range.group_id);
                 // The local QuePaxa mount may have retired permanently.
                 // A fresh dispatch will recheck the placement.
-                if (route == .unavailable) break;
+                if (route == .unavailable) {
+                    self.statement_closes.lostOwner(table.name);
+                    break;
+                }
                 const goal = self.statement_closes.target(table.name, route != .raft);
                 var retry_goal = goal;
                 self.tryCloseStatementRange(batch, table.table_id, table.name, visit.range.group_id, until, close_deadline, route, pending_visit orelse goal, &retry_goal) catch |err| switch (err) {
-                    // Sample again on the periodic pass, with a new route
-                    // and proof. Followers must not schedule active retries.
-                    error.NotLeader, error.LeaderTransferInProgress, error.TopologyChanged => break,
+                    // Discard the local sample without retrying this
+                    // proposal on a follower.
+                    error.NotLeader, error.LeaderTransferInProgress, error.TopologyChanged => {
+                        self.statement_closes.lostOwner(table.name);
+                        break;
+                    },
                     // A different prefix won or we lost a quorum reply.
                     // Resample on a later sweep and never resend this close.
                     error.PrefixChanged, error.RaftBatchWriteOutcomeUnknown, error.StatementClockBehind => {

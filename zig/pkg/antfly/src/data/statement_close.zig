@@ -549,6 +549,7 @@ pub const CloseSchedule = struct {
         seen: u64 = 0,
         latest: u128 = 0,
         least_closed: u128 = std.math.maxInt(u128),
+        least_target: u128 = std.math.maxInt(u128),
         previous: u128 = 0,
 
         fn complete(self: *const LocalPass) bool {
@@ -579,19 +580,31 @@ pub const CloseSchedule = struct {
             }
             // Record actual durable progress, including old assignments
             // below the rounded wall clock and inherited split baselines.
-            if (visit.bounded and @backingInt(progress.last) >> 64 > visit.target.physical_ns) pass.invalid = true;
+            const sample = schedule.sweep_physical_ns.?;
+            if (@backingInt(progress.last) >> 64 > sample) pass.invalid = true;
             pass.seen |= visit.bit;
             pass.latest = @max(pass.latest, @backingInt(progress.last));
             pass.least_closed = @min(pass.least_closed, @backingInt(progress.closed));
-            if (!visit.bounded or !pass.complete()) return;
+            // Raft and mounted ranges can use different clock rounding
+            // within one pass. The last visit need not be the narrow one.
+            const target = visit.target.decision orelse Time.tick(visit.target.physical_ns);
+            pass.least_target = @min(pass.least_target, @backingInt(target));
+            if (!pass.narrowed or !pass.complete()) return;
             // A missed notice or an assignment on a later range can put
             // already visited owners behind. Schedule the exact maximum,
             // preserving the normal spacing and local-clock constraints.
-            if (pass.least_closed < pass.latest and pass.latest > @backingInt(visit.target.decision.?) and
-                pass.latest >> 64 <= visit.target.physical_ns)
-                schedule.retry(table, .{ .physical_ns = visit.target.physical_ns, .decision = @as(Time, @fromBackingInt(pass.latest)) });
+            if (pass.least_closed < pass.latest and pass.least_target < pass.latest)
+                schedule.retry(table, .{ .physical_ns = sample, .decision = @as(Time, @fromBackingInt(pass.latest)) });
         }
     };
+
+    /// Observation precedes the final leadership check. Losing the owner
+    /// between those steps invalidates even a full ordinal mask, including
+    /// one completed on a prior attempt of the same visit. Only a periodic
+    /// pass that actually narrowed work can schedule a repair in finish().
+    pub fn lostOwner(self: *CloseSchedule, table: []const u8) void {
+        self.local_passes[slot(table)].invalid = true;
+    }
 
     /// Called only with an ordinal from a verified, keyspace-covering
     /// projection. Missing owners leave holes in the mask, even when the
@@ -1769,6 +1782,49 @@ fn checkLocalPeriodicTargets(fence: *const Fence, seed: visibility.Progress, mou
     for (0..16) |i| try table.visit(fence, i, mounted, false);
     try std.testing.expectEqual(16, table.closes);
     table.schedule.finish(now);
+
+    // A proposal after the mounted clock tick narrows just the Raft
+    // visits. An even newer assignment on the final range must wake the
+    // earlier owners regardless of which protocol serves that range.
+    for ([_]bool{ false, true }) |last_mounted| {
+        var mixed = table;
+        const sample = clock + period;
+        const notified = Time.tick(sample - quantum / 6);
+        const missed = Time.tick(sample - quantum / 12);
+        var decision: [16]u8 = undefined;
+        std.mem.writeInt(u128, &decision, @backingInt(notified), .big);
+        mixed.schedule.committed("docs", 1, decision, sample);
+        mixed.owners[15].last = missed;
+        mixed.owners[15].closed = missed;
+        mixed.start(now + period, sample);
+        for (0..16) |i| {
+            const voter = if (i == 15) last_mounted else !last_mounted;
+            try mixed.visit(fence, i, voter, !voter);
+        }
+        mixed.schedule.finish(now + period);
+        try std.testing.expect(mixed.schedule.due(now + period + quantum));
+        mixed.start(now + period + quantum, sample + quantum);
+        try std.testing.expectEqual(@as(?Time, missed), mixed.schedule.target("docs", mounted).decision);
+    }
+
+    // Leadership changes after observing the last ordinal. Even though the
+    // mask is full, the next visit must repair at the wall target. A node
+    // that stays a follower must not keep waking at the early cadence.
+    var handoff = table;
+    const handoff_now = now + period;
+    handoff.start(handoff_now, clock + period);
+    for (0..16) |i| try handoff.visit(fence, i, mounted, true);
+    handoff.schedule.lostOwner("docs");
+    handoff.schedule.finish(handoff_now);
+    try std.testing.expect(handoff.schedule.due(handoff_now + quantum));
+    handoff.start(handoff_now + quantum, clock + period + quantum);
+    try std.testing.expect(handoff.schedule.target("docs", mounted).decision == null);
+    handoff.schedule.lostOwner("docs");
+    handoff.schedule.finish(handoff_now + quantum);
+    try std.testing.expect(!handoff.schedule.due(handoff_now + 2 * quantum));
+    handoff.start(handoff_now + period, clock + 2 * period);
+    for (0..16) |i| try handoff.visit(fence, i, mounted, false);
+    handoff.schedule.finish(handoff_now + period);
 
     // Unknown row changes, rollback, a replacement topology, or a table
     // too large for the inline mask retain the existing clock sweep.
