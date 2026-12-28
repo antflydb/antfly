@@ -16092,19 +16092,39 @@ Dense clip, words and word error against the clip's script
 | large-v3 | 464, 25.3% | 702, 21.8% | 693, 21.6% |
 
 On large-v3-turbo and large-v3 our transcript drops words, not just
-time:
+time. `ANTFLY_WHISPER_TRACE_WINDOWS=1` on large-v3-turbo shows why:
 
-- The second window stops at the decoder's 224-token context without
-  timestamps.
-- The words past that limit are lost, and the next window starts 30 s
-  later. PyTorch instead resumes from the last complete segment.
+- The second window is conditioned on the first window's 301 tokens,
+  capped at 223 (`maxPromptPrefixTokens`, half the 448-token context, as
+  OpenAI's `transcribe` caps it). That leaves 224 tokens to decode.
+- Its greedy attempt passes the guards and stops at the limit: 220
+  tokens, 25.3 s of the window's 26.6 s.
+- A timestamped attempt of the same window also stops at the limit (221
+  tokens), so its last complete segment moves the next window by only
+  1.3 s. The third window then repeats itself (compression 18.4) through
+  the whole sampled ladder.
 
-Committed fix: when a window's attempt without timestamps passes the
-guards but stops at the context limit, it is decoded again greedily with
-timestamps. If that attempt passes the guards, its last complete segment
-is where the next window resumes. If it fails, the attempt without
-timestamps is kept. The same pipeline code runs on Metal and Native. Its
-effect has not been measured yet (see Not done).
+PyTorch's long-form `generate` does not condition on the previous
+window's text by default. Each window gets the whole 448-token context,
+which is why it returns 610 words.
+
+Tried and reverted: decoding a context-limited window again with
+timestamps (commit bab375df82, reverted in af8b489f54). On the same
+binary in one session (m4), its dense rows against the previous plan
+binary were:
+
+| Size | Previous plan | With the retry |
+|------|---------------|----------------|
+| tiny | 577.9, 587.1 ms (411 words, 77.0%) | 574.0, 548.9 (410, 77.2%) |
+| small | 1,551.3, 1,553.5 (446, 34.9%) | 3,243.3, 3,245.3 (646, 33.3%) |
+| large-v3-turbo | 3,113.0, 3,110.7 (502, 23.0%) | 3,639.5, 3,644.7 (517, 23.0%) |
+| large-v3 | 6,028.6, 6,059.0 (464, 25.3%) | 8,392.3, 8,372.7 (464, 25.3%) |
+
+The word error did not move, and the dense rows got up to 2.1 times
+slower. Every other clip was unchanged, and plan, eager and the previous
+binary had the same hashes there. The next thing to try: decode a window
+that stops at the limit while conditioned again without the previous
+text, so it has the whole context, as PyTorch's long form does.
 
 Peak device MiB (nvidia-smi, per arm), plan / eager / whisper.cpp /
 PyTorch:
@@ -16182,8 +16202,9 @@ peak memory goes.
 
 ### Not done
 
-- The context-limit window fix is committed but not measured. The dense
-  WER above is from before it, and it applies to every backend.
+- The dense clip's dropped words, on every backend: re-decoding with
+  timestamps did not recover them (above). Re-decoding without the
+  previous text's conditioning is not tried yet.
 - The planned decoder's peak memory is 14 to 152 MiB over the eager
   one's. Small's is 14% over PyTorch's (1,010 against 884 MiB).
 - The non-plan Whisper code shared with Native and Metal is not deleted,
@@ -16225,9 +16246,9 @@ peak memory goes.
   per step. It is at or ahead of the eager one and of the fastest
   reference on every size and clip, with two dense-clip exceptions: small
   against whisper.cpp (which returns 24 words) and large-v3-turbo against
-  PyTorch (8.0% WER against our 23.3%). The fix for the dropped words
-  (re-decoding a context-limited window with timestamps) is committed but
-  not measured. The plan's peak memory is 14 to 152 MiB over the eager
+  PyTorch (8.0% WER against our 23.3%). The window's previous-text
+  conditioning leaves it a 224-token budget, and re-decoding with
+  timestamps did not recover the words (tried, reverted). The plan's peak memory is 14 to 152 MiB over the eager
   decoder's, and small's is 14% over PyTorch's.
 - **CUDA reference rows on the GB10** (see that section): behind the
   fastest reference are Whisper at every size and clip (3.9 to 6.1 times;
