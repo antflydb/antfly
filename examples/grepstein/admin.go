@@ -849,6 +849,41 @@ func checkInventoryReading(src map[string]any) {
 }
 
 // Traverse a small keyset page, never an unbounded corpus scan on the request path.
+// Rank only this bounded inventory window. Resume from the last source
+// key scanned, never the last card displayed. Keep source order within a tier.
+func reviewPriority(item map[string]any) int {
+	switch item["status"] {
+	case "missing", "publication_failed", "partial_inventory", "failed", "unknown":
+		return 0
+	}
+	if item["failed_ocr"] == true {
+		return 0
+	}
+	if item["partial"] == true || item["recovery_interruption"] != "" {
+		return 1
+	}
+	// Downgrade only an isolated, recognizable flag. Mixed warnings need
+	// the same attention as conflicts, lost table cells and missing regions.
+	var reason string
+	switch reasons := item["reasons"].(type) {
+	case []string:
+		if len(reasons) == 1 {
+			reason = reasons[0]
+		}
+	case []any:
+		if len(reasons) == 1 {
+			reason, _ = reasons[0].(string)
+		}
+	}
+	switch reason {
+	case "unverified_text_layer":
+		return 2
+	case "footer_only":
+		return 3
+	}
+	return 1
+}
+
 func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) (any, error) {
 	if after != "" && !validDocumentID(after) {
 		return nil, errOperation
@@ -961,9 +996,10 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 			if page < 1 {
 				continue
 			}
-			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "tasks": prov["tasks"], "partial": partial, "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "recovery_interruption": discoveredInterruption(prov), "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"], "review_crop": prov["review_crop"]})
+			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "tasks": prov["tasks"], "failed_ocr": prov["extraction_status"] == "failed_ocr", "partial": partial, "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "recovery_interruption": discoveredInterruption(prov), "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"], "review_crop": prov["review_crop"]})
 		}
 	}
+	slices.SortStableFunc(items, func(a, b any) int { return reviewPriority(object(a)) - reviewPriority(object(b)) })
 	if len(docs) < 4 {
 		cursor = ""
 	}

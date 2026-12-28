@@ -77090,6 +77090,7 @@ fn requireResolutionSchedulingHintsOnly(batch: derived_types.DerivedBatch) !void
 
 fn appendDerivedBatchFromEnrichmentWithProducerFence(ctx: *EnrichmentAppendContext, batch_ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, producer: bool) !u64 {
     const sequence = try appendDerivedBatchRecordContextWithProducerFence(batch_ctx, batch, producer);
+    if (producer) reconcileProducerFailures(ctx, batch, sequence);
     return finishEnrichmentAppend(ctx, batch_ctx, batch, sequence);
 }
 
@@ -77901,6 +77902,19 @@ fn requireArtifactProducerMutableContext(ctx: *const BatchExecutionContext) !voi
     if (try @import("artifact_publication.zig").authority(&read) != null) return error.ArtifactCatalogDrift;
 }
 
+/// A producer can publish without any managed index. Its unscoped
+/// diagnosis will never be visited by per-index replay. Reuse the batched
+/// root probe and its locked sequence, health and completion checks once
+/// per committed publication, independently of the number of consumers.
+fn reconcileProducerFailures(ctx: *EnrichmentAppendContext, batch: derived_types.DerivedBatch, sequence: u64) void {
+    const async_ctx = ctx.async_context orelse return;
+    // The generated record is already committed. A ledger failure must not
+    // turn publication into a second inference attempt.
+    local_mutation.clearPublishedAssetArtifactRepairIssuesContext(async_ctx, "", batch.changed_artifact_keys, sequence) catch |err| {
+        std.log.warn("producer repair reconciliation deferred at sequence {d}: {s}", .{ sequence, @errorName(err) });
+    };
+}
+
 fn appendGeneratedBatchFromEnrichment(
     ctx_ptr: *anyopaque,
     batch: derived_types.DerivedBatch,
@@ -78236,6 +78250,7 @@ fn appendGeneratedBatchFromEnrichment(
         };
         DB.drainGeneratedContextNotices(batch_ctx.index_manager);
     };
+    reconcileProducerFailures(ctx, batch, sequence);
     notifyResolverReplayRuntimesForCatalog(ctx.index_manager, ctx.resolution_runtime, ctx.promotion_runtime, sequence);
     if (ctx.executor.hasWorkers()) {
         ctx.executor.forceSequence(sequence);
@@ -128883,6 +128898,53 @@ test "db index repair summary deduplicates source documents across artifacts" {
     var summary = (try db.indexEnrichmentFailureSummary(alloc, "dv_a")).?;
     defer summary.deinit(alloc);
     try std.testing.expectEqual(@as(u64, 1), summary.count);
+}
+
+test "db successful asset publication clears terminal debt without a consumer" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(alloc, std.mem.span(path), .{
+        .start_optional_runtime_workers = false,
+        .start_index_workers = false,
+        .enrichment = .{ .owner_id = "worker-a", .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "summary_text_v1",
+        .kind = .asset,
+        .field = "summary",
+        .content_type = "text/plain",
+        .producer_json = "{\"type\":\"copy\"}",
+    });
+    const document = try std.json.Stringify.valueAlloc(alloc, .{ .summary = "healthy" }, .{});
+    defer alloc.free(document);
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = document }}, .sync_level = .write });
+    const artifact_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:a", "asset", "summary_text_v1");
+    defer alloc.free(artifact_key);
+    const hex = try bytesToHexAlloc(alloc, artifact_key);
+    defer alloc.free(hex);
+    const issue = types.ArtifactRepairIssue{
+        .artifact_kind = .asset,
+        .index_name = "",
+        .doc_key = "doc:a",
+        .artifact_name = "summary_text_v1",
+        .index_source_artifact_name = "summary_text_v1",
+        .artifact_key = hex,
+        .sequence = db.core.nextEnrichmentSequence(),
+        .reason = .enrichment_failed,
+        .generation_error = "ModelNotFound",
+    };
+    try db.recordArtifactRepairIssue(alloc, issue);
+    try db.runEnrichmentUntil(db.core.nextEnrichmentSequence());
+    const payload = try db.core.store.get(alloc, artifact_key);
+    defer alloc.free(payload);
+    try std.testing.expectEqualStrings("healthy", payload);
+    var remaining = try db.listArtifactRepairIssuesPage(alloc, .{});
+    defer remaining.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), remaining.issues.len);
 }
 
 test "db managed index repair completes ordinary asset publications without extraction metadata" {

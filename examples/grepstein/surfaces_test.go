@@ -1239,3 +1239,22 @@ func TestDiscoveryChecksScanProofAndRetiresPrivateFields(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewPriorityPreservesMixedWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		reasons any
+		want    int
+	}{
+		{[]string{"unverified_text_layer"}, 2}, {[]any{"footer_only"}, 3},
+		{[]any{"footer_only", "literal_disagreement"}, 1}, {[]string{"uncovered_text_regions"}, 1},
+	} {
+		item := map[string]any{"status": "needs_review", "recovery_interruption": "", "reasons": tc.reasons}
+		if reviewPriority(item) != tc.want {
+			t.Fatal(tc)
+		}
+		item["failed_ocr"] = true
+		if reviewPriority(item) != 0 {
+			t.Fatal("demoted failure")
+		}
+	}
+}

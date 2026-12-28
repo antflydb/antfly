@@ -16,9 +16,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -65,5 +70,68 @@ func TestReviewAdvisorBoundedAndPrivate(t *testing.T) {
 	}
 	if _, err := a.compare(context.Background(), client, strings.Repeat("x", 49153), view); err == nil || calls != 5 {
 		t.Fatal("input bound")
+	}
+}
+
+func TestAdvisorBindsPrivateImageAndRequiresSeparateOptIn(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("GREPSTEIN_ADVISOR_PAGE_DIR", root)
+	digest := strings.Repeat("a", 64)
+	dir := filepath.Join(root, digest)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(img image.Image) string {
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+		buf.WriteString("PRIVATE_METADATA")
+		if err := os.WriteFile(filepath.Join(dir, "2.png"), buf.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return reviewHash(buf.Bytes())
+	}
+	b := &pageVerification{PDF: digest, Artifact: correctedUnits, Page: 27, First: 26}
+	photo := advisorPage{binding: b, digest: write(image.NewGray(image.Rect(0, 0, 32, 16)))}
+	a := reviewAdvisor{"https://model.invalid/ai/v1/chat/completions", "vision", "advice-only"}
+	calls := 0
+	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		calls++
+		body, _ := io.ReadAll(r.Body)
+		if (calls == 2) != bytes.Contains(body, []byte("data:image/png;base64,")) || bytes.Contains(body, []byte(digest)) || bytes.Contains(body, []byte("UFJJVkFURV9NRVRBREFUQQ")) {
+			t.Fatal("unexpected disclosure")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"Check row"},"finish_reason":"stop"}]}`))}, nil
+	})}
+	ask := func(p advisorPage) error {
+		_, err := a.checklist(t.Context(), client, "candidate", reviewComparison{Primary: "one", Secondary: "two"}, p)
+		return err
+	}
+	if ask(advisorPage{binding: b}) != nil || ask(photo) != nil {
+		t.Fatal("comparison unavailable")
+	}
+	b.Page = 26
+	if ask(photo) == nil {
+		t.Fatal("wrong page")
+	}
+	b.Page = 27
+	replacement := write(image.NewGray(image.Rect(0, 0, 10, 10)))
+	if ask(photo) == nil {
+		t.Fatal("stale image")
+	}
+	photo.digest = replacement
+	b.PDF = "../" + digest
+	if ask(photo) == nil {
+		t.Fatal("unbound object")
+	}
+	b.PDF = digest
+	photo.digest = write(image.NewRGBA(image.Rect(0, 0, 10, 10)))
+	if ask(photo) == nil {
+		t.Fatal("hidden color channels")
+	}
+	photo.digest = write(image.NewGray(image.Rect(0, 0, 4097, 1)))
+	if ask(photo) == nil || calls != 2 {
+		t.Fatal("unexpected disclosure", calls)
 	}
 }

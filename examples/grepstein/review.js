@@ -193,14 +193,17 @@ function reviewControls(side, original, page, version, pipeline) {
       if (data.advisor_model && !data.verified) {
         const note = document.createElement("pre");
         note.style.whiteSpace = "pre-wrap";
-        button(verification, "Compare three transcripts with " + data.advisor_model, async () => {
-          if (id !== loadID) return;
+        let comparing = false;
+        const compare = async (image) => {
+          if (id !== loadID || comparing) return;
+          if (image && !confirm("Send this original page image and all three transcripts to " + data.advisor_model + " for an unverified checklist?")) return;
+          comparing = true;
           note.textContent = "Comparing transcripts…";
           try {
-            const {data: advice} = await request(suffix, {action:"advise", advisor:data.advisor_model, version,
+            const {data: advice} = await request(suffix, {action:"advise", advisor:data.advisor_model, advisor_page_sha256:image || undefined, version,
               row_version:data.row_version, previous:head.event, verification:receipt});
             if (id !== loadID) return;
-            if (advice.model !== data.advisor_model || !advice.advice ||
+            if (advice.model !== data.advisor_model || !advice.advice || (advice.advisor_page_sha256 || "") !== image ||
                 advice.verification?.manifest_sha256 !== receipt.manifest_sha256 ||
                 advice.verification?.text_sha256 !== receipt.text_sha256) {
               throw new Error("Transcript changed. Reload before comparing.");
@@ -209,8 +212,12 @@ function reviewControls(side, original, page, version, pipeline) {
           } catch (err) {
             if (id === loadID) note.textContent = err.message;
           }
-        });
-        note.textContent = "Sends only these transcripts to the configured model. Check its suggestions against the original.";
+          finally { comparing = false; }
+        };
+        button(verification, "Compare three transcripts with " + data.advisor_model, () => compare(""));
+        if (data.advisor_page_sha256)
+          button(verification, "Include page image with transcripts", () => compare(data.advisor_page_sha256));
+        note.textContent = "The transcript comparison sends text only. Check every suggestion against the original.";
         verification.append(note);
       }
       const help = document.createElement("p");
@@ -231,6 +238,11 @@ function reviewControls(side, original, page, version, pipeline) {
         help.textContent += " Automatic comparison could not interpret this page. Read both transcripts in full, even if the text looks identical.";
       }
       if (data.comparison) {
+        const readings = document.createElement("div");
+        readings.style.display = "grid";
+        readings.style.gridTemplateColumns = "repeat(auto-fit, minmax(min(100%, 18rem), 1fr))";
+        readings.style.gap = "1rem";
+        verification.append(readings);
         for (const generation of ["v1", "v2"]) {
           const witness = document.createElement("details"), summary = document.createElement("summary"), value = document.createElement("pre");
           summary.textContent = "Compare with " + generation;
@@ -243,6 +255,7 @@ function reviewControls(side, original, page, version, pipeline) {
             const details = document.createElement("pre");
             details.style.whiteSpace = "pre-wrap";
             const lines = ["Frozen reading → current transcript. Check both against the original."];
+            if (diff.heading_layout) lines.push("The same words appear in a different layout. Check headings and empty cells against the original.");
             const render = v => v == null ? "(absent)" : JSON.stringify(v);
             for (const c of diff.changes || []) {
               lines.push(c.location + "   " + render(c.before) + " → " + render(c.after));
@@ -253,7 +266,9 @@ function reviewControls(side, original, page, version, pipeline) {
             witness.append(details);
           }
           witness.append(value);
-          verification.append(witness);
+          witness.style.minWidth = "0";
+          witness.style.overflowWrap = "anywhere";
+          readings.append(witness);
         }
         if (data.correction_displaced) {
           const warning = document.createElement("p"), prior = document.createElement("pre");
@@ -274,6 +289,20 @@ function reviewControls(side, original, page, version, pipeline) {
           original = edit.value;
           edit.rows = 12;
           verification.append(edit);
+          // Only an attributable full-page suggestion can fill a page.
+          // Crops remain visible as evidence above. This is a local edit.
+          const frame = failure?.review_evidence;
+          const item = frame?.candidates?.length === 1 ? frame.candidates[0] : null;
+          if (frame?.whole_page === true && !item?.detail && item?.box?.length === 4 && item.box[0] === 0 && item.box[1] === 0 &&
+              frame.width > 0 && frame.height > 0 && item.box[2] === frame.width && item.box[3] === frame.height &&
+              item.text !== data.text) {
+            button(verification, "Use full-page suggestion as draft", () => {
+              if (id !== loadID || (changed() && !confirm("Replace your unsaved edits with the unverified suggestion?"))) return;
+              edit.value = item.text;
+              edit.oninput();
+              message.textContent = "Draft only. Check every word, table cell and page identifier against the original before publishing.";
+            });
+          }
           publish = button(verification, "Publish corrected transcript", async () => {
             if (id !== loadID) return;
             if (!changed()) throw Error("Edit the transcript before publishing.");

@@ -405,8 +405,14 @@ func TestReviewCandidatesRequireMatchingReceiptAndRaster(t *testing.T) {
 		}
 	}
 	full.Grounding = strings.ReplaceAll(full.Grounding, "1,2,30,50", "0,0,500,900")
-	if full.reviewCandidates() == nil {
+	if got := full.reviewCandidates(); got == nil || !got.WholePage {
 		t.Fatal("missing valid full-page review")
+	}
+	detected := full
+	detected.Recovery.Route = "detected"
+	detected.Grounding = strings.Replace(full.Grounding, `"version":1`, `"version":1,"whole_page":true`, 1)
+	if got := detected.reviewCandidates(); got == nil || got.WholePage {
+		t.Fatal("detector claimed whole page authority")
 	}
 	for _, box := range []string{"[null,0,500,900]", "[0,0,500]", "[0,0,500,900,null]", "[0,0,500,900,1]"} {
 		invalid := full
