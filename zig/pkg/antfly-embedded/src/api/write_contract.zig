@@ -33,6 +33,8 @@ pub const StorageKernelEmbeddingCorruptionRequest = struct {
 };
 
 pub const StorageKernelArtifactRangeRequest = struct {
+    pub const ReplayProbe = @import("../storage/db/artifact_publication.zig").ReplayProbe;
+    observe_invocation: ?ReplayProbe = null,
     artifact_name: []const u8,
     request: db_mod.types.DocumentArtifactTableReprocessRequest,
 };

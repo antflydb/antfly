@@ -3574,6 +3574,12 @@ test "reader deadline phase never reclassifies executed work as cold" {
 }
 
 fn inferenceFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+    if (err == error.InvalidImageDimensions or err == error.ImageAspectRatioExceeded)
+        return ctx.status(400).json(.{
+            .@"error" = @errorName(err),
+            .message = "image dimensions or aspect ratio are unsupported by the selected model",
+            .retryable = false,
+        });
     if (err == error.InvalidReadCacheDType or err == error.UnsupportedReadCacheDType)
         return ctx.status(400).json(.{
             .@"error" = @errorName(err),
@@ -38001,6 +38007,23 @@ test "managed download markers return the model publication retry contract" {
     try std.testing.expect(std.mem.indexOf(u8, response.body.?, "MODEL_ARTIFACTS_CHANGING") != null);
     try std.testing.expect(std.mem.indexOf(u8, response.body.?, "\"reason\":\"model_publication\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, response.body.?, "\"retryable\":true") != null);
+}
+
+test "read image geometry failures are terminal after model selection" {
+    const allocator = std.testing.allocator;
+    var request = try httpx.Request.init(allocator, .POST, "/ai/v1/read");
+    defer request.deinit();
+    var ctx = httpx.Context.init(allocator, std.testing.io, &request);
+    defer ctx.deinit();
+    for ([_]anyerror{ error.InvalidImageDimensions, error.ImageAspectRatioExceeded }) |cause| {
+        var response = try inferenceFailureResponse(&ctx, cause);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+        var parsed = try std.json.parseFromSlice(struct { @"error": []const u8, retryable: bool }, allocator, response.body.?, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(@errorName(cause), parsed.value.@"error");
+        try std.testing.expect(!parsed.value.retryable);
+    }
 }
 
 test "inference lifetime errors preserve timeout and cancellation semantics" {

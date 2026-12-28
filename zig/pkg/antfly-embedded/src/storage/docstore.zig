@@ -1477,19 +1477,25 @@ pub const DocStore = struct {
         };
     }
 
+    /// Each getManySorted call observes a single commit. A preliminary
+    /// point probe may observe an earlier version, so include its key in
+    /// the batch when the comparison must cover it too.
+    pub fn beginAtomicBatchRead(self: *DocStore) !Txn {
+        var txn = try self.beginProbeTxn();
+        if (txn.probe) |probe| if (!probe.vtable.get_many_sorted_is_atomic) {
+            txn.abort();
+            return self.beginReadTxn();
+        };
+        return txn;
+    }
+
     /// Read a sorted set of keys from one committed view without cloning the
     /// full mutable LSM state. The returned lease owns `values`; abort it after
     /// consuming them. Only this batch is snapshot-consistent: subsequent get
     /// calls on a live probe may see later commits. Backends without an atomic
     /// point-batch capability use their ordinary read snapshot instead.
     pub fn readManyConsistent(self: *DocStore, keys: []const []const u8, values: []?[]const u8) !Txn {
-        var txn = try self.beginProbeTxn();
-        if (txn.probe) |probe| {
-            if (!probe.vtable.get_many_sorted_is_atomic) {
-                txn.abort();
-                txn = try self.beginReadTxn();
-            }
-        }
+        var txn = try self.beginAtomicBatchRead();
         errdefer txn.abort();
         try txn.getManySorted(keys, values);
         return txn;
@@ -3067,7 +3073,20 @@ pub const DocStore = struct {
         after_key: ?[]const u8,
         limit: usize,
     ) ![]OwnedKVPair {
-        if (limit == 0) return try alloc.dupe(OwnedKVPair, &.{});
+        return (try self.scanPrefixPageBytes(alloc, prefix, after_key, limit, std.math.maxInt(usize))).entries;
+    }
+
+    /// Copy complete records up to a combined key/value byte budget. A single
+    /// oversized first record still advances the cursor.
+    pub fn scanPrefixPageBytes(
+        self: *DocStore,
+        alloc: Allocator,
+        prefix: []const u8,
+        after_key: ?[]const u8,
+        limit: usize,
+        max_bytes: usize,
+    ) !struct { entries: []OwnedKVPair, byte_limited: bool } {
+        if (limit == 0) return .{ .entries = &.{}, .byte_limited = false };
 
         var txn = try self.beginReadTxn();
         defer txn.abort();
@@ -3086,19 +3105,31 @@ pub const DocStore = struct {
 
         const bounded_after_key = if (after_key) |key| if (std.mem.startsWith(u8, key, prefix)) key else null else null;
         const seek_key = bounded_after_key orelse prefix;
-        var entry = (try cur.seekAtOrAfter(seek_key)) orelse return try alloc.dupe(OwnedKVPair, results.items);
+        var remaining = max_bytes;
+        var byte_limited = false;
+        var entry = (try cur.seekAtOrAfter(seek_key)) orelse return .{ .entries = &.{}, .byte_limited = false };
         while (true) {
             if (!std.mem.startsWith(u8, entry.key, prefix)) break;
             if (bounded_after_key == null or std.mem.order(u8, entry.key, bounded_after_key.?) == .gt) {
+                const size = entry.key.len +| entry.value.len;
+                if (results.items.len != 0 and size > remaining) {
+                    byte_limited = true;
+                    break;
+                }
                 try appendOwnedKVPairCopy(alloc, &results, entry.key, entry.value);
+                remaining -|= size;
                 if (results.items.len >= limit) break;
+                if (remaining == 0) {
+                    byte_limited = true;
+                    break;
+                }
             }
             entry = (try cur.next()) orelse break;
         }
 
         const owned = try alloc.dupe(OwnedKVPair, results.items);
         results.deinit(alloc);
-        return owned;
+        return .{ .entries = owned, .byte_limited = byte_limited };
     }
 
     /// Scan only keys with the given prefix after `after_key`. Unlike
@@ -3308,7 +3339,7 @@ pub const DocStore = struct {
         checkpoint: *const fn (?*anyopaque, []const u8) anyerror!ScanAction,
         callback: ScanWithContextCallback,
     ) !void {
-        return self.scanRowKindReadTxnWithContext(txn, lower, upper, internal_keys.relational_row_kind, ctx, checkpoint, callback);
+        return self.scanRowKindReadTxnWithContext(txn, lower, upper, false, internal_keys.relational_row_kind, ctx, checkpoint, callback);
     }
 
     pub fn scanDocumentRowsReadTxnWithContext(
@@ -3320,7 +3351,7 @@ pub const DocStore = struct {
         checkpoint: *const fn (?*anyopaque, []const u8) anyerror!ScanAction,
         callback: ScanWithContextCallback,
     ) !void {
-        return self.scanRowKindReadTxnWithContext(txn, lower, upper, internal_keys.primary_kind, ctx, checkpoint, callback);
+        return self.scanRowKindReadTxnWithContext(txn, lower, upper, false, internal_keys.primary_kind, ctx, checkpoint, callback);
     }
 
     /// Visit one physical source row per owner, skipping artifact tails.
@@ -3335,7 +3366,20 @@ pub const DocStore = struct {
         callback: ScanWithContextCallback,
     ) !void {
         if (reverse) return self.scanStoredDocumentRowsReverse(txn, lower, upper, ctx, checkpoint, callback);
-        return self.scanRowKindReadTxnWithContext(txn, lower, upper, null, ctx, checkpoint, callback);
+        return self.scanRowKindReadTxnWithContext(txn, lower, upper, false, null, ctx, checkpoint, callback);
+    }
+
+    /// Visit primary IDs without resolving document payloads or walking
+    /// each document's artifacts. The callback receives an empty value.
+    pub fn scanDocumentKeysReadTxnWithContext(
+        self: *DocStore,
+        txn: *Txn,
+        lower: []const u8,
+        upper: []const u8,
+        ctx: ?*anyopaque,
+        callback: ScanWithContextCallback,
+    ) !void {
+        return self.scanRowKindReadTxnWithContext(txn, lower, upper, true, internal_keys.primary_kind, ctx, null, callback);
     }
 
     fn scanStoredDocumentRowsReverse(
@@ -3382,12 +3426,13 @@ pub const DocStore = struct {
         txn: *Txn,
         lower: []const u8,
         upper: []const u8,
+        keys_only: bool,
         row_kind: ?u8,
         ctx: ?*anyopaque,
-        checkpoint: *const fn (?*anyopaque, []const u8) anyerror!ScanAction,
+        checkpoint: ?*const fn (?*anyopaque, []const u8) anyerror!ScanAction,
         callback: ScanWithContextCallback,
     ) !void {
-        var cursor = if (row_kind == null) try txn.openPhysicalCursorAdapter() else try txn.openCursor();
+        var cursor = if (keys_only) try txn.openPhysicalKeyCursorAdapter() else if (row_kind == null) try txn.openPhysicalCursorAdapter() else try txn.openCursor();
         defer cursor.close();
         const end = if (upper.len != 0) upper else &[_]u8{internal_keys.user_namespace + 1};
         cursor.setUpperBound(end);
@@ -3403,7 +3448,7 @@ pub const DocStore = struct {
             candidate.clearRetainingCapacity();
             try candidate.appendSlice(self.alloc, item.key[0 .. term + 2]);
             try candidate.append(self.alloc, row_kind orelse internal_keys.primary_kind);
-            if (try checkpoint(ctx, candidate.items) == .stop) return;
+            if (checkpoint) |check| if (try check(ctx, candidate.items) == .stop) return;
             var current = item;
             if (std.mem.order(u8, current.key, candidate.items) == .lt) {
                 current = (try cursor.seekAtOrAfter(candidate.items)) orelse return;
@@ -3423,7 +3468,7 @@ pub const DocStore = struct {
                 }
             }
             if (std.mem.eql(u8, current.key, candidate.items)) {
-                if (try callback(ctx, current.key, current.value) == .stop) return;
+                if (try callback(ctx, current.key, if (keys_only) "" else current.value) == .stop) return;
             }
             // The final byte of the escaped owner's terminator is zero.
             // Its successor skips this owner, not documents extending its ID.

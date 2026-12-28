@@ -580,9 +580,7 @@ class TestAntflyClient:
         mock_client_class.return_value.get_httpx_client.return_value = mock_httpx
         bounds = {"frames": {"max_distance": 0.0}}
         client = AntflyClient(base_url="http://localhost:8080")
-        client.query(
-            table="docs", semantic_search="headshot", indexes=["frames"], index_distance_bounds=bounds
-        )
+        client.query(table="docs", semantic_search="headshot", indexes=["frames"], index_distance_bounds=bounds)
         assert mock_httpx.stream.call_args.kwargs["json"] == {
             "indexes": ["frames"],
             "semantic_search": "headshot",
@@ -1149,3 +1147,91 @@ def test_transaction_models_preserve_commit_requirement_defaults(requirement):
         if requirement is not None:
             assert encoded["commit_requires"] == requirement
         assert encoded["tables"]["audit"]["commit_requires"] == "none"
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (200, b'{"job_id":23}'),
+        (200, b"null"),
+        (204, b""),
+        (202, b'{"job_id":true}'),
+        (202, b'{"job_id":18446744073709551616}'),
+        (202, b'{"job_id":23}' + b" " * (1 << 20)),
+    ],
+    ids=["job-on-200", "null", "no-content", "boolean-id", "overflow", "oversize"],
+)
+def test_replace_artifact_model_rejects_invalid_success(status: int, body: bytes) -> None:
+    client = AntflyClient(base_url="http://localhost:8080")
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(status, content=body)
+
+    install_transport(client, httpx.MockTransport(handler))
+    with client, pytest.raises(AntflyException):
+        client.replace_artifact_model("docs", "advice", {"provider": "openai", "model": "next"})
+    assert calls == 1
+
+
+@pytest.mark.parametrize(("configured", "limit"), [(8 << 20, 1 << 20), (128, 128)])
+def test_replace_artifact_model_caps_refusals(configured: int, limit: int) -> None:
+    class Refusal(ChunkStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield from super().__iter__()
+            raise AssertionError("read beyond the first oversized chunk")
+
+    stream = Refusal([b"x" * limit, b"!"])
+    client = AntflyClient(base_url="http://test", max_error_response_bytes=configured)
+    install_transport(client, httpx.MockTransport(lambda request: httpx.Response(503, stream=stream)))
+    with client, pytest.raises(AntflyException, match=f"response body exceeded {limit} bytes"):
+        client.replace_artifact_model("docs", "advice", {"provider": "openai", "model": "next"})
+    assert stream.closed
+
+
+def test_replace_artifact_model_ignores_transport_redirect_default() -> None:
+    client = AntflyClient(base_url="http://localhost:8080")
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(307, headers={"Location": "/again"})
+        return httpx.Response(200, json={})
+
+    install_transport(client, httpx.MockTransport(handler))
+    transport = client._client.get_httpx_client()
+    transport.follow_redirects = True
+    with client, pytest.raises(AntflyException):
+        client.replace_artifact_model("docs", "advice", {"provider": "openai", "model": "next"})
+    assert calls == 1
+    assert transport.follow_redirects
+
+
+def test_replace_artifact_model_uses_one_patch_per_change() -> None:
+    client = AntflyClient(base_url="http://localhost:8080")
+    replacement = {"role": "reviewer", "provider": "openai", "model": "next"}
+    queued = {"job_id": 23, "phase": "queued", "selection": "previous_model"}
+    replay = {**replacement, "reprocess": {"selection": "previous_model"}}
+    responses = iter([(200, {}), (202, queued), (202, {}), (503, {"error": "unknown commit"})])
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "PATCH"
+        assert request.url.raw_path == b"/db/v1/tables/a%2Fb/artifacts/advice%20%23/enrichment"
+        calls.append(json.loads(request.content))
+        status, data = next(responses)
+        return httpx.Response(status, json=data)
+
+    install_transport(client, httpx.MockTransport(handler))
+    with client:
+        assert client.replace_artifact_model("a/b", "advice #", replacement) == {}
+        assert client.replace_artifact_model("a/b", "advice #", replay) == queued
+        with pytest.raises(AntflyException, match="valid ID"):
+            client.replace_artifact_model("a/b", "advice #", replay)
+        with pytest.raises(AntflyException, match="unknown commit"):
+            client.replace_artifact_model("a/b", "advice #", replay)
+    assert calls == [replacement, replay, replay, replay]

@@ -301,6 +301,79 @@ test "ruled reader context preserves each band and never includes neighboring te
 /// the footer. A flat image or isolated grid rules cannot meet that test.
 pub const Photo = struct { box: Box, sideways: bool };
 
+const detail_tile = 48;
+
+/// Source boxes describe evidence and stable retry slots. Widening one
+/// after planning can import a neighbor's text or an excluded footer.
+/// Give thin strips a neutral margin at the transport boundary instead.
+/// Keep one detail tile on each axis and a bounded long-to-short ratio
+/// even at the maximum render size. No resampling or model-specific IDs.
+pub const ReaderCanvas = struct {
+    width: u32,
+    height: u32,
+
+    pub fn forCrop(w: u32, h: u32) ReaderCanvas {
+        const short = @max(detail_tile, std.math.divCeil(u32, @max(w, h), 128) catch unreachable);
+        return .{ .width = @max(w, short), .height = @max(h, short) };
+    }
+
+    pub fn copy(self: ReaderCanvas, dst: []u8, src: []const u8, w: u32, h: u32, pitch: usize, owner: anytype) !void {
+        const stride = @as(usize, self.width) * 4;
+        const row = @as(usize, w) * 4;
+        const left = (self.width - w) / 2 * 4;
+        const top = (self.height - h) / 2;
+        for (0..self.height) |y| {
+            if (y % 32 == 0) try owner.check();
+            const line = dst[y * stride ..][0..stride];
+            if (y < top or y >= top + h) {
+                @memset(line, 255);
+                continue;
+            }
+            @memset(line[0..left], 255);
+            @memcpy(line[left..][0..row], src[(y - top) * pitch ..][0..row]);
+            @memset(line[left + row ..], 255);
+        }
+    }
+};
+
+test "content aware OCR keeps thin recovery strips isolated in the reader canvas" {
+    const Owner = struct {
+        canceled: bool = false,
+        pub fn check(self: @This()) !void {
+            if (self.canceled) return error.Canceled;
+        }
+    };
+    const a = std.testing.allocator;
+    for ([_][2]u32{ .{ 841, 24 }, .{ 23, 139 }, .{ 3, 2 }, .{ 193, 57 }, .{ 8192, 1 } }) |size| {
+        const w, const h = size;
+        const canvas = ReaderCanvas.forCrop(w, h);
+        try std.testing.expect(@min(canvas.width, canvas.height) >= detail_tile);
+        try std.testing.expect(@max(canvas.width, canvas.height) <= 128 * @min(canvas.width, canvas.height));
+        try std.testing.expectEqual(@max(w, h, @as(u32, detail_tile)), @max(canvas.width, canvas.height));
+        const pitch = w * 4 + 8;
+        const src = try a.alloc(u8, (h - 1) * pitch + w * 4);
+        defer a.free(src);
+        @memset(src, 0);
+        for (0..h) |y| @memset(src[y * pitch ..][0 .. w * 4], @intCast(y + 1));
+        const buf = try a.alloc(u8, canvas.width * canvas.height * 4);
+        defer a.free(buf);
+        try std.testing.expectError(error.Canceled, canvas.copy(buf, src, w, h, pitch, Owner{ .canceled = true }));
+        try canvas.copy(buf, src, w, h, pitch, Owner{});
+        const x0 = (canvas.width - w) / 2;
+        const y0 = (canvas.height - h) / 2;
+        for (0..canvas.height) |y| {
+            const line = buf[y * canvas.width * 4 ..][0 .. canvas.width * 4];
+            if (y < y0 or y >= y0 + h) {
+                try std.testing.expect(std.mem.allEqual(u8, line, 255));
+            } else {
+                try std.testing.expect(std.mem.allEqual(u8, line[0 .. x0 * 4], 255));
+                try std.testing.expect(std.mem.allEqual(u8, line[x0 * 4 ..][0 .. w * 4], @intCast(y - y0 + 1)));
+                try std.testing.expect(std.mem.allEqual(u8, line[(x0 + w) * 4 ..], 255));
+            }
+        }
+    }
+}
+
 /// Prefer a short printed heading inside a dark frame over texture elsewhere
 /// in a photograph. Sample an uninterrupted light margin, dark surround and
 /// several rows of separated strokes below it. Bound candidate work even on
@@ -347,7 +420,16 @@ fn framedHeading(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype
                 }
                 if (strokes >= 3) marked += 1;
             }
-            if (marked >= 3 and marked * 2 < depth) return .{ .left = left - pad, .right = x + pad, .top = y - pad, .bottom = y + depth };
+            if (marked >= 3 and marked * 2 < depth) {
+                // The stroke probe only finds the top of a heading. A shallow
+                // probe can clip the baseline and be shorter than one vision
+                // patch group. Include at least one full detail tile of real
+                // context, shifting up at the footer boundary. Use this box
+                // for both the actual read and its review coordinates.
+                const height = @max(detail_tile, pad + depth);
+                const bottom = @min(h * 9 / 10, y - pad + height);
+                return .{ .left = left - pad, .right = x + pad, .top = bottom - height, .bottom = bottom };
+            }
         }
     }
     return null;
@@ -383,7 +465,7 @@ pub fn detailForReview(rgba: []const u8, w: u32, h: u32, stride: usize, owner: a
     if (try framedHeading(rgba, w, h, stride, owner)) |box| return .{ .box = box, .sideways = false };
     // A rolling 3x3 tile score bounds scratch independently of page height.
     // Prefer clusters of short, dark strokes to long edges or one busy tile.
-    const edge = 48;
+    const edge = detail_tile;
     // Accumulate both orientations from the same tile. A horizontal-only
     // search tends to prefer background texture over sideways labels.
     const Score = [2]u16;
@@ -461,6 +543,18 @@ test "PDF evidence photo detail requires texture and clustered strokes" {
     };
     const title = (try photoDetail(pixels, 512, 512, 2048, Owner{})).?.box;
     try std.testing.expect(title.left <= 260 and title.right >= 460 and title.top < 290 and title.bottom >= 296 and title.bottom < 320);
+    // A 123 px heading used to produce a 139 x 23 crop. The bottom
+    // boundary must shift the context, never crop the actual strokes.
+    for ([_]usize{ 32, 440 }) |start| {
+        @memset(pixels, 16);
+        for (start..start + 20) |r| for (180..303) |c| {
+            pixels[(r * 512 + c) * 4 + 1] = if (r >= start + 3 and r < start + 7 and c % 8 == 0) 40 else 184;
+        };
+        const box = (try framedHeading(pixels, 512, 512, 2048, Owner{})).?;
+        try std.testing.expectEqual(@as(u32, 139), box.right - box.left);
+        try std.testing.expectEqual(@as(u32, detail_tile), box.bottom - box.top);
+        try std.testing.expect(box.top <= start and box.bottom >= start + 15 and box.bottom <= 512 * 9 / 10);
+    }
 }
 
 pub fn photo(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Photo {

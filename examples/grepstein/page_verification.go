@@ -111,6 +111,14 @@ func (e reviewEvent) explains(r *correctionReceipt, b *pageVerification, text st
 	}
 	generation, err := strconv.ParseUint(b.Generation, 10, 64)
 	prior := e.Verification
+	unchanged := reviewHash([]byte(text)) == r.Text
+	if prior.Reason == "failed_ocr" {
+		if e.Disposition != "corrected" && e.Disposition != "redacted" && e.Disposition != "obscured" || unchanged != (e.Disposition != "corrected") {
+			return false
+		}
+	} else if e.Disposition != "" || unchanged {
+		return false
+	}
 	return err == nil && r.valid() && r.Generation < generation &&
 		r.Event == b.Correction && e.Event == r.Event && e.Transcript == text &&
 		prior.Text == r.Text && prior.Generation == strconv.FormatUint(r.Generation, 10) &&
@@ -168,7 +176,7 @@ func bindTranscript(snapshot ocrSnapshot, first, page int, fragment reviewEvent,
 
 // Reuse the publication traversal so the reviewer sees exactly what will be
 // checked at cutover, including the mapping from original page to PDF window.
-func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, artifact string, doc reviewSource, page int, fragment reviewEvent, view *reviewComparison) (*pageVerification, string, error) {
+func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, artifact string, doc reviewSource, page int, fragment reviewEvent, view *reviewComparison, readOnly bool) (*pageVerification, string, error) {
 	first, valid := doc.window(page)
 	if !valid || doc.Metadata.First != first || doc.Metadata.Last-first >= 100 {
 		return nil, "", errors.New("invalid candidate window")
@@ -178,7 +186,7 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 		manifestCtx = context.WithValue(ctx, reviewCredential{}, key)
 	}
 	endpoint := tableURL + "/documents/" + url.PathEscape(id) + "/artifacts/" + artifact + "?detail=raw"
-	raw, err := corpusRequestWithContext(manifestCtx, client, "GET", endpoint, nil)
+	raw, err := qualificationGet(manifestCtx, client, endpoint)
 	if err != nil {
 		return nil, "", err
 	}
@@ -192,12 +200,20 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 		return nil, "", err
 	}
 	m, err := snapshot.inventory()
-	if err != nil || snapshot.Name != artifact || (artifact == correctedUnits && (snapshot.pinnedPDFDigest() == "" || snapshot.pinnedPDFDigest() != m.PDFDigest || len(failures) != 0)) {
+	if err != nil || snapshot.Name != artifact || (artifact == correctedUnits && (snapshot.pinnedPDFDigest() == "" || snapshot.pinnedPDFDigest() != m.PDFDigest)) {
 		return nil, "", errors.New("unexpected candidate")
 	}
 	var refs comparisonSet
+	var report *failureReport
 	if artifact == correctedUnits {
-		refs, err = loadComparisons(ctx, manifestCtx, client, tableURL, record, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, raw)
+		if len(failures) != 0 {
+			preview := &repairPreview{Generation: strconv.FormatUint(snapshot.Generation, 10)}
+			for _, n := range failures {
+				preview.FailedPages = append(preview.FailedPages, first+(n-1))
+			}
+			report = &failureReport{pages: failures, preview: preview}
+		}
+		refs, err = loadComparisons(ctx, manifestCtx, client, tableURL, record, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, raw, report)
 		if err != nil {
 			return nil, "", err
 		}
@@ -233,13 +249,13 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 	if err != nil {
 		return nil, "", err
 	}
-	if binding == nil {
+	if binding == nil && report == nil {
 		return nil, "", errors.New("no verifiable literal flag on this page")
 	}
 	if err := refs.verify(manifestCtx, client); err != nil {
 		return nil, "", err
 	}
-	latest, err := corpusRequestWithContext(manifestCtx, client, "GET", endpoint, nil)
+	latest, err := qualificationGet(manifestCtx, client, endpoint)
 	if err != nil {
 		return nil, "", err
 	}
@@ -250,18 +266,58 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 	if _, err := after.inventory(); err != nil {
 		return nil, "", err
 	}
+	if report != nil {
+		view.Repair = report.preview
+		view.Primary, view.Secondary = refs.primary.pages[page-first], refs.secondary.pages[page-first]
+		n := page - first + 1
+		if !report.includes(n) {
+			if !readOnly {
+				return nil, "", errors.New("candidate needs OCR repair")
+			}
+			return nil, "", nil
+		}
+		// An edit is always bound to the displayed failed unit and both
+		// comparison snapshots. A fragment can require a longer transcript.
+		preview := report.preview
+		if !reviewDigest.MatchString(preview.comparison) || preview.Text == "" {
+			return nil, "", errors.New("missing failure evidence")
+		}
+		b, err := bindTranscript(snapshot, first, page, fragment, preview.Text, "failed_ocr")
+		if err != nil && fragment.Action == "publish" {
+			b, err = bindTranscript(snapshot, first, page, reviewEvent{}, preview.Text, "failed_ocr")
+			if err == nil {
+				b.Fragment = fragment.Event
+				view.MissingFragment = true
+			}
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		b.withProof(snapshot, reviewProof{Comparison: preview.comparison, Change: preview.change})
+		preview.Binding = b
+		return b, preview.Text, nil
+	}
 	return binding, literal, nil
 }
 
 // Only flagged pages consult the private journal. Hold keys and versions for
 // one window, never transcripts or the corpus-wide decision history.
 type verificationChecks struct {
-	snapshot ocrSnapshot
-	versions map[string]string
-	pages    int
+	readError                     error
+	snapshot                      ocrSnapshot
+	versions                      map[string]string
+	pages                         int
+	redacted, obscured, corrected int
 }
 
 func (c *verificationChecks) check(ctx context.Context, client *http.Client, tableURL, id, version string, raw []byte, first, last, n int, text, reason string, proof reviewProof) error {
+	// Diagnostic scans collect several pages even after a missing decision.
+	// Losing the journal read or the source binding invalidates the window,
+	// not just the page. Never reuse a partly initialized snapshot.
+	if c.readError != nil {
+		return c.readError
+	}
+
 	endpoint, encoded, ok := strings.Cut(tableURL, "/tables/")
 	table, err := url.PathUnescape(encoded)
 	journal := os.Getenv("GREPSTEIN_REVIEW_TABLE")
@@ -273,10 +329,12 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 	page := first + n - 1
 	lookup := func(base, key string, value any) (string, error) {
 		v, err := lookupReview(ctx, client, tableURL, base, key, value)
-		if err == nil {
-			c.versions[base+"/documents/"+url.PathEscape(key)] = v
+		if err != nil {
+			c.readError = err
+			return "", err
 		}
-		return v, err
+		c.versions[base+"/documents/"+url.PathEscape(key)] = v
+		return v, nil
 	}
 	if c.versions == nil {
 		c.versions = make(map[string]string)
@@ -286,7 +344,8 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 		}
 		start, valid := doc.window(page)
 		if json.Unmarshal(raw, &c.snapshot) != nil || !valid || doc.Version != version || doc.URL != c.snapshot.URL || start != first || doc.Metadata.First != first || doc.Metadata.Last != last || last-first >= 100 || c.snapshot.ID != id {
-			return errors.New("unverified source window")
+			c.readError = errors.New("unverified source window")
+			return c.readError
 		}
 	}
 	source, _ := json.Marshal([]any{table, id, version, page})
@@ -310,6 +369,7 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 	if c.snapshot.Name == correctedUnits && (!reviewDigest.MatchString(binding.PDF) || !reviewDigest.MatchString(binding.Comparison)) {
 		return errors.New("missing frozen comparison")
 	}
+	var disposition string
 	if r := proof.Correction; r != nil {
 		var corrected reviewEvent
 		v, err := lookup(ledger, scope+"event:"+r.Event, &corrected)
@@ -319,6 +379,7 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 		if v == "0" || !valid(corrected) || !corrected.explains(r, binding, text) {
 			return errors.New("correction does not match authenticated decision")
 		}
+		disposition = corrected.Disposition
 	}
 	v, err := lookup(ledger, verificationKey(scope, key, c.snapshot.Name), &head)
 	if err != nil {
@@ -337,14 +398,25 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 	if v == "0" || !valid(event) || event.Event != head.Event || event.At != head.At {
 		return errors.New("unverified journal event")
 	}
+	switch disposition {
+	case "redacted":
+		c.redacted++
+	case "obscured":
+		c.obscured++
+	case "corrected":
+		c.corrected++
+	}
 	c.pages++
 	return nil
 }
 
 func (c *verificationChecks) recheck(ctx context.Context, client *http.Client) error {
+	if c.readError != nil {
+		return c.readError
+	}
 	for endpoint, version := range c.versions {
 		var h http.Header
-		_, err := corpusRequestHeaders(ctx, client, "GET", endpoint+"?fields=version", nil, nil, &h)
+		_, err := qualificationGetHeaders(ctx, client, endpoint+"?fields=version", &h)
 		var upstream *corpusHTTPError
 		if errors.As(err, &upstream) && upstream.StatusCode == 404 && version == "0" {
 			continue
@@ -356,9 +428,23 @@ func (c *verificationChecks) recheck(ctx context.Context, client *http.Client) e
 	return nil
 }
 
+// Only the selected failed page can receive a repair binding. Other pages
+// remain read-only until the whole window has converged without failures.
+type repairPreview struct {
+	Binding     *pageVerification `json:"binding,omitempty"`
+	SolidPanel  bool              `json:"solid_panel,omitempty"`
+	comparison  string
+	change      string
+	Generation  string            `json:"generation"`
+	FailedPages []int             `json:"failed_pages"`
+	Text        string            `json:"text"`
+	Suggestions *reviewCandidates `json:"review_evidence,omitempty"`
+}
+
 // Keep witnesses out of the public row and of the journal key. The event
 // binds both texts by digest. Only the authenticated preview returns them.
 type reviewComparison struct {
+	Repair          *repairPreview `json:"-"`
 	correction      *correctionReceipt
 	Suggestions     *reviewCandidates `json:"review_evidence,omitempty"`
 	Retained        *retainedReading  `json:"retained_literal,omitempty"`
@@ -385,10 +471,30 @@ type transcriptSeed struct {
 }
 
 type transcriptEdit struct {
-	PDF   string `json:"pdf_sha256"`
-	Prior string `json:"text_sha256"`
-	Event string `json:"event"`
-	Text  string `json:"text"`
+	Disposition string `json:"disposition,omitempty"`
+	PDF         string `json:"pdf_sha256"`
+	Prior       string `json:"text_sha256"`
+	Event       string `json:"event"`
+	Text        string `json:"text"`
+}
+
+// Keep historical event identities byte-for-byte stable. A disposition
+// belongs only to a failed-page decision. A reviewer must supply a changed
+// reading or explicitly preserve every byte of the prior literal evidence.
+func (c reviewCommand) validEdit(original string) bool {
+	if c.Verification == nil {
+		return false
+	}
+	if c.Verification.Reason != "failed_ocr" {
+		return c.Disposition == "" && c.Transcript != original
+	}
+	switch c.Disposition {
+	case "corrected":
+		return c.Transcript != original
+	case "obscured", "redacted":
+		return c.Transcript == original
+	}
+	return false
 }
 
 func (e reviewEvent) replacement(original string, fragments reviewEvent) (*transcriptSeed, error) {
@@ -396,7 +502,7 @@ func (e reviewEvent) replacement(original string, fragments reviewEvent) (*trans
 	if b == nil || b.Artifact != correctedUnits || !reviewDigest.MatchString(b.Comparison) ||
 		!reviewDigest.MatchString(b.PDF) || !reviewDigest.MatchString(e.Event) ||
 		b.Text != reviewHash([]byte(original)) || b.Page != e.Page || b.First < 1 || b.Page < b.First ||
-		b.Fragment != fragments.Event || e.Transcript == original || len(e.Transcript) > 65536 ||
+		b.Fragment != fragments.Event || !e.validEdit(original) || len(e.Transcript) > 65536 ||
 		strings.TrimSpace(e.Transcript) == "" || strings.ContainsRune(e.Transcript, '\uFFFD') {
 		return nil, errors.New("invalid replacement")
 	}
@@ -435,6 +541,6 @@ func (e reviewEvent) replacement(original string, fragments reviewEvent) (*trans
 	}
 	var seed transcriptSeed
 	seed.Value.Repair.Generation, seed.Value.Repair.Fingerprint = gen, b.Fingerprint
-	seed.Value.Units = []transcriptPage{{n, transcriptEdit{b.PDF, b.Text, e.Event, e.Transcript}}}
+	seed.Value.Units = []transcriptPage{{n, transcriptEdit{Disposition: e.Disposition, PDF: b.PDF, Prior: b.Text, Event: e.Event, Text: e.Transcript}}}
 	return &seed, nil
 }

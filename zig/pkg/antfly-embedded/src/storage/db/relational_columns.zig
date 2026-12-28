@@ -1749,7 +1749,7 @@ fn planRange(txn: *store_mod.DocStore.Txn, alloc: alloc_type, range: Range, from
             break;
         }
         if (item.value.len != @sizeOf(keys.ColumnarDirtyRecord)) return error.InvalidColumnSegment;
-        if (from.len != 0 and !opts.inclusive_from and std.mem.eql(u8, id, from)) {
+        if (opts.excludesFromKey(from, id)) {
             entry = try cursor.next();
             continue;
         }
@@ -3127,7 +3127,7 @@ pub fn scan(db: anytype, alloc: alloc_type, txn: *store_mod.DocStore.Txn, from: 
                 if (opts.limit > 0 and progress.delivered >= opts.limit) return true;
                 if (replaced) continue;
                 if (!matched[i] or !byte_range.contains(row.key) or std.mem.order(u8, row.key, from) == .lt or
-                    (from.len != 0 and !opts.inclusive_from and std.mem.eql(u8, row.key, from))) continue;
+                    opts.excludesFromKey(from, row.key)) continue;
                 if (to.len != 0 and (if (opts.exclusive_to) std.mem.order(u8, row.key, to) != .lt else std.mem.order(u8, row.key, to) == .gt)) continue;
                 if (ttl_ns != 0 and row.timestamp != 0 and @import("../ttl.zig").isExpired(row.timestamp, ttl_ns, now_ns)) continue;
                 var projected: ?[]u8 = null;
@@ -3211,8 +3211,20 @@ fn excludeReplaced(txn: *store_mod.DocStore.Txn, alloc: alloc_type, rows: []cons
     }
 }
 
+test "relational columnar model replay resumes after an empty document identifier" {
+    const bounds = types.ByteRange{ .start = "", .end = "" };
+    var row = Row{ .key = "", .hash = @splat(0), .timestamp = 0 };
+    try std.testing.expect(eligibleRow(row, "", "", bounds, .{}, 0, 0));
+    const resume_opts = types.ScanOptions{ .resume_from_key = true };
+    try std.testing.expect(!eligibleRow(row, "", "", bounds, resume_opts, 0, 0));
+    row.key = "\x00";
+    try std.testing.expect(eligibleRow(row, "", "", bounds, resume_opts, 0, 0));
+    try std.testing.expect(!eligibleRow(row, row.key, "", bounds, .{}, 0, 0));
+    try std.testing.expect(eligibleRow(row, row.key, "", bounds, .{ .inclusive_from = true }, 0, 0));
+}
+
 fn eligibleRow(row: Row, from: []const u8, to: []const u8, byte_range: types.ByteRange, opts: types.ScanOptions, ttl_ns: u64, now_ns: u64) bool {
-    if (!byte_range.contains(row.key) or std.mem.order(u8, row.key, from) == .lt or (from.len != 0 and !opts.inclusive_from and std.mem.eql(u8, row.key, from))) return false;
+    if (!byte_range.contains(row.key) or std.mem.order(u8, row.key, from) == .lt or opts.excludesFromKey(from, row.key)) return false;
     if (to.len != 0 and (if (opts.exclusive_to) std.mem.order(u8, row.key, to) != .lt else std.mem.order(u8, row.key, to) == .gt)) return false;
     return ttl_ns == 0 or row.timestamp == 0 or !@import("../ttl.zig").isExpired(row.timestamp, ttl_ns, now_ns);
 }
@@ -3337,7 +3349,7 @@ fn scanPrimaryRange(db: anytype, alloc: alloc_type, txn: *store_mod.DocStore.Txn
             // Key bounds precede schema lookup and checksum/decode: damage in
             // a neighboring row must not fail this bounded query.
             if (!self.byte_range.contains(id) or std.mem.order(u8, id, self.from) == .lt or
-                (self.from.len != 0 and !self.opts.inclusive_from and std.mem.eql(u8, id, self.from))) return .@"continue";
+                self.opts.excludesFromKey(self.from, id)) return .@"continue";
             if (self.to.len != 0 and (if (self.opts.exclusive_to) std.mem.order(u8, id, self.to) != .lt else std.mem.order(u8, id, self.to) == .gt)) return .stop;
             if (self.opts.columnar_stats) |stats| stats.primary_rows_read += 1;
             const version = try codec.rowSchemaVersion(value);

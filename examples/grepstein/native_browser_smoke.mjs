@@ -55,9 +55,22 @@ try {
   await page.waitForFunction(() => {const p=document.querySelector('audio');return p && p.readyState >= 1;});
   assert.ok(await player.evaluate(p=>Number.isFinite(p.duration) && p.duration>0));
  }
- await cards.first().locator('summary').click();
- assert.ok(await cards.first().locator('pre').isVisible());
- await cards.first().locator('summary').click();
+ const kind = profile === 'transcription' ? 'timestamp' : profile === 'images' ? 'image' : 'page';
+ const evidence = cards.first().locator('details').filter({has:page.getByText('Source and '+kind+' evidence', {exact:true})});
+ await evidence.locator('summary').click();
+ assert.ok(await evidence.locator('pre').isVisible());
+ await evidence.locator('summary').click();
+ if (profile === 'pdf') {
+  // A result can have one transcription per hit and a separate evidence panel.
+  const review = cards.first().locator('summary').filter({hasText:/^Review transcription · page /}).first();
+  const frame = cards.first().locator('iframe');
+  assert.equal(await frame.count(), 0);
+  await review.click();
+  await frame.waitFor();
+  assert.equal(new URL(await frame.getAttribute('src'), url).hash, new URL(href, url).hash);
+  await review.click();
+  await frame.waitFor({state:'detached'});
+ }
  await page.screenshot({path:join(artifacts,'native-'+profile+'.png'),fullPage:true});
  await page.getByRole('textbox', {name:'Search records'}).fill('zzznomatchfixture');
  await page.getByRole('button', {name:'Search',exact:true}).click();

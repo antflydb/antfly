@@ -3138,18 +3138,47 @@ pub fn validateCompleteDatabaseImageAlloc(alloc: Allocator, store: *DocStore) !v
 }
 
 pub fn validateCompleteDatabaseImageWithCohort(alloc: Allocator, store: *DocStore, cohort: ?CohortProof) !void {
-    return validateCompleteDatabaseImageWithProofs(alloc, store, cohort, null, false);
+    _ = try validateCompleteDatabaseImageWithProofs(alloc, store, cohort, null, false);
 }
 pub fn validateCompleteSourceCopyImage(alloc: Allocator, store: *DocStore, proof: SourceCopyProof) !void {
-    return validateCompleteDatabaseImageWithProofs(alloc, store, null, proof, false);
+    _ = try validateCompleteDatabaseImageWithProofs(alloc, store, null, proof, false);
 }
 /// Complete embedded images retain all local constraint owners and namespace
 /// identities together. They need no table-transfer proof, but must pass the
 /// same primary identity coverage and public/compiled schema checks.
 pub fn validateCompleteEmbeddedDatabaseImageAlloc(alloc: Allocator, store: *DocStore) !void {
-    return validateCompleteDatabaseImageWithProofs(alloc, store, null, null, true);
+    _ = try validateCompleteDatabaseImageWithProofs(alloc, store, null, null, true);
 }
-fn validateCompleteDatabaseImageWithProofs(alloc: Allocator, store: *DocStore, cohort: ?CohortProof, source_copy: ?SourceCopyProof, embedded_database: bool) !void {
+
+pub const ImportImage = union(enum) {
+    portable: ?CohortProof,
+    embedded,
+};
+
+/// Portable images retain document incarnations but omit the source journal.
+/// Use the existing identity validation pass to order the first local replay
+/// after every creation and deletion. Never import source replay entries.
+pub fn prepareDatabaseImport(alloc: Allocator, store: *DocStore, image: ImportImage) !u64 {
+    const last = switch (image) {
+        .embedded => try validateCompleteDatabaseImageWithProofs(alloc, store, null, null, true),
+        .portable => |cohort| validateCompleteDatabaseImageWithProofs(alloc, store, cohort, null, false) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidBackupRequest,
+        },
+    };
+    // The next append must itself be able to persist its successor.
+    if (last >= std.math.maxInt(u64) - 1) return error.InvalidBackupRequest;
+    return last + 1;
+}
+
+/// For disposable, unpublished destinations. Live publication installs
+/// the floor under the same apply fence as the validated staged generation.
+pub fn finishDatabaseImport(alloc: Allocator, store: *DocStore, image: ImportImage) !void {
+    const floor = try prepareDatabaseImport(alloc, store, image);
+    if (floor > 1) try store.ensureReplayNextSequenceAtLeast(floor);
+}
+
+fn validateCompleteDatabaseImageWithProofs(alloc: Allocator, store: *DocStore, cohort: ?CohortProof, source_copy: ?SourceCopyProof, embedded_database: bool) !u64 {
     const raw_source = store.get(alloc, source_copy_proof_key) catch |err| switch (err) {
         error.NotFound => null,
         else => return err,
@@ -3166,7 +3195,7 @@ fn validateCompleteDatabaseImageWithProofs(alloc: Allocator, store: *DocStore, c
     if (cohort) |proof| {
         if (!std.mem.eql(u8, raw_proof orelse return error.BackupIntegrityFailure, &try proof.encode())) return error.BackupIntegrityFailure;
     } else if (raw_proof != null) return error.CoordinatedConstraintPortableBackupUnsupported;
-    try doc_identity.validatePrimaryDocumentCoverageAlloc(alloc, store);
+    const generation = try doc_identity.validatePrimaryDocumentCoverageAndGenerationAlloc(alloc, store);
 
     const runtime_schema = try storage_schema.loadSchema(store, alloc);
     defer if (runtime_schema) |schema| storage_schema.freeSchema(alloc, schema);
@@ -3202,6 +3231,7 @@ fn validateCompleteDatabaseImageWithProofs(alloc: Allocator, store: *DocStore, c
             if (!schemas_match) return error.InvalidBackupRequest;
         }
     }
+    return generation;
 }
 
 /// Visits the verified logical portable blocks of either AFB1 or AFB2. This is

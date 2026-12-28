@@ -274,6 +274,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "httpx antfly scan reports a stale owner descriptor as temporarily unavailable",
         "httpx multi batch route uses the batch commit hook and public response contract",
         "httpx stable transaction commit durably hands off recovery before acknowledgement",
+        "httpx model replacement advertises its reader independently of the batch protocol",
+        "httpx model replacement owns responses and fences the observed catalog",
         "public transaction preparation generation transition is retryable without outcome claims",
         "httpx shared registrar keeps root probes and rejects removed data aliases",
         "httpx storage maintenance routes call typed operations directly",
@@ -1041,7 +1043,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     write_implementation_imports.runtime = @import("lake_execution_tests.zig").sourceImports(b, antfly_imports);
     write_implementation_imports.configure(b, write_implementation_module, true, true);
     write_implementation_module.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
-    const artifact_policy_local_filters = &.{ "enrichment shorthand local PUT", "privacy reprocess continuations" };
+    const artifact_policy_local_filters = &.{ "enrichment shorthand local PUT", "privacy reprocess continuations", "artifact replay defers" };
     const artifact_policy_local_tests = b.addTest(.{
         .root_module = write_implementation_module,
         .filters = artifact_policy_local_filters,

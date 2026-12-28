@@ -93,39 +93,52 @@ pub const PendingDocumentGroup = struct {
 
     // Null means at least one ordinary source mutation needs the full plan.
     // Scoped wakes union producer paths when multiple consumers share a row.
-    producers: ?std.StringHashMapUnmanaged(Consumers) = null,
+    producers: ?std.StringHashMapUnmanaged(Selection) = null,
     // Map keys and consumers live exactly as long as the scope. A later
     // ordinary mutation releases them even within an unbounded read.
     strings: std.heap.ArenaAllocator.State = .init,
 
-    // A journal record belongs to one admission or one receipt owner.
-    // Only an unbounded reader merging records needs a separate list.
-    const Consumers = union(enum) {
+    // The resumable worker sees one owner or model per producer. Keep
+    // that path inline. Only an unbounded reader merging distinct records
+    // ever needs a combined selection.
+    const ModelTarget = change_journal_mod.ModelTarget;
+    const Selection = union(enum) {
         empty,
         one: []const u8,
-        many: std.ArrayListUnmanaged([]const u8),
+        model: *const ModelTarget,
+        many: *Combined,
 
-        fn slice(self: *const @This()) []const []const u8 {
+        const Combined = struct {
+            owners: std.ArrayListUnmanaged([]const u8) = .empty,
+            target: ?ModelTarget = null,
+        };
+
+        fn consumers(self: *const @This()) []const []const u8 {
             return switch (self.*) {
-                .empty => &.{},
+                .empty, .model => &.{},
                 .one => |*index| index[0..1],
-                .many => |list| list.items,
+                .many => |list| list.owners.items,
             };
         }
 
-        fn add(self: *@This(), alloc: Allocator, owner: []const u8) !void {
-            for (self.slice()) |index| if (std.mem.eql(u8, index, owner)) return;
-            const owned = try alloc.dupe(u8, owner);
-            errdefer alloc.free(owned);
-            switch (self.*) {
-                .empty => self.* = .{ .one = owned },
-                .one => |previous| {
-                    var list = std.ArrayListUnmanaged([]const u8).empty;
-                    try list.appendSlice(alloc, &.{ previous, owned });
-                    self.* = .{ .many = list };
-                },
-                .many => |*list| try list.append(alloc, owned),
+        fn merge(self: *@This(), alloc: Allocator, index: ?[]const u8, target: ?*const ModelTarget) !void {
+            if (index == null and target == null) return;
+            if (index) |owner| {
+                for (self.consumers()) |seen| if (std.mem.eql(u8, seen, owner)) return;
+                if (self.* == .empty) {
+                    self.* = .{ .one = try alloc.dupe(u8, owner) };
+                    return;
+                }
             }
+            if (self.* != .many) {
+                const combined = try alloc.create(Combined);
+                combined.* = .{};
+                try combined.owners.appendSlice(alloc, self.consumers());
+                if (self.* == .model) combined.target = self.model.*;
+                self.* = .{ .many = combined };
+            }
+            if (index) |owner| try self.many.owners.append(alloc, try alloc.dupe(u8, owner));
+            if (target) |digest| self.many.target = digest.*;
         }
     };
 
@@ -134,14 +147,23 @@ pub const PendingDocumentGroup = struct {
         return names.contains(name);
     }
 
+    pub fn modelTarget(self: *const PendingDocumentGroup, name: []const u8) ?*const ModelTarget {
+        const producers = self.producers orelse return null;
+        return switch (producers.get(name) orelse return null) {
+            .model => |target| target,
+            .many => |list| if (list.target) |*target| target else null,
+            else => null,
+        };
+    }
+
     pub fn receiptConsumers(self: *const PendingDocumentGroup, name: []const u8) ?[]const []const u8 {
         const producers = self.producers orelse return null;
         const consumers = producers.getPtr(name) orelse return null;
-        const values = consumers.slice();
+        const values = consumers.consumers();
         return if (values.len == 0) null else values;
     }
 
-    fn addProducer(self: *@This(), alloc: Allocator, producer: change_journal_mod.ReplayProducer) !void {
+    fn addProducer(self: *@This(), alloc: Allocator, producer: change_journal_mod.ReplayProducer, model: ?*const ModelTarget) !void {
         const names = if (self.producers) |*owned| owned else return;
         var strings = self.strings.promote(alloc);
         defer self.strings = strings.state;
@@ -151,7 +173,7 @@ pub const PendingDocumentGroup = struct {
             entry.key_ptr.* = try strings.allocator().dupe(u8, producer.name);
             entry.value_ptr.* = .empty;
         }
-        if (producer.index) |owner| try entry.value_ptr.add(strings.allocator(), owner);
+        try entry.value_ptr.merge(strings.allocator(), producer.index, model);
     }
 
     fn addOutputs(self: *@This(), alloc: Allocator, outputs: *change_journal_mod.ReplaySelections.Outputs) !void {
@@ -165,13 +187,13 @@ pub const PendingDocumentGroup = struct {
                 try outputs.retain(strings.allocator());
                 while (try outputs.next()) |producer| {
                     const entry = names.getOrPutAssumeCapacity(producer.name);
-                    entry.value_ptr.* = if (producer.index) |index| .{ .one = index } else .empty;
+                    entry.value_ptr.* = if (outputs.model) |target| .{ .model = target } else if (producer.index) |index| .{ .one = index } else .empty;
                 }
                 return;
             }
         }
         // Merged records retain only additional names and owners.
-        while (try outputs.next()) |producer| try self.addProducer(alloc, producer);
+        while (try outputs.next()) |producer| try self.addProducer(alloc, producer, outputs.model);
     }
 
     fn clearProducers(self: *PendingDocumentGroup, alloc: Allocator) void {
@@ -453,7 +475,7 @@ pub const Source = struct {
                     const producer = try change_journal_mod.ReplayProducer.decode(key) orelse continue;
                     const group = ctx.rows.get(producer.document) orelse continue;
                     if (group.producers == null) group.producers = .empty;
-                    try group.addProducer(ctx.alloc, producer);
+                    try group.addProducer(ctx.alloc, producer, null);
                 }
             }
         };
@@ -891,6 +913,7 @@ fn primaryStoreCollectEnrichmentDocumentGroups(ptr: *anyopaque, alloc: Allocator
 
 const EnrichmentGroupContext = struct {
     resumable: bool = false,
+    models_pending: bool = false,
     alloc: Allocator,
     pending: *std.StringHashMapUnmanaged(PendingDocumentGroup),
     scratch: *change_journal_mod.BorrowedBinaryRecordScratch,
@@ -905,18 +928,11 @@ const EnrichmentGroupContext = struct {
             });
             defer ctx.scratch.trimRetainedCapacity(ctx.alloc, 64 * 1024);
             if (!recordHasEnrichmentHint(record)) return;
-            // An ordinary write subsumes every previous wake. A narrower
-            // record cannot do that. Stop before mutating any row in such
-            // a record so a retry or partial cursor cannot lose earlier
-            // producers, consumer guards, or a full source mutation.
-            if (ctx.resumable and record.changed_artifact_keys.len != 0 and ctx.pending.count() != 0) {
-                for (record.changed_doc_keys) |key| {
-                    if (ctx.pending.contains(key)) return error.StopReplayChunk;
-                }
-            }
+            try ctx.checkOverlap(record.changed_doc_keys, record.changed_artifact_keys.len != 0);
             // Retain only the returned group's unique keys; input payloads
             // and scratch descriptors are borrowed through this callback.
             if (try change_journal_mod.ReplaySelections.open(record)) |selections| {
+                if (selections.model != null) ctx.models_pending = true;
                 var rows = selections;
                 for (record.changed_doc_keys, 0..) |doc, i| {
                     var outputs = try rows.next(doc, i + 1 == record.changed_doc_keys.len);
@@ -934,7 +950,7 @@ const EnrichmentGroupContext = struct {
                     const producer = try change_journal_mod.ReplayProducer.decode(key) orelse return error.InvalidBinaryRecord;
                     const group = ctx.pending.getPtr(producer.document) orelse return error.InvalidBinaryRecord;
                     if (group.sequence != sequence) return error.InvalidBinaryRecord;
-                    try group.addProducer(ctx.alloc, producer);
+                    try group.addProducer(ctx.alloc, producer, null);
                 }
                 for (record.changed_doc_keys) |key| {
                     if (ctx.pending.getPtr(key).?.producers) |names| if (names.count() == 0) return error.InvalidBinaryRecord;
@@ -963,7 +979,25 @@ const EnrichmentGroupContext = struct {
             var record = try change_journal_mod.decodeRecord(ctx.alloc, payload);
             defer record.deinit();
             if (!recordHasEnrichmentHint(record.record)) return;
+            try ctx.checkOverlap(record.record.changed_doc_keys, false);
             for (record.record.changed_doc_keys) |key| try appendPendingDocumentGroup(ctx.alloc, ctx.pending, sequence, key);
+        }
+    }
+
+    // A retry must be reconstructible from its single journal record.
+    // A narrower wake cannot replace an earlier one. Conversely, an
+    // ordinary backfill covers all producers but cannot authorize replacing
+    // an already accepted model output. Stop before changing the first
+    // group in either overlapping record. Keep ordinary-only scans cheap.
+    fn checkOverlap(ctx: *const @This(), documents: []const []const u8, scoped: bool) !void {
+        if (!ctx.resumable or (!scoped and !ctx.models_pending) or ctx.pending.count() == 0) return;
+        for (documents) |key| {
+            const prior = ctx.pending.getPtr(key) orelse continue;
+            if (scoped) return error.StopReplayChunk;
+            const producers = prior.producers orelse continue;
+            // Resumable groups never combine two scoped records.
+            var values = producers.valueIterator();
+            while (values.next()) |selection| if (selection.* == .model) return error.StopReplayChunk;
         }
     }
 };
@@ -2220,6 +2254,132 @@ test "replay source enrichment bounds producer selections by unique document byt
             } else try std.testing.expect(owners == null);
         }
     }
+}
+
+test "content aware OCR local model replay survives a later document backfill without a source change" {
+    const a = std.testing.allocator;
+    var journal = try change_journal_mod.Journal.open("model-before-backfill", .{ .backend = .lsm_memory });
+    defer journal.close();
+    const source = Source.fromJournal(&journal);
+    const target: change_journal_mod.ModelTarget = .{ .generation = 5, .epoch = 0, .digest = @splat(3) };
+    const selected = try change_journal_mod.prepareModelReplay(a, "brief", target.epoch, .{ .generation = target.generation, .rows = &.{.{ .document = "one", .target = target.digest }} });
+    defer a.free(selected);
+    try change_journal_mod.finalizePreparedRecordSequence(selected, 1);
+    _ = try journal.appendOpaque(selected);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for ([_][]const u8{ "other", "one" }, 2..) |doc, sequence| {
+        const raw = try change_journal_mod.prepareProducerReplay(&arena, &.{.{ .kind = .asset, .index_name = "brief", .doc_key = doc }}, .document);
+        try change_journal_mod.finalizePreparedRecordSequence(raw, sequence);
+        _ = try journal.appendOpaque(raw);
+    }
+    const wave = try source.collectEnrichmentDocumentGroupsWindow(a, 0, .{ .resumable = true });
+    defer freePendingDocumentGroups(a, wave.groups);
+    try std.testing.expectEqual(@as(u64, 2), wave.last_sequence);
+    try std.testing.expectEqual(@as(usize, 2), wave.groups.len);
+    try std.testing.expectEqual(target, wave.groups[0].modelTarget("brief").?.*);
+    const tail = try source.collectEnrichmentDocumentGroupsWindow(a, wave.last_sequence, .{ .resumable = true });
+    defer freePendingDocumentGroups(a, tail.groups);
+    try std.testing.expectEqual(@as(u64, 3), tail.last_sequence);
+    try std.testing.expectEqual(@as(usize, 1), tail.groups.len);
+    try std.testing.expect(tail.groups[0].producers == null);
+}
+
+test "content aware OCR model replay page keeps per-row targets through a partial retry" {
+    const a = std.testing.allocator;
+    var journal = try change_journal_mod.Journal.open("model-page", .{ .backend = .lsm_memory });
+    defer journal.close();
+    const source = Source.fromJournal(&journal);
+    const rows = [_]@import("../artifact_publication.zig").InvocationPage.Row{
+        .{ .document = "", .target = @splat(1) },
+        .{ .document = "doc\x00", .target = @splat(2) },
+        .{ .document = "doc\xff", .target = @splat(3) },
+    };
+    {
+        const payload = try change_journal_mod.prepareModelReplay(a, "brief", 7, .{ .generation = 19, .catalog_revision = 71, .rows = &rows });
+        defer a.free(payload);
+        const single = try change_journal_mod.prepareModelReplay(a, "brief", 7, .{ .generation = 19, .catalog_revision = 71, .rows = rows[0..1] });
+        defer a.free(single);
+        // The per-row growth is exactly a length-prefixed ID and a digest.
+        try std.testing.expectEqual(single.len + 2 * (4 + 4 + 32), payload.len);
+        var decoded = try change_journal_mod.decodeBinaryRecordBorrowed(a, payload);
+        defer decoded.deinit();
+        var truncated = decoded.record;
+        const header = truncated.changed_artifact_keys[0];
+        truncated.changed_artifact_keys = &.{header[0 .. header.len - 1]};
+        try std.testing.expectError(error.InvalidBinaryRecord, change_journal_mod.ReplaySelections.open(truncated));
+        const Check = struct {
+            fn run(alloc: Allocator, raw: []const u8) !void {
+                var scratch: change_journal_mod.BorrowedBinaryRecordScratch = .{};
+                defer scratch.deinit(alloc);
+                var pending = std.StringHashMapUnmanaged(PendingDocumentGroup).empty;
+                defer cleanupPendingDocumentGroupMap(alloc, &pending);
+                var ctx = EnrichmentGroupContext{ .alloc = alloc, .pending = &pending, .scratch = &scratch };
+                try EnrichmentGroupContext.consume(&ctx, 1, raw);
+                try std.testing.expectEqual(@as(u32, 3), pending.count());
+                try std.testing.expectEqual(@as(u8, 1), pending.get("").?.modelTarget("brief").?.digest[0]);
+            }
+        };
+        try std.testing.checkAllAllocationFailures(a, Check.run, .{payload});
+        try change_journal_mod.finalizePreparedRecordSequence(payload, 1);
+        _ = try journal.appendOpaque(payload);
+    }
+    const wave = try source.collectEnrichmentDocumentGroupsWindow(a, 0, .{ .resumable = true, .max_document_groups = 1 });
+    defer freePendingDocumentGroups(a, wave.groups);
+    try std.testing.expectEqual(rows.len, wave.groups.len);
+    for (rows, wave.groups) |row, group| {
+        try std.testing.expectEqualStrings(row.document, group.doc_key);
+        const selected = group.modelTarget("brief").?;
+        try std.testing.expectEqual(row.target, selected.digest);
+        try std.testing.expectEqual(@as(u64, 7), selected.epoch);
+        try std.testing.expectEqual(@as(u64, 19), selected.generation);
+        try std.testing.expectEqual(@as(u64, 71), selected.catalog_revision);
+        try std.testing.expect(group.modelTarget("other") == null);
+    }
+    const retry = try a.alloc(PendingDocumentGroup, 1);
+    retry[0] = .{ .doc_key = try a.dupe(u8, rows[1].document), .sequence = 1 };
+    defer freePendingDocumentGroups(a, retry);
+    try source.restoreRetrySelections(a, retry);
+    try std.testing.expectEqual(wave.groups[1].modelTarget("brief").?.*, retry[0].modelTarget("brief").?.*);
+}
+
+test "content aware OCR replay source enrichment keeps model targets isolated across retries and merged index owners" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var journal = try change_journal_mod.Journal.open("model-selection", .{ .backend = .lsm_memory });
+    defer journal.close();
+    const source = Source.fromJournal(&journal);
+    const refs = [_]@import("../enrichment/enrichment_types.zig").GeneratedEnrichmentRef{
+        .{ .kind = .asset, .index_name = "brief", .doc_key = "doc" },
+        .{ .kind = .asset, .index_name = "other", .doc_key = "doc" },
+    };
+    const target: change_journal_mod.ModelTarget = .{ .generation = 5, .epoch = 2, .digest = @splat(3) };
+    try std.testing.expectError(error.InvalidBatchRequest, change_journal_mod.prepareProducerReplay(&arena, &refs, .{ .model = &target }));
+    for (1..4) |sequence| {
+        const payload = if (sequence == 2)
+            try change_journal_mod.prepareProducerReplay(&arena, refs[0..1], .{ .model = &target })
+        else
+            try change_journal_mod.prepareProducerReplay(&arena, &refs, .{ .producers = if (sequence == 1) "text" else "graph" });
+        try change_journal_mod.finalizePreparedRecordSequence(payload, sequence);
+        _ = try journal.appendOpaque(payload);
+    }
+    _ = arena.reset(.free_all);
+    const wave = try source.collectEnrichmentDocumentGroupsWindow(a, 0, .{ .resumable = true });
+    defer freePendingDocumentGroups(a, wave.groups);
+    try std.testing.expectEqual(@as(u64, 1), wave.last_sequence);
+    try std.testing.expect(wave.groups[0].modelTarget("brief") == null);
+    const retry = try a.alloc(PendingDocumentGroup, 1);
+    retry[0] = .{ .doc_key = try a.dupe(u8, "doc"), .sequence = 2 };
+    defer freePendingDocumentGroups(a, retry);
+    try source.restoreRetrySelections(a, retry);
+    try std.testing.expectEqual(target, retry[0].modelTarget("brief").?.*);
+    try std.testing.expect(retry[0].receiptConsumers("brief") == null and !retry[0].includesProducer("other"));
+    const merged = try source.collectEnrichmentDocumentGroupsWindow(a, 0, .{});
+    defer freePendingDocumentGroups(a, merged.groups);
+    try std.testing.expectEqual(target, merged.groups[0].modelTarget("brief").?.*);
+    try std.testing.expect(merged.groups[0].modelTarget("other") == null);
+    try std.testing.expectEqual(@as(usize, 2), merged.groups[0].receiptConsumers("brief").?.len);
 }
 
 test "replay source enrichment rejects incomplete or extra producer lists and frees partial groups" {

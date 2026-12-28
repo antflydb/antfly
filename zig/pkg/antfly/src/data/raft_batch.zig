@@ -21,6 +21,7 @@ const internal_batch_forwarding = @import("../api/internal_batch_forwarding.zig"
 
 pub const acknowledge_many_protocol_version = @import("../common/data_raft_protocol.zig").batch_acknowledge_many_protocol_version;
 pub const protocol_version = internal_batch_forwarding.raft_batch_protocol_version;
+const maximum_decodable_version = @import("../common/data_raft_protocol.zig").maximum_decodable_batch_protocol_version;
 pub const artifact_catalog_protocol_version = internal_batch_forwarding.raft_batch_artifact_catalog_protocol_version;
 pub const timestamp_protocol_version = internal_batch_forwarding.raft_batch_timestamp_protocol_version;
 pub const activation_barrier_protocol_version = internal_batch_forwarding.raft_batch_activation_barrier_protocol_version;
@@ -165,7 +166,7 @@ pub fn decode(alloc: std.mem.Allocator, payload: []const u8) !OwnedReplicatedBat
             return error.InvalidReplicatedBatch;
         }
         const version: u16 = @intCast(barrier_value.integer);
-        if (version > protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
+        if (version > maximum_decodable_version) return error.UnsupportedRaftBatchProtocolVersion;
         if (batch_value != .null) return error.InvalidReplicatedBatch;
         return .{
             .table_name = table_name,
@@ -274,10 +275,18 @@ fn consumerTests() type {
         }
 
         test "raft protocol barrier rejects unsupported future versions" {
+            // A v0.3 model activation from before the split remains
+            // readable. New proposals never emit that barrier.
+            const prior = "{\"table\":\"docs\",\"protocol_barrier\":38,\"batch\":null}";
+            var decoded = try decode(std.testing.allocator, prior);
+            defer decoded.deinit(std.testing.allocator);
+            try std.testing.expectEqual(@as(u16, 38), decoded.protocol_barrier_version.?);
+            try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, encodeProtocolBarrier(std.testing.allocator, "docs", 38));
+
             const encoded = try std.fmt.allocPrint(
                 std.testing.allocator,
                 "{{\"table\":\"docs\",\"protocol_barrier\":{d},\"batch\":null}}",
-                .{protocol_version + 1},
+                .{maximum_decodable_version + 1},
             );
             defer std.testing.allocator.free(encoded);
             try std.testing.expectError(

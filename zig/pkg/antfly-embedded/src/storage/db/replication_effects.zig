@@ -77,10 +77,17 @@ pub const BatchMutationPayload = struct {
 };
 
 const graph_apply_envelope_version: u32 = 21;
+// Keep the model reader envelope in sync with main. Versions 24–60
+// describe unrelated protocols. Backporting 61 does not grant those
+// capabilities. The inner schema is still the original v0.3 control.
+const model_rotation_reader: u32 = 61;
 
 fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 {
     var payload = input;
-    if (db_types.requiresGraphRelationshipProtocol(payload.request)) {
+    if (db_types.requiresModelRotationReader(payload.request)) {
+        payload.apply_schema_version = payload.schema_version;
+        payload.schema_version = model_rotation_reader;
+    } else if (db_types.requiresGraphRelationshipProtocol(payload.request)) {
         payload.apply_schema_version = payload.schema_version;
         payload.schema_version = graph_apply_envelope_version;
     }
@@ -90,7 +97,7 @@ fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 
 /// Unwrap only after checking both the outer capability and inner schema.
 /// Existing receipt validators continue to own each control's apply contract.
 fn unwrapSchemaVersion(version: *u32, inner: *?u32) !void {
-    if (version.* == graph_apply_envelope_version or version.* == 20) {
+    if (version.* == model_rotation_reader or version.* == graph_apply_envelope_version or version.* == 20) {
         const apply = inner.* orelse return error.UnsupportedBatchMutationPayloadVersion;
         if (apply == 0 or apply >= 20) return error.UnsupportedBatchMutationPayloadVersion;
         version.* = apply;
@@ -98,7 +105,9 @@ fn unwrapSchemaVersion(version: *u32, inner: *?u32) !void {
     } else if (inner.* != null) return error.UnsupportedBatchMutationPayloadVersion;
 }
 
-fn unwrapGraphApplyEnvelope(payload: *BatchMutationPayload) !void {
+fn unwrapApplyEnvelope(payload: *BatchMutationPayload) !void {
+    if ((payload.schema_version == model_rotation_reader) != db_types.requiresModelRotationReader(payload.request))
+        return error.UnsupportedBatchMutationPayloadVersion;
     if ((payload.schema_version == graph_apply_envelope_version or payload.schema_version == 20) and !db_types.requiresGraphRelationshipProtocol(payload.request))
         return error.UnsupportedBatchMutationPayloadVersion;
     try unwrapSchemaVersion(&payload.schema_version, &payload.apply_schema_version);
@@ -666,6 +675,80 @@ pub fn encodeRaftBatchMutationRequestAlloc(alloc: Allocator, request: db_types.B
     return encodeBatchPayloadAlloc(alloc, payload);
 }
 
+test "storage.hot_standby ordered artifact inventory model catalog replays its original identity on duplicate apply" {
+    const a = std.testing.allocator;
+    const inventory = @import("artifact_inventory.zig");
+    const cut: inventory.Catalogs = .{};
+    const entry: db_types.OrderedApplyReceipt = .{ .term = 1, .index = 7 };
+    var request: db_types.BatchRequest = .{ .artifact_catalog = .{
+        .namespace = @splat(1),
+        .catalogs = cut,
+        .binding = .{ .epoch = 1, .digest = cut.digest(), .semantic_digest = try cut.semanticDigest(a), .effect_protocol = 15 },
+    } };
+    for ([_]u16{ inventory.model_rotation_protocol, 15 }) |floor| {
+        request.artifact_catalog.?.binding.effect_protocol = floor;
+        const encoded = try encodeArtifactCatalogMutationRequestAlloc(a, request, entry);
+        defer a.free(encoded);
+        var record: replication_record.RecordView = .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = encoded };
+        var decoded = try decodeBatchMutationRequest(a, record);
+        defer decoded.deinit();
+        try std.testing.expectEqual(12, decoded.value.schema_version);
+        try std.testing.expectEqualDeep(entry, decoded.value.artifact_catalog_raft_entry.?);
+        try std.testing.expectEqualDeep(request, decoded.value.request);
+        try std.testing.expect((try decodeRestoreFinishForReplay(a, record)) == null);
+        // Stripping the capability cannot turn a rotation into an old control.
+        const unwrapped = try std.json.Stringify.valueAlloc(a, decoded.value, .{});
+        defer a.free(unwrapped);
+        if (floor == 15) {
+            try std.testing.expectEqualStrings(encoded, unwrapped);
+            continue;
+        }
+        record.payload = unwrapped;
+        try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(a, record));
+        try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(a, record));
+    }
+}
+
+test "storage.hot_standby ordered artifact inventory model pages and upload starts declare the forward reader" {
+    const a = std.testing.allocator;
+    const publication = @import("artifact_publication.zig");
+    const entry: db_types.OrderedApplyReceipt = .{ .term = 1, .index = 7 };
+    const owner: publication.Authority = .{ .namespace = @splat(1), .epoch = 2, .catalog_digest = @splat(3) };
+    const requests = [_]db_types.BatchRequest{
+        .{ .artifact_publication = publication.Command.requestInvocation(owner, "brief", .{
+            .generation = 19,
+            .catalog_revision = 71,
+            .rows = &.{.{ .document = "doc\x00\xff", .target = @splat(1) }},
+        }) },
+        .{ .artifact_publication_transport = .{
+            .action = .begin,
+            .model_reader = true,
+            .namespace = owner.namespace,
+            .publication_digest = @splat(2),
+            .command_digest = @splat(2),
+            .encoded_len = 64,
+            .chunk_hashes = &.{@splat(3)},
+        } },
+    };
+    for (requests, [_]u32{ 14, 16 }) |request, apply| {
+        const bytes = if (request.artifact_publication != null)
+            try encodeArtifactPublicationMutationRequestAlloc(a, request, entry)
+        else
+            try encodeArtifactPublicationTransportMutationRequestAlloc(a, request, entry);
+        defer a.free(bytes);
+        var envelope = try std.json.parseFromSlice(struct { schema_version: u32, apply_schema_version: ?u32 }, a, bytes, .{ .ignore_unknown_fields = true });
+        defer envelope.deinit();
+        try std.testing.expectEqual(61, envelope.value.schema_version);
+        try std.testing.expectEqual(apply, envelope.value.apply_schema_version.?);
+        const record: replication_record.RecordView = .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = bytes };
+        var decoded = try decodeBatchMutationRequest(a, record);
+        defer decoded.deinit();
+        try std.testing.expectEqual(apply, decoded.value.schema_version);
+        try std.testing.expectEqualDeep(request, decoded.value.request);
+        try std.testing.expect((try decodeRestoreFinishForReplay(a, record)) == null);
+    }
+}
+
 test "storage.hot_standby ordered artifact inventory standby finalization carries only the upload control and exact Raft identity" {
     const alloc = std.testing.allocator;
     const request: db_types.BatchRequest = .{ .artifact_publication_transport = .{ .action = .finalize, .namespace = @splat(1), .publication_digest = @splat(2), .manifest_root = @splat(3) } };
@@ -823,7 +906,7 @@ pub fn decodeBatchMutationRequest(
         .allocate = .alloc_always,
     });
     errdefer parsed.deinit();
-    try unwrapGraphApplyEnvelope(&parsed.value);
+    try unwrapApplyEnvelope(&parsed.value);
     if (parsed.value.schema_version == 15 or parsed.value.schema_version == 19 or parsed.value.schema_version == 23) {
         try validateOrdinaryRaftPayload(parsed.value);
         return parsed;
@@ -958,9 +1041,8 @@ pub fn decodeRestoreFinishForReplay(
     }
     if (parsed.value.merge_proof_adoption_raft_entry != null or parsed.value.request.merge_proof_adoption != null or
         parsed.value.artifact_publication_raft_entry != null or parsed.value.request.artifact_publication != null) return error.UnsupportedBatchMutationPayloadVersion;
-    if (parsed.value.schema_version == 13) {
-        // Native control envelopes are bounded control records, not row
-        // batches. Validate their full authority before accepting a duplicate.
+    if (parsed.value.schema_version == 12 or parsed.value.schema_version == 13) {
+        // Recheck catalog and native control authority before accepting a duplicate.
         var control = try decodeBatchMutationRequest(alloc, record);
         defer control.deinit();
         return null;

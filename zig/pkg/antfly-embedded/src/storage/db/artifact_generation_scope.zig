@@ -47,6 +47,30 @@ pub fn isHead(key: []const u8) bool {
     return chunks.isScopeKey(key, keys.producer_generation_head_kind) or rootKind(key, keys.extraction_generation_head_kind);
 }
 
+/// The generation suffix is fixed width and follows the complete
+/// producer scope, including any encoded chunk-unit component.
+pub const ChunkRow = struct {
+    scope: []const u8,
+    kind: usize,
+    generation: *const [32]u8,
+    ordinal: u32,
+
+    pub fn parse(key: []const u8) ?ChunkRow {
+        const suffix = 1 + 32 + 4;
+        if (key.len <= suffix or !keys.isInternalUserKey(key)) return null;
+        const end = key.len - suffix;
+        if (key[end] != 1) return null;
+        const scope = key[0..end];
+        const kind = (keys.findComponentTerminator(scope, 1) orelse return null) + 2;
+        if (!chunks.isScopeKey(scope, keys.producer_generation_row_kind)) return null;
+        return .{ .scope = scope, .kind = kind, .generation = key[end + 1 ..][0..32], .ordinal = std.mem.readInt(u32, key[key.len - 4 ..][0..4], .big) };
+    }
+
+    pub fn matches(self: ChunkRow, producer: []const u8) bool {
+        return keys.componentEquals(self.scope, self.kind + 1, producer);
+    }
+};
+
 /// A visibility change invalidates its family-specific inventory, never a
 /// sibling chunk/extraction scope that happens to share a producer name.
 pub fn manifestKindForHead(key: []const u8) !u8 {

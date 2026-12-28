@@ -235,7 +235,7 @@ pub fn currentRaftBatchProtocolVersion(
     defer alloc.free(value);
     if (value.len != @sizeOf(u16)) return error.InvalidRaftBatchProtocolVersion;
     const version = std.mem.readInt(u16, value[0..2], .little);
-    if (version == 0 or version > data_raft_protocol.batch_protocol_version)
+    if (version == 0 or version > data_raft_protocol.maximum_decodable_batch_protocol_version)
         return error.InvalidRaftBatchProtocolVersion;
     return version;
 }
@@ -249,7 +249,7 @@ pub fn snapshotRequiresNativePrimary(txn: *docstore.DocStore.Txn, alloc: std.mem
     };
     if (raw.len != 2) return error.InvalidRaftBatchProtocolVersion;
     const version = std.mem.readInt(u16, raw[0..2], .little);
-    if (version == 0 or version > data_raft_protocol.batch_protocol_version) return error.InvalidRaftBatchProtocolVersion;
+    if (version == 0 or version > data_raft_protocol.maximum_decodable_batch_protocol_version) return error.InvalidRaftBatchProtocolVersion;
     return version >= data_raft_protocol.batch_native_snapshot_protocol_version;
 }
 
@@ -1365,7 +1365,7 @@ fn validateGroupControlEntry(alloc: std.mem.Allocator, group_id: u64, entry: App
         .raft_batch_protocol => {
             if (entry.value.len != @sizeOf(u16)) return error.InvalidGroupStateSnapshot;
             const version = std.mem.readInt(u16, entry.value[0..2], .little);
-            if (version == 0 or version > data_raft_protocol.batch_protocol_version)
+            if (version == 0 or version > data_raft_protocol.maximum_decodable_batch_protocol_version)
                 return error.InvalidGroupStateSnapshot;
         },
         .split_state => {
@@ -2660,7 +2660,7 @@ fn appendRaftBatchProtocolEffect(
     writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair),
     deletes: *std.ArrayListUnmanaged([]u8),
 ) !void {
-    if (version == 0 or version > data_raft_protocol.batch_protocol_version)
+    if (version == 0 or version > data_raft_protocol.maximum_decodable_batch_protocol_version)
         return error.InvalidRaftBatchProtocolVersion;
     const current = try currentRaftBatchProtocolVersion(store, alloc, group_id);
     if (version < current) return error.RaftBatchProtocolVersionRegression;

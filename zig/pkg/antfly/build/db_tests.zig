@@ -196,6 +196,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, repair_activation_tests).step);
     const db_enrichment_filters: []const []const u8 = selectTestFilters(b, &.{
         "content aware OCR",
+        "model replay rejects a seed-only change",
+        "db portable restore starts replay",
+        "db portable restore cancellation",
         "PDF evidence",
         "OCR timeout isolation",
         "ordered materialized chunk embeddings recover from shared transport pressure",
@@ -442,8 +445,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "storage.db.db.test.artifact repair enrichment generation attempts are exact per failure window",
         "storage.db.db.test.db addEnrichment rejects duplicate names across enrichment kinds",
         "storage.db.db.test.db asset enrichment full_text_index feeds default full text index after full_index sync",
-        "storage.db.db.test.db asset producer enrichments batch compatible generated assets",
-        "storage.db.db.test.db asset producer enrichments execute fake providers and skip unchanged state",
+        "storage.db.db.test.db asset producer",
         "storage.db.db.test.db async replay truncation retains journal behind generated enrichment",
         "storage.db.db.test.db chunked dense fault injection waits for checkpoint writer",
         "storage.db.db.test.db chunked dense target rebuild waits for checkpoint writer",

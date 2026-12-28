@@ -29,6 +29,7 @@ SCOPED_MERGE_BODY = re.compile(
 SCOPED_MERGE_HEADER = 'headers["Content-Type"] = "application/vnd.antfly.scoped-merge.v1+json"'
 NDJSON_HEADER = 'headers["Content-Type"] = "application/x-ndjson"'
 RELATIONAL_QUERY = Path("api/data_operations/query_relational_rows.py")
+ARTIFACT_MODEL = Path("api/index_management/replace_artifact_model.py")
 SQL_OPERATIONS = [
     Path(f"api/data_operations/{operation}.py")
     for operation in ("execute_sql", "prepare_sql", "execute_prepared_sql", "close_prepared_sql")
@@ -221,6 +222,40 @@ def fix_generated_client(root: Path) -> None:
                 raise RuntimeError(f"unexpected generated shape in {operation}: {original}")
             source = source.replace(original, replacement)
         updates[path] = source
+
+    # A 200 maps to a closed empty model whose generated parser
+    # discards every field. Validate it before constructing that model.
+    path = root / ARTIFACT_MODEL
+    source = path.read_text(encoding="utf-8")
+    options = '"Artifact replacement", ARTIFACT_MODEL_MAX_RESPONSE_BYTES,'
+    for original, replacement in (
+        (
+            "from ...client import",
+            "from ...._bounded_transport import bounded_request, bounded_request_async\n"
+            "from ...._artifact_model import ARTIFACT_MODEL_MAX_RESPONSE_BYTES, artifact_model_reply\n"
+            "from ...client import",
+        ),
+        (
+            "response = client.get_httpx_client().request(",
+            "response = bounded_request(client.get_httpx_client()," + options,
+        ),
+        (
+            "response = await client.get_async_httpx_client().request(",
+            "response = await bounded_request_async(client.get_async_httpx_client()," + options,
+        ),
+        ("if client.raise_on_unexpected_status:", "if response.is_success or client.raise_on_unexpected_status:"),
+        *(
+            (
+                f"{model}.from_dict(response.json())",
+                f"{model}.from_dict(artifact_model_reply(response.status_code, response.json()))",
+            )
+            for model in ("ReplaceArtifactModelResponse200", "DocumentArtifactReprocessJob")
+        ),
+    ):
+        if source.count(original) != 1:
+            raise RuntimeError(f"unexpected generated shape in {ARTIFACT_MODEL}: {original}")
+        source = source.replace(original, replacement)
+    updates[path] = source
 
     path = root / EMBED_REQUEST
     updates[path] = _fix_embedding_input_union(path.read_text(encoding="utf-8"))

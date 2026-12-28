@@ -592,10 +592,6 @@ fn repairRecoverableStartupIndexFailures(self: *DB, alloc: std.mem.Allocator, li
     return .{ .value = self.repairRecoverableStartupIndexFailures(alloc, limit, options) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn reprocessDocumentArtifactRange(self: *DB, alloc: std.mem.Allocator, artifact_name: []const u8, req: types.DocumentArtifactTableReprocessRequest) engine.Outcome(types.DocumentArtifactTableReprocessResult) {
-    return .{ .value = self.reprocessDocumentArtifactRange(alloc, artifact_name, req) catch |err| return .{ .failure = .init(@errorName(err)) } };
-}
-
 fn updateRange(self: *DB, byte_range: types.ByteRange) engine.Outcome(void) {
     return .{ .value = self.updateRange(byte_range) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -1667,8 +1663,16 @@ fn recoverReplicatedRestoreFinish(self: *DB, finish: @FieldType(@import("db/rest
     return .{ .value = self.recoverReplicatedRestoreFinish(finish) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn reprocessDocumentArtifactAcceptance(self: *DB, alloc: Allocator, doc_key: []const u8, artifact_name: []const u8) engine.Outcome(types.DocumentArtifactReprocessAcceptance) {
-    return .{ .value = self.reprocessDocumentArtifactAcceptance(alloc, doc_key, artifact_name) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn submitArtifactReprocess(self: *DB, alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, deferred: ?*DB.DeferredReplays) engine.Outcome(types.DocumentArtifactReprocessAcceptance) {
+    return .{ .value = self.submitArtifactReprocess(alloc, doc_key, artifact_name, deferred) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn reprocessArtifactPage(self: *DB, alloc: Allocator, artifact_name: []const u8, req: types.DocumentArtifactTableReprocessRequest, deferred: ?*DB.DeferredReplays) engine.Outcome(types.DocumentArtifactTableReprocessResult) {
+    return .{ .value = self.reprocessArtifactPage(alloc, artifact_name, req, deferred) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn observeModelReplay(self: *DB, probe: @import("db/artifact_publication.zig").ReplayProbe) engine.Outcome(u64) {
+    return .{ .value = self.observeModelReplay(probe) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn reprocessDocumentArtifact(self: *DB, alloc: std.mem.Allocator, doc_key: []const u8, artifact_name: []const u8) engine.Outcome(bool) {

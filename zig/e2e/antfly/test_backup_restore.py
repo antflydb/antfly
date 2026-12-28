@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import signal
@@ -50,6 +51,12 @@ from e2e_scheduler import e2e_resource
 from helpers import assert_created_index, wait_until
 from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
+from test_artifacts import (
+    DOCUMENT_UNITS_ARTIFACT,
+    _document_units_asset_enrichment,
+    _manifest_ready,
+    _table_artifact_path,
+)
 
 BACKUP_CONNECTION = "e2e-backups"
 
@@ -2052,6 +2059,54 @@ def test_table_backup_restore_round_trip(backup_api):
         )
 
 
+def test_portable_restore_preserves_late_artifact_replay(backup_api, tmp_path):
+    table = f"portable_artifacts_{time.time_ns()}"
+    backup_api.create_table(table, num_shards=1)
+    backup_api.put(
+        _table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT) + "/enrichment",
+        _document_units_asset_enrichment(),
+    )
+
+    def write(key, version):
+        text = base64.b64encode(f"Restored text version {version}".encode()).decode()
+        doc = {
+            "url": f"data:text/plain;base64,{text}",
+            "mime_type": "text/plain",
+            "filename": "restored.txt",
+            "version": str(version),
+        }
+        backup_api.batch_write(table, inserts={key: doc}, sync_level="full_index")
+
+    # A single batch cannot detect a journal that restarts at sequence one.
+    write("early", 1)
+    write("late", 2)
+    before = _manifest_ready(backup_api, table, "late")
+    assert before is not None
+
+    location = _file_location(tmp_path)
+    backup = backup_api.backup_table(
+        table, backup_id="restore-late", location=location, backup_format="portable"
+    )
+    assert backup["backup"] == "successful"
+    backup_api.delete_table(table)
+    _wait_until_table_absent(backup_api, table, timeout_s=15.0, interval_s=0.25)
+    restore = backup_api.restore_table(
+        table, backup_id="restore-late", location=location
+    )
+    assert restore == {"restore": "triggered"}
+
+    restored = wait_until(
+        lambda: _manifest_ready(backup_api, table, "late"), timeout_s=60
+    )
+    assert restored is not None
+    assert restored["source_fingerprint"] == before["source_fingerprint"]
+    write("late", 3)
+    updated = _manifest_ready(backup_api, table, "late")
+    assert updated is not None
+    assert updated["generation"] > restored["generation"]
+    assert updated["source_fingerprint"] != restored["source_fingerprint"]
+
+
 @pytest.mark.parametrize("backup_format", ["portable", "native"])
 def test_table_backup_restore_round_trip_managed_chunked_semantic(
     backup_api, rate_limited_openai_embedder, backup_format: str
@@ -2964,7 +3019,7 @@ def _three_by_three_cluster_backup_restore(
     ] == backup_tables
     manifests = {
         _backup_entry_public_name(entry): json.loads(
-            (repository / f'{entry["table_backup_id"]}-metadata.json').read_text(
+            (repository / f"{entry['table_backup_id']}-metadata.json").read_text(
                 encoding="utf-8"
             )
         )
@@ -3014,7 +3069,7 @@ def _three_by_three_cluster_backup_restore(
                 encoding="utf-8"
             )
         )
-        (repository / ".antfly-incomplete" / f'{head["attempt_id"]}.json').unlink()
+        (repository / ".antfly-incomplete" / f"{head['attempt_id']}.json").unlink()
 
     def run_restore(restore_payload: dict, attempt: str) -> dict:
         restore_coordinator_url = None
@@ -3077,7 +3132,9 @@ def _three_by_three_cluster_backup_restore(
             ]
             for api_url in candidate_urls:
                 try:
-                    response = session.get(f"{api_url}/restore/jobs/{job_id}", timeout=1)
+                    response = session.get(
+                        f"{api_url}/restore/jobs/{job_id}", timeout=1
+                    )
                 except requests.RequestException:
                     continue
                 if response.status_code == 503:
@@ -3103,7 +3160,6 @@ def _three_by_three_cluster_backup_restore(
             f"{cluster.debug_logs()}"
         )
         return restore_job
-
 
     restore_payload = {
         "backup_id": backup_id,
@@ -3146,6 +3202,7 @@ def _three_by_three_cluster_backup_restore(
     )
 
     if not damage_sibling:
+
         def restored_docs_visible_from_every_data_node() -> bool | None:
             for api_url in cluster.data_api_urls:
                 for key, expected in source_docs.items():
@@ -3829,7 +3886,7 @@ def _cluster_restore_modes(backup_api, *, concurrent_observers=False):
             if _backup_entry_public_name(entry) == table_b
         )
         sibling_manifest = json.loads(
-            (repository / f'{sibling["table_backup_id"]}-metadata.json').read_text()
+            (repository / f"{sibling['table_backup_id']}-metadata.json").read_text()
         )
         (repository / sibling_manifest["shards"][0]["snapshot_path"]).unlink()
 

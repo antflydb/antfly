@@ -115,7 +115,10 @@ pub const Plan = struct {
     /// The returned node retains the canonical template ordinal for an exact
     /// field comparison by authorization callers.
     pub fn providerFor(self: *const Plan, request: requests.GeneratedEnrichmentRequest) !*const Node {
-        const definition = @import("artifact_producer_input.zig").definitionDigest(request);
+        return self.providerForDefinition(@import("artifact_producer_input.zig").definitionDigest(request));
+    }
+
+    pub fn providerForDefinition(self: *const Plan, definition: publication.Digest) !*const Node {
         const index = self.definitions.get(definition) orelse return error.ArtifactCatalogDrift;
         return &self.nodes[index];
     }

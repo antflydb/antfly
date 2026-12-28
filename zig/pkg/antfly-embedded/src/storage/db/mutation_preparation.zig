@@ -1154,10 +1154,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             extracted: []const mapper.ExtractedWrite,
             precompute_mode: GeneratedPrecomputeMode,
             force_generated_artifact_names: []const []const u8,
-            selection: execution_resources.ExtractionSelection,
+            replay: execution_resources.ExtractionSelection,
             preplanned: ?*const GeneratedBatchWritePlan,
             generated_memo: ?*GeneratedEmbeddingMemo,
         ) !PrecomputedGeneratedBatch {
+            const selection = replay.coverage();
             if (generated_memo) |memo| if (memo.context) |context| try context.check();
             if (precompute_mode == .direct) _ = try @import("commit_requirements.zig").sourceBudget(req.writes, req.deletes);
             if (precompute_mode != .direct and preplanned == null and !S.ownerField(self, "core").*.hasGeneratedEnrichmentTargets()) return .{};
@@ -1379,7 +1380,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     const precompute = !retained and !reads_inventory and try shouldPrecomputeGeneratedRequest(self, precompute_mode, request);
                     var reprocess_snapshot: @import("enrichment/document_extraction_completion.zig").Snapshot = .{};
                     var force_extraction = false;
-                    const only_incomplete_assets = selection == .incomplete or selection == .needs_review or selection == .page_digests;
+                    const only_incomplete_assets = selection == .incomplete or selection == .needs_review or selection == .page_digests or selection == .previous_model;
                     if (force_asset and (selection != .all or !precompute)) {
                         // Generic asset bodies are not document manifests.
                         // Classify first, so forcing them never reads a second
@@ -1391,14 +1392,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         if (force_extraction) {
                             const key = try internal_keys.artifactNamedPrefixAlloc(alloc, request.doc_key, "asset", requestArtifactName(request));
                             defer alloc.free(key);
-                            const manifest = S.ownerField(self, "core").*.store.get(alloc, key) catch |err| switch (err) {
-                                error.NotFound => null,
-                                else => return err,
-                            };
-                            defer if (manifest) |raw| alloc.free(raw);
+                            // Read the mirrored root and publication slot together. A
+                            // pending review owns the same next generation as a replay.
+                            const store = S.ownerField(self, "core").*.store;
+                            var read = if (retained) try store.beginReadTxnWithBlockCacheAdmission(.transient) else try store.beginProbeTxn();
+                            defer read.abort();
+                            const manifest = read.get(key) catch |err| if (err == error.NotFound) null else return err;
                             if (manifest) |raw| reprocess_snapshot = try @import("enrichment/document_extraction_completion.zig").snapshot(alloc, raw);
-                            if (retained) try @import("artifact_seed_chunks.zig").checkPublicationSlot(alloc, S.ownerField(self, "core").*, request.doc_key, requestArtifactName(request), request.producer_json, reprocess_snapshot.generation, false);
-                            if (selection == .page_digests) {
+                            if (retained) try @import("artifact_seed_chunks.zig").checkPublicationSlot(alloc, &read, request.doc_key, requestArtifactName(request), request.producer_json, reprocess_snapshot.generation, null);
+                            if (selection == .previous_model) {
+                                if (manifest == null) continue;
+                                if (reprocess_snapshot.pdf_sha256 == null) return error.OcrResumeRequiresFullReprocess;
+                            } else if (selection == .page_digests) {
                                 if (!reprocess_snapshot.canRepairDigests()) return error.OcrResumeRequiresFullReprocess;
                             } else if (selection == .needs_review) {
                                 if (reprocess_snapshot.review_pages == 0 or reprocess_snapshot.quality.selected(selection.needs_review) == 0) continue;
@@ -1408,13 +1413,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                     // Page reuse runs in replay. Even synchronous repair must
                     // use that path when a full rerun could lose successful OCR.
-                    const preserve_pages = force_extraction and selection != .all and (selection == .page_digests or (reprocess_snapshot.retained_ocr orelse 1) != 0);
+                    // Model selection can target a failed page or a caption even
+                    // when the manifest records zero retained OCR successes.
+                    // Only the replay worker understands the per-page binding.
+                    const preserve_pages = force_extraction and selection != .all and (selection == .previous_model or selection == .page_digests or (reprocess_snapshot.retained_ocr orelse 1) != 0);
                     if (!precompute or preserve_pages) {
                         if (preserve_pages and S.ownerField(self, "enrichment_runtime").* == null) return error.OcrResumeRequiresFullReprocess;
                         if (force_extraction) {
                             const intent = @import("artifact_reprocess_intent.zig");
                             const generation = reprocess_snapshot.generation;
-                            const encoded = intent.encodeExtraction(request.producer_json, std.math.add(u64, generation, 1) catch return error.ResourceLimitExceeded, selection == .page_digests);
+                            const next = std.math.add(u64, generation, 1) catch return error.ResourceLimitExceeded;
+                            const encoded = if (replay == .model) intent.modelTarget(request.producer_json, next) else intent.encodeExtraction(request.producer_json, next, selection == .page_digests);
                             {
                                 const key = try intent.keyAlloc(alloc, request.doc_key, requestArtifactName(request));
                                 errdefer alloc.free(key);
@@ -1425,7 +1434,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             {
                                 const key = try intent.receiptKeyAlloc(alloc, request.doc_key, requestArtifactName(request));
                                 errdefer alloc.free(key);
-                                const receipt: []const u8 = if (selection == .page_digests) &intent.digestReceipt(&encoded) else if (selection == .needs_review) &intent.reviewReceipt(&encoded, selection.needs_review) else if (selection != .all) &intent.incompleteReceipt(&encoded) else &intent.newReceipt(&encoded);
+                                const receipt: []const u8 = if (replay == .model) &intent.modelReceipt(&encoded, replay.model.encode()) else if (selection == .page_digests) &intent.digestReceipt(&encoded) else if (selection == .needs_review) &intent.reviewReceipt(&encoded, selection.needs_review) else if (selection != .all) &intent.incompleteReceipt(&encoded) else &intent.newReceipt(&encoded);
                                 const value = try alloc.dupe(u8, receipt);
                                 errdefer alloc.free(value);
                                 try artifact_writes.append(alloc, .{ .key = key, .value = value });

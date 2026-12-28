@@ -74,11 +74,13 @@ func (fragment *reviewFragment) UnmarshalJSON(raw []byte) error {
 }
 
 type reviewCommand struct {
+	Disposition          string            `json:"disposition,omitempty"`
 	AcknowledgeDisplaced bool              `json:"acknowledge_displaced,omitempty"`
 	Transcript           string            `json:"transcript,omitempty"`
 	Acknowledge          bool              `json:"acknowledge_difference,omitempty"`
 	Verification         *pageVerification `json:"verification,omitempty"`
 	Action               string            `json:"action"`
+	Advisor              string            `json:"advisor,omitempty"`
 	Version              string            `json:"version"`
 	Row                  string            `json:"row_version"`
 	Previous             string            `json:"previous"`
@@ -298,7 +300,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		var transcript, fragmentKey, fragmentVersion string
 		if artifact != "" {
 			fragmentKey, fragmentVersion = headKey, headVersion
-			candidate, transcript, err = inspectTranscript(readCtx, client, tableURL, id, artifact, doc, page, head, &comparison)
+			candidate, transcript, err = inspectTranscript(readCtx, client, tableURL, id, artifact, doc, page, head, &comparison, r.Method == http.MethodGet)
 			if err != nil {
 				var upstream *corpusHTTPError
 				if errors.As(err, &upstream) && upstream.StatusCode != http.StatusNotFound {
@@ -306,6 +308,14 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 				} else {
 					conflict()
 				}
+				return
+			}
+			if candidate == nil {
+				if r.Method != http.MethodGet || comparison.Repair == nil {
+					conflict()
+					return
+				}
+				json.NewEncoder(w).Encode(map[string]any{"version": doc.Version, "repair_required": comparison.Repair, "comparison": comparison})
 				return
 			}
 			headKey = verificationKey(scope, key, artifact)
@@ -347,7 +357,14 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		if r.Method == "GET" {
 			response := map[string]any{"version": doc.Version, "row_version": version, "decision": head}
 			if candidate != nil {
-				response["verification"], response["text"] = candidate, transcript
+				if comparison.Repair != nil {
+					response["repair_required"] = comparison.Repair
+				} else {
+					response["verification"], response["text"] = candidate, transcript
+				}
+				if advisor, ok := configuredAdvisor(); ok && artifact == correctedUnits && !pending && !head.matches(candidate) {
+					response["advisor_model"] = advisor.model
+				}
 				response["verified"] = head.matches(candidate) && !pending && !comparison.MissingFragment
 				if artifact == correctedUnits {
 					response["comparison"] = comparison
@@ -368,6 +385,32 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		decoder.DisallowUnknownFields()
 		if err != nil || !utf8.Valid(body) || decoder.Decode(&cmd) != nil || decoder.Decode(new(any)) != io.EOF {
 			http.Error(w, "Invalid review or source version", 400)
+			return
+		}
+		if cmd.Action != "correct" && cmd.Disposition != "" || cmd.Action != "advise" && cmd.Advisor != "" {
+			http.Error(w, "Invalid review or source version", 400)
+			return
+		}
+		if cmd.Action == "advise" {
+			advisor, ok := configuredAdvisor()
+			if !ok || cmd.Advisor != advisor.model || artifact != correctedUnits || candidate == nil || cmd.Transcript != "" || len(cmd.Fragments) != 0 || cmd.Acknowledge || cmd.AcknowledgeDisplaced {
+				http.Error(w, "Review comparison unavailable", 400)
+				return
+			}
+			if pending || head.matches(candidate) || cmd.Version != doc.Version || cmd.Row != version || cmd.Previous != head.Event || !reflect.DeepEqual(cmd.Verification, candidate) {
+				conflict()
+				return
+			}
+			note, err := advisor.compare(readCtx, client, transcript, comparison)
+			if err != nil {
+				http.Error(w, "Review comparison unavailable", 502)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"model": advisor.model, "advice": note, "verification": candidate})
+			return
+		}
+		if comparison.Repair != nil && (cmd.Action != "correct" || !reflect.DeepEqual(cmd.Verification, candidate)) {
+			conflict()
 			return
 		}
 		if (candidate != nil) != (cmd.Action == "verify" || cmd.Action == "revoke" || cmd.Action == "correct") ||
@@ -641,7 +684,7 @@ func lookupReview(ctx context.Context, client *http.Client, tableURL, base, key 
 	if base == tableURL {
 		target += "?fields=version,metadata,mime_type,url"
 	}
-	raw, e := corpusRequestHeaders(ctx, client, "GET", target, nil, nil, &h)
+	raw, e := qualificationGetHeaders(ctx, client, target, &h)
 	var apiErr *corpusHTTPError
 	if errors.As(e, &apiErr) && apiErr.StatusCode == 404 {
 		return "0", nil

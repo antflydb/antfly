@@ -91,11 +91,7 @@ pub const Config = struct {
     /// Model sent to the provider. Identity and adapter dispatch must use the
     /// same defaults so explicit and implicit aliases cannot verify each other.
     pub fn effectiveModel(self: Config) ?[]const u8 {
-        return self.model orelse switch (self.provider) {
-            .openai => "whisper-1",
-            .vertex => "latest_long",
-            else => null,
-        };
+        return self.model orelse self.provider.defaultModel();
     }
 
     pub fn effectiveLocation(self: Config) ?[]const u8 {
@@ -1208,7 +1204,7 @@ const CloudflareTranscriberState = struct {
     options: RemoteOptions,
 
     fn init(a: Allocator, http: *httpx.Client, cfg: Config, options: RemoteOptions) !Transcriber {
-        if (!std.mem.eql(u8, cfg.model.?, "@cf/openai/whisper-large-v3-turbo")) return error.UnsupportedCloudflareModel;
+        if (!cloudflare.transcriptionModel(cfg.model.?)) return error.UnsupportedCloudflareModel;
         if ((cfg.diarization orelse false) or cfg.use_enhanced != null or cfg.enable_automatic_punctuation != null) return error.UnsupportedTranscriptionOptions;
         const self = try a.create(@This());
         errdefer a.destroy(self);

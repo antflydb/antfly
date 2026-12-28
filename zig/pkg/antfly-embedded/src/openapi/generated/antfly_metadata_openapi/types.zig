@@ -1334,6 +1334,56 @@ pub const AnswerAgentSteps = struct {
 
 pub const AntflyType = antfly_indexes_openapi.AntflyType;
 
+pub const ArtifactModelReplacement = struct {
+    /// Select an existing artifact invocation. Query-time rerankers use named configuration and have no stored work.
+    role: ?[]const u8 = null,
+    /// Existing provider for this role.
+    provider: []const u8,
+    /// Provider model ID. An Antfly registry model requires a revision or an inline @ pin.
+    model: []const u8,
+    /// Registry revision, omitted for a model ID that already includes its version. Hosted visual descriptions require an explicit revision.
+    revision: ?[]const u8 = null,
+    reprocess: ?ModelReprocessOptions = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "role", "role", true },
+        .{ "provider", "provider", false },
+        .{ "model", "model", false },
+        .{ "revision", "revision", true },
+        .{ "reprocess", "reprocess", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.role) |value| {
+            try jw.objectField("role");
+            try jw.write(value);
+        }
+        try jw.objectField("provider");
+        try jw.write(self.provider);
+        try jw.objectField("model");
+        try jw.write(self.model);
+        if (self.revision) |value| {
+            try jw.objectField("revision");
+            try jw.write(value);
+        }
+        if (self.reprocess) |value| {
+            try jw.objectField("reprocess");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// Kind of stored artifact tracked by the repair queue.
 pub const ArtifactRepairKind = enum {
     embedding,
@@ -3904,7 +3954,7 @@ pub const DocumentArtifactReprocessFailure = struct {
 pub const DocumentArtifactReprocessJob = struct {
     /// Select pages matching any reason. Only valid for needs_review.
     reasons: ?[]const []const u8 = null,
-    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes completed PDF pages without inference after verifying the original PDF digest and all stored page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+    /// all requests a full pass over eligible records. incomplete retries missing or incomplete extractions, including failed OCR pages. For model changes it can also select missing direct assets. needs_review selects flagged pages from compatible completed PDFs. page_digests verifies the original PDF and stored page identities before publishing missing source_sha256 values without inference. previous_model is specific to model changes and selects only outputs attributed to the outgoing model for the chosen role. Jobs retain selection and cursors. Acceptance does not certify completion.
     selection: ?[]const u8 = null,
     /// Server-assigned durable repair job identifier.
     job_id: u64,
@@ -4253,7 +4303,7 @@ pub const DocumentArtifactReprocessStatus = struct {
     requested_generation: u64,
     /// Replay sequence committed with the request in the accepting shard, when available.
     accepted_sequence: ?u64 = null,
-    /// Published has a manifest receipt for the accepted request and can include extraction failures. Pending has no matching publication. Superseded no longer matches the configured producer. Unverified is a legacy intent whose target generation was reached without a publication receipt.
+    /// Published has a manifest receipt for the accepted request and can include extraction failures. Pending has no matching publication. Superseded means the configured producer changed or a newer source revision replaced the input of a pending model replay. Unverified is a legacy intent whose target generation was reached without a publication receipt.
     status: []const u8,
     worker: ?DocumentArtifactReprocessWorker = null,
     last_retry: ?DocumentArtifactReprocessRetry = null,
@@ -8384,6 +8434,47 @@ pub const MetadataLeaderUnavailableError = struct {
     message: []const u8,
     retryable: bool,
     retry_after_ms: i32,
+};
+
+pub const ModelReprocessOptions = struct {
+    /// One-time work. previous_model requires attributable evidence for the outgoing model. Unknown attribution never implies a match. needs_review requires a PDF review queue.
+    selection: ?[]const u8 = null,
+    /// Match any of these reasons. Valid only with needs_review.
+    reasons: ?[]const []const u8 = null,
+    /// Maximum source records per shard per advance.
+    limit: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "selection", "selection", true },
+        .{ "reasons", "reasons", true },
+        .{ "limit", "limit", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.selection) |value| {
+            try jw.objectField("selection");
+            try jw.write(value);
+        }
+        if (self.reasons) |value| {
+            try jw.objectField("reasons");
+            try jw.write(value);
+        }
+        if (self.limit) |value| {
+            try jw.objectField("limit");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 /// Cross-table batch operations in a single atomic transaction. Groups batch operations by table name. All operations across all tables are committed atomically using distributed 2-phase commit (2PC). **Atomicity**: Either all operations across all tables succeed, or none do. This enables use cases like transferring a record from one table to another, or maintaining referential integrity across tables.
@@ -19235,6 +19326,8 @@ pub const WebSearchConnection = struct {
         try jw.endObject();
     }
 };
+
+pub const OpenApiReplaceArtifactModelResponse200 = struct {};
 
 pub const OpenApiUpdateSchemaResponse202 = union(enum) {
     restore_job: *RestoreJob,

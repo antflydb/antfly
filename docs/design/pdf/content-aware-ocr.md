@@ -23,6 +23,8 @@ Native extraction still runs first. A page whose only trigger is `too_short` can
 | region | A compact interior envelope around **all** nonwhite pixels, including faint marks. Keep padding and decline extreme aspect ratios. | One standard reader request with `ink_region:left:top:right:bottom` in the trigger reasons |
 | uncertain | Any remaining case, including ambiguous photographs, transparent pixels, excessive size and unsupported codecs | Original page sent to the configured reader |
 
+A pinned grounded reader without a separate detector can also receive a full-width footer strip for an opaque black panel. Require one visible native identifier, matching print within its page coordinates, a white seam and a solid black interior in every omitted row. Permit only a narrow monotone grayscale edge and a white top margin. Keep at least one quarter of the page width in vertical context, map the result back through the normal region path and keep footer-only results under review. The trigger records `panel_footer:left:top:right:bottom`. Only a complete literal match before stamp repair, without warnings or generated descriptions, records `panel_footer_match` to avoid a redundant alternate read. This never classifies a page as blank or certifies a redaction.
+
 A crop contains all disconnected marks together to preserve order and table structure. The detector never estimates a negative from downsampled pixels. It does not infer the absence of text on a photograph. An optional learned detector can provide complementary evidence. There is no requirement to install a second reader.
 
 Page dimensions remain those of the original render. Validate reader region boxes in crop coordinates and translate them before the normal page rotation and grounding checks. Discard untyped aggregate crop boxes. Keep native review overlays, recovery and captions independent. Both skips count as OCR not applicable and do not claim an inference attempt.
@@ -98,6 +100,13 @@ A content-aware reader using `grounding` can produce literal text and generated 
 
 If a joint response has valid literal blocks and a clearly delimited image with an inverted or empty box, discard the entire invalid image block. Record `rejected_visual`, flag the page for review and mark captioning partial or failed according to the surviving descriptions. Evaluate literal coverage independently. Ambiguous boundaries, invalid literal boxes and malformed visual-only responses still fail.
 
+If a visual block has a valid box but a rejected body (including table
+markup misclassified as a caption), retain the box as a recovery hint
+after detector evidence. Discard the body from both projections. Require
+independent literal content in the response, keep the visual rejection
+visible and persist the bounded crop plan for retries. A hint alone can
+never supply a transcript or establish coverage.
+
 ### Graph profiling and reference tools
 
 Run the optional inference test with `ANTFLY_PROFILE_DB_MODEL` pointing to the detector graph, `ANTFLY_PROFILE_DB_INPUT` to a contiguous 1×3×512×384 float32 tensor and `ANTFLY_PROFILE_DB_REF` to the corresponding 512×384 float32 reference. Run from zig with `zig build inference-test -Doptimize=ReleaseFast -Dstrip=true -Dmetal=false -Dtest-filter="native detector"`. Check repeated outputs, maximum absolute error and threshold crossings. Use `ANTFLY_GRAPH_OP_PROFILE=1` separately for attribution. Compare warmed graph execution at identical input resolution, thread budgets and load. Report preprocessing and end-to-end time separately.
@@ -118,11 +127,17 @@ A single grounded response can describe multiple photographs. Keep distinct boxe
 
 ### Coverage and reuse
 
+Use a description only to locate potential text. Explicit cues such as
+“letter K” or “labeled EF-3” can identify unquoted short codes. Compare
+whole tokens with the literal reading under the same work budget as
+quotations. Ask for a source crop if the code is missing. Discarded visual
+content or outstanding coverage gaps preclude a verified scan.
+
 A successful description can contain quotations that never appear in the transcript. In a pinned mixed-page test, an independent OCR pass found two visible lines quoted only in a discarded image description. Keep the description out of the literal index. When a detector finds an uncovered region, allow the bounded recovery reader to submit a review candidate even if the primary transcript was empty or the output contained a generated figure. Keep the original description, the source box, and the transcript. Check for a conflicting identifier before routing. Only a review can establish the missing words as evidence. A previously accepted page that loses searchable words must block rollout until it is reconciled.
 
 A caption can succeed while OCR remains partial. In a ten-page mixed-image failure sample, six grounded responses contained image descriptions and a matching footer while omitting visible writing. Compare the literal spans with positive detector evidence. Mark uncovered regions for review even on a completed no-text response. Never count a description as a quotation or treat detector silence as a reason to skip uncertain text.
 
-Check coverage against the **retained** literal bytes after quality selection. Map detections from the original raster to PDF points with the page rotation. Require a meaningful, in-bounds text span and a matching region. Apply this rule to transcription and grounding. Order detected regions outside every valid literal span first, then ambiguous overlaps in detector order. An overlap alone cannot clear a region. A generated block that quotes missing words can supply a lower-priority recovery box, even if detection missed the sign. Its words never become literal evidence. A clean response without text can still complete when no contrary evidence exists.
+Check coverage against the **retained** literal bytes after quality selection. Map detections from the original raster to PDF points with the page rotation. Require a meaningful, in-bounds text span and a matching region. Apply this rule to transcription and grounding. Order detected regions outside every valid literal span first, then ambiguous overlaps in detector order. An overlap alone cannot clear a region. A generated block that quotes missing words can supply a lower-priority recovery box, even if detection missed the sign. Recognize straight and typographic single quotes as well as double quotes. Ignore apostrophes within words. The quoted words never become literal evidence. A clean response without text can still complete when no contrary evidence exists.
 
 For eligible review pages with stored missing regions, prefer a bounded recovery-only retry. Match the source digest, page, geometry and pinned readers first. Retain the transcript, descriptions and any prior candidates. A conflicting identifier or a previous attempt must not cause an automatic overwrite. Copy, charge and release the complete evidence with the unit at every staging and cache boundary.
 
@@ -189,6 +204,34 @@ deadline. Each read uses at most 1024 output tokens and honors smaller
 limits. The primary and ordinary full-page recovery retain their own
 configured limits. A description or a detector miss alone cannot establish
 complete transcription.
+
+When grounding truncates and the only native text is a short nonnumeric
+fragment above a single identifier, the fragment cannot corroborate band
+stitching. In auto mode, use the configured alternate for one plain
+full-page suggestion at the original render policy. Require the intact
+identifier and additional text. Keep the failure and native text unchanged.
+Never treat this suggestion as a qualified transcription. Ordinary numeric
+fragments, multiple lines, known tables and forced OCR keep the normal band
+policy.
+
+A hidden layer can contain only punctuation or bullets and up to three
+digits above a visible identifier. On a short page with suspect fallback
+glyphs, a grounded literal consisting solely of that exact identifier
+records `sparse_footer_match`. When the reader describes an image but
+transcribes only its identifier, the same check applies to a single short
+nonnumeric fragment from that hidden layer. A caption cannot verify a
+label. Exclude explicit redactions, markup and structured fragments from
+this rule. Preserve the native characters, flag
+`garbled_text` and use the same bounded plain review as for a footer.
+When the primary instead truncates or returns `DocumentUnresolved`, use
+one alternate suggestion in place of band stitching. Require the matching
+identifier plus additional literal evidence on both paths. A description
+cannot prove the transcription is complete. A review suggestion never
+changes the searchable text or resolves the failure. If the primary failed
+before producing grounding, store the suggestion as a full-frame candidate
+bound to the alternate reader and the original render dimensions. Leave
+primary regions and captions empty. Review clients must verify the recovery
+receipt, reader and geometry before showing it.
 
 If a contact sheet with at least four numbered photo filenames truncates
 and the band planner finds no safe split, a configured detector can still
@@ -346,8 +389,9 @@ candidate geometry and recovery receipt. The `ocr_retained` method records
 the baseline name, generation, fingerprint and displaced reading under
 `ocr_output_quality.retained_literal`. No review decision is synthesized.
 
-For completed plain OCR only, a standalone legacy attachment placeholder
-such as `![image](image_1.png)` is excluded from the baseline. Preserve all
+For completed plain OCR only, exclude lines containing only legacy
+attachment placeholders such as `![image](image_1.png)` separated by spaces
+or tabs. Keep image references inside table cells and mixed lines. Preserve all
 other bytes, including line breaks and adjacent identifiers. Never rewrite
 native text or candidate markup. Decline retention if offsets would be
 invalid or any other image markup remains. A projected reading always
@@ -387,7 +431,41 @@ ratios. Round detector boxes outwards on the second raster, then store the
 review box in the primary frame. The detail records the reader input size,
 effective DPI, counterclockwise rotation and optional Code 128 evidence.
 
+A single high-resolution review crop can include a previously transcribed
+stamp when a large visual block overlaps the page margin. Separate the stamp
+only if an empty seam isolates a narrow band of ink that maps to the sole
+retained identifier span in page coordinates. Preserve the primary reading
+and original omission. Record the actual crop in the primary frame.
+Leave multi-region retry slots unchanged. Never accept a conflicting stamp
+from the new reading.
+
 A footer alone can trigger a search for localized strokes above the footer.
+For a framed heading, measure strokes in a shallow probe and include at least
+one detail tile (48 pixels) of vertical context for transcription. Shift the
+crop within the admitted raster above the footer. Record that exact geometry.
+
+Every crop passes through the same size check after rotation. For short or
+narrow bands, center the unchanged pixels on an opaque white canvas with
+at least 48 pixels on each axis and an aspect ratio at most 128 to one.
+Keep the admitted page and retry coordinates unchanged. This prevents a
+thin band from pulling in a neighboring cell or a separated stamp.
+Charge the actual input pixels to the reader budget. Ordinary encoded
+views continue to borrow their rows directly from the admitted raster.
+
+When grounding truncates and only a native stamp remains, request one
+plain full-page reading in the existing alternate slot. A failed grounding
+with an unverified hidden header and a stamp can use this path only when
+all native spans map to opposite margins and no table is present.
+A visible row between large redactions can lie outside either margin.
+A suggestion must contain the matching stamp and additional literal text.
+It stays private and the original failed status remains until review.
+
+When a model rejects image dimensions or aspect ratio, report a terminal
+HTTP 400 with the specific error code. An optional recovery rejection keeps
+the primary reading for review and consumes no further attempts. Recognize
+the exact legacy HTTP 500 geometry envelope during a rolling upgrade.
+Capacity and model warmup errors retain their separate retry policies.
+
 Uncertain geometry keeps the full alternate view. Barcode orientation
 requires two distinct scanlines with matching checksums, payload and
 direction. Agreement with a reader requires a complete identifier token.
@@ -401,6 +479,11 @@ reading and the failed recovery receipt and require review. Rejected and
 partial alternates also require review. A crop with a conflicting stamp
 can be rejected before the conflict reaches the primary text, so matching
 the primary against the frozen transcript alone cannot clear the flag.
+Compare both the series and the complete sequence of digits. A different
+prefix on the same numeric sequence can be an OCR error, even when the
+first two letters are transposed. Reject the suggestion if it conflicts,
+including when it contains a correct stamp elsewhere. A crop may omit
+the stamp or contain an unrelated label.
 
 Localized label reads use at most 1,024 output tokens, including a crop
 selected after routing a full-page retry. Keep the original prompt mode.
@@ -416,9 +499,10 @@ suggestion remains private and requires review.
 
 Read the current PDF manifest, unit and source row version. For a pinned
 content-aware reader using `recovery_render`, `compare_with` or `preserve_from`,
-submit a seed-only transform with the observed row
-version in the batch predicate or the transaction read set. Use the same
-transaction to append the authenticated decision to a private journal.
+submit a seed-only transform through `/transactions/commit` with the observed
+row version in the transaction read set. On v0.3.x a standalone public
+batch cannot supply this predicate. Use the same transaction to append
+the authenticated decision to a private journal.
 The public unit carries only an opaque event digest. For example, the
 operation for a repair of the second page is
 
@@ -454,17 +538,83 @@ hex digests and at most 65,536 UTF-8 bytes of text. A stale command cannot
 overwrite a later generation. A future command or mismatch fails closed.
 The owner reopens the exact source, verifies the previous page inventory,
 digest, order and geometry, and republishes through the regular ordered unit
-and chunk path without inference. Conflicting native page reviews, failed
-pages, structured table payloads and changed standalone stamps prevent
-replacement. Corrections apply to a complete published window. Resolve
-outstanding extraction failures first.
+and chunk path without inference. Conflicting native page reviews, structured
+table payloads and changed standalone stamps prevent replacement.
+
+Ordinary corrections require a complete published window and a changed
+transcript. To resolve a terminal `failed_ocr` page with retained PDF text,
+include `disposition` in that page's `transcript` object and bind the choice
+in the journal event. Use `corrected` for a changed literal transcript.
+Use `obscured` or `redacted` only after inspecting the original and only with
+the exact retained text, including whitespace. Neither a solid panel nor
+a detector result establishes why content is hidden.
+
+The generation must be settled. Pending work, missing evidence or a stale
+binding blocks repair. Sibling failures keep their page numbers and failure
+state. Each repair republishes one page as `reviewed_transcript`, clears
+superseded failure diagnostics and requires a separate verification of the
+new generation. Reload between repairs. A repair event alone never verifies
+a transcript or authorizes cutover.
 
 A completed embedded text extraction can still contain errors in a scan's
 invisible text layer. The `unverified_text_layer` review reason identifies
 page-policy extractions with partial semantic coverage, non-text visuals,
-a majority of invisible runs and only fallback glyph mappings. This signal
-does not schedule another reader call. Check the visible page before
-verifying a transcript. A complete native literal page uses the same repair
+at least one invisible run, at least half of all runs invisible and more
+fallback than directly mapped glyphs. One visible stamp can account for
+half the runs or add a few direct mappings without validating the scan.
+
+### Automatic corroboration
+
+On fresh extraction, content-aware auto OCR with a pinned Antfly reader and
+the grounding prompt schedules one primary full-page read for an otherwise
+usable suspect layer. The reader sees the raster without the native
+transcript. The native extraction must be complete, with resolved glyphs,
+all runs emitted, positioned and ordered, no unrendered annotations and
+no native table payload. Short and damaged pages keep their ordinary
+fallback and recovery paths. A native-only producer makes no new calls.
+
+Keep the PDF transcript, spans and attribution even on disagreement.
+Compare the independent literal blocks before stamp repair, numeric
+merging, recovery or comparison with a frozen witness. Captions cannot
+support a literal match. Require complete, warning-free output from
+the pinned reader, acceptable text quality on both sides, and confidence
+of 0.70 through 1.00 for every reported score on the result, document
+or individual regions. The response and page model names must agree with
+the request, including any reported revision. An older image response can
+omit status if its enclosing read completed. Nonempty findings, explicit
+origins other than transcription on the reading or its regions, and
+conflicting or composite attribution cannot corroborate the page. Plain lines must match in order, including digits,
+case and punctuation. Allow blank lines, outer spaces, CRLF and straight
+versus curly quotes. Require exact bytes for tabs, double spaces, pipes,
+backticks or angle-bracket markup. Frozen comparisons keep their own
+rules.
+
+When a normal OCR fallback misses numbers in a suspect hidden layer,
+keep the reader transcript and its coordinates. Omit the uncorroborated
+rows and mark the page for review with `ocr_numeric_rows_unverified`.
+Earlier `ocr_numeric_table_hybrid` pages using such layers need the same
+check. Migration can retain an already searchable hybrid as disputed
+only when its numeric merge is the sole reason OCR is partial and the
+usual publication and source guards pass. Visible native numeric rows
+retain the existing preservation policy.
+
+Store a versioned `ocr_output_quality.embedded_text_proof` in the unit
+fingerprint. Bind it to the PDF digest, page number, pinned reader and
+SHA-256 digests of the native text, independent literal and grounding
+frame. The receipt does not store another transcript. A match retains
+`pdf_text`, `completed_embedded_preferred`, `ocr_attempted: true` and
+`ocr_used: false`. It clears only the hidden-layer hold. Detector omissions,
+redactions, conflicting witnesses and other quality checks remain in force.
+This is machine evidence and cannot set human verification.
+
+An attempted read without matching proof leaves the retained text under
+review with partial OCR. Disagreement alone cannot trigger crop recovery
+or substitute a prior transcript. A native-only page keeps its OCR task
+`not_applicable`. Inspection and incomplete-only resume of completed
+pages do not initiate corroboration. Existing generations keep their
+identity. Use explicit fresh processing to obtain new evidence.
+
+Check the visible page before verifying a transcript. A complete native literal page uses the same repair
 transaction and digest guards as a page with an OCR attempt. This includes
 a native page marked `skipped_covered` when the router kept its text and
 skipped the reader. Frozen transcripts can still disagree with that text.
@@ -479,3 +629,80 @@ The application must authenticate the event and separately verify the result aga
 before promotion. Antfly cannot attest to a reviewer identity supplied by
 a source document. Keep the journal, reviewer authorization, comparison
 policy and serving alias in the application.
+
+### Retiring a reader without rewriting accepted OCR
+
+Use [model replacement](../artifact-pipeline-migrations.md#replacing-a-model-in-place)
+for a compatible change to the primary reader or the recovery role. Resolve
+the effective model after parsing the original recipe. Preserve page source
+identity, render settings, provider transport and credentials. A replacement
+must satisfy the same reader and recovery constraints as initial admission.
+A receipt for a crop from another model cannot prove recovery by the new one.
+
+The previous-model selector checks the frozen outgoing role against each
+stored page. A primary grounded read names its reader. Plain transcription
+records a digest of the configured model when accepting its text. This
+identifies the binding used for dispatch, without claiming a verified model
+installation. For older output, use exact reader and revision evidence when
+available. Recovery must have a nonzero call
+count and the digest of the configured recovery model. That proves an
+attempt, even when its text was rejected. Selecting a page runs the page
+pipeline with the new binding. It does not force an unconditional crop.
+Unattributed results, unrelated models and authenticated transcripts are
+outside that selection.
+
+Inspect the published page inventory before fetching a PDF. Read one unit at
+a time and stop at the first eligible page. The worker checks the active
+model binding, PDF digest, descriptor fingerprints and prior page identities
+again before merging. A missing or malformed selection receipt must stop the
+work. A retry keeps the original selection across provider backoff. A prior
+review remains bound to its source and the existing correction journal.
+
+An optional AI reviewer can propose text against a page digest and a specific
+generation. Treat it as machine evidence. A proposed reading cannot sign a
+human review, revoke a correction, clear a review flag or authorize sending
+documents to a different provider. Changing that advisor only affects new
+suggestions. Keep the review queue independent of transcription and of the
+search alias.
+
+## Truncated scans with sparse labels
+
+A scanned page can have just two short hidden text lines and a visible
+footer while containing substantial handwriting. After grounding reaches
+the output limit, allow one plain full-page recovery within the existing
+budget if the hidden layer is intact and sparse. Exclude tables, numeric
+rows, markup and explicit redaction markers from this shortcut. The
+alternate must include the exact footer and additional literal evidence.
+Keep it as a private suggestion against the original page geometry. Preserve
+the failure, the original text and the review requirement.
+
+A truncated contact sheet may retain garbled filenames in an invisible layer
+without usable bands or a detector frame. For a suspect layer up to 4 KiB
+with at least four numbered photo labels and one distinct footer, use the
+same one-call plain fallback. The alternative must include the exact stamp
+and at least four numbered labels. A detector frame keeps its existing
+localized recovery path. For malformed grounding on these sheets or on short
+stamped pages, discard the invalid blocks entirely before asking the
+alternate reader for a private suggestion. An invalid caption in a
+description-only producer never triggers a literal read. Timeouts,
+cancellation and capacity errors retain their existing retry policies.
+
+### Detector, caption and review lifetimes
+
+The [artifact model policy](../artifact-pipeline-migrations.md#model-roles-and-ownership)
+also applies to the detector and the independent visual-description producer.
+A detector match needs the recorded detector identity on the grounded page.
+For a hosted caption, bind the provider, model and immutable revision to the
+receipt and send only the model ID to the provider. Carry earlier descriptions
+with their own attribution. A regenerated description may use different words. It must remain a valid description of
+the same kind with bound regions. Reject a failed read, abstention or
+literal OCR in place of a previously successful caption. An abstention
+with no identity cannot justify selecting a previous model. Replacing a reviewer
+does not schedule OCR or change a correction. Keep machine advice separate
+from source-bound human decisions.
+
+A nearly full-page black panel can have hidden PDF text boxes extending
+slightly beyond the physical page. Allow a bounded overhang only in the margin
+test used to suggest a private review. Keep the original evidence and
+publication requirements intact. A corroborated footer does not establish
+that a redacted interior is blank or that its transcript has been verified.

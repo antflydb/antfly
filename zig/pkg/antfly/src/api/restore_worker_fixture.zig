@@ -53,6 +53,9 @@ const Fixture = struct {
     indices: [3]u64 = @splat(0),
     sequence: u8 = 0,
     private_catalog: ?*catalog_mod.Catalog = null,
+    // Owner waves join before the driver inspects these counters. Keep
+    // concurrent timing updates together without locking across any RPC.
+    timings_mutex: std.Io.Mutex = .init,
     imports: usize = 0,
     import_elapsed_ns: u64 = 0,
     import_max_ns: u64 = 0,
@@ -80,20 +83,21 @@ const Fixture = struct {
     target_paths: [3][]const u8 = undefined,
     target_open: [3]bool = @splat(false),
     restart_after_commit: bool = false,
-    publication_reply_gap: bool = false,
+    publication_reply_gap: std.atomic.Value(bool) = .init(false),
     validation_route_gaps: usize = 0,
     faults_seen: [3]u8 = @splat(0),
     remote_calls: usize = 0,
     owner_calls: usize = 0,
-    reported_http_failure: bool = false,
+    reported_http_failure: std.atomic.Value(bool) = .init(false),
     owner_http: ?@import("../raft/transport/http_common.zig").RequestExecutor = null,
     owner_uri: []const u8 = "",
-    drop_owner_reply: std.atomic.Value(bool) = .init(false),
+    drop_owner_reply: [3]std.atomic.Value(bool) = @splat(.init(false)),
     rewrite_mode: bool = false,
     donors: [3]*db.DB = undefined,
     donor_indices: [3]u64 = @splat(1),
     root: []const u8 = "",
     tail_injected: bool = false,
+    reject_next_parent_write: bool = false,
     facts_alloc: ?std.mem.Allocator = null,
     destination_handoff_writes: usize = 0,
     destination_handoff_identity_reads: usize = 0,
@@ -114,7 +118,7 @@ const Fixture = struct {
 
     fn sourceIo(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, name: []const u8, request: @import("online_merge_io.zig").contract.Request, context: operation.RequestContext) ![]u8 {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        self.source_operations += 1;
+        _ = @atomicRmw(usize, &self.source_operations, .Add, 1, .monotonic);
         const i = try index(name);
         const original = self.donors[i];
         try std.testing.expectEqual(@as(u64, 20) + i, group);
@@ -158,10 +162,16 @@ const Fixture = struct {
             var read = try self.donors[i].core.store.beginReadTxn();
             defer read.abort();
             try std.testing.expect((try @import("antfly_local_sources").storage_db_empty_generation_handoff.loadInstallReceipt(&read)) == null);
-            self.destination_handoff_writes += 1;
+            _ = @atomicRmw(usize, &self.destination_handoff_writes, .Add, 1, .monotonic);
             return {};
         }
         const i = try index(name);
+        // Lose the route once before the parent write is proposed. The
+        // snapshot retry must still inject and retain the acknowledged write.
+        if (request.writes.len != 0 and std.mem.eql(u8, name, "parent") and self.reject_next_parent_write) {
+            self.reject_next_parent_write = false;
+            return error.GroupLeaderUnavailable;
+        }
         self.donor_indices[i] += 1;
         if (self.non_raft) try self.donors[i].batch(request) else try @import("../storage/server_db_adapter.zig").applyOrdered(&self.donors[i], request, .{ .index = self.donor_indices[i], .term = 1 });
         return {};
@@ -180,7 +190,7 @@ const Fixture = struct {
         if (!identity and !std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}")) return error.UnexpectedCall;
         try std.testing.expectEqual(@as(usize, 0), key.len);
         if (identity) {
-            self.destination_handoff_identity_reads += 1;
+            _ = @atomicRmw(usize, &self.destination_handoff_identity_reads, .Add, 1, .monotonic);
             var invalid = opts;
             invalid.restore_staging_scope = @splat(0);
             try std.testing.expectError(error.RestoreStagingScopeChanged, self.dbs[i].lookup(alloc, key, invalid));
@@ -234,13 +244,13 @@ const Fixture = struct {
                 defer a.free(expected);
                 try std.testing.expect(std.mem.endsWith(u8, wire.uri, expected));
                 try std.testing.expectEqual(.POST, wire.method);
-                self.fixture.remote_calls += 1;
+                const i = try Fixture.index(self.name);
+                _ = @atomicRmw(usize, &self.fixture.remote_calls, .Add, 1, .monotonic);
                 var response = try self.fixture.owner_http.?.execute(a, wire);
-                if (response.status != 200 and !self.fixture.reported_http_failure) {
-                    self.fixture.reported_http_failure = true;
+                if (response.status != 200 and !self.fixture.reported_http_failure.swap(true, .monotonic)) {
                     std.debug.print("restore owner HTTP rejection table={s} status={d} body={s}\n", .{ self.name, response.status, response.body[0..@min(response.body.len, 256)] });
                 }
-                if (self.fixture.drop_owner_reply.swap(false, .acq_rel)) {
+                if (self.fixture.drop_owner_reply[i].swap(false, .acq_rel)) {
                     defer response.deinit(a);
                     try std.testing.expectEqual(@as(u16, 200), response.status);
                     return error.ConnectionResetByPeer;
@@ -283,6 +293,7 @@ const Fixture = struct {
     const Apply = struct {
         fixture: *Fixture,
         index: usize,
+        imported: bool = false,
         fn propose(ptr: *anyopaque, request: db.types.BatchRequest, context: operation.RequestContext) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try context.ensureActive();
@@ -294,6 +305,9 @@ const Fixture = struct {
             if (self.fixture.non_raft) try self.fixture.dbs[self.index].batchWithVisibilityCancellation(mutation, context.cancellation) else try @import("../storage/server_db_adapter.zig").applyOrdered(&self.fixture.dbs[self.index], mutation, .{ .index = self.fixture.indices[self.index], .term = 1 });
             if (is_import_page) {
                 const elapsed_ns = @import("antfly_platform").time.monotonicNs() - apply_started_ns;
+                self.imported = true;
+                self.fixture.timings_mutex.lockUncancelable(std.testing.io);
+                defer self.fixture.timings_mutex.unlock(std.testing.io);
                 self.fixture.import_apply_elapsed_ns +|= elapsed_ns;
                 self.fixture.import_apply_max_ns = @max(self.fixture.import_apply_max_ns, elapsed_ns);
                 const page = request.restore_staging.?.import_page;
@@ -308,17 +322,14 @@ const Fixture = struct {
     };
     fn owner(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, group: u64, request: owner_api.Request, context: operation.RequestContext) !owner_api.Response {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        self.owner_calls += 1;
+        _ = @atomicRmw(usize, &self.owner_calls, .Add, 1, .monotonic);
         const i = try index(name);
         if (self.rewrite_mode) try self.provisionRewrite(i, request.scope);
         try std.testing.expectEqual(self.scopes[i].target_namespace.shard_id, group);
         // Only publication and validation assert the metadata phase. A
         // linearizable progress read on every begin/import page adds a
         // fixture-only metadata round trip absent from the production owner.
-        if (request.action == .publish and self.publication_reply_gap) {
-            self.publication_reply_gap = false;
-            return error.Timeout;
-        }
+        if (request.action == .publish and self.publication_reply_gap.swap(false, .monotonic)) return error.Timeout;
         if (request.action == .publish or request.action == .validate) {
             const progress = (try self.source.getRestoreStagingProgress(alloc, request.scope.plan_id, context)).?;
             try std.testing.expectEqual(if (request.action == .publish) stages.State.published else stages.State.validating, progress.state);
@@ -342,37 +353,45 @@ const Fixture = struct {
         };
         var apply: Apply = .{ .fixture = self, .index = i };
         const owner_started_ns = @import("antfly_platform").time.monotonicNs();
-        const applied_before = self.import_page_kinds[0] + self.import_page_kinds[1] + self.import_page_kinds[2] + self.import_page_kinds[3];
         const result = try @import("../storage/restore_owner.zig").executeResident(alloc, self.dbs[i], .{ .io = std.testing.io, .runtime = self.runtime, .location_options = .{ .filesystem_io = std.testing.io, .node_config = self.node_config }, .cache_path = self.cache_paths[i], .proposer = .{ .ptr = &apply, .propose = Apply.propose } }, request, context);
-        if (self.rewrite_mode and !self.tail_injected and result.rewrite != null and result.rewrite.?.snapshot_complete) {
+        // Snapshot callbacks for different tables may run concurrently.
+        // Only the parent owns the write and its acknowledgement.
+        if (self.rewrite_mode and std.mem.eql(u8, name, "parent") and !self.tail_injected and result.rewrite != null and result.rewrite.?.snapshot_complete) {
+            _ = try sourceBatch(self, alloc, name, .{ .timestamp_ns = 987, .writes = &.{ .{ .key = "row", .value = "{\"id\":1,\"x\":7}" }, .{ .key = "new", .value = "{\"id\":2,\"x\":9}" } }, .deletes = &.{"removed"} }) orelse return error.GroupLeaderUnavailable;
             self.tail_injected = true;
-            _ = try sourceBatch(self, alloc, "parent", .{ .timestamp_ns = 987, .writes = &.{ .{ .key = "row", .value = "{\"id\":1,\"x\":7}" }, .{ .key = "new", .value = "{\"id\":2,\"x\":9}" } }, .deletes = &.{"removed"} });
         }
         if (request.action == .import_page) {
-            self.imports += 1;
             const elapsed_ns = @import("antfly_platform").time.monotonicNs() - owner_started_ns;
+            self.timings_mutex.lockUncancelable(std.testing.io);
+            defer self.timings_mutex.unlock(std.testing.io);
+            self.imports += 1;
             self.import_elapsed_ns +|= elapsed_ns;
             self.import_max_ns = @max(self.import_max_ns, elapsed_ns);
-            const applied_after = self.import_page_kinds[0] + self.import_page_kinds[1] + self.import_page_kinds[2] + self.import_page_kinds[3];
-            if (applied_after == applied_before) {
+            if (!apply.imported) {
                 self.materialization_calls += 1;
                 self.materialization_elapsed_ns +|= elapsed_ns;
                 self.materialization_max_ns = @max(self.materialization_max_ns, elapsed_ns);
             }
         }
         if (request.action == .validate or request.action == .install_generation_admissions) {
-            self.validation_owner_calls += 1;
             const elapsed_ns = @import("antfly_platform").time.monotonicNs() - owner_started_ns;
+            self.timings_mutex.lockUncancelable(std.testing.io);
+            defer self.timings_mutex.unlock(std.testing.io);
+            self.validation_owner_calls += 1;
             self.validation_owner_elapsed_ns +|= elapsed_ns;
             self.validation_owner_max_ns = @max(self.validation_owner_max_ns, elapsed_ns);
         }
         if (request.action == .status) {
-            self.status_owner_calls += 1;
             const elapsed_ns = @import("antfly_platform").time.monotonicNs() - owner_started_ns;
+            self.timings_mutex.lockUncancelable(std.testing.io);
+            defer self.timings_mutex.unlock(std.testing.io);
+            self.status_owner_calls += 1;
             self.status_owner_elapsed_ns +|= elapsed_ns;
             self.status_owner_max_ns = @max(self.status_owner_max_ns, elapsed_ns);
         }
-        if (request.action == .publish) self.publications += 1;
+        if (request.action == .publish) {
+            _ = @atomicRmw(usize, &self.publications, .Add, 1, .monotonic);
+        }
         // Fault the durable admission transition, whether it came from an
         // explicit begin or the first idempotent snapshot import. Binding the
         // fault to the RPC spelling silently misses implicit admissions.
@@ -395,7 +414,7 @@ const Fixture = struct {
             self.dbs[i].* = try db.DB.open(self.alloc, self.target_paths[i], .{ .backend_runtime = self.runtime, .identity_namespace = self.scopes[i].target_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false });
             self.target_open[i] = true;
             if (self.owner_http != null) {
-                self.drop_owner_reply.store(true, .release);
+                self.drop_owner_reply[i].store(true, .release);
                 return result;
             }
             return error.ConnectionResetByPeer;
@@ -668,6 +687,7 @@ fn runRewriteWithFailure(comptime Driver: type, invalid_tail: bool, non_raft: bo
         try std.testing.expectEqual(.unsupported, (try original.relationalTopologyIdentity()).generation_handoff_receipt_authority);
     };
     const plan_json = try std.json.Stringify.valueAlloc(a, plan, .{});
+    fixture.reject_next_parent_write = !empty_generation;
     const source_operations_before_execution = fixture.source_operations;
     _ = try server.restore_job_store.start(a, .{ .scope = .cluster, .source_kind = if (empty_generation) .empty_generation else .schema_rewrite, .backup_id = "rewrite", .location = "metadata://rewrite", .connection = "internal", .restore_mode = "overwrite", .idempotency_namespace = "rewrite-worker", .idempotency_key = "one", .table_names = &.{ "parent", "child", "docs" }, .destination_authorization_principal = @import("antfly_local_sources").api_stored_destination_authorization.auth_disabled_principal, .rewrite_plan_json = if (empty_generation) null else plan_json, .generation_plan_json = if (empty_generation) plan_json else null });
     for (0..600) |_| {
@@ -696,6 +716,7 @@ fn runRewriteWithFailure(comptime Driver: type, invalid_tail: bool, non_raft: bo
         std.debug.print("rewrite worker stalled: {s}\n", .{(try server.restore_job_store.load(a, job_id)).?});
         return error.RewriteWorkerDidNotComplete;
     }
+    try std.testing.expect(!fixture.reject_next_parent_write);
     try std.testing.expectEqual(!empty_generation, fixture.tail_injected);
     try std.testing.expectEqual(@as(usize, if (!unsupported_native_empty and !invalid_tail) 3 else 0), fixture.destination_handoff_writes);
     try std.testing.expectEqual(empty_generation or !invalid_tail, fixture.destination_handoff_identity_reads != 0);
@@ -916,7 +937,7 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     var raft = raft_engine.core.MemoryStorage.init(alloc);
     defer raft.deinit();
     var svc: metadata_service.MetadataService = undefined;
-    var fixture: Fixture = .{ .alloc = alloc, .raft = &raft, .runtime = &runtime, .non_raft = override != null, .restart_after_commit = policy.restart_after_commit, .owner_count = if (policy.table_restore) 1 else 3, .validation_route_gaps = policy.validation_route_gaps, .publication_reply_gap = policy.remove_connection_after_publication };
+    var fixture: Fixture = .{ .alloc = alloc, .raft = &raft, .runtime = &runtime, .non_raft = override != null, .restart_after_commit = policy.restart_after_commit, .owner_count = if (policy.table_restore) 1 else 3, .validation_route_gaps = policy.validation_route_gaps, .publication_reply_gap = .init(policy.remove_connection_after_publication) };
     var opened: usize = 0;
     defer for (fixture.dbs[0..opened], 0..) |target, i| {
         if (fixture.target_open[i]) target.close();

@@ -1478,6 +1478,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     });
                 }
                 try S.ownerField(self, "core").*.checkVersionPredicates(predicates.items, null);
+                if (opts.model_replay_guard) |guard| {
+                    const core = S.ownerField(self, "core").*;
+                    try guard.check(S.ownerField(self, "alloc").*, core.store, core.index_manager.writePlanGeneration());
+                }
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.predicates_ns, predicates_start_ns);
             }
 
@@ -3336,13 +3340,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 write_buffers.store_writes.items,
             );
             defer authored_acceptance.deinit();
-            var generated_acceptance: ?@import("prepared_producer_acceptance.zig").Prepared = if (effective_req.commit_requires == .direct_enrichments) blk: {
+            // Prepared commands borrow producer and artifact names until
+            // the commit participant finishes staging, including retries.
+            var acceptance_plan = if (effective_req.commit_requires == .direct_enrichments)
+                try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot()
+            else
+                null;
+            defer if (acceptance_plan) |*view| view.release();
+            var generated_acceptance: ?@import("prepared_producer_acceptance.zig").Prepared = if (acceptance_plan) |plan| blk: {
                 var authority_read = try S.ownerField(self, "core").*.store.beginProbeTxn();
                 defer authority_read.abort();
                 const current_authority = try @import("artifact_publication.zig").authority(&authority_read);
                 var current = if (decoded_prepared) |packet| std.meta.eql(current_authority, packet.value.authority) else true;
-                var plan = try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot();
-                defer plan.release();
                 if (decoded_prepared) |packet| current = current and plan.plan().artifact_catalogs != null and std.mem.eql(u8, &packet.value.catalog_digest, &plan.plan().artifact_catalogs.?.digest());
                 break :blk try @import("prepared_producer_acceptance.zig").Prepared.init(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store, plan.plan(), S.ownerField(self, "root_incarnation").*, sequence, if (current) precomputed_generated.prepared_producers else &.{}, write_buffers.store_writes.items, precomputed_generated.artifact_writes, precomputed_generated.artifact_delete_keys, if (authored_acceptance.vectors.len != 0) authored_acceptance.participant() else null);
             } else null;

@@ -47,6 +47,13 @@ fn main() {
     inject_create_index_validation(&mut code);
     inject_create_table_validation(&mut code);
     inject_mutation_success_decoding(&mut code);
+    inject_artifact_replacement_decoding(&mut code);
+    let constructor = "reqwest::ClientBuilder::new().connect_timeout(dur)";
+    assert_eq!(code.matches(constructor).count(), 1);
+    code = code.replace(
+        constructor,
+        "crate::owned_http_client_builder().connect_timeout(dur)",
+    );
 
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let out_path = Path::new(&out_dir).join("client.rs");
@@ -158,6 +165,45 @@ fn normalize_mutation_success_transport(spec: &mut serde_yaml::Value) {
             }
         }
     }
+}
+
+// Progenitor combines the two success responses into an untagged enum.
+// Choose the payload by status while preserving its public return type.
+fn inject_artifact_replacement_decoding(code: &mut String) {
+    let anchor = "    pub async fn replace_artifact_model<'a>(";
+    assert_eq!(code.matches(anchor).count(), 1);
+    let start = code.find(anchor).unwrap();
+    let end = start
+        + code[start..]
+            .find("\n    }")
+            .expect("replacement method end");
+    let mut method = code[start..end].to_owned();
+    for status in [200, 202] {
+        let arm = format!("{status}u16 => ResponseValue::from_response(response).await,");
+        assert_eq!(method.matches(&arm).count(), 1);
+        method = method.replace(
+            &arm,
+            &format!("{status}u16 => crate::decode_artifact_replacement(response).await,"),
+        );
+    }
+    // Also cap the typed error arms before Progenitor buffers the body.
+    let refusal = "ResponseValue::from_response(response).await?";
+    assert_eq!(method.matches(refusal).count(), 5);
+    method = method.replace(refusal, "crate::decode_artifact_refusal(response).await?");
+    let prepare = "self.pre(&mut request, &info).await?;";
+    let receive = "let response = result?;";
+    assert_eq!(method.matches(prepare).count(), 1);
+    assert_eq!(method.matches(receive).count(), 1);
+    method = method
+        .replace(
+            prepare,
+            &format!("{prepare}\n        let original_url = crate::prepare_artifact_replacement(&mut request);"),
+        )
+        .replace(
+            receive,
+            &format!("{receive}\n        if response.url() != &original_url {{ return Err(Error::UnexpectedResponse(response)); }}"),
+        );
+    code.replace_range(start..end, &method);
 }
 
 fn inject_mutation_success_decoding(code: &mut String) {
