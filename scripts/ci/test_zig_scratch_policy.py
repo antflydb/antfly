@@ -70,6 +70,8 @@ ARTIFACT_CALLBACKS = {
     "open_leased_immutable_source",
 }
 ARTIFACT_IO = ARTIFACT_CALLBACKS | {
+    # A retained generation may add a dependency without copying any bytes.
+    "hardLink",
     "finishMapped",
     "finishSource",
     "mapImmutableArtifact",
@@ -357,25 +359,16 @@ def policy_tokens(source):
     return [t for i, t in enumerate(ts) if i not in skip]
 
 
-def generation_manifest_overrides(source, methods, owners):
-    """Flag generation calls that don't forward the mount's whole context.
-
-    Context-free helpers are useful in Zig tests, but a production alias of a
-    helper would let a repair, audit or publish path bypass the mounted owner.
-    """
-    if "index_generation_manifest" not in source:
+def module_references(source, module, modules, methods):
+    """Find uses of module operations through imports and simple Zig aliases."""
+    if module not in source:
         return
     ts = policy_tokens(source)
     pairs = delimiter_pairs(ts)
     imports = {
         pairs[i + 1]
         for i, t in enumerate(ts)
-        if t.value == "@import"
-        and ts[i + 2].value.endswith('index_generation_manifest.zig"')
-    }
-    modules = {
-        "index_generation_manifest",
-        "storage_db_derived_index_generation_manifest",
+        if t.value == "@import" and ts[i + 2].value.endswith(module + '.zig"')
     }
     aliases = {}
     for i, token in enumerate(ts):
@@ -391,21 +384,38 @@ def generation_manifest_overrides(source, methods, owners):
         modules.update(names)
         pending.extend(names)
 
-    function = None
+    functions = []
     skip = -1
     for i, token in enumerate(ts):
         if i <= skip:
             continue
-        if token.value == "test":
+        if token.value == "test" and token.kind == "identifier":
             body = i + (2 if ts[i + 1].kind == "string" else 1)
             if ts[body].value == "{":
                 skip = pairs[body]
-        if token.value == "fn" and ts[i + 1].kind == "identifier":
-            function = ts[i + 1].value
+                continue
+        if token.value == "fn" or (functions and functions[-1][0] < i):
+            enclosing_function(ts, pairs, functions, i)
         if token.value not in methods or i < 2 or ts[i - 1].value != ".":
             continue
-        if i - 2 not in imports and ts[i - 2].value not in modules:
-            continue
+        if i - 2 in imports or ts[i - 2].value in modules:
+            yield functions[-1][1] if functions else None, ts, pairs, i
+
+
+def generation_manifest_overrides(source, methods, owners):
+    """Flag generation calls that don't forward the mount's whole context.
+
+    Context-free helpers are useful in Zig tests, but a production alias of a
+    helper would let a repair, audit or publish path bypass the mounted owner.
+    """
+    modules = {
+        "index_generation_manifest",
+        "storage_db_derived_index_generation_manifest",
+    }
+    for function, ts, pairs, i in module_references(
+        source, "index_generation_manifest", modules, methods
+    ):
+        token = ts[i]
         if ts[i + 1].value != "(":
             yield function, token.value, None  # indirect reference
             continue
@@ -10021,9 +10031,9 @@ class ProofActivationReplayPolicy(unittest.TestCase):
         )
 
 
-def storage_io_sites():
-    storage = ROOT / "antfly-embedded/src/storage"
-    server = ROOT / "antfly/src"
+def storage_io_sites(pkg):
+    storage = pkg / "antfly-embedded/src/storage"
+    server = pkg / "antfly/src"
     methods = (
         ARTIFACT_IO
         | WRITERS
@@ -10040,13 +10050,25 @@ def storage_io_sites():
     owners = set(storage.glob("*.zig"))
     for package in ("lite", "lsm", "lsm_backend", "db/catalog"):
         owners.update((storage / package).rglob("*.zig"))
-    for package in ("data", "metadata", "raft", "storage"):
+    for package in ("data", "metadata", "quepaxa", "raft", "replication", "storage"):
         owners.update((server / package).rglob("*.zig"))
     for root in (storage.parent, server):
         for path in root.rglob("*.zig"):
             checked = methods if path in owners else ARTIFACT_IO
-            for function, method in operations(path.read_text(), checked):
-                yield path.relative_to(ROOT).as_posix(), function, method
+            source = path.read_text()
+            relative = path.relative_to(pkg).as_posix()
+            for function, method in operations(source, checked):
+                yield relative, function, method
+            # The shared private-file adapters can allocate or retain a file
+            # without a raw open in the caller. Count the acquisition even
+            # when a different helper streams the bytes into that file.
+            for function, ts, _, i in module_references(
+                source,
+                "snapshot_files",
+                {"snapshot_files"},
+                {"create", "createFile", "retain"} - checked,
+            ):
+                yield relative, function, "snapshot_files." + ts[i].value
 
 
 class DatabaseFilePolicy(unittest.TestCase):
@@ -10391,6 +10413,53 @@ class DatabaseFilePolicy(unittest.TestCase):
             finished.index(".sealed_manifest=self.sealed"),
         )
 
+    def test_new_checkpoint_and_retention_sites_require_review(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            expected = Counter()
+            for package in ("raft", "quepaxa", "replication"):
+                path = f"antfly/src/{package}/future/checkpoint.zig"
+                (root / path).parent.mkdir(parents=True)
+                (root / path).write_text(
+                    """
+                    const private = staging;
+                    const staging: type = @import("../../storage/snapshot_files.zig");
+                    fn stage() !void {
+                        const src = try dir.openFile(io, name, .{});
+                        const tmp = try private.create(io, dir, name, .exclusive);
+                        try tmp.writePositionalAll(io, header, 0);
+                        try tmp.writePositionalAll(io, payload, offset);
+                        try @field(private, "retain")(io, dir, name, out, target);
+                        _ = try alloc.create(Entry);
+                    }
+                    test "fixture" { _ = try staging.create(io, dir, name, .replace); }
+                    """
+                )
+                expected.update(
+                    (path, "stage", op)
+                    for op in (
+                        "openFile",
+                        "snapshot_files.create",
+                        "writePositionalAll",
+                        "writePositionalAll",
+                        "snapshot_files.retain",
+                    )
+                )
+            # An index can retain another generation without opening it.
+            path = "antfly-embedded/src/storage/db/derived/new_index.zig"
+            (root / path).parent.mkdir(parents=True)
+            (root / path).write_text(
+                """
+                fn keep() !void {
+                    try dir.hardLink(from, dst, to, io, .{});
+                    const stage = @import("antfly_runtime_fs").snapshot_files.createFile;
+                }
+                """
+            )
+            expected[path, "keep", "hardLink"] += 1
+            expected[path, "keep", "snapshot_files.createFile"] += 1
+            self.assertEqual(Counter(storage_io_sites(root)), expected)
+
     def test_storage_and_replica_writers_require_review(self):
         # Review every new sink, including a second invocation inside an
         # existing adapter. Entries are [enclosing function, *operations].
@@ -10404,7 +10473,7 @@ class DatabaseFilePolicy(unittest.TestCase):
             for function, *methods in calls
             for method in methods
         )
-        actual = Counter(storage_io_sites())
+        actual = Counter(storage_io_sites(ROOT))
         self.assertEqual(
             actual,
             expected,

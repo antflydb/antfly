@@ -435,6 +435,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data raft apply store verifies transfer keys",
         "data raft apply store authenticates a QuePaxa plaintext enrollment witness",
         "QuePaxa packages protected native snapshots without downgrading the image",
+        "replication.file_snapshot_artifact.",
         "data raft apply store bounds and retires resource-managed group owners",
         "data raft apply placement transition retains union on abort and retires without allocation",
         "data raft apply placement transition retires high cardinality summaries in one pass",
