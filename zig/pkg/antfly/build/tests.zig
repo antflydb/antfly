@@ -3950,7 +3950,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("lite-allocator-test", "Qualify revision-4 ownership, retirement and independent page reuse").dependOn(&addFilteredTestRunArtifact(b, lite_allocator_tests).step);
     const lite_reclamation_tests = b.addTest(.{
         .root_module = lite_native_test_mod,
-        .filters = &.{ "lite reclamation", "lite raw value leases gate statement retention", "lite group commit", "lite online vacuum", "statement repair native graph", "WS4-for-graph:", "WS4-for-dense:" },
+        .filters = &.{ "lite reclamation", "lite raw value leases gate statement retention", "lite group commit", "lite online vacuum", "statement repair native graph", "WS4-for-graph:", "WS4-for-dense:", "insertWithMetadataStaged/deleteStaged publishes durable local and peer state" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("lite-reclamation-test", "Qualify Lite owner reclamation, reader retention and storage pressure").dependOn(&addFilteredTestRunArtifact(b, lite_reclamation_tests).step);

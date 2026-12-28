@@ -41,7 +41,7 @@ fi
 # Keep the broad storage suite out of the short feedback stages.
 release_checks=()
 if [[ "$stage" == release ]]; then
-    targets+=(grepaf antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test opaque-read-session-test
+    targets+=(grepaf antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test opaque-read-session-test
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
@@ -73,6 +73,8 @@ if [[ "$stage" == release ]]; then
         "statement repair native graph publication cannot acknowledge a paused worker's older edge"
         "WS4-for-graph: a synchronous graph edge write lands in one native commit and is queryable immediately"
         "WS4-for-dense: a synchronous dense vector write lands in one native commit and is queryable immediately"
+        "WS4-for-dense: workerless inline publication preserves a delete gap and cold reopen"
+        "insertWithMetadataStaged/deleteStaged publishes durable local and peer state"
         "lite reclamation unwinds generation pins after failed reader registration"
         "lite reclamation advances the shared reader floor without a reader-free instant"
         "lite reclamation advances a rolling floor only as its slot aliases permit"
@@ -214,6 +216,7 @@ flags=(--prefix "$prefix" -Dstatement-timeline=fresh -Dstatement-terminal-trace=
     -Dtest-filter="data runtime repair " \
     -Dtest-filter="data runtime preserves causal repair handoff" \
     -Dtest-filter="graph endpoint cleanup routing" \
+    -Dtest-filter="data runtime ordered artifact upload handoff retains cursor and admission under pressure" \
     -Dtest-filter="data runtime background worker capacity" \
     -Dtest-filter="published Raft prefix survives driver contention" \
     -Dtest-filter="data raft read safety barrier" \
@@ -303,6 +306,7 @@ for required in \
     "graph endpoint cleanup routing retains one capture for ten thousand groups and refreshes topology" \
     "metadata runtime repair status downgrade clears state and serviceability proof together" \
     "statement successor protocol preflight requires a dedicated local permit and clean applied prefix" \
+    "data runtime ordered artifact upload handoff retains cursor and admission under pressure" \
     "data runtime background worker capacity attributes completed and interrupted owner visits" \
     "data runtime background worker capacity never defers duplicate retirement without durable recovery" \
     "data runtime background worker capacity is reserved and closes with its owner" \
@@ -460,6 +464,7 @@ for required in \
     "QuePaxa scheduled followers share bounded executor capacity across shards" \
     "QuePaxa scheduled voters cannot occupy every worker behind a stalled shard" \
     "QuePaxa routed rows survive a linked owner restart" \
+    "QuePaxa mounted votes and artifact controls reject stale projections before dispatch" \
     "QuePaxa mounted baseline checks exact prefix and recovers a lost protocol response" \
     "QuePaxa mounted finalized split validation keeps the quorum deadline and cancellation" \
     "QuePaxa mounted delivered projection reuses only the unchanged unsplit quorum cut" \
