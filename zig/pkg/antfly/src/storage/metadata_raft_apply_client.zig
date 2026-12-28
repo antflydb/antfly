@@ -403,7 +403,7 @@ pub const RaftApplyStore = struct {
         return self.projection(u64, .{ .kind = .resolve_table_create_identity, .group_id = group_id, .arg0 = initial });
     }
     pub fn applyStandaloneCommand(self: *RaftApplyStore, group_id: u64, command: physical_metadata.TransitionCommand) !void {
-        defer if (command == .publish_statement_frontier or command == .prepare_statement_timeline or command == .activate_statement_timeline or command == .prepare_mounted_timeline or command == .activate_mounted_timeline) self.frontier_admission.afterApply(self, group_id, 0, null);
+        defer if (command == .prepare_statement_timeline or command == .activate_statement_timeline or command == .prepare_mounted_timeline or command == .activate_mounted_timeline) self.frontier_admission.afterApply(self, group_id, 0, null);
         const encoded = try physical_metadata.encodeTransitionCommand(self.alloc, command);
         defer self.alloc.free(encoded);
         _ = try self.projection(bool, .{ .kind = .standalone_command, .group_id = group_id, .key = .fromSlice(encoded) });
@@ -453,7 +453,7 @@ pub const RaftApplyStore = struct {
         return self.controlledProjection(@import("../metadata/api.zig").OwnerReadiness, alloc, group_id, .{ .owner_readiness = request }, budget);
     }
 
-    const StatementBase = @import("../metadata/storage/statement_frontier.zig").Base;
+    const StatementBase = @import("../metadata/storage/statement_activation.zig").Base;
     const ProjectionBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
 
     pub fn statementProtocol(self: *RaftApplyStore, group: u64, budget: ProjectionBudget) !contract.StatementProtocolObservation {
@@ -583,13 +583,6 @@ pub const RaftApplyStore = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const bytes = try self.controlledProjection(?[]u8, arena.allocator(), group, .{ .statement_preparation = table }, budget) orelse return null;
-        return try alloc.dupe(u8, bytes);
-    }
-
-    pub fn getStatementFrontierWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: ProjectionBudget) !?[]u8 {
-        var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
-        const bytes = try self.controlledProjection(?[]u8, arena.allocator(), group, .{ .statement_frontier = table }, budget) orelse return null;
         return try alloc.dupe(u8, bytes);
     }
 
@@ -2174,18 +2167,6 @@ pub const RaftApplyStore = struct {
         defer abi.antfly_storage_owner_buffer_destroy(&response);
         return alloc.dupe(u8, response.slice());
     }
-    pub fn hasStatementFrontier(self: *RaftApplyStore, group: u64, table: u64) !bool {
-        return self.projectionWithAllocator(bool, self.alloc, .{ .kind = .has_statement_frontier, .group_id = group, .arg0 = table });
-    }
-
-    pub fn getStatementFrontier(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64) !?[]u8 {
-        var response: abi.OwnedBytes = .{};
-        try statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &.{ .kind = .statement_frontier, .group_id = group, .arg0 = table }, &response));
-        defer abi.antfly_storage_owner_buffer_destroy(&response);
-        if (response.len == 0) return null;
-        return try alloc.dupe(u8, response.slice());
-    }
-
     pub fn resolverProjectionValid(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, table: metadata.TableRecord) !bool {
         const bytes = try std.json.Stringify.valueAlloc(alloc, table, .{});
         defer alloc.free(bytes);

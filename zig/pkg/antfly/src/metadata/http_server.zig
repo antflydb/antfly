@@ -2664,7 +2664,6 @@ pub const MetadataHttpServer = struct {
 
     pub fn metadataStatus(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const result = self.readOperations().status(requestContext(ctx)) catch |err| return metadataReadError(ctx, err);
-        try ctx.setHeader(metadata_api.frontier_decoder_header, "1");
         if (metadata_api.timeline_decoder_ready) try ctx.setHeader(metadata_api.timeline_decoder_header, "1");
         if (metadata_api.statement_split_decoder_ready) try ctx.setHeader(metadata_api.statement_split_decoder_header, "1");
         if (metadata_api.mounted_timeline_decoder_ready) try ctx.setHeader(metadata_api.mounted_timeline_decoder_header, "1");

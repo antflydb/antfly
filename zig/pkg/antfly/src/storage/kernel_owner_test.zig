@@ -7242,7 +7242,7 @@ test "selected owner readiness compiled statement base owns the whole route" {
     try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 9, .name = "rows" } });
     try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 301, .start_key = "", .end_key = "m" } });
     try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 302, .start_key = "m" } });
-    var ranges: [2]@import("../metadata/storage/statement_frontier.zig").Base.Range = undefined;
+    var ranges: [2]@import("../metadata/storage/statement_activation.zig").Base.Range = undefined;
     try std.testing.expect(try store.statementBase(group, identity, 9, &.{301}, ranges[0..1], .{}) == null);
     try std.testing.expect(try store.statementBase(group, identity, 9, &.{ 302, 301 }, &ranges, .{}) == null);
     const base = try store.statementBase(group, identity, 9, &.{ 301, 302 }, &ranges, .{}) orelse return error.MissingStatementBase;
@@ -7253,12 +7253,12 @@ test "selected owner readiness compiled statement base owns the whole route" {
     try std.testing.expect(!std.meta.eql(base.ranges[0].bounds, base.ranges[1].bounds));
 }
 
-test "selected owner readiness compiled frontier survives store replacement with its exact predecessor" {
+test "selected owner readiness compiled timeline preparation survives store replacement" {
     const a = std.testing.allocator;
     const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
     const incarnation = "11111111111111111111111111111111".*;
     const enrollment = @import("../metadata/store_root_enrollment.zig");
-    const frontier = @import("../metadata/storage/statement_frontier.zig");
+    const timeline = @import("../metadata/storage/statement_activation.zig");
     const seed: [32]u8 = @splat(9);
     const key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
     const signed = try enrollment.Request.sign(.{ .metadata_incarnation = incarnation, .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = key }, seed);
@@ -7280,7 +7280,7 @@ test "selected owner readiness compiled frontier survives store replacement with
         try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 301, .start_key = "", .end_key = "m" } });
         try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 302, .start_key = "m" } });
         // Creation submits version zero. Apply assigns fence one, which
-        // is the version that a later publication must attest.
+        // is the version each owner must attest in the initial cut.
         for (ids) |id| try store.applyStandaloneCommand(group, .{ .upsert_replica_intent = .{
             .expected_metadata_version = null,
             .expected_version_fence = 0,
@@ -7291,25 +7291,22 @@ test "selected owner readiness compiled frontier survives store replacement with
         defer a.free(fences);
         try std.testing.expectEqual(ids.len, fences.len);
         for (fences) |fence| try std.testing.expectEqual(1, fence.version);
-        var ranges: [2]frontier.Base.Range = undefined;
+        var ranges: [2]timeline.Base.Range = undefined;
         const base = try store.statementBase(group, incarnation, 9, &ids, &ranges, .{}) orelse return error.MissingStatementBase;
-        var parts: [2]frontier.Participant = undefined;
-        for (&parts, ranges, 0..) |*part, route, i| part.* = .{
+        var parts: [2]timeline.Range = undefined;
+        for (&parts, ranges) |*part, route| part.* = .{
             .placement = .{ .node = 2, .store = 3, .replica = route.group, .version = 1, .root = 7 },
             .group = route.group,
             .shard = route.shard,
             .range = route.range,
             .bounds = route.bounds,
-            .domain = @splat(@intCast(i + 1)),
-            .revision = if (i == 0) 105 else 207,
-            .identity = 8 + i,
+            .primary_root = route.group + 100,
         };
-        const head = frontier.Head{ .table = 9, .definition = base.definition, .incarnation = incarnation, .metadata_group = group, .generation = base.generation, .schema_version = null, .participants = &parts };
-        try head.validate(a);
-        const encoded = try std.json.Stringify.valueAlloc(a, head, .{});
+        const intent = timeline.Intent{ .table = 9, .definition = base.definition, .incarnation = incarnation, .metadata_group = group, .generation = base.generation, .baseline = 1, .ranges = &parts };
+        const encoded = try std.json.Stringify.valueAlloc(a, intent, .{});
         errdefer a.free(encoded);
-        try store.applyStandaloneCommand(group, .{ .publish_statement_frontier = encoded });
-        const applied = try store.getStatementFrontierWithBudget(a, group, 9, .{}) orelse return error.FrontierNotApplied;
+        try store.applyStandaloneCommand(group, .{ .prepare_statement_timeline = encoded });
+        const applied = try store.getStatementPreparationWithBudget(a, group, 9, .{}) orelse return error.MissingStatementPreparation;
         defer a.free(applied);
         try std.testing.expectEqualSlices(u8, encoded, applied);
         break :blk encoded;
@@ -7317,27 +7314,22 @@ test "selected owner readiness compiled frontier survives store replacement with
     defer a.free(bytes);
     var reopened = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path });
     defer reopened.deinit();
-    const admission = (try reopened.snapshotBuilder().proposalAdmission(group)).?;
-    try std.testing.expect(admission.ptr == @as(*anyopaque, @ptrCast(&reopened.frontier_admission)));
-    try std.testing.expect(reopened.frontier_admission.activated.load(.acquire));
+    if (@import("../metadata/api.zig").timeline_decoder_ready) {
+        const admission = (try reopened.snapshotBuilder().proposalAdmission(group)).?;
+        try std.testing.expect(admission.ptr == @as(*anyopaque, @ptrCast(&reopened.frontier_admission)));
+        try std.testing.expect(reopened.frontier_admission.activated.load(.acquire));
+    } else try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, reopened.snapshotBuilder().proposalAdmission(group));
     const observed = try reopened.statementProtocol(group, .{});
-    try std.testing.expect(observed.activated);
+    try std.testing.expect(observed.activated and observed.requires_timeline);
     try std.testing.expectEqualDeep(incarnation, observed.incarnation.?);
-    const recovered = try reopened.getStatementFrontierWithBudget(a, group, 9, .{}) orelse return error.MissingStatementFrontier;
+    const recovered = try reopened.getStatementPreparationWithBudget(a, group, 9, .{}) orelse return error.MissingStatementPreparation;
     defer a.free(recovered);
     try std.testing.expectEqualSlices(u8, bytes, recovered);
-    var ranges: [2]frontier.Base.Range = undefined;
-    const next = try reopened.statementBase(group, incarnation, 9, &ids, &ranges, .{}) orelse return error.MissingStatementBase;
-    var legacy = try frontier.decode(a, recovered);
-    defer legacy.deinit();
-    try std.testing.expectEqual(@as(u64, 105), legacy.value.participants[0].revision);
-    try std.testing.expectEqual(@as(u64, 207), legacy.value.participants[1].revision);
-    try std.testing.expectEqual(legacy.value.definition, next.definition);
-    try std.testing.expectEqual(legacy.value.generation, next.generation);
-    for (next.ranges, legacy.value.participants) |range, item| {
-        try std.testing.expectEqual(range.group, item.group);
-        try std.testing.expectEqual(range.bounds, item.bounds);
-    }
+    var ranges: [2]timeline.Base.Range = undefined;
+    // A fresh coordinator may resume this intent, never start over.
+    try std.testing.expect(try reopened.statementBase(group, incarnation, 9, &ids, &ranges, .{}) == null);
+    var cursor: u64 = 0;
+    try std.testing.expectEqual(@as(?u64, 9), try reopened.nextPendingStatement(group, &cursor, .{}));
 }
 
 test "selected owner readiness compiled projections retain independent query control versions" {
@@ -7352,10 +7344,9 @@ test "selected owner readiness compiled projections retain independent query con
     try std.testing.expectEqual(.empty, (try store.statementProtocol(group, .{})).state);
     try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, store.statementProtocol(group, .{ .deadline_ns = 0 }));
     // Cold reads must cross the compiled boundary even for an absent head.
-    var ranges: [1]@import("../metadata/storage/statement_frontier.zig").Base.Range = undefined;
+    var ranges: [1]@import("../metadata/storage/statement_activation.zig").Base.Range = undefined;
     try std.testing.expect(try store.statementBase(group, @splat(1), 7, &.{9}, &ranges, .{}) == null);
-    try std.testing.expect(try store.getStatementFrontierWithBudget(a, group, 7, .{}) == null);
-    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, store.getStatementFrontierWithBudget(a, group, 7, .{ .deadline_ns = 0 }));
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, store.getStatementPreparationWithBudget(a, group, 7, .{ .deadline_ns = 0 }));
     try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = "rows" } });
     const input: @import("../metadata/api.zig").OwnerReadinessRequest = .{ .table_id = 7, .owners = &.{.{ .group_id = 3, .shard_id = 3, .range_id = 3 }} };
     try std.testing.expectEqual(.topology_changed, (try store.ownerReadiness(a, group, input, .{})).status);
@@ -7367,7 +7358,7 @@ test "selected owner readiness compiled projections retain independent query con
     // shared query control, even when the outer projection header is valid.
     const invalid_control_version = if (abi.abi_version != abi.query_abi_version) abi.abi_version else abi.query_abi_version + 1;
     const contract = @import("../metadata/storage/raft_apply_contract.zig");
-    for ([_]contract.CatalogProjectionRequest{ .{ .owner_readiness = input }, .{ .owner_readiness_transitions = input }, .{ .statement_base = .{ .incarnation = @splat(1), .table = 7, .ids = &.{9} } }, .{ .statement_frontier = 7 }, .statement_protocol }) |projection| {
+    for ([_]contract.CatalogProjectionRequest{ .{ .owner_readiness = input }, .{ .owner_readiness_transitions = input }, .{ .statement_base = .{ .incarnation = @splat(1), .table = 7, .ids = &.{9} } }, .statement_protocol }) |projection| {
         const bytes = try std.json.Stringify.valueAlloc(a, projection, .{});
         defer a.free(bytes);
         var rejected: abi.OwnedBytes = .{};

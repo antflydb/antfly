@@ -3734,19 +3734,19 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const statement_worker_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[1],
-        .filters = &.{ "statement recovery", "metadata split admission", "metadata http service linearizable reads leave elections", "metadata read batches close before submission", "linearizable metadata read tracker", "metadata service cancels read barriers", "transition service invalidates completed observations", "statement frontier legacy replay", "metadata table topology protocol requires", "mixed metadata batches preserve every named decoder", "statement split decisions require both timeline", "statement split reply binds the receiver", "restore staging authority HTTP rejects unscoped requests" },
+        .filters = &.{ "statement recovery", "metadata split admission", "metadata http service linearizable reads leave elections", "metadata read batches close before submission", "linearizable metadata read tracker", "metadata service cancels read barriers", "transition service invalidates completed observations", "metadata table topology protocol requires", "mixed metadata batches preserve every named decoder", "statement split decisions require both timeline", "statement split reply binds the receiver", "restore staging authority HTTP rejects unscoped requests" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/statement_test_runner.zig"), .mode = .simple },
     });
     const statement_worker_run = addFilteredTestRunArtifact(b, statement_worker_tests);
     statement_worker_run.addArg("--require-no-skips");
-    b.step("antfly-statement-frontier-worker-test", "Verify legacy replay and stable frontiers against a live metadata voter")
+    b.step("antfly-statement-frontier-worker-test", "Verify timeline recovery and admission against a live metadata voter")
         .dependOn(&statement_worker_run.step);
     const statement_frontier_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[8],
         .filters = &.{ "snapshot key registry covers every durable projection class", "metadata raft apply store statement frontier", "metadata.table storage extension preserves statement timeline" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    b.step("antfly-statement-frontier-test", "Verify statement frontier CAS, placement, recovery and portable snapshots")
+    b.step("antfly-statement-frontier-test", "Verify statement activation, placement, recovery and portable snapshots")
         .dependOn(&addFilteredTestRunArtifact(b, statement_frontier_tests).step);
 
     const resolver_namespace_tests = b.addTest(.{

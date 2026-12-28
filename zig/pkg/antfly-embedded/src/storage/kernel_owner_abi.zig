@@ -898,8 +898,7 @@ pub const MetadataProjectionKind = enum(u32) {
     resolver_namespace_replacement_matches = 69,
     resolver_catalog_read = 70,
     resolver_projection_valid = 71,
-    has_statement_frontier = 88,
-    statement_frontier = 89,
+    // 88 and 89 are retired. Never reuse projection request numbers.
     /// Opaque binary AFSC bytes (empty = absent), unlike JSON projections.
     secret_collection = 42,
     job_state = 72,

@@ -91,6 +91,6 @@ test "index alias metadata HTTP discovery" {
 }
 
 // Activation coverage must be explicit in the focused worker target.
-test "statement frontier legacy replay discovery" {
+test "statement recovery discovery" {
     _ = service;
 }

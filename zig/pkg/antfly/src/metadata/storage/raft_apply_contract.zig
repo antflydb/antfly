@@ -471,7 +471,7 @@ pub const PendingStatementPage = struct { after: u64, table: ?u64 };
 pub const StatementSplitBase = struct {
     receipt: [124]u8,
     fence_generation: u64,
-    ranges: []const @import("statement_frontier.zig").Base.Range,
+    ranges: []const @import("statement_activation.zig").Base.Range,
 };
 
 pub const SplitBasis = struct {
@@ -771,7 +771,6 @@ pub const CatalogProjectionRequest = union(enum) {
     sql_trigger_snapshot: @import("../../system_catalog/trigger_snapshot.zig").Request,
     has_index_alias_lifecycle_state: void,
     statement_base: struct { incarnation: [32]u8, table: u64, ids: []const u64 },
-    statement_frontier: u64,
     statement_fresh_page: u64,
     statement_pending_page: u64,
     statement_split_page: u64,

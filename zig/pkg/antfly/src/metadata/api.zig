@@ -36,23 +36,13 @@ pub const MetadataRaftVoterSetFingerprint = [table_manager.voter_set_fingerprint
 /// replaced metadata group from superseding current control-plane work.
 pub const CatalogMutationStamp = @import("antfly_local_sources").metadata_catalog_mutation_stamp.CatalogMutationStamp;
 
-test "metadata table topology protocol requires exact independent frontier decoder proof" {
-    const H = struct { name: []const u8 = frontier_decoder_header, value: []const u8 = "1" };
-    try std.testing.expect(!observedFrontierDecoder(&[_]H{}));
-    try std.testing.expect(observedFrontierDecoder(&[_]H{.{ .name = "x-antfly-statement-frontier-decoder" }}));
-    try std.testing.expect(!observedFrontierDecoder(&[_]H{.{ .value = "10" }}));
-    try std.testing.expect(!observedFrontierDecoder(&[_]H{ .{}, .{} }));
-}
-
-pub const frontier_decoder_header = "X-Antfly-Statement-Frontier-Decoder";
-
 pub const timeline_decoder_header = "X-Antfly-Statement-Timeline-Decoder";
 pub const statement_split_decoder_header = "X-Antfly-Statement-Split-Decoder-V5";
 pub const statement_parents_decoder_header = "X-Antfly-Statement-Split-Parents-V1";
 pub const mounted_split_decoder_header = "X-Antfly-Mounted-Split-Decoder-V2";
 pub const mounted_timeline_decoder_header = "X-Antfly-Mounted-Timeline-Decoder-V1";
 /// Enable only with prepare and activate decoders, snapshot support, and
-/// durable downgrade protection. A legacy witness decoder is insufficient.
+/// durable downgrade protection.
 // The dedicated live-voter test root exercises the decoder before
 // advertising it from any shipping binary.
 pub const timeline_decoder_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
@@ -79,10 +69,6 @@ pub fn observedMountedTimelineDecoder(headers: anytype) bool {
     return observedDecoder(headers, mounted_timeline_decoder_header);
 }
 
-pub fn observedFrontierDecoder(headers: anytype) bool {
-    return observedDecoder(headers, frontier_decoder_header);
-}
-
 pub fn observedTimelineDecoder(headers: anytype) bool {
     return observedDecoder(headers, timeline_decoder_header);
 }
@@ -102,7 +88,6 @@ fn observedDecoder(headers: anytype, name: []const u8) bool {
 }
 
 pub const StatementDecoders = struct {
-    frontier: bool = false,
     timeline: bool = false,
     split: bool = false,
     mounted: bool = false,
@@ -110,15 +95,14 @@ pub const StatementDecoders = struct {
     mounted_split: bool = false,
 
     pub fn required(self: StatementDecoders) bool {
-        return self.frontier or self.timeline or self.split or self.mounted or self.parents or self.mounted_split;
+        return self.timeline or self.split or self.mounted or self.parents or self.mounted_split;
     }
 
     pub fn accepts(self: StatementDecoders, status: TableTopologyProtocolStatus) bool {
         const parents_required = self.parents or self.mounted_split;
         const mounted_required = self.mounted or parents_required;
         const split_required = self.split or mounted_required;
-        return (!self.frontier or status.statement_frontier_decoder) and
-            (!(self.timeline or split_required) or status.statement_timeline_decoder) and
+        return (!(self.timeline or split_required) or status.statement_timeline_decoder) and
             (!split_required or status.statement_split_decoder) and
             (!mounted_required or status.mounted_timeline_decoder) and
             (!parents_required or status.statement_parents_decoder) and
@@ -168,20 +152,16 @@ test "metadata table topology protocol requires fresh mounted decoder evidence" 
 test "metadata table topology protocol requires independent timeline proof on every member" {
     const H = struct { name: []const u8 = timeline_decoder_header, value: []const u8 = "1" };
     try std.testing.expect(!observedTimelineDecoder(&[_]H{}));
-    try std.testing.expect(!observedTimelineDecoder(&[_]H{.{ .name = frontier_decoder_header }}));
+    try std.testing.expect(!observedTimelineDecoder(&[_]H{.{ .name = statement_split_decoder_header }}));
     try std.testing.expect(!observedTimelineDecoder(&[_]H{.{ .value = "10" }}));
     try std.testing.expect(!observedTimelineDecoder(&[_]H{ .{}, .{} }));
     try std.testing.expect(observedTimelineDecoder(&[_]H{.{ .name = "x-antfly-statement-timeline-decoder" }}));
-    const both = StatementDecoders{ .frontier = true, .timeline = true };
     const timeline = StatementDecoders{ .timeline = true };
-    var peer = TableTopologyProtocolStatus{ .metadata_group_id = 1, .table_topology_protocol_version = 65535, .statement_frontier_decoder = true };
+    try std.testing.expect(timeline.required());
+    var peer = TableTopologyProtocolStatus{ .metadata_group_id = 1, .table_topology_protocol_version = 65535 };
     try std.testing.expect(!timeline.accepts(peer));
-    try std.testing.expect(!both.accepts(peer));
     peer.statement_timeline_decoder = true;
-    try std.testing.expect(both.accepts(peer));
-    peer.statement_frontier_decoder = false;
     try std.testing.expect(timeline.accepts(peer));
-    try std.testing.expect(!both.accepts(peer));
 }
 
 test "statement split decisions require both timeline and split capability on every voter" {
@@ -198,7 +178,7 @@ test "statement split decisions require both timeline and split capability on ev
     const split = StatementDecoders{ .split = true };
     const timeline = StatementDecoders{ .timeline = true };
     try std.testing.expect(split.required());
-    var peer = TableTopologyProtocolStatus{ .metadata_group_id = 1, .table_topology_protocol_version = 65535, .statement_frontier_decoder = true };
+    var peer = TableTopologyProtocolStatus{ .metadata_group_id = 1, .table_topology_protocol_version = 65535 };
     try std.testing.expect(!split.accepts(peer));
     peer.statement_split_decoder = true;
     try std.testing.expect(!split.accepts(peer));
@@ -213,7 +193,6 @@ test "statement split decisions require both timeline and split capability on ev
 /// probes. Keeping this separate from MetadataStatus avoids parsing and
 /// retaining unrelated status strings on every table DDL operation.
 pub const TableTopologyProtocolStatus = struct {
-    statement_frontier_decoder: bool = false,
     statement_timeline_decoder: bool = false,
     statement_split_decoder: bool = false,
     mounted_timeline_decoder: bool = false,

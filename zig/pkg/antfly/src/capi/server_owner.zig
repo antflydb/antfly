@@ -3182,7 +3182,7 @@ pub fn metadataApplyStoreProjection(
                         .cancellation = ownerQueryCancellation(&request.control),
                     };
                     if (input.ids.len == 0 or input.ids.len > 4096) break :blk .invalid_argument;
-                    const ranges = a.alloc(@import("../metadata/storage/statement_frontier.zig").Base.Range, input.ids.len) catch |err| break :blk storageOwnerStatusFromError(err);
+                    const ranges = a.alloc(@import("../metadata/storage/statement_activation.zig").Base.Range, input.ids.len) catch |err| break :blk storageOwnerStatusFromError(err);
                     const value = handle.store.statementBase(group_id, input.incarnation, input.table, input.ids, ranges, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
@@ -3218,7 +3218,7 @@ pub fn metadataApplyStoreProjection(
                         },
                         .statement_split_base => |input| {
                             if (input.ids.len == 0 or input.ids.len > 4096) break :blk .invalid_argument;
-                            const ranges = a.alloc(@import("../metadata/storage/statement_frontier.zig").Base.Range, input.ids.len) catch |err| break :blk storageOwnerStatusFromError(err);
+                            const ranges = a.alloc(@import("../metadata/storage/statement_activation.zig").Base.Range, input.ids.len) catch |err| break :blk storageOwnerStatusFromError(err);
                             const value = handle.store.statementSplitBase(group_id, input.table, input.ids, ranges, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                             break :blk metadataProjectionJson(alloc, out_json, value);
                         },
@@ -3269,15 +3269,6 @@ pub fn metadataApplyStoreProjection(
                         .cancellation = ownerQueryCancellation(&request.control),
                     };
                     const value = handle.store.getStatementPreparationWithBudget(a, group_id, input, budget) catch |err| break :blk storageOwnerStatusFromError(err);
-                    break :blk metadataProjectionJson(alloc, out_json, value);
-                },
-                .statement_frontier => |input| {
-                    if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
-                    const budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget = .{
-                        .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null,
-                        .cancellation = ownerQueryCancellation(&request.control),
-                    };
-                    const value = handle.store.getStatementFrontierWithBudget(a, group_id, input, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
                 .owner_readiness => |input| {
@@ -4168,15 +4159,6 @@ pub fn metadataApplyStoreProjection(
             defer parsed.deinit();
             const value = handle.store.resolverCatalogRead(alloc, request.group_id, parsed.value) catch |err| break :blk storageOwnerStatusFromError(err);
             out_json.* = .{ .ptr = value.ptr, .len = @intCast(value.len) };
-            break :blk .ok;
-        },
-        .has_statement_frontier => blk: {
-            const value = handle.store.hasStatementFrontier(request.group_id, request.arg0) catch |err| break :blk storageOwnerStatusFromError(err);
-            break :blk metadataProjectionJson(alloc, out_json, value);
-        },
-        .statement_frontier => blk: {
-            const value = handle.store.getStatementFrontier(alloc, request.group_id, request.arg0) catch |err| break :blk storageOwnerStatusFromError(err);
-            out_json.* = if (value) |bytes| .{ .ptr = bytes.ptr, .len = @intCast(bytes.len) } else .{};
             break :blk .ok;
         },
         .resolver_projection_valid => blk: {

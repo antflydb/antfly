@@ -5622,7 +5622,6 @@ fn prepareCoordinatedDecoderAdmission(service: anytype, commands: []const metada
 
 fn requireStatementDecoder(decoders: *metadata_api.StatementDecoders, command: std.meta.Tag(metadata_storage.TransitionCommand)) void {
     switch (command) {
-        .publish_statement_frontier => decoders.frontier = true,
         .prepare_statement_timeline, .activate_statement_timeline => decoders.timeline = true,
         .prepare_mounted_timeline, .activate_mounted_timeline => {
             decoders.timeline = true;
@@ -5641,7 +5640,7 @@ fn requireStatementDecoder(decoders: *metadata_api.StatementDecoders, command: s
 // split capability. Numeric or Raft-only readiness never certifies an
 // SSF2/SSD2 cover, even if the metadata membership did not change.
 fn mayReuseSplitActivation(decoders: metadata_api.StatementDecoders, completing: bool, durable: metadata_topology_protocol.Activation) bool {
-    return completing and decoders.split and !decoders.frontier and !decoders.mounted and
+    return completing and decoders.split and !decoders.mounted and
         !decoders.parents and durable.statement_split_v5 and (!decoders.mounted_split or durable.supportsMountedSplit());
 }
 
@@ -5779,20 +5778,19 @@ test "mixed metadata batches preserve every named decoder across mounted split r
         try std.testing.expect(!mayReuseSplitActivation(need, true, v5));
         try std.testing.expect(!mayReuseSplitActivation(need, false, mixed));
         try std.testing.expect(mayReuseSplitActivation(need, true, mixed));
-        need.frontier = true;
+        requireStatementDecoder(&need, .prepare_mounted_timeline);
         try std.testing.expect(!mayReuseSplitActivation(need, true, mixed));
     }
 }
 
 test "mixed metadata batches preserve every named decoder requirement for a split" {
     var decoders: metadata_api.StatementDecoders = .{};
-    requireStatementDecoder(&decoders, .publish_statement_frontier);
     requireStatementDecoder(&decoders, .activate_statement_timeline);
     try std.testing.expect(!decoders.split);
     requireStatementDecoder(&decoders, .decide_statement_split);
     requireStatementDecoder(&decoders, .prepare_statement_timeline);
-    try std.testing.expect(decoders.frontier and decoders.timeline and decoders.split);
-    var peer = metadata_api.TableTopologyProtocolStatus{ .metadata_group_id = 1, .table_topology_protocol_version = 65535, .statement_timeline_decoder = true, .statement_frontier_decoder = true };
+    try std.testing.expect(decoders.timeline and decoders.split);
+    var peer = metadata_api.TableTopologyProtocolStatus{ .metadata_group_id = 1, .table_topology_protocol_version = 65535, .statement_timeline_decoder = true };
     try std.testing.expect(!decoders.accepts(peer));
     peer.statement_split_decoder = true;
     try std.testing.expect(decoders.accepts(peer));
@@ -5801,7 +5799,7 @@ test "mixed metadata batches preserve every named decoder requirement for a spli
     try std.testing.expect(!decoders.accepts(peer));
     peer.mounted_timeline_decoder = true;
     try std.testing.expect(decoders.accepts(peer));
-    peer.statement_frontier_decoder = false;
+    peer.statement_timeline_decoder = false;
     try std.testing.expect(!decoders.accepts(peer));
 }
 
@@ -5848,7 +5846,7 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
         return error.TableTopologyProtocolUpgradeRequired;
     // An ordinary readiness token only covers numeric formats. Preserve
     // the original mixed batch admission, then re-probe the exact same
-    // membership before allowing any frontier bytes into the log.
+    // membership before appending timeline or split commands.
     const numeric: ?TableTopologyProtocolReadiness = if (required_version == 0) null else if (comptime @TypeOf(service.*) == MetadataHttpService)
         try service.ensureTableTopologyProtocolReadyMode(request, required_version, true, true)
     else
@@ -10831,7 +10829,7 @@ pub const MetadataHttpService = struct {
     table_topology_protocol_probe: TableTopologyProtocolProbeCoordinator = .{},
     // Feature probes always require fresh responses. They may neither
     // invalidate a cached numeric admission nor block its fast path.
-    statement_frontier_probe: TableTopologyProtocolProbeCoordinator = .{},
+    statement_decoder_probe: TableTopologyProtocolProbeCoordinator = .{},
     lifecycle_signal: LifecycleSignal = .{},
     catalog_notifications: catalog_watch.Notifications = .{},
     lifecycle_reconcile: convergence.ReconcileSignal = .{},
@@ -12601,7 +12599,7 @@ pub const MetadataHttpService = struct {
                     view.ranges.len == 0 or view.ranges.len > 4096) return error.InvalidTableTransitionFence;
                 try self.checkpoint();
                 const ids = try orderedStatementGroups(a, a, view.ranges);
-                const routes = try a.alloc(@import("storage/statement_frontier.zig").Base.Range, ids.len);
+                const routes = try a.alloc(TimelineActivation.Base.Range, ids.len);
                 // The projection validates the complete sorted cover, membership
                 // and transition fence in a single storage read transaction.
                 const Basis = struct { generation: u64, definition: [32]u8, baseline: u64, digest: ?[32]u8 = null };
@@ -14646,7 +14644,7 @@ pub const MetadataHttpService = struct {
         const named = decoders.required();
         // A mounted proof includes V5 and all timeline prerequisites.
         // Never let a split proof authorize a separate named command.
-        const activate_split_v5 = decoders.split and !decoders.frontier and !decoders.mounted and !decoders.parents;
+        const activate_split_v5 = decoders.split and !decoders.mounted and !decoders.parents;
         var zig017_return_error: ?anyerror = null;
         (request.ensureActive() catch |zig017_err| {
             zig017_return_error = zig017_err;
@@ -14744,7 +14742,7 @@ pub const MetadataHttpService = struct {
         // do not advance it, so every caller queued behind the actual network
         // probe can share its outcome even after scheduler delays.
         diagnostic_stage = .cached;
-        const coordinator = if (named) &self.statement_frontier_probe else &self.table_topology_protocol_probe;
+        const coordinator = if (named) &self.statement_decoder_probe else &self.table_topology_protocol_probe;
         var joined_completion_epoch: ?u32 = null;
         var probe_lease = while (true) {
             (request.ensureActive() catch |zig017_err| {
@@ -14843,7 +14841,6 @@ pub const MetadataHttpService = struct {
             slot.node_id = node_id;
             if (node_id == local_node_id) {
                 slot.status = .{
-                    .statement_frontier_decoder = true,
                     .statement_timeline_decoder = metadata_api.timeline_decoder_ready,
                     .statement_split_decoder = metadata_api.statement_split_decoder_ready,
                     .mounted_timeline_decoder = metadata_api.mounted_timeline_decoder_ready,
@@ -23852,7 +23849,7 @@ test "statement recovery skips a departing serving replica before successor deli
     try std.testing.expect(!mounted.accepts(member, 100));
 }
 
-test "statement frontier legacy replay preserves later split ranges after slow nonleaders" {
+test "statement recovery preserves later split ranges after slow nonleaders" {
     var request: api_operation.RequestContext = .{ .deadline_ns = 37 * std.time.ns_per_s };
     var now: u64 = 0;
     for (0..16) |_| {
@@ -24000,11 +23997,11 @@ test "statement recovery follows the durable queue without catalog discovery" {
     try std.testing.expectEqual(66, recovering.pending_after);
 }
 
-test "statement frontier legacy replay requires explicit commands and preserves the head across service rounds" {
+test "statement recovery requires timeline preparation and preserves activation across service rounds" {
     try checkMetadataPublication(true);
 }
 
-fn checkMetadataPublication(comptime check_frontier: bool) !void {
+fn checkMetadataPublication(comptime check_timeline: bool) !void {
     const a = std.testing.allocator;
     const group: u64 = 1932;
     const Factory = struct {
@@ -24051,39 +24048,39 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     try std.testing.expect(try store.topologyActivation(group) == null);
     const before = svc.raft.host.http_host.host.raftStatus(group).?.applied_index;
-    if (check_frontier) {
-        const durable = @import("storage/statement_frontier.zig");
-        const incarnation = (try store.statementProtocol(group, .{})).incarnation orelse return error.MissingMetadataIncarnation;
-        const head = durable.Head{
+    if (check_timeline) {
+        const protocol = MetadataHttpService.TimelineActivation;
+        for (0..8) |_| try svc.runRound();
+        const idle = try store.statementProtocol(group, .{});
+        try std.testing.expect(!idle.activated and !idle.requires_timeline);
+        const incarnation = idle.incarnation orelse return error.MissingMetadataIncarnation;
+
+        // Table 99 does not exist yet. Even a rejected PREPARE requires a
+        // timeline decoder to replay the log, but cannot install a route.
+        const docs_id: u64 = 99;
+        const missing = protocol.Intent{
             .incarnation = incarnation,
             .metadata_group = group,
-            .table = 99,
+            .table = docs_id,
             .generation = 1,
             .definition = @splat(2),
-            .schema_version = 1,
-            .participants = &.{.{ .group = 100, .range = 1, .shard = 1, .bounds = @splat(1), .domain = @splat(1), .revision = 10, .identity = 10, .placement = .{ .node = 1, .store = 1, .root = 1, .replica = 1, .version = 1 } }},
+            .baseline = 10,
+            .ranges = &.{.{ .group = 100, .range = 1, .shard = 1, .bounds = @splat(1), .primary_root = 42, .placement = .{ .node = 1, .store = 1, .root = 1, .replica = 1, .version = 1 } }},
         };
-        const bytes = try std.json.Stringify.valueAlloc(a, head, .{});
+        _ = try missing.digest(a);
+        const bytes = try std.json.Stringify.valueAlloc(a, missing, .{});
         defer a.free(bytes);
-        // A background round must never synthesize a witness.
-        for (0..8) |_| try svc.runRound();
-        try std.testing.expect(!try store.hasStatementFrontier(group, head.table));
-        try std.testing.expect(!(try store.statementProtocol(group, .{})).activated);
-        // Simulate an explicit operator activation on this isolated voter.
-        // No table 99 exists, so even the well-formed vector must lose CAS.
-        _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .publish_statement_frontier = bytes });
-        const active = try store.statementProtocol(group, .{});
-        try std.testing.expect(active.activated);
-        var stale = head;
-        stale.incarnation[0] = if (incarnation[0] == 'a') 'b' else 'a';
-        const wrong = try std.json.Stringify.valueAlloc(a, stale, .{});
-        defer a.free(wrong);
-        _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .publish_statement_frontier = wrong });
-        try std.testing.expect(!try store.hasStatementFrontier(group, head.table));
-        _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .publish_statement_frontier = bytes });
-        try std.testing.expect((try store.statementProtocol(group, .{})).checkpoint.? > active.checkpoint.?);
-        try std.testing.expect(!try store.hasStatementFrontier(group, head.table));
-        // Retain replay compatibility with previously committed records.
+        const prepare = metadata_storage.TransitionCommand{ .prepare_statement_timeline = bytes };
+        if (comptime !metadata_api.timeline_decoder_ready) {
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, svc.proposeTransitionCommandAndWaitApplied(prepare));
+            try std.testing.expectEqualDeep(idle, try store.statementProtocol(group, .{}));
+            return;
+        }
+        const receipt = try svc.proposeTransitionCommandAndWaitApplied(prepare);
+        const prepared = try store.statementProtocol(group, .{});
+        try std.testing.expect(prepared.activated and prepared.requires_timeline);
+        try std.testing.expect(prepared.checkpoint.? >= receipt.index);
+        try std.testing.expect(try store.getStatementPreparationWithBudget(a, group, docs_id, .{}) == null);
         // Alias retry receipts are part of the durable definition but not
         // the query-facing index document returned by catalog routing.
         _ = try svc.ensureTableTopologyProtocolReadyWithContext(.{}, metadata_topology_protocol.index_alias_lifecycle_version);
@@ -24095,8 +24092,8 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         const indexes = try aliases.put(alias_alloc, "{\"text\":{\"type\":\"full_text\",\"_index_incarnation\":41}}", "live", .{ .index = "text", .idempotency_key = "1" }, ready, 1);
         _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .apply_table_topology = .{ .create = .{
             .expected_transition_generation = 0,
-            .table = .{ .table_id = head.table, .name = "docs", .min_ranges = 1, .requires_statement_timeline = true, .indexes_json = indexes },
-            .ranges = &.{.{ .group_id = 100, .range_id = 100, .table_id = head.table, .start_key = "" }},
+            .table = .{ .table_id = docs_id, .name = "docs", .min_ranges = 1, .requires_statement_timeline = true, .indexes_json = indexes },
+            .ranges = &.{.{ .group_id = 100, .range_id = 100, .table_id = docs_id, .start_key = "" }},
         } } });
         try std.testing.expect((try store.statementProtocol(group, .{})).requires_timeline);
         const seed: [32]u8 = @splat(5);
@@ -24117,33 +24114,15 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         const query_catalog = try store.captureCatalogTableDefinition(alias_alloc, group, "docs", null);
         try std.testing.expectEqual(1, query_catalog.tables.len);
         try std.testing.expect(!std.mem.eql(u8, indexes, query_catalog.tables[0].indexes_json));
-        var route: [1]durable.Base.Range = undefined;
-        const base = (try store.statementBase(group, incarnation, head.table, &.{100}, &route, .{})) orelse return error.MissingStatementRoute;
-        var current = head;
-        current.generation = base.generation;
-        current.definition = base.definition;
-        var participant = head.participants[0];
-        participant.range = route[0].range;
-        participant.shard = route[0].shard;
-        participant.bounds = route[0].bounds;
-        current.participants = &.{participant};
-        const candidate = try std.json.Stringify.valueAlloc(a, current, .{});
-        defer a.free(candidate);
-        _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .publish_statement_frontier = candidate });
-        // Maintenance may advance the log. The legacy record remains
-        // readable only through its own projection and cannot change a
-        // fresh installation basis.
-        var initial_route: [1]durable.Base.Range = undefined;
-        const initial = (try store.statementBase(group, incarnation, head.table, &.{100}, &initial_route, .{})) orelse return error.MissingStatementRoute;
-        try std.testing.expectEqualDeep(base, initial);
-        for (0..2) |round| {
-            if (round == 1) for (0..8) |_| try svc.runRound();
-            const previous_bytes = try store.getStatementFrontierWithBudget(a, group, head.table, .{}) orelse return error.MissingStatementHead;
-            defer a.free(previous_bytes);
-            try std.testing.expectEqualSlices(u8, candidate, previous_bytes);
-        }
-        const published = (try store.statementBase(group, incarnation, head.table, &.{100}, &route, .{})) orelse return error.MissingStatementRoute;
-        try std.testing.expectEqualDeep(initial, published);
+        // Ordinary maintenance must preserve the complete activation basis
+        // without starting a preparation on its own.
+        var initial_route: [1]protocol.Base.Range = undefined;
+        const initial = (try store.statementBase(group, incarnation, docs_id, &.{100}, &initial_route, .{})) orelse return error.MissingStatementRoute;
+        for (0..8) |_| try svc.runRound();
+        var route: [1]protocol.Base.Range = undefined;
+        const basis = (try store.statementBase(group, incarnation, docs_id, &.{100}, &route, .{})) orelse return error.MissingStatementRoute;
+        try std.testing.expectEqualDeep(initial, basis);
+        try std.testing.expect(try store.getStatementPreparationWithBudget(alias_alloc, group, docs_id, .{}) == null);
         if (comptime !@hasDecl(@import("root"), "qualify_statement_timeline")) return error.SkipZigTest;
         try std.testing.expect(metadata_api.timeline_decoder_ready);
         const Receiver = struct {
@@ -24183,22 +24162,27 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         var receiver = Receiver{ .signer = .{ .root_incarnation = 1, .seed = seed, .public_key = key } };
         const transport = MetadataHttpService.StatementInstaller{ .ptr = &receiver, .inspect_local = Receiver.inspect, .deliver = Receiver.deliver };
         const request = api_operation.RequestContext{ .deadline_ns = platform_time.monotonicNs() +| 10 * std.time.ns_per_s };
-        const expected = MetadataHttpService.ActivationRequest{ .incarnation = incarnation, .generation = published.generation, .definition = published.definition };
+        const expected = MetadataHttpService.ActivationRequest{ .incarnation = incarnation, .generation = basis.generation, .definition = basis.definition };
         var stale_request = expected;
         stale_request.generation += 1;
+        try std.testing.expectError(error.InvalidTableTransitionFence, MetadataHttpService.activateStatementFor(&svc, 99, stale_request, transport, request));
+        stale_request = expected;
+        stale_request.incarnation[0] ^= 1;
         try std.testing.expectError(error.InvalidTableTransitionFence, MetadataHttpService.activateStatementFor(&svc, 99, stale_request, transport, request));
         try std.testing.expectEqual(@as(usize, 0), receiver.attempts);
         // A recovery-only leader takes over after CREATE, before PREPARE.
         // Lose the first installation reply and verify durable work below.
         var successor: MetadataHttpService.ActivationCursor = .{};
         try std.testing.expectError(error.Timeout, MetadataHttpService.resumeOneStatementFor(&svc, &successor, transport, .none, false));
-        try std.testing.expectEqual(head.table, successor.after);
+        try std.testing.expectEqual(docs_id, successor.after);
         try std.testing.expectEqual(1, receiver.attempts);
         var activation_cursor: MetadataHttpService.ActivationCursor = .{};
         var recovery = std.heap.ArenaAllocator.init(a);
         defer recovery.deinit();
         const migration_bytes = try store.getStatementPreparationWithBudget(recovery.allocator(), group, 99, .{}) orelse return error.MissingStatementPreparation;
         const prior_cover = try Receiver.activation.decode(recovery.allocator(), Receiver.activation.Intent, migration_bytes);
+        try std.testing.expectEqual(basis.generation, prior_cover.generation);
+        try std.testing.expectEqual(basis.definition, prior_cover.definition);
         var split_after: u64 = 0;
         try svc.resumeStatementSplit(&split_after, .{ .ptr = &svc, .deliver = struct {
             fn unexpected(_: *anyopaque, _: u64, _: u64, _: []const u8, _: u64, _: u64, _: [32]u8, _: api_operation.RequestContext) anyerror!?Receiver.activation.Split.Installed {
@@ -24250,6 +24234,8 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         // allocate another attempt. A stale phase cannot start rollback.
         const definition = try store.getTable(a, group, 99) orelse return error.MissingStatementRoute;
         defer metadata_table_manager.freeTable(a, definition);
+        try std.testing.expectEqualDeep(try prior_cover.timeline(), definition.statement_timeline orelse return error.MissingStatementRoute);
+        try std.testing.expect(try store.getStatementPreparationWithBudget(recovery.allocator(), group, docs_id, .{}) == null);
         {
             const Copy = migration.Split.CopyProof;
             const cut_id = prior_cover.logicalDigest();
@@ -24443,7 +24429,7 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         try std.testing.expectEqual(starting.generation + 2, released.generation);
         try std.testing.expect(!released.active());
         try std.testing.expect(try store.decidedStatementSplit(a, group, 99, .{}) == null);
-        try std.testing.expect(!try store.hasStatementFrontier(group, head.table));
+        try std.testing.expect((try store.statementProtocol(group, .{})).requires_timeline);
         return;
     }
     const observed = try svc.observeTableTopologyProtocolReadyWithContext(.{}, metadata_topology_protocol.relation_publication_version);

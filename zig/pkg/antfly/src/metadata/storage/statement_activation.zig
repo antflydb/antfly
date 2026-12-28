@@ -94,6 +94,22 @@ pub const QuePaxaPrefix = struct {
     }
 };
 
+/// The installation basis is the complete current route at one metadata
+/// transaction. No query history can establish the initial visibility cut.
+/// Apply validates this route again before accepting the installation.
+pub const Base = struct {
+    pub const Range = struct {
+        group: u64,
+        shard: u64,
+        range: u64,
+        bounds: [32]u8,
+    };
+
+    generation: u64,
+    definition: [32]u8,
+    ranges: []const @This().Range,
+};
+
 pub const Range = struct {
     group: u64,
     shard: u64,
