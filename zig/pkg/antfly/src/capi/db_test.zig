@@ -10007,21 +10007,291 @@ test "capi SQL document ranked hydration pins old primary bytes and retires each
     try Fixture.run(std.testing.allocator, true);
 }
 
+fn coldRetirementTicket(root: u128) @import("../metadata/fk_initial_retirement_contract.zig").Ticket {
+    return .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .cancel_revision = 29, .replica = .{
+        .plan_id = @splat(1),
+        .plan_digest = @splat(2),
+        .child_table_id = 3,
+        .group_id = 5,
+        .range_id = 7,
+        .node_id = 11,
+        .store_id = 13,
+        .store_incarnation = 17,
+        .store_root_incarnation = root,
+        .replica_id = 23,
+        .root_generation = 27,
+        .canceled = true,
+    } };
+}
+
+test "storage owner cold retirement checks the directory before every FK read and cancellation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var context: ?*anyopaque = null;
+    try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextCreate(&.{}, &context));
+    defer std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextDestroy(context)) catch unreachable;
+
+    try tmp.dir.createDir(io, "other", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "not a directory" });
+    try tmp.dir.symLink(io, "other", "linked", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "missing", "dangling", .{ .is_directory = true });
+    const ticket = coldRetirementTicket(19);
+    const token = try ticket.encode();
+    const Case = struct { name: []const u8, expected: kernel_owner_abi.Status };
+    for ([_]Case{
+        .{ .name = "missing", .expected = .ok },
+        .{ .name = "file", .expected = .initial_child_publication_changed },
+        .{ .name = "linked", .expected = .initial_child_publication_changed },
+        .{ .name = "dangling", .expected = .initial_child_publication_changed },
+    }) |case| {
+        const path = try std.fs.path.join(a, &.{ root, case.name });
+        defer a.free(path);
+        inline for (.{ .read_bootstrap, .read_initial_child, .inspect_initial_child_retirement, .cancel_initial_child_retirement }) |operation| {
+            var output: kernel_owner_abi.OwnedBytes = .{};
+            defer storageOwnerBufferDestroy(&output);
+            const status = storageOwnerHiddenRestoreJson(null, &.{
+                .operation = operation,
+                .context = context,
+                .path = .fromSlice(path),
+                .table_id = 3,
+                .snapshot_token = .fromSlice(&token),
+            }, &output);
+            const expected = if (operation == .read_bootstrap and case.expected != .ok)
+                storageOwnerStatusFromError(error.RestoreStagingScopeChanged)
+            else
+                case.expected;
+            try std.testing.expectEqual(expected, status);
+            try std.testing.expect(output.ptr == null and output.len == 0);
+        }
+    }
+    // Version 157 carried just a namespace. Neither an old caller nor
+    // relabeled input can claim a missing table before the ticket is checked.
+    var output: kernel_owner_abi.OwnedBytes = .{};
+    defer storageOwnerBufferDestroy(&output);
+    const missing = try std.fs.path.join(a, &.{ root, "missing" });
+    defer a.free(missing);
+    const old_token = try std.json.Stringify.valueAlloc(a, ticket.namespace(), .{});
+    defer a.free(old_token);
+    var request: kernel_owner_abi.HiddenRestoreRequest = .{
+        .version = 157,
+        .operation = .inspect_initial_child_retirement,
+        .context = context,
+        .path = .fromSlice(missing),
+        .table_id = ticket.replica.child_table_id,
+        .snapshot_token = .fromSlice(old_token),
+    };
+    try std.testing.expectEqual(kernel_owner_abi.Status.invalid_abi, storageOwnerHiddenRestoreJson(null, &request, &output));
+    request.version = kernel_owner_abi.abi_version;
+    try std.testing.expectEqual(kernel_owner_abi.Status.initial_child_publication_changed, storageOwnerHiddenRestoreJson(null, &request, &output));
+    request.snapshot_token = .fromSlice(&token);
+    request.table_id += 1;
+    try std.testing.expectEqual(kernel_owner_abi.Status.initial_child_publication_changed, storageOwnerHiddenRestoreJson(null, &request, &output));
+    try std.testing.expect(output.ptr == null and output.len == 0);
+}
+
+test "storage owner cold retirement reopens only the prepared encrypted Raft or QuePaxa generation" {
+    const contract = @import("../metadata/fk_initial_retirement_contract.zig");
+    const local = @import("antfly_local_sources");
+    const hidden = local.storage_db_relational_initial_child_publication;
+    const table_catalog = local.storage_db_table_catalog;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Status = kernel_owner_abi.Status;
+    const Check = struct {
+        fn observed(request: *const kernel_owner_abi.HiddenRestoreRequest, phase: hidden.Phase) !void {
+            var output: kernel_owner_abi.OwnedBytes = .{};
+            defer storageOwnerBufferDestroy(&output);
+            try std.testing.expectEqual(Status.ok, storageOwnerHiddenRestoreJson(null, request, &output));
+            var decoded = try std.json.parseFromSlice(hidden.ColdRetirementState, std.testing.allocator, output.slice(), .{});
+            defer decoded.deinit();
+            try std.testing.expect(decoded.value == .publication);
+            try std.testing.expectEqual(phase, decoded.value.publication.phase);
+        }
+
+        fn failed(request: *const kernel_owner_abi.HiddenRestoreRequest, expected: ?Status) !void {
+            var output: kernel_owner_abi.OwnedBytes = .{};
+            defer storageOwnerBufferDestroy(&output);
+            const status = storageOwnerHiddenRestoreJson(null, request, &output);
+            if (expected) |exact| try std.testing.expectEqual(exact, status) else try std.testing.expect(status != .ok);
+            try std.testing.expect(output.ptr == null and output.len == 0);
+        }
+    };
+    inline for (.{ true, false }) |raft| {
+        const configure = if (raft) server_api.storageOwnerContextConfigureRaftTableDirectoryKeys else server_api.storageOwnerContextConfigureTableDirectoryKeys;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(root);
+        try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+            \\{"active":"disk","keys":[{"id":"disk","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+        });
+        const keyring = try tmp.dir.realPathFileAlloc(io, "keys.json", a);
+        defer a.free(keyring);
+        try tmp.dir.createDir(io, "group-5", .default_dir);
+        const live = try std.fs.path.join(a, &.{ root, "group-5", "table-db" });
+        defer a.free(live);
+        const identity = try local.storage_db_root_identity.loadOrCreate(a, io, root);
+        const ticket = coldRetirementTicket(identity.incarnation);
+        const token = try ticket.encode();
+        const record: hidden.Record = .{
+            .phase = .hidden,
+            .plan_id = ticket.replica.plan_id,
+            .plan_digest = ticket.replica.plan_digest,
+            .namespace = ticket.namespace(),
+            .schema_version = 1,
+            .row_count = 0,
+            .schema_digest = @splat(3),
+            .public_schema_json_digest = @splat(4),
+            .catalog_digest = @splat(5),
+            .provision_term = 7,
+            .provision_index = 11,
+        };
+        const cancellation = try std.json.Stringify.valueAlloc(a, .{ .expected = record, .cancel_revision = ticket.cancel_revision }, .{});
+        defer a.free(cancellation);
+        var request: kernel_owner_abi.HiddenRestoreRequest = .{
+            .operation = .inspect_initial_child_retirement,
+            .path = .fromSlice(live),
+            .table_id = ticket.replica.child_table_id,
+            .snapshot_token = .fromSlice(&token),
+        };
+        {
+            var context: ?*anyopaque = null;
+            try std.testing.expectEqual(Status.ok, storageOwnerContextCreate(&.{}, &context));
+            defer std.testing.expectEqual(Status.ok, storageOwnerContextDestroy(context)) catch unreachable;
+            try std.testing.expectEqual(Status.ok, configure(context, .fromSlice(root), .fromSlice(keyring)));
+            request.context = context;
+            {
+                const owner = asStorageOwnerContext(context).?;
+                const keys = owner.table_directory_keys.?;
+                var scope: @import("../storage/replica_protection.zig").TableScope = undefined;
+                var options: db_mod.OpenOptions = .{
+                    .backend_runtime = owner.backend_runtime.ptr(),
+                    .start_index_workers = false,
+                    .start_optional_runtimes = false,
+                };
+                try scope.bind(keys.backend, keys.mount, ticket.replica.group_id, false, &options);
+                var db = try db_mod.DB.open(a, live, options);
+                defer db.close();
+                var txn = try db.core.store.beginWriteTxn();
+                errdefer txn.abort();
+                try txn.put(hidden.key, &try record.encode());
+                const catalog: table_catalog.Catalog = .{};
+                try txn.put(table_catalog.key, &catalog.encode());
+                try txn.commit();
+            }
+            try tmp.dir.access(io, "group-5/table-db/directory.key", .{});
+            try tmp.dir.writeFile(io, .{ .sub_path = "group-5/table-directory-key.enrolled", .data = "" });
+            try Check.observed(&request, .hidden);
+            var stale = ticket;
+            stale.replica.plan_digest = @splat(9);
+            const stale_token = try stale.encode();
+            var stale_request = request;
+            stale_request.snapshot_token = .fromSlice(&stale_token);
+            try Check.failed(&stale_request, .initial_child_publication_changed);
+            var read = request;
+            read.operation = .read_initial_child;
+            read.snapshot_token = .{};
+            var result: kernel_owner_abi.OwnedBytes = .{};
+            defer storageOwnerBufferDestroy(&result);
+            try std.testing.expectEqual(Status.ok, storageOwnerHiddenRestoreJson(null, &read, &result));
+            var parsed = try std.json.parseFromSlice(hidden.Record, a, result.slice(), .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualDeep(record, parsed.value);
+            var cancel = request;
+            cancel.operation = .cancel_initial_child_retirement;
+            cancel.snapshot_token = .fromSlice(cancellation);
+            var empty: kernel_owner_abi.OwnedBytes = .{};
+            defer storageOwnerBufferDestroy(&empty);
+            try std.testing.expectEqual(Status.ok, storageOwnerHiddenRestoreJson(null, &cancel, &empty));
+            try Check.observed(&request, .canceled);
+        }
+        // A fresh process can resume a crash after rename, before the
+        // prepared journal entry advances to unlinked.
+        try tmp.dir.createDir(io, contract.journal_name, .default_dir);
+        var buf: [128]u8 = undefined;
+        const receipt = try std.fs.path.join(a, &.{ contract.journal_name, ticket.intentName(&buf) });
+        defer a.free(receipt);
+        const prepared: contract.Intent = .{ .ticket = ticket, .phase = .prepared };
+        try tmp.dir.writeFile(io, .{ .sub_path = receipt, .data = &try prepared.encode() });
+        try tmp.dir.createDir(io, contract.trash_name, .default_dir);
+        const digest = std.fmt.bytesToHex(try ticket.digest(), .lower);
+        const generation = try std.fs.path.join(a, &.{ contract.trash_name, &digest });
+        defer a.free(generation);
+        try std.Io.Dir.rename(tmp.dir, "group-5", tmp.dir, generation, io);
+        const moved = try std.fs.path.join(a, &.{ root, generation, "table-db" });
+        defer a.free(moved);
+        request.path = .fromSlice(moved);
+        // The same root and keyring cannot reopen the generation under a
+        // different consensus owner's primary key scope.
+        {
+            const other_backend = if (raft) server_api.storageOwnerContextConfigureTableDirectoryKeys else server_api.storageOwnerContextConfigureRaftTableDirectoryKeys;
+            var other: ?*anyopaque = null;
+            try std.testing.expectEqual(Status.ok, storageOwnerContextCreate(&.{}, &other));
+            defer std.testing.expectEqual(Status.ok, storageOwnerContextDestroy(other)) catch unreachable;
+            try std.testing.expectEqual(Status.ok, other_backend(other, .fromSlice(root), .fromSlice(keyring)));
+            request.context = other;
+            try Check.failed(&request, null);
+        }
+        var reopened: ?*anyopaque = null;
+        try std.testing.expectEqual(Status.ok, storageOwnerContextCreate(&.{}, &reopened));
+        defer std.testing.expectEqual(Status.ok, storageOwnerContextDestroy(reopened)) catch unreachable;
+        request.context = reopened;
+        try Check.failed(&request, storageOwnerStatusFromError(error.LsmDirectoryKeyRequired));
+        try std.testing.expectEqual(Status.ok, configure(reopened, .fromSlice(root), .fromSlice(keyring)));
+        try Check.observed(&request, .canceled);
+        var wrong_ticket = ticket;
+        wrong_ticket.cancel_revision += 1;
+        const wrong_token = try wrong_ticket.encode();
+        var invalid = request;
+        invalid.snapshot_token = .fromSlice(&wrong_token);
+        try Check.failed(&invalid, .initial_child_publication_changed);
+        var foreign = ticket;
+        foreign.replica.store_root_incarnation = if (identity.incarnation == 1) 2 else 1;
+        const foreign_token = try foreign.encode();
+        invalid.path = .fromSlice(live);
+        invalid.snapshot_token = .fromSlice(&foreign_token);
+        try Check.failed(&invalid, .initial_child_publication_changed);
+        const other_root = try std.fs.path.join(a, &.{ root, "other", generation, "table-db" });
+        defer a.free(other_root);
+        invalid.path = .fromSlice(other_root);
+        invalid.snapshot_token = .fromSlice(&token);
+        try Check.failed(&invalid, .initial_child_publication_changed);
+        inline for (.{ .read_bootstrap, .read_initial_child, .cancel_initial_child_retirement }) |operation| {
+            var forbidden = request;
+            forbidden.operation = operation;
+            forbidden.snapshot_token = if (operation == .cancel_initial_child_retirement) .fromSlice(cancellation) else .{};
+            try Check.failed(&forbidden, null);
+        }
+        const stale_intent: contract.Intent = .{ .ticket = wrong_ticket, .phase = .prepared };
+        try tmp.dir.writeFile(io, .{ .sub_path = receipt, .data = &try stale_intent.encode() });
+        try Check.failed(&request, .initial_child_publication_changed);
+        const completed: contract.Intent = .{ .ticket = ticket, .phase = .unlinked };
+        try tmp.dir.writeFile(io, .{ .sub_path = receipt, .data = &try completed.encode() });
+        try Check.failed(&request, .initial_child_publication_changed);
+        try tmp.dir.deleteFile(io, receipt);
+        try Check.failed(&request, .initial_child_publication_changed);
+    }
+}
+
 test "storage owner cold retirement response outlives its scratch allocator" {
     var directory = try TestDirectory.init("cold-retirement-response");
     defer directory.cleanup();
-    const ns: @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace = .{ .table_id = 3, .shard_id = 5, .range_id = 7 };
+    const ticket = coldRetirementTicket(19);
+    const ns = ticket.namespace();
     var db = try db_mod.DB.open(std.testing.allocator, directory.path(), .{ .identity_namespace = ns, .start_optional_runtimes = false });
     defer db.close();
-    const token = try std.json.Stringify.valueAlloc(std.testing.allocator, ns, .{});
-    defer std.testing.allocator.free(token);
+    const token = try ticket.encode();
     var scratch: [8192]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
     var output: kernel_owner_abi.OwnedBytes = .{};
     try hiddenRestoreJson(fixed.allocator(), &db, &.{
         .operation = .inspect_initial_child_retirement,
         .table_id = ns.table_id,
-        .snapshot_token = .fromSlice(token),
+        .snapshot_token = .fromSlice(&token),
     }, &output);
     try std.testing.expect(!fixed.ownsPtr(output.ptr.?));
     defer storageOwnerBufferDestroy(&output);

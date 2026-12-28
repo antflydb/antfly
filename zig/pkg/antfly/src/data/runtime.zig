@@ -12011,18 +12011,18 @@ pub const DataServer = struct {
         return observed.publication;
     }
 
-    // Only a verified admission supplies an expected namespace. An ordinary
+    // Only a verified admission supplies a retirement ticket. An ordinary
     // record lookup cannot certify that an absent publication is safe to retire.
     fn readColdInitialFkState(
         self: *DataServer,
         alloc: std.mem.Allocator,
         group_path: []const u8,
-        expected: ?@import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace,
+        ticket: ?@import("fk_retirement_worker.zig").Ticket,
     ) !?@import("antfly_local_sources").storage_db_relational_initial_child_publication.ColdRetirementState {
         if (comptime linked_storage) {
             const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-            if (expected) |namespace|
-                return try owner.inspectColdInitialChildRetirementAtPath(alloc, group_path, namespace);
+            if (ticket) |admitted|
+                return try owner.inspectColdInitialChildRetirementAtPath(alloc, group_path, admitted);
             const record = try owner.readColdInitialChildRetirementRecordAtPath(alloc, group_path) orelse return null;
             return .{ .publication = record };
         } else {
@@ -12030,22 +12030,19 @@ pub const DataServer = struct {
             const io = runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
             const path = try std.fs.path.join(alloc, &.{ group_path, "table-db" });
             defer alloc.free(path);
-            _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => return if (expected != null) .unprovisioned else null,
-                else => return err,
-            };
-            var db = try antfly.db.DB.open(alloc, path, .{
-                .backend_runtime = runtime,
-                .open_mode = .query_readonly,
-                .primary_only_readonly = true,
-                .start_index_workers = false,
-                .start_optional_runtimes = false,
-            });
+            const publication = @import("antfly_local_sources").storage_db_relational_initial_child_publication;
+            const TablePath = @import("../storage/replica_protection.zig").TablePath;
+            if (ticket) |admitted| try admitted.validate();
+            if (!try TablePath.coldDirectoryPresent(io, path, false))
+                return if (ticket != null) .unprovisioned else null;
+            var db = try antfly.db.DB.open(alloc, path, TablePath.coldOptions(antfly.db.OpenOptions, runtime, false));
             defer db.close();
-            if (expected) |namespace| {
+            if (ticket) |admitted| {
                 var txn = try db.core.store.beginReadTxn();
                 defer txn.abort();
-                return try @import("antfly_local_sources").storage_db_relational_initial_child_publication.inspectColdRetirement(&txn, namespace);
+                const observed = try publication.inspectColdRetirement(&txn, admitted.namespace());
+                if (observed == .publication) try admitted.requirePublication(observed.publication);
+                return observed;
             }
             const record = try db.readInitialChildPublicationRecord() orelse return null;
             return .{ .publication = record };
@@ -12061,11 +12058,9 @@ pub const DataServer = struct {
             const io = runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
             const path = try std.fs.path.join(alloc, &.{ group_path, "table-db" });
             defer alloc.free(path);
-            _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => return,
-                else => return err,
-            };
-            var db = try antfly.db.DB.open(alloc, path, .{ .backend_runtime = runtime, .open_mode = .writer, .start_index_workers = false, .start_optional_runtimes = false });
+            const TablePath = @import("../storage/replica_protection.zig").TablePath;
+            if (!try TablePath.coldDirectoryPresent(io, path, false)) return;
+            var db = try antfly.db.DB.open(alloc, path, TablePath.coldOptions(antfly.db.OpenOptions, runtime, true));
             defer db.close();
             try db.cancelColdInitialChildForRetirement(expected, cancel_revision);
         }
@@ -12123,11 +12118,7 @@ pub const DataServer = struct {
         // A voter can have durable admission but miss the provision entry.
         // Both engines require the same cold inspection of identity, schema,
         // rows and transaction state, repeated after the owner is quiesced.
-        const observed = try self.readColdInitialFkState(self.alloc, group_path, .{
-            .table_id = ticket.replica.child_table_id,
-            .shard_id = ticket.replica.group_id,
-            .range_id = ticket.replica.range_id,
-        }) orelse return error.InitialFkRetirementProofUnavailable;
+        const observed = try self.readColdInitialFkState(self.alloc, group_path, ticket) orelse return error.InitialFkRetirementProofUnavailable;
         return .{
             .replica = replica,
             .publication = if (observed == .publication) observed.publication else null,
@@ -80496,8 +80487,35 @@ fn implementationTests() type {
             try server.prepareInitialFkRetirementOwner();
             try std.testing.expect(server.kernel_owner_source == null);
             try std.testing.expectEqualDeep(record, (try server.readColdInitialFkRecord(alloc, group_path)).?);
-            const admitted = (try server.readColdInitialFkState(alloc, group_path, record.namespace)).?;
+            const ticket: @import("fk_retirement_worker.zig").Ticket = .{
+                .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
+                .cancel_revision = 19,
+                .replica = .{
+                    .plan_id = record.plan_id,
+                    .plan_digest = record.plan_digest,
+                    .child_table_id = record.namespace.table_id,
+                    .group_id = record.namespace.shard_id,
+                    .range_id = record.namespace.range_id,
+                    .node_id = 1,
+                    .store_id = 2,
+                    .store_incarnation = 3,
+                    .store_root_incarnation = 4,
+                    .replica_id = 5,
+                    .root_generation = 6,
+                    .canceled = true,
+                },
+            };
+            const admitted = (try server.readColdInitialFkState(alloc, group_path, ticket)).?;
             try std.testing.expectEqualDeep(record, admitted.publication);
+            // The physical-only binary has no table key mount. A protected
+            // enrollment cannot fall back to the plaintext owner on disk.
+            const marker = "retired-exact-root/table-directory-key.enrolled";
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = marker, .data = "" });
+            try std.testing.expectError(error.LsmDirectoryKeyRequired, server.readColdInitialFkRecord(alloc, group_path));
+            try std.testing.expectError(error.LsmDirectoryKeyRequired, server.readColdInitialFkState(alloc, group_path, ticket));
+            try std.testing.expectError(error.LsmDirectoryKeyRequired, server.cancelColdInitialFkRecord(alloc, group_path, record, 19));
+            try tmp.dir.deleteFile(std.testing.io, marker);
+            try std.testing.expectEqualDeep(record, (try server.readColdInitialFkRecord(alloc, group_path)).?);
             var stale = record;
             stale.plan_digest = @splat(9);
             try std.testing.expectError(error.InitialChildPublicationChanged, server.cancelColdInitialFkRecord(alloc, group_path, stale, 19));
@@ -80522,9 +80540,9 @@ fn implementationTests() type {
                 }
                 try std.testing.expect(try server.readColdInitialFkRecord(alloc, group_path) == null);
                 if (rows == 0) {
-                    try std.testing.expect((try server.readColdInitialFkState(alloc, group_path, record.namespace)).? == .unprovisioned);
+                    try std.testing.expect((try server.readColdInitialFkState(alloc, group_path, ticket)).? == .unprovisioned);
                 } else {
-                    try std.testing.expectError(error.InitialChildPublicationChanged, server.readColdInitialFkState(alloc, group_path, record.namespace));
+                    try std.testing.expectError(error.InitialChildPublicationChanged, server.readColdInitialFkState(alloc, group_path, ticket));
                 }
             }
             try std.testing.expect(server.kernel_owner_source == null);

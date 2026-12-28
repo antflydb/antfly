@@ -5570,21 +5570,20 @@ pub const ProvisionedKernelOwnerSource = struct {
         self: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,
         group_path: []const u8,
-        expected: @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace,
+        ticket: @import("../metadata/fk_initial_retirement_contract.zig").Ticket,
     ) !@import("antfly_local_sources").storage_db_relational_initial_child_publication.ColdRetirementState {
         const publication = @import("antfly_local_sources").storage_db_relational_initial_child_publication;
         try self.ensureContextConfigured();
         const path = try std.fs.path.join(alloc, &.{ group_path, "table-db" });
         defer alloc.free(path);
-        const encoded = try std.json.Stringify.valueAlloc(alloc, expected, .{});
-        defer alloc.free(encoded);
+        const encoded = try ticket.encode();
         var output: abi.OwnedBytes = .{};
         try kernel_error_identity.statusToError(abi.antfly_storage_owner_hidden_restore_json(null, &.{
             .operation = .inspect_initial_child_retirement,
             .context = self.context.handle,
             .path = .fromSlice(path),
-            .table_id = expected.table_id,
-            .snapshot_token = .fromSlice(encoded),
+            .table_id = ticket.replica.child_table_id,
+            .snapshot_token = .fromSlice(&encoded),
         }, &output));
         defer abi.antfly_storage_owner_buffer_destroy(&output);
         // The cold ABI returns no payload only when the table root is absent.

@@ -1279,6 +1279,8 @@ pub fn storageOwnerContextConfigureSecrets(context: ?*anyopaque, store: ?*anyopa
     return .ok;
 }
 
+const initial_fk_retirement = @import("../metadata/fk_initial_retirement_contract.zig");
+
 const TableDirectoryKeys = struct {
     const Backend = @import("../storage/replica_protection.zig").Backend;
     backend: Backend,
@@ -1287,29 +1289,18 @@ const TableDirectoryKeys = struct {
     const Scope = @import("../storage/replica_protection.zig").TableScope;
     const TablePath = @import("../storage/replica_protection.zig").TablePath;
 
-    fn enrolled(io: std.Io, path: []const u8) !bool {
-        var buffer: TablePath.Marker = undefined;
-        const marker = TablePath.markerName(path, &buffer) orelse return false;
-        const parent = std.fs.path.dirname(path) orelse return false;
-        const dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch |err| switch (err) {
-            error.FileNotFound => return false,
-            else => return err,
-        };
-        defer dir.close(io);
-        dir.access(io, marker, .{}) catch |err| switch (err) {
-            error.FileNotFound => return false,
-            else => return err,
-        };
-        return true;
-    }
+    const enrolled = TablePath.isEnrolled;
 
     fn publishEnrollment(io: std.Io, path: []const u8) !void {
-        const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path).?, .{});
+        const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path).?, .{ .follow_symlinks = false });
         defer dir.close(io);
         var buffer: TablePath.Marker = undefined;
         const marker = TablePath.markerName(path, &buffer) orelse return error.InvalidManagedApplyIdentity;
         const file = dir.createFile(io, marker, .{ .exclusive = true }) catch |err| switch (err) {
-            error.PathAlreadyExists => return fs_paths.syncDirectoryHandlePortable(io, dir),
+            error.PathAlreadyExists => {
+                if (!try TablePath.enrollmentPresent(io, dir, marker)) return error.InvalidReplicaEnrollment;
+                return fs_paths.syncDirectoryHandlePortable(io, dir);
+            },
             else => return err,
         };
         defer file.close(io);
@@ -1324,6 +1315,37 @@ const TableDirectoryKeys = struct {
     fn configureOwner(self: TableDirectoryKeys, path: []const u8, expected_group: ?u64, frozen_import: ?[32]u8, scope: *Scope, options: *db_mod.OpenOptions) !void {
         const table = try TablePath.resolve(self.root, path, expected_group, frozen_import);
         try scope.bind(self.backend, self.mount, table.group, table.frozen, options);
+    }
+
+    /// A crash between rename and the unlinked receipt leaves the original
+    /// owner in trash. Only the exact prepared ticket can inspect it. Normal
+    /// opens, bootstrap reads and cancellation still require the live path.
+    fn configureRetirement(self: TableDirectoryKeys, alloc: Allocator, io: std.Io, path: []const u8, ticket: initial_fk_retirement.Ticket, scope: *Scope, options: *db_mod.OpenOptions) !void {
+        if (options.open_mode != .query_readonly or !options.primary_only_readonly) return error.InitialChildPublicationChanged;
+        var owner_buf: [80]u8 = undefined;
+        const owner = try self.backend.tableRoot(&owner_buf, ticket.replica.store_root_incarnation);
+        if (!std.mem.eql(u8, owner, self.mount.owner)) return error.InitialChildPublicationChanged;
+        const group = ticket.replica.group_id;
+        if (TablePath.resolve(self.root, path, group, null)) |_| {
+            return scope.bind(self.backend, self.mount, group, false, options);
+        } else |err| if (err != error.InvalidManagedApplyIdentity) return err;
+
+        const digest = std.fmt.bytesToHex(try ticket.digest(), .lower);
+        const expected = try std.fs.path.join(alloc, &.{ self.root, initial_fk_retirement.trash_name, &digest, "table-db" });
+        defer alloc.free(expected);
+        if (!std.mem.eql(u8, path, expected)) return error.InitialChildPublicationChanged;
+        const root = try std.Io.Dir.cwd().openDir(io, self.root, .{ .follow_symlinks = false });
+        defer root.close(io);
+        const journal = try root.openDir(io, initial_fk_retirement.journal_name, .{ .follow_symlinks = false });
+        defer journal.close(io);
+        var name_buf: [128]u8 = undefined;
+        const intent = (try initial_fk_retirement.Intent.loadFromDir(alloc, io, journal, ticket.intentName(&name_buf))) orelse return error.InitialChildPublicationChanged;
+        if (intent.phase != .prepared or !std.meta.eql(intent.ticket, ticket)) return error.InitialChildPublicationChanged;
+        const trash = try root.openDir(io, initial_fk_retirement.trash_name, .{ .follow_symlinks = false });
+        defer trash.close(io);
+        const generation = try trash.openDir(io, &digest, .{ .follow_symlinks = false });
+        defer generation.close(io);
+        try scope.bind(self.backend, self.mount, group, false, options);
     }
 };
 
@@ -12593,20 +12615,26 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
     return .ok;
 }
 
+fn coldInspectionTicket(request: *const kernel_owner_abi.HiddenRestoreRequest) !initial_fk_retirement.Ticket {
+    if (!borrowedBytesValid(request.snapshot_token)) return error.InitialChildPublicationChanged;
+    const ticket = initial_fk_retirement.Ticket.decode(request.snapshot_token.slice()) catch return error.InitialChildPublicationChanged;
+    if (ticket.replica.child_table_id != request.table_id) return error.InitialChildPublicationChanged;
+    return ticket;
+}
+
+fn inspectColdRetirementJson(db: *db_mod.DB, ticket: initial_fk_retirement.Ticket, out_result: *kernel_owner_abi.OwnedBytes) !void {
+    const publication = antfly.capi_dependencies.storage_db_relational_initial_child_publication;
+    var txn = try db.core.store.beginReadTxn();
+    defer txn.abort();
+    const observed = try publication.inspectColdRetirement(&txn, ticket.namespace());
+    if (observed == .publication) try ticket.requirePublication(observed.publication);
+    const encoded = try std.json.Stringify.valueAlloc(owner_buffer_allocator, observed, .{});
+    out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
+}
+
 pub fn hiddenRestoreJson(alloc: std.mem.Allocator, db: *db_mod.DB, request: *const kernel_owner_abi.HiddenRestoreRequest, out_result: *kernel_owner_abi.OwnedBytes) !void {
-    if (request.operation == .inspect_initial_child_retirement) {
-        const publication = antfly.capi_dependencies.storage_db_relational_initial_child_publication;
-        const Namespace = @FieldType(publication.Record, "namespace");
-        var parsed = try std.json.parseFromSlice(Namespace, alloc, request.snapshot_token.slice(), .{ .ignore_unknown_fields = false });
-        defer parsed.deinit();
-        if (request.table_id == 0 or request.table_id != parsed.value.table_id) return error.InitialChildPublicationChanged;
-        var txn = try db.core.store.beginReadTxn();
-        defer txn.abort();
-        const observed = try publication.inspectColdRetirement(&txn, parsed.value);
-        const encoded = try std.json.Stringify.valueAlloc(owner_buffer_allocator, observed, .{});
-        out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
-        return;
-    }
+    if (request.operation == .inspect_initial_child_retirement)
+        return inspectColdRetirementJson(db, try coldInspectionTicket(request), out_result);
     if (request.operation == .cancel_initial_child_retirement) {
         const Record = @typeInfo(@typeInfo(@TypeOf(db.readInitialChildPublicationRecord())).error_union.payload).optional.child;
         var parsed = try std.json.parseFromSlice(struct { expected: Record, cancel_revision: u64 }, alloc, request.snapshot_token.slice(), .{ .ignore_unknown_fields = false });
@@ -12768,23 +12796,40 @@ pub fn storageOwnerHiddenRestoreJson(owner_ptr: ?*anyopaque, request: *const ker
         return .ok;
     }
     if ((request.operation != .read_bootstrap and request.operation != .read_initial_child and request.operation != .cancel_initial_child_retirement and
-        request.operation != .inspect_initial_child_retirement) or request.path.len == 0) return .invalid_argument;
+        request.operation != .inspect_initial_child_retirement) or request.path.len == 0 or !borrowedBytesValid(request.path) or
+        !borrowedBytesValid(request.snapshot_token)) return .invalid_argument;
     const context = asStorageOwnerContext(request.context) orelse return .invalid_argument;
     const alloc = context.alloc;
     const runtime = context.backend_runtime.ptr();
     const io = runtime.filesystemIo() orelse return storageOwnerStatusFromError(error.BackendRuntimeIoUnavailable);
-    const stat = std.Io.Dir.cwd().statFile(io, request.path.slice(), .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return .ok,
-        else => return storageOwnerStatusFromError(err),
-    };
-    if (request.operation == .inspect_initial_child_retirement and stat.kind != .directory) return storageOwnerStatusFromError(error.InitialChildPublicationChanged);
-    var options: db_mod.OpenOptions = .{ .backend_runtime = runtime, .open_mode = if (request.operation == .cancel_initial_child_retirement) .writer else .query_readonly, .primary_only_readonly = request.operation != .cancel_initial_child_retirement, .start_index_workers = false, .start_optional_runtimes = false };
+    const ticket = if (request.operation == .inspect_initial_child_retirement)
+        coldInspectionTicket(request) catch |err| return storageOwnerStatusFromError(err)
+    else
+        null;
+    var options = TableDirectoryKeys.TablePath.coldOptions(db_mod.OpenOptions, runtime, request.operation == .cancel_initial_child_retirement);
     var scope: TableDirectoryKeys.Scope = undefined;
-    if (context.table_directory_keys) |keys|
-        keys.configure(request.path.slice(), null, &scope, &options) catch |err| return storageOwnerStatusFromError(err);
+    if (context.table_directory_keys) |keys| {
+        if (ticket) |admitted| {
+            keys.configureRetirement(alloc, io, request.path.slice(), admitted, &scope, &options) catch |err| return storageOwnerStatusFromError(err);
+        } else {
+            keys.configure(request.path.slice(), null, &scope, &options) catch |err| return storageOwnerStatusFromError(err);
+        }
+    }
+    const managed = context.table_directory_keys != null;
+    const present = (if (request.operation == .read_bootstrap)
+        TableDirectoryKeys.TablePath.coldRestoreDirectoryPresent(io, request.path.slice(), managed)
+    else
+        TableDirectoryKeys.TablePath.coldDirectoryPresent(io, request.path.slice(), managed)) catch |err| return storageOwnerStatusFromError(err);
+    if (!present) return .ok;
     var db = db_mod.DB.open(alloc, request.path.slice(), options) catch |err| return storageOwnerStatusFromError(err);
     defer db.close();
-    hiddenRestoreJson(alloc, &db, request, out_result) catch |err| return storageOwnerStatusFromError(err);
+    if (ticket) |admitted| {
+        // Keep the admitted ticket through the read. Do not parse borrowed
+        // request bytes a second time after opening the physical owner.
+        inspectColdRetirementJson(&db, admitted, out_result) catch |err| return storageOwnerStatusFromError(err);
+    } else {
+        hiddenRestoreJson(alloc, &db, request, out_result) catch |err| return storageOwnerStatusFromError(err);
+    }
     return .ok;
 }
 

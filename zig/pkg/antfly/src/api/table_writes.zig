@@ -16483,13 +16483,14 @@ pub const ProvisionedTableWriteSource = struct {
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
         const io = if (self.backend_runtime) |runtime| runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable else std.Options.debug_io;
-        _ = try Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
         var locks = WriteCacheTransitionLocks.init(self, true, true);
         defer locks.deinit();
         if (locks.first) |cache| if (cache.hasRetiredOrClosingEntryForGroupTableAssumeLifecycleLocked(group_id, table_name)) return error.HASeedSnapshotRuntimeBusy;
         if (locks.second) |cache| if (cache.hasRetiredOrClosingEntryForGroupTableAssumeLifecycleLocked(group_id, table_name)) return error.HASeedSnapshotRuntimeBusy;
         locks.releaseStateLocks();
-        var db = try db_mod.DB.open(alloc, path, .{ .backend_runtime = self.backend_runtime, .start_index_workers = false, .start_optional_runtimes = false });
+        const TablePath = @import("../storage/replica_protection.zig").TablePath;
+        if (!try TablePath.coldRestoreDirectoryPresent(io, path, false)) return error.FileNotFound;
+        var db = try db_mod.DB.open(alloc, path, TablePath.coldOptions(db_mod.OpenOptions, self.backend_runtime, true));
         defer db.close();
         var marker = (try db.restoreStagingStatus(alloc)) orelse return error.RestoreStagingScopeChanged;
         defer marker.deinit();
@@ -24790,11 +24791,9 @@ pub const ProvisionedTableWriteSource = struct {
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
         const io = if (self.backend_runtime) |runtime| runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable else std.Options.debug_io;
-        _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
-        var db = try db_mod.DB.open(alloc, path, .{ .backend_runtime = self.backend_runtime, .open_mode = .query_readonly, .primary_only_readonly = true, .start_index_workers = false, .start_optional_runtimes = false });
+        const TablePath = @import("../storage/replica_protection.zig").TablePath;
+        if (!try TablePath.coldRestoreDirectoryPresent(io, path, false)) return null;
+        var db = try db_mod.DB.open(alloc, path, TablePath.coldOptions(db_mod.OpenOptions, self.backend_runtime, false));
         defer db.close();
         if (db.core.identity_namespace.table_id != table_id) return error.RestoreStagingScopeChanged;
         return db.readRestoreStagingBootstrap(alloc);

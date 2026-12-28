@@ -26,9 +26,9 @@ const signing = @import("antfly_local_sources").storage_db_root_signing_identity
 const publication = @import("antfly_local_sources").storage_db_relational_initial_child_publication;
 
 pub const Ticket = contract.Ticket;
-pub const journal_name = ".antfly-initial-fk-retirement";
+pub const journal_name = contract.journal_name;
 pub const completed_name = ".antfly-initial-fk-retired";
-pub const trash_name = ".antfly-initial-fk-trash";
+pub const trash_name = contract.trash_name;
 pub const ReplicaIdentity = struct {
     group_id: u64,
     replica_id: u64,
@@ -514,7 +514,7 @@ pub const Worker = struct {
                 ticket.replica.store_root_incarnation != self.root.root_incarnation or !std.mem.eql(u8, &ticket.metadata_incarnation, &self.metadata_incarnation)) continue;
             var done_name_buf: [128]u8 = undefined;
             const done_name = try std.fmt.bufPrint(&done_name_buf, "group-{d}-replica-{d}-generation-{d}.done", .{ ticket.replica.group_id, ticket.replica.replica_id, ticket.replica.root_generation });
-            const proof = (try loadFromDir(self.alloc, self.io, done, done_name)) orelse continue;
+            const proof = (try contract.Intent.loadFromDir(self.alloc, self.io, done, done_name)) orelse continue;
             if (!std.meta.eql(indexed.intent, proof)) continue;
             var child = try trash.openDir(self.io, entry.name, .{ .iterate = true, .follow_symlinks = false });
             defer child.close(self.io);
@@ -629,20 +629,6 @@ fn loadGcFromDir(alloc: std.mem.Allocator, io: std.Io, directory: std.Io.Dir, na
     return parsed.value;
 }
 
-fn loadFromDir(alloc: std.mem.Allocator, io: std.Io, directory: std.Io.Dir, name: []const u8) !?contract.Intent {
-    var file = directory.openFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
-    defer file.close(io);
-    if ((try file.stat(io)).kind != .file) return error.InvalidInitialFkRetirementIntent;
-    var buffer: [contract.intent_encoded_len + 1]u8 = undefined;
-    var reader = file.reader(io, &buffer);
-    const raw = try reader.interface.allocRemaining(alloc, .limited(contract.intent_encoded_len + 1));
-    defer alloc.free(raw);
-    return try contract.Intent.decode(raw);
-}
-
 pub fn requireExact(ticket: Ticket, observed: Observation) !void {
     return requireExactPhase(ticket, observed, false);
 }
@@ -659,11 +645,8 @@ fn requireExactPhase(ticket: Ticket, observed: Observation, allow_hidden: bool) 
     try record.validate();
     const phase_allowed = record.phase == .canceled or (allow_hidden and record.phase == .hidden) or
         (ticket.replica.retirement_authority == .published_obsolete and record.phase == .released);
-    if (!phase_allowed or !std.mem.eql(u8, &record.plan_id, &ticket.replica.plan_id) or
-        !std.mem.eql(u8, &record.plan_digest, &ticket.replica.plan_digest) or
-        record.namespace.table_id != ticket.replica.child_table_id or
-        record.namespace.shard_id != ticket.replica.group_id or record.namespace.range_id != ticket.replica.range_id)
-        return error.InitialChildPublicationChanged;
+    if (!phase_allowed) return error.InitialChildPublicationChanged;
+    try ticket.requirePublication(record);
 }
 
 /// Exact-generation startup fence, including prepared work whose exact
@@ -764,9 +747,8 @@ const Paths = struct {
         errdefer alloc.free(done_dir);
         const trash_dir = try std.fs.path.join(alloc, &.{ root, trash_name });
         errdefer alloc.free(trash_dir);
-        const intent_path = try std.fmt.allocPrint(alloc, "{s}/group-{d}-replica-{d}-generation-{d}.bin", .{
-            journal_dir, ticket.replica.group_id, ticket.replica.replica_id, ticket.replica.root_generation,
-        });
+        var name_buf: [128]u8 = undefined;
+        const intent_path = try std.fs.path.join(alloc, &.{ journal_dir, ticket.intentName(&name_buf) });
         errdefer alloc.free(intent_path);
         const done_path = try std.fmt.allocPrint(alloc, "{s}/group-{d}-replica-{d}-generation-{d}.done", .{
             done_dir, ticket.replica.group_id, ticket.replica.replica_id, ticket.replica.root_generation,
