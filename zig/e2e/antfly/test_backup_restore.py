@@ -100,8 +100,10 @@ with pytest.MonkeyPatch.context() as patch:
     import collect_raft_snapshot_inventory as raft_inventory
     import collect_quepaxa_data_inventory as quepaxa_inventory
     from collect_vector_inventory import ReplicaIndexes
+    from recovery.authority import pin_file
     from recovery.envelope_rotation import standalone_control_inventory
     from recovery.evidence import canonical_json_sha256, data_root_id
+    from recovery.generations import current_generations, recovery_generation
     from recovery.retained_inventory import directory_envelope_members
     from recovery.quepaxa_history import collect_archive
     from recovery.quepaxa import (
@@ -9378,6 +9380,56 @@ def _restart_pending_handoff(
     return admitted
 
 
+def _vector_writer_progress(pending):
+    """Wait for each WAL's writer to move before crashing the voter again."""
+
+    def checkpoint(wal):
+        try:
+            return recovery_generation(wal.with_name("CURRENT"))
+        except FileNotFoundError:
+            return None
+
+    stopped = {wal: (checkpoint(wal), wal.stat().st_size) for wal in pending}
+
+    def moved(wal, old, size):
+        try:
+            if wal.stat().st_size < size:
+                return True
+        except FileNotFoundError:
+            return True
+        current = checkpoint(wal)
+        return current is not None and current != old
+
+    # This is a scheduling hint only. Neither a control replacement nor a
+    # truncated or retired tail proves that the next stopped cut is complete.
+    return lambda: all(moved(wal, *cut) for wal, cut in stopped.items())
+
+
+def test_vector_writer_progress_requires_each_checkpoint_before_reaudit(tmp_path):
+    postings = tmp_path / "postings" / "wal-1.afpw"
+    vectors = tmp_path / "vectors" / "wal-4.afvw"
+    for wal in (postings, vectors):
+        wal.parent.mkdir()
+        wal.write_bytes(b"prefix and tail")
+    pointer = postings.with_name("CURRENT")
+    pointer.write_bytes(b"old")
+    moved = _vector_writer_progress([postings, vectors])
+    with postings.open("ab") as stream:
+        stream.write(b"append")
+    assert not moved()
+    vectors.with_name("CURRENT").write_bytes(b"first publication")
+    assert not moved()
+    staged = pointer.with_suffix(".next")
+    staged.write_bytes(b"new")
+    staged.replace(pointer)
+    assert moved()
+    moved = _vector_writer_progress([postings, vectors])
+    postings.unlink()
+    assert not moved()
+    vectors.write_bytes(b"prefix")
+    assert moved()
+
+
 def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, chained):
     mixed = kind in ("mixed", "mixed-buffer")
     assert mixed or kind in ("generated", "leann", "chunked")
@@ -9599,6 +9651,29 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
         )
         _assert_markers_absent(replica, markers)
         return pending
+
+    def recover_writer_extents(nodes, voters, expected, expected_chunks):
+        # A gateway can satisfy the probes before the local encrypted writer
+        # has reopened. Stop only after each pending writer has had a chance
+        # to publish its recovered extent. A later append needs another cut.
+        pending = {wal for node in nodes for wal in audit(node)}
+        for _ in range(3):
+            moved = _vector_writer_progress(pending)
+            cluster.restart_crashed_nodes(
+                metadata=False, indices=[node - 4 for node in nodes]
+            )
+            assert check(voters, expected) == expected_chunks
+            assert provider.stats() == cut
+            if pending:
+                assert wait_until(moved, timeout_s=30, interval_s=0.25), pending
+            for node in nodes:
+                proc = cluster.data_procs[node - 4]
+                proc.kill()
+                proc.wait(timeout=10)
+            pending = {wal for node in nodes for wal in audit(node)}
+            if not pending:
+                return
+        pytest.fail(f"writer recovery left uncommitted vector WALs: {pending}")
 
     if chained:
         (catalog_id,) = {
@@ -9867,18 +9942,7 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             # Catch-up after the initial replay can append to a WAL that
             # already has a committed prefix. Fence those appends through
             # the writer before pinning the exact extent of the lost disk.
-            audit(outgoing)
-            for _ in range(3):
-                cluster.restart_crashed_nodes(metadata=False, indices=[outgoing - 4])
-                assert check(original, docs) == chunks
-                assert provider.stats() == cut
-                lost = cluster.data_procs[outgoing - 4]
-                lost.kill()
-                lost.wait(timeout=10)
-                pending = audit(outgoing)
-                if not pending:
-                    break
-            assert not pending, pending
+            recover_writer_extents([outgoing], original, docs, chunks)
             directories = []
             stores = _assert_table_protection(
                 cluster,
@@ -9908,7 +9972,9 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
 
     def admitted():
         cluster.assert_processes_alive(offline_data=(outgoing - 4,) if outage else ())
-        snapshots = cluster.metadata_snapshots()
+        # Use the same observation deadline for both roster checks during a
+        # rolling restart. Fetch all catalogs in parallel on every attempt.
+        snapshots = cluster.metadata_snapshots(request_timeout_s=5)
         if not all(s and roster(s) == successors for s in snapshots):
             return False
         if cluster.backend == "raft":
@@ -10079,27 +10145,14 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             assert provider.stats() == cut
         assert rotated.keys() == successors
 
-        def stop_and_audit():
-            for node in successors:
-                proc = cluster.data_procs[node - 4]
-                proc.kill()
-                proc.wait(timeout=10)
-            return {node: paths for node in successors if (paths := audit(node))}
-
         # Catch-up can append after an empty or nonempty CURRENT prefix.
         # Recover the active tails on every voter before the exact-extent
         # inventory. Frame authentication alone cannot establish commitment.
-        stop_and_audit()
-        for _ in range(3):
-            cluster.restart_crashed_nodes(
-                metadata=False, indices=[n - 4 for n in successors]
-            )
-            assert check(successors, docs | fresh) == updated
-            assert provider.stats() == cut
-            pending = stop_and_audit()
-            if not pending:
-                break
-        assert not pending, pending
+        for node in successors:
+            proc = cluster.data_procs[node - 4]
+            proc.kill()
+            proc.wait(timeout=10)
+        recover_writer_extents(successors, successors, docs | fresh, updated)
         inventories = []
         for node in successors:
             root = cluster.data_volumes[node - 4] / f"data-{node}-replicas"
@@ -17349,21 +17402,9 @@ def _check_voter_retirement(
         },
     }
 
-    def check(expected_exit, *extra):
+    def check(expected_exit, *, checkpoint=None):
         plan.write_text(json.dumps(settings))
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                REPO_ROOT.parent / "scripts" / "verify_key_retirement_evidence.py",
-                "--dependency-manifest",
-                *extra,
-                plan,
-            ],
-            check=False,
-            capture_output=True,
-            timeout=30,
-        )
+        result = _verify_live_voters(plan, recovery, checkpoint=checkpoint)
         assert result.returncode == expected_exit, (result.stdout, result.stderr)
         output = json.loads(result.stdout)
         fleet = output["fleet"]
@@ -17485,7 +17526,7 @@ def _check_voter_retirement(
         ],
         retained_dependency=True,
     )
-    final = check(1, "--resume-from", checkpoint)
+    final = check(1, checkpoint=checkpoint)
     assert final["voter_recovery"]["rolling"]["group_count"] == 1
 
 
@@ -17969,19 +18010,7 @@ def _roll_audited_voters(
         snapshot_voters=snapshot_voters,
         admitted=admitted,
     )
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
-            "--resume-from",
-            checkpoint,
-            "--dependency-manifest",
-            plan,
-        ],
-        capture_output=True,
-        timeout=30,
-    )
+    result = _verify_live_voters(plan, recovery, checkpoint=checkpoint)
     assert result.returncode == 0, (result.stderr, result.stdout[:1500])
     verified = json.loads(result.stdout)
     assert verified["fleet"]["voter_recovery"]["store_count"] == 18
@@ -18061,6 +18090,102 @@ def _roll_audited_voters(
     assert reason in blocked["fleet"]["voter_recovery"]["reason"]
 
 
+def _verify_live_voters(plan, report, *, checkpoint=None, output=None):
+    """Repeat a discarded live observation within one verification deadline."""
+    command = [
+        sys.executable,
+        "-B",
+        REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
+    ]
+    if output is not None:
+        command.extend(["--rotation-progress", "--checkpoint-out", output])
+    else:
+        command.append("--dependency-manifest")
+    inputs = [plan, report]
+    if checkpoint is not None:
+        command.extend(["--resume-from", checkpoint])
+        inputs.append(checkpoint)
+    command.append(plan)
+    pins = [pin for path in inputs for pin in pin_file(path)]
+    deadline = time.monotonic() + 30
+    while True:
+        assert current_generations(pins), "rolling verification inputs changed"
+        assert output is None or not os.path.lexists(output), (
+            "checkpoint already exists"
+        )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("live voter verification deadline expired")
+        result = subprocess.run(command, capture_output=True, timeout=remaining)
+        assert current_generations(pins), "rolling verification inputs changed"
+        # Ordered maintenance can replace a live applied checkpoint between
+        # the inventory walk and fsync. Discard the entire observation. Never
+        # continue past a published checkpoint or retry a failed proof.
+        if (
+            result.returncode != 2
+            or result.stderr
+            or (output is not None and os.path.lexists(output))
+            or json.loads(result.stdout)
+            != {
+                "status": "unverified",
+                "reason": "retirement evidence changed during fleet reconciliation",
+            }
+            or time.monotonic() + 0.05 >= deadline
+        ):
+            return result
+        time.sleep(0.05)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["advanced", "published", "rejected", "plan", "report", "checkpoint", "expired"],
+)
+def test_live_voter_verification_retries_only_discarded_samples(
+    monkeypatch, tmp_path, case
+):
+    inputs = {name: tmp_path / name for name in ("plan", "report", "checkpoint")}
+    for path in inputs.values():
+        path.write_bytes(b"original")
+    output = tmp_path / "step"
+    attempts = []
+    now = 0
+
+    def verify(command, *, capture_output, timeout):
+        nonlocal now
+        assert capture_output and 0 < timeout <= 30
+        attempts.append((tuple(command), timeout))
+        if len(attempts) > 1:
+            assert case == "advanced" and len(attempts) == 2
+            assert attempts[0][0] == tuple(command) and attempts[0][1] > timeout
+            output.write_bytes(b"verified")
+            return subprocess.CompletedProcess(command, 3, b"verified", b"")
+        now += 30 if case == "expired" else 1
+        if case in inputs:
+            inputs[case].write_bytes(b"changed")
+        elif case == "published":
+            output.write_bytes(b"unverified")
+        reason = (
+            "invalid successor keyring for voter"
+            if case == "rejected"
+            else "retirement evidence changed during fleet reconciliation"
+        )
+        failure = json.dumps({"status": "unverified", "reason": reason}).encode()
+        return subprocess.CompletedProcess(command, 2, failure, b"")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", verify)
+        patch.setattr(time, "monotonic", lambda: now)
+        if case in inputs:
+            with pytest.raises(AssertionError, match="verification inputs changed"):
+                _verify_live_voters(**inputs, output=output)
+            assert len(attempts) == 1 and not output.exists()
+            return
+        result = _verify_live_voters(**inputs, output=output)
+    assert len(attempts) == (2 if case == "advanced" else 1)
+    assert result.returncode == (3 if case == "advanced" else 2)
+    assert output.exists() == (case in {"advanced", "published"})
+
+
 def _roll_recovered_voters(
     cluster,
     table,
@@ -18098,6 +18223,8 @@ def _roll_recovered_voters(
     def observe_placement(stopped=None):
         snapshots = cluster.metadata_snapshots(request_timeout_s=5)
         assert len(snapshots) == len(cluster.metadata_admin_urls)
+        if any(snapshot is None for snapshot in snapshots):
+            return None
         try:
             return stable_catalog_sample(
                 name, groups, snapshots, backend=cluster.backend, offline=stopped
@@ -18152,7 +18279,7 @@ def _roll_recovered_voters(
                 for snapshot in cluster.last_metadata_snapshots
             )
 
-        assert wait_until(ready, timeout_s=60)
+        assert wait_until(ready, timeout_s=60), cluster.debug_logs()
         snapshots = cluster.last_metadata_snapshots
         assert len(snapshots) == len(cluster.metadata_admin_urls) > 0
         for snapshot in snapshots:
@@ -18204,7 +18331,7 @@ def _roll_recovered_voters(
         sample = wait_until(observe, timeout_s=timeout)
         assert sample is not None, (
             f"{cluster.backend} group {group} has no stable membership sample "
-            f"during {phase} after {timeout}s"
+            f"during {phase} after {timeout}s\n{cluster.debug_logs()}"
         )
         return sample
 
@@ -18236,15 +18363,6 @@ def _roll_recovered_voters(
         output = plan.with_name(
             f"step-{len(report['voters'])}-{len(report['final'])}.json"
         )
-        command = [
-            sys.executable,
-            "-B",
-            REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
-            "--rotation-progress",
-            "--checkpoint-out",
-            output,
-            *(["--resume-from", checkpoint] if checkpoint else []),
-        ]
         if checkpoint is None and expected_snapshot_key:
             # Omit only the transfer key from the last affected voter. No
             # restart checkpoint may be issued, even for unaffected peers.
@@ -18255,9 +18373,7 @@ def _roll_recovered_voters(
             )
             missing = plan.with_name("missing-transfer-key.json")
             missing.write_text(json.dumps(incomplete))
-            denied = subprocess.run(
-                [*command, missing], capture_output=True, timeout=30
-            )
+            denied = _verify_live_voters(missing, recovery, output=output)
             assert denied.returncode == 2 and not output.exists(), denied.stderr
             assert json.loads(denied.stdout)["failures"] == [
                 {
@@ -18265,7 +18381,9 @@ def _roll_recovered_voters(
                     "reason": "invalid successor keyring for voter",
                 }
             ]
-        result = subprocess.run([*command, plan], capture_output=True, timeout=30)
+        result = _verify_live_voters(
+            plan, recovery, checkpoint=checkpoint, output=output
+        )
         assert result.returncode == 3, (result.stdout, result.stderr)
         progress = json.loads(output.read_bytes())
         assert progress == json.loads(result.stdout)
@@ -18291,6 +18409,24 @@ def _roll_recovered_voters(
         return restart_files.data_checkpoints(
             name, key_index, placement["generations"], offline=stopped
         )
+
+    def data_at_cut(previous, targets, *, stopped=None):
+        # QuePaxa's application checkpoint is the proof used by DataProgress.
+        # Catalog heartbeats and a local row read can both precede the last
+        # ordered maintenance entry. Wait for the exact sampled cut without
+        # chasing newer entries or combining voters from different samples.
+        def applied(rows):
+            return applied_checkpoint(bytes.fromhex(rows[str(group)]), group)[1]
+
+        floor = max(map(applied, previous.values()))
+
+        def observe():
+            current = data_sample(stopped)
+            if all(applied(current[str(target)]) >= floor for target in targets):
+                return current
+            return None
+
+        return require_sample(observe, f"applied cut {floor} on {sorted(targets)}")
 
     previous = ""
     for node, receipt in zip(nodes, recovered, strict=True):
@@ -18340,10 +18476,13 @@ def _roll_recovered_voters(
         others = set(nodes) - {node}
         during = read(others)
         # Prove quorum service as well as local availability on both peers.
+        probe_rows = (
+            documents if expected is None else {"retained": documents["retained"]}
+        )
         _assert_group_local_rows(
             cluster,
             topology,
-            documents if expected is None else {"retained": documents["retained"]},
+            probe_rows,
             voters={positions[n] for n in others},
             consistency="read_index",
         )
@@ -18366,7 +18505,10 @@ def _roll_recovered_voters(
         checkpoint_fields = {}
         if not raft:
             checkpoint_fields["data_checkpoints"] = dict(
-                before=sample["data_checkpoints"], during=data_sample(str(node))
+                before=sample["data_checkpoints"],
+                during=data_at_cut(
+                    sample["data_checkpoints"], others, stopped=str(node)
+                ),
             )
         cluster.assert_processes_alive(offline_data=(*offline, index))
         cluster.restart_crashed_node(metadata=False, index=index)
@@ -18377,7 +18519,12 @@ def _roll_recovered_voters(
         )
         assert after_digest == observed_membership
         if not raft:
-            checkpoint_fields["data_checkpoints"]["after"] = data_sample()
+            # Drive application on the returning voter even on an idle shard.
+            _assert_group_local_rows(
+                cluster, topology, probe_rows, voters={index}, consistency="read_index"
+            )
+            checkpoints = checkpoint_fields["data_checkpoints"]
+            checkpoints["after"] = data_at_cut(checkpoints["during"], {node})
         if check_index is not None:
             check_index()
         verify_stores(node, receipt)
@@ -18990,7 +19137,10 @@ def _three_by_three_cluster_backup_restore(
                 encoding="utf-8"
             )
         )
-        (repository / ".antfly-incomplete" / f"{head['attempt_id']}.json").unlink()
+        # Repository maintenance can already have retired the published
+        # attempt. Only the pinned artifact above must exist before removal.
+        marker = repository / ".antfly-incomplete" / f"{head['attempt_id']}.json"
+        marker.unlink(missing_ok=True)
 
     if cold_restart_after_backup:
         # Reopen the repository after killing both service roles. The source
