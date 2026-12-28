@@ -1151,37 +1151,70 @@ pub const DBCore = struct {
         return try self.index_manager.managedIndexes(alloc);
     }
 
-    fn denseAppliedSequence(self: *DBCore, index_name: []const u8) !?u64 {
+    fn denseReplayCheckpoint(manager: *const index_manager_mod.IndexManager, index_name: []const u8) !?apply_state.ProjectionCheckpoint {
         // A WAL-authoritative dense index carries replay durability in its
         // posting generation even when an upgraded legacy projection has not
         // yet acquired config-hash readiness metadata. Do not conflate that
         // acceleration certificate with the source sequence: doing so reports
         // zero after a successful native commit and replays published work.
-        if (self.index_manager.densePostingWalAuthoritativeByName(index_name)) {
-            const dense_checkpoint = self.index_manager.denseProjectionCheckpointMetadata(index_name) orelse
+        if (manager.densePostingWalAuthoritativeByName(index_name)) {
+            const dense_checkpoint = manager.denseProjectionCheckpointMetadata(index_name) orelse
                 return error.InvalidDerivedApplyState;
-            return dense_checkpoint.applied_sequence;
+            return dense_checkpoint;
         }
-        if (self.index_manager.denseProjectionCheckpointMetadata(index_name)) |dense_checkpoint| {
-            if (dense_checkpoint.config_hash != 0) return dense_checkpoint.applied_sequence;
+        if (manager.denseProjectionCheckpointMetadata(index_name)) |dense_checkpoint| {
+            if (dense_checkpoint.config_hash != 0) return dense_checkpoint;
         }
         return null;
     }
 
-    /// During ordered admission, use the same primary transaction for all
-    /// durable consumer cursors and journal hints. A native dense generation
-    /// still owns its own progress under the caller's apply guard.
-    pub fn loadAppliedSequenceAtCut(self: *DBCore, txn: *docstore_mod.DocStore.Txn, index_name: []const u8) !u64 {
-        if (try self.denseAppliedSequence(index_name)) |sequence| return sequence;
-        const record = apply_state.loadProgressTxn(txn, index_name) catch |err| switch (err) {
-            error.InvalidDerivedApplyState => return 0,
-            else => return err,
+    /// A numeric high-water mark cannot prove a suffix belongs to this
+    /// projection. Keep ordinary suffix replay separate from the explicit
+    /// checkpoint replacements used for repair, restore and split install.
+    /// A blank fingerprint is legal during bootstrap and legacy WAL adoption.
+    pub fn callerReplayCheckpoint(
+        manager: *const index_manager_mod.IndexManager,
+        store: *docstore_mod.DocStore,
+        index_name: []const u8,
+        mode: union(enum) {
+            publish_inline: *docstore_mod.DocStore.Txn,
+            visibility: u64,
+            maintenance,
+        },
+    ) !apply_state.ProjectionCheckpoint {
+        const cfg = manager.get(index_name) orelse return error.ArtifactRepairRequired;
+        const dense = try denseReplayCheckpoint(manager, index_name);
+        // A previously published cursor may legitimately be newer than
+        // this wait's target. It can never exceed the durable journal tip.
+        const verify_tip = mode == .visibility and dense != null and dense.?.applied_sequence > mode.visibility;
+        var local: ?docstore_mod.DocStore.Txn = if (mode != .publish_inline and (dense == null or verify_tip))
+            try store.beginReadTxn()
+        else
+            null;
+        defer if (local) |*owned| owned.abort();
+        const checkpoint = dense orelse blk: {
+            const txn = if (mode == .publish_inline) mode.publish_inline else &local.?;
+            break :blk apply_state.loadProjectionCheckpointTxn(txn, index_name) catch |err| switch (err) {
+                error.InvalidDerivedApplyState => return error.ArtifactRepairRequired,
+                else => return err,
+            };
         };
-        return if (record) |progress| progress.applied_sequence else 0;
+        if (mode == .visibility and checkpoint.applied_sequence > mode.visibility and
+            checkpoint.applied_sequence > try store.lastReplaySequenceFromTxn(&local.?, 0))
+            return error.ArtifactRepairRequired;
+        if (checkpoint.config_hash != 0 and checkpoint.config_hash != types.indexConfigHash(cfg.*))
+            return error.ArtifactRepairRequired;
+        // Maintenance preserves lifecycle state. Managed dense rebuilds
+        // need to make progress before their physical coverage check, but
+        // cannot publish a clean inline checkpoint in place of that check.
+        if (checkpoint.status != .clean and mode != .maintenance and
+            !(mode == .visibility and cfg.kind == .dense_vector and checkpoint.status == .rebuilding))
+            return error.ArtifactRepairRequired;
+        return checkpoint;
     }
 
     pub fn loadAppliedSequence(self: *DBCore, alloc: Allocator, index_name: []const u8) !u64 {
-        if (try self.denseAppliedSequence(index_name)) |sequence| return sequence;
+        if (try denseReplayCheckpoint(self.index_manager, index_name)) |checkpoint| return checkpoint.applied_sequence;
         return apply_state.loadAppliedSequence(
             alloc,
             self.store,

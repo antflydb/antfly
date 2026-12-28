@@ -272,16 +272,22 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         /// Leave the entire batch on the journal if any synchronous consumer
         /// still owes earlier work. Probe only under apply. Never replay here.
         fn needsSynchronousReplay(self: *S.PreparedBatchOwner, names: []const []const u8, sequence: u64) !bool {
-            if (names.len == 0 or sequence <= 1) return false;
+            if (names.len == 0 or sequence == 0) return false;
             const core = S.ownerField(self, "core").*;
             const through = sequence - 1;
             // An older reservation may still be in group commit. An empty
             // hint lane cannot certify an entry that has not landed yet.
             var cut = try core.store.beginReadTxn();
             defer cut.abort();
-            if (try core.store.lastReplaySequenceFromTxn(&cut, 0) < through) return true;
+            const tip = try core.store.lastReplaySequenceFromTxn(&cut, 0);
+            if (tip < through) return true;
             for (names) |name| {
-                const applied = try core.loadAppliedSequenceAtCut(&cut, name);
+                const checkpoint = @import("core.zig").DBCore.callerReplayCheckpoint(core.index_manager, core.store, name, .{ .publish_inline = &cut }) catch |err| switch (err) {
+                    error.ArtifactRepairRequired => return true,
+                    else => return err,
+                };
+                const applied = checkpoint.applied_sequence;
+                if (applied > tip) return true;
                 if (applied >= through) continue;
                 const cfg = core.index_manager.get(name) orelse return true;
                 const hint = @import("derived/derived_worker.zig").targetHintForManagedIndex(.{ .name = name, .kind = cfg.kind });

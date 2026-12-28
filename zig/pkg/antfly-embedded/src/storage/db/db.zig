@@ -48359,7 +48359,8 @@ pub const DB = struct {
             // deliberately left to ordered replay. Only these targets owe
             // visibility; full_text must not wait on unrelated producers.
             for (index_names) |name| {
-                if (try self.core.loadAppliedSequence(self.alloc, name) >= sequence) continue;
+                const prefix = try db_core.DBCore.callerReplayCheckpoint(self.core.index_manager, self.core.store, name, .{ .visibility = sequence });
+                if (prefix.applied_sequence >= sequence) continue;
                 try replayPendingDerivedBatches(self, null, null, .{
                     .index_names = index_names,
                     .visibility_cut = .{ .through = sequence, .wait = wait },
@@ -81880,12 +81881,8 @@ fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through
     };
     for (managed_indexes) |index_ref| {
         if (names.len != 0 and !containsName(names, index_ref.name)) continue;
-        const applied = try loadManagedAppliedSequenceContext(
-            ctx.alloc,
-            ctx.index_manager,
-            ctx.store,
-            index_ref,
-        );
+        const prefix = try db_core.DBCore.callerReplayCheckpoint(ctx.index_manager, ctx.store, index_ref.name, .{ .visibility = through });
+        const applied = prefix.applied_sequence;
         const target_sequence = try synchronousReplayTarget(ctx.replay_source, ctx.alloc, index_ref, applied, through);
         if (target_sequence <= applied) continue;
         const use_dense_maintenance = index_ref.kind == .dense_vector;
@@ -81919,6 +81916,9 @@ fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through
             try updates.append(ctx.alloc, .{
                 .index_name = index_ref.name,
                 .sequence = sequence,
+                .generation = prefix.generation,
+                .status = prefix.status,
+                .config_hash = prefix.config_hash,
             });
         } else try abortReplayCaptureContext(&replay_ctx, index_ref);
     }
@@ -82506,7 +82506,13 @@ fn replayPendingDerivedBatches(
     };
     for (managed_indexes) |index_ref| {
         if (options.index_names.len != 0 and !containsName(options.index_names, index_ref.name)) continue;
-        const applied = try self.core.loadAppliedSequence(self.alloc, index_ref.name);
+        const prefix = try db_core.DBCore.callerReplayCheckpoint(
+            self.core.index_manager,
+            self.core.store,
+            index_ref.name,
+            if (options.visibility_cut) |cut| .{ .visibility = cut.through } else .maintenance,
+        );
+        const applied = prefix.applied_sequence;
         const use_dense_catch_up = index_ref.kind == .dense_vector;
         const resources = self.core.batchExecutionResources();
         const target_sequence = if (options.visibility_cut) |cut| blk: {
@@ -174628,6 +174634,58 @@ test "statement repair no worker producer publication preserves earlier text ins
         var reopened = try DB.open(a, directory.path(), opts);
         defer reopened.close();
         try expectStatementRepairText(&reopened, a, false);
+    }
+}
+
+test "statement repair no worker graph suffix cannot certify an untrusted checkpoint" {
+    const a = std.testing.allocator;
+    for ([_]enum { rebuilding, wrong_config, future }{ .rebuilding, .wrong_config, .future }) |reason| {
+        var directory = try TestDirectory.init("no-worker-graph-suffix");
+        defer directory.cleanup();
+        var db = try DB.open(a, directory.path(), .{
+            .start_index_workers = false,
+            .start_optional_runtimes = false,
+            .start_independent_maintenance = false,
+            .ttl_cleanup = .{ .enabled = false },
+        });
+        defer db.close();
+        try db.addIndex(.{ .name = "g", .kind = .graph, .config_json = "{}" });
+        try db.batch(.{ .graph_writes = &.{
+            .{ .index_name = "g", .source = "older", .target = "one", .edge_type = "links" },
+        }, .sync_level = .full_index });
+        try std.testing.expect(!db.executor.hasWorkers());
+        const trusted = try apply_state.loadProjectionCheckpoint(a, db.core.store, "g");
+        try std.testing.expect(trusted.status == .clean and trusted.config_hash != 0);
+        try std.testing.expectEqual(db.core.nextDerivedSequence(), trusted.applied_sequence);
+        try db.batch(.{ .graph_writes = &.{
+            .{ .index_name = "g", .source = "newer", .target = "two", .edge_type = "links" },
+        }, .sync_level = .write });
+        const target = db.core.nextDerivedSequence();
+        try std.testing.expect(target > trusted.applied_sequence);
+        try std.testing.expectEqual(target, try db.managedIndexReplayTargetSequence(a, "g", .graph, trusted.applied_sequence));
+
+        var damaged = trusted;
+        switch (reason) {
+            .rebuilding => damaged.status = .rebuilding,
+            .wrong_config => damaged.config_hash ^= 1,
+            .future => damaged.applied_sequence = target + 1,
+        }
+        try apply_state.saveProjectionCheckpoint(db.core.store, "g", damaged);
+        const ctx = db.batchContext();
+        // Neither a context drain, a selected barrier nor its numeric
+        // already-at-target fast path can legitimize an unrelated cursor.
+        try std.testing.expectError(error.ArtifactRepairRequired, runDerivedUntilContext(&ctx, target));
+        try std.testing.expectError(error.ArtifactRepairRequired, db.runDerivedUntilTargets(target, &.{"g"}));
+        try std.testing.expectEqualDeep(damaged, try apply_state.loadProjectionCheckpoint(a, db.core.store, "g"));
+
+        // Restoring the authoritative prefix makes that same tail usable.
+        try apply_state.saveProjectionCheckpoint(db.core.store, "g", trusted);
+        try runDerivedUntilContext(&ctx, target);
+        const after = try apply_state.loadProjectionCheckpoint(a, db.core.store, "g");
+        try std.testing.expectEqual(target, after.applied_sequence);
+        try std.testing.expectEqual(trusted.status, after.status);
+        try std.testing.expectEqual(trusted.generation, after.generation);
+        try std.testing.expectEqual(trusted.config_hash, after.config_hash);
     }
 }
 
