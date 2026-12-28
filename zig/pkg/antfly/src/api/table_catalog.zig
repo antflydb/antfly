@@ -2704,6 +2704,10 @@ pub const DecisionProjection = struct {
     // candidate against its authoritative point immediately before use.
     admitted_revision: u64 = 0,
     refresh: bool = false,
+    /// Empty on entry. A successful same-attempt capture can transfer its
+    /// owned table map for selecting participant routes. This conveys no
+    /// leadership, transaction or publication authority.
+    peer_routes: ?*?AuthoritativeTableRoutingSnapshot = null,
 };
 
 /// Bind placement and physical indexes to the same point. Compact catalog
@@ -2726,7 +2730,8 @@ pub fn decisionProjection(
             if (!authoritative) continue;
             return error.TopologyChanged;
         };
-        defer point.deinit(alloc);
+        var transferred = false;
+        defer if (!transferred) point.deinit(alloc);
         const cut = point.snapshot.value;
         var candidate = fence.*;
         if (!try bindDecisionProjection(&candidate, options.admitted_revision, metadata_api.CatalogRoutingChangeToken.fromSnapshot(cut))) {
@@ -2737,6 +2742,19 @@ pub fn decisionProjection(
         var projection = (try descriptorProjectionFromRoutingSnapshot(alloc, cut, table, candidate.route.group_id)) orelse return error.TopologyChanged;
         errdefer projection.deinit(alloc);
         try budget.checkpoint();
+        // Selection can share the linearizable point of this admission.
+        // An eventual projection at a *later* revision may supply the
+        // descriptor, but the earlier route proof does not cover its peers.
+        // A mounted attempt with no admission revision must also recapture.
+        const confirmed = authoritative or (options.admitted_revision != 0 and
+            candidate.catalog_revision == options.admitted_revision);
+        if (options.peer_routes) |out| {
+            std.debug.assert(out.* == null);
+            if (confirmed and candidate.metadata_incarnation != null and point.coversKeyspace()) {
+                out.* = point;
+                transferred = true;
+            }
+        }
         fence.* = candidate;
         return projection;
     }
@@ -4973,6 +4991,33 @@ fn consumerTests() type {
                 try std.testing.expectEqual(5, points.released);
             }
             try std.testing.expectEqual(6, points.released);
+
+            // The unconfirmed mounted attempt and an eventual point newer
+            // than admission cannot lend a table map. Exact Raft admission,
+            // authoritative refresh and admission-floor fallback all can.
+            for ([_]u64{ 0, 16, 17, 0, 18 }, [_]bool{ false, false, false, true, false }, [_]bool{ false, false, true, true, true }) |floor, refresh, shared| {
+                const before = points.released;
+                var selected = live_route;
+                var routes: ?AuthoritativeTableRoutingSnapshot = null;
+                defer if (routes) |*owned| owned.deinit(a);
+                var descriptor = try decisionProjection(a, scoped, "docs", &selected, .{
+                    .admitted_revision = floor,
+                    .refresh = refresh,
+                    .peer_routes = &routes,
+                }, .{});
+                descriptor.deinit(a);
+                try std.testing.expectEqual(shared, routes != null);
+                const stale_attempts: usize = @intFromBool(floor == 18);
+                try std.testing.expectEqual(before + stale_attempts + @as(usize, @intFromBool(!shared)), points.released);
+                if (routes) |*owned| {
+                    try owned.validateGroupFence(selected, .{});
+                    try std.testing.expectEqual(selected.catalog_revision, owned.snapshot.value.catalog_revision);
+                    // A matching eventual point is still not an authoritative
+                    // source for index definitions in a later admission.
+                    try std.testing.expectEqual(refresh or floor == 18, owned.authoritativePoint(scoped) != null);
+                }
+            }
+            try std.testing.expectEqual(12, points.released);
             try std.testing.expectError(error.CatalogRoutingUnavailable, decisionProjection(a, source, "docs", &candidate, .{ .refresh = true }, .{}));
 
             // A stale local epoch cannot certify a rejection. Only the

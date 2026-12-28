@@ -10492,6 +10492,8 @@ const StatementStats = struct {
         close_suppressed,
         close_descriptor_reuses,
         close_prefix_reuses,
+        decision_projection_reuses,
+        decision_projection_loads,
         recovery_projection_checks,
         recovery_projection_check_ns,
         recovery_projection_reuses,
@@ -13071,6 +13073,7 @@ pub const DataServer = struct {
 
         // Only the final, linearizable participant read can bind the
         // projection barrier. The earlier admission sample is merely a hint.
+        selected_route: bool = false,
         confirmed: ?ParticipantOwner = null,
         replay_evidence: StatementEvidence = .decision,
 
@@ -13143,6 +13146,7 @@ pub const DataServer = struct {
         fn routeFor(self: *@This(), group: u64) !antfly.metadata_api.CatalogRouteFence {
             if (self.routing == null) self.routing = try self.server.statementRouting(self.alloc, self.table, self.deadline, self.cancellation);
             const peer = try statementGroupFenceFromSnapshot(&self.routing.?, self.table, group, self.deadline, null);
+            self.selected_route = true;
             if (peer.table_id != self.fence.table_id or peer.topology_epoch != self.fence.topology_epoch or
                 peer.metadata_group_id != self.fence.metadata_group_id or !std.meta.eql(peer.metadata_incarnation, self.fence.metadata_incarnation) or
                 !std.meta.eql(peer.statement_timeline, self.fence.statement_timeline)) return error.TopologyChanged;
@@ -13479,7 +13483,7 @@ pub const DataServer = struct {
     }
 
     // No mutation has been submitted while sampling the owner and its peers.
-    fn sampleStatementAdmission(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, fence: antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute, deadline_ns: u64, first_point: ?StatementPoint) !StatementAdmission {
+    fn sampleStatementAdmission(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, fence: antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute, deadline_ns: u64, first_point: ?StatementPoint, peer_routes: *?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot) !StatementAdmission {
         // Charge each attempt, including a stale prefix or a terminal
         // observation. End before proposal locking or projection waits.
         const WorkerTimer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer;
@@ -13539,7 +13543,16 @@ pub const DataServer = struct {
                 }
             }
             var peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = probe_deadline, .cancellation = route.visibility_cancellation, .replay_evidence = replay_evidence };
+            // Move the map, keeping its backing snapshot alive through
+            // fanout. Each participant still checks its own applied prefix
+            // and validates the selected fence against the current owner.
+            const handed_off = peer_routes.* != null;
+            peers.routing = peer_routes.*;
+            peer_routes.* = null;
             defer peers.deinit();
+            defer if (peers.selected_route) {
+                self.statement_stats.add(if (handed_off) .decision_projection_reuses else .decision_projection_loads, 1);
+            };
             const ordered = @import("statement_entry.zig");
             if (try ordered.confirmReplay(alloc, table_name, group_id, req, held, null, &peers)) {
                 return peers.replay(route, req);
@@ -31781,8 +31794,10 @@ pub const DataServer = struct {
             // Once a proposal needs a new observation, do not repeatedly
             // choose a stale index definition from the same replica.
             defer refresh_projection = true;
+            var peer_routes: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
+            defer if (peer_routes) |*owned| owned.deinit(alloc);
             var desc = (if (req.transaction != null and (req.transaction.? == .resolve or req.transaction.? == .prepare))
-                owner.loadDecisionDescriptor(alloc, table, &candidate, .{ .refresh = refresh_projection }, owner_budget)
+                owner.loadDecisionDescriptor(alloc, table, &candidate, .{ .refresh = refresh_projection, .peer_routes = if (req.transaction.? == .resolve) &peer_routes else null }, owner_budget)
             else
                 owner.loadDescriptorWithContext(alloc, group, table, .{
                     .deadline_ns = owner_budget.deadline_ns,
@@ -31802,7 +31817,7 @@ pub const DataServer = struct {
                 .allow_remote_forward = false,
                 .forwarded_participant_only = authority == .forwarded_catalog,
                 .expired_coordinator = if (recovery) |operation| operation.expired else null,
-            }, deadline, null) catch |err| {
+            }, deadline, null, &peer_routes) catch |err| {
                 desc.deinit(alloc);
                 if (recovery_api.beforeMountedProposal(err) != error.MountedOwnerPending) return err;
                 try self.waitForStatementObservation(&budget, error.MountedOwnerPending);
@@ -35760,6 +35775,8 @@ pub const DataServer = struct {
             }
             var storage_owner_descriptor: ?antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor = null;
             var decision_point: ?StatementPoint = null;
+            var peer_routes: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
+            defer if (peer_routes) |*owned| owned.deinit(alloc);
             defer if (storage_owner_descriptor) |*descriptor| descriptor.deinit(alloc);
             var restore_owner_descriptor: ?antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor = null;
             defer if (restore_owner_descriptor) |*descriptor| descriptor.deinit(alloc);
@@ -36202,7 +36219,7 @@ pub const DataServer = struct {
                                 budget.deadline_ns = @min(budget.deadline_ns.?, budget.deadlineFrom(.{ .deadline_ns = completion_context.deadline_ns, .io = completion_context.deadline_io }) orelse std.math.maxInt(u64), budget.nowNs() +| 5 * std.time.ns_per_s);
                             }
                             budget.cancellation = if (completion_command) completion_context.cancellation else route.visibility_cancellation;
-                            const descriptor = try owner_source.loadDecisionDescriptor(alloc, table_name, &proposal_fence.?, .{ .admitted_revision = routed_write_admission.?.decision_revision }, budget);
+                            const descriptor = try owner_source.loadDecisionDescriptor(alloc, table_name, &proposal_fence.?, .{ .admitted_revision = routed_write_admission.?.decision_revision, .peer_routes = &peer_routes }, budget);
                             decision_point = StatementPoint.bind(owner_source, table_name, proposal_fence.?, &descriptor);
                             break :decision descriptor;
                         } else if (completion_command)
@@ -36261,7 +36278,7 @@ pub const DataServer = struct {
                 // Reject before submission through the public typed error.
                 if (route.write_identity != null) return error.IdentifiedBatchUnsupported;
                 const desc = storage_owner_descriptor orelse return error.StorageKernelOwnerUnavailable;
-                const sample = self.sampleStatementAdmission(alloc, group_id, table_name, fence, desc, req, route, deadline_ns, decision_point) catch |err| {
+                const sample = self.sampleStatementAdmission(alloc, group_id, table_name, fence, desc, req, route, deadline_ns, decision_point, &peer_routes) catch |err| {
                     if (!retryStatementObservation(err)) return err;
                     resample_admission = true;
                     continue :proposal_attempt;
