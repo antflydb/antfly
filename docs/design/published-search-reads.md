@@ -44,19 +44,20 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-Main has absorbed upstream through `febf5f8972`. The last full component
-run predates that merge. **Release is blocked.** Keep the original
-[regression inventory](published-search-reads-evidence.md#main-checks-through-run-2118)
-and [run 2120 results](published-search-reads-evidence.md#main-run-2120)
-when qualifying a successor. The following checks must use one candidate.
+Main includes `febf5f8972`. [Runs 2122 and 2123](published-search-reads-evidence.md#main-runs-2122-and-2123)
+passed 72 distributed cases on the merged server and recovered the
+QuePaxa, Lite dense and proof checks in the follow-up build. The warm
+Lite text minimum-revision case still needs a rerun. **Release is blocked.**
+The following checks must pass together on one candidate.
 
 - [ ] Build the merged server, kernel and clients. Run every mandatory
   component case, including workerless vector replay, graph intent
   recovery and restore without a producer. Require zero failed or leaked
   tests and no missing executables.
-- [ ] Exercise Raft and QuePaxa with fresh owners. Resolve the lost reply,
-  root enrollment and successor split failures. Verify handoff evidence,
-  isolation of a blocked apply and replay after changing leadership.
+- [ ] Repeat the fresh-owner Raft and QuePaxa checks from 2122 on the
+  release candidate. Require recovery after lost replies, root enrollment,
+  successor splits and leadership changes. Verify unrelated groups still
+  progress when one apply is blocked.
 - [ ] Confirm #2164, the ranked and hybrid suites, retained pages, joins,
   permission changes, reclamation, replacement and cold reopen. Require
   the exact histogram and no unpublished reads at each injected barrier.

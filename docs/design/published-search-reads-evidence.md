@@ -9,6 +9,39 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+### Main runs 2122 and 2123
+
+These runs include upstream `febf5f8972`. Both used Debug with
+`-Dstatement-timeline=fresh -Dstatement-test-faults=true -Dstatement-terminal-trace=true -Dstrip=true -j1`.
+
+- `1e7b012de6` (2122) built the server and kernel. The local distributed
+  test reports contain 72 cases with zero skips, errors or failures.
+  Coverage included split handoff, injected lost acknowledgements,
+  owner changes, joins and hourly reads. The component logs contain
+  994 passes, three failures and zero reported leaks. The metadata proof
+  target also failed to compile after the upstream restore API changed.
+- `a5175c3616` (2123) ran the affected targets, Raft and grepaf.
+  734 cases passed with zero reported leaks. The 49 proof checks ran
+  again, QuePaxa transferred shard work, and Lite reopened a dense
+  deletion gap. The workerless Lite text case admitted a query after
+  the identity fix, then failed when the warm published generation was
+  1 and the test required 2. `4c6aeeefbe` requests an explicit minimum
+  for that phase. It still requires a rerun. Earlier data, owner and
+  maintenance results cannot substitute for a full candidate pass.
+- The installed grepaf from 2123 passed 13 federation tests plus six
+  Sources client checks. A separate loop against the 2122 server failed
+  on its fourth transcript case with `ExtractionReprocessRequired` after
+  one transcription. The preset left the resource version unbound.
+  With `df16814b3b` the test checks both concurrent creation and late
+  publication of a passage consumer. Twenty pairs passed with one
+  transcription per recording. A separate loop also passed without the
+  binding, so timing alone does not establish causation. The new
+  storage regression forces receipt replay with and without a version.
+  The tenant SDK and two restart checks passed against the 2122 server.
+
+These are local correctness observations. Optimized timing, cross-account
+provider tests and production rollout remain separate gates.
+
 ### Main run 2120
 
 `425447043b` used Debug with `-Dstrip=true -j1 -Dstatement-timeline=fresh`,
