@@ -76,6 +76,100 @@ def test_store_root_failure_preserves_only_the_status(monkeypatch, stderr, code)
     assert calls == [["private"]]
 
 
+def registered_local_incarnation(server, *, timeout_s=15.0):
+    # The HTTP listener precedes the first control-loop registration. Only a
+    # live record with a physical root and verifier can supply a proof. The
+    # proof itself must still succeed once, without retries or key creation.
+    from conftest import raise_if_server_process_exited
+
+    deadline = time.monotonic() + timeout_s
+    incarnation = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        raise_if_server_process_exited(server)
+        response = requests.get(
+            f"{server.metadata_admin_url}/metadata/v1/admin/snapshot",
+            timeout=min(5, remaining),
+        )
+        response.raise_for_status()
+        snapshot = response.json()
+        current = snapshot["status"]["metadata_incarnation"]
+        if incarnation is not None and current != incarnation:
+            raise AssertionError("local metadata incarnation changed before enrollment")
+        incarnation = current
+        stores = [
+            store for store in snapshot.get("stores") or [] if store["store_id"] == 2
+        ]
+        if stores:
+            if len(stores) != 1 or stores[0]["node_id"] != 2:
+                raise AssertionError("unexpected owner of local store 2")
+            store = stores[0]
+            if (
+                store["live"]
+                and store["reporter_incarnation"]
+                and store["replica_root_incarnation"]
+                and any(store["replica_root_public_key"])
+            ):
+                raise_if_server_process_exited(server)
+                return current
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+    raise AssertionError(
+        "local store 2 did not advertise a signing identity before enrollment"
+    )
+
+
+def test_enrollment_waits_for_owner_registration(monkeypatch):
+    from types import SimpleNamespace
+
+    server = SimpleNamespace(metadata_admin_url="http://127.0.0.1")
+    store = dict(
+        store_id=2,
+        node_id=2,
+        live=True,
+        reporter_incarnation=11,
+        replica_root_incarnation=12,
+        replica_root_public_key=[1] * 32,
+    )
+    replies = []
+
+    def get(url, timeout):
+        assert url == "http://127.0.0.1/metadata/v1/admin/snapshot"
+        assert 0 < timeout <= 5
+        identity, stores = replies.pop(0)
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "status": {"metadata_incarnation": identity},
+                "stores": stores,
+            },
+        )
+
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    replies.extend(
+        [
+            ("a", []),
+            ("a", [dict(store, reporter_incarnation=0)]),
+            ("a", [dict(store, replica_root_incarnation=0)]),
+            ("a", [dict(store, replica_root_public_key=[0] * 32)]),
+            ("a", [store]),
+        ]
+    )
+    assert registered_local_incarnation(server) == "a"
+    assert not replies
+    replies.extend([("a", []), ("b", [store])])
+    with pytest.raises(AssertionError, match="incarnation changed"):
+        registered_local_incarnation(server)
+    replies.append(("a", [dict(store, node_id=3)]))
+    with pytest.raises(AssertionError, match="unexpected owner"):
+        registered_local_incarnation(server)
+    with pytest.raises(AssertionError, match="did not advertise"):
+        registered_local_incarnation(server, timeout_s=0)
+    server.data_proc = SimpleNamespace(poll=lambda: 1)
+    server.debug_logs = lambda: ""
+    with pytest.raises(RuntimeError, match="server process exited"):
+        registered_local_incarnation(server)
+
+
 def enroll_local_owner(api):
     # The Raft fixture registers a store, but registration alone is not
     # administrative approval of its signing identity. Use the same ceremony
@@ -87,9 +181,7 @@ def enroll_local_owner(api):
     assert isinstance(server, StatefulAntflyServer)
     assert server.host == "127.0.0.1" and server.metadata_admin_url
     base = server.metadata_admin_url
-    snapshot = requests.get(f"{base}/metadata/v1/admin/snapshot", timeout=5)
-    snapshot.raise_for_status()
-    identity = snapshot.json()["status"]["metadata_incarnation"]
+    identity = registered_local_incarnation(server)
     command = [
         server.binary,
         "internal",
