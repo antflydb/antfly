@@ -98,7 +98,7 @@ def main():
         "-Dshared-lake-execution=true",
         "-Dshared-image-operations=true",
         "-Doptimize=debug",
-        "-Dstrip=false",
+        "-Dstrip=true",
         "-Dcpu=baseline",
         "-Dmetal=false",
         "-Dcuda=false",

@@ -66,6 +66,37 @@ class ZigValidationScopeTests(unittest.TestCase):
                 env_file.read_text(),
             )
 
+    def test_owner_qualification_reuses_stripped_lake_and_audits_archives(self):
+        workflow = (ROOT / ".github/workflows/zig-owner-qualification.yml").read_text()
+        fixture = (ROOT / "scripts/test-lake-s3-integration.sh").read_text()
+        builds = [
+            shlex.split(line)
+            for line in workflow.splitlines()
+            if "tools/run_bounded_zig_build.py -- build" in line
+        ]
+        native = next(
+            args for args in builds if "lake-execution-abi-integration-test" in args
+        )
+        archives = next(args for args in builds if "runtime-archives" in args)
+        self.assertIn("opaque-read-session-test", archives)
+        self.assertIn("tools/check_owner_archive_symbols.py --report", workflow)
+        self.assertIn("run: scripts/test-lake-s3-integration.sh", workflow)
+        replay = shlex.split(
+            fixture.split("tools/run_bounded_zig_build.py -- build", 1)[1]
+            .split("2>&1", 1)[0]
+            .replace("\\\n", " ")
+        )
+        self.assertIn("lake-execution-abi-integration-test", replay)
+        self.assertIn("LAKE_S3_QUALIFIED source=s3", fixture)
+        for args in (native, replay, archives):
+            self.assertEqual(
+                [arg for arg in args if arg.startswith("-Dstrip=")], ["-Dstrip=true"]
+            )
+        self.assertEqual(
+            sorted(arg for arg in native if arg.startswith("-D")),
+            sorted(arg for arg in replay if arg.startswith("-D")),
+        )
+
     def test_owner_cache_policy_overrides_setup_zig_defaults(self):
         workflow = (ROOT / ".github/workflows/zig-owner-qualification.yml").read_text()
         jobs = dict(

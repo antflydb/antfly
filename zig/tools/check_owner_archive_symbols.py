@@ -16,8 +16,9 @@
 
 """Reject raw media codecs and migrated lake builders in consumer archives.
 
-Run against installed, unstripped Debug archives built with both ownership
-options. This checks definitions, never undefined references or archive sizes.
+Run against installed Debug archives built with both ownership options.
+Use the archive's defined symbols, which are independent of DWARF data.
+The owner must expose every expected codec family and the lake builders.
 The tiny pre-existing chunker PNG encoder is an explicit separate exception.
 """
 
@@ -76,7 +77,10 @@ def definitions(output):
         if kind == "U" or (address is None and kind in ("w", "v")):
             continue
         # Mach-O prepends one underscore to defined linker symbols.
-        if name.startswith("_"):
+        if name.startswith("l_"):
+            # Local Mach-O text symbols can carry this assembler prefix.
+            name = name[2:]
+        elif name.startswith("_"):
             name = name[1:]
         result.add(name)
     return result

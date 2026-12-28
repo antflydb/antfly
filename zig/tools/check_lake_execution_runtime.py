@@ -242,7 +242,7 @@ def main():
         "build",
         "lake-execution-runtime-probe-build",
         f"-Doptimize={args.optimize}",
-        f"-Dstrip={str(args.optimize != 'debug').lower()}",
+        "-Dstrip=true",
         "-Dcpu=baseline",
         "-Dshared-image-operations=true",
         "-Dshared-lake-execution=true",

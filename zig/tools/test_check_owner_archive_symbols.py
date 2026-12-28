@@ -21,6 +21,19 @@ import check_owner_archive_symbols as guard
 
 
 class OwnerSymbols(unittest.TestCase):
+    def test_local_macho_definitions_still_count_without_debug_info(self):
+        inventory = guard.classify(
+            guard.definitions(
+                "0001 t l_jpeg.decode\n0002 t l_api.lake_execution_build_impl.build\n"
+                "     U _antfly_image_native_decode_v2\n"
+            )
+        )
+        self.assertEqual(inventory["raw_media"], ["jpeg.decode"])
+        self.assertEqual(
+            inventory["lake_builders"], ["api.lake_execution_build_impl.build"]
+        )
+        self.assertEqual(inventory["endpoints"], [])
+
     def test_undefined_references_cannot_satisfy_ownership(self):
         parsed = guard.definitions(
             "                 U _antfly_image_native_decode_v2\n                 w missing\n000001 T _jpeg.decode\n000002 t _lake_execution_build_impl.build\n"
