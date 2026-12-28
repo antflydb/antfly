@@ -16265,6 +16265,41 @@ of ours: 0.74 GB short, 2.8 GB at 8,192, 4.8 GB at 16,384, 8.2 GB at
 38,912, 14.2 GB at 65,536 (weights mapped, not in the footprint); MPS 11.5, 13.6 and 16.8 GB;
 llama.cpp 0.55, 1.1 and 2.3 GB with a 10.4 GB RSS (it maps its GGUF).
 
+#### Short requests: projection slots kept on the provider
+
+A traced 152-token request (`ANTFLY_GLIDE_TRACE=1`,
+`ANTFLY_METAL_TRACE_TEARDOWN=1`) spent about 10 ms recording, 120 ms
+waiting on one carried frame, and 17.5 ms in backend teardown, 17.4 ms of
+it freeing 248 dynamic linear slots: one per projection, prepared on each
+request from the checkpoint's mapped BF16 weights and released at its end
+(`sample` showed `prepare_linear` → `make_private_buffer_with_bytes` and
+`clear_linear_slot` → buffer deallocation on the main thread). The
+provider already keeps slots across requests for mirrored weights; mapped
+dense weights were excluded because GLiNER's and Whisper's prepared-slot
+accounting expects their slots on the request. `runPlannedDecoder` now
+calls `MetalCompute.keepMappedModelSlotsOnProvider`, so the Decider's and
+GLiDE's slots over mapped weights are keyed on the provider
+(`projector_linear_slots`) and the next request reuses them: 0 dynamic slots
+at teardown, peak footprint unchanged (713 against 718 MB, the slots read
+the mapping). `ANTFLY_METAL_DISABLE_PROVIDER_MAPPED_SLOTS=1` restores
+request slots. Same wolfspider session, alternated, median ms, every row
+plan:
+
+| Tokens | Plan | Request slots | llama.cpp |
+|---:|---:|---:|---:|
+| 152 | **127.3** | 150.8 | 136.3 |
+| 164 | **145.5** | 169.2 | 155.5 |
+| 363 | **276.0** | 293.1 | 292.0 |
+| 152 + 164 + 363 | **494.0** | 509.6 | 583.7 |
+| 8,192 | **6,887** | – | 7,374 |
+| 16,384 | **16,137** | – | – |
+
+0 flips; largest probability differences 0.0067 short, 0.0064 at 8,192,
+0.0098 at 16,384. GLiDE on Metal gains as well (base is the previous plan
+binary, second alternated pair; flips and differences unchanged): 0.8B
+single 1,951 to 1,893 ms, batched 1,839 to 1,823; 2B single 4,200 to
+4,035, batched 3,920 to 3,874.
+
 ### CUDA (GB10)
 
 ReleaseFast of the tree before the rebase, quiet GPU (three samples at or
