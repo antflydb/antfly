@@ -30131,6 +30131,40 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                                 defer if (block_offsets_opt) |block_offsets| block_offsets.deinit(self.allocator);
                                 if (block_offsets_opt) |block_offsets_result| {
                                     const block_offsets = block_offsets_result.values();
+                                    // A donated read on its own runtime outside a
+                                    // frame (a plan's first, unrecorded forward)
+                                    // takes the frame's attention: the slot path
+                                    // below selects a kernel that took 3.5 s for
+                                    // one Gemma 4 assistant layer over 18,291
+                                    // donor rows, where the frame's took 0.1 ms.
+                                    if (self.provider_impl.raw_decode_runtime) |frame_runtime| if (frame_runtime == layer_runtime and !metal_runtime.hasActiveFrame(frame_runtime)) framed: {
+                                        metal_runtime.beginFrame(frame_runtime) catch break :framed;
+                                        var submitted = false;
+                                        defer if (!submitted) metal_runtime.cancelFrame(frame_runtime) catch {};
+                                        const framed_result = try metal_runtime.decoderRuntimeApplyPagedKvAttentionSlotOnActiveFrame(self.provider_impl, .{
+                                            .destination = destination,
+                                            .q = q_mt,
+                                            .slot = paged_layer.slot,
+                                            .format = paged_layer.format,
+                                            .block_token_offsets = block_offsets,
+                                            .page_size = @as(usize, @intCast(paged_layer.page_size_tokens)),
+                                            .kv_tokens = paged_layer.token_count,
+                                            .key_positions = paged_layer.key_positions,
+                                            .num_heads = num_heads,
+                                            .num_kv_heads = num_kv_heads,
+                                            .head_dim = head_dim,
+                                            .key_row_bytes = paged_layer.key_row_bytes,
+                                            .base_key_row_bytes = paged_layer.base_key_row_bytes,
+                                            .query_position = attention.total_sequence_len - 1,
+                                            .query_position_offset = query_position_offset,
+                                            .kv_position_offset = attention.kv_position_offset,
+                                            .sliding_window = attention.sliding_window,
+                                        });
+                                        submitted = true;
+                                        try metal_runtime.submitFrame(frame_runtime);
+                                        try metal_runtime.waitFrame(frame_runtime);
+                                        if (framed_result) |tensor| return self.takeTensor(tensor);
+                                    };
                                     if (donatedSlotAttentionOnFrameEnabled()) {
                                         if (try metal_runtime.decoderRuntimeApplyPagedKvAttentionSlotOnFrame(
                                             layer_runtime,
