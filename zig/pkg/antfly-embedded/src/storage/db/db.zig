@@ -68359,6 +68359,20 @@ pub const DB = struct {
                     };
                 }
             }
+            const result = TextStatement.withAggregationBudget([]u8, statement.reader.db, a, foldTemporalProjection, .{ statement, shards }) catch |err| switch (err) {
+                error.ResourceBudgetExceeded => try std.json.Stringify.valueAlloc(a, @import("../../api/query_execution_contract.zig").TemporalDecline.scan_temporal_budget, .{}),
+                else => return err,
+            };
+            errdefer a.free(result);
+            // A full aggregation slice must never suppress the final live
+            // policy check, even when returning a fallback reason.
+            var policy = std.heap.ArenaAllocator.init(a);
+            defer policy.deinit();
+            try statement.checkTemporalDelivery(policy.allocator());
+            return result;
+        }
+
+        fn foldTemporalProjection(a: Allocator, statement: *@This(), shards: ?[]const u8) ![]u8 {
             var projection = statement.temporal orelse {
                 if (!statement.temporal_planned or shards != null) return error.UnsupportedQueryRequest;
                 return std.json.Stringify.valueAlloc(a, statement.temporal_decline, .{});
@@ -68369,9 +68383,7 @@ pub const DB = struct {
             // The projection borrows the journal keys and loaded bodies
             // through execute(). Charge the entire arena until its last use,
             // including the touched-key map, without nesting reservations.
-            var budget = if (shards == null and projection.delta_after != null) TextStatement.aggregationBudget(reader.db, a) else null;
-            defer if (budget) |*owner| owner.deinit();
-            var delta = std.heap.ArenaAllocator.init(if (budget) |*owner| owner.allocator() else a);
+            var delta = std.heap.ArenaAllocator.init(a);
             defer delta.deinit();
             if (shards == null) {
                 const decline = @import("../../api/query_execution_contract.zig").TemporalDecline.scan_temporal_materialization_declined;
@@ -68406,28 +68418,10 @@ pub const DB = struct {
                         return std.json.Stringify.valueAlloc(a, decline, .{});
                     if (unfiltered) projection.primary_total = total;
                 }
-                if (projection.delta_after) |after| {
-                    projection.changes = statement.temporalChanges(delta.allocator(), after) catch |err| {
-                        if (err == error.OutOfMemory) if (budget) |*owner| if (owner.denied()) {
-                            // This owner cannot afford the correction. Preserve
-                            // the other owners' partials and the real decline
-                            // cause. Recheck policy independently of exhausted
-                            // aggregation scratch, just as for an empty probe.
-                            const marker = try std.json.Stringify.valueAlloc(a, @import("../../api/query_execution_contract.zig").TemporalDecline.scan_temporal_budget, .{});
-                            errdefer a.free(marker);
-                            var policy = std.heap.ArenaAllocator.init(a);
-                            defer policy.deinit();
-                            try statement.checkTemporalDelivery(policy.allocator());
-                            return marker;
-                        };
-                        return err;
-                    };
-                }
+                if (projection.delta_after) |after|
+                    projection.changes = try statement.temporalChanges(delta.allocator(), after);
             }
-            const result = try projection.execute(a, reader.db.core.store, &reader.txn, statement.aggregates, statement.constraints, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }, shards);
-            errdefer a.free(result);
-            try statement.checkTemporalDelivery(delta.allocator());
-            return result;
+            return projection.execute(a, reader.db.core.store, &reader.txn, statement.aggregates, statement.constraints, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }, shards);
         }
 
         fn discardReservations(statement: *@This()) void {
@@ -69116,7 +69110,12 @@ pub const DB = struct {
             var req = if (temporal) @import("../../api/aggregation_plan.zig").statementScanPage(reader.request) else reader.request;
             // Capture validated the named temporal binding. An exact scan
             // reads the pinned primary, never the unpublished index namespace.
-            if (temporal) req.index_name = null;
+            if (temporal) {
+                // A hit projection cannot restrict the internal aggregation page.
+                // Both the streaming fold and the row fallback consume this request.
+                req.index_name = null;
+                req.fields = &.{};
+            }
             if (histograms != null and (req.index_name != null or req.order_by.len != 0 or !req.include_stored or
                 !req.include_all_fields or req.fields.len != 0 or req.offset != 0 or req.limit == 0)) return error.StatementScanRequired;
             if (req.index_name != null) return error.UnsupportedQueryRequest;
@@ -69157,6 +69156,7 @@ pub const DB = struct {
             const Batch = aggregations_mod.ExactDateHistograms.ProjectedBatch;
             const Scan = struct {
                 pin: *const PrimaryScan,
+                page: *const types.SearchRequest,
                 directory: doc_identity.LiveOrdinalPages,
                 phases: @import("operation_trace.zig").ScanPhases = .{},
                 filter: doc_set.ResolvedDocFilter,
@@ -69200,7 +69200,7 @@ pub const DB = struct {
                         return error.QueryCandidateBudgetExceeded;
                     }
                     const alloc = collector.alloc;
-                    const request = collector.pin.request;
+                    const request = collector.page.*;
                     var hit = types.SearchHit{ .id = try alloc.dupe(u8, id), .doc_ordinal = ordinal, .score = 1 };
                     errdefer hit.deinit(alloc);
                     if (collector.membership and request.order_by.len != 0)
@@ -69230,7 +69230,7 @@ pub const DB = struct {
                     for (mapped, 0..) |entry, i| {
                         const ordinal = entry orelse return error.IdentityReadGenerationChanged;
                         if (!collector.filter.include.containsOrdinal(ordinal) or collector.filter.exclude.containsOrdinal(ordinal)) continue;
-                        if (collector.membership and collector.predicates.positive == null and collector.predicates.negative == null and !view.request.include_stored) {
+                        if (collector.membership and collector.predicates.positive == null and collector.predicates.negative == null and !collector.page.include_stored) {
                             try collector.accept(collector.keys[i], ordinal, null);
                             continue;
                         }
@@ -69245,7 +69245,7 @@ pub const DB = struct {
                         // pinned loader even when no point reads are needed.
                         try @import("privacy_read.zig").requireUnprotectedPrimary(view.db, page_alloc);
                         break :blk collector.bodies[0..included];
-                    } else try loadStoredSearchDocumentsManyAt(view.db, page_alloc, keys, &view.request, null, .{ .txn = view.txn, .schema = view.schema });
+                    } else try loadStoredSearchDocumentsManyAt(view.db, page_alloc, keys, collector.page, null, .{ .txn = view.txn, .schema = view.schema });
                     const loaded_at = if (timed) collector.phases.mark() else undefined;
                     for (keys, docs, collector.ordinals[0..included]) |id, value, ordinal| {
                         try collector.pin.validateCurrent();
@@ -69285,7 +69285,7 @@ pub const DB = struct {
                     const row = internal_keys.storedDocumentRowKey(key) orelse return .@"continue";
                     const id = try row.idAlloc(collector.pending.allocator());
                     const view = collector.pin;
-                    const needs_body = !collector.membership or view.request.include_stored or collector.predicates.positive != null or collector.predicates.negative != null;
+                    const needs_body = !collector.membership or collector.page.include_stored or collector.predicates.positive != null or collector.predicates.negative != null;
                     if (needs_body and collector.canonical) {
                         // DocStore has resolved heap locations. Only an exact
                         // primary key represents the logical document itself.
@@ -69305,6 +69305,7 @@ pub const DB = struct {
             const predicates = try Matcher.RowFilters.init(arena, if (include) |*plan| plan else null, if (exclude) |*plan| plan else null);
             var collector = Scan{
                 .pin = reader,
+                .page = &req,
                 .directory = .{ .txn = reader.txn, .alloc = @import("antfly_platform").allocator.reclaimingScratch(a) },
                 .limit = req.limit,
                 .filter = scope,
@@ -71385,8 +71386,12 @@ pub const DB = struct {
             }
             if (standalone and text_partner == null and target > entry.statement_requested.load(.acquire))
                 _ = entry.statement_requested.fetchMax(target, .release);
-            const retained = if (standalone and !catalog.textCutPressure()) entry.acquireStatement(null) else null;
-            var pair = retained;
+            // A fallback pin counts as a reader. Acquiring it eagerly can
+            // prevent our own fresh postings from replacing an idle head when
+            // only one file generation fits. Real readers still protect it.
+            const namespace = entry.index.supportsNamespaceRead();
+            const postings = if (namespace) null else try catalog.captureDenseReadSnapshotWithPrimary(entry, target, pin_primary);
+            var pair = if (postings == null and standalone and !catalog.textCutPressure()) entry.acquireStatement(null) else null;
             defer if (pair) |*cut| cut.release(entry);
             if (pair) |*cut| {
                 const primary = cut.text;
@@ -71397,19 +71402,19 @@ pub const DB = struct {
                 {
                     cut.release(entry);
                     pair = null;
-                } else if (entry.index.supportsNamespaceRead() and primary.revision == target and primary.identity == snapshot_req.identity_read_generation)
+                } else if (namespace and primary.revision == target and primary.identity == snapshot_req.identity_read_generation)
                     break :capture try cut.forkDense(entry);
                 // Block generations and their primary mappings can change
                 // without advancing the document sequence. Prefer the current
                 // physical pair when available, retaining the old pair for lag.
             }
-            const current = if (entry.index.supportsNamespaceRead())
+            const current = if (namespace)
                 catalog.captureNamespaceDenseNow(entry, target) catch |err| switch (err) {
                     error.DensePublicationBusy => if (pair != null) null else return err,
                     else => return err,
                 }
             else
-                try catalog.captureDenseReadSnapshotWithPrimary(entry, target, pin_primary);
+                postings;
             if (current) |fresh| {
                 var view = fresh;
                 if (standalone and !catalog.textCutPressure())
@@ -159760,21 +159765,27 @@ test "published text query pins hybrid ranking and hydration during replacement"
 }
 
 test "published text query pins standalone vector Lite across writes" {
-    try checkStandaloneVector(true);
+    try checkStandaloneVector(true, false);
 }
 
 test "published text query pins standalone vector LSM across writes" {
-    try checkStandaloneVector(false);
+    try checkStandaloneVector(false, false);
 }
 
-fn checkStandaloneVector(comptime lite: bool) !void {
+test "statement repair replaces an idle dense generation under a one-head file budget" {
+    try checkStandaloneVector(false, true);
+}
+
+fn checkStandaloneVector(comptime lite: bool, comptime single_head: bool) !void {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init(if (lite) "dense-statement.aflite" else "dense-statement");
     defer tmp.cleanup();
     var budgets = resource_manager_mod.Options.defaultBudgets();
     const bound = 64 * 1024 * 1024;
     budgets[@backingInt(resource_manager_mod.Slice.lsm_compaction_work)] = .{ .soft_limit_bytes = bound / 2, .hard_limit_bytes = bound };
-    var resources = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+    var options = resource_manager_mod.Options{ .budgets = budgets };
+    if (single_head) options.dense_retained_file_bytes = 1;
+    var resources = resource_manager_mod.ResourceManager.init(options);
     defer resources.deinit(a);
     const path = tmp.path();
     var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } }) else {};
@@ -159840,6 +159851,26 @@ fn checkStandaloneVector(comptime lite: bool) !void {
     };
     try db.batch(.{ .writes = &.{.{ .key = "old", .value = "{\"n\":2,\"page\":\"old\",\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .full_index });
     try scoped.check(&db, scoped.request(), "old", 1, 1);
+    if (single_head) {
+        const dense = db.core.index_manager.denseIndex("vec").?;
+        var request = scoped.request();
+        request.read_mode = .published;
+        {
+            var held = dense.acquireStatement(null) orelse return error.MissingHybridCut;
+            defer held.release(dense);
+            try db.batch(.{ .writes = &.{
+                .{ .key = "old", .value = "{\"n\":77,\"page\":\"changed\",\"_embeddings\":{\"vec\":[1,0]}}" },
+                .{ .key = "new", .value = "{\"n\":7,\"page\":\"new\",\"_embeddings\":{\"vec\":[0,1]}}" },
+            }, .sync_level = .full_index });
+            try scoped.check(&db, request, "old", 1, 2);
+            try std.testing.expectEqual(1, held.text.revision);
+        }
+        // Use an ordinary read. An explicit minimum would discard the
+        // fallback before capture and mask a self-inflicted reservation.
+        try scoped.check(&db, request, "new", 2, 2);
+        try std.testing.expectEqual(0, resources.dense_retained_files.stats().used_bytes);
+        return;
+    }
     var first = scoped.aggregateRequest(false);
     first.read_mode = .published;
     try scoped.check(&db, first, "old", 1, 1);
