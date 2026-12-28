@@ -24,6 +24,7 @@ const time = @import("antfly_platform").time;
 const max_statement_lag = @import("antfly_local_sources").storage_statement_read_fence.max_statement_lag;
 
 pub const Placement = @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.Placement;
+pub const ProgressWake = @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.ProgressWake;
 const RoutingBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
 
 /// Stable across coordinator replacement. Do not use a process publication
@@ -866,7 +867,19 @@ pub const Options = struct {
             return false;
         };
         const start = budget.nowNs();
-        if (try hint.wait(hint.ctx, hint.position, duration)) |woke| {
+        if (try hint.wait(hint.ctx, hint.position, duration)) |wake| {
+            // Consume the cursor recorded under the original mount lock.
+            // Recapture still verifies the full reader. A non-row apply
+            // may wake us without advancing that reader's interval and
+            // must not immediately earn a second probe of the same cut.
+            if (kind == .alignment) if (hint.position_hint) |position| {
+                switch (wake) {
+                    .applied => |cursor| position.last_retry = @max(position.last_retry, cursor),
+                    .replaced => position.last_retry = 0,
+                    .unchanged => {},
+                }
+            };
+            const woke = wake != .unchanged;
             if (self.capture_turn) |turn| {
                 if (kind == .capture) {
                     turn.capture_parks +|= 1;
@@ -1033,7 +1046,7 @@ const ProgressWait = struct {
     ctx: *anyopaque,
     position_hint: ?*PositionHint,
     position: u64,
-    wait: *const fn (*anyopaque, u64, u64) anyerror!?bool,
+    wait: *const fn (*anyopaque, u64, u64) anyerror!?ProgressWake,
 };
 
 pub fn Participant(comptime Pin: type) type {
@@ -1052,7 +1065,7 @@ pub fn Participant(comptime Pin: type) type {
         // Optional local scheduling hint. Can only defer a redundant
         // capture, never move the interval or attest to a reader.
         position_hint: ?*PositionHint = null,
-        wait_position: ?*const fn (*anyopaque, u64, u64) anyerror!?bool = null,
+        wait_position: ?*const fn (*anyopaque, u64, u64) anyerror!?ProgressWake = null,
         // Return null only when the peer has not negotiated owner-local
         // capture. An ambiguous pin must unwind this preparation.
         pin_published: ?*const fn (*anyopaque) anyerror!?Reader(Pin) = null,
@@ -2639,7 +2652,7 @@ test "retained read client search cohort preserves hot ranges across slower idle
 test "retained read client search cohort treats a limiting applied wake as a hint only" {
     const T = visibility_clock.Time;
     const Probe = struct {
-        fn park(raw: *anyopaque, position: u64, duration: u64) !?bool {
+        fn park(raw: *anyopaque, position: u64, duration: u64) !?ProgressWake {
             const owner = Fixture.Owner.get(raw);
             try std.testing.expectEqual(4, owner.id);
             try std.testing.expectEqual(41, position);
@@ -2648,20 +2661,21 @@ test "retained read client search cohort treats a limiting applied wake as a hin
             owner.probed += 1;
             if (owner.state.signal.load(.acquire)) return error.Canceled;
             if (owner.probed == 1) return null;
-            return owner.probed == 2;
+            if (owner.probed == 2) return .replaced;
+            return .unchanged;
         }
 
         fn completed(raw: *anyopaque) ?u64 {
             return Fixture.Owner.get(raw).initial;
         }
 
-        fn watchAfterNonRow(raw: *anyopaque, cursor: u64, _: u64) !?bool {
+        fn watchAfterNonRow(raw: *anyopaque, cursor: u64, _: u64) !?ProgressWake {
             const owner = Fixture.Owner.get(raw);
             try std.testing.expectEqual(@as(?u64, 42), owner.initial);
             try std.testing.expectEqual(42, cursor);
             // The next ordered close arrives while the waiter is armed.
             owner.initial = 43;
-            return true;
+            return .{ .applied = 43 };
         }
     };
     var state: Fixture = .{};
@@ -2724,6 +2738,10 @@ test "retained read client search cohort treats a limiting applied wake as a hin
     parts[1].wait_position = Probe.watchAfterNonRow;
     const resumed = round.progressWait(&parts, &readers, opts).?;
     try std.testing.expect(try opts.sleep(.init(null), AlignmentPace.ceiling, .alignment, resumed));
+    try std.testing.expectEqual(43, round.progressWait(&parts, &readers, opts).?.position);
+    try std.testing.expect(position.stationary(&idle, 41));
+    // A second close can race the first recapture and still earns a turn.
+    idle.initial = 44;
     try std.testing.expect(!position.stationary(&idle, 41));
     try std.testing.expectEqualDeep(round, Alignment.inspect(&readers, 0));
     idle.initial = null;
@@ -4143,7 +4161,7 @@ test "retained read client search cohort interrupts only failed published pin co
             if (self.scenario == .no_position or self.owner.state.held != 0) return null;
             return self.position;
         }
-        fn park(raw: *anyopaque, position: u64, duration: u64) !?bool {
+        fn park(raw: *anyopaque, position: u64, duration: u64) !?ProgressWake {
             const self = get(raw);
             try std.testing.expectEqual(0, self.owner.state.held + self.owner.state.pinned);
             if (self.scenario == .released) {
@@ -4156,7 +4174,7 @@ test "retained read client search cohort interrupts only failed published pin co
             switch (self.scenario) {
                 .timeout => {
                     self.ns += duration;
-                    return false;
+                    return .unchanged;
                 },
                 .cancelled => self.owner.state.signal.store(true, .release),
                 .applied, .raced => self.position += 1,
@@ -4164,7 +4182,7 @@ test "retained read client search cohort interrupts only failed published pin co
                 else => return error.TestUnexpectedResult,
             }
             self.ns += ms / 4;
-            if (self.scenario == .applied) return true;
+            if (self.scenario == .applied) return .{ .applied = self.position };
             // Registration lost a race, or was unavailable. Only a new
             // completion can skip the rest of the original cooldown.
             return null;

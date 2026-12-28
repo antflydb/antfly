@@ -2425,17 +2425,19 @@ pub const RaftTableApplyStateMachine = struct {
         // The publisher wakes waiters while holding applied_mutex. Check
         // the position and retire the reference in the same critical section.
         // A failed tryLock immediately after the wake is not a lost mount.
-        fn release(self: ProgressWatch, observe: bool) bool {
+        fn release(self: ProgressWatch) antfly.raft.ReadSafetyBarrier.ProgressWake {
             lockAtomic(&self.sm.applied_mutex);
             defer self.sm.applied_mutex.unlock();
             defer self.sm.releaseCompletionGroupLocked(self.group);
             self.sm.progress_waiters -= 1;
             self.signal.observers -= 1;
-            return observe and self.signal.retirements == self.retirements and self.signal.published_index > self.position;
+            if (self.signal.retirements != self.retirements) return .replaced;
+            if (self.signal.published_index <= self.position) return .unchanged;
+            return .{ .applied = self.signal.published_index };
         }
 
         fn deinit(self: ProgressWatch) void {
-            _ = self.release(false);
+            _ = self.release();
         }
 
         fn now(sm: *RaftTableApplyStateMachine) u64 {
@@ -12558,7 +12560,7 @@ pub const DataServer = struct {
                     retained += 1;
                     continue;
                 }
-                if (item.watch.release(true) and catalog_ns < item.job.catalog_until and
+                if (item.watch.release() == .applied and catalog_ns < item.job.catalog_until and
                     queue.afterProgress(item.job, item.job.fallback, now_ns, end)) continue;
                 schedule.retry(item.job.table, item.job.fallback);
             }
@@ -26018,14 +26020,15 @@ pub const DataServer = struct {
         if (accepted_index.* != proof.applied_index + 1) return error.InvalidTimelinePosition;
     }
 
-    fn waitPublishedPrefixProgress(ptr: *anyopaque, group: u64, position: u64, duration: u64) !?bool {
+    fn waitPublishedPrefixProgress(ptr: *anyopaque, group: u64, position: u64, duration: u64) !?antfly.raft.ReadSafetyBarrier.ProgressWake {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const apply = self.data_raft_apply orelse return null;
         const Watch = RaftTableApplyStateMachine.ProgressWatch;
         const end = Watch.now(apply) +| duration;
         const watch = Watch.arm(apply, group, position) orelse return null;
-        defer watch.deinit();
-        return try watch.wait(end);
+        errdefer watch.deinit();
+        _ = try watch.wait(end);
+        return watch.release();
     }
 
     fn publishedReadPrefix(ptr: *anyopaque, group: u64, expected: ?antfly.raft.ReadSafetyBarrier.FrozenProof) !antfly.raft.ReadSafetyBarrier.FrozenProof {
@@ -67830,13 +67833,13 @@ fn consumerTests() type {
                 // The replacement may publish the same index before the old
                 // waiter runs. Only the old watch must observe a transition.
                 const old = Watch.arm(&sm, 7, 6).?;
-                defer old.deinit();
                 RaftTableApplyStateMachine.retireGroup(&sm, 7);
                 try std.testing.expect(Watch.arm(&sm, 7, 6) == null);
                 try sm.publishAppliedReady(7, 0, &.{}, 6);
                 const fresh = Watch.arm(&sm, 7, 6).?;
                 defer fresh.deinit();
                 try std.testing.expect(try old.wait(0));
+                try std.testing.expect(old.release() == .replaced);
                 try std.testing.expect(!try fresh.wait(0));
             }
             try std.testing.expectEqual(0, sm.completion_groups.count());
@@ -67844,7 +67847,7 @@ fn consumerTests() type {
             // A timeout releases the registration but never fabricates a read.
             var server: DataServer = undefined;
             server.data_raft_apply = &sm;
-            try std.testing.expectEqual(@as(?bool, false), try DataServer.waitPublishedPrefixProgress(&server, 7, 6, 1));
+            try std.testing.expect((try DataServer.waitPublishedPrefixProgress(&server, 7, 6, 1)).? == .unchanged);
             try std.testing.expectEqual(0, sm.completion_groups.count());
             try std.testing.expectEqual(0, sm.progress_waiters);
         }
@@ -67884,7 +67887,7 @@ fn consumerTests() type {
                 // further user write or periodic sweep is required.
                 try sm.publishAppliedReady(7, 0, &.{}, 6);
                 try std.testing.expect(try watch.wait(0));
-                try std.testing.expect(watch.release(true));
+                try std.testing.expectEqual(6, watch.release().applied);
                 try std.testing.expect(!queue.afterProgress(visit, goal, end, end));
                 try std.testing.expect(queue.afterProgress(visit, goal, visit.ready_ns, end));
                 const final = queue.pop();
@@ -67899,7 +67902,8 @@ fn consumerTests() type {
                 const old = Watch.arm(&sm, 7, null).?;
                 RaftTableApplyStateMachine.retireGroup(&sm, 7);
                 try sm.publishAppliedReady(7, 0, &.{}, 9);
-                try std.testing.expect(!old.release(try old.wait(0)));
+                try std.testing.expect(try old.wait(0));
+                try std.testing.expect(old.release() == .replaced);
                 const current = Watch.arm(&sm, 7, null).?;
                 defer current.deinit();
                 try std.testing.expect(!try current.wait(Watch.now(&sm) +| 1));
@@ -67953,7 +67957,7 @@ fn consumerTests() type {
             const newer = Watch.arm(&sm, 8, 6).?;
             try sm.read_barriers.noteApplied(8, delayed.position);
             delayed.finish(&sm, 8, true);
-            try std.testing.expect(!newer.release(true));
+            try std.testing.expect(newer.release() == .unchanged);
             // Group 7 is stationary. A ready sibling must prevent parking.
             try std.testing.expect(pending.budget(0, 0, end) == null);
             try sm.publishAppliedReady(9, 0, &.{}, 6);

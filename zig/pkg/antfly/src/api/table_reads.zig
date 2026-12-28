@@ -3724,7 +3724,7 @@ pub const ProvisionedTableReadSource = struct {
                 self.published_admission;
         }
 
-        fn waitPosition(raw: *anyopaque, applied: u64, duration: u64) !?bool {
+        fn waitPosition(raw: *anyopaque, applied: u64, duration: u64) !?sc.ProgressWake {
             const self = get(raw);
             const barrier = self.source.read_safety_barrier;
             const park = barrier.vtable.wait_published_progress orelse return null;
