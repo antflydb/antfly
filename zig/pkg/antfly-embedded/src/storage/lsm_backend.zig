@@ -7320,8 +7320,9 @@ pub const Backend = struct {
         if (self.manifest_recovery_required) return error.RecoveryRequired;
         const wal_enabled = self.options.wal_enabled and self.root_dir != null and !self.options.backend.read_only and state.entryCount() != 0;
 
-        const encoded_bytes = if (wal_enabled) wal_mod.encodedStateRecordLenWithProtection(state, self.options.wal_protection) else 0;
         const trace = @import("db/write_stall_trace.zig");
+        trace.sourcePhase("lsm_wal_length");
+        const encoded_bytes = if (wal_enabled) wal_mod.encodedStateRecordLenWithProtection(state, self.options.wal_protection) else 0;
         trace.sourcePhase("lsm_wal_pressure");
         if (wal_enabled) try self.prepareWalAppendForPressureLocked(encoded_bytes, ordered and self.workerOwnsOrderedFlush());
         if (self.manifest_recovery_required) return error.RecoveryRequired;
@@ -7338,6 +7339,7 @@ pub const Backend = struct {
             if (prepared) |candidate| {
                 trace.sourcePhase("lsm_candidate");
                 candidate.* = try self.mutable.preparePublication(self.allocator, state);
+                trace.sourcePhase("lsm_candidate_limits");
                 const cap = self.options.max_deferred_immutable_bytes;
                 if (ordered and cap != 0 and self.workerOwnsOrderedFlush()) {
                     // The prepared root includes replacements, shared payloads
@@ -7358,11 +7360,14 @@ pub const Backend = struct {
                 }
                 // Reserve both queue slots and the frozen root header before
                 // WAL admission. The same serialized publication consumes them.
-                if (ordered and self.workerOwnsOrderedFlush() and self.shouldDeferCommitFlush() and self.shouldFlushCandidate(candidate))
+                if (ordered and self.workerOwnsOrderedFlush() and self.shouldDeferCommitFlush() and self.shouldFlushCandidate(candidate)) {
+                    trace.sourcePhase("lsm_candidate_rotation");
                     try self.reserveRotation();
+                }
                 if (self.options.resource_manager) |manager| {
                     trace.sourcePhase("lsm_candidate_budget");
                     const actual = self.estimateInMemoryStateBytesWithCandidateLocked(candidate);
+                    trace.sourcePhase("lsm_candidate_charge");
                     // Concurrent owners must not spend the same aggregate
                     // headroom. Publication reconciles the same observer.
                     try manager.adjustUsageOnce(.lsm_in_memory_state, &self.tracked_in_memory_state_bytes, @max(actual, self.tracked_in_memory_state_bytes));
@@ -13012,6 +13017,34 @@ fn implementationTests() type {
                 try retry.commit();
                 try std.testing.expectEqual(attempts + 1, backend.write_publication_attempts);
             }
+        }
+
+        test "lsm publication keeps candidate charged through pinned snapshot retirement" {
+            const a = std.testing.allocator;
+            var manager = resource_manager_mod.ResourceManager.init(.{});
+            var backend = Backend.init(a, .{ .resource_manager = &manager });
+            defer backend.close();
+            const locked = runtime_mod.lockBackend(Backend, &backend);
+            defer runtime_mod.unlockBackend(Backend, &backend, locked);
+
+            try backend.mutable.upsert(a, .{}, "key", "old", false);
+            const pinned = try backend.snapshotMutableState();
+            defer backend.releaseMutableReadSnapshot(pinned);
+            const old_charge = backend.tracked_in_memory_state_bytes;
+            var incoming: ActiveMemTable = .{ .ordered_enabled = false };
+            defer incoming.deinit(a);
+            const payload = try a.alloc(u8, 64 * 1024);
+            defer a.free(payload);
+            @memset(payload, 'x');
+            try incoming.upsert(a, .{}, "key", payload, false);
+
+            // Observe the handoff itself, before commitTracked can repair a
+            // transient undercharge with its ordinary post-publication sync.
+            try runtime_mod.publishMutableWithWal(&backend, a, &incoming, true);
+            try std.testing.expect(backend.tracked_in_memory_state_bytes > old_charge);
+            try std.testing.expectEqual(backend.estimateInMemoryStateBytesLocked(), backend.tracked_in_memory_state_bytes);
+            try std.testing.expectEqualStrings("old", try pinned.get(.{}, "key"));
+            try std.testing.expectEqualSlices(u8, payload, try backend.getMergedWithMutable(&backend.mutable, .{}, "key"));
         }
 
         test "lsm backend aggregate publication charge rolls back on WAL failure" {

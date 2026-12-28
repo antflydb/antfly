@@ -8719,6 +8719,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "issue-lwa-maint-cap derived worker gives up after a persistent OutcomeUnknown",
             "lsm physical usage ",
             "lsm writer mutations avoid backend acquisition",
+            "lsm writers finish bulk mode once",
+            "lsm publication keeps candidate charged",
             "lsm remaining wins writer cursors pin base",
             "lsm monotone ",
             "lsm merge cursor ",

@@ -580,11 +580,15 @@ pub fn publishMutableWithWal(backend: anytype, allocator: Allocator, incoming: *
             try backend.appendWalForMutable(incoming);
             break :blk prepared;
         };
-        defer candidate.deinit(allocator);
-        if (@hasDecl(@TypeOf(backend.*), "invalidateMutableReadSnapshot")) backend.invalidateMutableReadSnapshot();
+        // Snapshot invalidation reconciles the backend's shared memory charge.
+        // Keep the candidate reservation until the new root is visible to that
+        // accounting pass. Readers cannot enter during this locked handoff.
+        @import("../db/write_stall_trace.zig").sourcePhase("lsm_root_swap");
         backend.mutable.publishPrepared(&candidate);
+        candidate.deinit(allocator);
         incoming.deinit(allocator);
         incoming.* = .{ .ordered_enabled = false };
+        if (@hasDecl(@TypeOf(backend.*), "invalidateMutableReadSnapshot")) backend.invalidateMutableReadSnapshot();
     } else {
         try backend.appendWalForMutable(incoming);
         if (@hasDecl(@TypeOf(backend.*), "invalidateMutableReadSnapshot")) backend.invalidateMutableReadSnapshot();
@@ -5178,15 +5182,15 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
             errdefer if (writePublicationAttempts(self.backend) != publication_attempts_before) {
                 maybe_applied.* = true;
             };
-            var release_on_error = true;
-            errdefer if (release_on_error) {
+            var batch_active = true;
+            errdefer if (!self.closed) {
                 self.mutable.deinit(self.allocator);
                 self.mutable = .{};
                 self.bulk_appends.deinit(self.allocator);
                 self.bulk_appends = .{};
                 self.invalidateCursorSnapshotLocked();
                 releaseHeldValues(&self.held_values, self.allocator);
-                self.backend.finishBatchMode(self.batch_options);
+                if (batch_active) self.backend.finishBatchMode(self.batch_options);
                 if (self.cursor_reader_retained) releaseWriteReader(BackendType, self.backend, .current_scan);
                 releaseWriteReader(BackendType, self.backend, .write_txn);
                 self.closed = true;
@@ -5233,6 +5237,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 // Published to the memtable: visible, and durable when WAL is on.
                 if (mutated) maybe_applied.* = true;
                 if (mutated or direct_ingested_bulk_appends) notePotentialMaintenanceDebtLocked(self.backend);
+                trace.sourcePhase("lsm_live_inventory");
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
                 if (!self.batch_options.defer_commit_flush) {
                     @import("../db/write_stall_trace.zig").sourcePhase("lsm_commit_flush");
@@ -5240,9 +5245,10 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                         try self.backend.finishOrderedMutable()
                     else
                         try self.backend.maybeFlushMutable();
-                    @import("../db/write_stall_trace.zig").sourcePhase("lsm_commit_flush_done");
+                    trace.sourcePhase("lsm_commit_flush_done");
+                    // Only flush can change the inventory after the charge above.
+                    if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
                 }
-                if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
             } else {
                 committed_write = true;
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
@@ -5254,8 +5260,8 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                     finishCommittedWalAppend(self.backend);
             }
             self.backend.finishBatchMode(self.batch_options);
+            batch_active = false;
             try self.backend.finalizeExitedBatchMode(self.batch_options);
-            release_on_error = false;
             self.closed = true;
             self.invalidateCursorSnapshotLocked();
             releaseHeldValues(&self.held_values, self.allocator);
@@ -9685,8 +9691,10 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
         /// failures as unknown rather than "not applied".
         pub fn commit(self: *@This()) !void {
             if (self.closed) return error.TransactionClosed;
+            const trace = @import("../db/write_stall_trace.zig");
+            defer trace.sourcePhase("lsm_commit_end");
             const wire_credit = try estimateCommitCredit(self);
-            @import("../db/write_stall_trace.zig").sourcePhase("lsm_publication_admission");
+            trace.sourcePhase("lsm_publication_admission");
             if (@hasDecl(BackendType, "enterOrdinaryCommit")) self.backend.enterOrdinaryCommit();
             defer if (@hasDecl(BackendType, "leaveOrdinaryCommit")) self.backend.leaveOrdinaryCommit();
             var maybe_applied = false;
@@ -9718,8 +9726,8 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
             errdefer if (writePublicationAttempts(self.backend) != publication_attempts_before) {
                 maybe_applied.* = true;
             };
-            var release_on_error = true;
-            errdefer if (release_on_error) {
+            var batch_active = true;
+            errdefer if (!self.closed) {
                 self.mutable.deinit(self.allocator);
                 self.mutable = .{};
                 self.bulk_appends.deinit(self.allocator);
@@ -9727,7 +9735,7 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 self.invalidateCursorSnapshotLocked();
                 releaseHeldBlocks(&self.held_blocks, self.allocator);
                 releaseHeldValues(&self.held_values, self.allocator);
-                self.backend.finishBatchMode(self.batch_options);
+                if (batch_active) self.backend.finishBatchMode(self.batch_options);
                 if (self.cursor_reader_retained) releaseWriteReader(BackendType, self.backend, .current_scan);
                 releaseWriteReader(BackendType, self.backend, .write_txn);
                 self.closed = true;
@@ -9774,6 +9782,7 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 // Published to the memtable: visible, and durable when WAL is on.
                 if (mutated) maybe_applied.* = true;
                 if (mutated or direct_ingested_bulk_appends) notePotentialMaintenanceDebtLocked(self.backend);
+                trace.sourcePhase("lsm_live_inventory");
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
                 if (!self.batch_options.defer_commit_flush) {
                     @import("../db/write_stall_trace.zig").sourcePhase("lsm_commit_flush");
@@ -9781,9 +9790,10 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                         try self.backend.finishOrderedMutable()
                     else
                         try self.backend.maybeFlushMutable();
-                    @import("../db/write_stall_trace.zig").sourcePhase("lsm_commit_flush_done");
+                    trace.sourcePhase("lsm_commit_flush_done");
+                    // Only flush can change the inventory after the charge above.
+                    if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
                 }
-                if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
             } else {
                 committed_write = true;
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
@@ -9795,8 +9805,8 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                     finishCommittedWalAppend(self.backend);
             }
             self.backend.finishBatchMode(self.batch_options);
+            batch_active = false;
             try self.backend.finalizeExitedBatchMode(self.batch_options);
-            release_on_error = false;
             self.closed = true;
             self.invalidateCursorSnapshotLocked();
             releaseHeldBlocks(&self.held_blocks, self.allocator);
@@ -10114,6 +10124,60 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
             self.cursor_runs = &.{};
         }
     };
+}
+
+test "lsm writers finish bulk mode once when deferred work fails after publication" {
+    const TestBackend = struct {
+        allocator: Allocator,
+        mu: std.atomic.Mutex = .unlocked,
+        mutable: ActiveMemTable = .{},
+        readers: usize = 0,
+        finishes: usize = 0,
+
+        pub fn retainReader(self: *@This()) void {
+            self.readers += 1;
+        }
+
+        pub fn releaseReader(self: *@This()) void {
+            self.readers -= 1;
+        }
+
+        fn beginBatchMode(_: *@This(), _: backend_types.BatchOptions) void {}
+
+        fn finishBatchMode(self: *@This(), _: backend_types.BatchOptions) void {
+            self.finishes += 1;
+        }
+
+        pub fn appendWalForMutable(_: *@This(), _: *const ActiveMemTable) !void {}
+
+        fn maybeFlushMutable(_: *@This()) !void {}
+
+        fn finalizeExitedBatchMode(_: *@This(), _: backend_types.BatchOptions) !void {
+            return error.InjectedFinalizationFailure;
+        }
+    };
+
+    inline for (.{ true, false }) |bound| {
+        var backend = TestBackend{ .allocator = std.testing.allocator };
+        defer backend.mutable.deinit(backend.allocator);
+        const options = backend_types.BatchOptions{ .mode = .bulk_ingest, .write_domain = .projection };
+        var txn = if (bound)
+            try BoundWriteTxn(TestBackend).openWithOptions(&backend, .{}, options)
+        else
+            try NamespaceWriteTxn(TestBackend).openWithOptions(&backend, options);
+        defer txn.abort();
+        if (bound) try txn.put("doc", "value") else try txn.put(.{}, "doc", "value");
+        var progress: backend_types.CommitProgress = .{};
+        const previous = backend_types.commit_progress;
+        backend_types.commit_progress = &progress;
+        defer backend_types.commit_progress = previous;
+        try std.testing.expectError(error.InjectedFinalizationFailure, txn.commit());
+        try std.testing.expect(progress.maybe_applied);
+        try std.testing.expect(txn.closed);
+        try std.testing.expectEqual(@as(usize, 1), backend.finishes);
+        try std.testing.expectEqual(@as(usize, 0), backend.readers);
+        try std.testing.expectEqual(@as(usize, 1), backend.mutable.entryCount());
+    }
 }
 
 test "lsm namespace write txn keeps merged mutable state when flush fails after ownership transfer" {
