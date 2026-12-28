@@ -26499,13 +26499,13 @@ pub const ApiHttpServer = struct {
         return self.dispatchRestoreOwner(alloc, table_name, group_id, request, context, .captured);
     }
 
-    fn dispatchRestoreOwner(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("restore_owner.zig").Request, context: api_operation.RequestContext, routing: enum { captured, recover }) anyerror!@import("restore_owner.zig").Response {
-        try context.ensureActive();
+    fn dispatchRestoreOwner(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("restore_owner.zig").Request, input_context: api_operation.RequestContext, routing: enum { captured, recover }) anyerror!@import("restore_owner.zig").Response {
+        const context = try input_context.platformDeadline();
         // Standalone has no replicated placement catalog. The local owner
         // receiver independently verifies the durable plan and exact scope.
         if (self.cfg.deployment_mode == .standalone) return (self.cfg.restore_owner orelse return error.RestoreValidationPending).execute(alloc, table_name, group_id, request, context);
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
-        const router = self.cfg.session_router orelse fallback.router();
+        const router = (self.cfg.session_router orelse fallback.router()).withBudget(.{ .clock = .{ .deadline_ns = context.deadline_ns }, .cancellation = context.cancellation });
         if (request.native_execution) |native| {
             try native.validate();
             // The receiving owner rejoins the immutable job and current Boot;
@@ -26554,7 +26554,18 @@ pub const ApiHttpServer = struct {
             .remote => |remote| {
                 var client = @import("http_client.zig").ApiHttpClient.init(alloc, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
                 _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
-                return client.fetchRestoreOwner(remote.base_uri, group_id, table_name, request, context);
+                return client.fetchRestoreOwner(remote.base_uri, group_id, table_name, request, context) catch |err| {
+                    // A cold majority can leave a stopped voter first in the
+                    // placement report. The receiver still verifies the
+                    // original immutable plan, scope and command.
+                    var next = (try table_router.alternateOnRefusedConnect(alloc, self.catalogSource(), router, group_id, remote.base_uri, err)) orelse return err;
+                    defer next.deinit(alloc);
+                    try context.ensureActive();
+                    return switch (next) {
+                        .local => (self.cfg.restore_owner orelse return error.RestoreValidationPending).execute(alloc, table_name, group_id, request, context),
+                        .remote => |other| client.fetchRestoreOwner(other.base_uri, group_id, table_name, request, context),
+                    };
+                };
             },
         }
     }
