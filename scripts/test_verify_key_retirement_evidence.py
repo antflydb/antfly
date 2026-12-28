@@ -4002,6 +4002,98 @@ def test_managed_directory_agrees_with_rekeyed_archive(
     assert "dependency_manifest" not in result
 
 
+@pytest.mark.parametrize("changed", ["active", "retired"])
+def test_managed_retirement_requires_fresh_generation_inventory(
+    managed_directory_receipt, monkeypatch, tmp_path, changed
+):
+    from recovery import managed
+
+    files, receipt, reconcile = managed_directory_receipt
+    table = receipt["tables"]["documents"]
+    prior = table["retired"][0]
+    recovered = deepcopy(prior)
+    recovered["version"] = "10" * 16
+    recovered_file = files / f"2-{recovered['version']}.aflite"
+    # Rewrap preserves the file ID and field envelope across all three files.
+    prior["file_wrapping_key_id"] = "retained"
+    pair = prior["key_dependencies"]
+    pair["file"]["key_reference"] = "retained"
+    pair["file_envelope_sha256"] = prior["envelope_sha256"] = "ac" * 32
+
+    def refresh():
+        receipt["generation"] = managed._generation(files.parent.parent).digest.hex()
+
+    def blocked():
+        result = reconcile()
+        assert result["status"] == evidence.UNVERIFIED
+        assert result["fleet"]["unverified_scopes"] == ["local"]
+        assert "dependency_manifest" not in result
+
+    def inventory(result, expected):
+        rows = manifest_scopes(result)["local"]["resources"]
+        observed = sorted(
+            (c["member"], c["role"], c["key_reference"])
+            for row in rows
+            for c in row["components"]
+            if c["scope"] == "managed_directory"
+        )
+        assert observed == sorted(
+            (member, role, key if role == "file" else "current")
+            for member, key in expected.items()
+            for role in ("file", "field")
+        )
+
+    active = f"2-{table['version']}.aflite"
+    expected = {"2.aflite": "retained", active: "current"}
+    assert reconcile()["status"] == evidence.CLEAR
+    collect = managed.reconcile
+    replacement = tmp_path / "replacement"
+    replacement.touch()
+
+    def change_after_scan(*args, **kwargs):
+        count = collect(*args, **kwargs)
+        assert count == 2
+        # Same filename, length and file census after the managed scan.
+        replacement.replace(files / (active if changed == "active" else "2.aflite"))
+        return count
+
+    with monkeypatch.context() as patch:
+        patch.setattr(managed, "reconcile", change_after_scan)
+        blocked()
+    blocked()  # A retry still has the stale receipt.
+
+    recovered_file.touch()
+    refresh()
+    blocked()  # Fresh digest, missing retained file in the catalog.
+    table["retired"].append(recovered)
+    result = reconcile()
+    assert result["status"] == evidence.DEPENDENCY
+    inventory(result, {**expected, recovered_file.name: "previous"})
+    previous = next(key for key in result["fleet"]["keys"] if key["key"] == "previous")
+    (blocker,) = previous["dependencies"]
+    assert blocker["member"] == recovered_file.name and blocker["state"] == "retired"
+
+    recovered_file.unlink()
+    refresh()
+    recovered["presence"] = "missing"
+    for field in ("key_dependencies", *managed.MANAGED_CIPHERS):
+        recovered.pop(field)
+    blocked()  # Absence alone does not certify reclaim.
+    recovered["reclaim_successor_file_id"] = table["active"]["file_id"]
+    recovered["reclaim_plan_sha256"] = canonical_json_sha256(
+        dict(
+            operation="retire",
+            table="documents",
+            expected_file_id=table["active"]["file_id"],
+            version=recovered["version"],
+            envelope_sha256=recovered["envelope_sha256"],
+        )
+    )
+    result = reconcile()
+    assert result["status"] == evidence.CLEAR
+    inventory(result, expected)
+
+
 def test_nested_managed_copy_requires_independent_evidence(managed_directory_receipt):
     from recovery.generations import root_generation
 

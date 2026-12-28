@@ -178,16 +178,7 @@ def test_rewrap_cancel_retry_binds_exact_native_copy(tmp_path, rewrap_table, pre
     table.rewrap_key.assert_not_called()
 
 
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
-)
-@pytest.mark.parametrize("relational", [False, True], ids=("document", "column"))
-def test_offline_rewrap_pins_a_cold_file_through_close(
-    tmp_path, monkeypatch, relational
-):
-    from recovery import lifecycle
-    from recovery.evidence import file_generation
-
+def _native_directory_options(tmp_path, monkeypatch, relational):
     monkeypatch.syspath_prepend(
         Path(__file__).resolve().parents[1] / "py/packages/embedded/tests"
     )
@@ -214,6 +205,94 @@ def test_offline_rewrap_pins_a_cold_file_through_close(
                 decrypt_role="decryptor",
             ),
         )
+    )
+    return root, options, secret, schema
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
+)
+@pytest.mark.parametrize("relational", [False, True], ids=("document", "column"))
+@pytest.mark.parametrize("change", ["retained_file", "catalog"])
+def test_native_inventory_reopens_all_generations_after_a_changed_scan(
+    tmp_path, monkeypatch, relational, change
+):
+    from contextlib import contextmanager
+    from shutil import copyfile
+
+    from recovery import lifecycle, managed
+
+    root, options, secret, schema = _native_directory_options(
+        tmp_path, monkeypatch, relational
+    )
+    with lifecycle.open_offline(root, {}, options, secret, lambda: None) as db:
+        db.create_table("docs", schema)
+        plan = rewrap_plan(db.protected_table("docs"), secret, "file", "new")
+    with lifecycle.open_offline(root, {}, options, secret, lambda: None) as db:
+        applied = advance(db, plan, tmp_path / "rewrap", operator_secret=secret)
+    assert applied["phase"] == "complete"
+    first = managed.inspect(root, options, secret)
+    table = first["tables"]["docs"]
+    prior = root / "embedded/tables" / f"{table['table_id']}.aflite"
+    assert prior.is_file()
+    before = prior.stat()
+    offline = lifecycle.open_offline
+
+    @contextmanager
+    def replace_retained_file(*args, **kwargs):
+        with offline(*args, **kwargs) as handle:
+            yield handle
+        # After the SDK has authenticated and closed the predecessor,
+        # replace it with identical encrypted bytes on another inode.
+        copyfile(prior, tmp_path / "copy").replace(prior)
+
+    list_tables = type(db).list_tables
+
+    def publish_another_table(handle):
+        names = list_tables(handle)
+        if "late" not in names:
+            handle.create_table("late", schema)
+        return names
+
+    with monkeypatch.context() as patch:
+        if change == "retained_file":
+            patch.setattr(lifecycle, "open_offline", replace_retained_file)
+            reason = "managed generation changed during inspection"
+        else:
+            patch.setattr(type(db), "list_tables", publish_another_table)
+            reason = "managed table inventory changed during inspection"
+        with pytest.raises(ValueError, match=reason):
+            managed.inspect(root, options, secret)
+
+    fresh = managed.inspect(root, options, secret)
+    assert fresh["generation"] != first["generation"]
+    assert set(fresh["tables"]) == (
+        {"docs", "late"} if change == "catalog" else {"docs"}
+    )
+    if change == "retained_file":
+        assert not os.path.samestat(before, prior.stat())
+    row = fresh["tables"]["docs"]
+    (retained,) = row["retired"]
+    assert retained["role"] == "retired" and retained["presence"] == "file"
+    assert retained["envelope_sha256"] == plan["file_envelope_sha256"]
+    assert retained["key_dependencies"]["file"]["key_reference"] == "old"
+    assert row["active"]["key_dependencies"]["file"]["key_reference"] == "new"
+    assert row["active"]["file_id"] == retained["file_id"] == plan["expected_file_id"]
+    assert len(list(prior.parent.glob("*.aflite"))) == len(fresh["tables"]) + 1
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
+)
+@pytest.mark.parametrize("relational", [False, True], ids=("document", "column"))
+def test_offline_rewrap_pins_a_cold_file_through_close(
+    tmp_path, monkeypatch, relational
+):
+    from recovery import lifecycle
+    from recovery.evidence import file_generation
+
+    root, options, secret, schema = _native_directory_options(
+        tmp_path, monkeypatch, relational
     )
     with lifecycle.open_offline(root, {}, options, secret, lambda: None) as db:
         db.create_table("docs", schema)
