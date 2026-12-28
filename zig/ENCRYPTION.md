@@ -3939,7 +3939,7 @@ configured peer or upstream hostname. Test elections, snapshots and
 standby catch-up through these addresses before enforcing the policy.
 Keep each backend listener on its private network.
 
-Run the six [peer TLS cases](e2e/antfly/test_post_quantum_ingress.py)
+Run the seven [peer TLS cases](e2e/antfly/test_post_quantum_ingress.py)
 against a packaged server with the following command. Put HAProxy and
 OpenSSL on PATH or set `ANTFLY_HAPROXY` and `ANTFLY_PQ_OPENSSL`.
 
@@ -3958,7 +3958,7 @@ topology already on disk. The listener logs exclude query strings, headers
 and bodies. The loopback backend uses HTTP, so qualify any deployed proxy
 to server connection separately.
 
-To exercise disk recovery and peer TLS together, run the four data
+To exercise disk recovery and peer TLS together, run the five data
 cluster cases on a host that supports the disposable APFS or LUKS2
 fixture. The runner supplies the volume and QuePaxa flags.
 
@@ -3969,8 +3969,9 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
 
 Raft loses a leader during a classical-only listener outage. Recovery
 requires a successful strict TLS batch on the returning voter and a
-local read of the write it missed. QuePaxa tests cold and rolling
-issuer replacement. Each case writes a distinct marker per shard,
+local read of the write it missed. Both engines roll issuer trust one
+voter at a time, then verify rejection of the retired issuer. QuePaxa
+also tests cold replacement. Each case writes a distinct marker per shard,
 checks its local copy on every voter, stops all six processes and
 remounts the encrypted volume. The stopped inventory covers the session
 store, primary, change journal, apply projection and WAL. The drill
@@ -3979,8 +3980,8 @@ rewraps each directory, rejects the predecessor key and verifies the
 successor with the original store identity.
 
 The `peer_recovery` report requires 42 directories for three Raft
-shards or 24 for one QuePaxa shard, including the six QuePaxa catalog
-directories that share the rotation. After reopening with successor
+shards, 18 for one Raft shard or 24 for one QuePaxa shard, including
+the six QuePaxa catalog directories that share the rotation. After reopening with successor
 directory keyrings, all voters must serve the retained and updated
 rows locally. Every data listener must record a fresh strict TLS
 request. This offline rotation leaves transfer keyrings unchanged.
@@ -4793,8 +4794,9 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus managed-encrypted-checkpoints --binary zig/zig-out/bin/antfly
 ```
 
-Both checkpoint scopes run each workload with the Raft and QuePaxa
-catalogs over the same managed Raft data voters. The encrypted scope
+Both checkpoint scopes run the document and relational workloads with
+the default file cipher and AES-GCM. Each combination runs with the Raft
+and QuePaxa catalogs over the same managed Raft data voters. The encrypted scope
 mounts disposable encrypted APFS or LUKS2 images. Each case
 checks that the cluster root, data voters and primary and snapshot keyrings
 reside on the mounted device. Missing volume evidence or a skipped test
@@ -10794,7 +10796,10 @@ and sampled public redaction. The 257-row run took 143 seconds and the
 4,097-row run took 535 seconds, including setup and teardown. Retained
 copies still have their own key dependencies.
 
-Run the packaged managed Raft rotation drill from the repository root.
+Run the packaged managed replica rotation drill from the repository root.
+It runs once with Raft and once with QuePaxa for the catalog and ordinary
+data routes. Both cases rotate the independently replicated managed Raft
+cohort and require its quorum before reopening the protected replicas.
 The focused runner requires an encrypted volume marker from the test
 and records the binary digest, operating system kernel and filesystem.
 

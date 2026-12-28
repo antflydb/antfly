@@ -60,7 +60,9 @@ MANAGED_CHECKPOINTS = managed_cases(
     *(
         variant + suffix
         for variant in (
+            "document-strict-pq-compacted-catchup",
             "document-field-roles-strict-pq-catchup",
+            "relational-strict-pq-compacted-catchup",
             "relational-aes-strict-pq-compacted-catchup",
         )
         for suffix in ("", "-quepaxa")
@@ -137,7 +139,15 @@ VOLUME_FOCUSES = (
 PEER_CASES = {
     "test_metadata_raft_requires_post_quantum_tls": ("checkpoint", "hosted-agents"),
     "test_data_raft_requires_post_quantum_tls": ("data-only", "full-cluster"),
+    "test_data_raft_rolling_peer_tls": (None,),
     "test_quepaxa_peers_require_post_quantum_tls": ("cold", "rolling"),
+}
+# Backend and shard count for every remounted cluster. The rolling
+# profiles use the same one-shard workload on both engines.
+PEER_STORAGE = {
+    "test_data_raft_requires_post_quantum_tls": ("raft", 3),
+    "test_data_raft_rolling_peer_tls": ("raft", 1),
+    "test_quepaxa_peers_require_post_quantum_tls": ("quepaxa", 1),
 }
 # Independent expectations for the TLS group, test certificate and outcome.
 ISSUER_PROFILES = {
@@ -330,7 +340,7 @@ FOCUSED = {
     },
     ROTATION_FOCUS: {
         "test_managed_enrollment": {
-            "test_live_replica_rotation_waits_for_quorum": (None,),
+            "test_live_replica_rotation_waits_for_quorum": ("raft", "quepaxa"),
         }
     },
     SESSION_FOCUS: {"test_backup_restore": SESSION_CASES},
@@ -374,13 +384,7 @@ FOCUSED = {
     },
     PEER_FOCUS: {"test_post_quantum_ingress": PEER_CASES},
     PEER_DISK_FOCUS: {
-        "test_post_quantum_ingress": {
-            test: PEER_CASES[test]
-            for test in (
-                "test_data_raft_requires_post_quantum_tls",
-                "test_quepaxa_peers_require_post_quantum_tls",
-            )
-        },
+        "test_post_quantum_ingress": {test: PEER_CASES[test] for test in PEER_STORAGE},
     },
     NATIVE_FOCUS: {
         "test_backup_restore": {
@@ -1041,9 +1045,9 @@ def verify_results(path, matrix, *, require_volume=False):
             # Each of three voters has a session store and apply root plus
             # primary, change journal, WAL and apply store per shard.
             # QuePaxa also rotates the catalog WAL and projection on each voter.
-            backend, stores = (
-                ("raft", 42) if "::test_data_raft_" in name else ("quepaxa", 24)
-            )
+            test = case.get("name").partition("[")[0]
+            backend, shards = PEER_STORAGE[test]
+            stores = 3 * (2 + 4 * shards) + (6 if backend == "quepaxa" else 0)
             receipts = [
                 prop.get("value")
                 for prop in case.findall("./properties/property")
@@ -1287,6 +1291,7 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None, proxy
     if focus == ISSUER_FOCUS:
         env["ANTFLY_ISSUER_PROXY"] = str(tools["proxy"])
     if matrix is MANAGED_CHECKPOINTS or focus in (
+        ROTATION_FOCUS,
         REPLICA_FOCUS,
         SESSION_FOCUS,
         CONTINUITY_FOCUS,

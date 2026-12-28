@@ -583,6 +583,13 @@ in the root `openapi.yaml`. It records successful HTTP requests through
 the active data gateways and metadata endpoints in passing tests. The
 recovery matrix includes manual splits, size-triggered splits and requested
 merges on three-replica scaling clusters. Single-replica runs are excluded.
+The managed relational pair moves metadata ownership with two DELETE tickets
+on one pgwire connection. One has been acknowledged and the other has only
+been prepared. The original connection must recover the first receipt and
+commit the second ticket at a later log position. The engine
+label covers metadata and the ordinary data host. Managed file cohorts
+retain their own Raft protocol in both runs. The report counts public HTTP
+requests in the scenario, while the test checks pgwire behavior directly.
 Only public contract paths qualify on either endpoint. From
 `zig/e2e/antfly`, use the dedicated executable variables above with absolute
 paths, or set `ANTFLY_BIN` to a combined server executable.
@@ -728,6 +735,12 @@ uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --foc
 uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus consensus-peer-tls
 ```
 
+The managed checkpoint cases exercise document and relational tables with
+the default file cipher and AES-GCM on each catalog. The relational cases
+keep each pgwire ticket through catch-up and verify the stored outcome after
+a cold restart. Only a confirmed unknown receipt permits resubmission of
+the same ticket. A failed receipt lookup permits another observation.
+
 To check grant changes during query embedding and reranking, use a
 packaged server and the local Go identity fixture.
 
@@ -792,17 +805,20 @@ ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 uv run --project zig/e2e/antfly \
 A skipped live mount test indicates missing host prerequisites. See
 [native archive recovery](../../ENCRYPTION.md) for the disk and tool requirements.
 
-The six peer cases require HAProxy with `ssl_fc_curve` logging and OpenSSL
+The seven peer cases require HAProxy with `ssl_fc_curve` logging and OpenSSL
 with ML-DSA-87, SecP384r1MLKEM1024 and X25519MLKEM768. Set
 `ANTFLY_HAPROXY` and `ANTFLY_PQ_OPENSSL` to select specific executables.
 The tests check negotiated TLS 1.3, SecP384r1MLKEM1024 and
 TLS_AES_256_GCM_SHA384 on successful requests through local listeners.
-They cover Raft metadata checkpoint upload, hosted agents, data failover
-and QuePaxa cold and rolling issuer changes. Both data profiles open a
+They cover Raft metadata checkpoint upload, hosted agents, data failover,
+QuePaxa cold issuer replacement and rolling issuer changes on both
+engines. Both data profiles open a
 SQL connection on one gateway and send a statement through another.
 The issuing gateway must receive the forwarded request over its advertised
-HTTPS endpoint. Every catalog listener must serve authenticated capability
-and head reads. Discovery can stop at the first suitable coordinator.
+HTTPS endpoint. During rolling replacement each catalog listener must
+serve authenticated capability and discovery requests. Raft gateways
+can direct catalog version reads to the leader. QuePaxa gateways check
+the catalog version on each voter.
 HAProxy terminates TLS and
 forwards HTTP to loopback peers. Deployment checks must cover each actual
 proxy leg and client identity separately.
@@ -822,9 +838,9 @@ PYTHONPATH="$PWD/py/packages/embedded/src" uv run --project zig/e2e/antfly pytho
 ```
 
 Set `ANTFLY_PQ_OPENSSL_LIBRARY` to the absolute path of the OpenSSL 3.5+
-libcrypto matching `ANTFLY_PQ_OPENSSL`. The 61 server cases cover 18 OAuth issuer checks,
-10 enrollment and historical verifier checks, 10 ingress and peer checks,
-four managed checkpoint transfers, two standby connections, one S3 restore
+libcrypto matching `ANTFLY_PQ_OPENSSL`. The 66 server cases cover 18 OAuth issuer checks,
+10 enrollment and historical verifier checks, 11 ingress and peer checks,
+eight managed checkpoint transfers, two standby connections, one S3 restore
 and 16 lake cases. The runner also launches the embedded archive test
 separately. Adding `--openssl-library` selects two signed native recovery
 cases. Each signed case runs a cold restore and reconciles the published
@@ -832,8 +848,9 @@ generation with simulated GCS and ZIP copies.
 
 The runner uses fresh local identities and rejects skipped, repeated,
 missing and unexpected cases. Accept the report only when the command
-exits successfully. The JSON lists 64 passed cases with signed recovery
-or 62 without, UTC timestamps, issuer and relay measurements and tool digests.
+exits successfully. Including the embedded archive case, the JSON lists
+69 passed cases with signed recovery or 67 without, UTC timestamps,
+issuer and relay measurements and tool digests.
 With `--openssl-library`, the JSON includes `signed_recovery`. The
 metadata coordinator reports four elapsed times from a monotonic clock.
 The runner rejects missing, repeated, nonpositive or inconsistent timings.

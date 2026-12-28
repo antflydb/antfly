@@ -121,7 +121,13 @@ def results(path, names, *, volume=False):
                 case.find("properties"),
                 "property",
                 name="peer_recovery",
-                value="raft:42" if "test_data_raft_" in name else "quepaxa:24",
+                value=(
+                    "raft:18"
+                    if "test_data_raft_rolling_" in name
+                    else "raft:42"
+                    if "test_data_raft_" in name
+                    else "quepaxa:24"
+                ),
             )
         if name in local.SESSION_BACKENDS or name in local.CONTINUITY_BACKENDS:
             metrics = (
@@ -346,7 +352,12 @@ def test_derived_inventory_matches_pytest_collection(focus, backend):
 def test_managed_checkpoint_inventory_pairs_both_catalogs():
     cases = local.expected_cases(local.MANAGED_CHECKPOINTS)
     raft = {case for case in cases if not case.endswith("-quepaxa]")}
-    assert len(raft) == 2
+    assert {case.split("[", 1)[1].removesuffix("]") for case in raft} == {
+        "document-strict-pq-compacted-catchup",
+        "document-field-roles-strict-pq-catchup",
+        "relational-strict-pq-compacted-catchup",
+        "relational-aes-strict-pq-compacted-catchup",
+    }
     assert cases - raft == {case.removesuffix("]") + "-quepaxa]" for case in raft}
     for matrix in (local.SERVER, local.SIGNED_SERVER):
         assert cases <= local.expected_cases(matrix)
@@ -355,8 +366,8 @@ def test_managed_checkpoint_inventory_pairs_both_catalogs():
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
     for matrix, size in (
-        (local.SERVER, 61),
-        (local.SIGNED_SERVER, 63),
+        (local.SERVER, 66),
+        (local.SIGNED_SERVER, 68),
         (local.ARCHIVE, 1),
         (local.SDK_RECOVERY, 18),
     ):
@@ -604,9 +615,9 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
     [
         ("managed-grants", 5, {"antfly"}),
         ("managed-snapshot-tls", 1, {"managed_raft_driver", "haproxy", "openssl"}),
-        ("managed-checkpoints", 4, {"antfly", "haproxy", "openssl"}),
-        ("encrypted-peer-recovery", 4, {"antfly", "haproxy", "openssl"}),
-        ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
+        ("managed-checkpoints", 8, {"antfly", "haproxy", "openssl"}),
+        ("encrypted-peer-recovery", 5, {"antfly", "haproxy", "openssl"}),
+        ("consensus-peer-tls", 7, {"antfly", "haproxy", "openssl"}),
         ("encrypted-quepaxa-derived-grants", 27, {"antfly"}),
         ("encrypted-raft-derived-grants", 38, {"antfly"}),
         ("encrypted-derived-grants", 24, {"antfly"}),
@@ -624,9 +635,9 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("oauth-issuer-tls", 18, {"antfly", "proxy", "go", "openssl"}),
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("encrypted-native-archives", 4, {"antfly"}),
-        ("encrypted-managed-rotation", 1, {"antfly"}),
+        ("encrypted-managed-rotation", 2, {"antfly"}),
         ("encrypted-standby-recovery", 3, {"antfly"}),
-        ("managed-encrypted-checkpoints", 4, {"antfly", "haproxy", "openssl"}),
+        ("managed-encrypted-checkpoints", 8, {"antfly", "haproxy", "openssl"}),
     ],
 )
 def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
@@ -678,25 +689,28 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             backend = local.DERIVED_BACKENDS[focus]
             assert command[-3:] == ["test_context_sources_auth.py", "-k", backend]
         else:
+            whole_test = focus in (
+                local.ROTATION_FOCUS,
+                local.REPLICA_FOCUS,
+                local.PEER_FOCUS,
+                local.PEER_DISK_FOCUS,
+                local.TENANT_FOCUS,
+                local.TENANT_STORAGE_FOCUS,
+                local.TENANT_CHAIN_FOCUS,
+                local.TENANT_FLEET_FOCUS,
+                local.TENANT_VOLUME_FOCUS,
+                local.GO_TLS_FOCUS,
+                local.ISSUER_FOCUS,
+                local.RANKED_FOCUS,
+            )
             assert selectors == {
-                name.split("[")[0]
-                if "column_replacement" in name
-                or "multi_roster_retirement" in name
-                or focus
-                in (
-                    local.REPLICA_FOCUS,
-                    local.PEER_FOCUS,
-                    local.PEER_DISK_FOCUS,
-                    local.TENANT_FOCUS,
-                    local.TENANT_STORAGE_FOCUS,
-                    local.TENANT_CHAIN_FOCUS,
-                    local.TENANT_FLEET_FOCUS,
-                    local.TENANT_VOLUME_FOCUS,
-                    local.GO_TLS_FOCUS,
-                    local.ISSUER_FOCUS,
-                    local.RANKED_FOCUS,
+                (
+                    name.split("[")[0]
+                    if whole_test
+                    or "column_replacement" in name
+                    or "multi_roster_retirement" in name
+                    else name
                 )
-                else name
                 for name in expected
             }
         path = next(
@@ -720,6 +734,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             "1"
             if focus
             in (
+                local.ROTATION_FOCUS,
                 local.REPLICA_FOCUS,
                 local.SESSION_FOCUS,
                 local.CONTINUITY_FOCUS,
@@ -758,9 +773,15 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     assert report["scope"] == "local-loopback/" + focus
     if focus == local.PEER_DISK_FOCUS:
         assert report["peer_recovery"] == {
-            name: dict(backend="raft", verified_directories=42)
-            if "test_data_raft_" in name
-            else dict(backend="quepaxa", verified_directories=24)
+            name: (
+                {"backend": "raft", "verified_directories": 18}
+                if "test_data_raft_rolling_" in name
+                else (
+                    {"backend": "raft", "verified_directories": 42}
+                    if "test_data_raft_" in name
+                    else {"backend": "quepaxa", "verified_directories": 24}
+                )
+            )
             for name in expected
         }
     if focus == local.GO_TLS_FOCUS:

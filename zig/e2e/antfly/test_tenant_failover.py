@@ -731,6 +731,7 @@ def _install_document_cluster(
     migration_rows=0,
     gateway_writes=False,
     placement=None,
+    wait_for_roster=False,
 ):
     column = "account" if documents else "tenant_id"
     schema = {
@@ -762,6 +763,19 @@ def _install_document_cluster(
         _create_cluster_table_when_admitted(
             c, admin, "tenant_docs", {"num_shards": shards, "schema": schema}
         )
+        if wait_for_roster:
+            # Start the outage workload from a healthy group. Table publication
+            # can precede both voter admission and the first leader report.
+            # The unkeyed seed below still takes its normal gateway route and
+            # must never be replayed after an ambiguous response.
+            for table, count in (("tenant_grants", 1), ("tenant_docs", shards)):
+                topology = wait_until(
+                    lambda table=table, count=count: c.fully_replicated_topology(
+                        table, shard_count=count
+                    ),
+                    timeout_s=60,
+                )
+                assert topology and topology[0] == c.table_ids[table], c.debug_logs()
         if staging_rule is not None:
             _create_cluster_table_when_admitted(
                 c, admin, "tenant_stage", {"num_shards": 1, "schema": schema}
@@ -7736,7 +7750,7 @@ def _check_document_grant_withdrawal(c):
 @_tenant_ingress_backends("tenant_cluster", quorum_ranked_sql=True)
 def test_tenant_outage_observation(tenant_cluster):
     c = tenant_cluster
-    endpoints = _install_document_cluster(c, 3)
+    endpoints = _install_document_cluster(c, 3, wait_for_roster=True)
     # The probe orders by cosine similarity. Live compatibility mode needs
     # every catalog voter for ranked SQL, so commit quorum activation while
     # all voters are present, before timing the simultaneous owner loss.

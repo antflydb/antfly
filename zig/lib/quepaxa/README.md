@@ -1816,11 +1816,13 @@ checks the table ID on the forwarded mutation, replays it after a new
 table takes the same name, requires HTTP 409 and checks the replacement
 again after a cold metadata restart. Both engines passed.
 
-The [TLS tests](../../e2e/antfly/test_post_quantum_ingress.py) passed in
-four configurations on macOS arm64. The QuePaxa runs covered cold and
-rolling certificate replacement. The Raft runs covered full-cluster
-and data-only TLS. These are process-level correctness checks. Release
-performance measurements use separate optimized binaries.
+The [data peer TLS tests](../../e2e/antfly/test_post_quantum_ingress.py)
+passed in five configurations on macOS arm64. Both engines rolled
+certificate issuers, writing a marker after each listener change and
+checking that returning replicas had applied missed writes. QuePaxa
+also passed cold replacement. Raft passed full-cluster and data-only
+TLS. These process-level checks use stripped Debug builds. Performance
+measurements use separate optimized binaries.
 
 The [recovery matrix](../../e2e/antfly/replication_recovery_matrix.txt)
 includes manual and size-triggered splits and a requested merge with
