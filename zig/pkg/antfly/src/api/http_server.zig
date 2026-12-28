@@ -26980,6 +26980,14 @@ pub const ApiHttpServer = struct {
         };
     }
 
+    fn stagedRestoreWorkerRetry(err: anyerror) ?cluster_api_http.ClusterApi.ExecuteRestoreError {
+        // A rejected compare on an already pinned plan can resume by reading
+        // the durable cursor. Applying the generic job fence first would
+        // turn every such refusal into a new attempt with repository backoff.
+        if (err != error.MetadataMutationNotApplied and restoreJobErrorIsFenced(err)) return null;
+        return stagedRestoreError(err);
+    }
+
     fn stagedRestoreError(err: anyerror) cluster_api_http.ClusterApi.ExecuteRestoreError {
         return switch (err) {
             error.RestoreStagingYield => error.RestoreStagingYield,
@@ -32021,10 +32029,8 @@ pub const ApiHttpServer = struct {
                     self.alloc.free(failed);
                     return;
                 }
-                if (restoreJobErrorIsFenced(err)) return error.RestoreJobFenced;
-                // Match archive-backed staging: routing gaps and owner
-                // contention resume the same durable cooperative attempt.
-                const staged_err = stagedRestoreError(err);
+                const staged_err = stagedRestoreWorkerRetry(err) orelse return error.RestoreJobFenced;
+                if (!self.restoreExecutionPermitted()) return error.RestoreJobFenced;
                 const retry = try self.restore_job_store.retryRunning(self.alloc, state, @errorName(staged_err), restoreRetryDelayNs(staged_err, state.job_id, state.attempt_id));
                 self.alloc.free(retry);
                 self.wakeRequeuedRestoreJobs();
@@ -33029,7 +33035,7 @@ pub const RestoreWorkerTestDriver = if (builtin.is_test) struct {
 test "staged restore worker publishes a dependency complete mixed native cohort" {
     try @import("restore_worker_fixture.zig").run(RestoreWorkerTestDriver, false);
     try @import("restore_worker_fixture.zig").run(RestoreWorkerTestDriver, true);
-    try @import("restore_worker_fixture.zig").runWithPolicy(RestoreWorkerTestDriver, false, null, null, .{ .validation_route_gaps = 3 });
+    try @import("restore_worker_fixture.zig").runWithPolicy(RestoreWorkerTestDriver, false, null, null, .{ .validation_route_gaps = 3, .validation_refusals = 2 });
     for ([_]bool{ false, true }) |table_restore| {
         try @import("restore_worker_fixture.zig").runWithPolicy(RestoreWorkerTestDriver, false, null, null, .{ .table_restore = table_restore, .remove_connection_after_publication = true });
     }
@@ -33456,6 +33462,14 @@ test "native restore validation uncertainty remains an asynchronous retry" {
 }
 
 test "busy staged restore owner retains its pinned attempt" {
+    // Unpinned job transitions still require exact-attempt reconciliation.
+    try std.testing.expect(restoreJobErrorIsFenced(error.MetadataMutationNotApplied));
+    const refused = ApiHttpServer.stagedRestoreWorkerRetry(error.MetadataMutationNotApplied).?;
+    try std.testing.expectEqual(error.RestoreStagingWait, refused);
+    try std.testing.expectEqual(restore_staging_wait_ns, restoreRetryDelayNs(refused, 42, 11));
+    for ([_]anyerror{ error.RestoreJobFenced, error.MetadataMutationOutcomeUnknown, error.MetadataProposalApplyTimeout, error.NotLeader, error.ReconcileLeaseNotHeld }) |err| {
+        try std.testing.expect(ApiHttpServer.stagedRestoreWorkerRetry(err) == null);
+    }
     try std.testing.expect(restoreJobFailureRequiresRecovery(true, error.CatalogPublicationProofPending));
     try std.testing.expect(restoreJobFailureRequiresRecovery(true, error.RestoreStagingResolutionPending));
     try std.testing.expect(!restoreJobFailureRequiresRecovery(true, error.BackupIntegrityFailure));

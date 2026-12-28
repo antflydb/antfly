@@ -95,6 +95,7 @@ const Fixture = struct {
     restart_after_commit: bool = false,
     publication_reply_gap: bool = false,
     validation_route_gaps: usize = 0,
+    validation_refusals: usize = 0,
     faults_seen: [3]u8 = @splat(0),
     remote_calls: usize = 0,
     owner_calls: usize = 0,
@@ -356,6 +357,10 @@ const Fixture = struct {
             if (self.validation_route_gaps != 0) {
                 self.validation_route_gaps -= 1;
                 return error.GroupLeaderUnavailable;
+            }
+            if (self.validation_refusals != 0) {
+                self.validation_refusals -= 1;
+                return error.MetadataMutationNotApplied;
             }
             for (self.dbs[0..self.owner_count], 0..) |target, slot| {
                 if (self.population_mode and (!self.target_open[slot] or !std.mem.eql(u8, &self.scopes[slot].plan_id, &request.scope.plan_id))) continue;
@@ -822,7 +827,7 @@ pub fn runWithPersistence(comptime Driver: type, invalid_child: bool, override: 
     return runWithPolicy(Driver, invalid_child, override, persistence, .{});
 }
 
-pub const Policy = struct { failover_safe: bool = false, guard: ?http.RestoreExecutionGuard = null, gate: ?db.ReplicationWriteGate = null, mirror: ?db.ReplicationAsyncEffectMirror = null, term: u64 = 1, portable: bool = false, restart_after_commit: bool = false, table_restore: bool = false, migration: bool = false, generated: bool = false, remote_owner: bool = false, benchmark_rows: usize = 1, benchmark_deadline_ms: u32 = 30_000, validation_route_gaps: usize = 0, remove_connection_after_publication: bool = false };
+pub const Policy = struct { failover_safe: bool = false, guard: ?http.RestoreExecutionGuard = null, gate: ?db.ReplicationWriteGate = null, mirror: ?db.ReplicationAsyncEffectMirror = null, term: u64 = 1, portable: bool = false, restart_after_commit: bool = false, table_restore: bool = false, migration: bool = false, generated: bool = false, remote_owner: bool = false, benchmark_rows: usize = 1, benchmark_deadline_ms: u32 = 30_000, validation_route_gaps: usize = 0, validation_refusals: usize = 0, remove_connection_after_publication: bool = false };
 
 fn generatedSchema(alloc: std.mem.Allocator, input: []const u8, default_base: []const u8) ![]const u8 {
     var schema = try std.json.parseFromSlice(std.json.Value, alloc, input, .{});
@@ -954,7 +959,7 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     var raft = raft_engine.core.MemoryStorage.init(alloc);
     defer raft.deinit();
     var svc: metadata_service.MetadataService = undefined;
-    var fixture: Fixture = .{ .alloc = alloc, .raft = &raft, .runtime = &runtime, .non_raft = override != null, .restart_after_commit = policy.restart_after_commit, .owner_count = if (policy.table_restore) 1 else 3, .validation_route_gaps = policy.validation_route_gaps, .publication_reply_gap = policy.remove_connection_after_publication };
+    var fixture: Fixture = .{ .alloc = alloc, .raft = &raft, .runtime = &runtime, .non_raft = override != null, .restart_after_commit = policy.restart_after_commit, .owner_count = if (policy.table_restore) 1 else 3, .validation_route_gaps = policy.validation_route_gaps, .validation_refusals = policy.validation_refusals, .publication_reply_gap = policy.remove_connection_after_publication };
     var opened: usize = 0;
     defer for (fixture.dbs[0..opened], 0..) |target, i| {
         if (fixture.target_open[i]) target.close();
@@ -1162,7 +1167,7 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
             return error.RestoreOwnerRouteDidNotReachOwner;
         const bytes = (try server.restore_job_store.load(a, worker.value.job_id)).?;
         const state = try std.json.parseFromSlice(restore_jobs.JobState, a, bytes, .{});
-        if (policy.validation_route_gaps != 0) {
+        if (policy.validation_route_gaps != 0 or policy.validation_refusals != 0) {
             // Owner routing gaps preserve the pinned attempt and all durable
             // validation progress rather than adding replicated job retries.
             try std.testing.expectEqual(worker.value.attempt_id, state.value.attempt_id);
@@ -1260,6 +1265,7 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     }
     var published = (try source.adminSnapshot()).?;
     try std.testing.expectEqual(@as(usize, 0), fixture.validation_route_gaps);
+    try std.testing.expectEqual(@as(usize, 0), fixture.validation_refusals);
     try std.testing.expectEqual(@as(usize, 0), fixture.nonempty_begin_calls);
     if (policy.benchmark_rows > 1) {
         var artifact_bytes: u64 = 0;
