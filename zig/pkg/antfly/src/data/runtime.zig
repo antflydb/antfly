@@ -38360,7 +38360,7 @@ pub const DataServer = struct {
                         const fence = route.write_route_fence orelse return error.InvalidCatalogRouteFence;
                         if (fence.route.group_id != group_id) return error.TopologyChanged;
                         const local_work = blk: {
-                            lockAtomic(&self.data_raft_mutex);
+                            try lockStatementProposal(&self.data_raft_mutex, deadline_ns -| self.dataRaftMonotonicNs(), &route);
                             defer self.data_raft_mutex.unlock();
                             break :blk self.localRaftWorkLocked(group_id) orelse return error.GroupLeaderUnavailable;
                         };
@@ -38382,6 +38382,7 @@ pub const DataServer = struct {
                     // section. Metadata IO must not hold the progress mutex or
                     // a managed writer needed by consensus/other controls.
                     while (!self.data_raft_mutex.tryLock()) {
+                        try route.visibility_cancellation.check();
                         if (!self.dataRaftProtocolProbeActive(deadline_ns, route.cancellation)) return error.LeaderUnavailable;
                         try self.sleepDataRaftRetry(std.time.ns_per_ms);
                     }
@@ -38490,6 +38491,7 @@ pub const DataServer = struct {
                     // activation singleflight rather than report unsupported
                     // while another caller is still establishing its barrier.
                     while (!activation_entry.activation_mutex.tryLock()) {
+                        try route.visibility_cancellation.check();
                         if (!self.dataRaftProtocolProbeActive(deadline_ns, route.cancellation)) return error.LeaderUnavailable;
                         try self.sleepDataRaftRetry(std.time.ns_per_ms);
                     }
@@ -38526,7 +38528,7 @@ pub const DataServer = struct {
                         protocol_preflight = checked;
                     } else {
                         var protocol_plan: DataRaftProtocolProbePlan = preflight: {
-                            lockAtomic(&self.data_raft_mutex);
+                            try lockStatementProposal(&self.data_raft_mutex, deadline_ns -| self.dataRaftMonotonicNs(), &route);
                             defer self.data_raft_mutex.unlock();
                             const status = raft.host.http_host.host.raftStatus(group_id) orelse break :preflight .{};
                             // While this leader still owns the term, its
