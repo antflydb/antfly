@@ -420,13 +420,19 @@ pub const BlobChunk = struct {
     bytes: []const u8,
 };
 
+pub fn blobChunkPrefix(ordinal: u32, offset: u64) [blob_chunk_prefix_bytes]u8 {
+    var prefix: [blob_chunk_prefix_bytes]u8 = undefined;
+    std.mem.writeInt(u32, prefix[0..4], ordinal, .little);
+    std.mem.writeInt(u64, prefix[4..12], offset, .little);
+    return prefix;
+}
+
 pub fn encodeBlobChunkAlloc(alloc: std.mem.Allocator, chunk: BlobChunk) ![]u8 {
     if (chunk.bytes.len == 0 or chunk.bytes.len > native_chunk_target_bytes)
         return error.BackupBlockTooLarge;
-    const out = try alloc.alloc(u8, 12 + chunk.bytes.len);
-    std.mem.writeInt(u32, out[0..4], chunk.ordinal, .little);
-    std.mem.writeInt(u64, out[4..12], chunk.offset, .little);
-    @memcpy(out[12..], chunk.bytes);
+    const out = try alloc.alloc(u8, blob_chunk_prefix_bytes + chunk.bytes.len);
+    out[0..blob_chunk_prefix_bytes].* = blobChunkPrefix(chunk.ordinal, chunk.offset);
+    @memcpy(out[blob_chunk_prefix_bytes..], chunk.bytes);
     return out;
 }
 

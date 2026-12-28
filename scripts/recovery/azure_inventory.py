@@ -19,7 +19,7 @@ import hashlib
 import json
 import re
 
-from .evidence import string_set, timestamp, unique_fields
+from .evidence import audit_interval, string_set, unique_fields
 from .key_dependency import KeyDependency, RetainedDependencies
 
 SCOPE = "azure_blob"
@@ -143,15 +143,17 @@ def reconcile(pins, fleet, read, start, end):
                 "completed_at",
             },
         )
-        completed = timestamp(report["completed_at"])
+        error = "incomplete or stale Azure listing"
+        _, completed = audit_interval(
+            report, not_before=start, not_after=end, error=error
+        )
         if (
             report["inventory_sha256"] != pin["inventory_sha256"]
             or report["complete"] is not True
             or report["downloads_verified"] is not True
             or string_set(report["coverage"]) != COVERAGE
-            or not start <= timestamp(report["started_at"]) <= completed <= end
         ):
-            raise ValueError("incomplete or stale Azure listing")
+            raise ValueError(error)
         expected = _copies(inventory, "ref")
         observed = _copies(report, "storage_key")
         if observed.keys() != expected.keys():

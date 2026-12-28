@@ -1651,7 +1651,7 @@ pub const DurableSessionStore = struct {
 
         pub const VTable = struct {
             read: *const fn (*anyopaque, std.mem.Allocator, RoutingContext) anyerror!backend_erased.ReadTxn,
-            write: *const fn (*anyopaque, std.mem.Allocator, RoutingContext) anyerror!backend_erased.WriteTxn,
+            write: *const fn (*anyopaque, std.mem.Allocator, RoutingContext, []const []const u8) anyerror!backend_erased.WriteTxn,
             get_owned: ?*const fn (*anyopaque, std.mem.Allocator, RoutingContext, []const u8) anyerror!?[]u8 = null,
         };
         const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(VTable);
@@ -1673,8 +1673,8 @@ pub const DurableSessionStore = struct {
         fn read(self: RoutingAccess, alloc: std.mem.Allocator, context: RoutingContext) !backend_erased.ReadTxn {
             return Boundary.call("read", self.boundary_dispatch, self.vtable.read, .{ self.ptr, alloc, context });
         }
-        fn write(self: RoutingAccess, alloc: std.mem.Allocator, context: RoutingContext) !backend_erased.WriteTxn {
-            return Boundary.call("write", self.boundary_dispatch, self.vtable.write, .{ self.ptr, alloc, context });
+        fn write(self: RoutingAccess, alloc: std.mem.Allocator, context: RoutingContext, keys: []const []const u8) !backend_erased.WriteTxn {
+            return Boundary.call("write", self.boundary_dispatch, self.vtable.write, .{ self.ptr, alloc, context, keys });
         }
     };
 
@@ -1682,6 +1682,18 @@ pub const DurableSessionStore = struct {
         try context.ensureActive();
         if (self.routing_access) |access| return access.read(store.allocator, context);
         return store.beginRead();
+    }
+
+    pub fn beginRoutingWrite(self: *DurableSessionStore, store: *backend_erased.Store, context: RoutingContext) !backend_erased.WriteTxn {
+        return self.beginRoutingWriteForKeys(store, context, &.{});
+    }
+
+    /// The opening quorum read can also fetch known inputs to the compare.
+    /// These are hints. Only values observed by the edit enter its read set.
+    pub fn beginRoutingWriteForKeys(self: *DurableSessionStore, store: *backend_erased.Store, context: RoutingContext, keys: []const []const u8) !backend_erased.WriteTxn {
+        try context.ensureActive();
+        if (self.routing_access) |access| return access.write(store.allocator, context, keys);
+        return store.beginWrite();
     }
 
     pub fn deinitVolatilePayloads(self: *DurableSessionStore) void {
@@ -1937,18 +1949,17 @@ pub const DurableSessionStore = struct {
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
                     try options.context.ensureActive();
-                    var txn = if (self.routing_access) |access| try access.write(store.allocator, options.context) else try store.beginWrite();
+                    var txn = try self.beginRoutingWrite(store, options.context);
                     const result: anyerror!bool = if (putSessionAndExpiryTxn(self, &txn, key, value, session, options)) true else |err| err;
                     if (result) |_| {
                         options.context.ensureActive() catch |err| {
                             txn.abort();
                             return err;
                         };
-                    } else |_| {}
-                    _ = finishSessionWrite(&txn, result, options.creating and session.graph_receipt) catch |err| {
-                        if (guarded and retrySessionCompare(err, attempt)) continue;
-                        return err;
-                    };
+                    } else |err| {
+                        if (retryRejectedSessionEdit(&txn, guarded, attempt, err)) continue;
+                    }
+                    _ = try finishSessionWriteAttempt(&txn, result, options.creating and session.graph_receipt, if (guarded) attempt else null) orelse continue;
                     break;
                 }
             },
@@ -2096,18 +2107,15 @@ pub const DurableSessionStore = struct {
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
                     try context.ensureActive();
-                    var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
+                    var txn = try self.beginRoutingWrite(store, context);
                     const result = saveSessionWithLeaseTxn(self, &txn, session, expected, now_ms, ttl_ms, require_expired, max_record_bytes, capacity, tenure);
                     context.ensureActive() catch |err| {
                         txn.abort();
                         return err;
                     };
-                    const changed = finishSessionWrite(&txn, result, session.graph_receipt and expected == null) catch |err| {
-                        // Only a staged write can have failed its commit compare.
-                        // Never retry an ownership error from building the change set.
-                        if (opening and (result catch false) and retrySessionCompare(err, attempt)) continue;
-                        return err;
-                    };
+                    // Only a staged write can have failed its commit compare.
+                    // Never retry an ownership error from building the change set.
+                    const changed = try finishSessionWriteAttempt(&txn, result, session.graph_receipt and expected == null, if (opening) attempt else null) orelse continue;
                     if (changed) self.publishVolatileSession(session);
                     break :blk changed;
                 }
@@ -2115,12 +2123,15 @@ pub const DurableSessionStore = struct {
         };
     }
 
-    // At commit the replicated adapter uses SessionLeaseLost only for a
-    // definitive compare rejection. Concurrent session counts or command
-    // lease refreshes can invalidate a cut. Rebuild with the original
-    // identity and recheck every fence. A lost reply is never replayable.
+    // The replicated adapter distinguishes a rejected compare and a failed
+    // pre-proposal fence check from a lost acknowledgement. Rebuild the
+    // guarded session edit with its original identity and recheck every
+    // fence. This must never authorize executing the SQL body again.
     pub fn retrySessionCompare(err: anyerror, attempt: usize) bool {
-        return err == error.SessionLeaseLost and attempt < 3;
+        return switch (err) {
+            error.SessionLeaseLost, error.SessionWriteNotLeaderBeforeProposal, error.SessionWriteUnavailableBeforeProposal => attempt < 3,
+            else => false,
+        };
     }
 
     /// A remote writer can lose its read cut while assembling a guarded
@@ -2145,6 +2156,13 @@ pub const DurableSessionStore = struct {
     // Capacity bootstrap is the only write a rejected BEGIN can publish.
     // Both create paths check membership before staging session or lease data.
     fn finishSessionWrite(txn: anytype, result: anyerror!bool, graph_admission: bool) !bool {
+        return (try finishSessionWriteAttempt(txn, result, graph_admission, null)).?;
+    }
+
+    // Null consumes a refused writer. The caller must rebuild its comparison
+    // with the original identity, expected version and lease. Classify the
+    // refusal before translating proposal errors to public storage errors.
+    fn finishSessionWriteAttempt(txn: anytype, result: anyerror!bool, graph_admission: bool, guarded_attempt: ?usize) !?bool {
         const changed = result catch |err| {
             if (err == error.SessionCountInitializedAtLimit) {
                 errdefer txn.abort();
@@ -2155,6 +2173,12 @@ pub const DurableSessionStore = struct {
         if (changed) {
             errdefer txn.abort();
             txn.commit() catch |err| {
+                if (guarded_attempt) |attempt| {
+                    if (retrySessionCompare(err, attempt)) {
+                        txn.abort();
+                        return null;
+                    }
+                }
                 // The replicated store bounds its encoded change set before
                 // proposing it. Other commit failures can lose the reply.
                 if (err == error.SessionWriteNotLeaderBeforeProposal) return error.NotLeader;
@@ -2273,10 +2297,14 @@ pub const DurableSessionStore = struct {
     }
 
     fn loadForRouting(self: *DurableSessionStore, id: db_mod.types.TxnId, context: RoutingContext) !?Session {
+        return self.loadIntoControlled(self.alloc, id, context);
+    }
+
+    pub fn loadIntoControlled(self: *DurableSessionStore, alloc: std.mem.Allocator, id: db_mod.types.TxnId, context: RoutingContext) !?Session {
         try context.ensureActive();
         return switch (self.backend) {
-            .docstore => self.load(id),
-            .runtime => |store| self.loadRemoteSession(store, self.alloc, id, null, context),
+            .docstore => self.loadInto(alloc, id),
+            .runtime => |store| self.loadRemoteSession(store, alloc, id, null, context),
         };
     }
 
@@ -3023,7 +3051,7 @@ pub const DurableSessionStore = struct {
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
                     try context.ensureActive();
-                    var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
+                    var txn = try self.beginRoutingWrite(store, context);
                     errdefer txn.abort();
                     const reference = self.registrationMutationTxn(&txn, action, context) catch |err| {
                         if (retryRejectedSessionEdit(&txn, allocating, attempt, err)) continue;
@@ -3313,7 +3341,7 @@ pub const DurableSessionStore = struct {
                 break :blk result;
             },
             .runtime => |store| blk: {
-                var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
+                var txn = try self.beginRoutingWrite(store, context);
                 errdefer txn.abort();
                 const result = try self.completionReferenceTxn(&txn, id, reference, acknowledge, retired_through, mode);
                 try context.ensureActive();
@@ -3474,7 +3502,7 @@ pub const DurableSessionStore = struct {
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
                     try context.ensureActive();
-                    var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
+                    var txn = try self.beginRoutingWrite(store, context);
                     errdefer txn.abort();
                     self.deleteSessionAndExpiryTxn(&txn, key, txn_id, expected, cutoff, guard, sql_commit) catch |err| {
                         if (retryRejectedSessionEdit(&txn, guarded, attempt, err)) continue;
@@ -4805,7 +4833,7 @@ pub const SessionLeaseStore = struct {
                 } else txn.abort();
             },
             .runtime => |db| {
-                var txn = if (access) |routing| try routing.write(db.allocator, context) else try db.beginWrite();
+                var txn = if (access) |routing| try routing.write(db.allocator, context, &.{}) else try db.beginWrite();
                 errdefer txn.abort();
                 if (try promoteReaderLease(a, &txn, id, owner)) {
                     try context.ensureActive();
@@ -13554,6 +13582,16 @@ test "distributed txn graph admission reserves terminal and acknowledgement capa
     try std.testing.expect((try registry.markTerminalCoordinatorAcknowledged(a, @splat(10))) != null);
     try std.testing.expectEqual(SessionDisposition.committed, (try registry.getStatusForPrincipal(a, @splat(10), "alice")).?.disposition);
     try std.testing.expectEqual(@as(usize, 1), try registry.cleanupExpired(a, std.math.maxInt(u64)));
+}
+
+test "durable SQL session retries only a rejected compare or witnessed non-submission" {
+    for ([_]anyerror{ error.SessionLeaseLost, error.SessionWriteNotLeaderBeforeProposal, error.SessionWriteUnavailableBeforeProposal }) |err| {
+        try std.testing.expect(DurableSessionStore.retrySessionCompare(err, 0));
+        try std.testing.expect(DurableSessionStore.retrySessionCompare(err, 2));
+        try std.testing.expect(!DurableSessionStore.retrySessionCompare(err, 3));
+    }
+    for ([_]anyerror{ error.NotLeader, error.Timeout, error.DeadlineExceeded, error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown, error.OutOfMemory }) |err|
+        try std.testing.expect(!DurableSessionStore.retrySessionCompare(err, 0));
 }
 
 test "distributed txn graph admission distinguishes lost commit acknowledgments from staging failures" {

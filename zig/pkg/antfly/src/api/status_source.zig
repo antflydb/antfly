@@ -120,6 +120,7 @@ pub const StatusSource = struct {
         linearizable_routing_snapshot: ?*const fn (ptr: *anyopaque, deadline_ns: ?u64) anyerror!metadata_api.CatalogRoutingSnapshot = null,
         free_routing_snapshot: ?*const fn (ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void = null,
         create_table: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: tables_api.CreateTableRequest) anyerror!void = null,
+        create_table_with_receipt: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: tables_api.CreateTableRequest) anyerror!?@import("../metadata/topology_protocol.zig").CreateReceipt = null,
         replace_table_definition: ?*const fn (ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) anyerror!void = null,
         /// Whether this backend can ever replicate a non-empty
         /// `replication_sources` definition right now (an HA hot-standby
@@ -212,6 +213,14 @@ pub const StatusSource = struct {
         defer self.freeAdminSnapshot(&snapshot);
         const table = tables_api.findTableByName(&snapshot, name) orelse return null;
         return try metadata_table_manager.cloneTable(a, table.*);
+    }
+
+    const checkpoint_control = @import("../metadata/managed_checkpoint_client.zig");
+
+    /// Internal administrative mutation. Preserve the caller's credentials,
+    /// cancellation and deadline through the normal authenticated catalog.
+    pub fn changeManagedCheckpoint(self: StatusSource, alloc: std.mem.Allocator, context: api_operation.RequestContext, command: *const checkpoint_control.Command) !checkpoint_control.Progress {
+        return checkpoint_control.submit(self, alloc, context, command);
     }
 
     pub fn systemCatalog(self: StatusSource, alloc: std.mem.Allocator, context: api_operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {
@@ -362,6 +371,20 @@ pub const StatusSource = struct {
         return try BoundaryAbi.call("create_table", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name, req });
     }
 
+    /// A successful create without a receipt cannot authorize a compensating
+    /// drop. The caller may still wait for the table to become visible.
+    pub fn createTableWithReceipt(self: StatusSource, alloc: std.mem.Allocator, table_name: []const u8, req: tables_api.CreateTableRequest) !?@import("../metadata/topology_protocol.zig").CreateReceipt {
+        try tables_api.validateTableMutationName(table_name);
+        if (self.vtable.create_table_with_receipt) |create| {
+            const receipt = (try BoundaryAbi.call("create_table_with_receipt", self.boundary_dispatch, create, .{ self.ptr, alloc, table_name, req })) orelse return null;
+            if (receipt.table_id == 0 or receipt.fence != .transition or receipt.fence.transition == 0)
+                return error.MetadataMutationOutcomeUnknown;
+            return receipt;
+        }
+        try self.createTable(alloc, table_name, req);
+        return null;
+    }
+
     pub fn replaceTableDefinition(self: StatusSource, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {
         const fn_ptr = self.vtable.replace_table_definition orelse return error.UnsupportedOperation;
         return try BoundaryAbi.call("replace_table_definition", self.boundary_dispatch, fn_ptr, .{ self.ptr, expected, replacement });
@@ -501,6 +524,7 @@ pub const StatusSource = struct {
 
     pub fn dropTableBound(self: StatusSource, alloc: std.mem.Allocator, target: @import("../metadata/topology_protocol.zig").DropTarget) !metadata_table_topology_mutations.DropResult {
         try tables_api.validateInternalTableMutationName(target.name);
+        if (target.creation_fence != null and target.expected_table_id == null) return error.InvalidTableId;
         if (self.vtable.drop_table_exact) |fn_ptr| {
             var receipt = try BoundaryAbi.call("drop_table_exact", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, target });
             errdefer receipt.deinit(alloc);
@@ -841,6 +865,7 @@ pub const StatusSource = struct {
             .linearizable_routing_snapshot = Projection.linearizableRoutingSnapshot,
             .free_routing_snapshot = Projection.freeRoutingSnapshot,
             .create_table = Tables.create,
+            .create_table_with_receipt = Tables.createWithReceipt,
             .replace_table_definition = Tables.replace,
             .replace_table_definition_stamped = Tables.replaceReceipt,
             .get_lake_index_lifecycle = Gen.getLakeIndexLifecycle,

@@ -58,7 +58,7 @@ pub fn Runtime(comptime Group: type) type {
                 .group = group,
                 .listener = .{ .io = group.peer.io },
                 .executor = undefined,
-                .backend_runtime = try backend.BackendRuntimeHandle.init(alloc, .{}),
+                .backend_runtime = try backend.BackendRuntimeHandle.init(alloc, .catalog_server),
                 // This process reaches every storage owner through its data endpoint.
                 .router = router_mod.CatalogBackedGroupRouter.init(catalog, 0),
                 .issuers = router_mod.CatalogBackedGroupRouter.init(catalog, group.peer.log.config.node),
@@ -77,8 +77,12 @@ pub fn Runtime(comptime Group: type) type {
             try self.listener.attach(group.store);
             errdefer self.listener.detach(group.store);
             cfg.stage_independent_table_restores = true;
+            var projection_owner: @import("../storage/replica_protection.zig").OwnerBuffer = undefined;
+            var projection: @import("storage/mod.zig").ApplyStoreConfig = .{ .root_dir = root };
+            try @import("quepaxa_replica_host.zig").bindLocalProjection(&projection, &projection_owner, group.peer.log.config, false);
             self.app = try hosted_catalog.Application.create(alloc, cfg, .{
                 .group = group.peer.log.config.group,
+                .projection_key = projection.directory_keyring,
                 .root = root,
                 .storage = .routed,
                 .services = .{ .transport = self.executor.cfg, .payloads = payloads },
@@ -192,7 +196,7 @@ pub fn Runtime(comptime Group: type) type {
 
         fn acquirePopulationWork(self: *Self, context: @import("antfly_local_sources").api_operation.RequestContext) !WorkToken {
             try context.ensureActive();
-            return capture(self, self.dispatch.ready.load(.acquire));
+            return self.captureAssignment(self.dispatch.ready.load(.acquire), context);
         }
 
         fn isCurrent(ptr: *anyopaque, generation: u64) bool {
@@ -216,23 +220,26 @@ pub fn Runtime(comptime Group: type) type {
             const expected = self.catalog_owner.get() orelse return error.NotLeader;
             if (group != expected.group) return error.NotLeader;
             if (request.metadata_work) |scheduled| if (!std.meta.eql(scheduled, expected)) return error.NotLeader;
-            const owner = try self.group.acquireWork();
-            try request.ensureActive();
+            const owner = try catalog_http.readWorkOwner(self.group, request);
             if (!std.meta.eql(owner, expected) or !self.catalog_owner.matches(owner)) return error.NotLeader;
             return owner;
         }
 
-        fn capture(ptr: *anyopaque, generation: u64) !WorkToken {
+        fn capture(ptr: *anyopaque, generation: u64, context: @import("antfly_local_sources").api_operation.RequestContext) !WorkToken {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            if (!isCurrent(ptr, generation)) return error.NotLeader;
-            const token = try self.group.acquireWork();
-            if (token.generation != generation or !isCurrent(ptr, generation) or !self.dispatch.owner.matches(token)) return error.NotLeader;
+            return self.captureAssignment(generation, context);
+        }
+
+        fn captureAssignment(self: *Self, generation: u64, context: @import("antfly_local_sources").api_operation.RequestContext) !WorkToken {
+            if (!isCurrent(self, generation)) return error.NotLeader;
+            const token = try catalog_http.readWorkOwner(self.group, context);
+            if (token.generation != generation or !isCurrent(self, generation) or !self.dispatch.owner.matches(token)) return error.NotLeader;
             return token;
         }
 
         fn requireCurrent(ptr: *anyopaque) !void {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            _ = try capture(ptr, self.dispatch.ready.load(.acquire));
+            _ = try self.captureAssignment(self.dispatch.ready.load(.acquire), .{});
         }
 
         fn available(ptr: *anyopaque) bool {

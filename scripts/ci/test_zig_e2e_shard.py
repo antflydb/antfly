@@ -316,6 +316,12 @@ class ShardTests(unittest.TestCase):
         planner = workflow.split("  e2e-base-plan:\n", 1)[1].split(
             "  e2e-base-tests:\n", 1
         )[0]
+        # Collecting backup and inventory tests imports the recovery package.
+        # A cone containing scripts/ci only includes siblings that are files.
+        _, sparse, paths = planner.partition("sparse-checkout: |")
+        if sparse:
+            checkout = paths.partition("\n      - ")[0]
+            self.assertTrue({"scripts", "scripts/recovery"} & set(checkout.split()))
         runner = (Path(__file__).with_name("zig-e2e-base-linux.sh")).read_text()
         for invocation in (planner, runner):
             self.assertIn("zig_e2e_shard.py", invocation)

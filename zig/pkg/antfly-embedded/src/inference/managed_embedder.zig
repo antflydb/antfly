@@ -740,6 +740,34 @@ pub const ManagedEmbeddingEntry = struct {
     shared_remote_capability_cache: ?*remote_capabilities.Cache = null,
     remote_capability_cache: ?remote_capabilities.Cache = null,
 
+    // Local providers have no HTTP attempt observer. Keep capability
+    // discovery, sparse text and every dense input on the same grant, even
+    // when the provider fails or returns owned vectors after withdrawal.
+    fn callLocalEmbedding(
+        self: *const ManagedEmbeddingEntry,
+        comptime method: []const u8,
+        dispatch: AntflyProviderBoundary.Dispatch,
+        callback: anytype,
+        args: anytype,
+    ) @TypeOf(@call(.auto, callback, args)) {
+        if (self.guarded_attempt) |attempt| try attempt.guard.revalidate();
+        const result = AntflyProviderBoundary.call(method, dispatch, callback, args) catch |err| {
+            if (self.guarded_attempt) |attempt| try attempt.guard.revalidate();
+            if (comptime std.mem.startsWith(u8, method, "embed_")) return normalizeLocalEmbeddingError(err);
+            return err;
+        };
+        // All provider callbacks allocate their responses with the second
+        // argument. Transfer ownership to the caller only after revalidation.
+        errdefer switch (@TypeOf(result)) {
+            [][]f32 => db_embedder.freeDenseEmbeddingBatch(args[1], result),
+            []db_embedder.SparseEmbedding => db_embedder.freeSparseEmbeddingBatch(args[1], result),
+            inference_work.InferenceCapabilities => {},
+            else => @compileError("define cleanup for this local embedding result"),
+        };
+        if (self.guarded_attempt) |attempt| try attempt.guard.revalidate();
+        return result;
+    }
+
     fn capabilityCache(self: *const ManagedEmbeddingEntry) ?*remote_capabilities.Cache {
         if (self.shared_remote_capability_cache) |cache| return cache;
         if (self.remote_capability_cache != null)
@@ -1918,7 +1946,7 @@ pub const ManagedEmbedder = struct {
             if (local.model_capabilities != null) return error.UncancellableInferenceProvider;
             return null;
         };
-        const capabilities = try AntflyProviderBoundary.call("model_capabilities_with_context", local.boundary_dispatch, resolve, .{ local.ptr, a, entry.model, inference_work.Task.embed, control });
+        const capabilities = try entry.callLocalEmbedding("model_capabilities_with_context", local.boundary_dispatch, resolve, .{ local.ptr, a, entry.model, inference_work.Task.embed, control });
         try control.check();
         try capabilities.validate();
         if (capabilities.task != .embed) return error.InvalidInferenceCapabilities;
@@ -1931,7 +1959,7 @@ pub const ManagedEmbedder = struct {
         if (!entry.sparse) return error.UnsupportedEmbeddingProvider;
         const local = entry.antfly_provider orelse return null;
         const resolve = local.model_capabilities orelse return null;
-        const capabilities = try AntflyProviderBoundary.call("model_capabilities", local.boundary_dispatch, resolve, .{ local.ptr, a, entry.model, inference_work.Task.embed });
+        const capabilities = try entry.callLocalEmbedding("model_capabilities", local.boundary_dispatch, resolve, .{ local.ptr, a, entry.model, inference_work.Task.embed });
         try capabilities.validate();
         if (capabilities.task != .embed) return error.InvalidInferenceCapabilities;
         return capabilities.model_revision;
@@ -2206,12 +2234,12 @@ pub const ManagedEmbedder = struct {
         try checkEntryDispatchDeadline(entry);
         const invocation_context = embeddingRequestContext(entry, .retrieval_document);
         try invocation_context.check();
-        const vectors = AntflyProviderBoundary.call(
+        const vectors = try entry.callLocalEmbedding(
             "embed_dense_rasters",
             local.boundary_dispatch,
             embed_rasters,
             .{ local.ptr, alloc, entry.model, items, invocation_context },
-        ) catch |err| return normalizeLocalEmbeddingError(err);
+        );
         errdefer db_embedder.freeDenseEmbeddingBatch(alloc, vectors);
         try invocation_context.check();
         try validateDenseBatch(vectors, items.len, dims);
@@ -2442,14 +2470,14 @@ pub const ManagedEmbedder = struct {
                     if (local.model_capabilities != null) return error.UncancellableInferenceProvider;
                     return serialEmbeddingPlan();
                 };
-                const result = try AntflyProviderBoundary.call("model_capabilities_with_context", local.boundary_dispatch, resolve, .{ local.ptr, alloc, entry.model, inference_work.Task.embed, context });
+                const result = try entry.callLocalEmbedding("model_capabilities_with_context", local.boundary_dispatch, resolve, .{ local.ptr, alloc, entry.model, inference_work.Task.embed, context });
                 try context.check();
                 try result.validate();
                 if (result.task != .embed) return error.InvalidInferenceCapabilities;
                 return .{ .capabilities = result };
             }
             if (local.model_capabilities) |resolve| {
-                const result = try AntflyProviderBoundary.call(
+                const result = try entry.callLocalEmbedding(
                     "model_capabilities",
                     local.boundary_dispatch,
                     resolve,
@@ -7245,13 +7273,12 @@ fn embedWithEntryPartsForTaskOnce(
                 const context = embeddingRequestContext(entry, task_type);
                 try context.check();
                 if ((context.model_identity != null or context.model_revision != null) and local.embed_dense_parts_with_context == null and local.embed_dense_group_with_context == null) return error.InvalidEmbeddingIdentity;
-                const vectors = (if (local.embed_dense_group_with_context) |embed_group|
-                    AntflyProviderBoundary.call("embed_dense_group_with_context", local.boundary_dispatch, embed_group, .{ local.ptr, alloc, entry.model, parts, context })
+                const vectors = try (if (local.embed_dense_group_with_context) |embed_group|
+                    entry.callLocalEmbedding("embed_dense_group_with_context", local.boundary_dispatch, embed_group, .{ local.ptr, alloc, entry.model, parts, context })
                 else if (local.embed_dense_parts_with_context) |embed_parts_with_context|
-                    AntflyProviderBoundary.call("embed_dense_parts_with_context", local.boundary_dispatch, embed_parts_with_context, .{ local.ptr, alloc, entry.model, parts, context })
+                    entry.callLocalEmbedding("embed_dense_parts_with_context", local.boundary_dispatch, embed_parts_with_context, .{ local.ptr, alloc, entry.model, parts, context })
                 else
-                    AntflyProviderBoundary.call("embed_dense_parts", local.boundary_dispatch, local.embed_dense_parts.?, .{ local.ptr, alloc, entry.model, parts })) catch |err|
-                    return normalizeLocalEmbeddingError(err);
+                    entry.callLocalEmbedding("embed_dense_parts", local.boundary_dispatch, local.embed_dense_parts.?, .{ local.ptr, alloc, entry.model, parts }));
                 defer db_embedder.freeDenseEmbeddingBatch(alloc, vectors);
                 try context.check();
                 if (vectors.len == 0) return error.EmptyEmbeddingResponse;
@@ -7745,11 +7772,10 @@ fn embedPartItemsWithEntry(
         const context = embeddingRequestContext(entry, .retrieval_document);
         try context.check();
         if ((context.model_identity != null or context.model_revision != null) and local.embed_dense_parts_with_context == null) return error.InvalidEmbeddingIdentity;
-        const vectors = (if (local.embed_dense_parts_with_context) |with_context|
-            AntflyProviderBoundary.call("embed_dense_parts_with_context", local.boundary_dispatch, with_context, .{ local.ptr, alloc, entry.model, items, context })
+        const vectors = try (if (local.embed_dense_parts_with_context) |with_context|
+            entry.callLocalEmbedding("embed_dense_parts_with_context", local.boundary_dispatch, with_context, .{ local.ptr, alloc, entry.model, items, context })
         else
-            AntflyProviderBoundary.call("embed_dense_parts", local.boundary_dispatch, embed_parts, .{ local.ptr, alloc, entry.model, items })) catch |err|
-            return normalizeLocalEmbeddingError(err);
+            entry.callLocalEmbedding("embed_dense_parts", local.boundary_dispatch, embed_parts, .{ local.ptr, alloc, entry.model, items }));
         errdefer db_embedder.freeDenseEmbeddingBatch(alloc, vectors);
         try context.check();
         try validateDenseBatch(vectors, items.len, dims);
@@ -7853,11 +7879,10 @@ fn embedSparseBatchForTask(alloc: std.mem.Allocator, entry: *const ManagedEmbedd
                 const context = embeddingRequestContext(entry, task);
                 try context.check();
                 if ((context.model_revision != null or context.model_identity != null) and local.embed_sparse_texts_with_context == null) return error.InvalidEmbeddingIdentity;
-                const embeddings = (if (local.embed_sparse_texts_with_context) |embed_with_context|
-                    AntflyProviderBoundary.call("embed_sparse_texts_with_context", local.boundary_dispatch, embed_with_context, .{ local.ptr, alloc, entry.model, texts, context })
+                const embeddings = try (if (local.embed_sparse_texts_with_context) |embed_with_context|
+                    entry.callLocalEmbedding("embed_sparse_texts_with_context", local.boundary_dispatch, embed_with_context, .{ local.ptr, alloc, entry.model, texts, context })
                 else
-                    AntflyProviderBoundary.call("embed_sparse_texts", local.boundary_dispatch, local.embed_sparse_texts, .{ local.ptr, alloc, entry.model, texts })) catch |err|
-                    return normalizeLocalEmbeddingError(err);
+                    entry.callLocalEmbedding("embed_sparse_texts", local.boundary_dispatch, local.embed_sparse_texts, .{ local.ptr, alloc, entry.model, texts }));
                 errdefer db_embedder.freeSparseEmbeddingBatch(alloc, embeddings);
                 try context.check();
                 try validateSparseBatch(embeddings, texts.len);
@@ -8647,13 +8672,11 @@ fn embedBatchWithEntryForTaskOnce(
                 try context.check();
                 if ((task_type == .clustering or task_type == .classification) and local.embed_dense_texts_with_context == null) return error.UnsupportedEmbeddingTaskType;
                 if ((context.model_identity != null or context.model_revision != null) and local.embed_dense_texts_with_context == null) return error.InvalidEmbeddingIdentity;
-                if (entry.guarded_attempt) |attempt| try attempt.guard.revalidate();
                 if (trace_batch) provider_started = monotonicNowNs();
-                const vectors = (if (local.embed_dense_texts_with_context) |embed_with_context|
-                    AntflyProviderBoundary.call("embed_dense_texts_with_context", local.boundary_dispatch, embed_with_context, .{ local.ptr, alloc, entry.model, texts, context })
+                const vectors = try (if (local.embed_dense_texts_with_context) |embed_with_context|
+                    entry.callLocalEmbedding("embed_dense_texts_with_context", local.boundary_dispatch, embed_with_context, .{ local.ptr, alloc, entry.model, texts, context })
                 else
-                    AntflyProviderBoundary.call("embed_dense_texts", local.boundary_dispatch, local.embed_dense_texts, .{ local.ptr, alloc, entry.model, texts })) catch |err|
-                    return normalizeLocalEmbeddingError(err);
+                    entry.callLocalEmbedding("embed_dense_texts", local.boundary_dispatch, local.embed_dense_texts, .{ local.ptr, alloc, entry.model, texts }));
                 if (trace_batch) provider_finished = monotonicNowNs();
                 errdefer db_embedder.freeDenseEmbeddingBatch(alloc, vectors);
                 // The errdefer is the sole owner of failure cleanup. Native
@@ -10500,6 +10523,76 @@ test "managed embedder separates index and artifact lookup namespaces with diffe
         try std.testing.expectEqualStrings("antflydb/clipclap", managed.findQueryEntry("aliased_vectors").?.model);
         try std.testing.expectEqualStrings("antflydb/other", managed.findArtifactEntry("document_vectors_v2").?.model);
         std.mem.reverse(ManagedEmbeddingEntry, managed.entries);
+    }
+}
+
+test "managed embedder decision functions embedding grant covers local discovery, text and media" {
+    const Gate = struct {
+        remaining: usize = 0,
+
+        fn check(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.remaining == 0) return error.Forbidden;
+            self.remaining -= 1;
+        }
+
+        fn parts(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, _: []const template_mod.ContentPart) ![][]f32 {
+            return TestLocalDenseProvider.dense(raw, a, name, &.{"media"});
+        }
+
+        fn raster(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, _: []const antfly_image.BorrowedRasterAttachment, _: EmbeddingRequestContext) ![][]f32 {
+            return TestLocalDenseProvider.dense(raw, a, name, &.{"image"});
+        }
+
+        fn discover(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: inference_work.Task) !inference_work.InferenceCapabilities {
+            const local: *TestLocalDenseProvider = @ptrCast(@alignCast(raw));
+            local.calls += 1;
+            return error.ResourceTemporarilyUnavailable;
+        }
+    };
+
+    const t = std.testing;
+    const a = t.allocator;
+    var gate = Gate{};
+    var local = TestLocalDenseProvider{ .dimensions = 2 };
+    var provider = local.provider();
+    provider.embed_dense_parts = Gate.parts;
+    provider.embed_dense_rasters = Gate.raster;
+    provider.model_capabilities = Gate.discover;
+    var entries = [_]ManagedEmbeddingEntry{.{
+        .alloc = a,
+        .index_name = @constCast("private"),
+        .provider = .antfly,
+        .model = @constCast("model"),
+        .base_url = @constCast("antfly:embedded"),
+        .dimensions = 2,
+        .io = t.io,
+        .declared_inputs = .{ .text = true, .image = true },
+        .antfly_provider = provider,
+        .guarded_attempt = .{ .guard = .{ .ptr = &gate, .check = Gate.check }, .quota = null },
+    }};
+    var managed = ManagedEmbedder{ .alloc = a, .entries = &entries };
+    const entry = &entries[0];
+    const items = [_]template_mod.ContentPart{.{ .text = "private text" }};
+    const rasters = [_]antfly_image.BorrowedRasterAttachment{.{ .width = 1, .height = 1, .stride_bytes = 4, .bytes = &.{ 1, 2, 3, 4 } }};
+
+    // Zero permits must stop every callback. One permits the call but
+    // withholds all results, including a provider's retryable failure.
+    for ([_]usize{ 0, 1 }) |passes| {
+        gate.remaining = passes;
+        try t.expectError(error.Forbidden, ManagedEmbedder.discoveredEmbeddingLeaseForEntry(entry, a));
+        gate.remaining = passes;
+        try t.expectError(error.Forbidden, embedBatchWithEntryForTaskOnce(a, entry, &.{"private"}, 2, .retrieval_document));
+        gate.remaining = passes;
+        try t.expectError(error.Forbidden, embedSparseBatchForTask(a, entry, &.{"private"}, .retrieval_document));
+        gate.remaining = passes;
+        try t.expectError(error.Forbidden, embedWithEntryPartsForTaskOnce(a, entry, &items, 2, .retrieval_document));
+        gate.remaining = passes;
+        try t.expectError(error.Forbidden, embedPartItemsWithEntry(a, entry, &items, 2, ManagedEmbedder.serialEmbeddingPlan()));
+        gate.remaining = passes;
+        try t.expectError(error.Forbidden, ManagedEmbedder.embedDenseRasterItemsControlled(&managed, a, "private", &rasters, 2, null));
+        try t.expectEqual(5 * passes, local.calls);
+        try t.expectEqual(passes, local.sparse_calls);
     }
 }
 

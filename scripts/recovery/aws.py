@@ -22,6 +22,34 @@ import subprocess
 from .evidence import VerificationError, remaining_seconds, unique_fields
 
 
+def complete_listing(report):
+    """Require an aggregate or an unfiltered, complete first page."""
+    # KMS reports Truncated/NextMarker. EC2, Backup and the CLI paginator
+    # use tokens. S3 also echoes starting markers, sometimes as empty text.
+    # A falsey non-string cannot prove a cursor was absent.
+    return (
+        isinstance(report, dict)
+        and not {"Error", "Errors", "error"}.intersection(report)
+        and report.get("Truncated", False) is False
+        and report.get("IsTruncated", False) is False
+        and all(
+            report.get(field, "") == ""
+            for field in (
+                "NextToken",
+                "nextToken",
+                "NextMarker",
+                "NextKeyMarker",
+                "NextUploadIdMarker",
+                "NextVersionIdMarker",
+                "KeyMarker",
+                "UploadIdMarker",
+                "VersionIdMarker",
+                "Delimiter",
+            )
+        )
+    )
+
+
 def aws(region, profile, service, operation, *arguments, timeout=90):
     command = ["aws", "--region", region, "--output", "json", "--no-cli-pager"]
     if profile:

@@ -151,7 +151,7 @@ pub fn prepare(session: anytype, a: std.mem.Allocator, request: Context, input: 
             if (command.len == 0 or command.len > ledger.max_command_bytes) return error.InvalidGenerationPublication;
             if (request.metadata_work == null and try ledger.requiresCoordinatorAuthority(a, command)) return error.Forbidden;
             const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_schema_validation = command });
-            try session.ensureSubmissionDecoder(request, required);
+            try session.ensureSubmissionDecoder(request, ledger.submissionDecoderVersion(command, required));
         },
         .sql_lock => {
             if (!request.setting_admin) return error.Forbidden;
@@ -200,9 +200,10 @@ pub fn prepare(session: anytype, a: std.mem.Allocator, request: Context, input: 
         },
         .restore_control => {
             if (!request.setting_admin) return error.Forbidden;
-            if (input == .restore_coordinator_apply or input == .restore_coordinator_ack or input == .restore_worker_apply) try session.prepareRestoreChange(request);
-            // Mutations condition their proposal on a current catalog prefix.
-            try session.ensureCatalogMutationReadWithContext(request);
+            // Staging validates a potentially large snapshot plan before
+            // acquiring its conditional prefix in restore_coordinator_control.
+            // Cohort writes have no staging envelope and need the cut here.
+            if (input == .backup_cohort_write) try session.ensureCatalogMutationReadWithContext(request);
         },
         .native_return => {
             if (!request.setting_admin) return error.Forbidden;

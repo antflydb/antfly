@@ -61,6 +61,13 @@ pub fn install(scratch: std.mem.Allocator, donor: *client.Owner, donor_context: 
     try std.testing.expect(rejected == null);
     try std.testing.expect((try target.latestBatch(8181)) == null);
     request.range_end = .{};
+    request.snapshot.replicated_leann = 2;
+    try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_snapshot_prepare_quepaxa_enrollment(&request, &rejected));
+    try std.testing.expect(rejected == null);
+    try std.testing.expect((try target.latestBatch(8181)) == null);
+    // The enrollment operation itself selects the QuePaxa recipient even
+    // when the caller leaves the ordinary snapshot flag at its default.
+    request.snapshot.replicated_leann = 0;
     {
         var snapshot = try client.Snapshot.prepareQuePaxaEnrollment(request);
         defer snapshot.deinit();
@@ -70,6 +77,10 @@ pub fn install(scratch: std.mem.Allocator, donor: *client.Owner, donor_context: 
     }
     const journal_key = try std.fs.path.join(scratch, &.{ target_path, "change_journal", "directory.key" });
     try std.Io.Dir.cwd().access(io, journal_key, .{});
+    const Installation = @import("antfly_local_sources").storage_db_native_backup_origin.Installation;
+    const path = try std.fs.path.join(scratch, &.{ target_path, Installation.file_name });
+    const installed = try std.Io.Dir.cwd().readFileAlloc(io, path, scratch, .limited(Installation.encoded_len + 1));
+    try std.testing.expect((try Installation.decode(installed)).replicated_leann);
     try std.Io.Dir.cwd().access(io, try std.fs.path.join(scratch, &.{ destination, "group-8181/table-directory-key.enrolled" }), .{});
     try std.testing.expectEqual(@as(u64, 7), (try target.latestBatch(8181)).?.commit_index);
 }

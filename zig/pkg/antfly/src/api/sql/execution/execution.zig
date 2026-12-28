@@ -47,7 +47,7 @@ pub fn diagnoseCatalogConflictTrace(err: anyerror, trace: ?*std.builtin.StackTra
     }
 }
 
-const ImplicitFailureStage = enum { statement, commit, abort, abort_inspect, abort_rollback, abort_delivery };
+const ImplicitFailureStage = enum { statement, commit, abort, abort_inspect, abort_rollback };
 var implicit_failure_stages: std.atomic.Value(u8) = .init(0);
 fn diagnoseImplicitFailure(stage: ImplicitFailureStage, phase: []const u8, mutation: bool, err: anyerror, _: ?*std.builtin.StackTrace) void {
     if (comptime @import("builtin").mode == .debug) {
@@ -118,7 +118,7 @@ test "SQL statement read admission distinguishes availability from corruption an
         try std.testing.expectEqual(error.DeadlineExceeded, statementFailure(expired, err));
         try std.testing.expectEqual(error.Canceled, statementFailure(stopped, err));
     }
-    for ([_]anyerror{ error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader, error.UnknownGroup, error.TopologyChanged, error.ReadIndexTimeout, error.ReadUnavailable, error.ConnectionRefused, error.AddressUnavailable, error.StorageReadTemporarilyUnavailable, error.SqlStatementReadUnavailable }) |err| {
+    for ([_]anyerror{ error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader, error.UnknownGroup, error.TopologyChanged, error.ReadIndexTimeout, error.ReadUnavailable, error.ConnectionRefused, error.AddressUnavailable, error.ConcurrencyUnavailable, error.ResourceTemporarilyUnavailable, error.StorageReadTemporarilyUnavailable, error.SqlStatementReadUnavailable }) |err| {
         try std.testing.expectEqual(err, statementFailure(live, err));
         try std.testing.expectEqual(error.DeadlineExceeded, statementFailure(expired, err));
         try std.testing.expectEqual(error.Canceled, statementFailure(stopped, err));
@@ -453,16 +453,9 @@ const ImplicitTransaction = struct {
         // PostgreSQL sequence session state survives statement rollback. Flush
         // it while its exact connection attachment is still present.
         try @import("sequence_execution.zig").flush(self.root);
+        // The owner confirms native release before detaching a scoped
+        // transaction. A later read can expire after both already succeeded.
         try rollbackOwnedSession(self.session, id);
-        // Only a command-fenced coordinator owns an external completion
-        // outbox. An unscoped rollback has already proved non-admission and
-        // atomically detached its session; absence there is the expected
-        // result, not authority to skip a scoped decision or native ACK.
-        if (self.coordinator.context.sql_command_fence != null)
-            @import("../session/prepared_coordinator.zig").drainSessionCompletion(self.root.server, id, self.coordinator.context) catch |err| {
-                diagnoseImplicitFailure(.abort_delivery, @tagName(self.phase), self.mutation, err, null);
-                return err;
-            };
         self.session.transaction_id = null;
         self.phase = .done;
         // The selected coordinator has proved completion and released its
@@ -1940,6 +1933,18 @@ pub const Adapter = struct {
     /// Bind unique targets in one metadata epoch. Admission checks every logical
     /// target before projecting its physical permission alias.
     pub fn resolveMany(self: *Adapter, alloc: std.mem.Allocator, targets: []const system_catalog.Target, action: catalog.Action) ![]catalog.Table {
+        return self.resolveManyImpl(alloc, targets, action, null);
+    }
+
+    /// A buffered join retains the private inputs of each scan, including
+    /// keys and expressions absent from the output. Resolve all their roles
+    /// in one catalog read without applying one table's columns to another.
+    pub fn resolveManagedReads(self: *Adapter, alloc: std.mem.Allocator, targets: []const system_catalog.Target, projections: []const []const ast.Projection) ![]catalog.Table {
+        if (targets.len != projections.len) return error.InvalidSqlBackendResponse;
+        return self.resolveManyImpl(alloc, targets, .read, projections);
+    }
+
+    fn resolveManyImpl(self: *Adapter, alloc: std.mem.Allocator, targets: []const system_catalog.Target, action: catalog.Action, retained: ?[]const []const ast.Projection) ![]catalog.Table {
         const access = @import("authorization_runtime.zig");
         const sql_principal = try access.principal(self);
         for (targets) |target| {
@@ -1970,7 +1975,7 @@ pub const Adapter = struct {
         // An absent higher-priority search-path candidate is part of this read cut.
         self.revision = snapshot.revision;
         const bindings = try alloc.alloc(catalog.Table, targets.len);
-        for (targets, snapshot.tables, bindings) |target, resolved, *binding| {
+        for (targets, snapshot.tables, bindings, 0..) |target, resolved, *binding, i| {
             const table = resolved orelse {
                 // Legacy default.public physical tables can change without
                 // changing the logical namespace revision.
@@ -1978,9 +1983,13 @@ pub const Adapter = struct {
                 return error.TableNotFound;
             };
             if (table.managed_relational != null) {
+                const original = self.managed_plaintext_projections;
+                defer self.managed_plaintext_projections = original;
+                if (retained) |projections| self.managed_plaintext_projections = projections[i];
                 binding.* = try self.bindResolvedTable(alloc, target, table, snapshot.revision, action);
                 continue;
             }
+            if (retained != null) return error.CatalogGenerationChanged;
             const logical = try self.resourceForBinding(alloc, target, table.table_id);
             const native_rights = @import("authorization_runtime.zig").admittedNativeRights(self.identity.*, logical);
             const privileges = @import("antfly_local_sources").system_catalog_privileges.Access;
@@ -5424,7 +5433,7 @@ test "SQL implicit lock cleanup preserves uncertain receipts and never contradic
         root: *Adapter,
         failed_requests: usize = 0,
         failure: ?anyerror = null,
-        rollback_failure: bool = false,
+        rollback_failure: ?anyerror = null,
         aborted_inspection: bool = false,
         outcome: sql.CommitOutcome = .committed,
         commits: usize = 0,
@@ -5447,7 +5456,7 @@ test "SQL implicit lock cleanup preserves uncertain receipts and never contradic
             // The canceled statement cannot cancel its bounded cleanup loan.
             try self.coordinator.context.ensureActive();
             try self.root.context.ensureActive();
-            if (self.rollback_failure) return error.InjectedSessionStoreFailure;
+            if (self.rollback_failure) |err| return err;
         }
         fn named(_: *anyopaque, _: sql.Scope, _: sql.Id, _: []const u8) !void {
             return error.TestUnexpectedAuthorityAccess;
@@ -5514,24 +5523,33 @@ test "SQL implicit lock cleanup preserves uncertain receipts and never contradic
     try scope.finish();
     try std.testing.expectEqual(already_completed, fake.commits);
     try std.testing.expectEqual(@as(usize, 1), fake.rollbacks);
-    fake.rollbacks = 0;
     coordinator.context = context;
     root.context = context;
-    for ([_]bool{ true, false }) |rollback_failure| {
+    // A successful fenced owner has already drained native release and
+    // detached the connection. The adapter must not demand a second ACK.
+    session.transaction_id = id;
+    scope.phase = .active;
+    try std.testing.expectEqual(error.Canceled, scope.failure(error.ReadIndexTimeout));
+    try std.testing.expectEqual(@as(?sql.Id, null), session.transaction_id);
+    try std.testing.expectEqual(@as(?[32]u8, null), root.outcome_transaction_id);
+    try std.testing.expectEqual(.done, scope.phase);
+    try std.testing.expectEqual(@as(usize, 2), fake.rollbacks);
+    fake.rollbacks = 0;
+    for ([_]anyerror{ error.InjectedSessionStoreFailure, error.SqlTransactionOutcomeUnknown }) |rollback_failure| {
         fake.rollback_failure = rollback_failure;
         session.transaction_id = id;
         scope.phase = .active;
         root.outcome_transaction_id = null;
-        // A successful local ROLLBACK alone is insufficient: this fixture
-        // deliberately has no durable delivery ACK store. Both an uncertain
-        // rollback and a missing ACK must retain the same recovery identity.
+        // Both a failed decision and the owner's missing delivery ACK
+        // (pending_abort_cleanup) retain the attached recovery identity.
         try std.testing.expectEqual(error.SqlTransactionOutcomeUnknown, scope.failure(error.ReadIndexTimeout));
         try std.testing.expectEqualSlices(u8, &receipt, &root.outcome_transaction_id.?);
         try std.testing.expectError(error.Canceled, coordinator.context.ensureActive());
         try std.testing.expectError(error.Canceled, root.context.ensureActive());
-        try std.testing.expectEqual(@as(?sql.Id, if (rollback_failure) id else null), session.transaction_id);
+        try std.testing.expectEqual(@as(?sql.Id, id), session.transaction_id);
     }
     try std.testing.expectEqual(@as(usize, 2), fake.rollbacks);
+    fake.rollback_failure = null;
     scope.phase = .deciding;
     try std.testing.expectEqual(error.SqlTransactionOutcomeUnknown, scope.failure(error.StorageBusy));
     const uncertain = [_]anyerror{ error.SqlMutationOutcomeUnknown, error.SqlTransactionOutcomeUnknown, error.SqlSequenceOutcomeUnknown, error.RaftBatchWriteOutcomeUnknown, error.InvalidPreparedTransactionPhase, error.ExternalTransactionDecisionChanged, error.OutcomeUnknown, error.WriteOutcomeUnknown, error.CommitDecisionUnknown, error.DurabilityOutcomeUnknown, error.SessionLeaseLost, error.MetadataMutationOutcomeUnknown };
@@ -5586,7 +5604,6 @@ test "SQL implicit lock cleanup preserves uncertain receipts and never contradic
     // decision or clear the actual read ID after a failed detach reply.
     coordinator.context = .{};
     root.context = .{};
-    fake.rollback_failure = false;
     fake.aborted_inspection = true;
     const commits_before_read = fake.commits;
     const parent_receipt = std.fmt.bytesToHex(@as(sql.Id, @splat(0x73)), .lower);
@@ -5601,7 +5618,7 @@ test "SQL implicit lock cleanup preserves uncertain receipts and never contradic
         try scope.finish();
         try std.testing.expectEqual(commits_before_read, fake.commits);
     }
-    fake.rollback_failure = true;
+    fake.rollback_failure = error.InjectedSessionStoreFailure;
     session.transaction_id = id;
     scope.phase = .deciding;
     root.outcome_transaction_id = receipt;

@@ -787,6 +787,32 @@ pub const ExclusiveTransition = struct {
         _ = try reconcilePublishedGenerationExclusive(self.alloc, io_impl.io(), self.path, self.cleanup_scheduler);
     }
 
+    /// The caller has authenticated a terminal marker in the live tree.
+    /// A prepared exchange rolls back to the old generation, so the caller
+    /// must publish the terminal marker again. A committed exchange can
+    /// still owe cleanup after a crash or a lost worker submission.
+    pub fn confirmRetirement(self: *ExclusiveTransition) !bool {
+        try self.validate(self.path);
+        const io = self.io orelse return error.BackendRuntimeIoUnavailable;
+        var marker = try readPublicationMarker(self.alloc, io, self.path);
+        defer if (marker) |*value| value.deinit(self.alloc);
+        if (marker == null) {
+            // Clean retries must not enumerate every sibling in the replica.
+            const path = try cleanupIntentDirAlloc(self.alloc, self.path);
+            defer self.alloc.free(path);
+            var intents = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+                error.FileNotFound => return true,
+                else => return err,
+            };
+            defer intents.close(io);
+            var entries = intents.iterate();
+            if ((try entries.next(io)) == null) return true;
+        }
+        if (!try reconcilePublishedGenerationExclusive(self.alloc, io, self.path, self.cleanup_scheduler))
+            return error.GenerationDurabilityUncertain;
+        return if (marker) |value| value.phase == .committed else true;
+    }
+
     /// Stable, explicitly retained candidate for resumable offline conversion.
     /// The caller validates its durable job before opening any existing stage.
     pub fn resumeStaging(self: *ExclusiveTransition, job_id: []const u8) !StagedGeneration {
@@ -2945,9 +2971,21 @@ test "cleanup submission failure preserves a durable retry intent" {
     try std.testing.expect(pathExists(std.testing.io, stale_path));
     try std.testing.expect(pathExists(std.testing.io, intent_path));
 
-    try std.testing.expect(try reconcilePublishedGenerationExclusive(alloc, std.testing.io, live_path, null));
+    // A terminal retry can find the intent after the publication marker
+    // was cleared. Do not confirm cleanup when rescheduling still fails.
+    var manager = Manager.init(alloc);
+    defer manager.deinit();
+    var transition = try manager.beginExclusiveWithIo(live_path, std.testing.io);
+    defer transition.deinit();
+    transition.cleanup_scheduler = scheduler;
+    try std.testing.expectError(error.GenerationDurabilityUncertain, transition.confirmRetirement());
+    try std.testing.expect(pathExists(std.testing.io, stale_path));
+    try std.testing.expect(pathExists(std.testing.io, intent_path));
+    transition.cleanup_scheduler = null;
+    try std.testing.expect(try transition.confirmRetirement());
     try std.testing.expect(!pathExists(std.testing.io, stale_path));
     try std.testing.expect(!pathExists(std.testing.io, intent_path));
+    try std.testing.expect(try transition.confirmRetirement());
 }
 
 test "generation publication reclaims retired roots synchronously without a cleanup runtime" {

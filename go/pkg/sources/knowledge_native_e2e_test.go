@@ -282,9 +282,14 @@ func TestNativeSourceKnowledgeRecipeMigration(t *testing.T) {
 			if i > 0 {
 				want = "organization/contoso"
 			}
-			require.Eventually(t, func() bool {
+			require.EventuallyWithT(t, func(attempt *assert.CollectT) {
 				raw, err := QueryKnowledge(ctx, p, binding, query, "research")
-				return err == nil && strings.Contains(string(raw), want) && strings.Contains(string(raw), "a-owner") && strings.Contains(string(raw), "z-owner") && !strings.Contains(string(raw), "other-owner")
+				require.NoError(attempt, err)
+				result := string(raw)
+				require.Contains(attempt, result, want)
+				require.Contains(attempt, result, "a-owner")
+				require.Contains(attempt, result, "z-owner")
+				require.NotContains(attempt, result, "other-owner")
 			}, 45*time.Second, 100*time.Millisecond, "version %d serving generation %d", version, i)
 		}
 	}
@@ -307,9 +312,11 @@ func TestNativeSourceKnowledgeRecipeMigration(t *testing.T) {
 	if path := os.Getenv("ANTFLY_SOURCES_KNOWLEDGE_RESTART_STATE"); path != "" {
 		query.Start = []string{to}
 		for _, b := range bindings {
-			require.Eventually(t, func() bool {
+			require.EventuallyWithT(t, func(attempt *assert.CollectT) {
 				raw, err := QueryKnowledge(ctx, p, b, query, "research")
-				return err == nil && strings.Contains(string(raw), "a-owner") && strings.Contains(string(raw), "z-owner")
+				require.NoError(attempt, err)
+				require.Contains(attempt, string(raw), "a-owner")
+				require.Contains(attempt, string(raw), "z-owner")
 			}, 30*time.Second, 100*time.Millisecond)
 		}
 		require.NoError(t, writeJSON(path, knowledgeMigrationRestartState{Bindings: bindings, Request: query}, 2<<20))

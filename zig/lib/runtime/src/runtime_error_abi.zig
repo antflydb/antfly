@@ -1459,6 +1459,14 @@ pub const Detail = enum(c_int) {
     replication_slot_lease_changed = 1327,
     replication_cutover_authority_lost = 1328,
     invalid_replication_cutover_intent = 1329,
+    join_worker_owned_locally = 1330,
+    apply_storage_full = 1331,
+    invalid_index_activation_target = 1332,
+    conflicting_index_activation_target = 1333,
+    index_activation_target_conflict = 1334,
+    stale_index_activation_target = 1335,
+    runtime_status_publication_fenced = 1336,
+    storage_kernel_owner_transition_required = 1337,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2314,6 +2322,13 @@ pub fn statusFromError(err: anyerror) Status {
         error.WriteOutcomeUnknown => status(.retryable, .write_outcome_unknown),
         error.RaftBatchWriteOutcomeUnknown => status(.retryable, .raft_batch_write_outcome_unknown),
         error.RaftApplyWriterUnavailable => status(.retryable, .raft_apply_writer_unavailable),
+        error.ApplyStorageFull => status(.retryable, .apply_storage_full),
+        error.InvalidIndexActivationTarget => status(.invalid_argument, .invalid_index_activation_target),
+        error.ConflictingIndexActivationTarget => status(.conflict, .conflicting_index_activation_target),
+        error.IndexActivationTargetConflict => status(.conflict, .index_activation_target_conflict),
+        error.StaleIndexActivationTarget => status(.conflict, .stale_index_activation_target),
+        error.RuntimeStatusPublicationFenced => status(.retryable, .runtime_status_publication_fenced),
+        error.StorageKernelOwnerTransitionRequired => status(.retryable, .storage_kernel_owner_transition_required),
         error.SqlDatabaseInUse => status(.conflict, .sql_database_in_use),
         error.InvalidSqlRelationPersistence => status(.invalid_argument, .invalid_sql_relation_persistence),
         error.SqlRelationOwnerChanged => status(.conflict, .sql_relation_owner_changed),
@@ -2611,6 +2626,9 @@ pub fn statusFromError(err: anyerror) Status {
         error.InvalidPrimaryKeyPolicyBinding => status(.conflict, .invalid_primary_key_policy_binding),
         error.BackendRuntimeUnavailable => status(.retryable, .backend_runtime_unavailable),
         error.ApplicationDecoderUnavailable => status(.unavailable, .application_decoder_unavailable),
+        // A join route resolved to this owner. The coordinator must run
+        // the authorized local partition with the same read fence.
+        error.JoinWorkerOwnedLocally => status(.retryable, .join_worker_owned_locally),
         error.NativePrimaryRetired => status(.conflict, .native_primary_retired),
         error.InvalidManagedApplyIdentity => status(.conflict, .invalid_managed_apply_identity),
         error.ManagedRowOutsideRange => status(.conflict, .managed_row_outside_range),
@@ -3813,6 +3831,13 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .leader_unavailable => "LeaderUnavailable",
         .raft_batch_write_outcome_unknown => "RaftBatchWriteOutcomeUnknown",
         .raft_apply_writer_unavailable => "RaftApplyWriterUnavailable",
+        .apply_storage_full => "ApplyStorageFull",
+        .invalid_index_activation_target => "InvalidIndexActivationTarget",
+        .conflicting_index_activation_target => "ConflictingIndexActivationTarget",
+        .index_activation_target_conflict => "IndexActivationTargetConflict",
+        .stale_index_activation_target => "StaleIndexActivationTarget",
+        .runtime_status_publication_fenced => "RuntimeStatusPublicationFenced",
+        .storage_kernel_owner_transition_required => "StorageKernelOwnerTransitionRequired",
         .sql_database_in_use => "SqlDatabaseInUse",
         .invalid_sql_relation_persistence => "InvalidSqlRelationPersistence",
         .sql_relation_owner_changed => "SqlRelationOwnerChanged",
@@ -4053,6 +4078,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .invalid_primary_key_policy_binding => "InvalidPrimaryKeyPolicyBinding",
         .backend_runtime_unavailable => "BackendRuntimeUnavailable",
         .application_decoder_unavailable => "ApplicationDecoderUnavailable",
+        .join_worker_owned_locally => "JoinWorkerOwnedLocally",
         .native_primary_retired => "NativePrimaryRetired",
         .invalid_managed_apply_identity => "InvalidManagedApplyIdentity",
         .managed_row_outside_range => "ManagedRowOutsideRange",
@@ -4698,6 +4724,14 @@ test "decoder admission errors keep their identity across the runtime boundary" 
     try std.testing.expectEqual(error.ApplicationDecoderUnavailable, errorFromStatus(transported));
 }
 
+test "a routed local join worker keeps its exact dispatch detail" {
+    const value = statusFromError(error.JoinWorkerOwnedLocally);
+    try std.testing.expectEqual(@backingInt(Code.retryable), value.code);
+    try std.testing.expectEqual(@as(c_int, 1330), value.detail);
+    try std.testing.expectEqual(error.JoinWorkerOwnedLocally, errorFromStatus(value));
+    try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{ .code = @backingInt(Code.internal), .detail = value.detail }));
+}
+
 test "managed point errors preserve conflicts and ambiguous outcomes across callbacks" {
     const cases = .{
         .{ error.VersionConflict, Code.conflict },
@@ -5024,6 +5058,18 @@ test "native locking callback admission preserves retryable ordered apply identi
     try std.testing.expectEqual(@backingInt(Code.retryable), transported.code);
     try std.testing.expectEqual(error.RaftApplyWriterUnavailable, errorFromStatus(transported));
     try std.testing.expectEqual(@as(c_int, 1182), @backingInt(Detail.raft_apply_writer_unavailable));
+}
+
+test "replicated work retains a full projection separately from a busy writer" {
+    const wire = statusFromError(error.ApplyStorageFull);
+    try std.testing.expectEqual(@backingInt(Code.retryable), wire.code);
+    try std.testing.expectEqual(@as(c_int, 1331), wire.detail);
+    try std.testing.expectEqual(error.ApplyStorageFull, errorFromStatus(wire));
+    try std.testing.expectEqual(error.ApplyStorageFull, errorFromStableName("ApplyStorageFull").?);
+    try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{
+        .code = @backingInt(Code.internal),
+        .detail = wire.detail,
+    }));
 }
 
 test "scope retirement callback descriptors preserve exact lifecycle conflict and limit identities" {

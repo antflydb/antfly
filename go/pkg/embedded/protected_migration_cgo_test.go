@@ -83,6 +83,10 @@ func TestProtectedPlaintextMigrationAndHostedRestore(t *testing.T) {
 	if json.Unmarshal(receipt, &staged) != nil || staged.ID == "" {
 		t.Fatal("missing staged file ID")
 	}
+	before, err := db.PendingProtectedMigrationsJSON(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -92,8 +96,25 @@ func TestProtectedPlaintextMigrationAndHostedRestore(t *testing.T) {
 	db = open("source", true)
 	table = db.ProtectedTable("reports")
 	jobs, err := db.PendingProtectedMigrationsJSON(secret)
-	if err != nil || !bytes.Contains(jobs, []byte(staged.ID)) || !bytes.Contains(jobs, []byte(sourcePin)) {
-		t.Fatalf("missing staged copy: %v", err)
+	if err != nil || !bytes.Equal(jobs, before) {
+		t.Fatalf("migration reservation changed on reopen: %v", err)
+	}
+	var pending []struct {
+		FileID  string `json:"file_id"`
+		StageID string `json:"stage_id"`
+		Source  string `json:"source_sha256"`
+		State   string `json:"state"`
+	}
+	if err := json.Unmarshal(jobs, &pending); err != nil || len(pending) != 1 {
+		t.Fatalf("expected one migration reservation: %v", err)
+	}
+	job := pending[0]
+	if job.FileID != staged.ID || job.Source != sourcePin || job.State != "verified" {
+		t.Fatal("wrong staged copy")
+	}
+	stage, err := hex.DecodeString(job.StageID)
+	if err != nil || len(stage) != 16 || hex.EncodeToString(stage) != job.StageID {
+		t.Fatal("invalid migration stage ID")
 	}
 	if err := table.CancelPlaintextCopy(secret, staged.ID); err == nil {
 		t.Fatal("cancelled verified candidate")

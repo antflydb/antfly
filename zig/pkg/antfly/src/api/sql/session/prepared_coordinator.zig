@@ -23,7 +23,7 @@ const transactions = @import("../../transactions.zig");
 const http = @import("../../http_server.zig");
 const A = std.mem.Allocator;
 
-const ScopedFailureStage = enum { payload, cohort, lock_cohort, admit, prepare, recover, session, session_receipt, session_scope, session_outbox_ack, session_native_recover, session_index_scope, predecessor_resolve, predecessor_lock_release };
+const ScopedFailureStage = enum { payload, cohort, lock_cohort, admit, prepare, recover, session, session_receipt, session_scope, session_outbox_ack, session_native_recover, session_index_scope, predecessor_resolve, predecessor_lock_release, command, seal };
 var scoped_failure_stages: std.atomic.Value(u16) = .init(0);
 fn diagnoseScopedFailure(stage: ScopedFailureStage, err: anyerror, _: ?*std.builtin.StackTrace) void {
     if (comptime @import("builtin").mode == .debug) {
@@ -306,7 +306,7 @@ pub const Registry = struct {
             action.commit.commit_time_unix_us = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_us;
         if (action == .handoff) {
             if (try self.acknowledgeCatalogTarget(a, record)) return error.MetadataMutationOutcomeUnknown;
-            if (!try self.releaseScopeQuantum(a, record.identity)) return error.MetadataMutationOutcomeUnknown;
+            if (!try self.releaseScopeQuantum(a, record.identity, null)) return error.MetadataMutationOutcomeUnknown;
         }
         const owner = try record.identity.owner(a);
         const publication_receipt = switch (action) {
@@ -923,7 +923,7 @@ pub const Registry = struct {
         var nonce: [16]u8 = undefined;
         try self.server.embedding_provider_runtime.io.randomSecure(&nonce);
         const request: types.Request = .{ .admission = .{ .head = before.head, .nonce = nonce }, .incarnation = before.incarnation, .standalone = before.standalone, .actor = query.actor, .database = query.database, .backend = ref.backend, .operation = .{ .release_unadmitted = try seal.admissionRequest() } };
-        if (!try @import("data_locks.zig").beforeMetadataMutation(self.server, a, context, request)) return false;
+        if (!try @import("data_locks.zig").beforeScopeRelease(self.server, a, context, request, &before)) return false;
         const bytes = try self.server.source.systemCatalog(a, context, .{ .sql_lock_mutate = request });
         const result = (try std.json.parseFromSliceLeaky(?types.outcomes.Outcome, a, bytes, .{})) orelse return error.MetadataMutationOutcomeUnknown;
         _ = try result.result();
@@ -933,13 +933,33 @@ pub const Registry = struct {
         return after.superseded == true or after.scope != null and after.scope.?.transaction == null;
     }
 
+    const ReleaseObservation = struct {
+        cut: *const registry.Snapshot,
+        supersession_ready: bool,
+    };
+
     /// One journal quantum per recovery pass. Scope cleanup shares the same
     /// native decision registry and retains its terminal receipt until done.
-    fn releaseScopeQuantum(self: *@This(), a: A, identity: registry.Identity) !bool {
+    fn releaseScopeQuantum(self: *@This(), a: A, identity: registry.Identity, observed: ?ReleaseObservation) !bool {
         const ref = identity.lock_scope orelse return true;
+        const clock = @import("antfly_platform").time;
+        const start = if (comptime @import("builtin").mode == .debug) clock.monotonicNs() else 0;
+        var phase: enum { anchor, read, native, submit, outcome, confirm } = .anchor;
+        errdefer if (comptime @import("builtin").mode == .debug) {
+            std.log.debug("SQL scope release interrupted phase={s} elapsed_ms={d} remaining_ms={?d}", .{
+                @tagName(phase), (clock.monotonicNs() -| start) / std.time.ns_per_ms, self.context.remainingTimeoutMs() catch 0,
+            });
+        };
         const types = @import("../../../system_catalog/lock_authority.zig");
         var ready = false;
-        const anchor = try self.snapshotWithScopeCapability(a, .{ .operation = identity.operation_id }, &ready);
+        // Session recovery already read the immutable realm and the optional
+        // supersession capability. Named preparations need fresh receipt state.
+        // Always observe the actual lock scope and fence release at that head.
+        const anchor = if (observed != null and identity.kind == .session_commit) blk: {
+            ready = observed.?.supersession_ready;
+            break :blk observed.?.cut.*;
+        } else try self.snapshotWithScopeCapability(a, .{ .operation = identity.operation_id }, &ready);
+        try checkRealm(anchor, identity);
         var proof: ScopeProof = if (ready) .ready else .unknown;
         if (identity.kind == .named) for (anchor.receipts) |receipt| {
             if (receipt.status == .prepared and receipt.owner.eql(try identity.owner(a))) return true;
@@ -947,6 +967,7 @@ pub const Registry = struct {
         var context = self.context;
         context.setting_admin = true;
         const query = scopeRecoveryQuery(anchor, identity, ref);
+        phase = .read;
         const before = try self.observeRecoveryScope(a, context, query, &proof);
         const scope = before.scope orelse return if (before.superseded == true) true else error.InvalidSqlBackendResponse;
         // A completed sealed command is a permanent cleanup witness, even if
@@ -961,16 +982,24 @@ pub const Registry = struct {
         var nonce: [16]u8 = undefined;
         try self.server.embedding_provider_runtime.io.randomSecure(&nonce);
         const request: types.Request = .{ .admission = .{ .nonce = nonce, .head = before.head }, .incarnation = anchor.incarnation, .standalone = anchor.standalone, .actor = query.actor, .database = identity.database_id, .backend = ref.backend, .operation = .{ .release = expected } };
-        if (!try @import("data_locks.zig").beforeMetadataMutation(self.server, a, context, request)) return false;
+        phase = .native;
+        if (!try @import("data_locks.zig").beforeScopeRelease(self.server, a, context, request, &before)) return false;
+        phase = .submit;
         const result = try std.json.parseFromSliceLeaky(types.outcomes.Outcome, a, try self.server.source.systemCatalog(a, context, .{ .sql_lock_mutate = request }), .{});
+        phase = .outcome;
         _ = try result.result();
         self.server.sql_lock_work_pending.store(true, .release);
         self.anchor = null; // Scope progress advances the shared admission head.
+        phase = .confirm;
         const after = try self.observeRecoveryScope(a, context, query, &proof);
         return after.superseded == true or after.scope != null and after.scope.?.transaction == null and std.meta.eql(after.scope.?.released_transaction, @as(?types.scopes.Transaction, expected));
     }
     pub fn acknowledgeReceipt(self: *@This(), a: A, identity: registry.Identity) !void {
-        const scope_released = self.releaseScopeQuantum(a, identity) catch |err| {
+        return self.acknowledgeObservedReceipt(a, identity, null);
+    }
+
+    fn acknowledgeObservedReceipt(self: *@This(), a: A, identity: registry.Identity, observed: ?ReleaseObservation) !void {
+        const scope_released = self.releaseScopeQuantum(a, identity, observed) catch |err| {
             diagnoseScopedFailure(.session_scope, err, @errorReturnTrace());
             return err;
         };
@@ -997,12 +1026,13 @@ pub fn recoverSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []cons
 /// Drain only an already terminal local transaction's exact completion. This
 /// never admits a SQL body, scans the work queue, or changes its decision. An
 /// autocommit caller keeps its command loan until native scope release and ACK.
-pub fn drainSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, context: local.api_operation.RequestContext) !void {
+pub fn drainSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, request: local.api_operation.RequestContext) !void {
+    const context = if (request.deadline_ns == null) try @import("session.zig").completionContext(request) else request;
     const store = server.txn_sessions.durable orelse return error.SqlPreparedDurabilityUnavailable;
     var quanta: u8 = 0;
     while (true) {
         try context.ensureActive();
-        var state = (try store.loadInto(server.alloc, txn_id)) orelse return error.SqlTransactionNotActive;
+        var state = (try store.loadIntoControlled(server.alloc, txn_id, context)) orelse return error.SqlTransactionNotActive;
         defer state.deinit(server.alloc);
         if (!state.terminal_abort and state.terminal_commit == null) return error.SqlTransactionOutcomeUnknown;
         if (state.external_receipt_acknowledged) return;
@@ -1021,38 +1051,40 @@ pub fn drainSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, conte
 /// A sealed request can have a definite admission rejection while its old
 /// native locks still require several cancellation/release quanta. Finish only
 /// that persisted purpose; never rebuild its cohort or evaluate the SQL again.
-fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, expected_seal: []const u8, context: local.api_operation.RequestContext) !void {
-    var bounded = try context.platformDeadline();
-    // A single recovery pass is bounded separately. The same sealed
-    // transaction can require several passes to retire its lock directory.
-    const deadline = @import("antfly_platform").time.monotonicNs() +| @import("session.zig").cleanup_timeout_ns;
-    bounded.deadline_ns = @min(bounded.deadline_ns orelse deadline, deadline);
+fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, expected_seal: []const u8, rollback_owner: ?registry.Owner, context: local.api_operation.RequestContext) !session_completion.SealedObservation {
+    // Recovery may need several passes. Share one live client deadline
+    // across them, including re-observation after an uncertain response.
+    const bounded = try @import("session.zig").completionContext(context);
     const Driver = struct {
         server: *http.ApiHttpServer,
         txn_id: [16]u8,
         expected_seal: []const u8,
+        rollback_owner: ?registry.Owner,
         context: local.api_operation.RequestContext,
+        observation: session_completion.SealedObservation = .{},
 
         pub fn check(self: *@This()) !void {
             try self.context.ensureActive();
         }
         pub fn step(self: *@This()) !bool {
             const store = self.server.txn_sessions.durable orelse return error.SqlPreparedDurabilityUnavailable;
-            var state = (try store.loadInto(self.server.alloc, self.txn_id)) orelse return error.SqlTransactionNotActive;
+            var state = (try store.loadIntoControlled(self.server.alloc, self.txn_id, self.context)) orelse return error.SqlTransactionNotActive;
             defer state.deinit(self.server.alloc);
             const retained = state.external_preparation orelse return error.InvalidTransactionSessionRecord;
             if (!std.mem.eql(u8, retained, self.expected_seal)) return error.ExternalTransactionDecisionChanged;
             if (state.external_preparation_prepared) return error.SqlTransactionOutcomeUnknown;
-            if ((state.terminal_abort or state.terminal_commit != null) and state.external_receipt_acknowledged) return true;
-            try recoverSessionWithContext(self.server, self.txn_id, retained, false, state.terminal_abort, state.terminal_commit != null, self.context);
+            self.observation = .fromSession(state, self.expected_seal);
+            if (self.observation.acknowledged) return true;
+            try recoverSealedSession(self.server, self.txn_id, retained, false, state.terminal_abort, state.terminal_commit != null, self.rollback_owner, self.context);
             return false;
         }
         pub fn pause(self: *@This()) !void {
             try self.server.embedding_provider_runtime.io.sleep(.fromMilliseconds(1), .awake);
         }
     };
-    var driver: Driver = .{ .server = server, .txn_id = txn_id, .expected_seal = expected_seal, .context = bounded };
+    var driver: Driver = .{ .server = server, .txn_id = txn_id, .expected_seal = expected_seal, .rollback_owner = rollback_owner, .context = bounded };
     try session_completion.drainSealedSession(&driver);
+    return driver.observation;
 }
 
 const session_completion = @import("../../../sql/session_completion.zig");
@@ -1060,6 +1092,79 @@ pub const sessionRequiresPhysicalRecovery = session_completion.sessionRequiresPh
 pub const sessionPhysicalRecoveryFailure = session_completion.sessionPhysicalRecoveryFailure;
 
 fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []const u8, prepared: bool, aborted: bool, committed: bool, context: local.api_operation.RequestContext) !void {
+    return recoverSealedSession(server, txn_id, bytes, prepared, aborted, committed, null, context);
+}
+
+/// Both COMMIT and ROLLBACK seal a session_commit, even with no participants.
+/// Only the live rollback caller can identify an early abort. A recovery worker
+/// retains the existing admission deadline for a preparation of unknown intent.
+fn pendingAbort(a: A, identity: registry.Identity, receipt: registry.Receipt, record: registry.Record, rollback_owner: ?registry.Owner, now_ns: u64) !?registry.Action {
+    if (record.phase != .preparing or receipt.status != .pending) return null;
+    if (rollback_owner == null and identity.kind != .named and now_ns < identity.expires_at_unix_ns) return null;
+    const owner = try identity.owner(a);
+    if (rollback_owner) |requested| {
+        if (identity.kind != .session_commit or !requested.eql(owner)) return error.ExternalTransactionDecisionChanged;
+    }
+    if (!owner.eql(try record.identity.owner(a)) or !owner.eql(receipt.owner) or
+        receipt.kind != identity.kind or !std.mem.eql(u8, &receipt.txn_id, &identity.txn_id) or
+        !std.meta.eql(receipt.session, identity.session orelse return error.InvalidTransactionSessionRecord) or
+        !std.meta.eql(receipt.lock_scope, identity.lock_scope) or !std.mem.eql(u8, receipt.gid, identity.gid) or
+        receipt.decision != null or record.decision != null) return error.ExternalTransactionDecisionChanged;
+    return .{ .abort = try distributed.commitVersion(identity.begin_timestamp) };
+}
+
+test "SQL prepared native retirement resumes a lost rollback only for the sealed command" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const identity: registry.Identity = .{
+        .kind = .session_commit,
+        .session = .{ .owner_node_id = 2, .connection_id = @splat('a') },
+        .lock_scope = .{
+            .backend = .{ .incarnation = @splat(0x11), .id = @splat(8), .fence = 1 },
+            .command = .{ .sequence = 1, .nonce = @splat(9), .executor = @splat(10) },
+        },
+        .gid = "",
+        .database_id = 1,
+        .principal = .bootstrap,
+        .txn_id = @splat(2),
+        .operation_id = @splat(3),
+        .metadata_incarnation = @splat('1'),
+        .begin_timestamp = 10,
+        .expires_at_unix_ns = 1000,
+        .plan_digest = try registry.planDigest("[]"),
+        .manifest_digest = try registry.manifestDigest(a, &.{}, @splat('1')),
+    };
+    const owner = try identity.owner(a);
+    const admitted: registry.Record = .{ .identity = identity, .participants = &.{} };
+    const receipt: registry.Receipt = .{ .kind = identity.kind, .owner = owner, .txn_id = identity.txn_id, .session = identity.session.?, .lock_scope = identity.lock_scope, .gid = "", .status = .pending };
+    try receipt.validate();
+
+    // Admission survived, but the first abort proposal did not. A live
+    // read-only COMMIT and a restarted observer have the same empty cohort.
+    try std.testing.expect(try pendingAbort(a, identity, receipt, admitted, null, 999) == null);
+    const action = (try pendingAbort(a, identity, receipt, admitted, owner, 999)).?;
+    try std.testing.expectEqualDeep(action, (try pendingAbort(a, identity, receipt, admitted, null, 1000)).?);
+    const resolved = try registry.advance(a, admitted, admitted.revision, owner, action);
+    try std.testing.expectEqual(.aborted, resolved.decision.?.status);
+    try std.testing.expectEqual(try distributed.commitVersion(identity.begin_timestamp), resolved.decision.?.version);
+    // A lost decision reply cannot authorize another decision or overwrite
+    // a COMMIT that has reached PREPARED.
+    try std.testing.expect(try pendingAbort(a, identity, receipt, resolved, owner, 999) == null);
+    try std.testing.expectError(error.CatalogGenerationChanged, registry.advance(a, resolved, admitted.revision, owner, action));
+    const prepared = try registry.advance(a, admitted, admitted.revision, owner, .prepare);
+    try std.testing.expect(try pendingAbort(a, identity, receipt, prepared, owner, 999) == null);
+
+    var foreign = admitted;
+    foreign.identity.operation_id[0] ^= 1;
+    try std.testing.expectError(error.ExternalTransactionDecisionChanged, pendingAbort(a, identity, receipt, foreign, owner, 999));
+    try std.testing.expectError(error.ExternalTransactionDecisionChanged, pendingAbort(a, identity, receipt, admitted, try foreign.identity.owner(a), 999));
+    var replaced = receipt;
+    replaced.lock_scope.?.command.sequence += 1;
+    try std.testing.expectError(error.ExternalTransactionDecisionChanged, pendingAbort(a, identity, replaced, admitted, owner, 999));
+}
+
+fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []const u8, prepared: bool, aborted: bool, committed: bool, rollback_owner: ?registry.Owner, context: local.api_operation.RequestContext) !void {
     var region = std.heap.ArenaAllocator.init(server.alloc);
     defer region.deinit();
     const a = region.allocator();
@@ -1067,8 +1172,10 @@ fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes:
     if (!std.mem.eql(u8, &txn_id, &seal.identity.txn_id)) return error.InvalidTransactionSessionRecord;
     var source: Registry = .{ .server = server, .context = context, .database_id = seal.identity.database_id };
     source.actor = seal.actor;
-    const cut = try source.snapshot(a, .{ .operation = seal.identity.operation_id });
+    var supersession_ready = false;
+    const cut = try source.snapshotWithScopeCapability(a, .{ .operation = seal.identity.operation_id }, &supersession_ready);
     try Registry.checkRealm(cut, seal.identity);
+    const observed: Registry.ReleaseObservation = .{ .cut = &cut, .supersession_ready = supersession_ready };
     if (cut.receipts.len == 0) {
         if (!prepared and !aborted and !committed) {
             if (seal.identity.catalog_participant) |participant| {
@@ -1100,12 +1207,13 @@ fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes:
     } else {
         if (cut.receipts.len != 1) return error.InvalidSqlBackendResponse;
         if (cut.receipts[0].status == .pending) {
+            if (prepared or aborted or committed) return error.MetadataMutationOutcomeUnknown;
             if (cut.records.len != 1) return error.InvalidSqlBackendResponse;
             const record = cut.records[0];
             if (record.identity.catalog_participant) |participant| {
                 const now = @import("antfly_platform").time.realtimeNs();
                 if (record.phase == .preparing and now < record.identity.expires_at_unix_ns) {
-                    var state = (try server.txn_sessions.durable.?.loadInto(a, txn_id)) orelse return error.SqlTransactionNotActive;
+                    var state = (try server.txn_sessions.durable.?.loadIntoControlled(a, txn_id, context)) orelse return error.SqlTransactionNotActive;
                     defer state.deinit(a);
                     var plan = try transactions.parseCatalogExecutionPlan(a, state.execution_plan orelse return error.SqlRelationRecoveryIncomplete);
                     defer plan.deinit();
@@ -1120,12 +1228,12 @@ fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes:
                     return error.MetadataMutationOutcomeUnknown;
                 }
             }
-            // A private commit keeps its coordinator-owned preparation alive
-            // through the immutable admission deadline. The work controller
-            // completes vote collection and decides it; a session recovery
-            // pass must not replace that live purpose with an early abort.
-            if (record.phase == .preparing and (record.identity.kind == .named or @import("antfly_platform").time.realtimeNs() >= record.identity.expires_at_unix_ns))
-                _ = try Registry.advance(&source, a, record, .{ .abort = try distributed.commitVersion(record.identity.begin_timestamp) });
+            // A lost admission or abort reply can leave the exact operation
+            // preparing. Advance its observed revision only, then reread the
+            // receipt even when the CAS succeeded. Never infer local success.
+            if (try pendingAbort(a, seal.identity, cut.receipts[0], record, rollback_owner, @import("antfly_platform").time.realtimeNs())) |action| {
+                _ = Registry.advance(&source, a, record, action) catch |err| return if (rollback_owner != null) sessionPhysicalRecoveryFailure(err) else err;
+            }
             return error.MetadataMutationOutcomeUnknown;
         }
         if (seal.identity.kind == .session_commit) {
@@ -1162,7 +1270,7 @@ fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes:
             if (cut.receipts[0].progress == .indexing) {
                 // Row intents have resolved: release transactional locks while
                 // the independent index barrier remains durable recovery debt.
-                _ = source.releaseScopeQuantum(a, seal.identity) catch |err| {
+                _ = source.releaseScopeQuantum(a, seal.identity, observed) catch |err| {
                     diagnoseScopedFailure(.session_index_scope, err, @errorReturnTrace());
                     return err;
                 };
@@ -1171,7 +1279,7 @@ fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes:
         } else {
             _ = (try server.txn_sessions.recordExternalPreparationReceipt(server.alloc, txn_id, cut.receipts[0])) orelse return error.SqlTransactionNotActive;
         }
-        try source.acknowledgeReceipt(a, seal.identity);
+        try source.acknowledgeObservedReceipt(a, seal.identity, observed);
     }
     _ = (try server.txn_sessions.markExternalPreparationReceiptAcknowledged(server.alloc, txn_id)) orelse return error.SqlTransactionNotActive;
 }
@@ -1443,7 +1551,7 @@ pub fn recoverIdentifiedGraphAfterRouteChange(
     key: local.api_operation.ShardWriteIdentity,
 ) !?distributed.CommitOutcome {
     if (server.cfg.dag_preparation == null or tables.len != 1 or sync != .write) return null;
-    var batch = @import("../../table_writes.zig").routedDocumentBatch(tables[0], sync);
+    var batch = local.api_local_table_writes.routedDocumentBatch(tables[0], sync);
     batch.seed_report = null;
     if (!batch.hasOnlyOrdinaryDocumentEffects()) return null;
 
@@ -1500,7 +1608,7 @@ pub fn commitGraphMutation(
     var claimed_table: u64 = 0;
     const identified: ?registry.GraphRequest = if (context.batch_identity) |key| identified: {
         if (tables.len != 1 or sync != .write) return error.IdentifiedBatchUnsupported;
-        var batch = @import("../../table_writes.zig").routedDocumentBatch(tables[0], sync);
+        var batch = local.api_local_table_writes.routedDocumentBatch(tables[0], sync);
         batch.seed_report = null;
         if (!batch.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
         const request = try identifiedGraphRequest(scratch, tables[0].table_name, batch, key);
@@ -1856,7 +1964,7 @@ pub fn retirePopulationRead(server: *http.ApiHttpServer, user: ?http.Authenticat
     const lease = server.txn_sessions.tryAcquireCommitExecution(id) orelse return error.SqlWriteCapacityUnavailable;
     defer lease.release();
     const durable = server.txn_sessions.durable orelse return error.SqlPreparedDurabilityUnavailable;
-    var state = (try durable.loadInto(server.alloc, id)) orelse return error.SqlTransactionNotActive;
+    var state = (try durable.loadIntoControlled(server.alloc, id, context)) orelse return error.SqlTransactionNotActive;
     defer state.deinit(server.alloc);
     if (!try execution.Adapter.populationReadOnly(server.alloc, state)) return error.UnsupportedSqlExecution;
     return completeScoped(server, user, context, id, &.{}, false, true, null);
@@ -1919,7 +2027,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     var generation_cohort: ?Registry.GenerationRows.Cohort = null;
     defer if (generation_cohort) |*owned| owned.deinit();
     if (!abort and pending.entries.items.len != 0) {
-        generation_session = (try server.txn_sessions.durable.?.loadInto(a, id)) orelse return error.SqlTransactionNotActive;
+        generation_session = (try server.txn_sessions.durable.?.loadIntoControlled(a, id, context)) orelse return error.SqlTransactionNotActive;
         for (pending.entries.items) |entry|
             try @import("../catalog/catalog_auth.zig").authorizeTarget(server, user, a, entry.target);
         const entry = pending.entries.items[0];
@@ -1978,9 +2086,16 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         .manifest_digest = try registry.manifestDigest(a, cohort.manifest, std.fmt.bytesToHex(cut.incarnation, .lower)),
     };
     const seal: transactions.ExternalPreparationSeal = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = actor, .participants = cohort.manifest };
-    if (context.sql_completion) |completion| try completion.prepare_transaction(completion.ptr, id);
+    if (context.sql_completion) |completion| completion.prepare_transaction(completion.ptr, id) catch |err| {
+        diagnoseScopedFailure(.command, err, @errorReturnTrace());
+        return err;
+    };
     const participant_options = try preparationOptions(server, context);
-    var plan = (try server.txn_sessions.sealExternalPlanWithGuard(server.alloc, id, seal, encoded, guard)) orelse return error.SqlTransactionNotActive;
+    const rollback_owner: ?registry.Owner = if (abort) try identity.owner(a) else null;
+    var plan = (server.txn_sessions.sealExternalPlanWithGuard(server.alloc, id, seal, encoded, guard) catch |err| {
+        diagnoseScopedFailure(.seal, err, @errorReturnTrace());
+        return err;
+    }) orelse return error.SqlTransactionNotActive;
     defer plan.deinit();
     const bytes = plan.external_seal;
     // A zero-row transaction can still own transaction locks. It traverses the
@@ -2029,27 +2144,30 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     }
     // Exact native receipt adoption persists the terminal result before ACK.
     // Lost admission/reply and incomplete lock cleanup are owned by maintenance.
-    drainSealedSessionCompletion(server, id, bytes, context) catch |err| {
+    const completion = drainSealedSessionCompletion(server, id, bytes, rollback_owner, context) catch |err| observe: {
         // A deadline or lost authority still leaves the same sealed purpose
         // pending. Only an authenticated terminal journal below is definitive.
         diagnoseScopedFailure(.session, err, @errorReturnTrace());
+        var observed = (server.txn_sessions.durable.?.loadIntoControlled(server.alloc, id, context) catch return .{ .outcome = .unknown, .reconciliation_id = id }) orelse return .{ .outcome = .unknown, .reconciliation_id = id };
+        defer observed.deinit(server.alloc);
+        break :observe session_completion.SealedObservation.fromSession(observed, bytes);
     };
-    // Read the retained seal and terminal decision from ONE durable session
-    // observation. externalPreparationSeal is deliberately admission-only and
-    // refuses terminal sessions; it cannot be used to observe completion.
-    var observed = (server.txn_sessions.durable.?.loadInto(server.alloc, id) catch return .{ .outcome = .unknown, .reconciliation_id = id }) orelse return .{ .outcome = .unknown, .reconciliation_id = id };
-    defer observed.deinit(server.alloc);
-    const terminal = session_completion.sealedTerminalOutcome(observed, bytes);
+    const terminal = completion.outcome;
     if (terminal == .unknown) return .{ .outcome = .unknown, .reconciliation_id = id };
     // A terminal decision is durable before native lock retirement. Keep the
     // SQL command loan until its exact completion is acknowledged: otherwise a
     // successful ROLLBACK/COMMIT can leave locks visible to the next command.
-    if (!observed.external_receipt_acknowledged) drainSessionCompletion(server, id, context) catch return .{
-        // A namespace change must be visible before SQL emits COMMIT. The
-        // sealed decision remains authoritative and can be reconciled by ID.
-        .outcome = if (terminal == .aborted) .aborted else if (generation_cohort != null) .unknown else .committed_pending,
-        .pending_abort_cleanup = terminal == .aborted,
-        .reconciliation_id = id,
+    if (!completion.acknowledged) drainSessionCompletion(server, id, context) catch |err| {
+        if (comptime @import("builtin").mode == .debug) std.log.debug("SQL terminal cleanup pending outcome={s} err={s} remaining_ms={?d}", .{
+            @tagName(terminal), @errorName(err), context.remainingTimeoutMs() catch 0,
+        });
+        return .{
+            // A namespace change must be visible before SQL emits COMMIT. The
+            // sealed decision remains authoritative and can be reconciled by ID.
+            .outcome = if (terminal == .aborted) .aborted else if (generation_cohort != null) .unknown else .committed_pending,
+            .pending_abort_cleanup = terminal == .aborted,
+            .reconciliation_id = id,
+        };
     };
     if (generation_cohort != null and terminal == .committed_pending)
         return .{ .outcome = .unknown, .reconciliation_id = id };

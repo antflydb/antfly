@@ -20,7 +20,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -2018,39 +2017,66 @@ def test_identified_dag_reservation_rejects_after_index_removal(
 
 
 def _assign_dag_work_owners(cluster, session, table, snapshot, shards):
-    def acquire(group, voter):
-        return cluster.acquire_quepaxa_work(session, table, snapshot, group, voter)
+    groups = [int(shard["group_id"]) for shard in shards]
+    assert len(set(groups)) == len(groups) <= len(cluster.data_procs)
 
-    for preferred, shard in enumerate(shards):
-        group = int(shard["group_id"])
-        voters = (preferred,) + tuple(
-            voter for voter in range(len(cluster.data_procs)) if voter != preferred
+    def probe(voter):
+        return cluster.quepaxa_work_token(
+            session, table, snapshot, groups[voter], voter
         )
 
-        def find_owner():
-            return next((voter for voter in voters if acquire(group, voter)), None)
+    def aligned():
+        tokens = []
+        for voter, group in enumerate(groups):
+            token = probe(voter)
+            if token is None:
+                owner = cluster.wait_for_group_work_owner(
+                    session, table, group, snapshot=snapshot, timeout_s=20
+                )
+                if owner != voter:
+                    cluster.return_group_work_to(
+                        session, table, group, snapshot, voter, owner
+                    )
+                token = probe(voter)
+                if token is None:
+                    return False
+            tokens.append(token)
 
-        owner = wait_until(
-            find_owner, timeout_s=20, ready_when=lambda voter: voter is not None
-        )
-        assert owner is not None, cluster.debug_logs()
-        if owner == preferred:
-            continue
+        # Pausing one process to transfer a shard can also move an earlier
+        # shard off that process. Require overlapping, unchanged assignments
+        # for the entire roster, including the original authority on voter 0.
+        return all(probe(voter) == token for voter, token in enumerate(tokens))
 
-        # An already assigned voter can be healthy before the graph exists.
-        # Preserve a quorum while moving its work to the intended test voter.
-        former = cluster.data_procs[owner]
-        former.send_signal(signal.SIGSTOP)
-        try:
-            assert wait_until(lambda: acquire(group, preferred), timeout_s=20), (
-                cluster.debug_logs()
-            )
-        finally:
-            former.send_signal(signal.SIGCONT)
+    assert wait_until(aligned, timeout_s=20 * len(groups)), cluster.debug_logs()
 
-    # The workload depends on the two shards starting on different voters.
-    for voter, shard in enumerate(shards):
-        assert acquire(int(shard["group_id"]), voter), cluster.debug_logs()
+
+def test_dag_assignment_rechecks_shards_displaced_by_a_later_handoff():
+    class Cluster:
+        data_procs = (0, 1, 2)
+
+        def __init__(self):
+            self.owners = {10: 0, 20: 0}
+            self.moves = []
+
+        def quepaxa_work_token(self, session, table, snapshot, group, voter):
+            return (group, voter) if self.owners[group] == voter else None
+
+        def wait_for_group_work_owner(self, session, table, group, **kwargs):
+            return self.owners[group]
+
+        def return_group_work_to(self, session, table, group, snapshot, voter, owner):
+            assert self.owners[group] == owner
+            self.moves.append((group, voter))
+            self.owners[group] = voter
+            if group == 20:
+                self.owners[10] = 2
+
+    cluster = Cluster()
+    _assign_dag_work_owners(
+        cluster, None, "dag", {}, [{"group_id": 10}, {"group_id": 20}]
+    )
+    assert cluster.moves == [(20, 1), (10, 0)]
+    assert cluster.owners == {10: 0, 20: 1}
 
 
 @both_replication_backends

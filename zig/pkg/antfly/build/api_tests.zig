@@ -1302,7 +1302,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn participant fanout is bounded and concurrent",
             "distributed txn scoped follower redelivery",
             "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt",
-            "hosted participant bulk acknowledgements use typed transport and only definite legacy fallback",
+            "hosted participant bulk acknowledgements",
             "distributed txn bulk acknowledgement codec owns bounded participant identities and restore authority",
             "distributed txn coordinator abort retries only a confirmed pending decision within one deadline",
             "distributed txn abort fanout preserves durable ordering contact evidence and bounded recovery",
@@ -1498,6 +1498,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api http client preserves stale hierarchy cursor conflicts",
             "api http client preserves storage read contention across group read endpoints",
             "typed internal group reads preserve retryable resident storage failures",
+            "typed internal group reads discard a manifest list",
             "typed routed batch preserves forwarding cancellation and identity conflicts",
             "typed internal query workers preserve identity generation validation",
             "remote shard query phases propagate deadline and request cancellation",
@@ -1720,6 +1721,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = api_table_reads_docid_test_mod,
         .filters = &.{
             "typed internal group reads preserve retryable resident storage failures",
+            "typed internal group reads discard a manifest list",
+            "api http client model rotation observes manifest absence",
             "api http client preserves remote storage read contention",
         },
         .test_runner = .{
@@ -1745,7 +1748,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const api_internal_batch_outcome_tests = @import("linked_tests.zig").add(b, .{
         .name = "api-internal-batch-outcome-tests",
         .root_module = api_table_writes_docid_test_mod,
-        .filters = &.{"api http client requires explicit not-proposed marker and tracks delivery phase"},
+        .filters = &.{
+            "api http client requires explicit not-proposed marker and tracks delivery phase",
+            "api http client preserves committed visibility outcomes for forwarded raft batches",
+        },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-internal-batch-outcome-test", "Run forwarded batch outcome and admission classification regressions")
@@ -1757,6 +1763,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn coordinator never aborts after durable commit decision",
             "distributed txn coordinator abort retries only",
             "distributed txn abort fanout preserves",
+            "distributed txn acknowledgement windows",
+            "hosted participant bulk acknowledgements",
+            "distributed txn bulk acknowledgement codec",
             "distributed txn metadata recovery uses the same decision",
             "distributed txn retries an ambiguous coordinator decision",
             "distributed txn bounds unresolved coordinator decision",
@@ -2016,6 +2025,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const follower_recovery_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_writes_docid_tests.executable, &.{
         "distributed txn scoped follower redelivery",
         "distributed txn abort fanout",
+        "distributed txn acknowledgement windows",
+        "hosted participant bulk acknowledgements",
+        "distributed txn bulk acknowledgement codec",
         "distributed txn coordinator never aborts after durable commit decision",
     });
     follower_recovery_run.addArg("--require-no-skips");
@@ -2165,6 +2177,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "provisioned table write source runtime status serves cached snapshot during active same-table work",
             "provisioned table write source runtime status still serves unrelated table snapshot while source mutex is busy",
             "provisioned table write source best effort publish does not advertise lock contention as an empty table",
+            "artifact repair shard run request",
             "hosted repair defers work without draining replay on a resumed page",
             "hosted repair observes a real terminal shard without dispatching it",
             "hosted repair dispatch reaches a later shard with document replay parked",

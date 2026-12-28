@@ -59,7 +59,7 @@ pub const Observation = union(enum) {
             inline else => |receipt| receipt.source_receipt_mldsa87,
         };
         const bytes = encoded orelse return error.ReplicationCutoverAuthorityLost;
-        _ = try detached.decodeSignature(try signatureBytes(bytes));
+        try detached.requireCanonicalSlice(bytes);
     }
 };
 pub const Driver = struct {
@@ -73,16 +73,14 @@ pub const Driver = struct {
     };
 
     pub fn observation(self: @This(), a: A, table: []const u8, request: Request, context: Context) !?Observation {
-        return Boundary.call("observe", self.boundary_dispatch, self.observe, .{ self.ptr, a, table, request, context });
+        const observed = (try Boundary.call("observe", self.boundary_dispatch, self.observe, .{ self.ptr, a, table, request, context })) orelse return null;
+        // The internal RPC returns this directly, before routed consumption.
+        try observed.requireRequest(request);
+        return observed;
     }
 };
 
 const detached = @import("../metadata/hybrid_proof.zig").detached;
-
-fn signatureBytes(encoded: []const u8) !*const detached.EncodedSignature {
-    if (encoded.len != @sizeOf(detached.EncodedSignature)) return error.Forbidden;
-    return encoded[0..@sizeOf(detached.EncodedSignature)];
-}
 
 // Bind the existing signed commitment without changing the terminal roster
 // digest. A retry after activation can re-attest the same durable grant.

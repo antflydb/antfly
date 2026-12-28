@@ -2258,12 +2258,12 @@ pub fn acceptRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, conte
     const bytes = try std.json.Stringify.valueAlloc(alloc, request, .{});
     defer alloc.free(bytes);
     if (bytes.len > journal.max_command_bytes) return error.CatalogCommandTooLarge;
-    try store.validateRelationalIndexSourceAcceptance(svc.metadata_group_id, bytes);
+    const preflight = try store.validateRelationalIndexSourceAcceptance(svc.metadata_group_id, bytes);
     try context.ensureActive();
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .accept_relational_index_delivery = bytes });
+    const receipt = if (preflight.submit) try svc.proposeTransitionCommandWithReceipt(.{ .accept_relational_index_delivery = bytes }) else null;
     svc.unlockCatalogMutation();
     gate_held = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
+    if (receipt) |pending| try commit_receipt.awaitReceipt(svc, context, pending, .workflow);
     const observed = store.relationalIndexSourceAcceptanceStatusJson(alloc, svc.metadata_group_id, journal.Query.from(request)) catch return error.MetadataMutationOutcomeUnknown;
     errdefer alloc.free(observed);
     var parsed = std.json.parseFromSlice(journal.Status, alloc, observed, .{}) catch return error.MetadataMutationOutcomeUnknown;
@@ -2287,12 +2287,12 @@ pub fn completeRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, con
     const bytes = try std.json.Stringify.valueAlloc(alloc, request, .{});
     defer alloc.free(bytes);
     if (bytes.len > journal.max_completion_bytes) return error.CatalogCommandTooLarge;
-    try store.validateRelationalIndexSourceCompletion(svc.metadata_group_id, bytes);
+    const preflight = try store.validateRelationalIndexSourceCompletion(svc.metadata_group_id, bytes);
     try context.ensureActive();
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .complete_relational_index_source = bytes });
+    const receipt = if (preflight.submit) try svc.proposeTransitionCommandWithReceipt(.{ .complete_relational_index_source = bytes }) else null;
     svc.unlockCatalogMutation();
     gate_held = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
+    if (receipt) |pending| try commit_receipt.awaitReceipt(svc, context, pending, .workflow);
     const observed = store.relationalIndexSourceAcceptanceStatusJson(alloc, svc.metadata_group_id, request.query) catch return error.MetadataMutationOutcomeUnknown;
     errdefer alloc.free(observed);
     var parsed = std.json.parseFromSlice(journal.Status, alloc, observed, .{}) catch return error.MetadataMutationOutcomeUnknown;
@@ -2659,7 +2659,7 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
     if (!context.fk_generation_publication_authority) return error.Forbidden;
     try requested.validateShape();
     if (requested.child_receipt) |receipt| {
-        if (receipt.root_attestation != null and (receipt.action == .cancel or !requested.hasHybridChildProof()))
+        if (receipt.root_attestation != null and (!receipt.action.attestsChildRoot() or !requested.hasHybridChildProof()))
             return error.InitialChildRootReceiptChanged;
     }
     try context.ensureActive();
@@ -2696,7 +2696,7 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
         .replace_native_child_store => protocol.store_root_replacement_version,
         else => 0,
     };
-    const native_initial = if (command.plan) |plan| plan.retirement_scope == .hosted_store and plan.child.sql_persistence != null else if (command.child_receipt) |receipt| receipt.native_position != null else false;
+    const native_initial = command.requiresNativeChildActivation();
     const proof_minimum = @max(if (command.parent_boot_loss != null) protocol.parent_boot_loss_version else if (command.remote_parent_loss) protocol.remote_parent_loss_version else if (command.lost_native_boot != null) protocol.lost_initial_child_version else @as(u16, 0), if (native_initial) ProofPolicy.native_initial_child.version() else @as(u16, 0), if (command.hasHybridChildProof()) GroupFloor.initial_child.version() else @as(u16, 0), fkGenerationProofMinimum(null, command.parent_receipt));
     const minimum = @max(ordinary_minimum, owner_minimum, guarded_minimum, fence_minimum, proof_minimum, receipt_minimum, cancel_minimum, native_begin_minimum, adoption_minimum);
     if (proof_minimum != 0) try @import("../metadata/service.zig").ensureDurableDecoderActivation(svc, context, proof_minimum);

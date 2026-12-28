@@ -15,3 +15,4 @@
 
 pub const fs_paths = @import("fs_paths.zig");
 pub const threaded_io_limits = @import("threaded_io_limits.zig");
+pub const snapshot_files = @import("snapshot_files.zig");

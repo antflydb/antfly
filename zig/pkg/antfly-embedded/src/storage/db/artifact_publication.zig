@@ -1002,7 +1002,10 @@ pub const Rejection = enum(u8) {
         };
     }
 };
-pub const Rejected = struct { publication_digest: Digest, applied_index: u64, reason: Rejection };
+// An ordered page may stop at the sender's time budget. Its bounds let a
+// receiver rediscover the same page, but cannot certify any local work.
+pub const RetryPage = struct { before: Digest, visits: u32, bytes: u32 };
+pub const Rejected = struct { publication_digest: Digest, applied_index: u64, reason: Rejection, page: ?RetryPage = null };
 const receipt_prefix = "\x00\x00__artifact_publication__:receipt:";
 const receipt_bytes = 4 + 32 + 32 + 8 + 8 + Position.encoded_len + 32 + 32;
 const input_prefix = "\x00\x00__artifact_publication__:input:";
@@ -1358,8 +1361,35 @@ pub fn rejectionKey(command: Command) RejectionKey {
     return rejectionSlotKey(command, .retry);
 }
 
-fn rejectionSlotKey(command: Command, slot: RejectionSlot) [receipt_prefix.len + 33]u8 {
+fn rejectionSlotKey(command: Command, slot: RejectionSlot) RejectionKey {
+    // Completion controls have no sources or producer name. Their receiver
+    // may need to finish many ordered commands after physical adoption. Keep
+    // one retry per document and pass, independent of other control replies.
+    if (slot == .retry and command.mode == .complete_streams and command.completion != null) {
+        const page = command.completion.?;
+        return completionRetryKey(command.namespace, command.authority_epoch, page.group_producers, page.document_key);
+    }
     return rejectionKeyForSource(command, responseSource(command), slot);
+}
+
+fn completionRetryKey(namespace: Namespace, epoch: u64, grouped: bool, document: []const u8) RejectionKey {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly-artifact-completion-retry-v1\x00");
+    hash.update(&namespace);
+    number(&hash, epoch);
+    number(&hash, @intFromBool(grouped));
+    bytes(&hash, document);
+    var key: RejectionKey = undefined;
+    @memcpy(key[0..receipt_prefix.len], receipt_prefix);
+    hash.final(key[receipt_prefix.len..][0..32]);
+    key[key.len - 1] = @backingInt(RejectionSlot.retry);
+    return key;
+}
+
+pub fn completionRetryPage(txn: anytype, active: Authority, document: []const u8) !?RetryPage {
+    const key = completionRetryKey(active.namespace, active.epoch, false, document);
+    const rejection = (try readRejectionSlot(txn, &key, .retry)) orelse return null;
+    return rejection.page;
 }
 
 /// A separate bounded response slot must never overwrite accepted provenance
@@ -1371,6 +1401,18 @@ pub fn stageRejection(txn: anytype, command: Command, index: u64, reason: Reject
     raw[4] = @backingInt(reason);
     @memcpy(raw[5..37], &command.publication_digest);
     std.mem.writeInt(u64, raw[37..45], index, .little);
+    if (reason == .baseline_pending and command.mode == .complete_streams and !command.completion.?.group_producers) {
+        const page = command.completion.?;
+        try page.validate();
+        var pending: [117]u8 = undefined;
+        @memcpy(pending[0..4], "ACR1");
+        @memcpy(pending[4..45], raw[4..45]);
+        @memcpy(pending[45..77], &page.before);
+        std.mem.writeInt(u32, pending[77..81], page.visits, .little);
+        std.mem.writeInt(u32, pending[81..85], page.bytes, .little);
+        std.crypto.hash.Blake3.hash(pending[0..85], pending[85..117], .{});
+        return txn.put(&rejectionKey(command), &pending);
+    }
     std.crypto.hash.Blake3.hash(raw[0..45], raw[45..77], .{});
     if (reason != .graph_cycle) return txn.put(&rejectionSlotKey(command, .retry), &raw);
     _ = try stageCycleSlot(txn, command, responseSource(command), .cycle, index, &raw);
@@ -1461,8 +1503,27 @@ pub fn rejected(txn: anytype, command: Command) !?Rejected {
 }
 
 fn matchingRetryRejection(txn: anytype, command: Command) !?Rejected {
-    const response = (try readRejectionSlot(txn, &rejectionSlotKey(command, .retry), .retry)) orelse return null;
+    const response = (try readRejectionSlot(txn, &rejectionKey(command), .retry)) orelse blk: {
+        // Older stores shared one response slot across all completion pages.
+        // A newer scoped response always wins, even for a different digest.
+        if (command.mode != .complete_streams) return null;
+        break :blk (try readRejectionSlot(txn, &rejectionKeyForSource(command, responseSource(command), .retry), .retry)) orelse return null;
+    };
     return if (std.mem.eql(u8, &command.publication_digest, &response.publication_digest)) response else null;
+}
+
+/// Clear only the accepted command in the same transaction as its effects.
+/// A matching historical receipt must not resurface after scoped deletion.
+pub fn clearRetryRejection(txn: anytype, command: Command) !void {
+    try clearMatchingRetrySlot(txn, rejectionKey(command), command.publication_digest);
+    if (command.mode == .complete_streams) {
+        try clearMatchingRetrySlot(txn, rejectionKeyForSource(command, responseSource(command), .retry), command.publication_digest);
+    }
+}
+
+fn clearMatchingRetrySlot(txn: anytype, key: RejectionKey, digest: Digest) !void {
+    const response = (try readRejectionSlot(txn, &key, .retry)) orelse return;
+    if (std.mem.eql(u8, &digest, &response.publication_digest)) try txn.delete(&key);
 }
 
 pub fn rejectedAt(txn: anytype, key: RejectionKey, publication_digest: Digest) !?Rejected {
@@ -1480,15 +1541,24 @@ fn readRejectionSlot(txn: anytype, key: []const u8, slot: RejectionSlot) !?Rejec
         error.NotFound => return null,
         else => return err,
     };
-    if (raw.len != 77 or !std.mem.eql(u8, raw[0..4], "APX1")) return error.ArtifactCatalogCorrupt;
+    const retry = raw.len == 117 and std.mem.eql(u8, raw[0..4], "ACR1");
+    if (!retry and (raw.len != 77 or !std.mem.eql(u8, raw[0..4], "APX1"))) return error.ArtifactCatalogCorrupt;
     var digest: Digest = undefined;
-    std.crypto.hash.Blake3.hash(raw[0..45], &digest, .{});
-    if (!std.mem.eql(u8, &digest, raw[45..77])) return error.ArtifactCatalogCorrupt;
+    const end = raw.len - digest.len;
+    std.crypto.hash.Blake3.hash(raw[0..end], &digest, .{});
+    if (!std.mem.eql(u8, &digest, raw[end..])) return error.ArtifactCatalogCorrupt;
     const reason = std.enums.fromInt(Rejection, raw[4]) orelse return error.ArtifactCatalogCorrupt;
     const index = std.mem.readInt(u64, raw[37..45], .little);
     if (index == 0) return error.ArtifactCatalogCorrupt;
     if ((reason == .graph_cycle) != (slot != .retry)) return error.ArtifactCatalogCorrupt;
-    return .{ .publication_digest = raw[5..37].*, .applied_index = index, .reason = reason };
+    var rejected_page: ?RetryPage = null;
+    if (retry) {
+        const visits = std.mem.readInt(u32, raw[77..81], .little);
+        const size = std.mem.readInt(u32, raw[81..85], .little);
+        if (reason != .baseline_pending or visits == 0 or visits > 128 or size == 0 or size > 64 * 1024) return error.ArtifactCatalogCorrupt;
+        rejected_page = .{ .before = raw[45..77].*, .visits = visits, .bytes = size };
+    }
+    return .{ .publication_digest = raw[5..37].*, .applied_index = index, .reason = reason, .page = rejected_page };
 }
 
 pub fn readReceipt(txn: anytype, command: Command, source: Source) !?Receipt {
@@ -1589,7 +1659,7 @@ pub fn stageSelectedReceipts(txn: anytype, command: Command, input_digest: Diges
     }
     // A successful retry supersedes its temporary rejection, atomically with
     // acceptance. Do not erase another command's response in the shared slot.
-    if (try matchingRetryRejection(txn, command) != null) try txn.delete(&rejectionSlotKey(command, .retry));
+    try clearRetryRejection(txn, command);
 }
 
 pub fn validateRequest(alloc: std.mem.Allocator, request: anytype) !void {
@@ -1675,7 +1745,10 @@ pub const WorkToken = owner_abi.ArtifactWorkToken;
 
 pub const Dispatcher = struct {
     pub fn catalogRevision(self: Dispatcher) u64 {
-        return @atomicLoad(u64, self.catalog_revision orelse return 0, .acquire);
+        const revision = self.catalog_revision orelse return 0;
+        // A single-threaded wasm32 reader has no concurrent publisher and
+        // cannot issue a 64-bit atomic load. Keep the full revision width.
+        return if (comptime @import("builtin").single_threaded) revision.* else @atomicLoad(u64, revision, .acquire);
     }
 
     const named = @import("../named_callback.zig");
@@ -1785,6 +1858,17 @@ pub const Dispatcher = struct {
         };
     }
 };
+
+test "ordered artifact inventory producer dispatch keeps all catalog revision bits" {
+    var owner: u8 = 0;
+    var dispatcher = Dispatcher{ .ptr = &owner };
+    try std.testing.expectEqual(0, dispatcher.catalogRevision());
+    var revision: u64 = (@as(u64, 1) << 40) + 7;
+    dispatcher.catalog_revision = &revision;
+    try std.testing.expectEqual(revision, dispatcher.catalogRevision());
+    revision += 1;
+    try std.testing.expectEqual(revision, dispatcher.catalogRevision());
+}
 
 test "ordered artifact inventory producer dispatch backpressure is not terminal inference failure" {
     const Harness = struct {
@@ -2355,7 +2439,14 @@ pub fn stageCoverage(alloc: std.mem.Allocator, txn: anytype, command: Command, c
 pub fn stageCoverageForSources(alloc: std.mem.Allocator, txn: anytype, scope: Authority, sources: []const Source, mutations: []const Mutation, coverage: []const Coverage) !void {
     const epoch = @import("artifact_coverage_epoch.zig");
     const layout = @import("artifact_coverage_layout.zig").Layout;
+    if (coverage.len == 0) return;
+    const ranges = @import("range_state.zig");
+    const owned = try ranges.loadRangeTxn(alloc, txn);
+    defer ranges.freeRange(alloc, owned);
     for (coverage) |item| {
+        // A late publication or census can still have valid evidence for a
+        // retained row. Only the current owner can change its coverage.
+        if (!owned.contains(item.document_key)) continue;
         var produced = false;
         for (item.artifact_keys) |key| {
             const present = for (mutations) |effect| {
@@ -2708,9 +2799,8 @@ test "ordered artifact inventory final materialization observes activation in it
     try requireLegacyMaterialization(&txn, "private-worker-heartbeat");
 }
 
-test "ordered artifact inventory publication coverage is point bounded idempotent and accounts sibling streams" {
-    const alloc = std.testing.allocator;
-    const Txn = struct {
+fn publicationTestTxn() type {
+    return struct {
         rows: std.StringHashMap([]u8),
         pub fn deinit(self: *@This()) void {
             var iterator = self.rows.iterator();
@@ -2736,7 +2826,145 @@ test "ordered artifact inventory publication coverage is point bounded idempoten
             std.testing.allocator.free(old.value);
         }
     };
-    var txn: Txn = .{ .rows = std.StringHashMap([]u8).init(alloc) };
+}
+
+test "ordered artifact inventory completion retries survive interleaved documents and historical replies" {
+    const alloc = std.testing.allocator;
+    var txn: publicationTestTxn() = .{ .rows = std.StringHashMap([]u8).init(alloc) };
+    defer txn.deinit();
+    const anchor = try @import("group_source_identity.zig").anchor(alloc, 7, @splat(1), @splat(2));
+    defer alloc.free(anchor);
+    var activation: Command = .{ .mode = .activate, .namespace = @splat(1), .authority_epoch = 1, .catalog_digest = @splat(2), .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
+    activation.publication_digest = activation.digest();
+    var first = activation;
+    first.mode = .complete_streams;
+    first.completion = .{ .document_key = anchor, .visits = 1, .bytes = 1024, .before = @splat(1), .after = @splat(2) };
+    first.publication_digest = first.digest();
+    var grouped = first;
+    grouped.completion.?.group_producers = true;
+    grouped.publication_digest = grouped.digest();
+    var second = first;
+    second.completion.?.document_key = "";
+    second.publication_digest = second.digest();
+    for ([_]Command{ activation, first, grouped, second }) |command| try command.validate(alloc);
+
+    // Reconstruct the old shared slot without changing the APX1 encoding.
+    const historical = rejectionKeyForSource(first, responseSource(first), .retry);
+    try std.testing.expectEqualDeep(historical, rejectionKey(activation));
+    var prior = activation;
+    prior.publication_digest = first.publication_digest;
+    try stageRejection(&txn, prior, 4, .baseline_pending);
+    try std.testing.expectEqual(@as(usize, 77), (try txn.get(&historical)).len);
+    try std.testing.expectEqual(@as(u64, 4), (try rejected(&txn, first)).?.applied_index);
+    try std.testing.expectEqual(null, try rejected(&txn, second));
+    try std.testing.expectEqual(null, try rejected(&txn, grouped));
+
+    var next = first;
+    next.completion.?.after = @splat(3);
+    next.publication_digest = next.digest();
+    try stageRejection(&txn, next, 5, .baseline_pending);
+    try std.testing.expectEqual(null, try rejected(&txn, first));
+    try clearRetryRejection(&txn, first);
+    try std.testing.expectEqual(@as(u64, 5), (try rejected(&txn, next)).?.applied_index);
+    try std.testing.expectError(error.NotFound, txn.get(&historical));
+
+    try stageRejection(&txn, second, 6, .baseline_pending);
+    try stageRejection(&txn, grouped, 7, .baseline_pending);
+    try stageRejection(&txn, activation, 8, .stale_catalog);
+    try stageRejection(&txn, second, 9, .baseline_pending);
+    try std.testing.expectEqual(@as(usize, 4), txn.rows.count());
+    const active: Authority = .{ .namespace = activation.namespace, .epoch = activation.authority_epoch, .catalog_digest = activation.catalog_digest };
+    try std.testing.expectEqualDeep(RetryPage{ .before = @splat(1), .visits = 1, .bytes = 1024 }, (try completionRetryPage(&txn, active, "")).?);
+    try std.testing.expectEqual(null, try completionRetryPage(&txn, active, "another"));
+    const slot = rejectionKey(second);
+    var damaged = (try txn.get(&slot))[0..117].*;
+    damaged[77] ^= 1;
+    try txn.put(&slot, &damaged);
+    try std.testing.expectError(error.ArtifactCatalogCorrupt, completionRetryPage(&txn, active, ""));
+    std.crypto.hash.Blake3.hash(damaged[0..85], damaged[85..117], .{});
+    try txn.put(&slot, &damaged);
+    try std.testing.expectError(error.ArtifactCatalogCorrupt, completionRetryPage(&txn, active, ""));
+    try stageRejection(&txn, second, 9, .baseline_pending);
+    try std.testing.expectEqual(@as(u64, 5), (try rejected(&txn, next)).?.applied_index);
+    try std.testing.expectEqual(@as(u64, 9), (try rejectedAt(&txn, rejectionKey(second), second.publication_digest)).?.applied_index);
+    try clearRetryRejection(&txn, second);
+    try clearRetryRejection(&txn, second);
+    try std.testing.expectEqual(null, try rejected(&txn, second));
+    try std.testing.expectEqual(@as(u64, 7), (try rejected(&txn, grouped)).?.applied_index);
+    try std.testing.expectEqual(@as(u64, 8), (try rejected(&txn, activation)).?.applied_index);
+    try std.testing.expectEqual(@as(u64, 5), (try rejected(&txn, next)).?.applied_index);
+}
+
+test "ordered artifact inventory guarded merge counts selected receiver outcomes once" {
+    const a = std.testing.allocator;
+    var txn: publicationTestTxn() = .{ .rows = std.StringHashMap([]u8).init(a) };
+    defer txn.deinit();
+    const configs = [_]@import("types.zig").IndexConfig{
+        .{ .name = "profiles", .kind = .dense_vector, .coverage_generation = 8, .config_json =
+        \\{"field":"embedding","dims":8,"external":true,"embedding_name":"profiles","algorithm":"leann","leann":{"vector_storage":"persistent"}}
+        },
+        .{ .name = "generated", .kind = .dense_vector, .coverage_generation = 9, .config_json =
+        \\{"field":"content","dims":3,"embedding_name":"generated","publication_policy":"atomic","generator":{"kind":"dense_embedding","source_field":"content","artifact_name":"generated_chunks","embedding_name":"generated"}}
+        },
+    };
+    const raw =
+        \\[{"kind":"embedding","name":"generated","source_field":"content","expected_dims":3}]
+    ;
+    const produced = try keys.embeddingArtifactKeyForDocumentAlloc(a, "a", "generated");
+    defer a.free(produced);
+    const skipped = try keys.embeddingArtifactKeyForDocumentAlloc(a, "b", "generated");
+    defer a.free(skipped);
+    var proof: @import("artifact_producer_provenance.zig").Proof = .{
+        .namespace = @splat(1),
+        .authority_epoch = 7,
+        .catalog_digest = @splat(2),
+        .producer_kind = .index,
+        .producer_name = "generated",
+        .producer_generation = 9,
+        .producer_artifact_name = "generated",
+        .publication_digest = undefined,
+        .input_digest = undefined,
+        .sources = &.{
+            .{ .document_key = "a", .content_digest = @splat(1), .timestamp = 1, .input_position = null },
+            .{ .document_key = "b", .content_digest = @splat(2), .timestamp = 2, .input_position = null },
+            .{ .document_key = "c", .content_digest = @splat(3), .timestamp = 3, .input_position = null },
+        },
+        .artifact_sources = &.{},
+        .effects = &.{
+            .{ .family = .base_vector, .key = produced, .source_index = 0, .value_digest = @splat(5), .value_bytes = 32 },
+            .{ .family = .base_vector, .key = skipped, .source_index = 1, .value_digest = null, .value_bytes = 0 },
+        },
+        .origin = .{ .source_pin = @splat(3), .namespace = @splat(4), .binding = .{ .epoch = 2, .digest = @splat(5), .semantic_digest = @splat(6), .effect_protocol = 17 }, .publication_digest = @splat(7), .input_digest = @splat(8), .proof_checksum = @splat(9), .selected_bitmap = &.{3} },
+    };
+    proof.input_digest = proof.inputCommand().inputDigest();
+    proof.publication_digest = proof.adoptionDigest();
+    try proof.validatePortableShape(a);
+    const epoch = @import("artifact_coverage_epoch.zig");
+    const scope = epoch.forCommand(proof.inputCommand());
+    const transitions = try @import("guarded_vector_merge.zig").adoptionCoverage(a, a, &configs, raw, proof);
+    defer a.free(transitions);
+    try std.testing.expectError(error.ArtifactCoverageBaselinePending, stageCoverageForSources(a, &txn, scope, proof.sources, &.{}, transitions));
+    const outcomes = @import("artifact_coverage_layout.zig").Layout.outcomes;
+    for (outcomes) |tag| {
+        const key = try epoch.counter(a, scope, "generated", 9, tag);
+        defer a.free(key);
+        try txn.put(key, &@as([8]u8, @splat(0)));
+    }
+    try stageCoverageForSources(a, &txn, scope, &.{}, &.{}, &.{.{ .index_name = "generated", .generation = 9, .document_key = "z", .outcome = .produced }});
+    for (0..2) |_| try stageCoverageForSources(a, &txn, scope, proof.sources, &.{}, transitions);
+    for (outcomes, [_]u64{ 2, 1, 0 }) |tag, expected| {
+        const key = try epoch.counter(a, scope, "generated", 9, tag);
+        defer a.free(key);
+        try std.testing.expectEqual(expected, try keys.decodeDerivedCoverageOutcomeCount(try txn.get(key)));
+    }
+    const unselected = try epoch.marker(a, scope, "generated", 9, "c");
+    defer a.free(unselected);
+    try std.testing.expectError(error.NotFound, txn.get(unselected));
+}
+
+test "ordered artifact inventory publication coverage is point bounded idempotent and accounts sibling streams" {
+    const alloc = std.testing.allocator;
+    var txn: publicationTestTxn() = .{ .rows = std.StringHashMap([]u8).init(alloc) };
     defer txn.deinit();
     const first = try keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc", "a");
     defer alloc.free(first);

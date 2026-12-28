@@ -42,6 +42,7 @@ pub const NativeRetirementStatusRequest = struct {
 };
 
 pub const Request = union(enum) {
+    split_vectors: @import("../../split_embeddings.zig").Capture,
     sql_relation_binding: void,
     native_retirement_status: NativeRetirementStatusRequest,
     publication_capture_outbox: @import("../../../../system_catalog/logical_replication_capacity.zig").Observation,

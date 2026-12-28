@@ -154,7 +154,9 @@ fn fetchPreparedPublicationReceipt(self: *ApiHttpServer, a: std.mem.Allocator, u
     var cancellation = http_common.RequestCancellation.fromToken(context.cancellation);
     const timeout = @min(wire.max_budget_ms, (try context.remainingTimeoutMs()) orelse wire.max_budget_ms);
     if (timeout == 0) return error.DeadlineExceeded;
-    return client.fetchGroupControlReceipt(kind.Result(), uri, group, table, kind.suffix(), if (capacity) wire.max_capacity_request_bytes else wire.max_outbox_request_bytes, request, timeout, &cancellation);
+    const result = try client.fetchGroupControlReceipt(kind.Result(), uri, group, table, kind.suffix(), if (capacity) wire.max_capacity_request_bytes else wire.max_outbox_request_bytes, request, timeout, &cancellation);
+    try kind.requireLiveEncoding(result);
+    return result;
 }
 
 fn fetchRemoteReplicationReceipt(self: *ApiHttpServer, a: std.mem.Allocator, uri: []const u8, table: []const u8, request: ReplicationReceipts.Request, context: api_operation.RequestContext) !?ReplicationReceipts.Observation {

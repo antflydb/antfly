@@ -130,6 +130,14 @@ pub const Data = struct {
     routes_digest: Digest,
     parts: Parts,
 
+    /// Target claims and the source closure are admitted in the same metadata
+    /// transaction. They must all match that decision's signing policy.
+    pub fn requireTargetPolicy(self: Data, hybrid: bool) !void {
+        for (self.parts.items) |part| {
+            if ((part.target.claim_mldsa87 != null) != hybrid) return error.InvalidPrivateIndexClaimReceipt;
+        }
+    }
+
     /// Stable logical acceptance identity, independent of physical re-attestation
     /// and target creation cuts. Current authority still requires digest()/proof
     /// verification; this hash alone never authenticates delivery.
@@ -208,6 +216,7 @@ pub const Owned = struct {
 
     pub fn countersign(self: *Owned, proof: publication.RootProof, pq: *const keys.PqIdentity) !void {
         if (self.closure_mldsa87 != null) return error.InvalidPrivateIndexClaimReceipt;
+        try self.data.requireTargetPolicy(true);
         const logical = try self.data.digest();
         self.closure_mldsa87 = try hybrid_proof.signAlloc(.index_source_closure, self.alloc, pq, proof, logical, logical);
     }

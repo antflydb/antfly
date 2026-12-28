@@ -18,7 +18,8 @@ const std = @import("std");
 // Version 2 additionally enforces managed privacy sources and read fences.
 /// v1: artifact sources; v2: privacy serving; v3: opaque index alias catalog state;
 /// v4: lifecycle-scoped alias deletion validators.
-pub const artifact_sources_protocol_version: u16 = 4;
+pub const split_vector_protocol_version: u16 = 5;
+pub const artifact_sources_protocol_version: u16 = split_vector_protocol_version;
 /// The store understands native HBC authority markers, WAL recovery, and the
 /// fail-closed placement contract used during rolling upgrades.
 pub const dense_native_storage_protocol_version: u16 = 1;
@@ -125,16 +126,21 @@ pub const PrivacyAuthority = union(enum) {
 };
 pub const PrivacyWork = struct { table: TableRecord, authority: PrivacyAuthority };
 pub const TableDefinition = TableRecord;
+pub const TableDefinitionApplyOutcome = enum { accepted, rejected, unknown };
 
 /// Runtime progress has no effect on routing, planning, or owner definitions.
 /// The ordinary full-definition CAS still supplies concurrency protection.
 pub fn privacyProgressOnly(a: std.mem.Allocator, before: TableRecord, after: TableRecord) !bool {
+    return try privacyChange(a, before, after) != .definition;
+}
+
+pub fn privacyChange(a: std.mem.Allocator, before: TableRecord, after: TableRecord) !@import("antfly_local_sources").privacy_catalog.Change {
     // Unchanged CAS commands also drive resolver namespace maintenance.
-    if (tableDefinitionsEqual(before, after)) return false;
+    if (tableDefinitionsEqual(before, after)) return .definition;
     var immutable = after;
     immutable.indexes_json = before.indexes_json;
-    if (!tableDefinitionsEqual(before, immutable)) return false;
-    return @import("antfly_local_sources").privacy_catalog.progressOnly(a, before.indexes_json, after.indexes_json);
+    if (!tableDefinitionsEqual(before, immutable)) return .definition;
+    return @import("antfly_local_sources").privacy_catalog.classifyChange(a, before.indexes_json, after.indexes_json);
 }
 
 /// Policy installation acknowledges an immutable resource version. Worker

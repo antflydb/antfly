@@ -20,9 +20,11 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from socketserver import BaseServer
 from typing import TypeVar
 
@@ -30,6 +32,28 @@ import requests
 
 HTTP_SERVER_POLL_INTERVAL_S = 0.02
 T = TypeVar("T")
+
+
+def write_private_fixture(path: Path, value: dict | str) -> None:
+    """Publish a complete owner-only file, including when replacing a public inode."""
+    pending = tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        delete=False,
+    )
+    staging = Path(pending.name)
+    try:
+        with pending:
+            if isinstance(value, str):
+                pending.write(value)
+            else:
+                json.dump(value, pending)
+        staging.replace(path)
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
 
 
 class PhaseTimings:
@@ -278,9 +302,9 @@ def wait_for_schema_validation(client, path, token, logs, *, failure=False):
                 timeout=min(10, remaining),
             )
         except (requests.ConnectionError, requests.Timeout):
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.1)
+            # Retain the most recent receipt and voter diagnostics when the
+            # final read consumes the deadline.
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
             continue
         last_response = observed.status_code
         if observed.status_code in (503, 504) and time.monotonic() < deadline:
@@ -344,13 +368,67 @@ def wait_for_ddl_restore(cluster, session, statement, receipt):
     )
 
 
+def precommit_batch_retry_delay(response) -> float | None:
+    """Return the server's backoff only for a definite batch refusal or abort."""
+    if response.status_code not in (409, 503):
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or payload.get("retryable") is not True:
+        return None
+    code = payload.get("code")
+    if response.status_code == 409:
+        if code != "integrity_topology_busy":
+            return None
+    elif code not in (
+        "transaction_precommit_read_unavailable",
+        "transaction_precommit_aborted",
+        "constraint_activation_pending",
+    ):
+        return None
+    if any(
+        payload.get(field) is not None
+        for field in (
+            "transaction_id",
+            "mutation_outcome",
+            "admission_outcome",
+            "catalog_receipt",
+            "ddl_receipt",
+        )
+    ):
+        return None
+    status = payload.get("status")
+    if status is not None and not (
+        code == "transaction_precommit_aborted" and status == "aborted"
+    ):
+        return None
+    delay_ms = payload.get("retry_after_ms", 1000)
+    if type(delay_ms) is not int or not 0 <= delay_ms <= 2**32 - 1:
+        return None
+    return max(0.1, delay_ms / 1000)
+
+
+def _idle_without_sql_result(diagnostic):
+    return (
+        diagnostic.get("retryable") is True
+        and diagnostic.get("transaction_status") == "idle"
+        and "rows" not in diagnostic
+        and "rows_affected" not in diagnostic
+        and diagnostic.get("mutation_outcome") is None
+        and diagnostic.get("admission_outcome") is None
+        and diagnostic.get("status") is None
+        and diagnostic.get("catalog_receipt") is None
+        and diagnostic.get("ddl_receipt") is None
+        and diagnostic.get("transaction_id") is None
+    )
+
+
 def ddl_publication_pending(diagnostic):
     return (
-        diagnostic.get("code") == "53300"
-        and diagnostic.get("retryable") is True
-        and diagnostic.get("transaction_status") == "idle"
-        and diagnostic.get("transaction_id") is None
-        and diagnostic.get("ddl_receipt") is None
+        _idle_without_sql_result(diagnostic)
+        and diagnostic.get("code") == "53300"
         and diagnostic.get("message")
         == "The relation catalog publication is not ready to authorize this DDL. "
         "No schema change was admitted. Wait for catalog publication, "
@@ -358,20 +436,45 @@ def ddl_publication_pending(diagnostic):
     )
 
 
+def ddl_statement_not_applied(diagnostic):
+    """A lock error alone cannot prove that a DDL statement did not take effect."""
+    message = (
+        "The database was busy with competing work; the statement was not applied."
+    )
+    return (
+        _idle_without_sql_result(diagnostic)
+        and diagnostic.get("code") == "55P03"
+        and diagnostic.get("message")
+        in (message, message + " Retry the complete statement after a bounded delay.")
+    )
+
+
 def retryable_precommit_read(diagnostic):
     """Match the idle SQL precommit diagnostic without a transaction or DDL receipt."""
     message = "A consistent SQL statement read is temporarily unavailable."
     return (
-        diagnostic.get("code") == "53300"
-        and diagnostic.get("retryable") is True
-        and diagnostic.get("transaction_status") == "idle"
-        and "rows" not in diagnostic
-        and "rows_affected" not in diagnostic
-        and diagnostic.get("catalog_receipt") is None
-        and diagnostic.get("ddl_receipt") is None
-        and diagnostic.get("transaction_id") is None
+        _idle_without_sql_result(diagnostic)
+        and diagnostic.get("code") == "53300"
         and diagnostic.get("message")
         in (message, message + " Retry the complete statement after a bounded delay.")
+    )
+
+
+def retryable_catalog_rebind(diagnostic):
+    """Only a refused statement without an outcome can bind a fresh catalog."""
+    message = (
+        "The table or policy definition changed before the statement could complete."
+    )
+    return (
+        isinstance(diagnostic, dict)
+        and _idle_without_sql_result(diagnostic)
+        and diagnostic.get("code") == "40001"
+        and diagnostic.get("message")
+        in (
+            message,
+            message
+            + " Prepare the statement again against the current schema and policies.",
+        )
     )
 
 
@@ -396,6 +499,7 @@ def execute_distributed_sql(
     *,
     restart_read_snapshot=False,
     retry_precommit_read=False,
+    reprepare_sequence=False,
     diagnostic_label=None,
     allowed_error_code=None,
     timeout_s=30,
@@ -412,6 +516,14 @@ def execute_distributed_sql(
         response = session.post(
             origin + "/sql", json={"statement": statement}, timeout=20
         )
+        if reprepare_sequence and response.status_code == 409:
+            # Only setup DDL opts in. The lost-reply mutation and receipt
+            # lookup must remain single operations with their original nonce.
+            assert statement.startswith("CREATE SEQUENCE ")
+            diagnostic = response.json()
+            if retryable_catalog_rebind(diagnostic):
+                last_refusal = (409, diagnostic["code"], diagnostic["message"])
+                return None
         if restart_read_snapshot and response.status_code == 409:
             # These recovery reads are whole autocommit statements without
             # effects. Follow the API's explicit snapshot restart result.

@@ -77,16 +77,10 @@ pub fn Mutations(comptime Session: type) type {
             defer session.end();
             const store = session.store;
             const group = session.group_id;
-            const unsigned = native == protocol.native_primary_restore_cleanup_version;
-            // A signed submission can raise the floor after an unsigned
-            // admission. Preserve the original outcome for the same key.
-            if (unsigned and try store.nativeRestoreManifestRequired(group))
-                return (try store.getRestoreJobRecord(a, group, key)) orelse error.NativeRestoreManifestRequired;
-            // An absent key is not an admission proof. Replicated apply
-            // arbitrates concurrent creates and checks the manifest floor.
+            // Replicated apply arbitrates concurrent creates. A retry reads
+            // the original durable outcome even after the source disappears.
             try session.commit(command);
             if (try store.getRestoreJobRecord(a, group, key)) |committed| return committed;
-            if (unsigned and try store.nativeRestoreManifestRequired(group)) return error.NativeRestoreManifestRequired;
             return error.RestoreJobCommitNotApplied;
         }
 

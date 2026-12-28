@@ -8260,12 +8260,25 @@ export interface components {
             /** @description Fingerprint of the ML-DSA-87 store-root verifier to enroll or observe. */
             pq_key_id?: string;
         };
+        StoreRootEnrollmentRequestIdentity: {
+            metadata_incarnation: string;
+            /** Format: int64 */
+            node_id: number;
+            /** Format: int64 */
+            store_id: number;
+            /** @description Decimal u128 string; never pass through a floating-point JSON number. */
+            root_incarnation: string;
+            /** @description Ed25519 public key in lowercase hex. */
+            public_key: string;
+            /** @description Fingerprint of the ML-DSA-87 store-root verifier to enroll or observe. */
+            pq_key_id: string;
+        };
         StoreRootMldsa87Binding: {
             public_key: string;
             signature: string;
         };
         StoreRootEnrollmentRequest: {
-            identity: components["schemas"]["StoreRootEnrollmentIdentity"];
+            identity: components["schemas"]["StoreRootEnrollmentRequestIdentity"];
             /** @description Ed25519 proof-of-possession signature in lowercase hex. */
             signature: string;
             /** @description ML-DSA-87 proof bound to the required identity.pq_key_id fingerprint. */

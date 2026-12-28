@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Collect a candidate inventory for verify_retained_backup_keys.py from stopped Raft voters."""
+"""Collect a candidate retained-key inventory from stopped Raft voters or operator journals."""
 
 import argparse
 import json
@@ -23,16 +23,26 @@ import sys
 import subprocess
 
 from collect_vector_inventory import ReplicaIndexes
+from recovery import metadata_auth
 from recovery import replica_envelopes
-from recovery.envelope_rotation import standalone_control_inventory
+from recovery.authority import pin_file, read_bytes
+from recovery.envelope_rotation import (
+    checkpoint_journal_inventory,
+    standalone_control_inventory,
+)
 from recovery.evidence import (
     pin_inventory_file as _pin,
+    unique_fields,
     validate_data_root,
     enrollment_envelopes,
 )
 from recovery.generations import recovery_generation, current_generations
 from recovery.key_dependency import valid_transfer_scope, validate_wal_owner
 from recovery.replica_directories import (
+    DATA_JOBS,
+    job_directory,
+    jobs_present,
+    transaction_sessions,
     group_projection,
     root_directories,
     table_directories,
@@ -95,6 +105,8 @@ def _projections(root, owner, data, primary, position, cache, layouts, copies):
     parts = validate_wal_owner(owner)
     disk = root.parent.parent
     targets = root_directories(parts[1])
+    if jobs_present(disk, DATA_JOBS):
+        targets.append(job_directory(DATA_JOBS, transaction_sessions(parts[1]).owner))
     targets.append(group_projection(parts[1], int(parts[2])))
     for target in targets:
         directory = disk / target.path
@@ -138,6 +150,43 @@ def _profiles(entries, roots, label):
     return profiles
 
 
+def _journal(entry, position, inputs, layouts):
+    """Only import the envelope from a successful local recovery preview.
+
+    This is candidate inventory. The separate retained verifier still opens
+    the envelope and all WAL controls with the independently approved owner.
+    """
+    directory, owner, filename = entry
+    root = Path(directory).absolute()
+    if root in layouts:
+        raise ValueError("duplicate operator journal")
+    pins = pin_file(filename)
+    inputs.extend(pins)
+    report = json.loads(read_bytes(pins, limit=65536), object_pairs_hook=unique_fields)
+    if (
+        not isinstance(report, dict)
+        or report.get("failure", True) is not None
+        or report.get("confirmed", True) is not None
+        or not isinstance(report.get("binding"), dict)
+        or not isinstance(report["binding"].get("ref"), dict)
+        or not isinstance(report.get("next"), dict)
+        or report["next"].get("ref") != report["binding"]["ref"]
+        or type(report.get("generation")) is not int
+        or not 0 < report["generation"] < 2**64
+        or type(report["next"].get("generation")) is not int
+        or report["next"]["generation"] != report["generation"]
+    ):
+        raise ValueError("expected a recovered managed-checkpoint preview")
+    snapshot = directory_envelope_members(root, track_payloads=True)
+    envelopes, _, _, snapshots = snapshot
+    if envelopes != {root / "directory.key"} or snapshots:
+        raise ValueError("expected a dedicated operator journal")
+    layouts[root] = snapshot
+    return checkpoint_journal_inventory(
+        root, owner, report.get("journal"), ref=f"operator-{position}"
+    )
+
+
 def collect(
     voters,
     *,
@@ -145,6 +194,7 @@ def collect(
     retired_members=(),
     retained=(),
     tables=(),
+    checkpoint_journals=(),
     voter_profiles=(),
     apply_profiles=(),
     antfly=None,
@@ -152,11 +202,12 @@ def collect(
     retained_wals=(),
     retained_checkpoints=(),
     replica_envelopes_pin=None,
+    auth_roots=(),
     digest_cache=None,
 ):
-    """Collect envelopes and all live and retained snapshots under the supplied node roots."""
+    """Collect voter snapshots and independently retained operator directories."""
     register = replica_envelopes.EnvelopeRegister.load(replica_envelopes_pin)
-    if members is None and (retired_members or retained or register):
+    if members is None and (retired_members or retained or (register and voters)):
         raise ValueError("retained disks require an independent --members roster")
     roster = ReplicaRoster(members, retired_members) if members is not None else None
     group = None
@@ -204,6 +255,13 @@ def collect(
     )
     layouts = {}
     table_groups = {}
+    auth = metadata_auth.catalog_auth_roots(auth_roots)
+    auth_pins = {}
+    mounts = {}
+    auth_nodes = {}
+    disks = {root.parent.parent for root in profiles}
+    if not auth.keys() <= disks:
+        raise ValueError("auth root without a declared Raft primary disk")
     inputs = []
     copies = []
     # A locked rotation can re-scan immediately after a batch. The cache is
@@ -282,11 +340,48 @@ def collect(
                 copies,
             )
 
+        disk = root.parent.parent
+        if profiles:
+            sibling = metadata_auth.default_data_auth(disk, auth_pins)
+            configured = auth.pop(disk, None)
+            if configured:
+                path, profile = configured
+                if (sibling and sibling != path) or any(
+                    path.is_relative_to(d) or d.is_relative_to(path)
+                    for d in (*disks, *mounts)
+                ):
+                    raise ValueError("misplaced or overlapping Raft auth root")
+                mount, extra = metadata_auth.collect_mount(path)
+                node = validate_wal_owner(owner)[3]
+                if auth_nodes.setdefault(mount.owner, node) != node:
+                    raise ValueError("auth identity claimed by multiple voters")
+                mounts[path] = mount
+                layouts[path] = extra
+                key = path / "directory.key"
+                _, digest = _pin(key, extra[2][key], cache)
+                row = dict(
+                    ref=f"voter-{position}/auth/directory.key",
+                    path=str(key),
+                    owner=mount.owner,
+                    format="directory_key",
+                    sha256=digest,
+                    recovery_profile=profile,
+                )
+                copies.append(row)
+                copies.extend(standalone_control_inventory(row))
         if register is not None:
             register.disk(copies[start:], retained=archived)
 
+    for position, entry in enumerate(checkpoint_journals):
+        journal = _journal(entry, position, inputs, layouts)
+        if register is not None:
+            register.disk(journal, retained=True)
+        copies.extend(journal)
+
     manifest = {"version": 1, "copies": copies}
-    inventory(json.dumps(manifest))
+    inventory(json.dumps(manifest), mount_pins=auth_pins)
+    metadata_auth.require_data_auth(copies, Path(), auth_pins)
+    inputs.extend(auth_pins.items())
     for root, (_, _, snapshot, _) in roots.items():
         if directory_envelope_members(root) != snapshot:
             raise ValueError("voter layout changed during collection")
@@ -303,20 +398,34 @@ def collect(
             raise ValueError("Raft replica directory changed during collection")
     if any(path.is_symlink() for path, _ in inputs) or not current_generations(inputs):
         raise ValueError("Raft enrollment changed during collection")
+    for mount in mounts.values():
+        mount.check_publication()
     indexes.finish()
     if register is not None:
         register.finish()
     return manifest
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--voter",
         action="append",
         nargs=3,
-        required=True,
+        default=[],
         metavar=("NODE_ROOT", "WAL_OWNER", "TRANSFER_SCOPE"),
+    )
+    parser.add_argument(
+        "--checkpoint-journal",
+        action="append",
+        nargs=3,
+        default=[],
+        metavar=("DIRECTORY", "OWNER", "PREVIEW_JSON"),
+        help=(
+            "stopped operator directory and successful antfly storage managed-checkpoint "
+            "preview output. Audit each directory with --directory-envelope-root, "
+            "--directory-keyring and --require-key-descriptors"
+        ),
     )
     parser.add_argument(
         "--members",
@@ -359,13 +468,18 @@ def main():
     )
     ReplicaIndexes.add_arguments(parser)
     replica_envelopes.add_arguments(parser)
-    args = parser.parse_args()
+    metadata_auth.add_arguments(parser)
+    args = parser.parse_args(argv)
+    if not args.voter and not args.checkpoint_journal:
+        parser.error("expected --voter or --checkpoint-journal")
     try:
         result = collect(
             args.voter,
+            checkpoint_journals=args.checkpoint_journal,
             members=args.members,
             retired_members=args.retired_members,
             replica_envelopes_pin=args.replica_envelopes,
+            auth_roots=args.auth_root,
             retained=args.retained,
             tables=args.table,
             voter_profiles=args.voter_profiles,

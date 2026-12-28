@@ -8,6 +8,7 @@ from hosted_catalog_recovery import (
     REQUEST_DISPATCH_UNAVAILABLE,
     check_register_history,
     definite_write_rejection,
+    unknown_stateless_conflict,
 )
 
 
@@ -48,6 +49,20 @@ class RegisterHistoryTest(unittest.TestCase):
     def test_read_cannot_return_a_value_no_writer_submitted(self):
         with self.assertRaises(AssertionError):
             check_register_history([write(1, 0, 1), read(2, 2, 3)])
+
+    def test_unknown_stateless_conflicts_require_explicit_nonretryable_outcome(self):
+        self.assertTrue(unknown_stateless_conflict(409, b"write outcome unknown"))
+        problem = {"code": "transaction_outcome_unknown", "retryable": False}
+        self.assertTrue(unknown_stateless_conflict(409, json.dumps(problem).encode()))
+        self.assertFalse(unknown_stateless_conflict(503, b"write outcome unknown"))
+        for body in (
+            b"batch transaction conflicted",
+            b'{"code":"transaction_outcome_unknown"}',
+            b'{"code":"transaction_outcome_unknown","retryable":true}',
+            b'{"details":{"code":"transaction_outcome_unknown"},"retryable":false}',
+            json.dumps({**problem, "status": "committed"}).encode(),
+        ):
+            self.assertFalse(unknown_stateless_conflict(409, body), body)
 
     def test_no_retry_on_ambiguous_write_errors(self):
         for body in (

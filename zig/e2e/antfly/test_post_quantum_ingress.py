@@ -34,10 +34,12 @@ from helpers import wait_until
 from recovery_files import assert_voter_no_cleartext, embedded_markers
 from process_lifecycle import metadata_quorum_leader_id
 from test_backup_restore import (
+    PgwireBackupCluster,
     ThreeByThreeBackupCluster,
     _assert_group_local_rows,
     _assert_table_protection,
     _batch_cluster_docs_when_writable,
+    _check_reopened_catalog_account,
     _create_cluster_table_when_admitted,
     _lookup_doc_from_url,
     _seed_cluster_docs_when_writable,
@@ -253,6 +255,7 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
     if not Path(binary).is_file():
         pytest.skip("Set ANTFLY_BIN to a built Antfly server")
     server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    client_binary = os.environ.get("ANTFLY_TLS_CLIENT_BIN", binary)
     success = False
     try:
         with harness.LoopbackPortReservations("127.0.0.1") as ports:
@@ -324,7 +327,7 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
                         "ANTFLY_AGENT_MODE": "1",
                     }
                     cli_env.pop("ANTFLY_TOKEN", None)
-                    command = [binary, "sql", "--statement", "SELECT 4242"]
+                    command = [client_binary, "sql", "--statement", "SELECT 4242"]
                     native = subprocess.run(
                         command, env=cli_env, capture_output=True, text=True, timeout=40
                     )
@@ -415,6 +418,87 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
         success = True
     finally:
         server.stop(test_failed=not success)
+
+
+def _register_checkpoint_node(
+    client, admin_urls, leader, node_id, deadline, rediscover
+):
+    while True:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, f"metadata writes stalled at node {node_id}"
+        response = client.post(
+            admin_urls[leader] + "/internal/v1/nodes",
+            json={"node_id": node_id, "role": "data"},
+            headers=harness.internal_service_headers(),
+            timeout=min(8, remaining),
+        )
+        if response.status_code == 202:
+            return leader
+        # A leadership hint alone cannot exclude a partially applied
+        # registration. Only an explicit rejection permits another POST.
+        outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
+        rejected = (
+            response.headers.get("X-Antfly-Metadata-Mutation-Not-Admitted", "").lower()
+            == "true"
+        )
+        assert response.status_code == 503 and (
+            outcome == "not-applied-v1"
+            or (rejected and outcome in (None, "not-proposed-v1"))
+        ), (node_id, response.status_code, outcome, response.text)
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+        leader = rediscover(deadline)
+        assert leader is not None, f"no quorum for node {node_id}"
+
+
+@pytest.mark.parametrize(
+    "outcome,not_admitted,retry",
+    [
+        ("not-applied-v1", False, True),
+        (None, True, True),
+        ("not-proposed-v1", True, True),
+        ("unknown-v1", True, False),
+        ("committed-v1", False, False),
+        (None, False, False),
+    ],
+)
+def test_checkpoint_registration_requires_a_proven_refusal(
+    monkeypatch, outcome, not_admitted, retry
+):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    monkeypatch.setattr(harness, "internal_service_headers", dict)
+    response = requests.Response()
+    response.status_code = 503
+    response._content = b"metadata authority unavailable"
+    if outcome:
+        response.headers["X-Antfly-Raft-Mutation-Outcome"] = outcome
+    if not_admitted:
+        response.headers["X-Antfly-Metadata-Mutation-Not-Admitted"] = "true"
+    client = Mock(spec=requests.Session)
+    client.post.side_effect = [response, Mock(status_code=202)]
+    deadline = time.monotonic() + 10
+    rediscover = Mock(return_value=3)
+    args = (client, {1: "http://one", 3: "http://three"}, 1, 17, deadline, rediscover)
+    if retry:
+        assert _register_checkpoint_node(*args) == 3
+        rediscover.assert_called_once_with(deadline)
+        first, second = client.post.call_args_list
+        assert first.args == ("http://one/internal/v1/nodes",)
+        assert second.args == ("http://three/internal/v1/nodes",)
+        assert (
+            first.kwargs["json"]
+            == second.kwargs["json"]
+            == {
+                "node_id": 17,
+                "role": "data",
+            }
+        )
+    else:
+        with pytest.raises(AssertionError):
+            _register_checkpoint_node(*args)
+        rediscover.assert_not_called()
+        client.post.assert_called_once()
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -518,21 +602,26 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
 
         processes = {}
 
-        def quorum(remaining):
+        def quorum(remaining, deadline=None):
             statuses = []
             for i in remaining:
+                budget = 1 if deadline is None else min(1, deadline - time.monotonic())
+                if budget <= 0:
+                    return None
                 response = requests.get(
-                    admin_urls[i] + "/metadata/v1/status", timeout=1
+                    admin_urls[i] + "/metadata/v1/status", timeout=budget
                 )
                 response.raise_for_status()
                 statuses.append(response.json())
             return metadata_quorum_leader_id(statuses, cluster_size=len(node_ids))
 
-        def wait_for_quorum(remaining):
+        def wait_for_quorum(remaining, *, until=None):
             deadline = time.monotonic() + 20
+            if until is not None:
+                deadline = min(deadline, until)
             while time.monotonic() < deadline:
                 try:
-                    if leader := quorum(remaining):
+                    if leader := quorum(remaining, deadline):
                         return leader
                 except (requests.ConnectionError, requests.Timeout):
                     # Retry only the read-only readiness probe within its deadline.
@@ -731,19 +820,17 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
             processes[lagging].send_signal(signal.SIGSTOP)
             try:
                 deadline = time.monotonic() + 240
+                available = [i for i in node_ids if i != lagging]
                 with requests.Session() as client:
                     for node_id in expected_nodes:
-                        remaining = deadline - time.monotonic()
-                        assert remaining > 0, (
-                            f"metadata writes stalled at node {node_id}"
+                        leader = _register_checkpoint_node(
+                            client,
+                            admin_urls,
+                            leader,
+                            node_id,
+                            deadline,
+                            lambda end: wait_for_quorum(available, until=end),
                         )
-                        response = client.post(
-                            admin_urls[leader] + "/internal/v1/nodes",
-                            json={"node_id": node_id, "role": "data"},
-                            headers=harness.internal_service_headers(),
-                            timeout=min(8, remaining),
-                        )
-                        assert response.status_code == 202, (node_id, response.text)
                 assert wait_until(compacted, timeout_s=45), (
                     "metadata log did not compact"
                 )
@@ -908,9 +995,12 @@ def peer_disk(monkeypatch):
         yield None, None
         return
     from encrypted_volumes import encrypted_disk
+    from test_encrypted_volume_recovery import keyring
 
     with encrypted_disk("peer-recovery") as (mount, offline):
         monkeypatch.setenv("TMPDIR", str(mount))
+        auth = keyring(mount.resolve() / "peer-auth.json", "test")
+        monkeypatch.setenv("ANTFLY_AUTH_DIRECTORY_KEYRING", str(auth))
         for backend in ("RAFT", "QUEPAXA"):
             for role in ("PRIMARY", "WAL", "METADATA", "DATA", "DATA_SNAPSHOT"):
                 monkeypatch.delenv(f"ANTFLY_{backend}_{role}_KEYRING", raising=False)
@@ -919,7 +1009,10 @@ def peer_disk(monkeypatch):
 
 
 def _require_peer_listeners(log, route, listeners, *, offset=0):
+    observed = set()
+
     def served_all():
+        nonlocal observed
         with log.open("rb") as trace:
             trace.seek(offset)
             observed = {
@@ -928,7 +1021,10 @@ def _require_peer_listeners(log, route, listeners, *, offset=0):
             }
         return listeners <= observed
 
-    assert wait_until(served_all, timeout_s=15), log.read_text()[-2000:]
+    assert wait_until(served_all, timeout_s=15), (
+        f"{log} missing {route!r} from {sorted(listeners - observed)}\n"
+        f"{log.read_text()[-2000:]}"
+    )
 
 
 def test_recovered_peer_requires_fresh_tls_on_the_expected_listener(
@@ -1014,16 +1110,20 @@ def _remount_peer_cluster(
     assert len(observed) == 3 * (2 + 4 * shards)
     for node in cluster.data_node_ids:
         assert_voter_no_cleartext(cluster.root, node, markers)
-    # QuePaxa shares the WAL ring with the catalog. The rotation helper
-    # rewraps those six additional directories and restarts that quorum.
+    # Rotation restarts the catalog quorum with its successor keys on
+    # both backends. Only the data processes are still stopped here.
+    # A fresh account on any voter must not be able to pass the reopen test.
+    cluster.process_env.pop("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
     _, _, rotated = _rotate_stopped_replica_stores(
-        cluster, inventory, observed, shards=shards
+        cluster, inventory, observed, shards=shards, peer_accounts=True
     )
-    if cluster.backend == "raft":
-        cluster.restart_crashed_nodes(metadata=True, indices=range(3))
+    assert all(proc.poll() is None for proc in cluster.metadata_procs)
+    assert all(proc.poll() is not None for proc in cluster.data_procs)
     offset = data_log.stat().st_size
     cluster.restart_crashed_nodes(metadata=False, indices=range(3))
     assert check_voters(expected) == before
+    for endpoint in (*cluster.metadata_admin_urls, *cluster.data_urls):
+        _check_reopened_catalog_account(endpoint)
     # Reopening read-only state does not establish that the new quorum can
     # still replicate after losing all cached connections and keys.
     fresh = {key: {"value": secrets.token_hex(32)} for key in final}
@@ -1213,6 +1313,8 @@ def test_data_raft_requires_post_quantum_tls(
         cluster = TlsCluster(
             binary,
             root_parent=mount,
+            auth_enabled=bool(mount),
+            shared_bootstrap_admin=bool(mount),
             protect_primary=bool(mount),
             protect_raft_transfer=bool(mount),
             protect_raft_wal=bool(mount),
@@ -1357,6 +1459,97 @@ def test_data_raft_requires_post_quantum_tls(
 )
 @pytest.mark.parametrize("rolling", [False, True], ids=["cold", "rolling"])
 def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, request):
+    _exercise_peer_certificate_rotation(
+        tmp_path, "quepaxa", rolling, peer_disk, request
+    )
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_data_raft_rolling_peer_tls(tmp_path, peer_disk, request):
+    _exercise_peer_certificate_rotation(tmp_path, "raft", True, peer_disk, request)
+
+
+def _require_routed_marker(cluster, api, base, table, key, expected, phase, **offline):
+    observations = {}
+    deadline = time.monotonic() + 30
+
+    def matches():
+        cluster.assert_processes_alive(**offline)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            response = api.get(
+                f"{base}/tables/{table}/documents/{key}",
+                params={"consistency": "read_index"},
+                timeout=min(5, remaining),
+            )
+        except (requests.ConnectionError, requests.Timeout) as err:
+            reason = type(err).__name__
+        else:
+            if response.status_code not in (502, 503, 504):
+                assert response.status_code == 200, (
+                    phase,
+                    key,
+                    base,
+                    response.status_code,
+                )
+                assert response.json() == expected, (phase, key, base)
+                return True
+            reason = f"HTTP {response.status_code}"
+        observations[reason] = observations.get(reason, 0) + 1
+        return False
+
+    assert wait_until(matches, timeout_s=30), (
+        f"after {phase}, row {key!r} at {base}, "
+        f"observations={observations}\n{cluster.debug_logs()}"
+    )
+
+
+def test_routed_marker_waits_only_for_transient_read_failures(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(
+        sys.modules[__name__], "wait_until", lambda fn, **_: any(fn() for _ in range(5))
+    )
+    expected = {"phase": "overlap"}
+    cluster = Mock(spec=["assert_processes_alive", "debug_logs"])
+    api = Mock()
+
+    def check():
+        _require_routed_marker(
+            cluster, api, "https://gateway", "docs", "marker", expected, "rotate"
+        )
+
+    present = Mock(status_code=200)
+    present.json.return_value = expected
+    api.get.side_effect = [
+        requests.Timeout(),
+        Mock(status_code=502),
+        Mock(status_code=503),
+        Mock(status_code=504),
+        present,
+    ]
+    check()
+    assert api.get.call_count == 5
+    for call in api.get.call_args_list:
+        assert call.kwargs["params"] == {"consistency": "read_index"}
+    for status in (200, 401, 403, 404, 409, 500):
+        api.reset_mock()
+        failure = Mock(status_code=status)
+        failure.json.return_value = {"phase": "incorrect"}
+        api.get.side_effect = [failure, present]
+        with pytest.raises(AssertionError):
+            check()
+        api.get.assert_called_once()
+        api.post.assert_not_called()
+
+
+def _exercise_peer_certificate_rotation(tmp_path, engine, rolling, peer_disk, request):
+    peer_rpc = (
+        '"POST /raft/v1/batch ' if engine == "raft" else '"POST /quepaxa/v1/peer '
+    )
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
     if not haproxy or not openssl:
@@ -1369,7 +1562,7 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
     replacement = tmp_path / "replacement"
     replacement.mkdir()
     new_ca, _, new_pem = _tls_certificate(
-        replacement, openssl, "ML-DSA-87", issuer="Antfly QuePaxa successor CA"
+        replacement, openssl, "ML-DSA-87", issuer="Antfly successor CA"
     )
     overlap = tmp_path / "overlap.pem"
     overlap.write_bytes(ca.read_bytes() + new_ca.read_bytes())
@@ -1470,10 +1663,15 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
 
             def _data_command(self, index):
                 command = super()._data_command(index)
-                for at, flag in enumerate(command):
-                    if flag == "--metadata-api":
-                        node = self.metadata_admin_urls.index(command[at + 1])
-                        command[at + 1] = self.control_urls[node]
+                # A gateway sticks to its first healthy read endpoint. Start
+                # each on the listener it must exercise after rotation and
+                # keep the full set of fallback voters for the outage probes.
+                seeds = self.control_urls[index:] + self.control_urls[:index]
+                positions = [
+                    i + 1 for i, flag in enumerate(command) if flag == "--metadata-api"
+                ]
+                for at, url in zip(positions, seeds, strict=True):
+                    command[at] = url
                 return [
                     *command,
                     "--raft-advertise-url",
@@ -1530,7 +1728,7 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
                     identity=identity,
                 )
 
-        def require_peer_traffic(log, route='"POST /quepaxa/v1/peer ', *, single=False):
+        def require_peer_traffic(log, route=peer_rpc, *, single=False):
             _require_peer_listeners(
                 log, route, {"peer0~"} if single else {"peer0~", "peer1~", "peer2~"}
             )
@@ -1545,28 +1743,41 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
 
             assert wait_until(rejected_all, timeout_s=20), log.read_text()[-2000:]
 
-        def require_rejected_peer(log, request, reason):
+        def require_rejected_peer(log, request, reason, *, mutation=False):
             with ThreadPoolExecutor(max_workers=1) as workers:
                 response = workers.submit(request)
                 require_rejected_listeners(log, reason)
                 try:
-                    assert not response.result().ok
+                    result = response.result()
+                    if mutation and result.status_code == 409:
+                        # A leader may have appended the marker before the
+                        # failed vote. Never replay or claim a definite abort.
+                        if result.text.strip() != "write outcome unknown":
+                            outcome = result.json()
+                            assert outcome.get("code") == "transaction_outcome_unknown"
+                            assert outcome.get("retryable") is False
+                    else:
+                        assert result.status_code in (502, 503, 504), result.status_code
                 except requests.Timeout:
                     pass
-            assert '"POST /quepaxa/v1/peer ' not in log.read_text(), log.read_text()
+            assert peer_rpc not in log.read_text(), log.read_text()
 
         mount, offline = peer_disk
         cluster = TlsCluster(
             binary,
-            backend="quepaxa",
+            backend=engine,
             protect_primary=True,
             root_parent=mount,
-            protect_quepaxa_replica=bool(mount),
+            auth_enabled=bool(mount),
+            shared_bootstrap_admin=bool(mount),
+            protect_quepaxa_replica=bool(mount) and engine == "quepaxa",
+            protect_raft_transfer=bool(mount) and engine == "raft",
+            protect_raft_wal=bool(mount) and engine == "raft",
         )
         success = False
         try:
             api.auth = ("admin", harness.AUTH_BOOTSTRAP_PASSWORD)
-            table = "pq_quepaxa"
+            table = "pq_rotation"
             _create_cluster_table_when_admitted(cluster, api, table, {"num_shards": 1})
             assert wait_until(
                 lambda: cluster.fully_replicated_topology(table, shard_count=1),
@@ -1581,14 +1792,24 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
             # traffic alone cannot witness all three control listeners.
             capabilities = '"GET /metadata/v1/capabilities '
             catalog_read = '"GET /metadata/v1/head '
+            # A Raft gateway discovers every member, then directs subsequent
+            # catalog reads to the leader. A QuePaxa gateway can read a
+            # certified cut from each member independently.
+            status = '"GET /metadata/v1/status '
             # A freshly restarted data voter may fetch a complete routing
             # snapshot instead of validating an existing cut with /head.
             routing_reads = (
                 catalog_read,
                 '"GET /metadata/v1/catalog/routing-snapshot ',
                 '"POST /internal/v2/catalog/table-routing-snapshot ',
+                '"POST /internal/v2/catalog/linearizable-table-routing-snapshot ',
             )
-            peer_rpc = '"POST /quepaxa/v1/peer '
+            discovery = capabilities if engine == "raft" else catalog_read
+            replacement_reads = (
+                (capabilities, status, *routing_reads)
+                if engine == "raft"
+                else routing_reads
+            )
             if rolling:
                 controls = []
                 for (role, _), (_, _, _, log) in cluster.listeners.items():
@@ -1603,7 +1824,11 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
                 require_peer_traffic(cluster.data_log)
             for log in controls:
                 require_peer_traffic(log, capabilities, single=rolling)
-                require_peer_traffic(log, catalog_read, single=rolling)
+                require_peer_traffic(log, discovery, single=rolling)
+            assert any(
+                any(_strict_peer_requests(log.read_text(), catalog_read))
+                for log in controls
+            ), "no authenticated catalog version read"
             assert any(
                 any(
                     _strict_peer_requests(
@@ -1614,17 +1839,31 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
             ), "no authenticated topology discovery"
 
             def exercise_peers(name, offered_group, reason, phase, *, identity=pem):
+                # The admin snapshot endpoint can serve local Raft state. Prove
+                # a read needs healthy peers on the very endpoint under test.
+                reader = 0
+                if engine == "raft":
+                    leader = cluster.metadata_stable_leader_id(timeout_s=30)
+                    assert leader is not None, cluster.debug_logs()
+                    reader = leader - 1
+
+                def quorum_read():
+                    return requests.post(
+                        cluster.metadata_admin_urls[reader]
+                        + "/internal/v1/catalog/linearizable-snapshot",
+                        json={},
+                        headers=harness.internal_service_headers(),
+                        timeout=6,
+                    )
+
+                assert wait_until(
+                    lambda: quorum_read().status_code == 200, timeout_s=30
+                ), cluster.debug_logs()
                 metadata_proxy.close()
                 with cluster.metadata_peers(
                     "metadata-" + name, offered_group, identity=identity
                 ) as rejected:
-                    require_rejected_peer(
-                        rejected,
-                        lambda: cluster.metadata_snapshot_response(
-                            0, request_timeout_s=6
-                        ),
-                        reason,
-                    )
+                    require_rejected_peer(rejected, quorum_read, reason)
                 recovered = metadata_proxy.enter_context(
                     cluster.metadata_peers("metadata-" + phase, group, identity=new_pem)
                 )
@@ -1648,13 +1887,12 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
                             timeout=10,
                         ),
                         reason,
+                        mutation=True,
                     )
                 recovered = data_proxy.enter_context(
                     cluster.data_peers("data-" + phase, group, identity=new_pem)
                 )
-                batch = {phase: {"phase": phase}}
-                _seed_cluster_docs_when_writable(cluster, api, table, batch)
-                witnessed.update(batch)
+                write_marker(phase)
                 require_peer_traffic(recovered)
 
                 # Do not introduce another outage until every voter has applied
@@ -1671,37 +1909,42 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
                 _assert_group_local_rows(cluster, topology, witnessed)
                 for base in cluster.data_api_urls:
                     for key, expected in witnessed.items():
-                        observations = {}
-
-                        def matches(
-                            base=base,
-                            key=key,
-                            expected=expected,
-                            observations=observations,
-                        ):
-                            cluster.assert_processes_alive()
-                            try:
-                                response = api.get(
-                                    f"{base}/tables/{table}/documents/{key}",
-                                    timeout=2,
-                                )
-                                if response.status_code == 200:
-                                    if response.json() == expected:
-                                        return True
-                                    reason = "content mismatch"
-                                else:
-                                    reason = f"HTTP {response.status_code}"
-                            except (requests.RequestException, ValueError) as exc:
-                                reason = type(exc).__name__
-                            observations[reason] = observations.get(reason, 0) + 1
-                            return False
-
-                        assert wait_until(matches, timeout_s=30), (
-                            f"after {transition}, row {key!r} at {base}, "
-                            f"observations={observations}\n{cluster.debug_logs()}"
+                        _require_routed_marker(
+                            cluster, api, base, table, key, expected, transition
                         )
 
             witnessed = {"before": {"phase": "before"}}
+
+            def write_marker(phase, *, offline_data=(), offline_metadata=None):
+                # A TLS proxy can continue accepting requests for a stopped
+                # leader. Its 503 cannot prove whether a POST was delivered.
+                # Read the last marker through the same gateway before each
+                # unkeyed write, including after a listener is restarted.
+                gateway = next(
+                    base
+                    for index, base in enumerate(cluster.data_api_urls)
+                    if index not in offline_data
+                )
+                offline = {
+                    "offline_data": offline_data,
+                    "offline_metadata": offline_metadata,
+                }
+                marker = next(reversed(witnessed))
+                _require_routed_marker(
+                    cluster,
+                    api,
+                    gateway,
+                    table,
+                    marker,
+                    witnessed[marker],
+                    phase,
+                    **offline,
+                )
+                batch = {phase: {"phase": phase}}
+                _batch_cluster_docs_when_writable(
+                    cluster, api, table, inserts=batch, api_url=gateway, **offline
+                )
+                witnessed.update(batch)
 
             def roll_trust(bundle, stage):
                 cluster.process_env["ANTFLY_RAFT_TLS_CA_FILE"] = str(bundle)
@@ -1712,16 +1955,11 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
                         proc.kill()
                         proc.wait(timeout=10)
                         phase = f"{stage}-{role}-{index}"
-                        batch = {phase: {"phase": phase}}
-                        _batch_cluster_docs_when_writable(
-                            cluster,
-                            api,
-                            table,
-                            inserts=batch,
+                        write_marker(
+                            phase,
                             offline_data=() if metadata else (index,),
                             offline_metadata=index if metadata else None,
                         )
-                        witnessed.update(batch)
                         cluster.restart_crashed_node(metadata=metadata, index=index)
                         topology = wait_until(
                             lambda: cluster.fully_replicated_topology(
@@ -1771,18 +2009,26 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
                         )
                     )
                     if role == "control":
-                        # Cached connections to other catalog members may
-                        # serve every read. Force a fresh catalog client.
+                        # Reopen the gateway seeded with this listener so
+                        # a cached connection cannot satisfy the probe.
                         voter = cluster.data_procs[index]
                         voter.kill()
                         voter.wait(timeout=10)
                         cluster.restart_crashed_node(metadata=False, index=index)
-                    batch = {phase: {"phase": phase}}
-                    _seed_cluster_docs_when_writable(cluster, api, table, batch)
-                    witnessed.update(batch)
+                    write_marker(phase)
+                    if role == "control":
+                        _require_routed_marker(
+                            cluster,
+                            api,
+                            cluster.data_api_urls[index],
+                            table,
+                            phase,
+                            witnessed[phase],
+                            phase,
+                        )
                     require_peer_traffic(
                         log,
-                        routing_reads if role == "control" else peer_rpc,
+                        replacement_reads if role == "control" else peer_rpc,
                         single=True,
                     )
                 roll_trust(new_ca, "contract")
@@ -1879,7 +2125,13 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
                 cluster.control("control-current", new_pem)
             )
             cluster.restart_crashed_nodes(metadata=False, indices=range(3))
-            require_peer_traffic(current_control, catalog_read)
+            require_peer_traffic(current_control, discovery)
+            assert wait_until(
+                lambda: any(
+                    _strict_peer_requests(current_control.read_text(), catalog_read)
+                ),
+                timeout_s=15,
+            ), "no authenticated catalog version read after rotation"
             active_data = exercise_peers(
                 "retired", group, "SSL handshake failure", "rotated"
             )
@@ -1933,7 +2185,7 @@ def _require_relay_sessions(log, start, *, accepted):
         channels = {}
         for line in rows:
             fields = line.split()
-            if len(fields) != 11 or fields[0] != "relay":
+            if len(fields) != 13 or fields[0] != "relay":
                 continue
             (
                 _,
@@ -1947,6 +2199,8 @@ def _require_relay_sessions(log, start, *, accepted):
                 termination,
                 cipher,
                 upstream_cipher,
+                alpn,
+                upstream_alpn,
             ) = fields
             if (
                 channel not in ("api", "pgwire")
@@ -1958,6 +2212,8 @@ def _require_relay_sessions(log, start, *, accepted):
                 group.upper() == "SECP384R1MLKEM1024"
                 and cipher == "TLS_AES_256_GCM_SHA384"
             ), line
+            expected_alpn = "postgresql" if channel == "pgwire" else "http/1.1"
+            assert alpn == expected_alpn, line
             if accepted:
                 if int(sent) == 0:
                     continue
@@ -1965,6 +2221,7 @@ def _require_relay_sessions(log, start, *, accepted):
                     upstream_tls == tls
                     and upstream_group.upper() == group.upper()
                     and upstream_cipher == cipher
+                    and upstream_alpn == expected_alpn
                 ), line
             else:
                 # A client disconnect or an empty application response is
@@ -1978,18 +2235,27 @@ def _require_relay_sessions(log, start, *, accepted):
     return sessions
 
 
-def _check_relay_minimums(openssl, ca, api, pg):
-    for port, protocol in ((api, "http/1.1"), (pg, "postgresql")):
-        for group, signature in (
-            ("X25519", None),
-            ("X25519MLKEM768", None),
-            ("SecP384r1MLKEM1024", "rsa_pss_rsae_sha256"),
+def _check_relay_minimums(openssl, ca, api, pg, scenario, record):
+    for channel, port, protocol in (
+        ("api", api, "http/1.1"),
+        ("pgwire", pg, "postgresql"),
+    ):
+        for control, group, signature in (
+            ("classical-group", "X25519", None),
+            ("weaker-group", "X25519MLKEM768", None),
+            ("classical-signature", "SecP384r1MLKEM1024", "rsa_pss_rsae_sha256"),
         ):
             rejected = _tls_handshake(
                 openssl, ca, port, protocol, group, sigalgs=signature
             )
             assert rejected.returncode != 0
             assert "handshake failure" in rejected.stderr, rejected.stderr
+            # These probes fail at the edge before any upstream exists.
+            if record is not None:
+                record(
+                    f"relay_frontend.{scenario}.{channel}.{control}",
+                    "handshake failure",
+                )
 
 
 def _check_relay_clients(binary, psql, client, pg_env, ca, accepted, log):
@@ -2052,6 +2318,21 @@ def _held_pg_session(psql, env):
 
 @pytest.mark.e2e_resource("antfly_process")
 def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_property):
+    _strict_tls_relay(tmp_path, record_property, clustered=False)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_CLUSTER_RELAY") != "1",
+    reason="set ANTFLY_E2E_CLUSTER_RELAY=1 to run the six-process relay drill",
+)
+def test_clustered_strict_tls_relay_verifies_both_http_and_pgwire_hops(
+    tmp_path, record_property
+):
+    _strict_tls_relay(tmp_path, record_property, clustered=True)
+
+
+def _strict_tls_relay(tmp_path, record_property, *, clustered):
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
     psql = os.environ.get("ANTFLY_PSQL") or shutil.which("psql")
@@ -2091,9 +2372,27 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
         "openssl_conf = init\n[init]\nssl_conf = conf\n[conf]\nsystem_default = tls\n"
         f"[tls]\nGroups = {group}\nSignatureAlgorithms = mldsa87\n"
     )
-    server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    if clustered:
+        server = PgwireBackupCluster(
+            binary,
+            {"bind_host": "127.0.0.1"},
+            backend="raft",
+            root_parent=tmp_path,
+            shared_bootstrap_admin=True,
+            protect_primary=True,
+            protect_raft_transfer=True,
+            protect_raft_wal=True,
+        )
+    else:
+        server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    client_binary = os.environ.get("ANTFLY_TLS_CLIENT_BIN", binary)
     success = False
     try:
+        # The sidecar forwards both protocols to one loopback process.
+        # Only the two TLS legs in the relay log are measured.
+        api_port = server.data_ports[0] if clustered else server.port
+        pg_port = server.pgwire_ports[0] if clustered else server.pgwire_port
+        record_frontend = record_property if clustered else None
         # Keep the client-facing chain fixed. Exercise both leaves during
         # overlap, then change only upstream trust for the retired-leaf probe.
         for case, upstream_pem, trust, accepted in (
@@ -2122,8 +2421,8 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
                 "ANTFLY_PQ_API_BIND": f"127.0.0.1:{api_up}",
                 "ANTFLY_PQ_PGWIRE_BIND": f"127.0.0.1:{pg_up}",
                 "ANTFLY_PQ_CERT_PEM": str(upstream_pem),
-                "ANTFLY_PQ_API_BACKEND_PORT": str(server.port),
-                "ANTFLY_PQ_PGWIRE_BACKEND_PORT": str(server.pgwire_port),
+                "ANTFLY_PQ_API_BACKEND_PORT": str(api_port),
+                "ANTFLY_PQ_PGWIRE_BACKEND_PORT": str(pg_port),
                 "ANTFLY_PQ_TLS_GROUP": "X25519MLKEM768"
                 if case == "weaker-group"
                 else group,
@@ -2212,7 +2511,13 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
 
                 def check(scenario, trust_bundle, session_log, allow=True):
                     start = _check_relay_clients(
-                        binary, psql, client, pg_env, trust_bundle, allow, session_log
+                        client_binary,
+                        psql,
+                        client,
+                        pg_env,
+                        trust_bundle,
+                        allow,
+                        session_log,
                     )
                     sessions = _require_relay_sessions(
                         session_log, start, accepted=allow
@@ -2246,7 +2551,9 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
                             assert rejected.returncode and not rejected.stdout
 
                 if case == "valid":
-                    _check_relay_minimums(openssl, edge_ca, api, pg)
+                    _check_relay_minimums(
+                        openssl, edge_ca, api, pg, "valid", record_frontend
+                    )
                     rotation = tmp_path / "edge-rotation"
                     rotation.mkdir()
                     next_ca, _, next_pem = _tls_certificate(
@@ -2261,7 +2568,7 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
                     )
                     check("edge-overlap-old", both, log)
                     _check_relay_clients(
-                        binary, psql, client, pg_env, next_ca, False, log
+                        client_binary, psql, client, pg_env, next_ca, False, log
                     )
                     with ExitStack() as active:
                         with _held_pg_session(psql, pg_env) as query:
@@ -2313,13 +2620,32 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
                             check("edge-overlap-new", both, new_log)
                             check("edge-successor-only", next_ca, new_log)
                             _check_relay_clients(
-                                binary, psql, client, pg_env, edge_ca, False, new_log
+                                client_binary,
+                                psql,
+                                client,
+                                pg_env,
+                                edge_ca,
+                                False,
+                                new_log,
                             )
-                            _check_relay_minimums(openssl, next_ca, api, pg)
+                            _check_relay_minimums(
+                                openssl,
+                                next_ca,
+                                api,
+                                pg,
+                                "edge-successor-only",
+                                record_frontend,
+                            )
                             assert relay.poll() is None
                             query()
                         assert relay.wait(timeout=10) == 0
                         check("edge-drained", next_ca, new_log)
+        if clustered:
+            assert len(server.metadata_procs) == len(server.data_procs) == 3
+            assert wait_until(server.all_data_nodes_registered, timeout_s=10), (
+                server.debug_logs()
+            )
+            record_property("relay_cluster", "raft-3x3")
         success = True
     finally:
         server.stop(test_failed=not success)

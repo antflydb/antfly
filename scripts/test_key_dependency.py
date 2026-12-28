@@ -241,6 +241,90 @@ def test_conflicting_native_archive_claim_blocks_local_cloud_and_restore(change)
         drills.verify_recovery_archive(cli, "copy", "ring", 7, row["sha256"])
 
 
+@pytest.mark.parametrize("digest", ["0" * 64, hashlib.sha256(b"").hexdigest()])
+def test_empty_pins_cannot_identify_archives_or_restore_checks(digest):
+    from recovery.archives import lite_probe_digest, validate_managed_probe
+
+    def cli(*args):
+        row = dict(archive(), sha256=digest)
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(row))
+
+    retained = archive()
+    del retained["sha256"]
+    with pytest.raises(ValueError):
+        retained_model.retained_dependencies(
+            dict(retained, expected_sha256=digest), False
+        )
+    with pytest.raises(ValueError):
+        retained_model.s3_dependencies(
+            dict(
+                retained,
+                object_id=STREAM,
+                version_id="1",
+                sha256=digest,
+                kms_key_arn="provider",
+            ),
+            False,
+        )
+    with pytest.raises(drills.VerificationError):
+        drills.verify_recovery_archive(cli, "copy", "ring", 7, digest)
+    with pytest.raises(drills.VerificationError):
+        drills.lite_restore_evidence({}, digest)
+    with pytest.raises(ValueError):
+        lite_probe_digest("canary", digest)
+    with pytest.raises(ValueError):
+        validate_managed_probe({"probe_count": 1, "managed_checks_sha256": digest})
+
+
+def test_new_recovery_requires_an_authenticated_stream_dependency():
+    row = archive()
+
+    def cli(*args):
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(row))
+
+    assert drills.verify_recovery_archive(cli, "copy", "ring", 7, row["sha256"]) == row
+    del row["key_dependency"]
+    with pytest.raises(drills.VerificationError, match="archive dependency"):
+        drills.verify_recovery_archive(cli, "copy", "ring", 7, row["sha256"])
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "restore_spools",
+        "quepaxa_generation",
+        "quepaxa_history",
+        "quepaxa_package_sha256",
+        "quepaxa_transfer",
+        "transfer_scope",
+        "payload_key_id",
+        "witness_key_id",
+        "primary_key_id",
+        "frozen_key_id",
+        "transfer_dependencies",
+        "transfer_materialization",
+        "transfer_ciphers",
+    ],
+)
+def test_nested_dependency_fields_must_have_an_owning_decoder(field):
+    row = archive()
+    row[field] = "retained"
+
+    def cli(*args):
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(row))
+
+    with pytest.raises(drills.VerificationError, match="archive dependency"):
+        drills.verify_recovery_archive(cli, "copy", "ring", 7, row["sha256"])
+    with pytest.raises(ValueError, match="unexpected"):
+        require_descriptors(row)
+    with pytest.raises(ValueError, match="unexpected"):
+        retained_model.retained_dependencies(row, False)
+    with pytest.raises(ValueError, match="unexpected"):
+        retained_model.s3_dependencies(
+            dict(row, object_id=STREAM, version_id="1", kms_key_arn="provider"), False
+        )
+
+
 def native_repository():
     catalog = archive()
     del catalog["format"]
@@ -275,6 +359,7 @@ def native_repository():
         (1, dict(path="shard-18446744073709551616.afe")),
         (0, dict(role="encrypted_shard")),
         (0, dict(content_sha256="ef" * 32)),
+        (0, dict(content_sha256=hashlib.sha256(b"").hexdigest())),
         (0, dict(stream_id="cd" * 16, key_dependency=envelope(member="cd" * 16))),
     ],
 )
@@ -354,6 +439,10 @@ def test_cannot_strip_or_replace_descriptor_with_null_under_version_pin(
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(row))
 
     monkeypatch.setattr(local.subprocess, "run", cli)
+    # Executable identity is pinned before the mocked subprocess is reached.
+    binary = tmp_path / "antfly"
+    binary.touch()
+    monkeypatch.setenv("PATH", "")
     inventory = tmp_path / "inventory"
     (tmp_path / "file.afe").write_bytes(b"archive")
     ring = tmp_path / "ring"
@@ -370,6 +459,8 @@ def test_cannot_strip_or_replace_descriptor_with_null_under_version_pin(
     )
     args = [
         str(inventory),
+        "--antfly",
+        str(binary),
         "--archive-keyring",
         str(ring),
         "--retiring-key",
@@ -403,6 +494,13 @@ def test_descriptor_owner_and_scope_are_bound_even_without_cipher_retirement():
                 recovery="cold_reopen_and_read",
             ),
         )
+        if fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):
+            with pytest.raises(ValueError, match="manifest"):
+                require_descriptors(row)
+            row.update(manifest_sha256="01" * 32, run_cipher_counts={"aes256-gcm": 0})
+            with pytest.raises(ValueError, match="run inventory"):
+                require_descriptors(row)
+            row["run_ids"] = []
         require_descriptors(row)
         assert EnvelopeDependency.read(row, fmt, owner="node").member == "node"
         with pytest.raises(ValueError):
@@ -518,7 +616,13 @@ def test_zig_inventory_writers_and_python_directory_formats_stay_in_sync():
     for path in writers:
         text = path.read_text()
         formats.update(re.findall(r'"(directory_[a-z_]+)"', text))
-        assert ".reportJson(" in text
+        if path == embedded / "common/directory_key.zig":
+            # The stopped verifier and the mounted journal use the same
+            # typed receipt. Both must use the directory role.
+            assert "Inventory.capture(alloc, view, encoded, &parent)" in text
+            assert "self.dependency.writeReport(stream, .directory," in text
+        else:
+            assert ".reportJson(" in text
         assert ".wrapping_key_id =" not in text
     preflight = (embedded / "storage/lite/backup_preflight.zig").read_text()
     projections = re.findall(
@@ -624,7 +728,7 @@ def test_packaged_lite_recovery_with_independent_destination_key(tmp_path):
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_BIN"), reason="requires the packaged CLI"
 )
-def test_packaged_archive_descriptor_or_legacy_projection(tmp_path, capsys):
+def test_packaged_archive_and_lite_descriptors_match_manifest(tmp_path, capsys):
     cli = Path(os.environ["ANTFLY_BIN"]).resolve()
     db = tmp_path / "source.aflite"
     output = tmp_path / "backup.afe"
@@ -644,6 +748,7 @@ def test_packaged_archive_descriptor_or_legacy_projection(tmp_path, capsys):
             check=True,
             capture_output=True,
         )
+    projections = {}
     for path, credentials, kind in (
         (db, "--file-keyring", "file"),
         (output, "--keyring", "archive"),
@@ -665,10 +770,6 @@ def test_packaged_archive_descriptor_or_legacy_projection(tmp_path, capsys):
         )
         assert report["completeness"]["scan_complete"], report
         projection = report["source"][kind + "_protection"]
-        if kind == "archive" and projection is None:
-            # Earlier CLIs collected this only for native primary inspections.
-            assert os.environ.get("ANTFLY_REQUIRE_KEY_DESCRIPTORS") != "1"
-            continue
         if kind == "archive":
             assert (
                 projection["ciphertext_sha256"]
@@ -678,34 +779,25 @@ def test_packaged_archive_descriptor_or_legacy_projection(tmp_path, capsys):
         dependency = EnvelopeDependency.read(
             projection,
             "aflite" if kind == "file" else "afe",
-            required=os.environ.get("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1",
+            required=True,
         )
-        if dependency:
-            assert dependency.key_reference == "test"
-            assert (
-                dependency.member
-                == projection["file_id" if kind == "file" else "stream_id"]
-            )
+        projections[kind] = dependency
+        assert dependency.key_reference == "test"
+        assert (
+            dependency.member
+            == projection["file_id" if kind == "file" else "stream_id"]
+        )
     row = local.native_report(
         [cli, "backup", "verify", "--input", output, "--keyring", ring], 30
     )
-    descriptor = EnvelopeDependency.read(
-        row, "afe", required=os.environ.get("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1"
-    )
+    descriptor = EnvelopeDependency.read(row, "afe", required=True)
     assert row["wrapping_key_id"] == "test"
-    if descriptor:
-        assert (
-            descriptor.key_reference == "test" and descriptor.member == row["stream_id"]
-        )
-        print("packaged archive verified with native descriptor v1")
-    else:
-        print("packaged archive verified with legacy flat fields")
-
-    if os.environ.get("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1":
-        check_packaged_manifest(tmp_path, cli, ring, db, output, capsys)
+    assert descriptor.key_reference == "test" and descriptor.member == row["stream_id"]
+    assert descriptor == projections["archive"]
+    check_packaged_manifest(tmp_path, cli, ring, db, output, capsys, projections)
 
 
-def check_packaged_manifest(tmp_path, cli, ring, db, output, capsys):
+def check_packaged_manifest(tmp_path, cli, ring, db, output, capsys, projections):
     inventory = tmp_path / "inventory.json"
     copies = [
         dict(
@@ -789,6 +881,8 @@ def check_packaged_manifest(tmp_path, cli, ring, db, output, capsys):
         assert component["key_reference"] == "test"
         assert component["matched_retiring_keys"] == ["test"]
         assert component["envelope"] == row["key_dependency"]
+        kind = {"aflite": "file", "afe": "archive"}[row["ref"]]
+        assert EnvelopeDependency(**component["envelope"]) == projections[kind]
 
 
 def cohort_snapshot():
@@ -935,6 +1029,8 @@ def physical_fixture(ordinary=False, relational=False):
             dict(
                 role=role,
                 path=member + "/directory.key",
+                store_id=hashlib.sha256(role.encode()).hexdigest()[:32],
+                envelope_sha256=hashlib.sha256(member.encode()).hexdigest(),
                 wrapping_key_id=role,
                 cipher="aes256-gcm",
                 key_dependency=envelope(
@@ -973,6 +1069,7 @@ def physical_fixture(ordinary=False, relational=False):
         [
             dict(
                 role="primary_file",
+                envelope_sha256="a1" * 32,
                 path="primary.aflite",
                 wrapping_key_id="disk",
                 cipher="aes256-gcm",
@@ -989,6 +1086,7 @@ def physical_fixture(ordinary=False, relational=False):
             ),
             dict(
                 role="primary_field",
+                envelope_sha256="b2" * 32,
                 path="primary.aflite",
                 wrapping_key_id="field",
                 cipher="aes256-gcm",
@@ -1024,6 +1122,8 @@ def test_retained_generation_requires_complete_authenticated_members(ordinary):
         wrapper["key_dependency"] = dep
     for row in copy["wrappers"]:
         del row["key_dependency"]
+        row.pop("envelope_sha256", None)
+        row.pop("store_id", None)
     retained_model.retained_dependencies(copy, False)
     with pytest.raises(ValueError):
         require_descriptors(copy)
@@ -1195,6 +1295,8 @@ def test_raft_dependencies_bind_the_wal_replica_to_the_retained_group(layout, su
         retained_model.retained_dependencies(row, False)
     for wrapper in row["wrappers"]:
         del wrapper["key_dependency"]
+        wrapper.pop("envelope_sha256", None)
+        wrapper.pop("store_id", None)
     with pytest.raises(ValueError, match="WAL owner"):
         retained_model.retained_dependencies(row, False)
 
@@ -1219,13 +1321,25 @@ def test_retained_roles_reject_unregistered_cipher_layers(role, extra):
         require_descriptors(copy)
     for item in copy["wrappers"]:
         del item["key_dependency"]
+        item.pop("envelope_sha256", None)
+        item.pop("store_id", None)
     with pytest.raises(ValueError, match="unexpected Raft wrapper cipher layer"):
         retained_model.retained_dependencies(copy, False)
 
 
-@pytest.mark.parametrize("role", ["wal", "apply"])
-def test_detached_raft_catalog_enrollment_requires_primary(role):
-    owner = f"antfly/metadata-raft/{role}/v1/9223372036854775809/3"
+@pytest.mark.parametrize(
+    "owner",
+    [
+        "antfly/metadata-raft/wal/v1/9223372036854775809/3",
+        "antfly/metadata-raft/apply/v1/9223372036854775809/3",
+        f"antfly/data-raft/wal/v1/{'ab' * 16}/42/3",
+        f"antfly/data-raft/apply/v1/{'ab' * 16}/root",
+        f"antfly/data-raft/apply/v1/{'ab' * 16}/group-42",
+        f"antfly/data-sessions/v1/{'ab' * 16}",
+        f"quepaxa-wal/{'cd' * 32}/7/42/1/3",
+    ],
+)
+def test_detached_replica_enrollment_requires_primary(owner):
     row = {"index_format": "primary", "required_wal_cipher": "aes256-gcm"}
     EnvelopeDependency.check_replica_policy(row, "detached", owner=owner)
     row["index_format"] = "graph"
@@ -1233,6 +1347,37 @@ def test_detached_raft_catalog_enrollment_requires_primary(role):
         EnvelopeDependency.check_replica_policy(row, "detached", owner=owner)
     with pytest.raises(ValueError, match="standalone replica"):
         EnvelopeDependency.check_replica_policy(row, "replicas/metadata-apply-store")
+
+
+@pytest.mark.parametrize(
+    "fmt,details,indexed",
+    [
+        ("directory_index_artifact", {"kind": "leann_graph"}, True),
+        ("directory_index_artifact", {"kind": "exact_vector_block"}, True),
+        ("directory_index_artifact", {"kind": "directory_run"}, False),
+        ("directory_index_artifact", {"kind": "index_repair"}, False),
+        ("directory_wal_segment", {"lsm_scope": "graph_reverse"}, True),
+        ("directory_wal_segment", {"lsm_scope": "change_journal"}, False),
+        ("directory_index_wal", {}, True),
+        ("directory_index_control", {}, True),
+        ("directory_source_control", {}, True),
+        ("directory_source_artifact", {}, False),
+    ],
+)
+def test_retained_enrollment_matches_native_child_requirements(fmt, details, indexed):
+    from recovery.retained_bindings import directory_bindings
+
+    digest = "cc" * 32
+    row = dict(
+        object_id="12" * 16,
+        wrapping_key_id="current",
+        envelope_sha256=digest,
+        **details,
+    )
+    bindings = dict(directory_bindings(dict(format=fmt, owner="voter"), row))
+    assert bindings.get(("store_index_format", row["object_id"])) == (
+        "graph" if indexed else None
+    )
 
 
 def test_archive_vault_references_preserve_unknown_versions():
@@ -1246,3 +1391,98 @@ def test_archive_vault_references_preserve_unknown_versions():
     assert keys.application([family, old]) == ({family, old}, {new})
     with pytest.raises(ValueError, match="unresolved"):
         keys.required_keys([KeyDependency("afe", None, family)])
+
+
+@pytest.mark.parametrize("index", [-2, -1])
+def test_primary_envelope_reconciliation(index):
+    from recovery.key_dependency import managed_envelope_bindings
+    from recovery.retained_bindings import local_copy_bindings, retention_conflict
+
+    generation = dict(
+        physical_fixture(), expected_sha256="76" * 32, status="verified_other_key"
+    )
+    file, field = generation["wrappers"][-2:]
+    details = dict(
+        file=file["key_dependency"],
+        field=field["key_dependency"],
+        file_envelope_sha256=file["envelope_sha256"],
+        field_envelope_sha256=field["envelope_sha256"],
+    )
+    bindings = dict(local_copy_bindings(generation))
+    for digest, claim in managed_envelope_bindings(details):
+        assert bindings[digest] == claim
+
+    other = dict(generation, wrappers=physical_fixture()["wrappers"])
+    rows = [generation, other]
+    assert retention_conflict(rows, rows) is None
+    wrapper = other["wrappers"][index]
+    wrapper["envelope_sha256"] = "cd" * 32
+    assert retention_conflict(rows, rows) == "conflicting_retained_evidence"
+    other["expected_sha256"] = "77" * 32
+    assert retention_conflict(rows, rows) is None
+    wrapper["envelope_sha256"] = generation["wrappers"][index]["envelope_sha256"]
+    wrapper["key_dependency"]["key_reference"] = wrapper["wrapping_key_id"] = "other"
+    require_descriptors(other)
+    assert retention_conflict(rows, rows) == "conflicting_retained_evidence"
+    for invalid in (None, "A" * 64, "abc", 1):
+        wrapper["envelope_sha256"] = invalid
+        with pytest.raises(ValueError):
+            require_descriptors(other)
+    del wrapper["envelope_sha256"]
+    with pytest.raises(ValueError):
+        require_descriptors(other)
+
+
+@pytest.mark.parametrize("ordinary", [False, True])
+@pytest.mark.parametrize("role", ["consensus_wal", "apply_sentinel", "apply_group"])
+def test_raft_envelope_matches_standalone_directory(ordinary, role):
+    from recovery.retained_bindings import retention_conflict
+
+    generation = dict(
+        physical_fixture(ordinary),
+        expected_sha256="76" * 32,
+        status="verified_other_key",
+    )
+    require_descriptors(generation)
+    wrapper = next(w for w in generation["wrappers"] if w["role"] == role)
+    item = dict(
+        format="directory_key",
+        owner=wrapper["key_dependency"]["member"],
+        sha256=wrapper["envelope_sha256"],
+    )
+    standalone = dict(
+        format="directory_key",
+        status="verified_other_key",
+        object_id=wrapper["store_id"],
+        expected_sha256=item["sha256"],
+        wrapping_key_id=wrapper["wrapping_key_id"],
+        envelope_cipher="aes256-gcm",
+    )
+
+    def conflict():
+        return retention_conflict([generation, item], [generation, standalone])
+
+    assert conflict() is None
+    standalone.update(index_format="graph", required_wal_cipher="aes256-gcm")
+    assert conflict() == "conflicting_directory_evidence"
+    standalone["index_format"] = "primary"
+    assert conflict() is None
+    for name, replacement in (("object_id", "cf" * 16), ("wrapping_key_id", "other")):
+        previous = standalone[name]
+        standalone[name] = replacement
+        assert conflict() == "conflicting_directory_evidence"
+        standalone[name] = previous
+    item["sha256"] = standalone["expected_sha256"] = "cd" * 32
+    standalone["wrapping_key_id"] = "replacement"
+    assert conflict() is None
+    item["owner"] = "other"
+    assert conflict() == "conflicting_directory_evidence"
+    for name in ("store_id", "envelope_sha256"):
+        original = wrapper.pop(name)
+        with pytest.raises(ValueError):
+            require_descriptors(generation)
+        for invalid in (None, True, "invalid", original.upper()):
+            wrapper[name] = invalid
+            with pytest.raises(ValueError):
+                require_descriptors(generation)
+        wrapper[name] = original

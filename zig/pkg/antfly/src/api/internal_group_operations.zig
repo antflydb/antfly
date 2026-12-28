@@ -88,6 +88,7 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     TransactionPreDecisionOutcomeUnknown,
     RaftBatchWriteOutcomeUnknown,
     IdentifiedBatchUnsupported,
+    UnsupportedCommitRequirement,
     IdentifiedGraphRequired,
     RequestConflict,
     RequestExpired,
@@ -403,16 +404,21 @@ pub const Operations = struct {
             error.UnknownGroup,
             error.ReadUnavailable,
             => error.GroupLeaderUnavailable,
-            // Cutover can retire the physical owner between route admission
-            // and an edge probe. Let the caller retry the whole read against
-            // a fresh route, without losing this identity at the HTTP hop.
-            error.StorageReadTemporarilyUnavailable,
+            // A cold owner can change after the routing or visibility fence,
+            // including during the descriptor refresh. Retry the whole read
+            // so the next attempt establishes a fresh quorum and index cut.
+            error.StorageBusy,
+            error.WriterLocked,
+            error.LsmRootWriterAlreadyOpen,
+            error.ResidentDbRetryRequired,
+            error.StorageOwnerAdmissionPending,
+            error.StorageKernelOwnerStaleDescriptor,
             error.ConcurrencyUnavailable,
             error.ResourceTemporarilyUnavailable,
-            error.StorageKernelOwnerStaleDescriptor,
-            error.StorageBusy,
-            error.StorageOwnerAdmissionPending,
-            error.WriterLocked,
+            // Routed group-local reads can already have normalized a
+            // leadership, read-index or transport interruption.
+            error.DistributedQueryUnavailable,
+            error.StorageReadTemporarilyUnavailable,
             => error.StorageReadTemporarilyUnavailable,
             // A bounded Raft quorum/apply wait is a retryable availability
             // outcome, independent of the caller's request deadline. Preserve
@@ -815,7 +821,10 @@ pub const Operations = struct {
             error.OnlineMergeArtifactCatalogUncoordinated => return error.OnlineMergeArtifactCatalogUncoordinated,
             error.OnlineSourcePinPending => return error.RaftBatchWriteOutcomeUnknown,
             error.RetainedEffectsFull => return retainedBatchPressure(input),
-            error.InvalidBatchRequest => return error.InvalidArgument,
+            // The owner prepares direct producers before proposing the
+            // batch. Preserve the same validation response as local dispatch.
+            error.InvalidBatchRequest, error.CommitRequirementFailed, error.CommitRequirementTooLarge => return error.InvalidArgument,
+            error.UnsupportedCommitRequirement => return error.UnsupportedCommitRequirement,
             error.RelationalCheckViolation => return error.RelationalCheckViolation,
             error.HistoryFull => return if (input.transaction == null) error.HistoryFull else retainedBatchPressure(input),
             // Only the backup begin preflight proves that the owner
@@ -1073,11 +1082,15 @@ pub const Operations = struct {
     pub fn txnAcknowledge(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnAcknowledgeRequest) Error!void {
         try request.ensureActive();
         const writes = self.writes orelse return error.NotFound;
-        _ = (distributed_txn.acknowledgeGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.cancellation) catch |err| switch (err) {
+        _ = (distributed_txn.acknowledgeGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.deadlineCancellation()) catch |err| switch (err) {
             error.InvalidTxnRequest, error.RestoreStagingScopeChanged => return error.InvalidArgument,
             error.InvalidParticipant, error.DecisionConflict => return error.DecisionConflict,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,
+            error.RaftBatchWriteOutcomeUnknown => return error.RaftBatchWriteOutcomeUnknown,
+            error.LeaderUnavailable, error.NotLeader => return error.GroupLeaderUnavailable,
+            error.Canceled => return error.Canceled,
+            error.DeadlineExceeded => return error.DeadlineExceeded,
             else => return error.Internal,
         }) orelse return error.NotFound;
     }
@@ -1085,7 +1098,7 @@ pub const Operations = struct {
     pub fn txnAcknowledgeMany(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnAcknowledgeManyRequest) Error!void {
         try request.ensureActive();
         const writes = self.writes orelse return error.NotFound;
-        _ = (distributed_txn.acknowledgeManyGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.cancellation) catch |err| switch (err) {
+        _ = (distributed_txn.acknowledgeManyGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.deadlineCancellation()) catch |err| switch (err) {
             error.InvalidTxnRequest, error.RestoreStagingScopeChanged => return error.InvalidArgument,
             error.InvalidParticipant, error.DecisionConflict => return error.DecisionConflict,
             error.UnsupportedOperation => return error.Unsupported,
@@ -1327,7 +1340,7 @@ pub const Operations = struct {
                         if (fence.route.execution != .replicated) return error.InvalidArgument;
                         const readiness = self.graph_upload_journal_readiness orelse return error.Unsupported;
                         const ready = readiness.check(readiness.ptr, alloc, request, input.table_name, fence, parsed.value.role) catch |err|
-                            return mapCommonReadError(err) orelse mapLookupError(err);
+                            return mapLookupError(err);
                         return .{ .json = std.json.Stringify.valueAlloc(alloc, ready, .{}) catch return error.Internal, .version = 0 };
                     }
                 }
@@ -1365,7 +1378,7 @@ pub const Operations = struct {
                     try request.ensureActive();
                     const mapped = switch (err) {
                         error.IntegrityTopologyBusy, error.TransactionTopologyBusy => error.StorageReadTemporarilyUnavailable,
-                        else => mapCommonReadError(err) orelse mapLookupError(err),
+                        else => mapLookupError(err),
                     };
                     if (mapped == error.Internal) {
                         const now = platform_time.monotonicNs();
@@ -1396,7 +1409,7 @@ pub const Operations = struct {
             if (@import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(options.relational_topology_json)) {
                 if (@import("dag_errors.zig").classify(err)) |reason| return reason;
             }
-            return mapCommonReadError(err) orelse mapLookupError(err);
+            return mapLookupError(err);
         };
         if (result) |value| return value;
         try request.ensureActive();
@@ -1437,9 +1450,12 @@ pub const Operations = struct {
         table_name: []const u8,
         doc_key: []const u8,
     ) Error!db_mod.types.DocumentArtifactManifestList {
-        try request.ensureActive();
-        const reads = try self.routedReads(alloc, request, group_id);
-        return (reads.documentArtifactManifestsGroupLocal(alloc, group_id, table_name, doc_key, .read_index) catch |err| {
+        const control = try request.platformDeadline();
+        const reads = try self.routedReads(alloc, control, group_id);
+        return (reads.documentArtifactManifestsGroupLocalControlled(alloc, group_id, table_name, doc_key, .read_index, .{
+            .execution_deadline_ns = control.deadline_ns,
+            .cancellation = if (control.cancellation.ptr != null) control.cancellation else null,
+        }) catch |err| {
             if (mapCommonReadError(err)) |mapped| return mapped;
             return switch (err) {
                 error.UnknownGroup, error.TableNotFound, error.NotFound => error.NotFound,
@@ -1506,7 +1522,11 @@ pub const Operations = struct {
                 error.ValueSearchRequiresScan => error.ValueSearchRequiresScan,
                 error.InvalidQueryRequest, error.InvalidArgument, error.IndexNotFound => error.InvalidArgument,
                 error.UnknownGroup, error.TableNotFound => error.NotFound,
-                else => error.Internal,
+                else => {
+                    if (comptime @import("builtin").mode == .debug)
+                        std.log.debug("internal group query failed group={d} err={s}", .{ group_id, @errorName(err) });
+                    return error.Internal;
+                },
             };
         }) orelse error.NotFound;
     }
@@ -1683,26 +1703,8 @@ pub const Operations = struct {
 };
 
 fn mapLookupError(err: anyerror) Error {
-    if (storage_descriptor_errors.isPressure(err)) return error.StorageReadTemporarilyUnavailable;
-    return switch (err) {
-        error.Timeout => error.DeadlineExceeded,
-        error.Cancelled, error.Canceled => error.Canceled,
-        error.TopologyChanged => error.TopologyChanged,
-        error.IdentityReadGenerationChanged => error.IdentityReadGenerationChanged,
-        error.DocIdentityNamespaceMismatch => error.DocIdentityNamespaceMismatch,
-        error.NotLeader,
-        error.LeaderUnavailable,
-        error.GroupLeaderUnavailable,
-        error.UnknownGroup,
-        error.ReadUnavailable,
-        => error.GroupLeaderUnavailable,
-        error.ResourceBudgetExceeded,
-        error.GroupedSourceBaselinePending,
-        error.WriterLocked,
-        error.LsmRootWriterAlreadyOpen,
-        error.ResidentDbRetryRequired,
-        error.StorageReadTemporarilyUnavailable,
-        => error.StorageReadTemporarilyUnavailable,
+    return Operations.mapCommonReadError(err) orelse switch (err) {
+        error.ResourceBudgetExceeded, error.GroupedSourceBaselinePending => error.StorageReadTemporarilyUnavailable,
         error.TableNotFound, error.NotFound => error.NotFound,
         else => error.Internal,
     };
@@ -2452,6 +2454,15 @@ fn consumerTests() type {
             }
             // None of the rejected requests reached the proposal callback.
             try std.testing.expectEqual(@as(usize, 9), state.calls);
+            const direct: db_mod.types.BatchRequest = .{ .commit_requires = .direct_enrichments };
+            for ([_]anyerror{ error.CommitRequirementFailed, error.CommitRequirementTooLarge }) |failure| {
+                state.visibility_error = failure;
+                try std.testing.expectError(error.InvalidArgument, operations.routedBatch(std.testing.allocator, request, 17, "documents", direct, forwarding));
+            }
+            for ([_]anyerror{ error.UnsupportedCommitRequirement, error.RaftBatchWriteOutcomeUnknown }) |failure| {
+                state.visibility_error = failure;
+                try std.testing.expectError(failure, operations.routedBatch(std.testing.allocator, request, 17, "documents", direct, forwarding));
+            }
             for ([_]anyerror{ error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced, error.PreparedReadSetChanged }) |failure| {
                 state.visibility_error = failure;
                 try std.testing.expectError(failure, operations.routedBatch(std.testing.allocator, request, 17, "documents", .{}, forwarding));
@@ -2636,6 +2647,50 @@ fn consumerTests() type {
             try std.testing.expectEqual(metadata_mod.IndexActivationProgress.FailureCode.conflicting_target, conflict.error_code.?);
         }
 
+        test "typed internal group reads discard a manifest list cancelled during owner enumeration" {
+            const alloc = std.testing.allocator;
+            const Probe = struct {
+                cancelled: std.atomic.Value(bool) = .init(false),
+                deadline: u64,
+                calls: usize = 0,
+
+                fn list(raw: *anyopaque, a: std.mem.Allocator, group: u64, table: []const u8, key: []const u8, consistency: raft_mod.ReadConsistency, opts: db_mod.types.LookupOptions) !?db_mod.types.DocumentArtifactManifestList {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.calls += 1;
+                    try std.testing.expectEqual(@as(u64, 7), group);
+                    try std.testing.expectEqualStrings("docs", table);
+                    try std.testing.expectEqualStrings("doc:a", key);
+                    try std.testing.expectEqual(.read_index, consistency);
+                    try std.testing.expectEqual(@as(?u64, self.deadline), opts.execution_deadline_ns);
+                    try std.testing.expect(opts.cancellation != null);
+                    self.cancelled.store(true, .release);
+                    try std.testing.expect(opts.cancellation.?.isCancelled());
+                    const id = try a.dupe(u8, key);
+                    errdefer a.free(id);
+                    return .{ .document_id = id, .artifacts = try a.alloc(db_mod.types.DocumentArtifactManifest, 0) };
+                }
+            };
+            var probe = Probe{ .deadline = platform_time.monotonicNs() + std.time.ns_per_s };
+            const operations = Operations{
+                .reads = .{ .ptr = &probe, .vtable = &.{
+                    .lookup = undefined,
+                    .scan = undefined,
+                    .query = undefined,
+                    .document_artifact_manifests_group_local = Probe.list,
+                } },
+                .shard_db_adapter = null,
+            };
+            const request = operation.RequestContext{
+                .deadline_ns = probe.deadline,
+                .cancellation = CancellationToken.fromAtomic(&probe.cancelled),
+            };
+            try std.testing.expectError(error.DeadlineExceeded, operations.documentArtifactManifests(alloc, .{ .deadline_ns = 0 }, 7, "docs", "doc:a"));
+            try std.testing.expectEqual(@as(usize, 0), probe.calls);
+            try std.testing.expectError(error.Canceled, operations.documentArtifactManifests(alloc, request, 7, "docs", "doc:a"));
+            try std.testing.expectError(error.Canceled, operations.documentArtifactManifests(alloc, request, 7, "docs", "doc:a"));
+            try std.testing.expectEqual(@as(usize, 1), probe.calls);
+        }
+
         test "typed internal group reads preserve retryable resident storage failures" {
             const alloc = std.testing.allocator;
             try std.testing.expectEqual(error.GenerationTransitionActive, Operations.mapCommonReadError(error.GenerationTransitionActive).?);
@@ -2728,8 +2783,9 @@ fn consumerTests() type {
                     return self.artifact_error;
                 }
 
-                fn artifacts(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: []const u8, _: raft_mod.ReadConsistency) !?db_mod.types.DocumentArtifactManifestList {
-                    return error.StorageReadTemporarilyUnavailable;
+                fn artifacts(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: []const u8, _: raft_mod.ReadConsistency, _: db_mod.types.LookupOptions) !?db_mod.types.DocumentArtifactManifestList {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    return self.artifact_error;
                 }
             };
 
@@ -2777,14 +2833,33 @@ fn consumerTests() type {
             var index_name = "links".*;
             var key = "doc:a".*;
             const edges = distributed_graph.GraphEdgesRequest{ .index_name = &index_name, .key = &key, .direction = .out };
-            for ([_]anyerror{ error.StorageBusy, error.WriterLocked, error.StorageOwnerAdmissionPending }) |failure| {
+            for ([_]anyerror{
+                error.StorageBusy,
+                error.WriterLocked,
+                error.LsmRootWriterAlreadyOpen,
+                error.ResidentDbRetryRequired,
+                error.DistributedQueryUnavailable,
+                error.StorageOwnerAdmissionPending,
+                error.StorageKernelOwnerStaleDescriptor,
+                error.ConcurrencyUnavailable,
+                error.StorageReadTemporarilyUnavailable,
+            }) |failure| {
                 fake.scan_error = failure;
                 try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.graphEdges(alloc, .{}, 7, "docs", edges));
                 try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.query(alloc, .{}, 7, "docs", .{}));
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.queryPreflight(alloc, .{}, 7, "docs", .{}, 0));
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.lookup(alloc, .{}, .{ .group_id = 7, .table_name = "docs", .key = "key" }));
+            }
+            for ([_]anyerror{ error.GenerationTransitionActive, error.IndexGenerationMismatch, error.ReadIndexTimeout, error.RestoreStagingInProgress }) |failure| {
+                fake.scan_error = failure;
+                try std.testing.expectError(failure, operations.query(alloc, .{}, 7, "docs", .{}));
+                try std.testing.expectError(failure, operations.lookup(alloc, .{}, .{ .group_id = 7, .table_name = "docs", .key = "key" }));
             }
             fake.scan_error = error.CorruptInput;
+            try std.testing.expectError(error.Internal, operations.query(alloc, .{}, 7, "docs", .{}));
             try std.testing.expectError(error.Internal, operations.graphEdges(alloc, .{}, 7, "docs", edges));
             fake.scan_error = error.InputOutput;
+            try std.testing.expectError(error.Internal, operations.query(alloc, .{}, 7, "docs", .{}));
             try std.testing.expectError(error.Internal, operations.lookup(alloc, .{}, .{ .group_id = 7, .table_name = "docs", .key = "key" }));
             try std.testing.expect(Operations.mapCommonReadError(error.InputOutput) == null);
             const sink = table_reads.ScanStreamSink{ .context = null, .start_fn = FakeReads.unexpectedStart, .write_fn = FakeReads.unexpectedWrite };

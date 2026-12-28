@@ -15,9 +15,34 @@
 
 """Fault injection for the independent distributed alias result oracle."""
 
-import pytest
+import json
 
+import pytest
+import requests
+from helpers import precommit_batch_retry_delay
 from index_alias_qualification import EXPECTED, validate_result
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(503, "transaction_precommit_read_unavailable"), (409, "integrity_topology_busy")],
+)
+def test_alias_ingestion_retries_only_proven_refusals(status, code):
+    response = requests.Response()
+    response.status_code = status
+    refused = {"code": code, "retryable": True, "retry_after_ms": 1500}
+    response._content = json.dumps(refused).encode()
+    assert precommit_batch_retry_delay(response) == 1.5
+    for change in (
+        {"status": "committed"},
+        {"transaction_id": "opaque"},
+        {"retryable": False},
+        {"mutation_outcome": "unknown"},
+    ):
+        response._content = json.dumps(refused | change).encode()
+        assert precommit_batch_retry_delay(response) is None
+    response._content = b"write unavailable"
+    assert precommit_batch_retry_delay(response) is None
 
 
 @pytest.mark.parametrize("target", sorted(EXPECTED))

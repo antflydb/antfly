@@ -178,6 +178,35 @@ def voter(tmp_path, monkeypatch):
         assert digest(envelope) == original
 
 
+def test_consensus_rotation_preserves_the_reprocess_issuer(voter, tmp_path):
+    import shutil
+
+    jobs = shutil.copytree(
+        voter.root / "api-transaction-sessions",
+        voter.root / "api-artifact-reprocess-jobs",
+    )
+    key = jobs / "directory.key"
+    key.write_bytes(b"issuer")
+    plan = tmp_path / "issuer.json"
+    approval = rotate.run(voter.command)
+    assert approval["stores"].keys() == voter.active.keys()
+    plan.write_text(json.dumps(approval))
+    advance = [
+        *voter.command,
+        "--plan",
+        str(plan),
+        "--expect-plan-sha256",
+        digest(plan),
+        "--advance",
+    ]
+    rotate.run(advance)
+    assert key.read_bytes() == b"issuer" and len(voter.writes) == 1
+    key.unlink()
+    with pytest.raises(ValueError):
+        rotate.run(advance)
+    assert len(voter.writes) == 1
+
+
 @pytest.mark.parametrize("lost", [False, True])
 def test_bounded_resume_checks_every_successor_and_leaves_primaries_alone(voter, lost):
     def inspect():
@@ -473,3 +502,118 @@ def test_invalid_runtime_lock_releases_earlier_shards(voter, kind):
     for path in locks[:-1]:
         with path.open("rb") as prior:
             fcntl.flock(prior, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_consensus_frozen_unlogged_pair(voter, paired):
+    from test_frozen_inventory import history
+
+    primary, _, _ = history(voter.root / "group-13")
+    journal = primary / "change_journal"
+    (primary / "wal/index").unlink()
+    if paired:
+        (journal / "wal/index").unlink()
+        approval = rotate.run(voter.command)
+        assert approval["retained_wal_controls"] == {
+            str(store.relative_to(voter.root)): {
+                "unlogged_protection": digest(store / "wal.protection")
+            }
+            for store in (primary, journal)
+        }
+    else:
+        with pytest.raises(ValueError, match="inconsistent table and journal"):
+            rotate.run(voter.command)
+    assert not voter.writes
+
+
+@pytest.mark.parametrize("fault", ["omitted", "changed", "extra"])
+def test_consensus_checks_frozen_approval_before_rewrap(voter, fault, tmp_path):
+    from test_frozen_inventory import history
+
+    primary, image, _ = history(voter.root / "group-13")
+    plan = rotate.run(voter.command)
+    controls = plan["retained_wal_controls"]
+    journal = str((primary / "change_journal").relative_to(voter.root))
+    if fault == "omitted":
+        del controls[journal]
+    elif fault == "changed":
+        controls[journal]["wal_current"] = "f" * 64
+    else:
+        controls[str(image.relative_to(voter.root))] = controls[journal]
+    path = tmp_path / "frozen-plan.json"
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="changed consensus plan"):
+        rotate.run(
+            [
+                *voter.command,
+                "--plan",
+                str(path),
+                "--expect-plan-sha256",
+                digest(path),
+                "--advance",
+            ]
+        )
+    assert not voter.writes
+
+
+def test_lost_consensus_reply_rechecks_inputs_across_directory_sync(voter, monkeypatch):
+    import os
+
+    voter.lose_reply = True
+    command = [*voter.approved, "--advance"]
+    with pytest.raises(subprocess.TimeoutExpired):
+        rotate.run(command)
+    (first,) = voter.writes
+    directory = (voter.root / first).stat()
+    sync = os.fsync
+
+    def replace_plan(fd):
+        sync(fd)
+        if os.path.samestat(os.fstat(fd), directory):
+            path = voter.root.parent / "plan.json"
+            path.write_bytes(path.read_bytes() + b" ")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", replace_plan)
+        with pytest.raises(ValueError, match="rotation inputs changed"):
+            rotate.run(command)
+    assert voter.writes == [first]
+
+
+@pytest.mark.parametrize("phase", ["preflight", "receipt"])
+def test_logged_rotation_rechecks_approval_after_mount_scan(voter, monkeypatch, phase):
+    from recovery import stopped_rotation
+
+    approval = voter.root.parent / "plan.json"
+    approved = approval.read_bytes()
+    command = [*voter.approved, "--advance"]
+    mount = rotate.consensus_mount_digest
+    inspect = stopped_rotation.inspect_rotation
+    checked = False
+
+    def observe(*args, **kwargs):
+        nonlocal checked
+        result = inspect(*args, **kwargs)
+        checked = kwargs["after_write"] == (phase == "receipt")
+        return result
+
+    def withdraw(*args):
+        result = mount(*args)
+        if checked:
+            approval.write_bytes(approved + b" ")
+        return result
+
+    with monkeypatch.context() as fault:
+        fault.setattr(stopped_rotation, "inspect_rotation", observe)
+        fault.setattr(rotate, "consensus_mount_digest", withdraw)
+        with pytest.raises(ValueError, match="rotation inputs changed"):
+            rotate.run(command)
+    assert len(voter.writes) == (0 if phase == "preflight" else 1)
+    with pytest.raises(ValueError, match="unapproved"):
+        rotate.run(command)
+
+    approval.write_bytes(approved)
+    completed = set(voter.writes)
+    assert set(rotate.run(voter.approved)["pending"]) == voter.active.keys() - completed
+    rotate.run(command)
+    assert len(set(voter.writes)) == len(voter.writes) == len(completed) + 1

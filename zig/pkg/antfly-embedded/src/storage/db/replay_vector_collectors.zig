@@ -381,6 +381,51 @@ pub fn collectDenseEmbeddingWrites(alloc: Allocator, embeddings: []const derived
     return try filtered.toOwnedSlice(alloc);
 }
 
+/// Retained split rows can still appear in historical replay windows.
+/// Membership follows the source document, including for chunk members.
+fn vectorReplaySourceOwned(
+    alloc: Allocator,
+    range: types.ByteRange,
+    key: []const u8,
+    parent: ?[]const u8,
+) !bool {
+    if (range.start.len == 0 and range.end.len == 0) return true;
+    if (parent) |doc| return range.contains(doc);
+    if (!internal_keys.isInternalUserKey(key)) return range.contains(key);
+    const doc = (try internal_keys.decodeDocumentComponentAlloc(alloc, key)) orelse return error.InvalidInternalUserKey;
+    defer alloc.free(doc);
+    return range.contains(doc);
+}
+
+test "db range cardinality vector replay follows the parent of an encoded member" {
+    const t = std.testing;
+    const a = t.allocator;
+    const range: types.ByteRange = .{ .start = "b", .end = "m" };
+    const own = try internal_keys.embeddingArtifactKeyForDocumentAlloc(a, "b\x00x", "generated");
+    defer a.free(own);
+    const moved = try internal_keys.embeddingArtifactKeyForDocumentAlloc(a, "m", "generated");
+    defer a.free(moved);
+    try t.expect(try vectorReplaySourceOwned(a, range, "b", null));
+    try t.expect(!try vectorReplaySourceOwned(a, range, "a", null));
+    try t.expect(try vectorReplaySourceOwned(a, range, own, null));
+    try t.expect(!try vectorReplaySourceOwned(a, range, moved, null));
+    try t.expect(try vectorReplaySourceOwned(a, range, own, "b\x00x"));
+    try t.expect(!try vectorReplaySourceOwned(a, range, moved, "m"));
+}
+
+fn ownedVectorArtifactForReplay(
+    alloc: Allocator,
+    index_manager: *index_manager_mod.IndexManager,
+    index_ref: index_manager_mod.ManagedIndexRef,
+    key: []const u8,
+) !?OwnedEmbeddingArtifactWriteIdentity {
+    var identity = (try decodeEmbeddingArtifactWriteIdentityForManagedIndexAlloc(alloc, index_manager, index_ref, key)) orelse return null;
+    errdefer identity.deinit(alloc);
+    if (try vectorReplaySourceOwned(alloc, index_manager.byte_range, identity.doc_key, identity.parent_doc_key)) return identity;
+    identity.deinit(alloc);
+    return null;
+}
+
 pub fn collectDenseEmbeddingWritesForArtifacts(
     alloc: Allocator,
     index_manager: *index_manager_mod.IndexManager,
@@ -396,20 +441,7 @@ pub fn collectDenseEmbeddingWritesForArtifacts(
         filtered.deinit(alloc);
     }
 
-    const index_ref = index_manager_mod.ManagedIndexRef{ .name = index_name, .kind = .dense_vector };
-    for (artifact_keys) |artifact_key| {
-        var identity = (try decodeEmbeddingArtifactWriteIdentityForManagedIndexAlloc(alloc, index_manager, index_ref, artifact_key)) orelse continue;
-        var identity_transferred = false;
-        errdefer if (!identity_transferred) identity.deinit(alloc);
-        try filtered.append(alloc, .{
-            .index_name = @constCast(index_name),
-            .doc_key = identity.doc_key,
-            .parent_doc_key = identity.parent_doc_key,
-            .artifact_key = @constCast(artifact_key),
-            .vector = &.{},
-        });
-        identity_transferred = true;
-    }
+    try appendDenseEmbeddingWritesForArtifacts(alloc, index_manager, &filtered, artifact_keys, index_name);
 
     const writes = try filtered.toOwnedSlice(alloc);
     return .{
@@ -429,7 +461,7 @@ pub fn appendDenseEmbeddingWritesForArtifacts(
 ) !void {
     const index_ref = index_manager_mod.ManagedIndexRef{ .name = index_name, .kind = .dense_vector };
     for (artifact_keys) |artifact_key| {
-        var identity = (try decodeEmbeddingArtifactWriteIdentityForManagedIndexAlloc(alloc, index_manager, index_ref, artifact_key)) orelse continue;
+        var identity = (try ownedVectorArtifactForReplay(alloc, index_manager, index_ref, artifact_key)) orelse continue;
         var identity_transferred = false;
         errdefer if (!identity_transferred) identity.deinit(alloc);
         try out.append(alloc, .{
@@ -465,7 +497,7 @@ pub fn collectDenseEmbeddingWritesForBatch(
         if (!std.mem.eql(u8, embedding.index_name, index_name)) continue;
         if (uses_artifact_members) {
             const artifact_key = embedding.artifact_key orelse continue;
-            var identity = (try decodeEmbeddingArtifactWriteIdentityForManagedIndexAlloc(alloc, index_manager, index_ref, artifact_key)) orelse continue;
+            var identity = (try ownedVectorArtifactForReplay(alloc, index_manager, index_ref, artifact_key)) orelse continue;
             var identity_transferred = false;
             errdefer if (!identity_transferred) identity.deinit(alloc);
             try filtered.append(alloc, .{
@@ -478,6 +510,7 @@ pub fn collectDenseEmbeddingWritesForBatch(
             identity_transferred = true;
             continue;
         }
+        if (!try vectorReplaySourceOwned(alloc, index_manager.byte_range, embedding.doc_key, embedding.parent_doc_key)) continue;
         const doc_key = try alloc.dupe(u8, embedding.doc_key);
         errdefer alloc.free(doc_key);
         var parent_doc_key = if (embedding.parent_doc_key) |parent_key| try alloc.dupe(u8, parent_key) else null;
@@ -502,24 +535,6 @@ pub fn collectDenseEmbeddingWritesForBatch(
     };
 }
 
-pub fn collectSparseEmbeddingWrites(alloc: Allocator, embeddings: []const derived_types.DerivedSparseEmbeddingWrite, index_name: []const u8) ![]mapper.SparseEmbeddingWrite {
-    var filtered = std.ArrayListUnmanaged(mapper.SparseEmbeddingWrite).empty;
-    defer filtered.deinit(alloc);
-
-    for (embeddings) |embedding| {
-        if (!std.mem.eql(u8, embedding.index_name, index_name)) continue;
-        try filtered.append(alloc, .{
-            .index_name = @constCast(embedding.index_name),
-            .doc_key = @constCast(embedding.doc_key),
-            .artifact_key = if (embedding.artifact_key) |artifact_key| @constCast(artifact_key) else null,
-            .indices = @constCast(embedding.indices),
-            .values = @constCast(embedding.values),
-        });
-    }
-
-    return try filtered.toOwnedSlice(alloc);
-}
-
 pub fn collectSparseEmbeddingWritesForArtifacts(
     alloc: Allocator,
     index_manager: *index_manager_mod.IndexManager,
@@ -536,7 +551,7 @@ pub fn collectSparseEmbeddingWritesForArtifacts(
 
     const index_ref = index_manager_mod.ManagedIndexRef{ .name = index_name, .kind = .sparse_vector };
     for (artifact_keys) |artifact_key| {
-        var identity = (try decodeEmbeddingArtifactWriteIdentityForManagedIndexAlloc(alloc, index_manager, index_ref, artifact_key)) orelse continue;
+        var identity = (try ownedVectorArtifactForReplay(alloc, index_manager, index_ref, artifact_key)) orelse continue;
         defer identity.deinit(alloc);
         var doc_key = identity.doc_key;
         try filtered.append(alloc, .{
@@ -572,7 +587,7 @@ pub fn appendSparseEmbeddingWritesForArtifacts(
 ) !void {
     const index_ref = index_manager_mod.ManagedIndexRef{ .name = index_name, .kind = .sparse_vector };
     for (artifact_keys) |artifact_key| {
-        var identity = (try decodeEmbeddingArtifactWriteIdentityForManagedIndexAlloc(alloc, index_manager, index_ref, artifact_key)) orelse continue;
+        var identity = (try ownedVectorArtifactForReplay(alloc, index_manager, index_ref, artifact_key)) orelse continue;
         defer identity.deinit(alloc);
         var doc_key = identity.doc_key;
         try out.append(alloc, .{
@@ -609,7 +624,7 @@ pub fn collectSparseEmbeddingWritesForBatch(
         if (!std.mem.eql(u8, embedding.index_name, index_name)) continue;
         if (uses_artifact_members) {
             const artifact_key = embedding.artifact_key orelse continue;
-            var identity = (try decodeEmbeddingArtifactWriteIdentityForManagedIndexAlloc(alloc, index_manager, index_ref, artifact_key)) orelse continue;
+            var identity = (try ownedVectorArtifactForReplay(alloc, index_manager, index_ref, artifact_key)) orelse continue;
             defer identity.deinit(alloc);
             var doc_key = identity.doc_key;
             try filtered.append(alloc, .{
@@ -624,6 +639,7 @@ pub fn collectSparseEmbeddingWritesForBatch(
             doc_key = doc_key[0..0];
             continue;
         }
+        if (!try vectorReplaySourceOwned(alloc, index_manager.byte_range, embedding.doc_key, null)) continue;
         try filtered.append(alloc, .{
             .index_name = @constCast(embedding.index_name),
             .doc_key = @constCast(embedding.doc_key),

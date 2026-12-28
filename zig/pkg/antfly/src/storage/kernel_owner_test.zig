@@ -684,6 +684,46 @@ test "opaque owner cold reopen preserves frozen document and relational backup c
         try owner.configure("rows", changed_schema, indexes);
         const reconciliation = try owner.reconcile("rows", changed_schema, indexes, null, false);
         try std.testing.expectEqual(abi.ReconcileState.busy, reconciliation.state);
+        // A replica may continue local projection work for the existing cut.
+        // Never admit unfenced repair, producer work or a descriptor refresh.
+        const Check = struct {
+            active: bool = false,
+            calls: usize = 0,
+            fn current(ptr: ?*anyopaque) callconv(.c) u8 {
+                const check: *@This() = @ptrCast(@alignCast(ptr.?));
+                check.calls += 1;
+                return @intFromBool(check.active);
+            }
+
+            fn probe(self: *@This(), replica: *client.Owner, controls: abi.RepairControls) !abi.ReconcileState {
+                const start = self.calls;
+                for (0..100) |_| {
+                    const result = try replica.repairBackupProjection("rows", null, controls);
+                    // A cold writer may have the nonblocking apply lock. Only
+                    // retry contention *before* the authority check. A stale
+                    // token or an incomplete repair must remain observable.
+                    if (result.state != .busy or self.calls != start) return result.state;
+                    try std.testing.io.sleep(.fromMilliseconds(2), .awake);
+                }
+                return error.BackupRepairAdmissionTimeout;
+            }
+        };
+        var check: Check = .{};
+        const controls = abi.RepairControls{ .context = &check, .activation_allowed = Check.current };
+        try std.testing.expectError(error.InvalidArgument, owner.repairBackupProjection("rows", null, .{}));
+        var invalid: abi.ReconcileResult = .{};
+        try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_owner_reconcile(owner.handle, &.{
+            .version = abi.backup_repair_version,
+            .repair_only = 1,
+            .advance_index_repair = 1,
+            .table_name = .fromSlice("rows"),
+            .repair_controls = controls,
+        }, &invalid));
+        try std.testing.expectEqual(abi.ReconcileState.busy, try check.probe(&owner, controls));
+        try std.testing.expectEqual(@as(usize, 1), check.calls);
+        check.active = true;
+        try std.testing.expectEqual(abi.ReconcileState.complete, try check.probe(&owner, controls));
+        try std.testing.expectEqual(abi.ReconcileState.busy, (try owner.reconcile("rows", changed_schema, indexes, null, false)).state);
         var wrong = fence;
         wrong.attempt += 1;
         const wrong_request = try json.encode(alloc, seal.Request{ .seal = .{ .id = "wrong", .fence = wrong } });
@@ -707,6 +747,9 @@ test "opaque owner cold reopen preserves frozen document and relational backup c
         defer alloc.free(cancel);
         var canceled = try applyCommittedOwnerEntry(&owner, "rows", cancel, 1, 2);
         canceled.deinit();
+        const calls_before_release_probe = check.calls;
+        try std.testing.expectEqual(abi.ReconcileState.busy, (try owner.repairBackupProjection("rows", null, controls)).state);
+        try std.testing.expectEqual(calls_before_release_probe, check.calls);
         // Once the fence is gone, a stale ordinary descriptor is rejected.
         // Reopen with version zero to prove version one never reached disk.
         owner.deinit();
@@ -2432,6 +2475,21 @@ test "opaque storage context owns Lite system namespaces auth and table owners" 
     var auth_write = try users.beginWrite();
     try auth_write.put(.{ .name = "usermgr_users" }, "userpass:admin", "hash");
     try auth_write.commit();
+    {
+        var check = try users.beginWrite();
+        defer check.abort();
+        try std.testing.expectError(error.InvalidArgument, check.openCursor(.{ .name = "usermgr_casbin" }));
+        try std.testing.expectError(error.InvalidArgument, check.openCursor(.{ .name = null }));
+        {
+            var cursor = try check.openCursor(.{ .name = "usermgr_users" });
+            defer cursor.close();
+            const entry = (try cursor.seekAtOrAfter("userpass:")).?;
+            try std.testing.expectEqualStrings("userpass:admin", entry.key);
+            try std.testing.expectEqualStrings("hash", entry.value);
+            try std.testing.expect((try cursor.next()) == null);
+        }
+        try check.delete(.{ .name = "usermgr_users" }, "userpass:admin");
+    }
     var auth_read = try users.beginRead();
     var auth_cursor = try auth_read.openCursor(.{ .name = "usermgr_users" });
     const first = (try auth_cursor.first()).?;
@@ -2715,6 +2773,56 @@ test "opaque storage owner preserves dense profiles and captured identity" {
             if (body.get("profile")) |value| if (value != .null) return error.UnexpectedUnprofiledMetadata;
         }
     }
+}
+
+test "opaque storage owner rejects detached artifact jobs and replay observations" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var owner = try client.Owner.open(.{
+        .path = .fromSlice(path),
+        .table_name = .fromSlice("docs"),
+        .group_id = 7001,
+        .has_identity_namespace = 1,
+        .identity_table_id = 7,
+        .identity_shard_id = 7001,
+        .identity_range_id = 7001,
+    });
+    defer owner.deinit();
+    const Case = struct {
+        fn reject(handle: *client.Owner, operation: abi.ArtifactOperation, body: anytype, expected: anyerror) !void {
+            const raw = try std.json.Stringify.valueAlloc(std.testing.allocator, body, .{});
+            defer std.testing.allocator.free(raw);
+            try std.testing.expectError(expected, handle.artifactOperationJson("docs", operation, raw, null, null, false));
+        }
+    };
+
+    try Case.reject(&owner, .repair_issues, .{ .owner_table_id = 8 }, error.NotFound);
+    // Only the original owner reaches exact-range input validation.
+    try Case.reject(&owner, .reprocess_document_range, .{ .artifact_name = "units", .request = .{ .owner_table_id = 7, .exact = true } }, error.InvalidArgument);
+    try Case.reject(&owner, .reprocess_document_range, .{ .artifact_name = "units", .request = .{ .owner_table_id = 8, .exact = true } }, error.NotFound);
+
+    // After a scan lease is released, a replacement must reject deferred
+    // work and observations for requests sent to the original writer.
+    const digest: [32]u8 = @splat(1);
+    try Case.reject(&owner, .reprocess_document, .{
+        .owner_table_id = 8,
+        .doc_key = "doc",
+        .artifact_name = "units",
+    }, error.DocIdentityNamespaceMismatch);
+    try Case.reject(&owner, .reprocess_document, .{
+        .owner_table_id = 8,
+        .doc_key = "doc",
+        .artifact_name = "units",
+        .observe_extraction = digest,
+    }, error.DocIdentityNamespaceMismatch);
+    try Case.reject(&owner, .reprocess_document_range, .{
+        .request = .{ .owner_table_id = 8 },
+        .artifact_name = "units",
+        .observe_invocation = .{ .digest = digest },
+    }, error.DocIdentityNamespaceMismatch);
 }
 
 test "opaque storage owner performs coarse batch and query on one live DB" {
@@ -4354,6 +4462,11 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
         try std.testing.expect(rejected == null);
         try std.testing.expect((try target.latestBatch(8181)) == null);
         request.range_end = .{};
+        request.replicated_leann = 1;
+        try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_snapshot_prepare(&request, &rejected));
+        try std.testing.expect(rejected == null);
+        try std.testing.expect((try target.latestBatch(8181)) == null);
+        request.replicated_leann = 0;
         bytes[bytes.len / 2] ^= 1;
         try std.testing.expect(abi.antfly_storage_snapshot_prepare(&request, &rejected) != .ok);
         try std.testing.expect(rejected == null);
@@ -4425,6 +4538,7 @@ test "opaque protected QuePaxa enrollment verifies the cut and publishes indepen
     var recipient = table;
     recipient.context = target_context.handle;
     recipient.path = .fromSlice(target_path);
+    recipient.replicated_leann = 1;
     var owner = try client.Owner.open(recipient);
     defer owner.deinit();
     var found = try owner.lookupJson("docs", "{\"key\":\"a\"}");

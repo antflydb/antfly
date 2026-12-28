@@ -162,6 +162,60 @@ def test_rewrap_preflights_all_successors(tmp_path, monkeypatch, recipient):
         hosted.rewrap_directories("antfly", stores, {}, fresh, expected)
 
 
+def test_rotation_covers_standalone_controls_on_live_and_retired_disks(tmp_path):
+    from recovery.envelope_rotation import InvalidRotation
+    from rotation_evidence import extend_standalone_controls
+
+    keys = []
+    for voter in ("live", "retired"):
+        for store, owner in (
+            ("api-transaction-sessions", "antfly/data-sessions/v1/root"),
+            ("data-apply-store", "antfly/data-raft/apply/v1/root/root"),
+            ("raft-wal", "antfly/data-raft/wal/v1/root/1"),
+            ("group-1/table-db", "table"),
+        ):
+            home = tmp_path / voter / store
+            keys.append(
+                dict(
+                    format="directory_key",
+                    path=str(home / "directory.key"),
+                    ref=f"{voter}/{store}",
+                    recovery_profile=voter,
+                    sha256="a" * 64,
+                    owner=owner,
+                )
+            )
+            if owner == "table":
+                continue
+            (home / "wal").mkdir(parents=True)
+            (home / "wal.protection").write_bytes(bytes(64))
+            (home / "wal/index").write_bytes(bytes(68))
+            (home / "wal/replay.index").write_bytes(bytes(84))
+    copies = keys.copy()
+    extend_standalone_controls(copies)
+    controls = copies[len(keys) :]
+    assert len(controls) == 18
+    for key in keys:
+        rows = [row for row in controls if row["envelope"] == key["path"]]
+        if key["owner"] == "table":
+            assert not rows
+            continue
+        assert {row["kind"] for row in rows} == {
+            "wal_protection",
+            "wal_current",
+            "wal_replay",
+        }
+        for row in rows:
+            assert row["recovery_profile"] == key["recovery_profile"]
+            assert row["envelope_sha256"] == key["sha256"]
+            assert row["ref"].startswith(key["ref"] + "/")
+
+    (tmp_path / "retired/api-transaction-sessions/wal/index").unlink()
+    with pytest.raises(InvalidRotation, match="current index"):
+        extend_standalone_controls(keys)
+    assert len(keys) == 8
+
+
 def test_rotation_collector_agrees_on_members_and_envelopes():
     from rotation_evidence import bind_collected
 
@@ -194,6 +248,55 @@ def test_rotation_collector_agrees_on_members_and_envelopes():
     ):
         with pytest.raises(AssertionError):
             bind_collected(copies, invalid)
+
+
+def test_rotation_pins_live_and_retired_voter_wal_controls(tmp_path, monkeypatch):
+    from rotation_evidence import audit_rotation
+
+    ring = tmp_path / "ring"
+    ring.write_text(json.dumps({"active": "previous"}))
+    live = tmp_path / "data-1" / "data-apply-store"
+    retired = tmp_path / "data-2" / "api-transaction-sessions"
+    for store in (live, retired):
+        (store / "wal").mkdir(parents=True)
+        (store / "directory.key").write_bytes(store.name.encode())
+        (store / "wal.protection").write_bytes(bytes(64))
+        (store / "wal/index").write_bytes(bytes(68))
+    (retired / "wal/checkpoint.index").write_bytes(bytes(68))
+
+    class InventoryCaptured(Exception):
+        pass
+
+    def inspect(command, **_):
+        copies = json.loads(command[3].read_bytes())["copies"]
+        for store in (live, retired):
+            key = next(
+                row for row in copies if Path(row["path"]) == store / "directory.key"
+            )
+            controls = [row for row in copies if row.get("envelope") == key["path"]]
+            assert {Path(row["path"]) for row in controls} == {
+                store / "wal.protection",
+                *store.joinpath("wal").iterdir(),
+            }
+            for row in controls:
+                assert row["recovery_profile"] == key["ref"]
+                assert row["envelope_sha256"] == key["sha256"]
+        raise InventoryCaptured
+
+    monkeypatch.setattr(subprocess, "run", inspect)
+    with pytest.raises(InventoryCaptured):
+        audit_rotation(
+            "antfly",
+            tmp_path,
+            "cluster",
+            1,
+            {1: {"DATA": ring}, 2: {"DATA": ring}},
+            {1: {"DATA": ring}},
+            {1: [(live, "antfly/data-raft/apply/v1/1", "DATA")]},
+            [(retired, "antfly/data-sessions/2", ring)],
+            {},
+            credentials={},
+        )
 
 
 def test_manifest_keeps_the_retained_copy_distinct_from_live_recovery():

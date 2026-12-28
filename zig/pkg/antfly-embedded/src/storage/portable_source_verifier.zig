@@ -680,20 +680,22 @@ pub fn stepReader(alloc: Allocator, source: *const codec.FileReader, root: []con
     const fresh: State = .{ .version = version, .scope = scope, .expected = expected, .inode = stat.inode, .size = source.size, .mtime = stat.mtime.toNanoseconds(), .content = (try snapshot.Builder.init(expected.cut)).certificate };
     var state = (try load(alloc, io, cursor_path, scope, cipher)) orelse fresh;
     if (!std.mem.eql(u8, &state.scope, &scope) or !state.expected.eql(expected) or state.inode != stat.inode or state.size != source.size or state.mtime != stat.mtime.toNanoseconds()) return error.SourceFileChanged;
-    // A previous protected cursor authenticated the archive but used a
-    // plaintext index. Rebuild it from the same archived bytes on upgrade.
-    if (cipher != null and state.version == 2) state = fresh;
+    // V2 belongs to released plaintext transfers only. Reject a protected
+    // cursor with a different version before touching its sidecar.
     if (state.version != version) return error.SourceFileChanged;
     if (state.ordinal > state.objects or state.footer_next > state.blobs or state.blob_offset > state.blob_size or state.chunk_remaining > bundle.native_chunk_target_bytes) return error.SourceSnapshotCorrupt;
     if (state.phase == .done) {
         if (state.ordinal != state.objects or state.active or state.kind != 0xff or !state.content.eql(expected)) return error.SourceSnapshotCorrupt;
-        const certified_index = try std.Io.Dir.cwd().openFile(io, index_path, .{});
+        const certified_index = try std.Io.Dir.cwd().openFile(io, index_path, .{ .follow_symlinks = false, .allow_directory = false });
         defer certified_index.close(io);
         const index_stat = try certified_index.stat(io);
         if (index_stat.inode != state.index_inode or index_stat.size != Index.init(io, certified_index, &state, cipher).size(state.objects)) return error.SourceFileChanged;
         return .{ .complete = true, .bytes_read = 0, .units = 0, .verified_bytes = state.logical_bytes };
     }
-    const index = try std.Io.Dir.cwd().createFile(io, index_path, .{ .read = true, .truncate = state.index_inode == 0 });
+    const index = if (state.index_inode == 0)
+        try @import("antfly_runtime_fs").snapshot_files.createFile(io, .cwd(), index_path, .replace)
+    else
+        try native.reopenStagingFile(io, index_path);
     defer index.close(io);
     var work: Work = .{ .budget = budget, .start = std.Io.Clock.awake.now(io) };
     if (state.index_inode == 0) {
@@ -743,7 +745,7 @@ pub const ObjectReader = struct {
             state.inode != stat.inode or state.size != source.size or state.mtime != stat.mtime.toNanoseconds()) return error.SourceFileChanged;
         const index_path = try std.fmt.allocPrint(alloc, "{s}/source.verify.index", .{root});
         defer alloc.free(index_path);
-        const index = try std.Io.Dir.cwd().openFile(io, index_path, .{});
+        const index = try std.Io.Dir.cwd().openFile(io, index_path, .{ .follow_symlinks = false, .allow_directory = false });
         errdefer index.close(io);
         const index_stat = try index.stat(io);
         if (index_stat.inode != state.index_inode or index_stat.size != Index.init(io, index, &state, cipher).size(state.objects)) return error.SourceFileChanged;

@@ -36,6 +36,10 @@ test "QuePaxa HTTP catalog retries only proven non-application with the original
         failures: []const anyerror,
         prior_submission: bool = false,
 
+        pub fn discardReadCut(self: *@This()) void {
+            self.cut = null;
+        }
+
         fn cancelledAfterConflict(ptr: *const anyopaque) bool {
             const self: *const @This() = @ptrCast(@alignCast(ptr));
             return self.calls >= 4;
@@ -312,6 +316,29 @@ test "QuePaxa HTTP managed publication requires an authorized cut and every vote
     try std.testing.expectEqualStrings("{\"grant_revision\":3}", try call(source.ptr, tmp, worker, next));
     _ = try second.readCut();
     try second_store.managedTableGrantControl(group, next.advance_managed_table_grants, true);
+
+    // The successor protocol is newer than ordinary checkpoint approval.
+    // A decoding quorum cannot activate it for a lagging third catalog voter.
+    const inspect: Call = .{ .change_managed_checkpoint = try std.json.Stringify.valueAlloc(tmp, .{
+        .inspect = .{ .ref = .{ .data_group = @as(u64, 2), .operation = @as([32]u8, @splat(8)) } },
+    }, .{}) };
+    try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, inspect));
+    const lagging = &cluster.peers[2];
+    lagging.mutex.lockUncancelable(lagging.io);
+    lagging.config.decoder_version = protocol.managed_checkpoint_successor_version - 1;
+    lagging.mutex.unlock(lagging.io);
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, admin, inspect));
+    try std.testing.expectEqualDeep(first.topologyActivation(protocol.managed_document_confirmation_version), (try store.topologyActivation(group)).?);
+    lagging.mutex.lockUncancelable(lagging.io);
+    lagging.config.decoder_version = protocol.current_version;
+    lagging.mutex.unlock(lagging.io);
+    // Decoder support still cannot supply missing data owner authority. An
+    // older approval request on another proposer must preserve the new floor.
+    try std.testing.expectError(error.CheckpointActivationChanged, call(source.ptr, tmp, admin, inspect));
+    try std.testing.expectError(error.CheckpointActivationChanged, call(retry.ptr, tmp, admin, begin));
+    const successor = first.topologyActivation(protocol.managed_checkpoint_successor_version);
+    try std.testing.expectEqualDeep(successor, (try store.topologyActivation(group)).?);
+    try std.testing.expectEqualDeep(successor, (try second_store.topologyActivation(group)).?);
 }
 
 test "QuePaxa HTTP graph journal readiness certifies the current voter set and requires a live quorum" {
@@ -341,6 +368,18 @@ test "QuePaxa HTTP graph journal readiness certifies the current voter set and r
         last.mutex.lockUncancelable(last.io);
         defer last.mutex.unlock(last.io);
         last.config.decoder_version = version;
+    }
+    // A majority can still read, but activation needs a fresh answer from
+    // every member. Losing one route proves neither a version mismatch nor
+    // an ambiguous submission. No lower floor may be installed.
+    {
+        const endpoint = cluster.peers[0].config.endpoints[2];
+        cluster.peers[0].config.endpoints[2] = "";
+        defer cluster.peers[0].config.endpoints[2] = endpoint;
+        const before = try first.readCut();
+        try std.testing.expectError(error.MetadataMutationNotApplied, source.ensureGraphPublicationJournalReadiness(.{}));
+        try std.testing.expectEqual(null, try store.topologyActivation(group));
+        try std.testing.expectEqual(before.index, (try first.readCut()).index);
     }
     const ready = try source.ensureGraphPublicationJournalReadiness(.{});
     try std.testing.expectEqual(version, ready.activated_version);
@@ -1262,6 +1301,31 @@ test "QuePaxa HTTP fences agent job publication after a catalog owner handoff" {
     _ = try first.readBarrier();
     try std.testing.expectEqualStrings(value, (try first_store.getJobState(tmp, group, key)).?);
     try std.testing.expectEqualStrings(value, (try second_store.getJobState(tmp, group, key)).?);
+
+    // Returning authority to the same node must not revive an old token
+    // even if the caller pairs it with a fresh, otherwise valid read cut.
+    const returned = try first.claimWork(successor.generation);
+    first.peer.config.batch_read_probes = true;
+    const current = try first.readWorkCut(returned);
+    const rounds = first.peer.read_probes.rounds;
+    var submitted = false;
+    var next = command;
+    const next_key = "documents/agents:research:rsj_0123456789abcdef0123456789abcdee";
+    next.compare_and_set_job_state.key = next_key;
+    try std.testing.expectError(error.NotLeader, first.proposeAfterObserved(owner, current, 81, next, &submitted));
+    var forged = current;
+    forged.prefix[0] ^= 1;
+    try std.testing.expectError(error.WrongCatalogCut, first.proposeAfterObserved(returned, forged, 81, next, &submitted));
+    try std.testing.expect(!submitted);
+    try std.testing.expectEqual(null, try first_store.getJobState(tmp, group, next_key));
+    const receipt = try first.proposeAfterObserved(returned, current, 81, next, &submitted);
+    try std.testing.expect(submitted);
+    try std.testing.expectEqual(current.index + 1, receipt.index);
+    // The conditional successor still requires a write quorum. No second
+    // read quorum is needed between the original work read and submission.
+    try std.testing.expectEqual(rounds, first.peer.read_probes.rounds);
+    _ = try first.waitForApplied(receipt);
+    try std.testing.expectEqualStrings(value, (try first_store.getJobState(tmp, group, next_key)).?);
 }
 
 test "QuePaxa HTTP fences abandoned temporary namespace retirement after a catalog owner handoff" {
@@ -1434,6 +1498,20 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
         try std.testing.expectEqualStrings("", plan.tables[0].schema_json);
         try std.testing.expectEqual(1, plan.ranges.len);
         try std.testing.expectEqual(range_id, plan.ranges[0].range_id);
+
+        // Definition admission needs the physical table and owner records,
+        // never the range list or the derived administrative projections.
+        const driver = antfly.metadata.quepaxa_catalog_http.TestDriver;
+        var definition_cut: catalog.ReadCut = undefined;
+        var definition = try driver.definitionAt(&mounted, table.name, &definition_cut);
+        defer source.freeAdminSnapshot(&definition);
+        try std.testing.expectEqualDeep(cut, definition_cut);
+        try std.testing.expectEqualDeep(incarnation, definition.status.metadata_incarnation.?);
+        try std.testing.expectEqual(1, definition.tables.len);
+        try std.testing.expectEqualDeep(created, definition.tables[0]);
+        try std.testing.expectEqual(0, definition.ranges.len);
+        try std.testing.expectError(error.TableNotFound, driver.definitionAt(&mounted, "absent", &definition_cut));
+
         var watch: antfly.metadata.CatalogRoutingWatch = undefined;
         try watch.attach(group, &store);
         mounted.routing_watch = &watch;
@@ -1577,20 +1655,34 @@ test "QuePaxa HTTP native restore admission fences the worker and pins signed ma
     const owner = try mounted.claimWork(0);
     const jobs = antfly.metadata.quepaxa_restore_jobs.Store(@TypeOf(mounted)).persistence(&mounted);
     const encode = struct {
-        fn job(alloc: std.mem.Allocator, id: u64, signed: bool) ![]u8 {
-            var binding = antfly.public_api.restore_jobs.NativeBackupBinding{
+        fn job(alloc: std.mem.Allocator, id: u64, generation: u64) ![]u8 {
+            const restore = antfly.public_api.restore_jobs;
+            const binding = restore.NativeBackupBinding{
                 .source = .{ .table_id = 12, .manifest_sha256 = @splat(2) },
                 .destination_policy_id = @splat(3),
+                .manifest_policy = .{
+                    .repository_id = @splat(4),
+                    .generation = generation,
+                    .mldsa_key_sha256 = @splat(5),
+                    .slhdsa_key_sha256 = @splat(6),
+                },
             };
-            if (signed) binding.manifest_policy = .{ .repository_id = @splat(4), .generation = 1, .mldsa_key_sha256 = @splat(5), .slhdsa_key_sha256 = @splat(6) };
-            return std.json.Stringify.valueAlloc(alloc, .{ .format_version = binding.formatVersion(), .job_id = id, .scope = "table", .table_name = "target", .source_kind = "native_encrypted_table", .phase = "queued", .native_backup = binding }, .{});
+            return std.json.Stringify.valueAlloc(alloc, .{
+                .format_version = restore.native_backup_restore_job_format_version,
+                .job_id = id,
+                .scope = "table",
+                .table_name = "target",
+                .source_kind = "native_encrypted_table",
+                .phase = "queued",
+                .native_backup = binding,
+            }, .{});
         }
     }.job;
     const key = "\x00\x00__api_restore_jobs__:0000000000000001";
     const next = "\x00\x00__api_restore_jobs__:0000000000000002";
     const fresh = "\x00\x00__api_restore_jobs__:0000000000000003";
-    const first_job = try encode(tmp, 1, false);
-    const signed_job = try encode(tmp, 2, true);
+    const first_job = try encode(tmp, 1, 1);
+    const signed_job = try encode(tmp, 2, 2);
     try std.testing.expectError(error.NotLeader, mounted.proposeAfter(try mounted.readCut(), 19, .{ .create_restore_job = .{ .key = key, .value = first_job } }));
     try std.testing.expectError(error.NotLeader, jobs.create(tmp, key, first_job, owner.generation + 1));
     for (&cluster.peers, 0..) |*peer, i| {
@@ -1598,9 +1690,9 @@ test "QuePaxa HTTP native restore admission fences the worker and pins signed ma
         defer peer.mutex.unlock(peer.io);
         peer.config.decoder_version = if (i == 2) topology.signed_native_backup_restore_version else topology.current_version;
     }
-    try std.testing.expectEqualStrings(first_job, try jobs.create(tmp, key, first_job, owner.generation));
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, jobs.create(tmp, next, signed_job, owner.generation));
-    try std.testing.expectEqual(null, try jobs.get(tmp, next));
+    // The first job already needs the manifest floor on every voter.
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, jobs.create(tmp, key, first_job, owner.generation));
+    try std.testing.expectEqual(null, try jobs.get(tmp, key));
     try std.testing.expect(!try store.nativeRestoreManifestRequired(group));
     {
         const last = &cluster.peers[2];
@@ -1608,10 +1700,16 @@ test "QuePaxa HTTP native restore admission fences the worker and pins signed ma
         defer last.mutex.unlock(last.io);
         last.config.decoder_version = topology.current_version;
     }
-    try std.testing.expectEqualStrings(signed_job, try jobs.create(tmp, next, signed_job, owner.generation));
-    try std.testing.expect(try store.nativeRestoreManifestRequired(group));
+    const invalid = try encode(tmp, 3, 0);
+    try std.testing.expectError(error.RestoreJobCommitNotApplied, jobs.create(tmp, fresh, invalid, owner.generation));
+    try std.testing.expectEqual(null, try jobs.get(tmp, fresh));
+    try std.testing.expect(!try store.nativeRestoreManifestRequired(group));
     try std.testing.expectEqualStrings(first_job, try jobs.create(tmp, key, first_job, owner.generation));
-    try std.testing.expectError(error.NativeRestoreManifestRequired, jobs.create(tmp, fresh, try encode(tmp, 3, false), owner.generation));
+    try std.testing.expect(try store.nativeRestoreManifestRequired(group));
+    try std.testing.expectEqualStrings(signed_job, try jobs.create(tmp, next, signed_job, owner.generation));
+    // A replay of an old key cannot replace its original policy pin.
+    try std.testing.expectEqualStrings(first_job, try jobs.create(tmp, key, try encode(tmp, 1, 2), owner.generation));
+    try std.testing.expectError(error.RestoreJobCommitNotApplied, jobs.create(tmp, fresh, invalid, owner.generation));
     try std.testing.expectEqual(null, try jobs.get(tmp, fresh));
 }
 
@@ -1887,6 +1985,12 @@ test "QuePaxa HTTP private placement requires every catalog voter to decode it" 
     Set.decoder(&cluster.peers[2], decoder);
     try std.testing.expect(try mounted.enrollRaftRestorePlacementAt(before_enrollment));
     cluster.stop(2);
+    // A different, unenrolled capability still needs every voter. The
+    // disconnected third voter already advertised a compatible decoder.
+    mounted.initial_placement_backend = .quepaxa;
+    const missing_voter = try mounted.readCut();
+    try std.testing.expectError(error.QuorumUnavailable, mounted.ensureHiddenFkPlacementReady());
+    try std.testing.expectEqualDeep(missing_voter, try mounted.readCut());
     const applied = try mounted.publishWorkAfter(assignment, try mounted.readCut(), 2, restore_command);
     _ = try mounted.waitForApplied(applied);
     const intents = try store.listShardPlacementIntents(a, group, shard);
@@ -2283,13 +2387,14 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
         try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = source, .table_id = table_id, .start_key = "" } });
         var reports = [_]metadata.table_manager.GroupStatusReport{.{ .group_id = source, .raft_term = 1 }};
         for (data_voters) |node| {
+            const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(@intCast(node)));
             try Fixture.apply(&mounted, .{ .register_node = .{ .node_id = node, .role = "data" } });
             try Fixture.apply(&mounted, .{ .register_store = .{
                 .node_id = node,
                 .store_id = node + 100,
                 .reporter_incarnation = node,
                 .replica_root_incarnation = node + 200,
-                .replica_root_public_key = @splat(@intCast(node)),
+                .replica_root_public_key = pair.public_key.toBytes(),
                 .api_url = "http://data.local:10001",
                 .raft_url = "http://data.local:10000",
                 .group_statuses = &reports,
@@ -2300,8 +2405,35 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
         const assignment = try mounted.claimWork(0);
         placement_generation = assignment.generation;
         try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = assignment }));
-        try std.testing.expect((try store.quepaxaPlacementGenesis(temp, group, source)) != null);
+        const parent = (try store.quepaxaPlacementGenesis(temp, group, source)) orelse return error.MissingSplitSourcePlacement;
         for (&cluster.peers) |*peer| Fixture.advertise(peer, metadata.topology_protocol.consensus_proof_version);
+        try Fixture.apply(&mounted, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(temp, mounted.topologyActivation(metadata.topology_protocol.sql_binding_pq_version), .{}) });
+        // Decoder activation schedules the FK directory backfill ahead of
+        // placement. Finish its single table before testing which voter
+        // versions can authorize the hidden destination.
+        if ((try store.relationReconciliationWork(group)).foreign_key_backfill != null) {
+            try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = assignment }));
+            try std.testing.expect((try store.relationReconciliationWork(group)).foreign_key_backfill == null);
+        }
+        // Zero or one pin cannot authorize a three-voter split. Neither
+        // rejection consumes a transition attempt or reserves a destination.
+        for (parent.value.members[0..2]) |member| {
+            const prior = try mounted.readCut();
+            try std.testing.expectError(error.SplitQuorumEnrollmentRequired, metadata.quepaxa_catalog_http.adminSource(&mounted).requestSplit(a, "docs", request));
+            try std.testing.expectEqualDeep(prior, try mounted.readCut());
+            try std.testing.expect((try store.nextActiveSplitTransition(temp, group, 0)) == null);
+            const signer: metadata.consensus_proof_fixture.State = .{
+                .root_incarnation = member.root_incarnation,
+                .public_key = member.root_public_key,
+                .seed = @splat(@intCast(member.node_id)),
+            };
+            for ([_]bool{ false, true }) |hybrid| {
+                const enrollment = try metadata.consensus_proof_fixture.enrollment(temp, incarnation, member.node_id, member.store_id, signer, hybrid);
+                try Fixture.apply(&mounted, .{ .apply_store_root_enrollment = enrollment });
+            }
+            try std.testing.expect(try store.consensusMemberPin(group, incarnation, member) != null);
+        }
+        try std.testing.expect(try store.consensusQuorumEnrolled(group, incarnation, parent.value.members));
         try metadata.quepaxa_catalog_http.adminSource(&mounted).requestSplit(a, "docs", request);
         record = (try store.nextActiveSplitTransition(temp, group, 0)).?;
         try std.testing.expectEqual(@as(u64, 1), record.attempt_epoch);
@@ -2321,6 +2453,9 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
         }, .{});
         record.phase = .bootstrap_peer;
         try Fixture.apply(&mounted, .{ .upsert_split_transition = record });
+        const bootstrapping = (try store.nextActiveSplitTransition(temp, group, 0)) orelse return error.MissingSplitTransition;
+        try std.testing.expectEqual(record.phase, bootstrapping.phase);
+        try std.testing.expectEqual(record.attempt_epoch, bootstrapping.attempt_epoch);
         for (cluster.peers[0..2]) |*peer| Fixture.advertise(peer, decoder);
         Fixture.advertise(&cluster.peers[2], decoder - 1);
         const cut = try mounted.readCut();
@@ -2339,7 +2474,14 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
         }, .{});
         try mounted.applyObservedWork(assignment, cut, .{ .apply_initial_placements = stale_bytes });
         try std.testing.expect((try store.quepaxaPlacementGenesis(temp, group, destination)) == null);
+        const before_placement = try mounted.readCut();
+        try std.testing.expectEqual(fixture.Group.DecoderSupport.supported, try cluster.peers[0].decoderSupport(decoder));
         try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = assignment }));
+        const after_placement = try mounted.readCut();
+        try std.testing.expectEqual(before_placement.index + 1, after_placement.index);
+        const placed = (try store.quepaxaPlacementGenesis(temp, group, destination)) orelse return error.SplitPlacementNotApplied;
+        const reservation = placed.value.split_reservation orelse return error.MissingSplitReservation;
+        try std.testing.expectEqualDeep(@TypeOf(reservation).fromRecord(record), reservation);
         const placements = try store.listPlacementIntents(temp, group);
         try std.testing.expectEqual(@as(usize, 6), placements.len);
         try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = destination, .table_id = table_id, .start_key = "doc:m" } });
@@ -3342,49 +3484,51 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     // The retained node re-registers with a different physical root before
     // the two remaining successor roots present their sealed-cut receipts.
     const prior = roots[3];
-    const boot_instance: [16]u8 = @splat(14);
-    var claim = try (metadata.quepaxa_catalog_http.TestDriver.relationBootWire.Request{
-        .metadata_group_id = group,
-        .identity = .{
-            .metadata_incarnation = incarnation,
-            .store_id = prior.store_id,
-            .node_id = prior.node_id,
-            .root_incarnation = prior.root_incarnation,
-            .public_key = prior.root_public_key,
-        },
-        .reporter_incarnation = prior.node_id,
-        .native_instance = boot_instance,
-        .command = .{ .claim = .{ .node_id = prior.node_id, .instance = boot_instance, .expected_generation = 0, .expected_instance = null } },
-    }).sign(signers[3]);
-    try claim.countersignBoot(&try proof_fixture.signer(signers[3]));
-    const claim_bytes = try std.json.Stringify.valueAlloc(tmp, claim, .{});
-    _ = try store.sqlRelationBootPreflightJson(tmp, group, claim_bytes);
-    try Fixture.apply(&mounted, .{ .apply_sql_relation_boot = claim_bytes });
     const new_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(36));
-    const Enrollment = @FieldType(CatalogCall, "store_root_enroll");
-    const replacement_root = try Enrollment.signWithReplacement(.{
-        .metadata_incarnation = incarnation,
-        .store_id = prior.store_id,
-        .node_id = prior.node_id,
-        .root_incarnation = 236,
-        .public_key = new_key.public_key.toBytes(),
-    }, @splat(36), prior.root_incarnation);
-    try Fixture.apply(&mounted, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(tmp, replacement_root, .{}) });
-    try Fixture.apply(&mounted, .{ .register_store = .{
+    const replacement: Root = .{ .root_incarnation = 236, .seed = @splat(36), .public_key = new_key.public_key.toBytes() };
+    const report: metadata.table_manager.StoreRecord = .{
         .node_id = roots[3].node_id,
         .store_id = roots[3].store_id,
         .reporter_incarnation = 36,
         .status_generation = 1,
+        .native_generation_restore_version = metadata.table_manager.native_sql_binding_pq_version,
         .replica_root_incarnation = 236,
         .replica_root_public_key = new_key.public_key.toBytes(),
         .api_url = "http://replacement.local:10001",
         .raft_url = "http://replacement.local:10000",
-    } });
+    };
+    try Fixture.apply(&mounted, .{ .register_store = report });
+    try std.testing.expectEqual(roots[3].root_incarnation, (try store.readStore(tmp, group, report.store_id, false)).?.replica_root_incarnation);
+    // A replacement must name the currently booted, enrolled physical root.
+    const previous_pq = try proof_fixture.signer(signers[3]);
+    const instance: [16]u8 = @splat(36);
+    var prior_boot = try (metadata.quepaxa_catalog_http.TestDriver.relationBootWire.Request{
+        .metadata_group_id = group,
+        .identity = .{
+            .metadata_incarnation = incarnation,
+            .node_id = report.node_id,
+            .store_id = report.store_id,
+            .root_incarnation = roots[3].root_incarnation,
+            .public_key = roots[3].root_public_key,
+            .pq_key_id = previous_pq.key_id,
+        },
+        .reporter_incarnation = roots[3].node_id,
+        .native_instance = instance,
+        .command = .{ .claim = .{ .node_id = report.node_id, .instance = instance, .expected_generation = 0, .expected_instance = null } },
+    }).sign(signers[3]);
+    try prior_boot.countersignBoot(&previous_pq);
+    const boot_bytes = try std.json.Stringify.valueAlloc(tmp, prior_boot, .{});
+    _ = try store.sqlRelationBootPreflightJson(tmp, group, boot_bytes);
+    try Fixture.apply(&mounted, .{ .apply_sql_relation_boot = boot_bytes });
+    const replacement_bytes = try proof_fixture.hybridEnrollment(tmp, incarnation, report.node_id, report.store_id, replacement, roots[3].root_incarnation);
+    try Fixture.apply(&mounted, .{ .apply_store_root_enrollment = replacement_bytes });
+    try Fixture.apply(&mounted, .{ .register_store = report });
+    try std.testing.expectEqual(replacement.root_incarnation, (try store.readStore(tmp, group, report.store_id, false)).?.replica_root_incarnation);
     const next_page = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.pendingQuePaxaSuccessorJson(tmp, group, null), .{});
     try std.testing.expectEqual(try next.digest(), try (next_page.plan orelse return error.MissingSuccessorPlan).digest());
 
     const registered = (try store.readStore(tmp, group, prior.store_id, true)).?;
-    try std.testing.expectEqual(replacement_root.identity.root_incarnation, registered.replica_root_incarnation);
+    try std.testing.expectEqual(replacement.root_incarnation, registered.replica_root_incarnation);
     const stale_cut = try readiness.ReadyCut.init(next, ready.cut);
     const stale_first = try readiness.ReadyReceipt.sign(stale_cut, roots[0], signers[0], &try proof_fixture.signer(signers[0]));
     const stale_second = try readiness.ReadyReceipt.sign(stale_cut, roots[4], signers[4], &try proof_fixture.signer(signers[4]));
@@ -3469,6 +3613,18 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     const tampered = try tmp.dupe(u8, image);
     tampered[evidence_offset + index_offset + "\"index\":".len] = '6';
     try std.testing.expectError(error.InvalidMetadataSnapshot, restored.installQuePaxaSnapshot(a, group, latest.index, tampered, null, latest.prefix));
+    // The original root signed the first cut. Its replacement must
+    // remain linked by one generation, even on a fresh recovery target.
+    const terminal = try std.json.Stringify.valueAlloc(tmp, .{
+        .origin = roots[3].root_incarnation,
+        .generation = @as(u64, 1),
+        .successor = @as(?u8, null),
+    }, .{});
+    const terminal_offset = std.mem.indexOf(u8, image, terminal) orelse return error.MissingReplacementHistory;
+    const generation = std.mem.indexOf(u8, terminal, "\"generation\":1").? + "\"generation\":".len;
+    const skipped = try tmp.dupe(u8, image);
+    skipped[terminal_offset + generation] = '2';
+    try std.testing.expectError(error.InvalidMetadataSnapshot, restored.installQuePaxaSnapshot(a, group, latest.index, skipped, null, latest.prefix));
     try restored.installQuePaxaSnapshot(a, group, latest.index, image, null, latest.prefix);
     var installed = (try restored.getQuePaxaSuccessorPlan(a, group, shard, 1)) orelse return error.MissingSuccessorPlan;
     defer installed.deinit();
@@ -3804,6 +3960,7 @@ test "QuePaxa HTTP online merge catalog mutations require the current worker and
     }
     try std.testing.expectEqual(fixture.members.len, fenced_members);
     var reconciler: metadata.quepaxa_online_merge.Reconciler = .{};
+    defer reconciler.deinit(a);
     try std.testing.expectError(error.NotLeader, reconciler.step(&first, original_work, .{ .secret = "test-merge-service", .issuer = "antfly-test" }, false));
     try std.testing.expect(try reconciler.step(&survivor, successor_work, .{ .secret = "test-merge-service", .issuer = "antfly-test" }, false));
     try std.testing.expect((try survivor_store.getMergeTransition(temp, group, record.transition_id)) == null);
@@ -3841,7 +3998,7 @@ test "QuePaxa HTTP restore rebuilds a dequeued job after same-generation suspens
     var api = Api{ .jobs = restore.Store.initWithIo(a, std.testing.io) };
     defer api.jobs.deinit();
     try api.jobs.attachReplicated(worker.Store(Catalog).persistence(&mounted));
-    var dispatch: worker.Dispatch = .{};
+    var dispatch: antfly.metadata.restore_dispatch.Dispatch = .{};
     try dispatch.prepare(&api, token);
     _ = try api.jobs.start(tmp, .{
         .scope = .cluster,
@@ -3911,7 +4068,7 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     const RestoreJobs = antfly.metadata.quepaxa_restore_jobs.Store(Catalog);
     const guard = RestoreJobs.executionGuard(&first);
     try std.testing.expect(guard.is_current(guard.ptr, initial.generation));
-    try std.testing.expectEqualDeep(initial, try guard.capture.?(guard.ptr, initial.generation));
+    try std.testing.expectEqualDeep(initial, try guard.capture.?(guard.ptr, initial.generation, .{}));
     const first_jobs = RestoreJobs.persistence(&first);
     const second_jobs = RestoreJobs.persistence(&second);
     const key = "\x00\x00__api_restore_jobs__:000000000000002a";
@@ -3998,8 +4155,8 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     try std.testing.expectError(error.NotLeader, first.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = initial }));
     try std.testing.expectEqualDeep(handback_cut, try first.readCut());
     try std.testing.expect(!guard.is_current(guard.ptr, initial.generation));
-    try std.testing.expectError(error.NotLeader, guard.capture.?(guard.ptr, initial.generation));
-    try std.testing.expectEqualDeep(handback, try guard.capture.?(guard.ptr, handback.generation));
+    try std.testing.expectError(error.NotLeader, guard.capture.?(guard.ptr, initial.generation, .{}));
+    try std.testing.expectEqualDeep(handback, try guard.capture.?(guard.ptr, handback.generation, .{}));
     try std.testing.expectEqual(initial.node, handback.node);
     try std.testing.expect(initial.generation < successor.generation and successor.generation < handback.generation);
     try std.testing.expectError(error.CatalogOwnerChanged, first.claimWork(0));
@@ -4347,6 +4504,10 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         locks[i] = try runtime.lockMetadataRoot(a, io, roots[i], .quepaxa);
         try std.testing.expectError(error.MetadataRootAlreadyOpen, runtime.lockMetadataRoot(a, io, roots[i], .raft));
         hosts[i] = try Server.Host.open(a, if (i == 0) injected else io, profile, peer.node_id, &peers, roots[i], key, null);
+        // This voter rejoins below the restore floor later in the rolling
+        // history. Advertise that capability before the enrollment probe too.
+        if (history == .rolling_upgrade and i == 0)
+            hosts[i].?.voter.catalog.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_activation_decoder_version - 1;
         const local: Server.Address = .{ .host = "127.0.0.1", .port = 0 };
         servers[i] = try Server.start(a, io, hosts[i].?, local, local, credentials, .control_only);
     }
@@ -4461,7 +4622,8 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         return;
     }
     const wire = antfly.metadata.topology_protocol;
-    try std.testing.expectEqual(wire.privacy_version, try client.storeRootActivatedVersion(leader_uri));
+    const enrollment_floor = if (history == .rolling_upgrade) wire.privacy_version else wire.split_vector_bootstrap_version;
+    try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(leader_uri));
     try std.testing.expect(try client.storeRootSigningReadiness(leader_uri));
     try std.testing.expect(try client.schemaReaderReadiness(leader_uri));
     phase.* = "enrichment";
@@ -4487,7 +4649,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         .node_id = 99,
         .reporter_incarnation = 8,
         .replica_root_incarnation = 17,
-        .native_generation_restore_version = antfly.metadata.table_manager.native_sql_binding_pq_version,
+        .native_generation_restore_version = if (history == .paired_root) antfly.metadata.table_manager.native_sql_binding_pq_version else 0,
         .replica_root_public_key = root_pair.public_key.toBytes(),
         .api_url = "http://data.local:8080",
         .failure_domain = "rack-1",
@@ -4506,7 +4668,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try client.upsertNode(leader_uri, try std.json.Stringify.valueAlloc(tmp, registration, .{}));
     const CatalogCall = @typeInfo(@TypeOf(antfly.metadata.http_client.MetadataHttpClient.readSystemCatalog)).@"fn".param_types[2].?;
     const Enrollment = @FieldType(CatalogCall, "store_root_enroll");
-    const enrollment = try Enrollment.sign(.{
+    const legacy_enrollment = try Enrollment.sign(.{
         .metadata_incarnation = profile.incarnation,
         .node_id = registration.node_id,
         .store_id = registration.store_id,
@@ -4520,6 +4682,8 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         .public_key = root_pair.public_key.toBytes(),
     };
     const root_pq = try proofs.signer(physical_root);
+    const upgrade = try proofs.enrollment(tmp, profile.incarnation, registration.node_id, registration.store_id, physical_root, true);
+    const enrollment = try std.json.parseFromSliceLeaky(Enrollment, tmp, upgrade, .{});
     const SignedPage = @FieldType(CatalogCall, "fk_initial_retirement_signed_page");
     phase.* = "store enrollment";
     const signed_retirement_page = try SignedPage.sign(enrollment.identity, registration.reporter_incarnation, .{
@@ -4527,18 +4691,22 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         .root_incarnation = registration.replica_root_incarnation,
         .limit = 1,
     }, &physical_root, group, &root_pq);
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, client.retirementPage(follower_uri, signed_retirement_page, 5000));
+    // A completed decoder upgrade is not an enrollment. Conversely, a paired
+    // signature cannot authorize a read until the membership is ready.
+    const before_probe = try catalog.readCut();
+    const refusal = if (history == .rolling_upgrade) error.TableTopologyProtocolUpgradeRequired else error.StoreRootEnrollmentChanged;
+    try std.testing.expectError(refusal, client.retirementPage(follower_uri, signed_retirement_page, 5000));
+    try std.testing.expectEqualDeep(before_probe, try catalog.readCut());
     _ = client.withSettingAuthority(credentials.setting_authority_secret, credentials.setting_authority_issuer);
     const before_enrollment = try catalog.readCut();
-    try std.testing.expectError(error.InvalidStoreRootEnrollment, client.forwardSystemCatalog(leader_uri, .{ .store_root_enroll = enrollment }, .{
+    try std.testing.expectError(error.InvalidStoreRootEnrollment, client.forwardSystemCatalog(leader_uri, .{ .store_root_enroll = legacy_enrollment }, .{
         .remaining_ms = 5000,
         .forwards_remaining = 0,
         .campaign_allowed = false,
     }, true));
     try std.testing.expectEqualDeep(before_enrollment, try catalog.readCut());
     if (history == .paired_root) {
-        const upgrade = try proofs.enrollment(tmp, profile.incarnation, registration.node_id, registration.store_id, physical_root, true);
-        const upgraded = try client.forwardSystemCatalog(leader_uri, .{ .store_root_enroll = try std.json.parseFromSliceLeaky(Enrollment, tmp, upgrade, .{}) }, .{
+        const upgraded = try client.forwardSystemCatalog(leader_uri, .{ .store_root_enroll = enrollment }, .{
             .remaining_ms = 5000,
             .forwards_remaining = 0,
             .campaign_allowed = false,
@@ -4546,6 +4714,12 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         a.free(upgraded);
         // Once the proof decoder is active, an unenrolled root still has no
         // authority even when it supplies both signatures.
+        var other_store = enrollment.identity;
+        other_store.store_id += 1;
+        var store_page = signed_retirement_page.page;
+        store_page.store_id = other_store.store_id;
+        const wrong_store = try SignedPage.sign(other_store, registration.reporter_incarnation, store_page, &physical_root, group, &root_pq);
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, client.retirementPage(follower_uri, wrong_store, 5000));
         var other_root = physical_root;
         other_root.root_incarnation += 1;
         var other_identity = enrollment.identity;
@@ -4758,6 +4932,10 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const capabilities = try client.fetchCapabilities(follower_uri, null);
     try std.testing.expect(capabilities.supportsCatalogRouting(antfly.metadata_api.catalog_routing_protocol_current));
     if (history == .paired_root) {
+        try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(follower_uri));
+        var downgraded = signed_retirement_page;
+        downgraded.mldsa87 = null;
+        try std.testing.expectError(error.Forbidden, client.retirementPage(follower_uri, downgraded, 5000));
         const retirement_page = try client.retirementPage(follower_uri, signed_retirement_page, 5000);
         defer retirement_page.deinit(a);
         try std.testing.expectEqualDeep(profile.incarnation, retirement_page.metadata_incarnation);
@@ -4868,7 +5046,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     defer antfly.metadata.table_manager.freeStore(a, refreshed);
     try std.testing.expectEqual(4, refreshed.group_statuses[0].raft_term);
     const readiness_cut = try hosts[1].?.voter.catalog.readCut();
-    try std.testing.expectEqual(wire.privacy_version, try client.storeRootActivatedVersion(follower_uri));
+    try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(follower_uri));
     try std.testing.expectEqual(readiness_cut.index, (try hosts[1].?.voter.catalog.readCut()).index);
     var drop = try client.forwardTableDropMutationExact(follower_uri, "signed", .{
         .remaining_ms = 5000,
@@ -5520,8 +5698,11 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     ;
     const graph_create: ScopeMutation = .{ .kind = .graph, .action = .create, .name = "receipts", .source_json = definition };
     const create_call: CatalogCall = .{ .mutate = .{ .mutation = graph_create } };
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, client.forwardSystemCatalog(follower_uri, create_call, forwarding, create_call.requiresAdministrativeGrant()));
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, client.forwardSystemCatalog(follower_uri, reserve_restore, forwarding, true));
+    // Voter zero is offline. Its decoder version is unknown and neither
+    // activation may commit. Only the live, older voter below proves a
+    // protocol upgrade is required.
+    try std.testing.expectError(error.MetadataMutationNotApplied, client.forwardSystemCatalog(follower_uri, create_call, forwarding, create_call.requiresAdministrativeGrant()));
+    try std.testing.expectError(error.MetadataMutationNotApplied, client.forwardSystemCatalog(follower_uri, reserve_restore, forwarding, true));
     try std.testing.expectEqualDeep(prior_restore_cut, try survivor.readCut());
     try std.testing.expectEqualDeep(prior_floor, try survivor.store.topologyActivation(group));
 
@@ -5620,7 +5801,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         defer recovered_voter.peer.mutex.unlock(io);
         recovered_voter.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_placement_decoder_version;
     }
-    phase.* = "restore placement";
+    phase.* = "restore placement reservation fence";
     var retained_restore = (try survivor.store.loadRestoreStaging(tmp, group, restore_id)) orelse return error.RestoreAuthorityFixtureNotAdmitted;
     defer retained_restore.deinit();
     var forged_placements: [3]antfly.raft.reconciler.PlacementIntent = undefined;
@@ -5645,6 +5826,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     _ = try restore_peer.waitForApplied(forged_receipt);
     _ = try survivor.readCut();
     try std.testing.expect((try survivor.store.quepaxaPlacementGenesis(tmp, group, restore_group)) == null);
+    phase.* = "restore placement full enrollment";
     try survivor.ensureRestorePlacementReady();
     servers[0].?.deinit(shutdown.afterMilliseconds(5000));
     servers[0] = null;
@@ -5654,12 +5836,31 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         restore_peer.peer.config.decoder_version = restore_decoder;
     }
     try std.testing.expectError(error.ApplicationDecoderUnavailable, survivor.ensureRestorePlacementReady());
+    phase.* = "restore placement surviving quorum";
     {
         restore_peer.peer.mutex.lockUncancelable(io);
         defer restore_peer.peer.mutex.unlock(io);
         restore_peer.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_placement_decoder_version;
     }
     try survivor.ensureRestorePlacementReady();
+    // The two surviving voters can now decode cancellation too. This is
+    // insufficient to enroll it. Previously enrolled placement must remain
+    // available without writing a new capability on just these two votes.
+    phase.* = "restore placement without cancellation enrollment";
+    const before_optional = try survivor.readCut();
+    {
+        restore_peer.peer.mutex.lockUncancelable(io);
+        defer restore_peer.peer.mutex.unlock(io);
+        restore_peer.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_cancel_placement_decoder_version;
+    }
+    try survivor.ensureRestorePlacementReady();
+    try std.testing.expectEqualDeep(before_optional, try survivor.readCut());
+    {
+        restore_peer.peer.mutex.lockUncancelable(io);
+        defer restore_peer.peer.mutex.unlock(io);
+        restore_peer.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_placement_decoder_version;
+    }
+    phase.* = "restore placement reconciliation";
     for (0..8) |_| {
         _ = try restore_peer.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = restore_owner });
         _ = try survivor.readCut();
@@ -5672,6 +5873,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
             break;
         }
     } else return error.RestorePlacementMissing;
+    phase.* = "restore placement admission";
     const replica_admission = try survivor.store.quepaxaReplicaAdmissionJson(tmp, group, .{
         .group_id = restore_group,
         .node_id = restore_node,
@@ -5692,6 +5894,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try std.testing.expectEqual(restore_group, restored_scope.scope.target_namespace.shard_id);
     try std.testing.expect(!restored_scope.published);
     try std.testing.expect(admitted_owner.genesis.matchesPlacement(admitted_owner.intent));
+    phase.* = "restore placement retry";
     const retried_restore = try client.forwardSystemCatalog(peer_uri, reserve_restore, forwarding, true);
     defer a.free(retried_restore);
     try std.testing.expectEqualStrings(admitted_restore, retried_restore);
@@ -5723,6 +5926,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const restored_plan = try std.json.parseFromSliceLeaky(struct { plan: struct { id: [16]u8 } }, tmp, full_restore.value.job_json.?, .{ .ignore_unknown_fields = true });
     try std.testing.expectEqual(restore_id, restored_plan.plan.id);
 
+    phase.* = "restore provisioning snapshot";
     var assigned_projection = try client.fetchProvisioningSnapshot(peer_uri, restore_node, null);
     defer assigned_projection.deinit();
     const projection_head = try client.fetchLinearizableHead(peer_uri);
@@ -5753,6 +5957,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const restore_placement = for (assigned_placements) |intent| {
         if (intent.record.group_id == restore_group) break intent;
     } else return error.RestorePlacementMissing;
+    phase.* = "restore placement withdrawal";
     const removed_restore_owner = try survivor.propose(1303, .{ .remove_replica_intent = .{
         .group_id = restore_group,
         .local_node_id = restore_node,
@@ -5779,7 +5984,8 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         .{ .action = "canceled", .revision = 2 },
         .{ .action = "finish_cancel", .revision = 2 },
     };
-    var restore_progress = antfly.metadata.quepaxa_restore_jobs.Progress{};
+    var restore_progress: antfly.metadata.restore_dispatch.Listener = .{ .io = std.testing.io };
+    phase.* = "restore cancellation receipts";
     try restore_progress.attach(survivor.store);
     defer restore_progress.detach(survivor.store);
     for (cancel_intents, 1304..) |cancel, nonce| {
@@ -5797,7 +6003,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
             else
                 null,
         }, .{});
-        const restore_epoch = &restore_progress.generation;
+        const restore_epoch = &restore_progress.progress.generation;
         const before_receipt = restore_epoch.load(.acquire);
         const ack = try survivor.propose(nonce, .{ .apply_restore_staging = bytes });
         _ = try survivor.waitForApplied(ack);
@@ -5810,6 +6016,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
             try std.testing.expectEqual(after_receipt, restore_epoch.load(.acquire));
         }
     }
+    phase.* = "restore placement cancellation";
     const canceled_restore = (try survivor.store.loadRestoreStagingProgress(tmp, group, restore_id)) orelse
         return error.RestoreAuthorityFixtureNotAdmitted;
     try std.testing.expectEqual(.canceled, canceled_restore.state);
@@ -5829,6 +6036,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     var destination = source_table;
     destination.table_id = 903;
     const destination_range: antfly.metadata.RangeRecord = .{ .group_id = 904, .table_id = destination.table_id, .range_id = 904, .doc_identity_shard_id = 904, .doc_identity_range_id = 904, .start_key = "" };
+    phase.* = "restore source table placement";
     const source_create = try survivor.propose(1310, .{ .apply_table_topology = .{ .create = .{
         .expected_transition_generation = 0,
         .table = source_table,

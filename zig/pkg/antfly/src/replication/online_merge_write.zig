@@ -189,6 +189,26 @@ pub fn catalogRecord(snapshot: *const AdminSnapshot, assigned: routing.Request, 
     return error.OnlineMergeRevisionChanged;
 }
 
+/// A history seal is irreversible. A leader receiving a forwarded batch must
+/// derive permission from its own linearizable catalog read. Once the exact
+/// final cut reaches cutover the transition can no longer roll back. The donor
+/// also checks the fenced scope and digest against its durable state on apply.
+pub fn validateHistorySeal(snapshot: *const AdminSnapshot, table: []const u8, group: u64, req: types.BatchRequest) !void {
+    const command = req.online_source orelse return error.InvalidOnlineMergeCommand;
+    if (command != .seal_merge_history) return error.InvalidOnlineMergeCommand;
+    if (snapshot.peer_view or snapshot.planning_view or snapshot.status.metadata_group_id == 0 or
+        snapshot.status.metadata_incarnation == null) return error.TopologyChanged;
+    for (snapshot.merge_transitions) |record| {
+        if (record.transition_id != command.seal_merge_history.scope.fence.transition_id) continue;
+        if (record.donor_group_id != group or !std.mem.eql(u8, record.table_contract.table_name, table))
+            return error.OnlineMergeRevisionChanged;
+        const state = record.online orelse return error.OnlineMergeRevisionChanged;
+        try state.validateRecord(record);
+        return validate(req, state, group);
+    }
+    return error.OnlineMergeRevisionChanged;
+}
+
 pub fn catalogProducerRecord(snapshot: *const AdminSnapshot, assigned: routing.Request, group: u64, transition: u64, namespace: [24]u8) !MergeTransition {
     try requireCatalogPlacement(snapshot, assigned, group);
     const manager = @import("../metadata/table_manager.zig");
@@ -238,7 +258,7 @@ pub fn validate(req: types.BatchRequest, state: online.State, group: u64) !void 
             try local.storage_db_online_source_contract.validateRequest(req);
             if (!std.meta.eql(command.scope(), scope)) return error.InvalidOnlineMergeCommand;
             switch (command) {
-                .admit => |admit| if (state.phase != .admit or !std.meta.eql(admit.artifact_catalog, state.artifact_catalog) or !std.meta.eql(admit.dag_enrollment, state.dag_enrollment)) return error.InvalidOnlineMergeCommand,
+                .admit => |admit| if (state.phase != .admit or admit.guarded_vectors != state.guardsVectors() or !std.meta.eql(admit.artifact_catalog, state.artifact_catalog) or !std.meta.eql(admit.dag_enrollment, state.dag_enrollment)) return error.InvalidOnlineMergeCommand,
                 .publish_certificate => if (state.phase != .publish) return error.InvalidOnlineMergeCommand,
                 .final_fence => if (state.phase != .freeze) return error.InvalidOnlineMergeCommand,
                 .seal_merge_history => |seal| {

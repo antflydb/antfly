@@ -31,6 +31,16 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from recovery.standby_inventory import (
+    PLAINTEXT_METADATA,
+    SEED_NAMES,
+    conflicting_metadata,
+    credential_member,
+    verify_historical_metadata,
+)
+from recovery.standby_seed import SEEDS
+from recovery.replica_directories import STANDALONE_METADATA_OWNER
+from recovery.metadata_auth import require_catalog_auth, require_data_auth
 from recovery.artifact_roots import RootVerificationError, authenticate_artifact_root
 from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
@@ -38,6 +48,7 @@ from recovery.archives import (
     repository_member_digest,
 )
 from recovery.authority import (
+    confirm_recovery_digest,
     digest_pinned,
     pin_file,
     load_recovery_profiles,
@@ -45,6 +56,7 @@ from recovery.authority import (
     pin_executable,
 )
 from recovery.evidence import (
+    VerificationError,
     audit_timestamp,
     enrollment_envelopes,
     file_generation,
@@ -77,6 +89,7 @@ from recovery.index_controls import (
 )
 from recovery.key_dependency import (
     ARCHIVE_CIPHERS,
+    DIRECTORY_REPORTS,
     MANAGED_CIPHERS,
     MANAGED_PRIMARY_FORMAT,
     NATIVE_PRIMARY_AFE_FORMAT,
@@ -97,6 +110,7 @@ from recovery.key_dependency import (
     quepaxa_transfer,
     raft_wrapper_cipher_fields,
     raft_wrapper_suites,
+    restore_spool_slot,
     source_artifact_cipher,
     valid_cipher_count,
     validate_wrapper_layers,
@@ -107,6 +121,7 @@ from recovery.key_dependency import (
 from recovery.key_dependency import (
     RAFT_COHORT_ROLES as RAFT_COHORT_ROLES,
 )
+from recovery import managed_generations
 from recovery.native import native_report
 from recovery.quepaxa import native_ready_cut
 from recovery.quepaxa_compaction import verify_compaction
@@ -126,7 +141,7 @@ from recovery.envelope_rotation import (
 from recovery.retained_bindings import (
     RETIREMENT_CIPHERS,
     RAFT_DIRECTORY_SCANS,
-    ROOT_EVIDENCE,
+    root_evidence,
     load_destruction_records,
     directory_artifact_identity,
     RAFT_ARTIFACT_FIELDS,
@@ -245,7 +260,8 @@ def verify_directory_checkpoint(
         if not stat.S_ISDIR(root.st_mode):
             return {"status": "unverified", "reason": "invalid_source_type"}
         observed.append((source, file_generation(root)))
-        paths = [envelope, source / "manifest.bin"]
+        manifest = source / "manifest.bin"
+        paths = [envelope, manifest]
         runs = source / "runs"
         try:
             run_directory = runs.lstat()
@@ -265,6 +281,8 @@ def verify_directory_checkpoint(
             if args.max_input_bytes is not None and total > args.max_input_bytes:
                 return {"status": "unverified", "reason": "input_limit_exceeded"}
             observed.append((path, file_generation(info)))
+            if path == manifest:
+                manifest_pin = observed[-1]
             if path == envelope:
                 envelope_pin = observed[-1]
         command = [
@@ -285,22 +303,22 @@ def verify_directory_checkpoint(
         if args.max_input_bytes is not None:
             command.extend(("--max-input-bytes", str(args.max_input_bytes)))
         report = native_report(command, args.timeout)
-        # The primary checkpoint digest covers its embedded directory.key.
-        # Record that component separately while its file generation is pinned
-        # so the fleet verifier can join it to independently audited copies.
-        if not is_index:
-            envelope_digest = digest_pinned([envelope_pin])
+        # Pin the manifest independently of the envelope so rewrapped
+        # copies can be reconciled while the same generation is held.
+        manifest_digest = digest_pinned([manifest_pin])
+        envelope_digest = (
+            copy["envelope_sha256"] if is_index else digest_pinned([envelope_pin])
+        )
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
         if report["format"] != copy["format"]:
             return {"status": "unverified", "reason": "unexpected_format"}
         if (
             report["sha256"] != copy["sha256"]
-            or (is_index and report["envelope_sha256"] != copy["envelope_sha256"])
-            or (
-                not is_index
-                and report.get("envelope_sha256", envelope_digest) != envelope_digest
-            )
+            or copy.get("manifest_sha256", manifest_digest) != manifest_digest
+            or report.get("manifest_sha256", manifest_digest) != manifest_digest
+            or report.get("envelope_sha256", None if is_index else envelope_digest)
+            != envelope_digest
         ):
             return {"status": "unverified", "reason": "digest_mismatch"}
         envelope_suites = directory_envelope_ciphers(
@@ -323,12 +341,9 @@ def verify_directory_checkpoint(
             return {"status": "unverified", "reason": "invalid_identity"}
         manifest_cipher = report["manifest_cipher"]
         counts = directory_cipher_counts(report, RUN_CIPHERS)
-        order = {}
-        if "run_ids" in report:
-            ids = checkpoint_run_ids(report["run_ids"], counts)
-            if {f"{run}.tbl" for run in ids} != {path.name for path in paths[2:]}:
-                raise ValueError("checkpoint members differ from manifest")
-            order["run_ids"] = ids
+        ids = checkpoint_run_ids(report["run_ids"], counts)
+        if {f"{run}.tbl" for run in ids} != {path.name for path in paths[2:]}:
+            raise ValueError("checkpoint members differ from manifest")
         if manifest_cipher not in ARCHIVE_CIPHERS or any(
             not valid_cipher_count(count) for count in counts.values()
         ):
@@ -351,14 +366,13 @@ def verify_directory_checkpoint(
             "object_id": object_id,
             "manifest_cipher": manifest_cipher,
             "run_cipher_counts": counts,
-            **order,
+            "run_ids": ids,
+            "manifest_sha256": manifest_digest,
+            "envelope_sha256": envelope_digest,
             **(
-                {
-                    field: report[field]
-                    for field in ("envelope_sha256", "lsm_scope", "index_name")
-                }
+                dict(lsm_scope=report["lsm_scope"], index_name=report["index_name"])
                 if is_index
-                else {"envelope_sha256": envelope_digest}
+                else {}
             ),
         },
     )
@@ -642,6 +656,13 @@ def verify_raft_retention_artifact(
             if report["phase"] not in ("selected", "fenced"):
                 return {"status": "unverified", "reason": "invalid_identity"}
             detail["phase"] = report["phase"]
+            if managed_generations.selector_name(
+                source.name
+            ) and managed_generations.node_group(source.parent):
+                detail.update(
+                    (field, report[field])
+                    for field in managed_generations.SELECTOR_FIELDS
+                )
         wrappers = []
         for role in RAFT_WRAPPER_ROLES[fmt]:
             validate_wrapper_layers(report[role], role)
@@ -653,6 +674,8 @@ def verify_raft_retention_artifact(
                 "wrapping_key_id": key,
                 **descriptor_fields(report[role]),
             }
+            if "envelope_sha256" in report[role]:
+                wrapper["envelope_sha256"] = report[role]["envelope_sha256"]
             for field in raft_wrapper_cipher_fields(role):
                 if field in report[role]:
                     wrapper[field] = report[role][field]
@@ -678,6 +701,7 @@ def verify_raft_retention_artifact(
 
 
 def physical_generations(source, *, ordinary=False):
+    root_lock = source / managed_generations.REPLICA_ROOT_LOCK
     pending = [source]
     observed = []
     if ordinary:
@@ -685,17 +709,29 @@ def physical_generations(source, *, ordinary=False):
         if not stat.S_ISDIR(root.st_mode):
             raise ValueError("expected an ordinary Raft node directory")
         observed.append((source, file_generation(root)))
+        if source.parent.name in managed_generations.GENERATION_DIRS or os.path.lexists(
+            source / "cohort.manifest"
+        ):
+            raise managed_generations.ManagedCoverageError(
+                "managed_physical_generation_required"
+            )
         pending = [source / name for name in ORDINARY_STATE_TREES]
+        if os.path.lexists(root_lock):
+            pending.append(root_lock)
     while pending:
         path = pending.pop()
         info = path.lstat()
-        if stat.S_ISDIR(info.st_mode):
+        if path == root_lock:
+            managed_generations.require_idle(path, file_generation(info))
+        elif stat.S_ISDIR(info.st_mode):
             for child in path.iterdir():
                 if len(observed) + len(pending) >= 65_536:
                     raise ValueError("too many physical generation members")
                 pending.append(child)
         elif path == source or not stat.S_ISREG(info.st_mode):
             raise ValueError("unexpected physical generation file type")
+        elif path.name in managed_generations.OWNER_LOCKS:
+            managed_generations.require_idle(path, file_generation(info))
         observed.append((path, file_generation(info)))
     return observed
 
@@ -784,6 +820,8 @@ def verify_physical_generation(
             locations.remove(candidate)
         if locations or type(report["files"]) is not int or report["files"] <= 0:
             return {"status": "unverified", "reason": "incomplete_scan"}
+    except managed_generations.ManagedCoverageError as exc:
+        return {"status": "unverified", "reason": str(exc)}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
     verified_sources[copy["ref"]] = observed
@@ -999,7 +1037,7 @@ def verify_artifact_root(
         copy,
         {
             **descriptor_fields(proof),
-            **{field: proof[field] for field in ROOT_EVIDENCE},
+            **root_evidence(proof),
         },
     )
 
@@ -1026,6 +1064,14 @@ def recovery_keys(copy, args):
         keyring = args.keyring_profiles.get(profile_name, {}).get("keyring")
         if keyring is not None:
             profile_generation = args.keyring_profiles_generation
+    elif fmt == "auth_seed":
+        keyring = getattr(args, "auth_seed_keyring", None)
+    elif fmt == "metadata_seed" or (
+        fmt in DIRECTORY_REPORTS and copy.get("owner") == STANDALONE_METADATA_OWNER
+    ):
+        keyring = getattr(args, "standalone_metadata_keyring", None) or os.environ.get(
+            "ANTFLY_STANDALONE_METADATA_KEYRING"
+        )
     elif fmt == LAKE_CACHE_FORMAT:
         keyring = getattr(args, "lake_cache_keyring", None)
     elif fmt in ARTIFACT_ROOTS:
@@ -1220,7 +1266,13 @@ def verify(copy, args, verified_sources, blob_reports=None):
         )
     command = [args.antfly]
     transfer_keyring = None
-    if fmt == "raft_snapshot":
+    if fmt in SEEDS:
+        command.extend(
+            ("storage", SEEDS[fmt].command, source_path, copy["generation"], keyring)
+        )
+        if args.max_input_bytes is not None:
+            command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+    elif fmt == "raft_snapshot":
         if "transfer_scope" in copy:
             transfer_profile = copy.get("transfer_recovery_profile")
             transfer_keyring = snapshot_transfer_keyring(args, transfer_profile)
@@ -1396,6 +1448,13 @@ def verify(copy, args, verified_sources, blob_reports=None):
             elif transfer is not None:
                 raise ValueError("unexpected transfer")
             match_history_pin(copy, {"quepaxa_history": actual})
+            if "snapshot_index" in history:
+                try:
+                    confirm_recovery_digest(
+                        (package, generations[package]), package_digest, deadline
+                    )
+                except VerificationError:
+                    return {"status": "unverified", "reason": "source_changed"}
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
         if fmt == "raft_snapshot":
@@ -1440,7 +1499,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         if fmt == "directory_key":
             if report["format"] != fmt:
                 return {"status": "unverified", "reason": "unexpected_format"}
-            EnvelopeDependency.check_directory_policy(
+            directory_policy = EnvelopeDependency.check_directory_policy(
                 report,
                 path=Path(os.path.abspath(source_path)).parent,
                 owner=copy["owner"],
@@ -1451,7 +1510,8 @@ def verify(copy, args, verified_sources, blob_reports=None):
             if table in getattr(args, "spool_pins", {}):
                 keys, pins = args.spool_pins[table]
                 spools = {}
-                for scope, path in sorted(keys.items()):
+                for slot, path in sorted(keys.items()):
+                    scope, _ = restore_spool_slot(slot)
                     digest = pin_inventory_file(path, pins[path], {})[1]
                     proof = native_report(
                         [
@@ -1470,9 +1530,11 @@ def verify(copy, args, verified_sources, blob_reports=None):
                         or proof["sha256"] != digest
                     ):
                         raise ValueError("restore spool identity mismatch")
-                    spools[scope] = proof
+                    spools[slot] = proof
                     observed.append((path, pins[path]))
                 if spools:
+                    if not current_generations(observed):
+                        return {"status": "unverified", "reason": "source_changed"}
                     compaction["restore_spools"] = spools
         elif fmt == "aflite":
             if (
@@ -1484,7 +1546,30 @@ def verify(copy, args, verified_sources, blob_reports=None):
             protection = source["file_protection"]
             object_id, key = protection["file_id"], protection["wrapping_key_id"]
         else:
-            if report["format"] != "afe":
+            if fmt in SEEDS:
+                validated = SEEDS[fmt].validation
+                if (
+                    report["format"] != fmt
+                    or report.get(validated) is not True
+                    or report["generation"] != copy["generation"]
+                    or type(report["size_bytes"]) is not int
+                    or report["size_bytes"] != initial.st_size
+                ):
+                    raise ValueError("standby seed differs from inventory")
+                if "topology_sha256" in copy:
+                    if copy["size_bytes"] != initial.st_size:
+                        raise ValueError(
+                            "standby seed size differs from pinned capture"
+                        )
+                    compaction["topology_sha256"] = copy["topology_sha256"]
+                compaction.update(
+                    generation=copy["generation"],
+                    payload_bytes=report["payload_bytes"],
+                )
+                compaction[validated] = True
+                if fmt == "metadata_seed":
+                    compaction["manifest_bytes"] = report["manifest_bytes"]
+            elif report["format"] != "afe":
                 return {"status": "unverified", "reason": "unexpected_format"}
             source = report
             object_id, key = source["stream_id"], source["wrapping_key_id"]
@@ -1544,7 +1629,9 @@ def verify(copy, args, verified_sources, blob_reports=None):
         "wrapping_key_id": key,
         "object_id": object_id,
     }
-    if fmt in ("afe", "aflite", "managed_afe"):
+    if fmt == "directory_key":
+        result.update(directory_policy)
+    if fmt in ("afe", "aflite", "managed_afe", *SEEDS):
         result["size_bytes"] = initial.st_size
     if fmt == "aflite":
         inventory = report.get("inventory")
@@ -1767,6 +1854,35 @@ def reconcile_directory_envelopes(
             continue
         envelopes, required, generations, snapshot_files = snapshot
         members = scopes[root]
+        try:
+            managed_generations.check_directory(
+                generations, inventory_dir, members, by_ref
+            )
+            verify_historical_metadata(
+                (p for p in generations if p.name.casefold() == PLAINTEXT_METADATA),
+                generations,
+            )
+        except managed_generations.ManagedCoverageError as exc:
+            report.update(status="unverified", reason=str(exc))
+            continue
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            report.update(
+                status="unverified", reason="invalid_managed_generation_layout"
+            )
+            continue
+        seed_paths = {
+            Path(os.path.abspath(inventory_dir / item["path"])): item["format"]
+            for item in members
+            if item["format"] in SEEDS
+        }
+        if any(
+            conflicting_metadata(p, seed_paths)
+            or credential_member(p)
+            and (p not in seed_paths or seed_paths[p] != SEED_NAMES.get(p.name))
+            for p in generations
+        ):
+            report.update(status="unverified", reason="unlisted_standby_credentials")
+            continue
         receipts = [by_ref[item["ref"]] for item in members]
         try:
             spool_inventory = (
@@ -1893,7 +2009,13 @@ def reconcile_directory_envelopes(
             report.update(status="unverified", reason="incomplete_secondary_inventory")
             continue
         try:
-            voters, payloads = raft_snapshot_members(root, members, inventory_dir)
+            voters, payloads = raft_snapshot_members(
+                root,
+                members,
+                inventory_dir,
+                receipts=by_ref,
+                snapshot_files=snapshot_files,
+            )
             # Each retained name needs its own receipt even if it is still
             # hard-linked to the current file. Rewrap can split those links.
             required_files = {
@@ -1981,6 +2103,13 @@ def main(argv=None):
         "--field-keyring", help="authorized managed Raft primary field keyring"
     )
     parser.add_argument(
+        "--auth-seed-keyring", help="standby authentication seed wrapping keyring"
+    )
+    parser.add_argument(
+        "--standalone-metadata-keyring",
+        help="standalone metadata recovery keyring (defaults to ANTFLY_STANDALONE_METADATA_KEYRING)",
+    )
+    parser.add_argument(
         "--lake-cache-keyring", help="external lake range cache wrapping keyring"
     )
     parser.add_argument(
@@ -1988,6 +2117,9 @@ def main(argv=None):
     )
     parser.add_argument(
         "--spool-keyring", help="logical replication spool recovery keyring"
+    )
+    parser.add_argument(
+        "--workflow-keyring", help="workflow document artifact recovery keyring"
     )
     parser.add_argument("--file-keyring", help="authorized Lite recovery keyring")
     parser.add_argument(
@@ -2044,7 +2176,16 @@ def main(argv=None):
     try:
         inventory_generation = recovery_generation(args.inventory.absolute())
         raw = inventory_generation[0].read_bytes()
-        copies = inventory(raw)
+        mount_pins = {}
+        copies = inventory(
+            raw,
+            key_descriptors=args.require_key_descriptors,
+            mount_pins=mount_pins,
+            base=args.inventory.parent,
+            audit=True,
+        )
+        require_catalog_auth(copies, args.inventory.parent, mount_pins)
+        require_data_auth(copies, args.inventory.parent, mount_pins)
     except (OSError, ValueError) as exc:
         print(f"Invalid retention inventory ({exc})", file=sys.stderr)
         return 2
@@ -2174,6 +2315,12 @@ def main(argv=None):
                 siblings=siblings,
                 require_voter_controls=args.require_key_descriptors,
             )
+        coverage = (
+            report.get("directory_envelope_coverage", []) if directory_snapshots else []
+        )
+        managed_generations.record_coverage(args.inventory.parent, copies, coverage)
+        if coverage:
+            report["directory_envelope_coverage"] = coverage
 
     # Exhaustive root walks can outlive an input keyring, signature or
     # recovery policy. Check all sources after those walks, including
@@ -2216,7 +2363,9 @@ def main(argv=None):
         statuses.add("unverified")
         report["reason"] = reason
     try:
-        stable_inventory = current_generations([inventory_generation])
+        stable_inventory = current_generations([inventory_generation]) and all(
+            file_generation(path.lstat()) == pin for path, pin in mount_pins.items()
+        )
     except OSError:
         stable_inventory = False
     if not stable_inventory:

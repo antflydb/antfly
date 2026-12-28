@@ -16,6 +16,7 @@
 """Interrupt real conditional S3 writes at the public backup boundary."""
 
 import http.client
+import json
 import os
 import threading
 import time
@@ -202,7 +203,9 @@ def test_s3_recover_publication_after_lost_reply(lost_publication_reply, backup_
 @backups.both_replication_backends
 @pytest.mark.parametrize("backup_format", ["native", "portable"])
 @pytest.mark.parametrize(
-    "lost_publication_reply", ["decision", "aggregate", "unavailable"], indirect=True
+    "lost_publication_reply",
+    ["decision", "aggregate", "unavailable", "decision_unavailable"],
+    indirect=True,
 )
 def test_distributed_s3_publication_after_cold_catalog(
     lost_publication_reply, three_by_three_backup_cluster, backup_format
@@ -237,21 +240,27 @@ def test_distributed_s3_publication_after_cold_catalog(
 
         result = submit(cluster.backup_url(timeout_s=30), "interrupted")
         assert lost.is_set(), (result.text, cluster.debug_logs())
-        assert decision and decision[0][0]
-        if target == "unavailable":
+        authorized = target != "decision_unavailable"
+        if authorized:
+            assert decision and decision[0][0]
+        else:
+            assert decision == []
+        if target in ("unavailable", "decision_unavailable"):
             assert result.status_code >= 500, result.text
             assert observed == []
         else:
             assert backups._check_response(result)["status"] == "completed"
 
-        # Lose all in-memory catalog state before allowing a different gateway
-        # to finish the authorized aggregate and reserve a new backup.
+        # Lose all in-memory catalog state before the new gateway tries to
+        # finish the interrupted publication or reclaim its reservation.
         cluster.restart_cold_majority(metadata=True)
         recovered.set()
         gateway = cluster.data_api_urls[1]
-        # Maintenance may still hold the repository lease. Only this exact
-        # pre-execution refusal permits resubmission through the new gateway.
-        deadline = time.monotonic() + 10
+        # A failed conditional decision may still be in flight. Use the
+        # real lease and skew grace period, including after a catalog crash.
+        # Only an explicit pre-execution refusal permits resubmission.
+        deadline = time.monotonic() + (10 if authorized else 480)
+        blocked = False
         while True:
             successor = submit(gateway, "next")
             if (
@@ -259,14 +268,19 @@ def test_distributed_s3_publication_after_cold_catalog(
                 or successor.text != "backup repository is busy; retry later"
             ):
                 break
+            blocked = True
+            cluster.assert_processes_alive(offline_metadata=0)
             assert time.monotonic() < deadline, cluster.debug_logs()
-            time.sleep(0.25)
+            time.sleep(0.25 if authorized else 10)
         assert backups._check_response(successor)["status"] == "completed"
-        assert observed == [("*", decision[0][1])]
+        if authorized:
+            assert observed == [("*", decision[0][1])]
+        else:
+            assert blocked and not observed
+            assert decision and decision[0][0]
+            assert json.loads(decision[0][1])["backup_id"] == "next"
         listing = session.get(f"{gateway}/backups", params=repository, timeout=30)
         entries = backups._check_response(listing)["backups"]
-        assert sorted(entry["backup_id"] for entry in entries) == [
-            "interrupted",
-            "next",
-        ]
+        expected = ["interrupted", "next"] if authorized else ["next"]
+        assert sorted(entry["backup_id"] for entry in entries) == expected
         assert all(entry["tables"] == [table] for entry in entries)

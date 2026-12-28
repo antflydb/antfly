@@ -75,6 +75,13 @@ fn ReceiptEvidence(comptime Receipt: type, comptime family: @import("../metadata
             @field(self.*, field) = try a.dupe(u8, &encoded);
         }
 
+        // Live callbacks must return complete evidence even before the catalog
+        // can resolve the enrolled verifier. Retained receipts use their own policy.
+        fn requireLiveEncoding(self: Receipt) !void {
+            const detached = @import("../metadata/hybrid_proof.zig").detached;
+            try detached.requireCanonicalSlice(@field(self, field));
+        }
+
         fn verifyCountersignature(self: Receipt, a: A, public: ?*const signing.PqPublicKey) !void {
             if (try family.admitSlice(public, @field(self, field))) |evidence|
                 try evidence.verify(&try self.proof.commitment(try self.logicalDigest(a)));
@@ -95,6 +102,7 @@ pub const CapacityReceipt = struct {
     pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
     pub const jsonStringify = Evidence.jsonStringify;
     pub const countersign = Evidence.countersign;
+    pub const requireLiveEncoding = Evidence.requireLiveEncoding;
     pub const verifyCountersignature = Evidence.verifyCountersignature;
 
     fn logicalDigest(self: @This(), a: A) ![32]u8 {
@@ -151,6 +159,7 @@ pub const GuardReceipt = struct {
     pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
     pub const jsonStringify = Evidence.jsonStringify;
     pub const countersign = Evidence.countersign;
+    pub const requireLiveEncoding = Evidence.requireLiveEncoding;
     pub const verifyCountersignature = Evidence.verifyCountersignature;
 
     fn logicalDigest(self: @This(), a: A) ![32]u8 {
@@ -184,6 +193,7 @@ pub const OutboxReceipt = struct {
     pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
     pub const jsonStringify = Evidence.jsonStringify;
     pub const countersign = Evidence.countersign;
+    pub const requireLiveEncoding = Evidence.requireLiveEncoding;
     pub const verifyCountersignature = Evidence.verifyCountersignature;
 
     pub fn logicalDigest(self: @This(), a: A) ![32]u8 {
@@ -221,6 +231,7 @@ pub const TerminalReceipt = struct {
     pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
     pub const jsonStringify = Evidence.jsonStringify;
     pub const countersign = Evidence.countersign;
+    pub const requireLiveEncoding = Evidence.requireLiveEncoding;
     pub const verifyCountersignature = Evidence.verifyCountersignature;
 
     fn logicalDigest(self: @This(), a: A) ![32]u8 {
@@ -262,6 +273,7 @@ pub const AbortFenceReceipt = struct {
     pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
     pub const jsonStringify = Evidence.jsonStringify;
     pub const countersign = Evidence.countersign;
+    pub const requireLiveEncoding = Evidence.requireLiveEncoding;
     pub const verifyCountersignature = Evidence.verifyCountersignature;
 
     fn logicalDigest(self: @This(), a: A) ![32]u8 {
@@ -304,6 +316,7 @@ pub const CollectionReceipt = struct {
     pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
     pub const jsonStringify = Evidence.jsonStringify;
     pub const countersign = Evidence.countersign;
+    pub const requireLiveEncoding = Evidence.requireLiveEncoding;
     pub const verifyCountersignature = Evidence.verifyCountersignature;
 
     fn logicalDigest(self: @This(), a: A) ![32]u8 {
@@ -346,6 +359,7 @@ pub const ObservationReceipt = struct {
     pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
     pub const jsonStringify = Evidence.jsonStringify;
     pub const countersign = Evidence.countersign;
+    pub const requireLiveEncoding = Evidence.requireLiveEncoding;
     pub const verifyCountersignature = Evidence.verifyCountersignature;
 
     pub fn logicalDigest(self: @This(), a: A) ![32]u8 {
@@ -738,6 +752,7 @@ test "SQL logical replication capture receipts bind exact owner images and contr
     const public = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(52))).public_key.toBytes();
     var pq: signing.PqIdentity = .{ .seed = @splat(52), .root_incarnation = root.root_incarnation, .key_id = signing.pqKeyId(&public) };
     try collected.verifyCountersignature(a, null);
+    try std.testing.expectError(error.Forbidden, collected.requireLiveEncoding());
     try std.testing.expectError(error.Forbidden, collected.verifyCountersignature(a, &public));
     var hybrid = collected;
     pq.root_incarnation += 1;
@@ -749,6 +764,7 @@ test "SQL logical replication capture receipts bind exact owner images and contr
     const wire = try std.json.Stringify.valueAlloc(scratch, hybrid, .{});
     const decoded = try std.json.parseFromSliceLeaky(CollectionReceipt, scratch, wire, .{});
     try decoded.validate(a);
+    try decoded.requireLiveEncoding();
     try decoded.verifyCountersignature(a, &public);
     var modified = decoded;
     modified.completed.applied_index += 1;
@@ -862,6 +878,7 @@ test "SQL logical replication capture receipts bind exact owner images and contr
         const original = try std.json.Stringify.valueAlloc(scratch, classical, .{});
         try std.testing.expect(std.mem.indexOf(u8, original, "logical_capture_mldsa87") == null);
         try classical.verifyCountersignature(a, null);
+        try std.testing.expectError(error.Forbidden, classical.requireLiveEncoding());
         try std.testing.expectError(error.Forbidden, classical.verifyCountersignature(a, &public));
         var signed = classical;
         try signed.countersign(scratch, &pq);
@@ -869,6 +886,7 @@ test "SQL logical replication capture receipts bind exact owner images and contr
         try std.testing.expectError(error.Forbidden, signed.verifyCountersignature(a, null));
         const serialized = try std.json.Stringify.valueAlloc(scratch, signed, .{});
         const round_trip = try std.json.parseFromSliceLeaky(@TypeOf(signed), scratch, serialized, .{});
+        try round_trip.requireLiveEncoding();
         try round_trip.verifyCountersignature(a, &public);
         var renewed = round_trip;
         renewed.proof.reporter_incarnation += 1;
@@ -877,6 +895,7 @@ test "SQL logical replication capture receipts bind exact owner images and contr
         renewed.logical_capture_mldsa87 = round_trip.logical_capture_mldsa87;
         try std.testing.expectError(error.Forbidden, renewed.verifyCountersignature(a, &public));
         renewed.logical_capture_mldsa87 = "truncated";
+        try std.testing.expectError(error.Forbidden, renewed.requireLiveEncoding());
         try std.testing.expectError(error.Forbidden, renewed.verifyCountersignature(a, &public));
     }
     var foreign = receipt;

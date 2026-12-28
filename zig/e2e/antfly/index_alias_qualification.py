@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
 import requests
+from helpers import precommit_batch_retry_delay
 
 INDEXES = {
     name: {"type": "embeddings", "external": True, "dimension": 2}
@@ -57,20 +58,34 @@ def swap(session, base, table, target, identity, previous=None, admission=None):
     body = {"index": target, "idempotency_key": identity, "require": "queryable"}
     if previous is not None:
         body["expected_index"] = previous
-    # Retry only explicit pre-admission failures with the same operation ID.
-    # Transport errors and unclassified mutation outcomes are never replayed.
+    # Keep the request identity across a readiness rejection or a proposal
+    # the catalog explicitly marked as superseded. Never replay an unknown.
     deadline = time.monotonic() + 60
     while True:
-        response = session.put(alias_url(base, table), json=body, timeout=30)
-        if response.status_code != 409 or response.json() not in (
-            {"error": "IndexAliasTargetNotReady"},
-            {"error": "TableGenerationChanged"},
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, "alias admission deadline"
+        response = session.put(
+            alias_url(base, table), json=body, timeout=min(30, remaining)
+        )
+        outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
+        if response.status_code == 503 and outcome == "not-applied-v1":
+            reason, delay = "MetadataMutationNotApplied", 1.0
+        elif (
+            response.status_code == 409
+            and outcome is None
+            and response.json()
+            in (
+                {"error": "IndexAliasTargetNotReady"},
+                {"error": "TableGenerationChanged"},
+            )
         ):
+            reason, delay = response.json()["error"], 0.05
+        else:
             break
         if admission is not None:
-            admission[response.json()["error"]] += 1
-        assert time.monotonic() < deadline, response.text
-        time.sleep(0.05)
+            admission[reason] += 1
+        assert time.monotonic() + delay < deadline, "alias admission deadline"
+        time.sleep(delay)
     result = checked(response)
     assert result["index"] == target, result
     return result
@@ -190,30 +205,14 @@ def exercise_swaps(session, base, table, *, rounds=8, failover=None):
                         json=mutation,
                         timeout=min(30, max(0.1, deadline - time.monotonic())),
                     )
-                    # Only the public batch contract's explicit aborts permit
-                    # replay. Unknown outcomes and transport failures fail.
-                    try:
-                        failure = response.json()
-                    except ValueError:
-                        failure = {}
-                    reason = failure.get("code") if isinstance(failure, dict) else None
-                    retry = (
-                        response.status_code in (409, 503)
-                        and reason
-                        in ("integrity_topology_busy", "transaction_precommit_aborted")
-                        and failure.get("retryable") is True
-                    ) or (response.status_code, response.text.strip()) in (
-                        (503, "write unavailable"),
-                        (409, "batch transaction conflicted"),
-                    )
-                    if not retry:
+                    delay = precommit_batch_retry_delay(response)
+                    if delay is None:
                         checked(response)
                         break
-                    write_admission[reason or response.text.strip()] += 1
-                    if stop.is_set():
+                    write_admission[response.json()["code"]] += 1
+                    assert delay < deadline - time.monotonic(), response.text
+                    if stop.wait(delay):
                         return
-                    assert time.monotonic() < deadline, response.text
-                    time.sleep(0.05)
                 writes += 1
 
     with ThreadPoolExecutor(max_workers=2) as workers:

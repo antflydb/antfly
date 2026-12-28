@@ -170,6 +170,10 @@ pub fn isPrivacyFindingsPath(path: []const u8) bool {
     return tablePathWithSuffix(path, "/privacy/findings", false);
 }
 
+pub fn isDependencyImpactPath(path: []const u8) bool {
+    return tablePathWithSuffix(path, "/dependencies/impact", false);
+}
+
 // Match both public table address forms without allocation or percent decoding.
 // Encoded slashes remain one name component; extra/empty segments never match.
 fn tablePathWithSuffix(raw: []const u8, suffix: []const u8, internal: bool) bool {
@@ -235,9 +239,11 @@ test "transaction status worker check excludes session mutations" {
     }
 }
 
-/// SQL rewrite submission and its receipt endpoint run on the restore worker.
+/// Only dedicated restore routes require a worker at HTTP ingress. POST /sql
+/// also serves ordinary statements and managed ticket observations. A SQL
+/// rewrite must prove its authority at job admission, after binding.
 pub fn isRestoreWorkerPath(path: []const u8) bool {
-    return isPublicRestorePath(path) or std.mem.eql(u8, path, "/db/v1/sql") or std.mem.eql(u8, path, "/db/v1/sql/operations/status");
+    return isPublicRestorePath(path) or std.mem.eql(u8, path, "/db/v1/sql/operations/status");
 }
 
 pub fn isPrivacyControlPath(path: []const u8) bool {
@@ -255,6 +261,8 @@ pub fn isPublicTableSchemaPath(path: []const u8) bool {
 }
 
 test "restore worker routes table restores through both catalog addresses" {
+    try std.testing.expect(!isRestoreWorkerPath("/db/v1/sql"));
+    try std.testing.expect(isRestoreWorkerPath("/db/v1/sql/operations/status"));
     try std.testing.expect(isRestoreWorkerPath("/db/v1/tables/:tableName/restore"));
     try std.testing.expect(isRestoreWorkerPath("/db/v1/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/restore"));
     try std.testing.expect(isRestoreWorkerPath("/db/v1/databases/sales/namespaces/public/tables/q%2F1/restore"));

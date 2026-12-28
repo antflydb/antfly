@@ -28,22 +28,7 @@ pub fn retryable(err: anyerror) bool {
 }
 
 /// Retry only failures that leave the caller's captured generation intact.
-pub fn unavailable(err: anyerror) bool {
-    return switch (err) {
-        error.ReadUnavailable,
-        error.StorageReadTemporarilyUnavailable,
-        error.StorageKernelOwnerUnavailable,
-        error.NotLeader,
-        error.GroupLeaderUnavailable,
-        error.LeaderUnavailable,
-        error.UnknownGroup,
-        error.ReadIndexTimeout,
-        error.MetadataSnapshotUnavailable,
-        error.CatalogRoutingSnapshotTimeout,
-        => true,
-        else => false,
-    };
-}
+pub const unavailable = @import("antfly_local_sources").sql_errors.catalogReadUnavailable;
 
 pub const pause_ms = 20;
 

@@ -76,6 +76,11 @@ pub fn prepare(alloc: Allocator, store: *Store, req: types.BatchRequest, checkpo
     const current = state orelse return false;
     if (current.phase != .accepting and current.phase != .rolling_back) return false;
     const value = raw orelse return false; // Pre-existing non-page merge path.
+    // The first guarded rollback contracted the range and restored the base
+    // count. Later cleanup pages must preserve intervening live base writes.
+    if (current.phase == .rolling_back and value.len == 17 and value[16] == 2 and
+        std.mem.readInt(u64, value[0..8], .little) == current.transition_id and
+        admitted_checkpoint != null and admitted_checkpoint.?.kind == .rollback) return false;
     if (value.len != 17 or value[16] > 1 or std.mem.readInt(u64, value[0..8], .little) != current.transition_id) return error.InvalidRangeDocumentCount;
     var record: [17]u8 = value[0..17].*;
     const old_base = std.mem.readInt(u64, record[8..16], .little);

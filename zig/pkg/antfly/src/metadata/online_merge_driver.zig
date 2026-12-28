@@ -180,10 +180,13 @@ pub const Routes = struct {
 
 pub const Catalog = struct {
     ptr: *anyopaque,
+    routing: @import("../api/table_catalog.zig").CatalogSource,
     vtable: *const VTable,
     internal_service_secret: ?[]const u8,
     internal_service_issuer: ?[]const u8,
     require_receiver_cutover_receipt: bool = false,
+    /// Borrowed from a scheduler that creates a new driver on each turn.
+    artifact_peers: ?*ArtifactPeers = null,
 
     pub const HistoryDrain = enum { no_history, unsealed, draining, ready };
 
@@ -193,7 +196,6 @@ pub const Catalog = struct {
         admission: *const fn (*anyopaque, Allocator, state_mod.MergeTransitionRecord, operation.RequestContext) anyerror!Context,
         routes: *const fn (*anyopaque, Allocator, u64, u64, ?u64, operation.RequestContext) anyerror!Routes,
         dag_producers: ?*const fn (*anyopaque, Allocator, online.State, operation.RequestContext) anyerror![]online.DagProducer = null,
-        history_drain: ?*const fn (*anyopaque, Allocator, online.State, []const u8, []const u8, operation.RequestContext) anyerror!HistoryDrain = null,
         admit: *const fn (*anyopaque, Context, online.State, operation.RequestContext) anyerror!void,
         compare_and_set: *const fn (*anyopaque, online.State, online.State, bool, ?@import("storage/apply_store.zig").OnlineMergeCutoverBounds) anyerror!bool,
         io: *const fn (*anyopaque) anyerror!std.Io,
@@ -308,6 +310,38 @@ fn validateRevocation(state: online.State, result: io_contract.Prepared) !types.
     return batch;
 }
 
+/// Keep only a peer choice for each snapshot being recovered. Transfer
+/// offsets and verification progress remain in the receiving replica's ledger.
+pub const ArtifactPeers = struct {
+    const Choice = struct { index: usize = 0, seen: bool = false };
+    choices: std.AutoArrayHashMapUnmanaged(u64, Choice) = .empty,
+
+    pub fn deinit(self: *ArtifactPeers, alloc: Allocator) void {
+        self.choices.deinit(alloc);
+    }
+
+    pub fn retainSnapshots(self: *ArtifactPeers, records: []const state_mod.MergeTransitionRecord) void {
+        if (self.choices.count() == 0) return;
+        for (records) |record| {
+            const state = record.online orelse continue;
+            if (state.phase != .snapshot) continue;
+            if (self.choices.getPtr(record.transition_id)) |choice| choice.seen = true;
+        }
+        var i = self.choices.count();
+        while (i > 0) {
+            i -= 1;
+            const choice = &self.choices.values()[i];
+            if (choice.seen) choice.seen = false else self.choices.swapRemoveAt(i);
+        }
+    }
+
+    fn cursor(self: *ArtifactPeers, alloc: Allocator, transition: u64) !*usize {
+        const entry = try self.choices.getOrPut(alloc, transition);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        return &entry.value_ptr.index;
+    }
+};
+
 fn artifactSlice(cursor: *usize, replicas: []const []const u8, target: []const u8, worker: anytype) !void {
     // Skip self without spending a scheduler tick. A successful bounded slice
     // keeps its peer; errors advance discovery so one absent pin cannot starve
@@ -406,7 +440,13 @@ const Adapter = struct {
             initial.dag_enrollment = donor_enrollment;
             if (initial.movesDagAuthority() and context.authority != .quepaxa) return null;
         }
-        if (!donor.eligible or !receiver.eligible) return null;
+        if (donor.guarded_vectors or receiver.guarded_vectors) {
+            // Only QuePaxa has checked the explicit all-member capability.
+            // Raft retains its existing ordinary guarded driver.
+            if (context.authority != .quepaxa or !donor.guarded_vectors or !receiver.guarded_vectors) return null;
+            if (donor.eligible or receiver.eligible) return null;
+            initial.version = 2;
+        } else if (!donor.eligible or !receiver.eligible) return null;
         // Older owners can report row-derived eligibility but cannot
         // manufacture the ordered inventory proof added by protocol 13.
         if (!artifactCatalogsCompatible(donor.artifact_catalog, receiver.artifact_catalog)) return null;
@@ -461,6 +501,48 @@ const Adapter = struct {
         const resolved = try self.catalog.vtable.routes(self.catalog.ptr, arena.allocator(), state.scope.fence.namespace.table_id, state.scope.fence.owner_group_id, if (needs_receiver_route) state.scope.fence.peer_group_id else null, request);
         return .{ .arena = arena, .context = context, .request = request, .donor_uri = resolved.donor_uri, .receiver_uri = resolved.receiver_uri, .donor_replica_uris = resolved.donor_replica_uris, .donor_work = resolved.donor_work, .receiver_work = resolved.receiver_work };
     }
+    // Every donor must expose a sealed cut and drain its changefeeds before
+    // publishing the merged range. Only a typed, unsupported history source
+    // can omit a cut. Timeouts and missing routes keep the donor in place.
+    fn historyDrain(self: *Self, owned: Owned, state: online.State) !Catalog.HistoryDrain {
+        const alloc = owned.arena.allocator();
+        const name = owned.context.record.table_contract.table_name;
+        const uri = owned.donor_uri;
+        const request = owned.request;
+        const table_catalog = @import("../api/table_catalog.zig");
+        const source = self.catalog.routing;
+        const budget = source.requestBudget(request);
+        var routing = (try table_catalog.captureTableRouting(alloc, source, name, budget, true)) orelse return error.OnlineMergeRevisionChanged;
+        defer routing.deinit(alloc);
+        const scope = state.scope;
+        const group = scope.fence.owner_group_id;
+        const route = for (routing.ranges) |range| {
+            if (range.group_id == group) break routing.routeForRange(range);
+        } else return error.OnlineMergeRevisionChanged;
+        if (route.identity_namespace.table_id != scope.fence.namespace.table_id or
+            route.identity_namespace.shard_id != scope.fence.namespace.shard_id or
+            route.identity_namespace.range_id != scope.fence.namespace.range_id)
+            return error.OnlineMergeRevisionChanged;
+        const live_table = for (routing.snapshot.value.tables) |candidate| {
+            if (candidate.table_id == routing.table_id) break candidate;
+        } else return error.OnlineMergeRevisionChanged;
+        const fence = routing.fenceForRoute(route);
+        var transport = self.client(alloc);
+        const expected = @import("changefeed_control.zig").tableBinding(live_table);
+        const qualified = transport.fetchGroupHistoryOwner(uri, group, name, .{ .version = 1, .expected_table_binding = expected }, fence, request) catch |err| switch (err) {
+            error.ChangefeedCapabilityUnsupported => return .no_history,
+            else => return err,
+        };
+        const cut = (try transport.fetchGroupMergeHistoryCut(uri, group, name, .{
+            .namespace = qualified.owner.namespace,
+            .transition = scope.fence.transition_id,
+            .receiver_group = scope.fence.peer_group_id,
+            .root_generation = qualified.owner.root_generation,
+            .require_completion_drain = true,
+        }, fence, request)) orelse return .unsealed;
+        return if (cut.retirementReady()) .ready else .draining;
+    }
+
     fn client(self: *Self, alloc: Allocator) api.ApiHttpClient {
         var result = api.ApiHttpClient.init(alloc, self.executor);
         _ = result.withInternalServiceAuth(self.catalog.internal_service_secret, self.catalog.internal_service_issuer);
@@ -472,7 +554,8 @@ const Adapter = struct {
         var transport = self.client(alloc);
         var cancellation: http.RequestCancellation = .{ .borrowed_context = owned.request.cancellation.ptr, .borrowed_is_cancelled = owned.request.cancellation.is_cancelled_fn };
         var response = transport.fetchGroupOnlineMergeIoWithWork(try owned.uri(request.ownerGroup()), request.ownerGroup(), owned.context.record.table_contract.table_name, request, try timeout(owned.request), &cancellation, owned.work(request.ownerGroup())) catch |err| {
-            if (err == error.OnlineSourcePinMissing and op == .snapshot) {
+            // Both page kinds read the same pinned source.afb2 file.
+            if (err == error.OnlineSourcePinMissing and (op == .snapshot or op == .integrity)) {
                 // Publication is replicated; its export receipt is local.
                 // Prefer the new leader's own verified immutable seal.
                 // Its supervised exporter survives these short RPC polls.
@@ -505,6 +588,10 @@ const Adapter = struct {
             return alloc.dupe(u8, result.body);
         }
     };
+    fn artifactCursor(self: *Self, transition: u64) !*usize {
+        if (self.catalog.artifact_peers) |peers| return peers.cursor(self.alloc, transition);
+        return &self.artifact_peer_cursor;
+    }
     fn rehydrate(self: *Self, owned: Owned, state: online.State) !void {
         const Worker = struct {
             adapter: *Self,
@@ -516,7 +603,8 @@ const Adapter = struct {
                 _ = try @import("online_merge_artifact.zig").step(worker.owned.arena.allocator(), .from(&donor), .from(&target), worker.owned.context.record.table_contract.table_name, worker.state, worker.owned.request);
             }
         };
-        try artifactSlice(&self.artifact_peer_cursor, owned.donor_replica_uris, owned.donor_uri, Worker{ .adapter = self, .owned = owned, .state = state });
+        const cursor = try self.artifactCursor(state.scope.fence.transition_id);
+        try artifactSlice(cursor, owned.donor_replica_uris, owned.donor_uri, Worker{ .adapter = self, .owned = owned, .state = state });
     }
     fn submit(self: *Self, owned: Owned, state: online.State, group: u64, batch: types.BatchRequest) !void {
         try owned.request.ensureActive();
@@ -919,24 +1007,19 @@ const Adapter = struct {
                 try publication.validate(previous);
                 bounds.dag_proof = publication;
             }
-            if (self.catalog.vtable.history_drain) |read| {
-                const alloc = owned.arena.allocator();
-                const group = previous.scope.fence.owner_group_id;
-                const name = owned.context.record.table_contract.table_name;
-                switch (try read(self.catalog.ptr, alloc, previous, name, owned.donor_uri, owned.request)) {
-                    .ready => {},
-                    .draining => return false,
-                    .unsealed, .no_history => {
-                        try self.submit(owned, previous, group, .{ .online_source = .{ .seal_merge_history = .{
-                            .scope = previous.scope,
-                            .final_cut_digest = previous.final_cut_digest,
-                        } } });
-                        switch (try read(self.catalog.ptr, alloc, previous, name, owned.donor_uri, owned.request)) {
-                            .no_history, .ready => {},
-                            .unsealed, .draining => return false,
-                        }
-                    },
-                }
+            switch (try self.historyDrain(owned, previous)) {
+                .ready => {},
+                .draining => return false,
+                .unsealed, .no_history => {
+                    try self.submit(owned, previous, previous.scope.fence.owner_group_id, .{ .online_source = .{ .seal_merge_history = .{
+                        .scope = previous.scope,
+                        .final_cut_digest = previous.final_cut_digest,
+                    } } });
+                    switch (try self.historyDrain(owned, previous)) {
+                        .no_history, .ready => {},
+                        .unsealed, .draining => return false,
+                    }
+                },
             }
             return self.catalog.vtable.compare_and_set(self.catalog.ptr, previous, next, cancel, bounds);
         }
@@ -1010,9 +1093,107 @@ test "metadata transition driver online artifact progress retains healthy peer a
     try std.testing.expectEqual(calls, worker.calls);
 }
 
-test "metadata transition driver online constructs every native checkpoint without reassignment" {
-    const batch_wire = @import("antfly_local_sources").api_internal_batch;
-    const alloc = std.testing.allocator;
+test "metadata transition driver online snapshot recovery retains donor choices across QuePaxa turns" {
+    const transfer = @import("antfly_local_sources").storage_db_source_artifact_transfer;
+    const Probe = struct {
+        descriptor: transfer.Descriptor,
+        calls: usize = 0,
+
+        fn execute(ptr: *anyopaque, alloc: Allocator, req: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            const work_header = @import("../api/online_merge_io.zig").work_header;
+            try std.testing.expectEqual(self.calls <= 2, req.header(work_header) != null);
+            // Local page and publication both lack the pinned snapshot.
+            if (self.calls <= 2) {
+                try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://owner/"));
+            } else if (self.calls == 3) {
+                if (std.mem.startsWith(u8, req.uri, "http://healthy/"))
+                    return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, self.descriptor, .{}) };
+                try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://missing/"));
+            } else {
+                try std.testing.expectEqual(@as(usize, 4), self.calls);
+                try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://owner/"));
+                const status: transfer.Status = .{ .next_offset = self.descriptor.total_bytes, .complete = true };
+                return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, status, .{}) };
+            }
+            return .{ .status = 409, .body = try alloc.dupe(u8, "online merge source pin missing") };
+        }
+    };
+
+    const a = std.testing.allocator;
+    var peers: ArtifactPeers = .{};
+    defer peers.deinit(a);
+    var records: [2]state_mod.MergeTransitionRecord = undefined;
+    for (&records, 9..) |*record, id| {
+        var state: online.State = .{ .phase = .snapshot, .acknowledged = 11, .scope = .{
+            .fence = .{ .transition_id = id, .attempt = 1, .peer_group_id = 3, .owner_group_id = 2, .role = .merge_source, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 4 }, .catalog_digest = @splat(7) },
+            .receiver_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 5 },
+            .consumer_epoch = 6,
+            .copy_attempt = .{ .donor_term = 8, .sequence = 1 },
+        } };
+        state.certificate = .{ .cut = .{ .namespace = state.scope.fence.namespace, .applied_index = 19, .retained_start = 11 }, .objects = 1, .content_bytes = 100, .schema_manifest_digest = @splat(2), .ordered_content_digest = @splat(3) };
+        if (id == 10) state.certificate.?.integrity = .{ .catalog_digest = state.scope.fence.catalog_digest, .generation_set = @splat(8) };
+        record.* = .{ .transition_id = id, .donor_group_id = 2, .receiver_group_id = 3, .table_contract = .{ .table_name = "rows" }, .online = state };
+    }
+    for (0..3) |round| {
+        for (records) |record| {
+            // Each turn gets a fresh work assignment and driver.
+            peers.retainSnapshots(&records);
+            const state = record.online.?;
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            var probe: Probe = .{ .descriptor = .{ .scope = state.scope, .certificate = state.certificate.?, .total_bytes = 100 } };
+            var adapter: Adapter = .{
+                .alloc = a,
+                .executor = .{ .ptr = &probe, .vtable = &.{ .execute = Probe.execute } },
+                .catalog = .{ .ptr = &probe, .vtable = undefined, .internal_service_secret = null, .internal_service_issuer = null, .artifact_peers = &peers },
+            };
+            const owned: Adapter.Owned = .{
+                .arena = &arena,
+                .context = .{
+                    .record = record,
+                    .donor = .{ .group_id = 2, .table_id = 1, .start_key = "", .end_key = "m" },
+                    .receiver = .{ .group_id = 3, .table_id = 1, .start_key = "m", .end_key = null },
+                    .authority = .{ .quepaxa = .{ .group = 1, .incarnation = @splat(3), .index = 17, .prefix = @splat(4) } },
+                },
+                .request = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() + 2 * std.time.ns_per_s },
+                .donor_uri = "http://owner",
+                .receiver_uri = "http://receiver",
+                .donor_replica_uris = &.{ "http://owner", "http://missing", "http://healthy" },
+                .donor_work = .{
+                    .placement = .{ .metadata_group = 1, .metadata_incarnation = @splat(3), .table_id = 1, .node = 4, .placement_version = 1 },
+                    .token = @splat(@intCast(round + 1)),
+                },
+                .receiver_work = null,
+            };
+            const integrity = state.certificate.?.integrity != null;
+            const query: io_contract.SnapshotRequest = .{ .certificate = state.certificate.?, .receipt = .{
+                .version = 4,
+                .transition_id = record.transition_id,
+                .donor_group_id = 2,
+                .receiver_group_id = 3,
+                .receiver_namespace = state.scope.receiver_namespace,
+                .attempt = state.scope.copy_attempt,
+                .source = try state.sourceIdentity(),
+                .tail_sequence = state.acknowledged,
+                .phase = if (integrity) .artifacts else .rows,
+            } };
+            const op: @FieldType(io_contract.Request, "operation") = if (integrity) .{ .integrity = query } else .{ .snapshot = query };
+            const expected = if (round == 0) error.OnlineSourcePinMissing else error.OnlineMergeArtifactPending;
+            try std.testing.expectError(expected, adapter.fetch(io_contract.Prepared, owned, state, op));
+            try std.testing.expectEqual(@as(usize, if (round == 0) 3 else 4), probe.calls);
+        }
+    }
+    records[0].online.?.phase = .tail;
+    peers.retainSnapshots(&records);
+    try std.testing.expectEqual(@as(usize, 1), peers.choices.count());
+    try std.testing.expectEqual(@as(usize, 2), peers.choices.get(10).?.index);
+    peers.retainSnapshots(&.{});
+    try std.testing.expectEqual(@as(usize, 0), peers.choices.count());
+}
+
+fn checkpointTestState() online.State {
     var state: online.State = .{ .scope = .{
         .fence = .{ .transition_id = 9, .attempt = 1, .peer_group_id = 3, .owner_group_id = 2, .role = .merge_source, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 4 }, .catalog_digest = @splat(7) },
         .receiver_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 5 },
@@ -1022,6 +1203,60 @@ test "metadata transition driver online constructs every native checkpoint witho
     state.certificate = .{ .cut = .{ .namespace = state.scope.fence.namespace, .applied_index = 19, .retained_start = 11 }, .objects = 1, .content_bytes = 100, .schema_manifest_digest = @splat(2), .ordered_content_digest = @splat(3) };
     state.acknowledged = 11;
     state.final_applied_index = 25;
+    return state;
+}
+
+test "online merge history seal requires the exact donor and irrevocable catalog cut" {
+    const testing = std.testing;
+    var state = checkpointTestState();
+    state.phase = .cutover;
+    state.final_sequence = state.acknowledged;
+    state.final_cut_digest = @splat(9);
+    var transitions = [_]state_mod.MergeTransitionRecord{.{
+        .transition_id = 9,
+        .donor_group_id = 2,
+        .receiver_group_id = 3,
+        .table_contract = .{
+            .table_name = "events",
+            .table_id = 1,
+            .source_identity = .{ .shard_id = 2, .range_id = 4 },
+            .target_identity = .{ .shard_id = 3, .range_id = 5 },
+        },
+        .online = state,
+    }};
+    var snapshot: @import("api.zig").AdminSnapshot = .{
+        .status = .{ .metadata_group_id = 1, .metadata_incarnation = @splat(3), .metrics = .{} },
+        .tables = &.{},
+        .ranges = &.{},
+        .stores = &.{},
+        .placement_intents = &.{},
+        .split_transitions = &.{},
+        .merge_transitions = &transitions,
+    };
+    const batch: types.BatchRequest = .{ .online_source = .{ .seal_merge_history = .{ .scope = state.scope, .final_cut_digest = state.final_cut_digest } } };
+    try merge_write.validateHistorySeal(&snapshot, "events", 2, batch);
+    try testing.expectError(error.OnlineMergeRevisionChanged, merge_write.validateHistorySeal(&snapshot, "renamed", 2, batch));
+    try testing.expectError(error.OnlineMergeRevisionChanged, merge_write.validateHistorySeal(&snapshot, "events", 3, batch));
+    var stale = batch;
+    stale.online_source.?.seal_merge_history.scope.fence.transition_id += 1;
+    try testing.expectError(error.OnlineMergeRevisionChanged, merge_write.validateHistorySeal(&snapshot, "events", 2, stale));
+    stale = batch;
+    stale.online_source.?.seal_merge_history.scope.copy_attempt.sequence += 1;
+    try testing.expectError(error.InvalidOnlineMergeCommand, merge_write.validateHistorySeal(&snapshot, "events", 2, stale));
+    stale = batch;
+    stale.online_source.?.seal_merge_history.final_cut_digest[0] ^= 1;
+    try testing.expectError(error.InvalidOnlineMergeCommand, merge_write.validateHistorySeal(&snapshot, "events", 2, stale));
+    snapshot.planning_view = true;
+    try testing.expectError(error.TopologyChanged, merge_write.validateHistorySeal(&snapshot, "events", 2, batch));
+    snapshot.planning_view = false;
+    transitions[0].online.?.phase = .final_tail;
+    try testing.expectError(error.InvalidOnlineMergeCommand, merge_write.validateHistorySeal(&snapshot, "events", 2, batch));
+}
+
+test "metadata transition driver online constructs every native checkpoint without reassignment" {
+    const batch_wire = @import("antfly_local_sources").api_internal_batch;
+    const alloc = std.testing.allocator;
+    var state = checkpointTestState();
     const context: Context = .{
         .record = .{ .transition_id = 9, .donor_group_id = 2, .receiver_group_id = 3 },
         .donor = .{ .group_id = 2, .table_id = 1, .start_key = "", .end_key = "m" },

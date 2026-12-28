@@ -37,6 +37,14 @@ pub fn controlAdmissionHint(bytes: []const u8) bool {
     return mode != .publish and mode != .append_chunks;
 }
 
+/// Document sweeps may emit one control per obligation. They can be retried
+/// independently, but only the exact command digest identifies a duplicate.
+pub fn documentControlAdmissionHint(bytes: []const u8) bool {
+    if (!controlAdmissionHint(bytes)) return false;
+    const Mode = @FieldType(publication.Command, "mode");
+    return bytes[4] == @backingInt(@as(Mode, .complete_streams)) or bytes[4] == @backingInt(@as(Mode, .reconcile_units));
+}
+
 /// Locally queued pages of one immutable generation share a trailer.
 /// This is only a scheduling hint. Do not decode or hash the (potentially
 /// large) payload on the caller's thread. The worker still verifies it.
@@ -60,10 +68,13 @@ pub fn generationAdmissionHint(bytes: []const u8) ?Digest {
     return page[1 + spec_size - @sizeOf(Digest) ..][0..@sizeOf(Digest)].*;
 }
 
-/// A pending baseline for this owner will be recomputed after apply; changing
-/// the observed Raft watermark must not enqueue another copy of its large bound.
-pub fn baselineAdmissionHint(bytes: []const u8) bool {
-    return controlAdmissionHint(bytes) and bytes[4] == @backingInt(@as(@FieldType(publication.Command, "mode"), .baseline));
+/// This maintenance pass recomputes its next page from ordered state. A
+/// changed watermark or a different time-limited page end cannot advance
+/// the baseline or validation cursor ahead of a page already in flight.
+pub fn inventoryPageHint(bytes: []const u8) bool {
+    if (!controlAdmissionHint(bytes)) return false;
+    const Mode = @FieldType(publication.Command, "mode");
+    return bytes[4] == @backingInt(@as(Mode, .baseline)) or bytes[4] == @backingInt(@as(Mode, .validate_inputs));
 }
 comptime {
     if (@typeInfo(publication.Command).@"struct".field_names.len != 28 or

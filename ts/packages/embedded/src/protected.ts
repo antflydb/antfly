@@ -56,6 +56,7 @@ export interface PendingProtectedMigration {
   file_sha256: string | null;
   state: "copying" | "cancelling" | "verified";
   file_id: string;
+  stage_id: string;
 }
 export interface ProtectedMigrationReceipt {
   rows: Uint64Like;

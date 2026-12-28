@@ -199,9 +199,10 @@ def _tenant_cluster(
         )
     elif mode == "quepaxa-protected":
         # Always use private fixture keys, including on hosts with default rings.
-        from test_backup_restore import _quepaxa_session_keys
+        from test_backup_restore import _isolate_session_auth, _quepaxa_session_keys
 
         work = protected_work or request.getfixturevalue("tmp_path").resolve()
+        _isolate_session_auth(monkeypatch, work)
         _quepaxa_session_keys(monkeypatch, work)
         cluster = TenantCluster(
             binary, backend="quepaxa", root_parent=work, protect_quepaxa_replica=True
@@ -292,6 +293,12 @@ def test_tenant_fixture_profile(monkeypatch, tmp_path, backend, protected):
             roles = ["PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT"]
             if backend == "quepaxa":
                 roles.append("METADATA")
+                auth = Path(cluster.process_env["ANTFLY_AUTH_DIRECTORY_KEYRING"])
+                assert auth == tmp_path / "AUTH.json" and auth.is_file()
+                assert auth.stat().st_mode & 0o077 == 0
+                assert not auth.samefile(
+                    cluster.process_env["ANTFLY_QUEPAXA_METADATA_KEYRING"]
+                )
             for role in roles:
                 ring = Path(
                     cluster.process_env[f"ANTFLY_{backend.upper()}_{role}_KEYRING"]
@@ -634,7 +641,10 @@ def _install_tenant_policy(
         )
         ddl(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
 
+    last_publication = None
+
     def serving():
+        nonlocal last_publication
         response = requests.post(
             base + "/internal/v1/system-catalog",
             json={"policy_publication_status": table_id},
@@ -649,13 +659,18 @@ def _install_tenant_policy(
         # This POST only observes the committed policy. A voter can briefly
         # lack a consistent snapshot while publication advances. Keep polling
         # under the existing deadline without reissuing any policy DDL.
-        if (
-            response.status_code == 503
-            and response.text == "MetadataSnapshotUnavailable"
+        if response.status_code == 503 and response.text in (
+            "MetadataSnapshotUnavailable",
+            "DeadlineExceeded",
         ):
+            last_publication = (response.status_code, response.text)
             return None
         assert response.ok, (response.status_code, response.text[:200])
         stamp = response.json()
+        last_publication = stamp and {
+            field: stamp.get(field)
+            for field in ("phase", "table_id", "generation", "catalog_epoch")
+        }
         if stamp and stamp["phase"] == "active" and int(stamp["table_id"]) == table_id:
             return {
                 "table_id": table_id,
@@ -665,7 +680,12 @@ def _install_tenant_policy(
             }
 
     pin = wait_until(serving, timeout_s=60)
-    assert pin
+    if not pin:
+        failures = Counter(re.findall(r"row policy [^\n]*?err=(\w+)", c.debug_logs()))
+        pytest.fail(
+            f"tenant policy for {table_id} did not activate, "
+            f"last publication {last_publication!r}, errors {failures.most_common(5)}"
+        )
     if declarative:
         ddl(f"ALTER TABLE {table} SET TENANT KEY ({column})")
         assert serving() == pin
@@ -708,6 +728,40 @@ def _install_tenant_policy(
     return pin
 
 
+def test_policy_status_retries_reads_without_repeating_ddl(monkeypatch):
+    from unittest.mock import Mock
+
+    cluster = Mock(backend="raft", metadata_admin_urls=["http://metadata"])
+    cluster.metadata_stable_leader_id.return_value = 1
+    admin = Mock()
+    admin.post.return_value = Mock(status_code=202)
+    active = Mock(status_code=200, ok=True)
+    active.json.return_value = {
+        "phase": "active",
+        "table_id": 17,
+        "generation": 4,
+        "catalog_epoch": 25,
+    }
+    observe = Mock(
+        side_effect=[
+            Mock(status_code=503, ok=False, text="DeadlineExceeded"),
+            Mock(status_code=503, ok=False, text="MetadataSnapshotUnavailable"),
+            active,
+        ]
+    )
+    monkeypatch.setattr(requests, "post", observe)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    assert _install_tenant_policy(cluster, admin, 17)["policy_generation"] == 4
+    assert admin.post.call_count == 3
+    assert observe.call_count == 3
+    for request in observe.call_args_list:
+        assert request.kwargs["json"] == {"policy_publication_status": 17}
+
+    observe.side_effect = [Mock(status_code=503, ok=False, text="OtherFailure")]
+    with pytest.raises(AssertionError, match="OtherFailure"):
+        _install_tenant_policy(cluster, admin, 17)
+
+
 def _install_document_cluster(
     c,
     n,
@@ -731,6 +785,7 @@ def _install_document_cluster(
     migration_rows=0,
     gateway_writes=False,
     placement=None,
+    wait_for_roster=False,
 ):
     column = "account" if documents else "tenant_id"
     schema = {
@@ -762,6 +817,19 @@ def _install_document_cluster(
         _create_cluster_table_when_admitted(
             c, admin, "tenant_docs", {"num_shards": shards, "schema": schema}
         )
+        if wait_for_roster:
+            # Start the outage workload from a healthy group. Table publication
+            # can precede both voter admission and the first leader report.
+            # The unkeyed seed below still takes its normal gateway route and
+            # must never be replayed after an ambiguous response.
+            for table, count in (("tenant_grants", 1), ("tenant_docs", shards)):
+                topology = wait_until(
+                    lambda table=table, count=count: c.fully_replicated_topology(
+                        table, shard_count=count
+                    ),
+                    timeout_s=60,
+                )
+                assert topology and topology[0] == c.table_ids[table], c.debug_logs()
         if staging_rule is not None:
             _create_cluster_table_when_admitted(
                 c, admin, "tenant_stage", {"num_shards": 1, "schema": schema}
@@ -826,7 +894,17 @@ def _install_document_cluster(
                     **({"export_rows": True} if delivery and i == 0 else {}),
                 }
             for table, data in (("tenant_docs", docs), ("tenant_grants", grants)):
-                _seed_cluster_docs_when_writable(c, admin, table, data, timeout_s=60)
+                # A single page can span 250 keys. If the write response is
+                # lost, give the complete pass of strong point reads its own
+                # budget. The observation phase cannot resubmit the batch.
+                _batch_cluster_docs_when_writable(
+                    c,
+                    admin,
+                    table,
+                    inserts=data,
+                    timeout_s=60,
+                    observation_timeout_s=90,
+                )
             if staging_rule is not None:
                 _seed_cluster_docs_when_writable(c, admin, "tenant_stage", docs)
         if seed_extra:
@@ -1006,6 +1084,7 @@ def _activate_tenant_tables(
     max_concurrent_requests=8,
     placement=None,
     gateway_writes=False,
+    grant_epoch=None,
 ):
     config = json.loads(c.config_path.read_text())
     if isinstance(c, PgwireBackupCluster):
@@ -1026,6 +1105,8 @@ def _activate_tenant_tables(
         "pgwire_writes": isinstance(c, PgwireBackupCluster)
         and any(t.get("native_sql_writes") or t.get("sql_set_writes") for t in tables),
     }
+    if grant_epoch is not None:
+        config["tenant_isolation"]["grant_epoch"] = grant_epoch
     if getattr(c, "tools", False):
         config["tenant_isolation"]["tenant_tools"] = True
         # Both ceilings are one. The document call must reuse its tool
@@ -1045,6 +1126,8 @@ def _activate_tenant_tables(
         config["tenant_isolation"]["transaction_limits"] = transaction_limits
     if placement is not None:
         config["tenant_isolation"]["placement"] = placement
+    if grant_epoch is not None:
+        config["tenant_isolation"]["grant_epoch"] = grant_epoch
     c.config_path.write_text(json.dumps(config))
     if isinstance(c, PgwireBackupCluster):
         for path in c.data_configs:
@@ -5160,33 +5243,29 @@ def _reissue_current_grants(c, admin, tenants, epoch, issuer=None):
             }
         )
 
-    if epoch:
-        # Include the withdrawn identity in the recovery request. Only the
-        # independent current list can supply permissions in the new epoch.
-        request = {
-            **manifest,
-            "grants": [
-                {"tenant": tenant, "principal": principal}
-                for tenant in ("t0", *tenants)
-            ],
-        }
-        proposal = recovery.collect(admin, request, base, table_id, epoch)
-        if issuer:
-            import tenant_grant_authority as authority
+    # Include the withdrawn identity in the recovery request. Only the
+    # independent current list can supply permissions in the new epoch.
+    request = {
+        **manifest,
+        "grants": [
+            {"tenant": tenant, "principal": principal} for tenant in ("t0", *tenants)
+        ],
+    }
+    proposal = recovery.collect(admin, request, base, table_id, epoch)
+    if issuer:
+        import tenant_grant_authority as authority
 
-            db, key, public, url = issuer
-            target = base, table_id, epoch
-            raw = authority.authorize(db, 2, proposal, target)
-            signed = db.with_name("list.json")
-            signature = db.with_name("list.json.sig")
-            signed.write_bytes(raw)
-            signature.write_bytes(key.sign(raw, context=recovery.MANIFEST_CONTEXT))
-            manifest = json.loads(raw)
-        else:
-            manifest = recovery.issue(proposal, manifest, base, table_id, epoch)
-        assert [item["tenant"] for item in manifest["grants"]] == list(tenants)
+        db, key, public, url = issuer
+        target = base, table_id, epoch
+        raw = authority.authorize(db, 2, proposal, target)
+        signed = db.with_name("list.json")
+        signature = db.with_name("list.json.sig")
+        signed.write_bytes(raw)
+        signature.write_bytes(key.sign(raw, context=recovery.MANIFEST_CONTEXT))
+        manifest = json.loads(raw)
     else:
-        manifest = recovery.collect(admin, manifest, base, table_id, epoch)
+        manifest = recovery.issue(proposal, manifest, base, table_id, epoch)
+    assert [item["tenant"] for item in manifest["grants"]] == list(tenants)
 
     def reconcile():
         if issuer:
@@ -5874,6 +5953,8 @@ def _check_tenant_policy_transfer(
     allow_historical_key=None,
 ):
     """Restore all tables privately and reconcile later withdrawals before serving."""
+    from tenant_grant_recovery import grant_key
+
     repository = tmp_path / "repository"
     repository.mkdir()
     location = {
@@ -5881,7 +5962,8 @@ def _check_tenant_policy_transfer(
         "connection": BACKUP_CONNECTION,
         "location": _file_location(repository),
     }
-    revoked = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
+    principal = "trusted:tenant-e2e:reader"
+    revoked = grant_key("t0", principal)
     withdrawals = {revoked: {"enabled": False, "revision": 1}}
 
     def verify(endpoints, *, withdrawn):
@@ -6109,9 +6191,29 @@ def _check_tenant_policy_transfer(
         )
         if storage_mode == "relational":
             pin["native_sql_writes"] = True
-        endpoints = _activate_tenant_tables(destination, [pin])
+        # Choose the destination epoch outside the archived state and install
+        # it on every ingress before collecting versions for the issuer.
+        epoch = secrets.randbits(62) + 1
+        endpoints = _activate_tenant_tables(destination, [pin], grant_epoch=epoch)
         _assert_archived_grants_denied(endpoints, ("t0", "t1", "t139"))
-        _reissue_current_grants(destination, admin, ("t1", "t139"), 0)
+
+        # A newer document version alone must not authorize an old epoch.
+        # Reissue this same identity below with the same audience and revision.
+        _seed_cluster_docs_when_writable(
+            destination,
+            admin,
+            "tenant_grants",
+            {
+                grant_key("t1", principal): {
+                    "enabled": True,
+                    "revision": 1,
+                    "audience_id": "red",
+                    "grant_epoch": 0,
+                }
+            },
+        )
+        _assert_archived_grants_denied(endpoints, ("t1",))
+        _reissue_current_grants(destination, admin, ("t1", "t139"), epoch)
         verify(endpoints, withdrawn=True)
         destination.assert_processes_alive()
 
@@ -7586,8 +7688,41 @@ def test_encrypted_tenant_sdk(request, monkeypatch, operation):
     _check_encrypted_tenant(request, monkeypatch, "tenant-" + operation, check)
 
 
+@pytest.mark.parametrize(
+    "tenant_cluster",
+    ["raft-protected", _quepaxa_case("quepaxa-protected")],
+    indirect=True,
+)
+def test_protected_tenant_document_grant_withdrawal(tenant_cluster, tmp_path):
+    from recovery_files import embedded_markers
+    from test_backup_restore import _placed_raft_groups
+
+    cluster = tenant_cluster
+    marker = _check_document_grant_withdrawal(cluster)
+    groups = _placed_raft_groups(cluster)
+    for processes in (cluster.data_procs, cluster.metadata_procs):
+        stop_processes(processes, grace_s=35)
+        assert all(p.returncode in (0, -15) for p in processes)
+    verify = _tenant_replica_envelopes(
+        cluster,
+        groups,
+        list(embedded_markers(marker.encode())),
+        tmp_path,
+        expected_groups=2,
+    )
+    assert len(verify()) == 30
+
+
 def _check_document_grant_withdrawal(c):
-    endpoints = _install_document_cluster(c, 3, documents=True)
+    marker = "withdrawn-" + secrets.token_hex(16)
+    endpoints = _install_document_cluster(
+        c,
+        3,
+        documents=True,
+        label_fn=lambda tenant, number: (
+            marker if tenant == "t0" else row_label(tenant, number)
+        ),
+    )
     key = "t/" + _encode(b"t0") + "/YQ"
     path = "/tables/tenant_docs"
     cursor = {"search_after": [key], "fields": ["label"]}
@@ -7595,6 +7730,7 @@ def _check_document_grant_withdrawal(c):
         "statement": "POLL TENANT CHANGES $1 ON $2",
         "parameters": [{"after": 0}, "tenant_docs"],
     }
+    job = {**poll, "parameters": [{"job": 3, "images": True}, "tenant_docs"]}
 
     def read(base, route, body, expected, tenant="t0"):
         # Registration can precede routing convergence after rolling restart.
@@ -7632,32 +7768,51 @@ def _check_document_grant_withdrawal(c):
         )
         if expected == 403:
             assert "rows" not in response.json() and "responses" not in response.json()
-            assert key not in response.text
+            assert key not in response.text and marker not in response.text
         return response.json()
+
+    def document(base, who, expected):
+        lookup = base + path + "/documents/" + key.replace("/", "%2F")
+        image = requests.get(
+            lookup,
+            headers=_headers(who, "tenant_docs"),
+            allow_redirects=False,
+            timeout=15,
+        )
+        assert image.status_code == expected, (image.status_code, image.text[:300])
+        if expected == 200:
+            assert image.json()["account"] == "t0" and image.json()["label"] == marker
+        else:
+            assert (
+                "label" not in image.json()
+                and marker not in image.text
+                and key not in image.text
+            )
+
+    vector = {"vector": [1, 0], "fields": ["label"]}
+
+    def denied(base):
+        read(base, "/sql", {"statement": "SELECT label FROM tenant_docs"}, 403)
+        document(base, "t0", 403)
+        read(base, path + "/query", vector, 403)
+        read(base, path + "/query", cursor, 403)
+        read(base, "/sql", poll, 403)
+        read(base, "/sql", job, 403)
 
     for base in endpoints:
         result = read(
             base, "/sql", {"statement": "SELECT account, label FROM tenant_docs"}, 200
         )
-        assert result["rows"] == [["t0", "t0"]]
+        assert result["rows"] == [["t0", marker]]
         page = read(base, path + "/query", {"fields": ["label"]}, 200)
         hits = page["responses"][0]["hits"]
         assert hits["total"]["value"] == 1
-        assert hits["hits"][0]["_source"] == {"label": "t0"}
+        assert hits["hits"][0]["_source"] == {"label": marker}
         assert hits["hits"][0]["_sort"] == [key]
-        lookup = base + path + "/documents/" + key.replace("/", "%2F")
-        for who, expected in (("t0", 200), ("t1", 403)):
-            image = requests.get(
-                lookup,
-                headers=_headers(who, "tenant_docs"),
-                allow_redirects=False,
-                timeout=15,
-            )
-            assert image.status_code == expected, (image.status_code, image.text[:300])
-            if expected == 200:
-                assert image.json()["account"] == "t0"
-            else:
-                assert "label" not in image.json()
+        document(base, "t0", 200)
+        document(base, "t1", 403)
+        ranked = read(base, path + "/query", vector, 200)
+        assert ranked["responses"][0]["hits"]["hits"][0]["_source"] == {"label": marker}
         read(base, path + "/query", cursor, 403, "t1")
         read(base, path + "/batch", {"deletes": [key]}, 403)
         read(base, "/sql", poll, 200)
@@ -7670,7 +7825,6 @@ def _check_document_grant_withdrawal(c):
             },
             403,
         )
-        job = {**poll, "parameters": [{"job": 3, "images": True}, "tenant_docs"]}
         assert json.loads(read(base, "/sql", job, 200)["rows"][0][0])["events"] == []
 
     # Lose both owners and keep them down through committed withdrawal.
@@ -7687,7 +7841,7 @@ def _check_document_grant_withdrawal(c):
         "/sql",
         {"statement": "SELECT label FROM tenant_docs"},
         200,
-    )["rows"] == [["t0"]]
+    )["rows"] == [[marker]]
     with requests.Session() as admin:
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         grant = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
@@ -7705,26 +7859,23 @@ def _check_document_grant_withdrawal(c):
             result.status_code,
             result.text[:180],
         )
-    read(live, "/sql", job, 403)
+    denied(live)
     c.restart_crashed_node(metadata=False, index=old)
     c.restart_crashed_node(metadata=True, index=catalog)
     c.wait_for_metadata_work_owner(timeout_s=45)
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
     for base in endpoints:
-        read(base, path + "/query", cursor, 403)
-        read(base, "/sql", poll, 403)
-        read(base, "/sql", job, 403)
-        page = read(
-            base, path + "/query", {"vector": [1, 0], "fields": ["label"]}, 200, "t1"
-        )
+        denied(base)
+        page = read(base, path + "/query", vector, 200, "t1")
         assert page["responses"][0]["hits"]["hits"][0]["_source"] == {"label": "t1"}
     c.assert_processes_alive()
+    return marker
 
 
 @_tenant_ingress_backends("tenant_cluster", quorum_ranked_sql=True)
 def test_tenant_outage_observation(tenant_cluster):
     c = tenant_cluster
-    endpoints = _install_document_cluster(c, 3)
+    endpoints = _install_document_cluster(c, 3, wait_for_roster=True)
     # The probe orders by cosine similarity. Live compatibility mode needs
     # every catalog voter for ranked SQL, so commit quorum activation while
     # all voters are present, before timing the simultaneous owner loss.
@@ -9097,6 +9248,7 @@ def _verify_tenant_fleet(c, catalog_scopes):
     settings["scopes"].extend(catalog_scopes)
     settings["fleet_retiring_keys"].append("METADATA")
     roster, observations, retained = [], [], []
+    auth_proofs = {}
     for scope in settings["scopes"]:
         report = json.loads((work / scope["report"]).read_bytes())
         settings["not_before"] = min(settings["not_before"], report["started_at"])
@@ -9117,17 +9269,40 @@ def _verify_tenant_fleet(c, catalog_scopes):
                 scope_id=scope["id"],
             )
             stores = {}
+            account = None
+            if scope["id"] == "catalog":
+                # The accounts are under --data-dir, outside --replica-root-dir.
+                account = (
+                    work
+                    / f"metadata-{plan['node']}"
+                    / "metadata"
+                    / "auth"
+                    / "directory.key"
+                )
+                assert Path(plan["auth"]["root"]) == account.parent
+                assert account in keys
             for path in tuple(keys):
-                if not path.is_relative_to(root):
+                if path != account and not path.is_relative_to(root):
                     continue
                 item = keys.pop(path)
                 key = item["recovery_profile"]
-                role = key.removesuffix("-next")
-                ring = c.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"]
+                if path == account:
+                    assert key == "AUTH" and item["owner"] == plan["auth"]["owner"]
+                    assert item["sha256"] == plan["independent_auth_sha256"]
+                    ring = c.process_env["ANTFLY_AUTH_DIRECTORY_KEYRING"]
+                else:
+                    role = key.removesuffix("-next")
+                    ring = c.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"]
                 receipt = _verify_directory_key(
                     c.cli_binary, path.parent, item["owner"], ring, key
                 )
                 assert receipt["sha256"] == item["sha256"]
+                if path == account:
+                    auth_proofs[item["ref"]] = (
+                        member["voter"],
+                        receipt["store_id"],
+                        receipt["sha256"],
+                    )
                 stores[item["ref"]] = dict(
                     store_id=receipt["store_id"],
                     wrapping_key_id=key,
@@ -9153,6 +9328,7 @@ def _verify_tenant_fleet(c, catalog_scopes):
             )
         assert not keys
     assert len(retained) == 2 and len(roster) == 6
+    assert len(auth_proofs) == 3
     evidence = work / "tenant-recovery.json"
     evidence.write_text(json.dumps(dict(version=1, voters=observations)))
     settings.update(
@@ -9186,7 +9362,7 @@ def _verify_tenant_fleet(c, catalog_scopes):
         result.get("fleet", {}).get("voter_recovery"),
         result.get("scopes"),
     )
-    assert result["fleet"]["voter_recovery"]["store_count"] == 48
+    assert result["fleet"]["voter_recovery"]["store_count"] == 51
     assert result["fleet"]["voter_recovery"]["retained_directory_count"] == 2
     live = [
         r
@@ -9194,8 +9370,26 @@ def _verify_tenant_fleet(c, catalog_scopes):
         for r in scope["resources"]
         if "voter_recovery" in r
     ]
-    assert len(live) == 48
+    assert len(live) == 51
     assert sum("rotation_plan_sha256" in r["voter_recovery"] for r in live) == 27
+    assert {
+        r["resource"]["ref"]: (
+            r["voter_recovery"]["voter"],
+            r["voter_recovery"]["store_id"],
+            r["sha256"],
+        )
+        for r in live
+        if r["resource"]["ref"] in auth_proofs
+        and "rotation_plan_sha256" not in r["voter_recovery"]
+    } == auth_proofs
+    catalog = next(row for row in observations if row["scope_id"] == "catalog")
+    (ref,) = catalog["stores"].keys() & auth_proofs.keys()
+    account = catalog["stores"].pop(ref)
+    evidence.write_text(json.dumps(dict(version=1, voters=observations)))
+    settings["voter_recovery"]["sha256"] = file_sha256(evidence).hex()
+    code, rejected = verify()
+    assert code == 2 and "dependency_manifest" not in rejected
+    catalog["stores"][ref] = account
     observations.pop()
     evidence.write_text(json.dumps(dict(version=1, voters=observations)))
     settings["voter_recovery"]["sha256"] = file_sha256(evidence).hex()
@@ -9561,14 +9755,31 @@ def test_tenant_catalog_replacement(tenant_cluster, monkeypatch):
                     offline_metadata=0,
                     timeout_s=45,
                 )
-                groups = {
-                    record["group_id"] for record in _recovery_snapshot(c, 2)["ranges"]
+                # A committed write needs a majority. The stopped inventory
+                # also needs the new apply store and primary on every voter.
+                from test_backup_restore import _assert_local_rows_at
+
+                current = wait_until(lambda: _recovery_snapshot(c, 2), timeout_s=45)
+                assert current is not None
+                table_id = c.table_ids["after_rebuild"]
+                probe_groups = {
+                    record["group_id"]
+                    for record in current["ranges"]
+                    if record["table_id"] == table_id
                 }
+                _assert_local_rows_at(
+                    c,
+                    current,
+                    c.data_urls,
+                    (table_id, probe_groups),
+                    {"probe": {"value": "committed"}},
+                )
+                groups = {record["group_id"] for record in current["ranges"]}
     finally:
         if not protected:
             c.restart_crashed_node(metadata=True, index=0)
     if protected:
-        from test_backup_restore import _rotate_stopped_metadata
+        from test_backup_restore import _rotate_stopped_metadata, _session_auth_roots
 
         # Only the replacement can carry the new commit to the cold quorum.
         stop_processes(c.data_procs, grace_s=30)
@@ -9591,6 +9802,8 @@ def test_tenant_catalog_replacement(tenant_cluster, monkeypatch):
             prior_root=parked,
             fleet_scopes=fleet_scopes,
             voter_generation=c.voter_generation,
+            auth_roots=_session_auth_roots(c),
+            auth_urls=c.metadata_admin_urls,
         )
         check_data = _rotate_tenant_consensus(c, groups, rings)
         rejected = subprocess.run(

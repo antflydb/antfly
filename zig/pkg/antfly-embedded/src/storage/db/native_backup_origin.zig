@@ -160,6 +160,9 @@ pub const Installation = struct {
     namespace: [24]u8,
     source: Origin,
     stream_digest: Digest,
+    /// Local projection choice, absent from the donor's portable primary.
+    /// The original zero flag encodes a local LEANN graph.
+    replicated_leann: bool = false,
 
     pub fn validate(self: Installation) !void {
         if (self.group_id == 0 or self.through_index == 0 or self.destination_root_incarnation == 0 or std.mem.allEqual(u8, &self.stream_digest, 0)) return error.InvalidNativeBackupOrigin;
@@ -169,6 +172,7 @@ pub const Installation = struct {
         try self.validate();
         var raw: [encoded_len]u8 = @splat(0);
         @memcpy(raw[0..8], "NSOR\x01\x00\x00\x00");
+        raw[5] = @intFromBool(self.replicated_leann);
         std.mem.writeInt(u64, raw[8..16], self.group_id, .little);
         std.mem.writeInt(u64, raw[16..24], self.through_index, .little);
         std.mem.writeInt(u128, raw[24..40], self.destination_root_incarnation, .little);
@@ -179,7 +183,8 @@ pub const Installation = struct {
         return raw;
     }
     pub fn decode(raw: []const u8) !Installation {
-        if (raw.len != encoded_len or !std.mem.eql(u8, raw[0..8], "NSOR\x01\x00\x00\x00")) return error.InvalidNativeBackupOrigin;
+        if (raw.len != encoded_len or !std.mem.eql(u8, raw[0..5], "NSOR\x01") or raw[5] > 1 or
+            !std.mem.allEqual(u8, raw[6..8], 0)) return error.InvalidNativeBackupOrigin;
         var checksum: Digest = undefined;
         std.crypto.hash.Blake3.hash(raw[0..384], &checksum, .{});
         if (!std.mem.eql(u8, &checksum, raw[384..416])) return error.InvalidNativeBackupOrigin;
@@ -190,6 +195,7 @@ pub const Installation = struct {
             .namespace = raw[40..64].*,
             .source = try Origin.decode(raw[64..352]),
             .stream_digest = raw[352..384].*,
+            .replicated_leann = raw[5] == 1,
         };
         try value.validate();
         return value;
@@ -337,6 +343,18 @@ test "native backup origin installed receipt binds source image destination and 
     var installed: Installation = .{ .group_id = 22, .through_index = 10, .destination_root_incarnation = 29, .namespace = namespaceBytes(ns), .source = origin, .stream_digest = @splat(4) };
     const raw = try installed.encode();
     try std.testing.expectEqualDeep(installed, try Installation.decode(&raw));
+    try std.testing.expectEqualSlices(u8, "NSOR\x01\x00\x00\x00", raw[0..8]);
+    var replicated = installed;
+    replicated.replicated_leann = true;
+    const graph_receipt = try replicated.encode();
+    try std.testing.expectEqualDeep(replicated, try Installation.decode(&graph_receipt));
+    try std.testing.expect(!std.mem.eql(u8, raw[384..], graph_receipt[384..]));
+    for ([_]usize{ 5, 6, 7 }) |offset| {
+        var unknown = graph_receipt;
+        unknown[offset] = 2;
+        std.crypto.hash.Blake3.hash(unknown[0..384], unknown[384..416], .{});
+        try std.testing.expectError(error.InvalidNativeBackupOrigin, Installation.decode(&unknown));
+    }
     try installed.requireDestination(22, namespaceBytes(ns), 29);
     try std.testing.expectError(error.NativeBackupOriginMismatch, installed.requireDestination(23, namespaceBytes(ns), 29));
     try std.testing.expectError(error.NativeBackupOriginMismatch, installed.requireDestination(22, namespaceBytes(ns), 30));

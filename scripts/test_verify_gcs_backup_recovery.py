@@ -45,17 +45,19 @@ def provider(monkeypatch):
         payload = b"test-ciphertext"
         generation = GENERATION
         project_number = "12345"
+        created = "2026-05-01T09:00:00Z"
         key = KEY_VERSION
         error = None
         changes = None
         downloads = 0
+        request_id = "synthetic-request"
 
         def metadata(self, path, params, *, timeout=30):
             if path == BUCKET:
                 return {
                     "name": "tenant-backups",
                     "projectNumber": self.project_number,
-                    "timeCreated": "2026-05-01T09:00:00Z",
+                    "timeCreated": self.created,
                     "metageneration": "1",
                 }
             assert path == BUCKET + "/o/tenant%2Fcanary%20%23.afe"
@@ -105,7 +107,9 @@ def provider(monkeypatch):
                 self.project_number = "56789"
                 yield io.BytesIO(self.payload)
             else:
-                yield io.BytesIO(self.payload)
+                body = io.BytesIO(self.payload)
+                body.getheader = {"X-GUploader-UploadID": self.request_id}.get
+                yield body
 
     storage = Storage()
     monkeypatch.setattr(gcp, "access_token", lambda *, timeout: "workload-token")
@@ -113,6 +117,8 @@ def provider(monkeypatch):
     def get(path, params, *, timeout):
         if path in ("/storage/v1/b", BUCKET + "/o"):
             return storage.listing(path, params)
+        if path != BUCKET:
+            assert "customerEncryption" in params["fields"]
         return storage.metadata(path, params, timeout=timeout)
 
     monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: get)
@@ -151,6 +157,54 @@ def arguments(root, payload, archive_keyring, file_keyring, **overrides):
         **overrides,
     }
     return [arg for name, value in fields.items() for arg in ("--" + name, str(value))]
+
+
+@pytest.mark.parametrize(
+    "fault", ["deployment", "run", "missing", "ambiguous", "blank", None]
+)
+def test_gcs_media_observation_is_scoped_and_private(
+    tmp_path, provider, monkeypatch, capsys, fault
+):
+    args = arguments(
+        tmp_path,
+        provider.payload,
+        keyring(tmp_path, "archive"),
+        keyring(tmp_path, "file"),
+    )
+    if fault != "deployment":
+        args.extend(("--deployment", "gke-fixture"))
+    if fault != "run":
+        args.extend(("--run-id", "restore-1"))
+    if fault in ("missing", "ambiguous", "blank"):
+        provider.request_id = {
+            "missing": None,
+            "ambiguous": "first, second",
+            "blank": " ",
+        }[fault]
+    # Exercise the reader and report boundaries without invoking a provider.
+    monkeypatch.setattr(
+        drills.ArchiveRecovery, "_restore_files", lambda *_: {"lite_restore": {}}
+    )
+    status = gcs.main(args)
+    report = json.loads(capsys.readouterr().out)
+    if fault:
+        assert status == 2 and "media_request" not in report
+        assert provider.downloads == int(fault not in ("deployment", "run"))
+    else:
+        assert status == 0 and report["environment"] == "gcs"
+        media = report["media_request"]
+        assert media["deployment"] == "gke-fixture" and media["run_id"] == "restore-1"
+        assert (
+            media["request_id_sha256"]
+            == hashlib.sha256(provider.request_id.encode()).hexdigest()
+        )
+        assert (
+            report["started_at"]
+            <= media["started_at"]
+            <= media["completed_at"]
+            <= report["completed_at"]
+        )
+        assert provider.request_id not in str(report)
 
 
 @pytest.mark.parametrize(
@@ -207,11 +261,11 @@ def test_pinned_gcs_media_checks_returned_revision_before_streaming(
     archive = tmp_path / "archive"
     if changed:
         with pytest.raises(gcs.VerificationError, match="GCS media"):
-            gcs.download(reader, BUCKET, selector, archive, 5, deadline)
+            gcs.download(reader, BUCKET, selector, archive, 5, deadline, Mock())
         assert not archive.exists()
         assert stream.tell() == 0
     else:
-        gcs.download(reader, BUCKET, selector, archive, 5, deadline)
+        gcs.download(reader, BUCKET, selector, archive, 5, deadline, Mock())
         assert archive.read_bytes() == b"proof"
     connection.close.assert_called_once()
 
@@ -317,7 +371,7 @@ def test_gcs_download_checks_each_read_before_staging(tmp_path, monkeypatch, fau
     size = 1024 * 1024 + 1
 
     def download():
-        gcs.download(Reader(), "object", {}, archive, size, 12)
+        gcs.download(Reader(), "object", {}, archive, size, 12, Mock())
 
     if fault:
         with pytest.raises(gcs.VerificationError):
@@ -380,6 +434,32 @@ def test_gcs_media_uses_remaining_deadline_and_stops_between_reads(
     assert not list((tmp_path / "scratch").iterdir())
 
 
+def test_gcs_rechecks_private_scratch_before_streaming(
+    tmp_path, capsys, provider, monkeypatch
+):
+    stream = io.BytesIO(provider.payload)
+
+    @contextmanager
+    def media(*args, **kwargs):
+        (work,) = (tmp_path / "scratch").iterdir()
+        work.chmod(0o750)
+        yield stream
+
+    monkeypatch.setattr(gcp, "response", media)
+    args = arguments(
+        tmp_path,
+        provider.payload,
+        keyring(tmp_path, "transport"),
+        keyring(tmp_path, "file"),
+    )
+    assert gcs.main(args) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "unverified"
+    assert "during archive acquisition" in report["reason"]
+    assert stream.tell() == 0
+    assert not list((tmp_path / "scratch").iterdir())
+
+
 @pytest.mark.parametrize("fault", ["symlink", "hardlink", "replaced", "size"])
 def test_gcs_staged_download_must_survive_provider_recheck(
     tmp_path, capsys, provider, monkeypatch, fault
@@ -388,7 +468,8 @@ def test_gcs_staged_download_must_survive_provider_recheck(
     substitute.write_bytes(provider.payload)
     metadata = provider.metadata
 
-    def download(_token, _path, _selector, archive, *_):
+    def download(_token, _path, _selector, archive, *_, scope=None):
+        assert scope is None
         if fault == "symlink":
             archive.symlink_to(substitute)
         elif fault == "hardlink":
@@ -404,6 +485,7 @@ def test_gcs_staged_download_must_survive_provider_recheck(
                 return metadata(*args, **kwargs)
 
             provider.metadata = replace
+        return {}
 
     monkeypatch.setattr(
         gcp,
@@ -457,15 +539,36 @@ def test_gcs_rechecks_object_after_scratch_cleanup(
     assert not list((tmp_path / "scratch").iterdir())
 
 
+@pytest.mark.parametrize("name", ["", "tenant/invalid\0", "tenant/invalid\ud800"])
+def test_unusable_object_name_stops_before_credentials(
+    tmp_path, capsys, provider, monkeypatch, name
+):
+    monkeypatch.setattr(
+        gcp, "access_token", lambda **_: pytest.fail("unexpected credential request")
+    )
+    args = arguments(
+        tmp_path,
+        provider.payload,
+        keyring(tmp_path, "transport"),
+        keyring(tmp_path, "file"),
+        object=name,
+    )
+    assert gcs.main(args) == 2
+    assert json.loads(capsys.readouterr().out)["reason"] == "invalid GCS object name"
+
+
 @pytest.mark.parametrize(
     "fault",
     [
         "generation",
         "project",
+        "bucket-created",
         "key",
         "soft-deleted",
+        "before-bucket",
         "restore-token",
         "invalid-deleted",
+        "customer",
         "overlong",
         "truncated",
         "changed",
@@ -478,10 +581,16 @@ def test_invalid_gcs_media_never_reaches_archive_restore(
         provider.generation = "1746201600000001"
     elif fault == "project":
         provider.project_number = "56789"
+    elif fault == "bucket-created":
+        provider.created = "invalid"
     elif fault == "soft-deleted":
         provider.changes = {"softDeleteTime": "2026-05-03T12:00:00Z"}
+    elif fault == "before-bucket":
+        provider.changes = {"timeDeleted": "2026-05-01T08:59:59.999999999Z"}
     elif fault == "restore-token":
         provider.changes = {"restoreToken": "soft-deleted"}
+    elif fault == "customer":
+        provider.changes = {"customerEncryption": {"encryptionAlgorithm": "AES256"}}
     elif fault == "invalid-deleted":
         provider.changes = {"softDeleteTime": False}
     elif fault == "key":
@@ -560,6 +669,7 @@ def test_incomplete_archive_identity_stops_before_restore(
         "mounted-keyring",
         "executable",
         "destination",
+        "stale_digest",
         "timeout",
     ],
 )
@@ -609,9 +719,12 @@ def test_no_evidence_if_recovery_changes_after_download(
             binary.write_bytes(b"replacement")
         elif fault == "destination":
             destination.write_bytes(b"replacement")
+        elif fault == "stale_digest":
+            # An inconsistent receipt must fail even if every stat field matches.
+            return {"sha256": hashlib.sha256(b"replacement").hexdigest()}
         else:
             raise subprocess.TimeoutExpired(["antfly", "--key", "secret-canary"], 10)
-        return {}
+        return {"sha256": hashlib.sha256(b"closed-Lite").hexdigest()}
 
     monkeypatch.setattr(drills, "restore_lite_document", restore)
     monkeypatch.setattr(drills, "inspect_destination", inspect)
@@ -620,6 +733,10 @@ def test_no_evidence_if_recovery_changes_after_download(
     assert report["status"] == "unverified"
     if fault == "timeout":
         assert report["reason"] == "recovery command timed out"
+    elif fault == "destination":
+        assert "destination replaced" in report["reason"]
+    elif fault == "stale_digest":
+        assert report["reason"] == "recovery file changed during verification"
     else:
         assert "changed" in report["reason"]
     assert "secret-canary" not in str(report)
@@ -632,11 +749,20 @@ def test_no_evidence_if_recovery_changes_after_download(
     "section,field,value",
     [
         ("completeness", "scan_complete", False),
+        ("completeness", "counts_complete", False),
+        ("completeness", "counts_complete", 1),
+        ("completeness", "counts_complete", None),
+        ("completeness", "dependency_analysis_complete", False),
+        ("completeness", "dependency_analysis_complete", None),
+        ("completeness", "failure_code", "encrypted_input_invalid"),
         ("inventory", "documents", True),
         ("inventory", "documents", 0),
         ("source", "format", "afe"),
         ("source", "sha256", "1234"),
         ("file_protection", "file_id", "AB" * 16),
+        ("file_protection", "key_dependency", None),
+        ("file_protection", "object_id", "ef" * 16),
+        ("file_protection", "archive_cipher", "unknown"),
         ("file_protection", "wrapping_key_id", " "),
         ("file_protection", "cipher", "plaintext"),
         ("file_protection", "envelope_cipher", None),
@@ -649,6 +775,17 @@ def test_invalid_lite_inventory_cannot_prove_recovery(tmp_path, section, field, 
         "wrapping_key_id": "file",
         "cipher": "aes256-gcm",
     }
+    protection["key_dependency"] = dict(
+        version=1,
+        scope="antfly/lite-file-key/aes256-gcm/v1",
+        role="file",
+        member=protection["file_id"],
+        revision=1,
+        key_reference="file",
+        key_version=None,
+        cipher="aes256-gcm",
+        recovery="cold_reopen_and_read",
+    )
     report = {
         "source": {
             "format": "lite",
@@ -656,16 +793,95 @@ def test_invalid_lite_inventory_cannot_prove_recovery(tmp_path, section, field, 
             "file_protection": protection,
         },
         "inventory": {"documents": 1},
-        "completeness": {"scan_complete": True},
+        "completeness": {
+            "scan_complete": True,
+            "counts_complete": True,
+            "dependency_analysis_complete": True,
+            "failure_code": None,
+        },
     }
     part = protection if section == "file_protection" else report[section]
-    part[field] = value
 
     def inspect(*command):
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
+    proof = drills.inspect_destination(inspect, tmp_path / "db", tmp_path / "keys")
+    assert proof["key_dependency"] == protection["key_dependency"]
+    if field == "key_dependency" or (section == "completeness" and value is None):
+        del part[field]
+    else:
+        part[field] = value
     with pytest.raises(gcs.VerificationError, match="incomplete encrypted Lite"):
         drills.inspect_destination(inspect, tmp_path / "db", tmp_path / "keys")
+
+
+def gcs_transport_documents(
+    scope, when, authority, resource, request_id, *, strict=False
+):
+    """Synthetic, independently scoped collector pair for offline reconciliation."""
+    request = dict(
+        authority=authority,
+        operation="storage.objects.get",
+        principal_sha256=hashlib.sha256(
+            b"serviceAccount:restorer@fixture.iam.gserviceaccount.com"
+        ).hexdigest(),
+        resource_sha256=hashlib.sha256(resource.encode()).hexdigest(),
+    )
+    hop = dict(
+        id="gcs",
+        probe_id="copy-1",
+        server="storage",
+        client="reader",
+        endpoint=authority,
+        channel="recovery",
+    )
+    inventory = dict(
+        **scope,
+        version=1,
+        max_age_seconds=60,
+        required_service_probes=["copy-1"],
+        hops=[
+            dict(
+                hop,
+                policy="require_hybrid",
+                client_request=request,
+                server_request=request,
+            )
+        ],
+    )
+    observation = dict(request, request_id=request_id, succeeded=True, observed_at=when)
+    row = dict(
+        hop,
+        connection_id="connection-1",
+        observed_at=when,
+        tls_version="TLSv1.3",
+        key_exchange="X25519MLKEM768",
+        peer_verified=True,
+        classical_kex_rejected=True,
+        client_request=dict(observation),
+        server_request=dict(observation),
+    )
+    if strict:
+        inventory["hops"][0].update(
+            policy="require_mlkem1024_mldsa87", cipher_suite="TLS_AES_256_GCM_SHA384"
+        )
+        row.update(
+            key_exchange="SecP384r1MLKEM1024",
+            mlkem768_rejected=True,
+            cipher_suite="TLS_AES_256_GCM_SHA384",
+            server_signature="ML-DSA-87",
+            chain_mldsa87=True,
+            classical_signature_rejected=True,
+        )
+    return inventory, dict(**scope, version=1, hops=[row])
+
+
+def pin_gcs_transport(tmp_path, pins, inventory, events):
+    for name, document in (("plan", inventory), ("evidence", events)):
+        path = tmp_path / ("transport-" + name + ".json")
+        path.write_text(json.dumps(document))
+        pins[name] = path.name
+        pins[name + "_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 @pytest.mark.skipif(
@@ -730,7 +946,13 @@ def test_recover_pinned_generation_with_packaged_antfly(
     assert generations.main([str(inventory), "--retiring-key", retiring]) == 0
     audit = tmp_path / "audit.json"
     audit.write_text(capsys.readouterr().out)
-    overrides = {"antfly": cli, "document-sha256": digest, "kms-key": KEY_VERSION}
+    overrides = {
+        "antfly": cli,
+        "document-sha256": digest,
+        "kms-key": KEY_VERSION,
+        "deployment": "gke-fixture",
+        "run-id": "restore-1",
+    }
     assert (
         gcs.main(
             arguments(tmp_path, provider.payload, archive_key, file_key, **overrides)
@@ -740,6 +962,20 @@ def test_recover_pinned_generation_with_packaged_antfly(
     receipt = tmp_path / "restore.json"
     receipt.write_text(capsys.readouterr().out)
     report = json.loads(receipt.read_bytes())
+    assert (
+        report["media_request"]["request_id_sha256"]
+        == hashlib.sha256(provider.request_id.encode()).hexdigest()
+    )
+    pins = dict(deployment="gke-fixture", run_id="restore-1")
+    route, events = gcs_transport_documents(
+        pins,
+        report["media_request"]["started_at"],
+        "storage.googleapis.com:443",
+        f"gs://tenant-backups/tenant/canary%20%23.afe#{GENERATION}",
+        provider.request_id,
+    )
+    route["max_age_seconds"] = 300
+    pin_gcs_transport(tmp_path, pins, route, events)
     assert report["archive"]["cipher"] == "aes256-gcm"
     assert report["archive"]["envelope_cipher"] == "aes256-gcm"
     assert report["archive"]["wrapping_key_id"] == "archive"
@@ -776,6 +1012,9 @@ def test_recover_pinned_generation_with_packaged_antfly(
         == 0
     )
     successor = json.loads(capsys.readouterr().out)
+    assert report["state"] == "live" and "deleted_at" not in report
+    assert successor["state"] == "noncurrent"
+    assert successor["deleted_at"] == provider.changes["timeDeleted"]
     assert successor["archive"] == report["archive"]
     recovered = successor["lite_restore"]["file_protection"]
     assert recovered["documents"] == len(documents)
@@ -797,11 +1036,7 @@ def test_recover_pinned_generation_with_packaged_antfly(
                 "fleet_retiring_keys": [retiring, "archive"],
                 "scopes": [
                     {
-                        **(
-                            {"key_dependency_version": 1}
-                            if os.getenv("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1"
-                            else {}
-                        ),
+                        "key_dependency_version": 1,
                         "id": "gcs",
                         "audit": generations.AUDIT,
                         "scope": scope,
@@ -813,6 +1048,7 @@ def test_recover_pinned_generation_with_packaged_antfly(
                         "retiring_keys": [retiring],
                         "retiring_archive_keys": ["archive"],
                         "retiring_archive_ciphers": [],
+                        "recovery_transport": pins,
                         "archive_recoveries": [
                             {
                                 "name": OBJECT,
@@ -835,6 +1071,22 @@ def test_recover_pinned_generation_with_packaged_antfly(
     )
     result = fleet.reconcile(plan, lambda: datetime.now(UTC))
     assert result["status"] == fleet.DEPENDENCY, result
+    assert result["scopes"][0]["recovery_transport"]["matched_generations"] == 1
+    proof = result["scopes"][0]["recovery_transport"]
+    (job,) = proof["recoveries"]
+    assert proof["audit_sha256"] == hashlib.sha256(audit.read_bytes()).hexdigest()
+    assert (
+        proof["inventory_sha256"] == hashlib.sha256(inventory.read_bytes()).hexdigest()
+    )
+    assert job["report_sha256"] == hashlib.sha256(receipt.read_bytes()).hexdigest()
+    assert job["archive_sha256"] == hashlib.sha256(provider.payload).hexdigest()
+    assert job["request_id_sha256"] == report["media_request"]["request_id_sha256"]
+    assert (
+        job["principal_sha256"]
+        == route["hops"][0]["server_request"]["principal_sha256"]
+    )
+    assert job["size_bytes"] == len(provider.payload)
+    assert provider.request_id not in json.dumps(proof)
     keys = {row["key"]: row for row in result["fleet"]["keys"]}
     assert keys[retiring]["status"] == fleet.CLEAR
     assert keys["archive"]["status"] == fleet.DEPENDENCY

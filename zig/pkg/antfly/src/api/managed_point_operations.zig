@@ -37,12 +37,33 @@ pub const write_remaining_ms_header = "X-Antfly-Managed-Write-Remaining-Ms";
 pub const write_observation_ms_header = "X-Antfly-Managed-Write-Observe-Ms";
 pub const exchange_timeout_ms: u32 = 3000;
 pub const max_observation_ms: u32 = exchange_timeout_ms * 2;
-pub const max_write_reply_reserve_ms: u32 = 100;
+pub const max_reply_reserve_ms: u32 = 100;
 pub const read_timeout_ms: u32 = 1000;
 
-pub fn writeVoterBudget(client_ms: u32) !u32 {
+/// A ticket lookup validates the catalog cut and crosses the cohort read
+/// barrier. Give its first voter both phases while preserving time for
+/// failover within the same three-second exchange.
+pub const read_remaining_ms_header = "X-Antfly-Managed-Read-Remaining-Ms";
+pub const max_receipt_read_ms: u32 = exchange_timeout_ms - read_timeout_ms;
+
+pub const ReadBudget = struct {
+    voter_ms: u32,
+    response_ms: u32,
+
+    pub fn init(remaining: u32, first_receipt: bool) !ReadBudget {
+        const response = @min(remaining, if (first_receipt) max_receipt_read_ms else read_timeout_ms + max_reply_reserve_ms);
+        const work = try voterBudget(response);
+        return .{ .voter_ms = if (first_receipt) work else @min(read_timeout_ms, work), .response_ms = response };
+    }
+};
+
+pub fn readIngressBudget(header: ?[]const u8) !u32 {
+    return parseBudget(header orelse return read_timeout_ms, max_receipt_read_ms) catch return error.InvalidReadBudget;
+}
+
+fn voterBudget(client_ms: u32) !u32 {
     if (client_ms <= 1) return error.DeadlineExceeded;
-    const reserve = std.math.clamp(client_ms / 20, 1, max_write_reply_reserve_ms);
+    const reserve = std.math.clamp(client_ms / 20, 1, max_reply_reserve_ms);
     return @min(exchange_timeout_ms, client_ms - reserve);
 }
 
@@ -55,7 +76,7 @@ pub const WriteBudget = struct {
     response_ms: u32,
 
     pub fn observationMs(self: WriteBudget) u32 {
-        const reserve = std.math.clamp(self.response_ms / 20, 1, max_write_reply_reserve_ms);
+        const reserve = std.math.clamp(self.response_ms / 20, 1, max_reply_reserve_ms);
         return self.response_ms - reserve;
     }
 
@@ -63,7 +84,7 @@ pub const WriteBudget = struct {
         const limit = caller_ms orelse std.math.maxInt(u32);
         const available = @min(admission_ms, limit, exchange_timeout_ms);
         return .{
-            .voter_ms = try writeVoterBudget(available),
+            .voter_ms = try voterBudget(available),
             .response_ms = @min(available + exchange_timeout_ms, limit),
         };
     }
@@ -137,10 +158,18 @@ test "managed point write budget is shared from gateway through admission and qu
     try std.testing.expectEqual(now + 2900 * std.time.ns_per_ms, split.admission.deadline_ns.?);
     try std.testing.expectEqual(later, split.observation.deadline_ns.?);
     try std.testing.expectEqual(exchange_timeout_ms, try writeIngressBudget(null));
-    try std.testing.expectEqual(@as(u32, 2900), try writeVoterBudget(3000));
-    try std.testing.expectEqual(@as(u32, 713), try writeVoterBudget(750));
-    try std.testing.expectEqual(@as(u32, 1), try writeVoterBudget(2));
-    try std.testing.expectError(error.DeadlineExceeded, writeVoterBudget(1));
+    try std.testing.expectEqual(ReadBudget{ .voter_ms = 1900, .response_ms = 2000 }, try ReadBudget.init(3000, true));
+    try std.testing.expectEqual(ReadBudget{ .voter_ms = 1000, .response_ms = 1100 }, try ReadBudget.init(3000, false));
+    try std.testing.expectEqual(ReadBudget{ .voter_ms = 713, .response_ms = 750 }, try ReadBudget.init(750, true));
+    try std.testing.expectError(error.DeadlineExceeded, ReadBudget.init(1, true));
+    try std.testing.expectEqual(read_timeout_ms, try readIngressBudget(null));
+    try std.testing.expectEqual(@as(u32, 1900), try readIngressBudget("1900"));
+    for ([_][]const u8{ "", "-1", "1_00", "0", "2001", "4294967296" }) |bad|
+        try std.testing.expectError(error.InvalidReadBudget, readIngressBudget(bad));
+    try std.testing.expectEqual(@as(u32, 2900), try voterBudget(3000));
+    try std.testing.expectEqual(@as(u32, 713), try voterBudget(750));
+    try std.testing.expectEqual(@as(u32, 1), try voterBudget(2));
+    try std.testing.expectError(error.DeadlineExceeded, voterBudget(1));
     try std.testing.expectEqual(@as(u32, 2900), try writeIngressBudget("2900"));
     for ([_][]const u8{ "", "-1", "1_00", "0", "3001", "4294967296" }) |bad|
         try std.testing.expectError(error.InvalidWriteBudget, writeIngressBudget(bad));

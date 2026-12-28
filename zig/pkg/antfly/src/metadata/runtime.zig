@@ -1300,6 +1300,9 @@ pub fn runFromIterator(
         }
     }
 
+    const AuthProtection = @import("../storage/auth_directory.zig").Protection;
+    var auth_protection: AuthProtection = .{};
+    defer auth_protection.deinit();
     var auth_backend: ?LegacyAuthBackend = null;
     defer if (comptime !linked_storage) if (auth_backend) |*backend| backend.close();
     var auth_runtime: ?antfly.storage_backend_erased.NamespaceStore = null;
@@ -1325,7 +1328,8 @@ pub fn runFromIterator(
             auth_user_store = antfly.usermgr.StorageUserStore.initWithPolicyStore(alloc, kernel_auth_users_runtime.?, kernel_auth_casbin_runtime.?);
             auth_casbin_store = antfly.usermgr.StorageCasbinAdapter.init(alloc, kernel_auth_casbin_runtime.?);
         } else {
-            auth_backend = try antfly.lsm_backend.BackendHandle.open(alloc, resolved.auth_store_root_dir, .{});
+            auth_protection = try AuthProtection.init(alloc, setup_io.io(), resolved.auth_store_root_dir, null);
+            auth_backend = try antfly.lsm_backend.BackendHandle.open(alloc, resolved.auth_store_root_dir, .{ .directory_key = auth_protection.key() });
             auth_runtime = try auth_backend.?.backend.runtimeNamespaceStore(alloc);
             auth_user_store = antfly.usermgr.StorageUserStore.init(alloc, auth_runtime.?);
             auth_casbin_store = antfly.usermgr.StorageCasbinAdapter.init(alloc, auth_runtime.?);
@@ -1423,10 +1427,9 @@ pub fn runFromIterator(
         .backup_staging_root = resolved.snapshot_root_dir,
         .native_backup_catalog_keyring_file = cli.native_backup_keyring_file,
         .native_backup_manifest_signer_endpoints = if (native_backup_signers) |*signers| signers else null,
-        .require_native_backup_manifest_signing = try backup_signing.signingRequiredFromEnvironment(init.environ_map),
         .required_native_backup_publication_policy = try backup_signing.requiredPolicyFromEnvironment(alloc, setup_io.io(), init.environ_map),
         .native_restore_keyring_file = cli.native_restore_keyring_file,
-        .native_restore_manifest_verifier = if (native_restore_verifier) |*verifier| verifier else null,
+        .native_restore_manifest_verifier = if (native_restore_verifier) |*verifier| verifier.verification() else null,
         .sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map),
         .auth_enabled = effective_auth_enabled,
         .experimental = cli.experimental,

@@ -2721,6 +2721,20 @@ pub fn isProgressCommand(alloc: std.mem.Allocator, bytes: []const u8) !bool {
     return Command.isProgressOnly(envelope.value.action);
 }
 
+/// Fresh native receipts need both signatures before proposal. Apply
+/// verifies the enrolled key and activation in the metadata transaction.
+/// Ordered replay uses parseCommand for pre-activation receipts.
+pub fn parseSubmission(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Command) {
+    var parsed = try parseCommand(alloc, bytes);
+    errdefer parsed.deinit();
+    if (parsed.value.receipt) |*receipt| {
+        if (receipt.native_empty_acceptance) |*accepted| {
+            if (accepted.native_restore_mldsa87 == null) return error.InvalidRestoreStaging;
+        }
+    }
+    return parsed;
+}
+
 pub fn parseCommand(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Command) {
     return parseCommandWithCatalog(alloc, bytes, null);
 }

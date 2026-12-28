@@ -141,6 +141,7 @@ pub const Config = struct {
         max_session_bytes: u32 = 256 << 20,
         max_retained_bytes: u32 = 128 << 20,
         transaction_wait_timeout_ms: u32 = 5000,
+        idle_timeout_ms: u32 = 60000,
         idle_transaction_timeout_ms: u32 = 60000,
         externally_protected_transport: bool = false,
         /// Publication selected at slot creation for native no-snapshot mode.
@@ -364,9 +365,9 @@ pub const Config = struct {
         }
     };
 
-    /// A single serving cache can mix decrypted ranges from every table
-    /// and object store. Resolve at node scope before opening any files.
-    pub fn allowsPlaintextLakeCache(config: *const Config) bool {
+    /// Lake and serverless caches can mix decrypted ranges from every
+    /// table and object store. Resolve at node scope before opening files.
+    pub fn allowsPlaintextQueryCache(config: *const Config) bool {
         if (config.lake_cache.keyring_path != null) return false;
         if (config.pgwire) |pg| if (pg.replication_spool) |spool| {
             if (spool.keyring_path != null) return false;
@@ -1181,7 +1182,7 @@ pub const Config = struct {
         errdefer kernel_jit.deinit(alloc);
         var pgwire: ?PgwireConfig = null;
         if (root.get("pgwire")) |value| {
-            try validateObjectMemberFields(root, "pgwire", &.{ "enabled", "bind_host", "bind_port", "max_connections", "max_transactions", "max_transaction_waiters", "max_session_bytes", "max_retained_bytes", "transaction_wait_timeout_ms", "idle_transaction_timeout_ms", "externally_protected_transport", "replication_publication", "replication_spool" });
+            try validateObjectMemberFields(root, "pgwire", &.{ "enabled", "bind_host", "bind_port", "max_connections", "max_transactions", "max_transaction_waiters", "max_session_bytes", "max_retained_bytes", "transaction_wait_timeout_ms", "idle_timeout_ms", "idle_transaction_timeout_ms", "externally_protected_transport", "replication_publication", "replication_spool" });
             const object = switch (value) {
                 .object => |object| object,
                 else => return error.InvalidConfig,
@@ -1195,8 +1196,9 @@ pub const Config = struct {
             const retained_bytes = try optionalU32Field(object, "max_retained_bytes") orelse defaults.max_retained_bytes;
             if (session_bytes == 0 or retained_bytes == 0) return error.InvalidConfig;
             const wait_ms = try optionalU32Field(object, "transaction_wait_timeout_ms") orelse defaults.transaction_wait_timeout_ms;
+            const idle_ms = try optionalU32Field(object, "idle_timeout_ms") orelse defaults.idle_timeout_ms;
             const idle_transaction_ms = try optionalU32Field(object, "idle_transaction_timeout_ms") orelse defaults.idle_transaction_timeout_ms;
-            if (idle_transaction_ms == 0) return error.InvalidConfig;
+            if (idle_ms == 0 or idle_transaction_ms == 0) return error.InvalidConfig;
             if (transactions == 0 or transactions > 65535 or waiters > 65535 or wait_ms == 0) return error.InvalidConfig;
             if (port == 0 or port > 65535 or connections_count == 0 or connections_count > 65535) return error.InvalidConfig;
             const host = if (object.get("bind_host")) |host| switch (host) {
@@ -1244,6 +1246,7 @@ pub const Config = struct {
                 .max_session_bytes = session_bytes,
                 .max_retained_bytes = retained_bytes,
                 .transaction_wait_timeout_ms = wait_ms,
+                .idle_timeout_ms = idle_ms,
                 .idle_transaction_timeout_ms = idle_transaction_ms,
                 .externally_protected_transport = try optionalBoolField(object, "externally_protected_transport") orelse false,
                 .bind_host = if (host) |name| try alloc.dupe(u8, name) else null,
@@ -5031,7 +5034,14 @@ test "common config parses bounded pgwire listener policy" {
     try std.testing.expectEqual(@as(u32, 2097152), config.pgwire.?.max_session_bytes);
     try std.testing.expectEqual(@as(u32, 262144), config.pgwire.?.max_retained_bytes);
     try std.testing.expectEqual(@as(u32, 450), config.pgwire.?.transaction_wait_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 60000), config.pgwire.?.idle_timeout_ms);
     try std.testing.expectEqual(@as(u32, 750), config.pgwire.?.idle_transaction_timeout_ms);
+    var long_idle = try Config.parseFromSlice(std.testing.allocator,
+        \\{"pgwire":{"idle_timeout_ms":300000}}
+    );
+    defer long_idle.deinit();
+    try std.testing.expectEqual(@as(u32, 300000), long_idle.pgwire.?.idle_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 60000), long_idle.pgwire.?.idle_transaction_timeout_ms);
     try std.testing.expect(!config.pgwire.?.externally_protected_transport);
     try std.testing.expectEqualStrings("changes", config.pgwire.?.replication_publication.?);
     try std.testing.expectEqualStrings("/mnt/cdc", config.pgwire.?.replication_spool.?.directory);
@@ -5042,6 +5052,8 @@ test "common config parses bounded pgwire listener policy" {
         \\{"pgwire":{"max_transaction_waiters":65536}}
         ,
         \\{"pgwire":{"transaction_wait_timeout_ms":0}}
+        ,
+        \\{"pgwire":{"idle_timeout_ms":0}}
         ,
         \\{"pgwire":{"idle_transaction_timeout_ms":0}}
         ,
@@ -5231,7 +5243,7 @@ test "common config persistent lake cache defaults overrides and bounds" {
     );
     defer keyed.deinit();
     try std.testing.expectEqualStrings("/keys/cache", keyed.lake_cache.keyring_path.?);
-    try std.testing.expect(!keyed.allowsPlaintextLakeCache());
+    try std.testing.expect(!keyed.allowsPlaintextQueryCache());
     for ([_][]const u8{
         "{\"lake_cache\":{\"max_disk_bytes\":0}}",
         "{\"lake_cache\":{\"max_entries\":-1}}",

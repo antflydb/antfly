@@ -19,6 +19,7 @@
 
 const http_server = @import("api/http_server.zig");
 test {
+    _ = @import("storage/auth_directory.zig");
     _ = @import("system_catalog/sql_notifications.zig");
     _ = @import("api/sql/notifications/hub.zig");
     _ = @import("api/sql/notifications/maintenance.zig");
@@ -56,6 +57,8 @@ test {
     _ = @import("api/sql/session/connection_record.zig");
     _ = @import("api/sql/session/connections.zig");
     _ = @import("metadata/remote_transaction_sessions.zig");
+    _ = @import("metadata/catalog_sessions.zig");
+    _ = @import("metadata/quepaxa_sessions.zig");
     _ = @import("api/sql/testing/command_producer_test.zig");
     _ = @import("api/native_sql_lock_read.zig");
     _ = @import("api/sql/session/data_locks.zig");
@@ -183,6 +186,8 @@ test "api HTTP runtime discovery" {
     _ = httpx_handler;
     _ = @import("api/artifact_history_operations.zig");
     _ = @import("api/backup_cohort_driver.zig");
+    _ = @import("metadata/catalog_readiness.zig");
+    _ = @import("metadata/catalog_convergence.zig");
 }
 
 test "httpx inference gateway source discovery" {

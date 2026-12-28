@@ -374,6 +374,19 @@ The JSON reports median elapsed time and archive MiB per second, along
 with the highest process RSS for each operation. Fixture setup and
 restored-value validation run outside the timed operations.
 
+For large restores, use `--min-archive-bytes 1073741824` to require at
+least 1 GiB in each archive file. The check uses the measured file size.
+The throughput calculation still includes companion files. Choose enough
+rows to reach the target after encoding and compression.
+
+Set `--max-peak-rss-bytes N` for the highest restore process peak. With
+`--index-searches`, `--max-cold-reopen-rss-bytes N` checks the independent
+SDK reader through both query passes. With `--restore-baseline` these
+limits apply only to the candidate. Otherwise they cover every restored
+variant. These optional checks enable full row verification and report
+the observed sizes in JSON before exiting unsuccessfully on a missed
+target. They run after the processes finish and do not cap memory use.
+
 Three trials per format on encrypted APFS used the stripped macOS arm64
 Debug CLI `c2935ef189f2`. The 256-document fixture used 16 KiB of seeded
 random input per document and produced archives of about 5.38 MiB. Restore
@@ -799,6 +812,46 @@ stay together through commit, and larger vectors need more page scratch.
 - Stateful Raft/control-plane is the canonical owner of backup/restore.
   Backup/restore extends into serverless only once that stateful contract's
   remaining gaps (see [Open work](#open-work)) are closed.
+
+#### Backup stream benchmark
+
+Run the file codec checks and benchmark from `zig/` with a single
+compiler job. The benchmark writes four synthetic archives in sequence
+and uses a little over 2 GiB of temporary disk during rotation. The test
+removes the fixture on exit.
+
+```sh
+zig build antfly-backup-stream-test -Doptimize=Debug -Dstrip=true -j1
+zig build antfly-backup-stream-bench -Doptimize=ReleaseFast -Dstrip=true -j1
+```
+
+The benchmark alternates order across two pairs. Each file contains
+4,097 full 256 KiB blocks and a 71-byte tail. Each block includes its
+logical offset so a misplaced frame fails comparison. The write timer
+includes the final file sync. The read timer covers sequential reading
+and checking every byte on the same open file. The encrypted trials
+also scan the entire archive to build a sparse index, then verify every
+group in reverse order across the first AES-256-GCM key change. The
+768 KiB allocator limit applies to the sparse reader. The keyring,
+comparison buffers, stack and process runtime are separate. These
+measurements exclude SQL, indexing, database publication and remote KMS.
+
+The first encrypted trial rewraps the stream key. The second rotates the
+data key and encrypts the payload again. Both read the original archive,
+write a separate destination and sync it within the rotation timer. Each
+operation uses a 320 KiB codec budget for this fixture with an empty
+companion. After timing, the benchmark checks that the original keyring
+cannot resolve the replacement ID and that the same ID with the wrong
+key fails authentication. It then reopens with the replacement keyring
+and verifies the length and SHA-256 digest of the entire plaintext.
+
+Rekeying decrypts into the unused part of the destination frame and
+advances its write position only after authentication. A companion
+manifest is authenticated, resealed in its own allocation and wiped
+before payload processing. A nonempty companion therefore adds its size
+to the allocation budget. The destination remains private until the
+source terminator and physical EOF have both been verified and output
+finalization succeeds.
 
 #### Clustered portable archive benchmark
 

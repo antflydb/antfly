@@ -15,7 +15,10 @@
 
 """Exercise bounded recovery checks without a server."""
 
+import base64
 import hashlib
+import json
+import struct
 
 import pytest
 
@@ -27,6 +30,7 @@ from recovery_files import (
     contains_marker,
     file_sha256,
     marker_windows,
+    vector_markers,
 )
 
 
@@ -99,6 +103,36 @@ def test_scan_propagates_nested_enumeration_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(type(tmp_path), "iterdir", iterdir)
     with pytest.raises(PermissionError):
         assert_no_cleartext(tmp_path, [b"secret"])
+
+
+@pytest.mark.parametrize(
+    "directory", ["data-4-replicas/.repair-shadow-5", "data-4-split-stage"]
+)
+@pytest.mark.parametrize("alignment", [None, 0, 1, 2])
+def test_voter_scan_detects_private_split_vector_payload(
+    tmp_path, directory, alignment
+):
+    replica = tmp_path / "data-4-replicas"
+    replica.mkdir()
+    (replica / "wal").write_bytes(b"sealed")
+    payload = tmp_path / directory / "partial"
+    payload.parent.mkdir(parents=True)
+    vector = struct.pack("<4I4f", 5, 19, 32, 87, 1.25, 2.5, 4.75, 8.125)
+    markers = tuple(vector_markers(vector))
+    for raw in (vector, bytes(reversed(vector))):
+        command = json.dumps(
+            {"vectors": [{"value": list(b"artifact" + raw + b"suffix")}]},
+            separators=(",", ":"),
+        ).encode()
+        if alignment is not None:
+            command = base64.b64encode(bytes(alignment) + command)
+        # The vector starts close enough to the scan boundary to straddle it.
+        payload.write_bytes(bytes(BLOCK - len(command) // 2) + command)
+        if raw == vector:
+            with pytest.raises(AssertionError, match="partial"):
+                assert_voter_no_cleartext(tmp_path, 4, markers)
+        else:
+            assert_voter_no_cleartext(tmp_path, 4, markers)
 
 
 def test_voter_scan_requires_replica_and_checks_new_siblings(tmp_path):

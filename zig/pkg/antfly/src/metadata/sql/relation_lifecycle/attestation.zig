@@ -212,7 +212,7 @@ pub const SignedBinding = struct {
         if (self.version == 1) try self.verify();
         // A v1 image can predate enrollment. A retained pin for its exact
         // root is authoritative even after a different root takes over.
-        const enrolled = hybrid.lookupEnrollment(fixed.allocator(), reader, group, self.identity, 4096) catch |err| {
+        const enrolled = hybrid.lookupEnrollment(fixed.allocator(), reader, group, self.identity) catch |err| {
             if (err != error.NotFound) return err;
             if (self.version == 1 and self.identity.pq_key_id == null) return;
             return error.InvalidSqlRelationPersistence;

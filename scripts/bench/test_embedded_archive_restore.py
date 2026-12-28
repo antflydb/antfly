@@ -160,8 +160,11 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
     baseline, candidate = tmp_path / "baseline", tmp_path / "candidate"
     baseline.write_bytes(b"old")
     candidate.write_bytes(b"new")
-    for name in ("backup.afe", "fixture.json", "archive-key.json", "restore-key.json"):
+    for name in ("backup.afe", "archive-key.json", "restore-key.json"):
         (tmp_path / name).write_text("test")
+    info = {"rows": 8, "value_bytes": 4096, "without_text": True}
+    fixture = tmp_path / "fixture.json"
+    fixture.write_text(json.dumps(info))
 
     order = []
     observed = []
@@ -200,12 +203,17 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
                         "peak_through_import_bytes",
                         "peak_through_verification_bytes",
                         "peak_rss_bytes",
-                        "archive_restore_bytes_per_second",
                         "restored_file_bytes",
                     ),
                     len(order),
                 )
-                | {"verified_source_sha256": pins[-1]}
+                | info
+                | {
+                    "verified_source_sha256": pins[-1],
+                    "archive_bytes": 4,
+                    "archive_restore_bytes_per_second": 4 / len(order),
+                    "integrity_verified": True,
+                }
             ),
             diagnostics,
         )
@@ -295,6 +303,27 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
         str(p.resolve()) for p in (baseline, candidate, candidate, baseline)
     ]
     assert result["median"]["baseline"]["peak_rss_bytes"] == 2.5
+    assert result["fixture_sha256"] == hashlib.sha256(fixture.read_bytes()).hexdigest()
+    assert result["archive_bytes"] == 4
+    assert result["rows"] == 8 and result["raw_value_bytes_per_row"] == 4096
+    assert result["payload_encoding"] == "hex"
+    # Rates are medians of trial rates, not reciprocals of median times.
+    baseline_rates = result["median"]["baseline"]
+    assert baseline_rates["archive_restore_bytes_per_second"] == 2.5
+    assert baseline_rates["restore_rows_per_second"] == 5
+    assert baseline_rates["raw_value_restore_bytes_per_second"] == 5 * 4096
+    assert result["max_peak_rss_bytes"] == {
+        "baseline": {
+            "through_import": 4,
+            "through_close": 4,
+            "through_verification": 4,
+        },
+        "candidate": {
+            "through_import": 3,
+            "through_close": 3,
+            "through_verification": 3,
+        },
+    }
     for metrics in result["median"].values():
         assert metrics["restore_minor_faults"] == 2.5
         assert metrics["restore_major_faults"] == 2.5
@@ -410,7 +439,7 @@ def test_cli_peak_limit_gates_each_candidate_and_preserves_json(
         monkeypatch.setattr(bench, "compare", run)
     elif mode == "profile":
         argv.append("--profile")
-        monkeypatch.setattr(bench, "profiled_restore", run)
+        monkeypatch.setattr(bench, "measure_profile", run)
     else:
         monkeypatch.setattr(bench, "restore", run)
     monkeypatch.setattr(sys, "argv", argv + ["--max-peak-rss-bytes", "10"])
@@ -1084,6 +1113,8 @@ def mixed_reader():
         "segments": [2],
         "graph_verify_seconds": 0.2,
         "peak_rss_bytes": 20,
+        "peak_through_search_bytes": 20,
+        "peak_through_verification_bytes": 20,
     }
     for name in ("search", "profiles_search", "terms_search"):
         result[name] = {
@@ -1134,12 +1165,139 @@ def test_mixed_measurement_requires_complete_independent_readers(cold, path, val
         mixed_index_metrics(info, report)
 
 
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("rows", 2.0),
+        ("value_bytes", 512),
+        ("restore_seconds", 0),
+        ("restore_seconds", float("inf")),
+        ("archive_restore_bytes_per_second", float("nan")),
+        ("archive_restore_bytes_per_second", 4095),
+        ("peak_through_import_bytes", 13),
+        ("peak_through_verification_bytes", None),
+        ("cold_reopen", {"integrity_verified": True, "peak_rss_bytes": 9}),
+    ],
+)
+def test_nonindexed_comparison_requires_matching_work_and_independent_peaks(
+    field, value
+):
+    from embedded_archive_restore import restore_trial_metrics
+
+    info = {"rows": 2, "value_bytes": 1024}
+    report = {
+        **info,
+        "archive_bytes": 8192,
+        "restore_seconds": 2,
+        "archive_restore_bytes_per_second": 4096,
+        "integrity_verified": True,
+        "peak_through_import_bytes": 10,
+        "peak_rss_bytes": 12,
+        "peak_through_verification_bytes": 40,
+        "cold_reopen": {
+            "integrity_verified": True,
+            "peak_through_verification_bytes": 8,
+            "peak_rss_bytes": 9,
+        },
+    }
+    assert restore_trial_metrics(info, report, cold_reopen=True) == {
+        "restore_rows_per_second": 1,
+        "raw_value_restore_bytes_per_second": 1024,
+        "cold_peak_rss_bytes": 9,
+    }
+    report[field] = value
+    with pytest.raises(ValueError):
+        restore_trial_metrics(info, report, cold_reopen=True)
+
+
+@pytest.mark.parametrize("cold", [False, True])
+@pytest.mark.parametrize(
+    "indexes, missing",
+    [
+        ({}, "search"),
+        ({"vector_dimensions": 128, "without_text": True}, "profiles_search"),
+        ({"vector_dimensions": 128}, "terms_search"),
+    ],
+)
+def test_indexed_comparison_requires_both_passes_without_mixed_gate(
+    cold, indexes, missing
+):
+    from embedded_archive_restore import restore_trial_metrics
+
+    info = {"rows": 33, "value_bytes": 512, "index_searches": 8, **indexes}
+
+    def reader():
+        data = mixed_reader()
+        names = ["search"] if not info.get("without_text") else []
+        if info.get("vector_dimensions"):
+            names.extend(("profiles_search", "terms_search"))
+        return {
+            "integrity_verified": True,
+            "peak_rss_bytes": 20,
+            "peak_through_search_bytes": 20,
+            "peak_through_verification_bytes": 20,
+            **{name: data[name] for name in names},
+        }
+
+    report = {
+        **info,
+        **reader(),
+        "archive_bytes": 4096,
+        "restore_seconds": 2,
+        "archive_restore_bytes_per_second": 2048,
+        "peak_through_import_bytes": 18,
+    }
+    if cold:
+        report["cold_reopen"] = reader()
+    stage = "cold" if cold else "restore"
+    metrics = restore_trial_metrics(info, report, cold_reopen=cold)
+    selected = report["cold_reopen"] if cold else report
+    del selected[missing]["repeat_pass"]
+    with pytest.raises(ValueError, match=missing):
+        restore_trial_metrics(info, report, cold_reopen=cold)
+    assert metrics[f"{stage}_{missing}_first_p95_ms"] == 1.3
+    assert metrics[f"{stage}_{missing}_repeat_seconds"] == 0.008
+
+
+@pytest.mark.parametrize("cold", [False, True])
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("graph_verified", {"incoming": 33}),
+        ("graph_verified", {"incoming": 33.0, "outgoing": 33}),
+        ("graph_verify_seconds", float("nan")),
+    ],
+)
+def test_graph_checks_do_not_depend_on_mixed_index_mode(cold, field, value):
+    from embedded_archive_restore import restore_trial_metrics
+
+    info = dict(rows=33, value_bytes=512, index_searches=8, graph=True)
+    report = dict(
+        **info,
+        **mixed_reader(),
+        archive_bytes=4096,
+        restore_seconds=2,
+        archive_restore_bytes_per_second=2048,
+        peak_through_import_bytes=18,
+    )
+    if cold:
+        report["cold_reopen"] = mixed_reader()
+    metrics = restore_trial_metrics(info, report, cold_reopen=cold)
+    stage = "cold" if cold else "restore"
+    assert metrics[f"{stage}_graph_verify_seconds"] == 0.2
+    reader = report["cold_reopen"] if cold else report
+    reader[field] = value
+    with pytest.raises(ValueError, match="graph"):
+        restore_trial_metrics(info, report, cold_reopen=cold)
+
+
 def test_paired_mixed_qualification_checks_all_trials(tmp_path, monkeypatch):
     import json
     import embedded_archive_restore as bench
 
     info = dict(
         rows=33,
+        value_bytes=256,
         graph=True,
         index_searches=8,
         vector_dimensions=128,
@@ -1187,21 +1345,51 @@ def test_paired_mixed_qualification_checks_all_trials(tmp_path, monkeypatch):
                 "publication_ns",
                 "publication_rss_change_bytes",
                 "publication_new_peak_bytes",
-                "peak_through_verification_bytes",
-                "archive_restore_bytes_per_second",
                 "restored_file_bytes",
             ),
             1,
         )
-        report.update(info, **mixed_reader(), cold_reopen=mixed_reader())
-        report["cold_reopen"]["graph_verify_seconds"] = value
+        report.update(
+            info,
+            **mixed_reader(),
+            archive_bytes=len("backup.afe"),
+            archive_restore_bytes_per_second=len("backup.afe"),
+            cold_reopen=mixed_reader(),
+        )
+        report["peak_through_verification_bytes"] += 3 * value
+        report["cold_reopen"].update(
+            graph_verify_seconds=value,
+            peak_through_search_bytes=12,
+            peak_through_verification_bytes=14,
+            peak_rss_bytes=15 + 2 * value,
+        )
         if value == 8:
             report["cold_reopen"]["segments"] = [3]
         return report
 
     monkeypatch.setattr(bench, "profiled_restore", run)
+    pin = bench.pin_inventory_file
+    sampled = []
+
+    def fingerprint(path, *args):
+        if path.name in ("baseline", "candidate", "backup.afe"):
+            sampled.append((path.name, len(calls)))
+        return pin(path, *args)
+
+    monkeypatch.setattr(bench, "pin_inventory_file", fingerprint)
     result = bench.compare(*args, **options)
     assert calls == ["baseline", "candidate", "candidate", "baseline"]
+    assert sampled == [
+        (name, position)
+        for position in (0, 4)
+        for name in ("backup.afe", "baseline", "candidate")
+    ]
+    assert result["payload_encoding"] == "base64"
+    maxima = result["max_peak_rss_bytes"]
+    assert maxima["baseline"]["through_verification"] == 32
+    assert maxima["candidate"]["through_verification"] == 29
+    assert maxima["baseline"]["cold_reopen"] == 23
+    assert maxima["candidate"]["cold_reopen"] == 21
     for values in result["median"].values():
         assert values["cold_graph_verify_seconds"] == 2.5
         assert values["restore_default_dense_self_hits"] == 7
@@ -1228,6 +1416,7 @@ def test_comparison_rejects_identical_generation_replacement(
         "restore-key.json",
     ):
         (tmp_path / filename).write_text(filename)
+    (tmp_path / "fixture.json").write_text('{"rows": 8, "value_bytes": 4096}')
 
     def replace(*args, **kwargs):
         replacement = tmp_path / "replacement"
@@ -1238,3 +1427,176 @@ def test_comparison_rejects_identical_generation_replacement(
     monkeypatch.setattr(bench, "profiled_restore", replace)
     with pytest.raises(ValueError, match="changed during comparison"):
         bench.compare(tmp_path, tmp_path / "baseline", tmp_path / "candidate", 1)
+
+
+@pytest.fixture
+def profile_fixture(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    library = tmp_path / "libantfly"
+    for name in (
+        "backup.afe",
+        "archive-key.json",
+        "recovery.json",
+        library.name,
+    ):
+        (tmp_path / name).write_text(name)
+    (tmp_path / "fixture.json").write_text('{"rows":2,"value_bytes":4}')
+    monkeypatch.setitem(
+        sys.modules,
+        "antfly_embedded._library",
+        SimpleNamespace(find_library=lambda: library),
+    )
+    argv = [
+        "bench",
+        "restore",
+        str(tmp_path),
+        "--profile",
+        "--file-keyring",
+        str(tmp_path / "recovery.json"),
+        "--cold-reopen",
+        "--max-peak-rss-bytes",
+        "128",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    return argv
+
+
+@pytest.mark.parametrize("delta", [0, 1])
+def test_profile_identifies_inputs_and_qualifies_measured_size(
+    profile_fixture, tmp_path, monkeypatch, capsys, delta
+):
+    import hashlib
+    import json
+    import subprocess
+    import embedded_archive_restore as bench
+
+    archive = tmp_path / "backup.afe"
+    digest = hashlib.sha256(b"backup.afe").hexdigest()
+    profile_fixture.extend(
+        [
+            "--min-archive-bytes",
+            str(archive.stat().st_size + delta),
+            "--source-sha256",
+            digest,
+        ]
+    )
+    workers = []
+    pin = bench.pin_inventory_file
+
+    def fingerprint(*args):
+        assert workers == ["restore", "reopen"]
+        return pin(*args)
+
+    monkeypatch.setattr(bench, "pin_inventory_file", fingerprint)
+
+    def run(command, *, env, **kwargs):
+        workers.append(command[2])
+        assert env["ANTFLY_LIBRARY"] == str((tmp_path / "libantfly").resolve())
+        assert command[command.index("--file-keyring") + 1] == str(
+            (tmp_path / "recovery.json").resolve()
+        )
+        report = {
+            "peak_rss_bytes": 128,
+            "peak_through_verification_bytes": 128,
+            "integrity_verified": True,
+        }
+        if command[2] == "restore":
+            assert command[command.index("--source-sha256") + 1] == digest
+            target = tmp_path / command[command.index("--destination-dir") + 1]
+            target.mkdir()
+            output = target / "target.aflite"
+            output.write_bytes(b"restored")
+            report.update(
+                rows=2,
+                value_bytes=4,
+                restore_seconds=0.5,
+                archive_restore_bytes_per_second=archive.stat().st_size / 0.5,
+                peak_through_import_bytes=64,
+                archive_bytes=archive.stat().st_size,
+                restored_generation=bench.file_generation(output.lstat()),
+                restored_file_bytes=output.stat().st_size,
+                verified_source_sha256=digest,
+            )
+        return subprocess.CompletedProcess(
+            command, 0, json.dumps(report), profile() if command[2] == "restore" else ""
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    if delta:
+        with pytest.raises(SystemExit, match="min-archive-bytes"):
+            bench.main()
+    else:
+        bench.main()
+    report = json.loads(capsys.readouterr().out)
+    assert workers == ["restore", "reopen"]
+    assert report["restore_rows_per_second"] == 4
+    assert report["raw_value_restore_bytes_per_second"] == 16
+    assert report["cold_peak_rss_bytes"] == 128
+    assert report["archive_sha256"] == digest
+    assert report["library_sha256"] == hashlib.sha256(b"libantfly").hexdigest()
+    assert report["archive_size_check"] == {
+        "min_archive_bytes": len("backup.afe"),
+        "minimum_bytes": len("backup.afe") + delta,
+        "passed": not delta,
+    }
+    assert report["memory_check"]["passed"]
+
+
+@pytest.mark.parametrize(
+    "drift",
+    [
+        "libantfly",
+        "backup.afe",
+        "recovery.json",
+        "archive-key.json",
+        "fixture.json",
+        "archive_bytes",
+        "restore",
+        "reopen",
+    ],
+)
+def test_profile_rejects_stale_or_incomplete_worker_results(
+    profile_fixture, tmp_path, monkeypatch, drift
+):
+    import embedded_archive_restore as bench
+
+    def changed(*args, **kwargs):
+        if (tmp_path / drift).is_file():
+            replacement = tmp_path / "new"
+            replacement.write_text(drift)
+            replacement.replace(tmp_path / drift)
+        return {
+            "peak_rss_bytes": 80,
+            "archive_bytes": len("backup.afe") + (drift == "archive_bytes"),
+            "restored_file_bytes": 1,
+            "integrity_verified": drift != "restore",
+            "cold_reopen": {"integrity_verified": drift != "reopen"},
+        }
+
+    monkeypatch.setattr(bench, "profiled_restore", changed)
+    with pytest.raises(ValueError, match="changed|archive size|integrity"):
+        bench.main()
+
+
+def test_archive_floor_checks_all_trials_at_a_gibibyte(capsys):
+    import json
+    from embedded_archive_restore import emit_report
+
+    gib = 1 << 30
+    report = {
+        "trials": {
+            "baseline": [{"archive_bytes": gib}],
+            "candidate": [{"archive_bytes": gib - 1}, {"archive_bytes": gib + 1}],
+        }
+    }
+    with pytest.raises(SystemExit, match="min-archive-bytes"):
+        emit_report(report, None, paired=True, minimum=gib)
+    assert (
+        json.loads(capsys.readouterr().out)["archive_size_check"]["min_archive_bytes"]
+        == gib - 1
+    )
+    for invalid in (None, True, -1, 0, 2.0):
+        with pytest.raises(ValueError, match="byte count"):
+            emit_report({"archive_bytes": invalid}, None, minimum=gib)

@@ -15,7 +15,7 @@
 
 """Bind native backup recovery to the approved verifier pair and signature set."""
 
-from .key_dependency import valid_source_pin
+from .key_dependency import valid_nonempty_pin, valid_source_pin
 
 
 def trust_pin(row):
@@ -32,7 +32,10 @@ def trust_pin(row):
         }
         or type(pin["generation"]) is not int
         or not 0 < pin["generation"] < 2**64
-        or not all(valid_source_pin(pin[k]) for k in pin.keys() - {"generation"})
+        or not valid_source_pin(pin["repository_id"])
+        or not valid_nonempty_pin(pin["mldsa_key_sha256"])
+        or not valid_nonempty_pin(pin["slhdsa_key_sha256"])
+        or not valid_nonempty_pin(pin["signature_set_sha256"])
     ):
         raise ValueError("invalid native manifest trust pin")
     return pin

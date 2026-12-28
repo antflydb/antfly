@@ -370,6 +370,9 @@ const SparseCompetitiveCutoff = struct {
 };
 
 pub const SearchConstraints = struct {
+    /// Physical posting keys owned by this read. Unlike a query predicate,
+    /// this fence still applies when a filter resolves to exact ordinals.
+    owned_keys: ?@import("../storage/byte_range.zig").ByteRange = null,
     score_spill: ?@import("../spill_sort.zig").Options = null,
     max_score_docs: usize = 65536,
     parallel_workspace_bytes: usize = 16 * 1024 * 1024,
@@ -2683,7 +2686,8 @@ pub const SparseIndex = struct {
         const scope: ?*lsm_backend.WalProtection = if (opts.directory_index) |owner| blk: {
             if (opts.backend != .lsm or opts.lsm_options.wal_protection != null or opts.lsm_options.directory_key != null) return error.InvalidArgument;
             const child = try alloc.create(lsm_backend.WalProtection);
-            child.* = lsm_backend.IndexLsmScope.sparse.derive(owner.parent, owner.index_name);
+            errdefer alloc.destroy(child);
+            child.* = try lsm_backend.IndexLsmScope.sparse.deriveEnrolled(owner.parent, owner.index_name);
             opts.lsm_options.wal_protection = child;
             break :blk child;
         } else null;
@@ -5706,6 +5710,7 @@ pub const SparseIndex = struct {
             profile: ?*SearchProfile,
             source: ScoreSource,
             cancellation: ?CancellationToken,
+            owned_keys: @FieldType(SearchConstraints, "owned_keys"),
             key_predicate: ?KeyPredicate,
             ordinals: *AdaptiveOrdinalConstraints,
             index: *SparseIndex,
@@ -5764,7 +5769,8 @@ pub const SparseIndex = struct {
                 return true;
             }
             fn allowsKey(ctx: *@This(), doc_num: u32) !bool {
-                if (!ctx.ordinals.resolvedAt(doc_num)) if (ctx.key_predicate) |predicate| {
+                const residual = if (ctx.ordinals.resolvedAt(doc_num)) null else ctx.key_predicate;
+                if (ctx.owned_keys != null or residual != null) {
                     if (ctx.decisions.values.get(doc_num)) |allowed| return allowed;
                     if (ctx.index.docNumDeleted(ctx.visibility, doc_num)) return false;
                     var owned: ?[]u8 = null;
@@ -5786,10 +5792,13 @@ pub const SparseIndex = struct {
                         };
                         break :blk owned.?;
                     };
-                    const allowed = try predicate.allows(predicate.ptr, id);
+                    // Reuse the reverse lookup for both checks. Do not pass a
+                    // foreign source to the policy or the competitive scorer.
+                    const local = if (ctx.owned_keys) |bounds| bounds.contains(id) else true;
+                    const allowed = local and (if (residual) |predicate| try predicate.allows(predicate.ptr, id) else true);
                     ctx.decisions.values.put(doc_num, allowed);
                     return allowed;
-                };
+                }
                 return true;
             }
             pub fn allows(ctx: *@This(), stream: daat.Stream, doc_num: u32) !bool {
@@ -6030,6 +6039,7 @@ pub const SparseIndex = struct {
                     .profile = null,
                     .source = .segment,
                     .cancellation = constraints.cancellation,
+                    .owned_keys = constraints.owned_keys,
                     .key_predicate = if (!ordinal_state.resolved) constraints.key_predicate else null,
                     .ordinals = &ordinal_state,
                     .index = self,
@@ -6084,6 +6094,7 @@ pub const SparseIndex = struct {
                         .profile = if (profile_enabled) &profile else null,
                         .source = .segment,
                         .cancellation = constraints.cancellation,
+                        .owned_keys = constraints.owned_keys,
                         .key_predicate = if (!ordinal_state.resolved) constraints.key_predicate else null,
                         .ordinals = &ordinal_state,
                         .index = self,
@@ -6134,6 +6145,7 @@ pub const SparseIndex = struct {
                         .profile = if (profile_enabled) &profile else null,
                         .source = .delta,
                         .cancellation = constraints.cancellation,
+                        .owned_keys = constraints.owned_keys,
                         .key_predicate = if (!ordinal_state.resolved) constraints.key_predicate else null,
                         .ordinals = &ordinal_state,
                         .index = self,
@@ -10337,6 +10349,17 @@ test "sparse adaptive ordinal constraints seek on upfront and mid query completi
         try std.testing.expectEqualStrings("doc-9999", hits[0].doc_id);
         try std.testing.expectEqual(@as(usize, if (upfront) 0 else 3), predicate.calls);
         try std.testing.expectEqual(@as(usize, if (upfront) 1 else 2), predicate.selections);
+
+        // Neither an upfront mask nor an adaptive refresh proves ownership.
+        // The selected key is exactly the first key of the next shard.
+        var bounded: Predicate = .{ .complete = upfront };
+        const foreign = try idx.searchConstrained(a, &query, 1, .{
+            .owned_keys = .{ .start = "", .end = "doc-9999" },
+            .key_predicate = .{ .ptr = &bounded, .allows = Predicate.allows, .select_constraints = Predicate.select, .constraint_revision = Predicate.revision },
+        });
+        defer SparseIndex.freeResults(a, foreign);
+        try std.testing.expectEqual(@as(usize, 0), foreign.len);
+        try std.testing.expectEqual(@as(usize, if (upfront) 1 else 2), bounded.selections);
     }
 }
 
@@ -10710,6 +10733,7 @@ test "enrolled sparse index encrypts live compaction runs even with ordinary cal
     defer dir.cleanup();
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(45), @splat(67));
     defer parent.deinit();
+    parent.index_format = .graph;
     var index = try SparseIndex.open(a, dir.path(), .{ .directory_index = .{ .parent = &parent, .index_name = "cases" } });
     defer index.close();
     const scratch = @import("../spill_sort.zig").Options{ .io = io, .directory = dir.path() };
@@ -10766,6 +10790,12 @@ test "enrolled sparse directory index binds its WAL runs and checkpoint to its n
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(45), @splat(67));
     defer parent.deinit();
     const opts = SparseIndexOptions{ .backend = .lsm, .directory_index = .{ .parent = &parent, .index_name = "accessions" } };
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, SparseIndex.open(a, dir.path(), opts));
+    parent.index_format = .graph;
+    var unnamed = opts;
+    unnamed.directory_index.?.index_name = "";
+    try std.testing.expectError(error.InvalidArgument, SparseIndex.open(a, dir.path(), unnamed));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, dir.path(), .{}));
     {
         var index = try SparseIndex.open(a, dir.path(), opts);
         defer index.close();
@@ -10775,6 +10805,9 @@ test "enrolled sparse directory index binds its WAL runs and checkpoint to its n
         defer checkpoint.deinit();
         try std.testing.expect(try checkpoint.seal(io, restored_dir.path(), .none) > 0);
     }
+    parent.index_format = .primary;
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, SparseIndex.open(a, restored_dir.path(), opts));
+    parent.index_format = .graph;
     var wrong = opts;
     wrong.directory_index.?.index_name = "other-index";
     try std.testing.expectError(error.AuthenticationFailed, SparseIndex.open(a, dir.path(), wrong));

@@ -15,6 +15,8 @@
 
 """Authenticate physical index files on stopped encrypted replicas."""
 
+import hashlib
+import shutil
 from pathlib import Path
 
 import pytest
@@ -223,8 +225,29 @@ def test_text_audit_covers_direct_and_repaired_generations(
     assert sorted(segments) == seen
 
 
+def _inventory_keys(rows):
+    parents = {}
+    for row in rows:
+        key = Path(row["envelope"])
+        if key not in parents:
+            key.write_bytes(str(key.parent).encode())
+            parents[key] = dict(
+                format="directory_key",
+                path=str(key),
+                owner=str(key.parent),
+                sha256=encrypted_indexes.file_sha256(key).hex(),
+            )
+        parent = parents[key]
+        row.update(
+            owner=parent["owner"],
+            envelope_sha256=parent["sha256"],
+            sha256=encrypted_indexes.file_sha256(Path(row["path"])).hex(),
+        )
+    return list(parents.values())
+
+
 @pytest.mark.parametrize(
-    "fault", ["missing", "duplicate", "owner", "index", "identity", "format"]
+    "fault", ["missing", "duplicate", "owner", "index", "identity", "format", "payload"]
 )
 def test_text_inventory_requires_exact_replica_and_generation(tmp_path, fault):
     primaries = [tmp_path / node / "table-db" for node in ("a", "b")]
@@ -244,7 +267,8 @@ def test_text_inventory_requires_exact_replica_and_generation(tmp_path, fault):
                     artifact_id=1,
                 )
             )
-    encrypted_indexes.verify_text_inventory(primaries, copies)
+    parents = _inventory_keys(copies)
+    encrypted_indexes.verify_text_inventory(primaries, copies + parents)
     if fault == "missing":
         copies.pop()
     elif fault == "duplicate":
@@ -255,10 +279,12 @@ def test_text_inventory_requires_exact_replica_and_generation(tmp_path, fault):
         copies[-1]["index_name"] = "other"
     elif fault == "identity":
         copies[-1]["artifact_id"] = True
+    elif fault == "payload":
+        Path(copies[-1]["path"]).write_bytes(b"new segment")
     else:
         copies[-1]["format"] = "directory_index_control"
     with pytest.raises(ValueError):
-        encrypted_indexes.verify_text_inventory(primaries, copies)
+        encrypted_indexes.verify_text_inventory(primaries, copies + parents)
 
 
 def test_replacement_graph_rejects_stale_reverse_entries():
@@ -308,22 +334,8 @@ def test_cleared_field_requires_empty_forward_and_reverse_probes():
         edge.documents()
 
 
-@pytest.mark.parametrize(
-    "field,other",
-    [
-        ("aes256_gcm_records", True),
-        ("aes256_gcm_records", -1),
-        ("lane", "change_journal"),
-        ("segment", 3),
-        ("kind", "text_segment"),
-        ("artifact_id", 5),
-        ("lsm_scope", "graph_reverse"),
-        ("format", "directory_index_control"),
-    ],
-)
-def test_index_lsm_matches_receipt_to_physical_file(
-    tmp_path, monkeypatch, field, other, probe_args
-):
+@pytest.fixture
+def sparse_probe(tmp_path, monkeypatch):
     store = tmp_path / "retained/indexes/terms"
     (store / "wal").mkdir(parents=True)
     (store / "runs").mkdir()
@@ -364,6 +376,26 @@ def test_index_lsm_matches_receipt_to_physical_file(
         return reports[command]
 
     monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
+    return store, reports, verify
+
+
+@pytest.mark.parametrize(
+    "field,other",
+    [
+        ("aes256_gcm_records", True),
+        ("aes256_gcm_records", -1),
+        ("lane", "change_journal"),
+        ("segment", 3),
+        ("kind", "text_segment"),
+        ("artifact_id", 5),
+        ("lsm_scope", "graph_reverse"),
+        ("format", "directory_index_control"),
+    ],
+)
+def test_index_lsm_matches_receipt_to_physical_file(
+    sparse_probe, field, other, probe_args
+):
+    _, reports, _ = sparse_probe
     args = (*probe_args, "terms", "sparse")
     encrypted_indexes.verify_index_lsm(*args)
     for receipt in reports.values():
@@ -371,6 +403,73 @@ def test_index_lsm_matches_receipt_to_physical_file(
             receipt[field] = other
     with pytest.raises(ValueError):
         encrypted_indexes.verify_index_lsm(*args)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "wrong_pointer",
+        "wrong_generation",
+        "missing_generation",
+        "wrong_kind",
+        "wrong_format",
+        "unprotected_payload",
+        "missing_active_payload",
+        "missing_pointer",
+    ],
+)
+def test_index_lsm_follows_authenticated_active_generation(
+    tmp_path, monkeypatch, probe_args, sparse_probe, fault
+):
+    retained, _, verify = sparse_probe
+    canonical = tmp_path / "indexes/terms"
+    (canonical / "wal").mkdir(parents=True)
+    (canonical / "runs").mkdir()
+    active = tmp_path / ".repair-shadow-5/indexes/terms"
+    # An unrelated, completely authenticated retained store must never
+    # supply missing evidence for the selected generation.
+    shutil.copytree(retained, active)
+    pointer = canonical / encrypted_indexes.ROOT_POINTER
+    generation = active / encrypted_indexes.GENERATION
+    if fault != "missing_pointer":
+        pointer.touch()
+    if fault != "missing_generation":
+        generation.touch()
+    if fault == "unprotected_payload":
+        (canonical / "wal/00000000000000000001.log").write_bytes(b"data")
+    if fault == "missing_active_payload":
+        (active / "runs/0004.tbl").unlink()
+    verified = set()
+
+    def verify_with_controls(binary, primary, owner, ring, name, command, path, *args):
+        if path not in (pointer, generation):
+            return verify(binary, primary, owner, ring, name, command, path, *args)
+        kind = "active_index_root" if path == pointer else "index_generation"
+        assert command == "index-artifact" and args == (kind, "0", "terms")
+        verified.add(path)
+        digest = hashlib.sha256(b".repair-shadow-5/indexes/terms").hexdigest()
+        if (fault == "wrong_pointer" and path == pointer) or (
+            fault == "wrong_generation" and path == generation
+        ):
+            digest = "f" * 64
+        return {
+            "format": "directory_index_artifact",
+            "kind": "lsm_run" if fault == "wrong_kind" else kind,
+            "artifact_id": 0,
+            "native_v2": fault == "wrong_format",
+            "target_sha256": digest,
+            "index_cipher": "aes256-gcm",
+        }
+
+    monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify_with_controls)
+    args = (*probe_args, "terms", "sparse")
+    if fault is None:
+        encrypted_indexes.verify_index_lsm(*args)
+        assert verified == {pointer, generation}
+    else:
+        with pytest.raises(ValueError):
+            encrypted_indexes.verify_index_lsm(*args)
 
 
 @pytest.mark.parametrize(
@@ -495,6 +594,141 @@ def test_vector_audit_verifies_sealed_active_and_retained_files(
         with pytest.raises(ValueError, match="member|segment|WAL"):
             encrypted_indexes.verify_dense_postings(*probe_args, "dense")
     else:
-        pending = encrypted_indexes.verify_dense_postings(*probe_args, "dense")
+        diagnostics = {}
+        pending = encrypted_indexes.verify_dense_postings(
+            *probe_args, "dense", recovery_notes=diagnostics
+        )
         assert (store / "wal-3.afvw" in pending) == (fault == "tail")
+        assert set(diagnostics) == pending
+        for path, note in diagnostics.items():
+            assert note["active_extent"] == {"generation": 3, "committed_bytes": 8}
+            assert note["sealed_extents"] == [{"generation": 2, "committed_bytes": 1}]
+            assert note["inode"] == path.stat().st_ino
+            assert note["size"] == path.stat().st_size
+            assert note["checkpoint_at_eof"] == (
+                False if note["generation"] == 3 else None
+            )
         assert seen == {path.name for path in store.iterdir()}
+
+
+def test_stopped_vector_inventory_keeps_retired_segments_and_nonempty_wals(tmp_path):
+    table = tmp_path / "table-db"
+    envelope = str(table / "directory.key")
+    rows = []
+    for root in (table, table / ".repair-shadow-5-0"):
+        store = root / "indexes/dense/posting-segments"
+        store.mkdir(parents=True)
+        if root == table:
+            (store / "CURRENT").touch()
+        (store / "segment-7.afps").write_bytes(b"segment")
+        (store / "wal-1.afpw").write_bytes(b"tail")
+        (store / "wal-2.afpw").touch()
+    for path, identity in encrypted_indexes.native_vector_files(table).items():
+        if path.name != "wal-2.afpw":
+            rows.append(dict(identity, path=str(path), envelope=envelope))
+
+    parents = _inventory_keys(rows)
+
+    def check(items):
+        encrypted_indexes.verify_vector_inventory([table], items + parents)
+
+    check(rows)
+    control = next(row for row in rows if Path(row["path"]).name == "CURRENT")
+    authority = Path(control["path"]).with_name("AUTHORITY")
+    authority.write_bytes(bytes(32))
+    with pytest.raises(ValueError, match="digest"):
+        check(rows)
+    control["authority_sha256"] = encrypted_indexes.file_sha256(authority).hex()
+    check(rows)
+    authority.write_bytes(b"x" * 32)
+    with pytest.raises(ValueError, match="digest"):
+        check(rows)
+    authority.unlink()
+    with pytest.raises(ValueError, match="missing posting authority"):
+        check(rows)
+    del control["authority_sha256"]
+    for index, row in enumerate(rows):
+        with pytest.raises(ValueError, match="missing vector member"):
+            check(rows[:index] + rows[index + 1 :])
+        with pytest.raises(ValueError, match="unexpected vector member"):
+            check(rows + [row])
+        changed = rows.copy()
+        changed[index] = dict(row, envelope=str(tmp_path / "directory.key"))
+        with pytest.raises(ValueError, match="unexpected vector member"):
+            check(changed)
+        changed[index] = dict(row, index_name="other")
+        with pytest.raises(ValueError, match="index_name"):
+            check(changed)
+        changed[index] = dict(row, sha256="00" * 32)
+        with pytest.raises(ValueError, match="digest"):
+            check(changed)
+
+
+def test_sparse_inventory_reconciles_retained_generations(tmp_path):
+    rows = []
+    for root in (tmp_path, tmp_path / ".repair-shadow-1-0"):
+        store = root / "indexes/terms"
+        store.mkdir(parents=True)
+        marker = store / "wal.protection"
+        marker.write_bytes(bytes(64))
+        rows.append(
+            dict(
+                format="directory_manifest_artifact",
+                kind="wal_protection",
+                path=str(marker),
+                sequence=0,
+                manifest_id=0,
+                index_name="terms",
+                lsm_scope="sparse",
+                envelope=str(tmp_path / "directory.key"),
+            )
+        )
+    parents = _inventory_keys(rows)
+    verify = encrypted_indexes.verify_sparse_inventory
+    verify([tmp_path], rows + parents)
+    for i in range(len(rows)):
+        with pytest.raises(ValueError, match="missing retained sparse"):
+            verify([tmp_path], [rows[i]] + parents)
+        with pytest.raises(ValueError, match="unexpected sparse"):
+            verify([tmp_path], rows + [rows[i]] + parents)
+    with pytest.raises(ValueError, match="audited primary"):
+        verify([tmp_path], [rows[0], dict(rows[1], owner="other"), *parents])
+    rows[-1]["lsm_scope"] = "graph_forward"
+    with pytest.raises(ValueError, match="native lsm_scope"):
+        verify([tmp_path], rows + parents)
+
+
+def test_vector_inventory_binds_nested_frozen_owner(tmp_path):
+    tmp_path = tmp_path / "table-db"
+    frozen = tmp_path / ("frozen-archive-" + "ab" * 32)
+    rows = []
+    for owner in (tmp_path, frozen):
+        store = owner / "indexes/vector-blocks"
+        store.mkdir(parents=True)
+        path = store / "CURRENT"
+        path.touch()
+        rows.append(
+            dict(
+                format="directory_index_control",
+                kind="exact_vector",
+                path=str(path),
+                envelope=str(owner / "directory.key"),
+            )
+        )
+    parents = _inventory_keys(rows)
+    verify = encrypted_indexes.verify_vector_inventory
+    verify([tmp_path, frozen], rows + parents)
+    with pytest.raises(ValueError, match="missing frozen vector primary"):
+        verify([tmp_path], rows[:1] + parents)
+    with pytest.raises(ValueError, match="audited primary"):
+        verify(
+            [tmp_path, frozen],
+            [
+                rows[0],
+                dict(rows[1], envelope_sha256=rows[0]["envelope_sha256"]),
+                *parents,
+            ],
+        )
+    rows[1]["envelope"] = rows[0]["envelope"]
+    with pytest.raises(ValueError, match="unexpected vector member"):
+        verify([tmp_path, frozen], rows + parents)

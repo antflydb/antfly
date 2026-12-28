@@ -86,6 +86,22 @@ fn storeRootProof(allocator: std.mem.Allocator, io: std.Io, args: *std.process.A
     try cli.output.writeJsonArtifact(allocator, io, encoded);
 }
 
+// Both endpoints return the observation schema, whose PQ field is optional
+// for released proofs. Require the exact signed identity before confirming
+// either a new enrollment or the read used to reconcile an uncertain write.
+fn observedStoreRoot(expected: @import("../../api/store_root_enrollment_http.zig").Identity, response: anytype) bool {
+    if (response.status_code != 200) return false;
+    const actual = (response.data orelse return false).value;
+    if (actual.node_id != expected.node_id or actual.store_id != expected.store_id or
+        !std.mem.eql(u8, actual.metadata_incarnation, &expected.metadata_incarnation) or
+        !std.mem.eql(u8, actual.root_incarnation, expected.root_incarnation) or
+        !std.mem.eql(u8, actual.public_key, expected.public_key)) return false;
+    if (expected.pq_key_id) |pin| return std.mem.eql(u8, actual.pq_key_id orelse return false, pin);
+    return actual.pq_key_id == null;
+}
+
+const enrollment_uncertain = "Store-root enrollment is uncertain. Run 'antfly internal store-root status --file <proof.json>' with the original proof before resubmitting.";
+
 fn storeRootEnroll(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.AntflyClient, args: *std.process.Args.Iterator) !void {
     var path: ?[]const u8 = null;
     while (args.next()) |arg| {
@@ -100,21 +116,28 @@ fn storeRootEnroll(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
     _ = try parsed.value.toDomain();
     if (parsed.value.identity.node_id > std.math.maxInt(i64) or parsed.value.identity.store_id > std.math.maxInt(i64))
         return error.InvalidStoreRootEnrollment;
-    var response = try client.inner.enrollStoreRoot(.{
+    var response = client.inner.enrollStoreRoot(.{
         .identity = .{
             .metadata_incarnation = &parsed.value.identity.metadata_incarnation,
             .node_id = @intCast(parsed.value.identity.node_id),
             .store_id = @intCast(parsed.value.identity.store_id),
             .root_incarnation = parsed.value.identity.root_incarnation,
             .public_key = parsed.value.identity.public_key,
-            .pq_key_id = parsed.value.identity.pq_key_id,
+            .pq_key_id = parsed.value.identity.pq_key_id orelse return error.InvalidStoreRootEnrollment,
         },
         .signature = parsed.value.signature,
         .mldsa87 = .{ .public_key = binding.public_key, .signature = binding.signature },
         .replaces_root = parsed.value.replaces_root,
-    });
+    }) catch |err| {
+        if (!cli.isAgent()) std.log.err(enrollment_uncertain, .{});
+        return err;
+    };
     defer response.deinit();
     cli.expectHttpSuccess(&response);
+    if (!observedStoreRoot(parsed.value.identity, &response)) {
+        if (!cli.isAgent()) std.log.err(enrollment_uncertain, .{});
+        return error.StoreRootEnrollmentOutcomeUnknown;
+    }
     return cli.printResponse(allocator, io, &response);
 }
 
@@ -141,6 +164,7 @@ fn storeRootStatus(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
     });
     defer response.deinit();
     cli.expectHttpSuccess(&response);
+    if (!observedStoreRoot(parsed.value.identity, &response)) return error.InvalidStoreRootEnrollmentResponse;
     return cli.printResponse(allocator, io, &response);
 }
 

@@ -90,9 +90,7 @@ const CountingOutput = struct {
     fn blobChunk(self: *@This(), ordinal: u32, chunk_offset: u64, bytes: []const u8) !void {
         if (bytes.len == 0 or bytes.len > bundle.native_chunk_target_bytes)
             return error.BackupBlockTooLarge;
-        var prefix: [12]u8 = undefined;
-        std.mem.writeInt(u32, prefix[0..4], ordinal, .little);
-        std.mem.writeInt(u64, prefix[4..12], chunk_offset, .little);
+        const prefix = bundle.blobChunkPrefix(ordinal, chunk_offset);
         try backup_codec.writeBlockPartsTo(self.writer, .blob_chunk, &.{ &prefix, bytes });
         self.offset += backup_codec.block_envelope_overhead + prefix.len + bytes.len;
     }

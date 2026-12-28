@@ -3791,6 +3791,23 @@ test "subscription native transaction admission rejoins exact participant permit
         const observed: attestation.Observation = .{ .stage = hybrid };
         try observed.requireRequest(request);
         try std.testing.expectError(error.ReplicationCutoverAuthorityLost, (attestation.Observation{ .stage = receipt }).requireRequest(request));
+        const Callback = struct {
+            fn observe(ptr: *anyopaque, _: A, _: []const u8, _: attestation.Request, _: local.api_operation.RequestContext) !?attestation.Observation {
+                const value: *const attestation.Observation = @ptrCast(@alignCast(ptr));
+                return value.*;
+            }
+        };
+        var supplied: attestation.Observation = .{ .stage = receipt };
+        const driver: attestation.Driver = .{ .ptr = &supplied, .observe = Callback.observe };
+        const ack_request: attestation.Request = .{ .acknowledged = completion };
+        try std.testing.expectError(error.ReplicationCutoverAuthorityLost, driver.observation(a, "records", request, .{}));
+        supplied = observed;
+        try std.testing.expect((try driver.observation(a, "records", request, .{})) != null);
+        try std.testing.expectError(error.ReplicationCutoverAuthorityLost, driver.observation(a, "records", ack_request, .{}));
+        supplied = .{ .acknowledged = signed };
+        try std.testing.expectError(error.ReplicationCutoverAuthorityLost, driver.observation(a, "records", ack_request, .{}));
+        supplied = .{ .acknowledged = hybrid_ack };
+        try std.testing.expect((try driver.observation(a, "records", ack_request, .{})) != null);
         const encoded_receipt = try std.json.Stringify.valueAlloc(a, observed, .{});
         const decoded_receipt = try std.json.parseFromSliceLeaky(attestation.Observation, a, encoded_receipt, .{});
         try decoded_receipt.stage.verifyPq(a, &public);

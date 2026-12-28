@@ -28,13 +28,38 @@ import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import loopback_s3
 from .authority import digest_pinned, pin_file
-from .evidence import file_generation
+from .evidence import canonical_json_sha256, file_generation, unique_fields
+from .key_dependency import valid_nonempty_pin
 
 ROOT = Path(__file__).resolve().parents[2]
 E2E = ROOT / "zig/e2e/antfly"
 EMBEDDED = ROOT / "py/packages/embedded/tests"
 OUT = ROOT / "zig/zig-out"
+
+MANAGED_COLUMN_CASE = "test_clustered_relational_column_replacement"
+MANAGED_COLUMN_ROLES = ("shared-role", "separate-roles")
+MANAGED_RANGE_CASE = "test_clustered_managed_relational_range_reads"
+MANAGED_SQL_ROWS = 256
+MANAGED_SQL_CHECKS = {
+    **{
+        f"{MANAGED_COLUMN_CASE}[{role}]": [
+            role,
+            "cold-reopen",
+            "decrypt-revoked",
+            "public-retained",
+        ]
+        for role in MANAGED_COLUMN_ROLES
+    },
+    MANAGED_RANGE_CASE: [
+        f"wide-sparse-{MANAGED_SQL_ROWS}",
+        "leader-failover",
+        "decrypt-revoked",
+        "public-retained",
+        "spill-clean",
+    ],
+}
 
 
 # Select individual enrollment cases so the checkpoint drill does not
@@ -47,26 +72,54 @@ def managed_cases(*variants, columns=False):
         for case in variants
     }
     if columns:
-        tests["test_clustered_relational_column_replacement"] = (
-            "shared-role",
-            "separate-roles",
-        )
+        tests[MANAGED_COLUMN_CASE] = MANAGED_COLUMN_ROLES
     return {"test_managed_enrollment": tests}
 
 
-# The managed cohort uses the same three data voters under both catalogs.
-# Keep the established Raft node IDs and require a matching QuePaxa result.
+# Exercise both catalogs and the QuePaxa ordinary shard host. All three
+# profiles still use the protected file cohort's dedicated Raft voters.
 MANAGED_CHECKPOINTS = managed_cases(
     *(
         variant + suffix
         for variant in (
+            "document-strict-pq-compacted-catchup",
             "document-field-roles-strict-pq-catchup",
+            "relational-strict-pq-compacted-catchup",
             "relational-aes-strict-pq-compacted-catchup",
         )
-        for suffix in ("", "-quepaxa")
+        for suffix in ("", "-quepaxa", "-quepaxa-host")
     )
 )
+
+REPLACEMENT_TEST = "test_managed_checkpoint_replacement_cold_reopen"
+REPLACEMENT_CATALOGS = ("raft", "quepaxa")
+REPLACEMENT_CASES = {
+    f"test_managed_checkpoint_replacement.py::{REPLACEMENT_TEST}[{catalog}]": catalog
+    for catalog in REPLACEMENT_CATALOGS
+}
+MANAGED_CHECKPOINTS["test_managed_checkpoint_replacement"] = {
+    "test_managed_checkpoint_owner_seals_surviving_voter": REPLACEMENT_CATALOGS,
+    REPLACEMENT_TEST: REPLACEMENT_CATALOGS,
+}
 SNAPSHOT_FOCUS = "managed-snapshot-tls"
+RESTORE_FOCUS = "encrypted-quepaxa-restore"
+# Number of data voters, replicas per group and assigned workers witnessed
+# during the interruption. A suspended quorum retains its original worker.
+TAKEOVER_PROFILE = (3, 3, 2)
+RESTORE_PROFILES = {
+    "test_encrypted_quepaxa_restore_rejects_superseded_worker": TAKEOVER_PROFILE,
+    "test_encrypted_quepaxa_restore_resumes_after_same_generation_quorum_loss": (
+        3,
+        3,
+        1,
+    ),
+    "test_encrypted_quepaxa_restore_verifies_each_shard_roster": (6, 3, 0),
+    "test_encrypted_five_voter_cluster_restore_reopens_every_replica": (5, 5, 0),
+}
+RESTORE_CASES = {
+    f"test_backup_restore.py::{test}[quepaxa]": profile
+    for test, profile in RESTORE_PROFILES.items()
+}
 SESSION_FOCUS = "encrypted-session-expiry"
 CONTINUITY_FOCUS = "encrypted-session-continuity"
 CONTINUITY_CASES = {
@@ -92,12 +145,122 @@ DISCONNECT_CASES = {
     for backend in ("raft", "quepaxa")
 }
 REPLICA_FOCUS = "encrypted-replica-recovery"
+RESTORE_DRAIN = "test_quepaxa_drain_after_encrypted_restore_takeover"
+RESTORE_DRAIN_CASE = f"test_backup_restore.py::{RESTORE_DRAIN}[quepaxa]"
+SECONDARY_FOCUS = "encrypted-secondary-index-recovery"
+# A mounted Raft volume, a protected directory and a protected transfer
+# exercise different boundaries. Bind each case to its actual owner roster.
+SECONDARY_PROFILES = {
+    "raft_document_cold_majorities": {
+        operation: ("raft", 5, "transfer") for operation in ("split", "merge")
+    },
+    "five_voter_merge_recovers_full_text": {"quepaxa": ("quepaxa", 5, "replica")},
+    "five_voter_split_recovers_on_cold_majorities": {
+        "quepaxa": ("quepaxa", 5, "replica")
+    },
+    "volume_raft_relational_index_cold_majorities": {
+        f"{policy}-{operation}": ("raft", voters, policy.removesuffix("-five"))
+        for policy, voters in (
+            ("volume", 3),
+            ("directory", 3),
+            ("transfer", 3),
+            ("transfer-five", 5),
+        )
+        for operation in ("split", "merge")
+    },
+    **{
+        f"quepaxa_relational_{operation}_recovers_index": {
+            "quepaxa": ("quepaxa", 3, "replica"),
+            "quepaxa-five": ("quepaxa", 5, "replica"),
+        }
+        for operation in ("split", "merge")
+    },
+    "raft_graph_cold_restart": {
+        mode: ("raft", 3, "transfer") for mode in ("False", "True")
+    },
+    "quepaxa_graph_cold_restart": {
+        f"{mode}-quepaxa": ("quepaxa", 3, "replica") for mode in ("False", "True")
+    },
+    "vector_indexes_cold_restart": {
+        f"{kind}-{backend}": (backend, 3, protection)
+        for kind in (
+            "resident",
+            "backfill",
+            "immediate",
+            "generated",
+            "chunked",
+            "leann",
+        )
+        for backend, protection in (("raft", "transfer"), ("quepaxa", "replica"))
+    },
+}
+SECONDARY_CASES = {
+    f"test_backup_restore.py::test_encrypted_{case}[{parameter}]": profile
+    for case, variants in SECONDARY_PROFILES.items()
+    for parameter, profile in variants.items()
+}
+MIXED_SPLIT = "test_encrypted_mixed_split.py::test_encrypted_mixed_split_cold_restart"
+MIXED_MERGE = "test_encrypted_mixed_merge.py::test_encrypted_mixed_merge_rejoin"
+MIXED_REJOIN = "test_encrypted_mixed_rejoin.py::test_encrypted_mixed_index_rejoin"
+MIXED_INDEX_CASES = {
+    **{
+        f"{MIXED_SPLIT}[{backend}{suffix}]": (backend, f"split{suffix}")
+        for backend in ("raft", "quepaxa")
+        for suffix in ("", "-rejoin")
+    },
+    **{
+        f"{MIXED_REJOIN}[{backend}]": (backend, "rotation")
+        for backend in ("raft", "quepaxa")
+    },
+    f"{MIXED_MERGE}[raft]": ("raft", "merge"),
+    f"{MIXED_MERGE}[quepaxa]": ("quepaxa", "rollback"),
+    f"{MIXED_MERGE}[quepaxa-atomic]": ("quepaxa", "merge"),
+    "test_encrypted_mixed_merge.py::test_encrypted_guarded_merge_adoption_restarts[guarded_adoption]": (
+        "quepaxa",
+        "merge",
+    ),
+    "test_encrypted_merge_access.py::test_encrypted_guarded_merge_row_grants": (
+        "quepaxa",
+        "merge",
+    ),
+    "test_encrypted_split_access.py::test_encrypted_split_row_grants": (
+        "quepaxa",
+        "split-rejoin",
+    ),
+}
 NATIVE_FOCUS = "encrypted-native-archives"
+SIGNED_NATIVE_FOCUS = "signed-native-primary"
+SIGNED_NATIVE = {
+    "test_managed_enrollment": {
+        "test_native_encrypted_document_lifecycle": (
+            "signed",
+            "signed-quepaxa",
+            "signed-cold-worker",
+            "signed-cold-worker-quepaxa",
+        )
+    },
+    "test_hosted_backup_signers": {
+        "test_hosted_native_backup_round_trips_with_two_signatures": (
+            "data",
+            "metadata",
+        )
+    },
+}
 ROTATION_FOCUS = "encrypted-managed-rotation"
+MANAGED_SQL_FOCUS = "encrypted-managed-sql"
 STANDBY_FOCUS = "encrypted-standby-recovery"
+STANDBY_METADATA_CASE = "test_standby_metadata_seed_activation_and_retirement"
 STANDBY_UPGRADE_FOCUS = "released-standby-upgrade"
 RAFT_UPGRADE_FOCUS = "released-raft-verifiers"
-RELEASE_FOCUSES = (STANDBY_UPGRADE_FOCUS, RAFT_UPGRADE_FOCUS)
+AUTH_UPGRADE_FOCUS = "released-auth-upgrade"
+DIRECTORY_UPGRADE_FOCUS = "released-directory-upgrade"
+INDEX_UPGRADE_FOCUS = "released-indexed-upgrade"
+RELEASE_VOLUME_FOCUSES = (
+    STANDBY_UPGRADE_FOCUS,
+    RAFT_UPGRADE_FOCUS,
+    INDEX_UPGRADE_FOCUS,
+)
+RELEASE_FOCUSES = (*RELEASE_VOLUME_FOCUSES, AUTH_UPGRADE_FOCUS, DIRECTORY_UPGRADE_FOCUS)
 PEER_FOCUS = "consensus-peer-tls"
 PEER_DISK_FOCUS = "encrypted-peer-recovery"
 TENANT_FOCUS = "encrypted-tenant-sdk"
@@ -107,10 +270,32 @@ TENANT_FLEET_FOCUS = "tenant-fleet-recovery"
 TENANT_VOLUME_FOCUS = "mounted-tenant-recovery"
 OWNER_FOCUS = "encrypted-sql-owners"
 GO_TLS_FOCUS = "go-sdk-ingress"
+CLUSTER_RELAY_FOCUS = "cluster-relay"
+CLUSTER_RELAY_TEST = (
+    "test_clustered_strict_tls_relay_verifies_both_http_and_pgwire_hops"
+)
 ISSUER_FOCUS = "oauth-issuer-tls"
+S3_FOCUS = "s3-loopback-tls"
+S3_CASES = {"test_local_s3_transport": {"test_local_strict_s3_transport": (None,)}}
+PROXY_FOCUSES = (ISSUER_FOCUS, S3_FOCUS)
 RANKED_FOCUS = "ranked-grant-revocation"
 RANKED_PROOFS = {"local": "mapped-token-expired", "lite": "encrypted-lite-key-revoked"}
 RANKED_CASE = "test_standalone_ranked_grant_revocation"
+REMOTE_DOCUMENT_FOCUS = "remote-document-grants"
+REMOTE_DOCUMENT_STATUS = {
+    "present": 200,
+    "hidden": 404,
+    "missing": 404,
+    "page": 200,
+    "empty": 200,
+    "unfiltered": 200,
+    "get_present": 200,
+    "get_missing": 404,
+    "join_source": 200,
+    "join_unfiltered": 200,
+    "ranked_reply": 200,
+    "ranked_reply_unfiltered": 200,
+}
 DERIVED_FOCUS = "encrypted-derived-grants"
 RAFT_DERIVED_FOCUS = "encrypted-raft-derived-grants"
 QUEPAXA_DERIVED_FOCUS = "encrypted-quepaxa-derived-grants"
@@ -119,14 +304,19 @@ DERIVED_BACKENDS = {
     RAFT_DERIVED_FOCUS: "encrypted-raft",
     QUEPAXA_DERIVED_FOCUS: "encrypted-quepaxa",
 }
+DATA_ACCOUNT_FOCUS = "data-account-rotation"
+DATA_ACCOUNT_VOTERS = {4: "primary", 5: "metadata", 6: "accounts"}
 VOLUME_FOCUSES = (
+    DATA_ACCOUNT_FOCUS,
     PEER_DISK_FOCUS,
-    *RELEASE_FOCUSES,
+    *RELEASE_VOLUME_FOCUSES,
     DERIVED_FOCUS,
     STANDBY_FOCUS,
     ROTATION_FOCUS,
+    MANAGED_SQL_FOCUS,
     "managed-encrypted-checkpoints",
     REPLICA_FOCUS,
+    SECONDARY_FOCUS,
     SESSION_FOCUS,
     CONTINUITY_FOCUS,
     NATIVE_FOCUS,
@@ -137,7 +327,15 @@ VOLUME_FOCUSES = (
 PEER_CASES = {
     "test_metadata_raft_requires_post_quantum_tls": ("checkpoint", "hosted-agents"),
     "test_data_raft_requires_post_quantum_tls": ("data-only", "full-cluster"),
+    "test_data_raft_rolling_peer_tls": (None,),
     "test_quepaxa_peers_require_post_quantum_tls": ("cold", "rolling"),
+}
+# Backend and shard count for every remounted cluster. The rolling
+# profiles use the same one-shard workload on both engines.
+PEER_STORAGE = {
+    "test_data_raft_requires_post_quantum_tls": ("raft", 3),
+    "test_data_raft_rolling_peer_tls": ("raft", 1),
+    "test_quepaxa_peers_require_post_quantum_tls": ("quepaxa", 1),
 }
 # Independent expectations for the TLS group, test certificate and outcome.
 ISSUER_PROFILES = {
@@ -206,28 +404,42 @@ VERIFIER_ARCHIVE = {
         "test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash": (None,),
     },
     "test_cli": {"test_released_store_root_proof_status_only": (None,)},
+    "test_released_root_proofs": {
+        "test_released_receipts_verify_only_with_original_enrollment": (
+            "child-fk",
+            "fk-child",
+        ),
+    },
+    "test_released_enrollment_archive": {
+        "test_released_enrollment_and_hybrid_successor": ("child", "fk"),
+    },
     "test_checkpoint_verifier_archive": {
         "test_checkpoint_verifier_archive_roundtrip": (None,),
         "test_checkpoint_verifier_archive_requires_original_digest": (None,),
         "test_checkpoint_verifier_archive_preserves_activation_boundary": (None,),
+        "test_checkpoint_verifier_archive_binds_enrollment_to_membership": (None,),
         "test_checkpoint_verifier_archive_rejects_invalid_pairs": (None,),
         "test_checkpoint_verifier_archive_retains_both_root_generations": (None,),
         "test_checkpoint_verifier_archive_pins_one_root_across_promotion": (None,),
+        "test_checkpoint_verifier_archive_pins_same_root_pq_generation": ("0", "1"),
+        "test_checkpoint_verifier_archive_requires_matching_policy_rows": (None,),
+        "test_checkpoint_verifier_archive_validates_managed_rollouts": (None,),
     },
 }
 
 
+QUEPAXA_STATEMENT_CASES = frozenset(
+    "test_context_sources_auth.py::test_statement_producer_uses_current_owner_and_api_key_filters"
+    f"[encrypted-quepaxa-{shards}]"
+    for shards in (1, 3)
+)
+
+
 def derived_matrix(backend):
-    variants = {
-        "context_asset_point_projection_requires_source_access": (backend,),
-        "context_sources_honor_auth_and_row_policies": (backend,),
-        "retrieval_rechecks_grant_before_retry_and_fallback": (backend,),
-        "retrieval_rechecks_grant_after_model_call": (
-            f"revoked-{backend}",
-            f"regranted-{backend}",
-            f"ranked-revoked-{backend}",
-            f"ranked-regranted-{backend}",
-        ),
+    planner = {
+        "test_query_builder_revocation": {
+            "test_query_builder_revocation_across_tool_turns": (backend,),
+        },
     }
     replicated = {
         name: (f"1-{backend}", f"3-{backend}")
@@ -238,65 +450,86 @@ def derived_matrix(backend):
             "graph_target_rechecks_its_own_artifact_sources",
         )
     }
+    replicated["context_asset_point_projection_requires_source_access"] = (backend,)
+    replicated["context_sources_honor_auth_and_row_policies"] = (backend,)
+    replicated["statement_producer_uses_current_owner_and_api_key_filters"] = (
+        f"{backend}-1",
+        f"{backend}-3",
+    )
+    replicated["retrieval_rechecks_grant_before_retry_and_fallback"] = (backend,)
+    replicated["lineage_wait_loses_admission"] = (
+        f"regrant-{backend}",
+        f"withdraw-key-{backend}",
+        f"move-row-{backend}",
+    )
     replicated["artifact_row_filter_checks_bound_source_image"] = tuple(
         f"{backend}-{source}"
         for source in ("document", "graph", "query", "ordered", "truncated")
     )
-    ranked_case = "ranked_snapshot_descendant_requires_unfiltered_source_access"
-    inherited = ("graph", "generated_index", "generated_live", "generated_graph")
+    ranked = ("none",)
+    if backend in ("encrypted-raft", "encrypted-quepaxa"):
+        replicated["shuffle_join_rechecks_right_row_grants"] = (backend,)
+        replicated["generated_graph_and_ranked_index_recheck_source_grants"] += (
+            f"ranked-graph-{backend}",
+        )
+        ranked += (
+            "term",
+            "boolean",
+            "unproven",
+            "multiple",
+            "partial",
+            "document",
+            "live",
+            "generated_hit",
+            "generated_document",
+            "graph",
+            "generated_index",
+            "generated_live",
+            "generated_graph",
+        )
+    replicated["ranked_snapshot_descendant_requires_unfiltered_source_access"] = tuple(
+        f"{backend}-{source}" for source in ranked
+    )
     if backend == "encrypted-quepaxa":
-        replicated[ranked_case] = tuple(f"{backend}-{source}" for source in inherited)
+        planner["test_query_builder_revocation"][
+            "test_query_builder_coordinated_revocation"
+        ] = (backend,)
         for name in (
             "artifact_vector_search_requires_source_access",
             "generated_graph_and_ranked_index_recheck_source_grants",
         ):
             replicated[name] += (f"3-populated-{backend}",)
         return {
+            **planner,
             "test_context_sources_auth": {
                 **{f"test_{name}": values for name, values in replicated.items()},
                 "test_encrypted_write_during_producer_backfill": (backend,),
                 "test_vector_backfill_with_unrelated_rows": (backend,),
                 "test_generated_chunk_replay_after_skipped_backfill": (backend,),
-                "test_retrieval_rechecks_grant_before_retry_and_fallback": (backend,),
                 "test_quepaxa_retrieval_revocation": tuple(
                     f"{mode}-{change}-{backend}"
                     for mode in ("direct", "ranked")
                     for change in ("revoked", "regranted")
                 ),
-            }
+            },
         }
-    variants.update(replicated)
-    variants["statement_producer_uses_current_owner_and_api_key_filters"] = (
-        f"{backend}-1",
-        f"{backend}-3",
+    replicated["retrieval_rechecks_grant_after_model_call"] = (
+        f"revoked-{backend}",
+        f"regranted-{backend}",
+        f"ranked-revoked-{backend}",
+        f"ranked-regranted-{backend}",
     )
-    ranked = ["none"]
     if backend == "encrypted-volume":
-        variants["hierarchy_unit_scope_preserves_independent_source_grants"] = (
+        replicated["hierarchy_unit_scope_preserves_independent_source_grants"] = (
             backend,
         )
     else:
-        variants["encrypted_write_during_producer_backfill"] = (backend,)
-        variants["lineage_wait_loses_admission_across_regrant"] = (backend,)
-        ranked.extend(
-            (
-                "term",
-                "boolean",
-                "unproven",
-                "multiple",
-                "partial",
-                "document",
-                "live",
-                "generated_hit",
-                "generated_document",
-                *inherited,
-            )
-        )
-    variants[ranked_case] = tuple(f"{backend}-{source}" for source in ranked)
+        replicated["encrypted_write_during_producer_backfill"] = (backend,)
     return {
+        **planner,
         "test_context_sources_auth": {
-            f"test_{name}": values for name, values in variants.items()
-        }
+            f"test_{name}": values for name, values in replicated.items()
+        },
     }
 
 
@@ -309,6 +542,11 @@ TENANT_STORAGE_ROUTES = {
 FOCUSED = {
     **{focus: derived_matrix(backend) for focus, backend in DERIVED_BACKENDS.items()},
     VERIFIER_FOCUS: VERIFIER_ARCHIVE,
+    DATA_ACCOUNT_FOCUS: {
+        "test_data_auth_rotation": {
+            "test_data_voter_account_rotation": ("raft", "quepaxa")
+        }
+    },
     RAFT_UPGRADE_FOCUS: {
         "test_backup_restore": {
             "test_released_plaintext_raft_verifier_upgrade": tuple(
@@ -318,11 +556,32 @@ FOCUSED = {
             )
         },
     },
+    INDEX_UPGRADE_FOCUS: {
+        "test_backup_restore": {
+            "test_released_plaintext_raft_indexed_recovery": tuple(
+                f"{backend}-{kind}"
+                for backend in ("raft", "quepaxa")
+                for kind in ("document", "relational")
+            )
+        },
+    },
+    AUTH_UPGRADE_FOCUS: {
+        "test_standby": {"test_released_auth_store_upgrade": (None,)},
+    },
+    DIRECTORY_UPGRADE_FOCUS: {
+        "test_auth": {
+            "test_released_auth_directory_enrollment": ("offline", "serve"),
+        },
+        "test_lake_sql": {
+            "test_released_workflow_directory_enrollment": ("offline", "serve"),
+        },
+    },
     STANDBY_UPGRADE_FOCUS: {
         "test_standby": {"test_released_plaintext_standby_verifier_upgrade": (None,)},
     },
     STANDBY_FOCUS: {
         "test_standby": {
+            STANDBY_METADATA_CASE: (None,),
             "test_standby_promotion_preserves_context_vectors": (None,),
             "test_standby_promotion_preserves_artifact_source_access": (None,),
             "test_standby_promotion_preserves_ranked_graph_grants": (None,),
@@ -330,8 +589,17 @@ FOCUSED = {
     },
     ROTATION_FOCUS: {
         "test_managed_enrollment": {
-            "test_live_replica_rotation_waits_for_quorum": (None,),
+            "test_live_replica_rotation_waits_for_quorum": ("raft", "quepaxa"),
         }
+    },
+    MANAGED_SQL_FOCUS: {
+        "test_managed_enrollment": {
+            MANAGED_COLUMN_CASE: MANAGED_COLUMN_ROLES,
+            MANAGED_RANGE_CASE: (None,),
+        },
+    },
+    RESTORE_FOCUS: {
+        "test_backup_restore": {test: ("quepaxa",) for test in RESTORE_PROFILES}
     },
     SESSION_FOCUS: {"test_backup_restore": SESSION_CASES},
     CONTINUITY_FOCUS: {
@@ -339,8 +607,15 @@ FOCUSED = {
     },
     OWNER_FOCUS: {"test_sql_boot_enrollment": OWNER_CASES},
     GO_TLS_FOCUS: {"test_post_quantum_ingress": GO_TLS_CASES},
+    CLUSTER_RELAY_FOCUS: {"test_post_quantum_ingress": {CLUSTER_RELAY_TEST: (None,)}},
     ISSUER_FOCUS: {"test_auth": ISSUER_CASES},
+    S3_FOCUS: S3_CASES,
     RANKED_FOCUS: {"test_auth": {RANKED_CASE: tuple(RANKED_PROOFS)}},
+    REMOTE_DOCUMENT_FOCUS: {
+        "test_remote_document_revocation": {
+            "test_remote_document_grant_revocation": ("raft", "quepaxa")
+        }
+    },
     TENANT_VOLUME_FOCUS: {
         "test_tenant_failover": {
             "test_mounted_tenant_streamed_snapshot": tuple(TENANT_STORAGE_ROUTES),
@@ -374,14 +649,9 @@ FOCUSED = {
     },
     PEER_FOCUS: {"test_post_quantum_ingress": PEER_CASES},
     PEER_DISK_FOCUS: {
-        "test_post_quantum_ingress": {
-            test: PEER_CASES[test]
-            for test in (
-                "test_data_raft_requires_post_quantum_tls",
-                "test_quepaxa_peers_require_post_quantum_tls",
-            )
-        },
+        "test_post_quantum_ingress": {test: PEER_CASES[test] for test in PEER_STORAGE},
     },
+    SIGNED_NATIVE_FOCUS: SIGNED_NATIVE,
     NATIVE_FOCUS: {
         "test_backup_restore": {
             **{
@@ -396,7 +666,37 @@ FOCUSED = {
             ),
         },
     },
+    SECONDARY_FOCUS: {
+        "test_backup_restore": {
+            f"test_encrypted_{case}": tuple(variants)
+            for case, variants in SECONDARY_PROFILES.items()
+        },
+    },
     REPLICA_FOCUS: {
+        "test_encrypted_direct_merge": {
+            "test_encrypted_direct_merge_cold_restart": ("raft", "quepaxa"),
+        },
+        "test_encrypted_mixed_split": {
+            "test_encrypted_mixed_split_cold_restart": (
+                "raft",
+                "quepaxa",
+                "raft-rejoin",
+                "quepaxa-rejoin",
+            ),
+        },
+        "test_encrypted_mixed_merge": {
+            "test_encrypted_mixed_merge_rejoin": ("raft", "quepaxa", "quepaxa-atomic"),
+            "test_encrypted_guarded_merge_adoption_restarts": ("guarded_adoption",),
+        },
+        "test_encrypted_merge_access": {
+            "test_encrypted_guarded_merge_row_grants": (None,),
+        },
+        "test_encrypted_split_access": {
+            "test_encrypted_split_row_grants": (None,),
+        },
+        "test_encrypted_mixed_rejoin": {
+            "test_encrypted_mixed_index_rejoin": ("raft", "quepaxa"),
+        },
         "test_tenant_failover": {
             "test_encrypted_tenant_document_grant_withdrawal": (None,),
             "test_encrypted_tenant_policy_transfer": (
@@ -408,6 +708,7 @@ FOCUSED = {
         },
         "test_backup_restore": {
             "test_encrypted_quepaxa_metadata_sessions": (None,),
+            RESTORE_DRAIN: ("quepaxa",),
             **SESSION_CASES,
             "test_encrypted_raft_rolling_catalog_rotation": (None,),
             "test_encrypted_quepaxa_rolling_catalog_rotation": (None,),
@@ -420,10 +721,17 @@ FOCUSED = {
             "test_encrypted_lost_volume_recovery": (
                 "raft-document",
                 "raft-relational",
+                "quepaxa-restore-document",
+                "quepaxa-restore-relational",
                 "quepaxa-document",
                 "quepaxa-relational",
             ),
-            "test_encrypted_chained_replacement": ("raft", "quepaxa"),
+            "test_encrypted_chained_replacement": (
+                "raft",
+                "raft-mixed",
+                "quepaxa",
+                "quepaxa-mixed",
+            ),
             "test_encrypted_vector_lost_volume": (
                 "raft-generated",
                 "raft-leann",
@@ -434,6 +742,7 @@ FOCUSED = {
                 "quepaxa-leann",
                 "quepaxa-mixed",
                 "quepaxa-mixed-buffer",
+                "quepaxa-mixed-cold",
                 "quepaxa-chunked",
             ),
             "test_encrypted_raft_replacement_voter": (
@@ -480,6 +789,12 @@ SERVER = {
     "test_auth": ISSUER_CASES,
     **VERIFIER_ARCHIVE,
     **MANAGED_CHECKPOINTS,
+    **SIGNED_NATIVE,
+    # Both suites have selectors in test_managed_enrollment.
+    "test_managed_enrollment": {
+        **MANAGED_CHECKPOINTS["test_managed_enrollment"],
+        **SIGNED_NATIVE["test_managed_enrollment"],
+    },
     "test_post_quantum_ingress": {
         **GO_TLS_CASES,
         **PEER_CASES,
@@ -490,7 +805,7 @@ SERVER = {
             "hybrid-mldsa87",
         ),
     },
-    "test_local_s3_transport": {"test_local_strict_s3_transport": (None,)},
+    **S3_CASES,
     "test_lake_sql": {
         "test_lake_kms_mount_reuses_authenticated_unwrap": ("https", "strict-pq"),
         "test_lake_cache_kms_rotation": tuple(
@@ -507,15 +822,6 @@ SERVER = {
             "quepaxa",
             "plaintext-upgrade",
             "released-upgrade",
-        ),
-    },
-}
-SIGNED_SERVER = {
-    **SERVER,
-    "test_hosted_backup_signers": {
-        "test_hosted_native_backup_round_trips_with_two_signatures": (
-            "data",
-            "metadata",
         ),
     },
 }
@@ -568,6 +874,23 @@ def expected_cases(matrix):
     }
 
 
+def selected_cases(matrix, selection):
+    expected = expected_cases(matrix)
+    if selection is None:
+        return expected
+    requested = set(selection)
+    if not requested or len(requested) != len(selection):
+        raise ValueError("expected distinct, nonempty case selection")
+    if unknown := requested - expected:
+        raise ValueError(f"unknown cases for this focus: {sorted(unknown)}")
+    return requested
+
+
+SIGNED_NATIVE_CASES = expected_cases(SIGNED_NATIVE)
+MANIFEST_EVIDENCE = {
+    "native_manifest_signatures": "ML-DSA-87+SLH-DSA-SHA2-256s",
+    "native_manifest_verifier": "independent",
+}
 CUTOVER_CASE = (
     "test_hosted_backup_signers.py::"
     "test_hosted_native_backup_round_trips_with_two_signatures[metadata]"
@@ -602,6 +925,38 @@ TENANT_FLEET_COLD = {
     ).items()
 }
 TENANT_VOLUME_CASES = expected_cases(FOCUSED[TENANT_VOLUME_FOCUS])
+# A standalone subset must still carry the same mount evidence. Some IDs
+# also belong to a regular, unmounted focus. Those use the runner's mode.
+VOLUME_ONLY_CASES = frozenset(
+    case for focus in VOLUME_FOCUSES for case in expected_cases(FOCUSED[focus])
+).difference(
+    expected_cases(SERVER),
+    *(
+        expected_cases(matrix)
+        for focus, matrix in FOCUSED.items()
+        if focus not in VOLUME_FOCUSES
+    ),
+)
+# A report can contain a subset of a focus. Bind each receipt to the
+# producing case, retaining mounted mode for IDs shared with ordinary runs.
+DERIVED_STORAGE_CASES = {
+    name: backend
+    for focus, backend in (
+        (RAFT_DERIVED_FOCUS, "Raft"),
+        (QUEPAXA_DERIVED_FOCUS, "QuePaxa"),
+    )
+    for name in expected_cases(FOCUSED[focus])
+}
+DATA_ACCOUNT_CASES = expected_cases(FOCUSED[DATA_ACCOUNT_FOCUS])
+PEER_DISK_CASES = expected_cases(FOCUSED[PEER_DISK_FOCUS])
+MANAGED_SQL_CASES = expected_cases(FOCUSED[MANAGED_SQL_FOCUS])
+ROTATION_CASES = expected_cases(FOCUSED[ROTATION_FOCUS])
+RANKED_CASES = expected_cases(FOCUSED[RANKED_FOCUS])
+REMOTE_DOCUMENT_CASES = expected_cases(FOCUSED[REMOTE_DOCUMENT_FOCUS])
+ARCHIVE_REMOUNT_CASES = expected_cases(FOCUSED[NATIVE_FOCUS])
+STANDBY_REMOUNT_CASES = expected_cases(FOCUSED[STANDBY_FOCUS]) | expected_cases(
+    FOCUSED[STANDBY_UPGRADE_FOCUS]
+)
 TENANT_CHAIN_CASES = {
     f"test_tenant_failover.py::test_protected_tenant_chain_receipt[{route}]": endpoints
     for route, endpoints in TENANT_STORAGE_ROUTES.items()
@@ -660,6 +1015,13 @@ CONTINUITY_BACKENDS = {
 
 
 RELAY_CASE = "test_post_quantum_ingress.py::test_strict_tls_relay_verifies_both_http_and_pgwire_hops"
+CLUSTER_RELAY_CASE = f"test_post_quantum_ingress.py::{CLUSTER_RELAY_TEST}"
+RELAY_FRONTEND_CONTROLS = {
+    f"relay_frontend.{profile}.{channel}.{control}": "handshake failure"
+    for profile in ("valid", "edge-successor-only")
+    for channel in ("api", "pgwire")
+    for control in ("classical-group", "weaker-group", "classical-signature")
+}
 RELAY_ALLOWED = (
     "valid",
     "mutual",
@@ -681,25 +1043,39 @@ RELAY_DENIED = (
 )
 
 
-def relay_measurements(case, name):
+def relay_measurements(case, name, pending):
     # Each property is a complete HAProxy session. Never combine a frontend
     # from one connection with a backend observed on another.
+    if name not in (RELAY_CASE, CLUSTER_RELAY_CASE):
+        return {}
+    # A failed edge handshake never opens an upstream connection. It has
+    # its own receipt, separate from a relay's rejected upstream session.
+    clustered = name == CLUSTER_RELAY_CASE
+    required = (
+        {"relay_cluster": "raft-3x3", **RELAY_FRONTEND_CONTROLS} if clustered else {}
+    )
     profiles = (*RELAY_ALLOWED, *RELAY_DENIED)
     sessions = {}
     for prop in case.findall("./properties/property"):
         key = prop.get("name", "")
-        if not key.startswith("relay_session."):
+        if not key.startswith("relay_"):
             continue
+        pending.discard(prop)
+        if not key.startswith("relay_session."):
+            if key not in required or prop.get("value") != required.pop(key):
+                raise ValueError(f"invalid or duplicate relay control: {key}")
+            continue
+        if key.count(".") != 2:
+            raise ValueError(f"invalid relay session name: {key}")
         _, profile, channel = key.split(".")
         if (
-            name != RELAY_CASE
-            or profile not in profiles
+            profile not in profiles
             or channel not in ("api", "pgwire")
             or channel in sessions.setdefault(profile, {})
         ):
             raise ValueError(f"unexpected or duplicate relay session: {key}")
         fields = prop.get("value", "").split()
-        if len(fields) != 11 or fields[:3] != ["relay", channel + "~", channel]:
+        if len(fields) != 13 or fields[:3] != ["relay", channel + "~", channel]:
             raise ValueError(f"invalid relay session: {key}")
         (
             tls,
@@ -710,19 +1086,28 @@ def relay_measurements(case, name):
             termination,
             cipher,
             upstream_cipher,
+            alpn,
+            upstream_alpn,
         ) = fields[3:]
+        expected_alpn = "postgresql" if channel == "pgwire" else "http/1.1"
         if (
             tls != "TLSv1.3"
+            or alpn != expected_alpn
             or group.upper() != "SECP384R1MLKEM1024"
             or cipher != "TLS_AES_256_GCM_SHA384"
         ):
             raise ValueError(f"invalid relay frontend: {key}")
-        observation = {"frontend": dict(protocol=tls, group=group, cipher=cipher)}
+        observation = {
+            "frontend": dict(
+                protocol=tls, group=group, cipher=cipher, alpn_protocol=alpn
+            )
+        }
         if profile in RELAY_ALLOWED:
             if (
                 upstream_tls != tls
                 or upstream_group.upper() != group.upper()
                 or upstream_cipher != cipher
+                or upstream_alpn != expected_alpn
                 or not sent.isascii()
                 or not sent.isdecimal()
                 or len(sent) > 20
@@ -730,7 +1115,10 @@ def relay_measurements(case, name):
             ):
                 raise ValueError(f"invalid relay upstream: {key}")
             observation["upstream"] = dict(
-                protocol=upstream_tls, group=upstream_group, cipher=upstream_cipher
+                protocol=upstream_tls,
+                group=upstream_group,
+                cipher=upstream_cipher,
+                alpn_protocol=upstream_alpn,
             )
         else:
             # Failed certificate checks can still log a cipher. Never report
@@ -740,13 +1128,19 @@ def relay_measurements(case, name):
             observation["upstream"] = {"rejected": True}
         observation["response_bytes"] = int(sent)
         sessions[profile][channel] = observation
-    if name != RELAY_CASE:
-        return {}
+    if required:
+        raise ValueError(f"missing relay controls: {sorted(required)}")
     if any(
         sessions.get(profile, {}).keys() != {"api", "pgwire"} for profile in profiles
     ):
         raise ValueError("missing relay sessions")
-    return {"relay_sessions": sessions}
+    measurements = {"relay_sessions": sessions}
+    if clustered:
+        measurements.update(
+            relay_cluster="raft-3x3",
+            relay_frontend_rejections=sorted(RELAY_FRONTEND_CONTROLS),
+        )
+    return measurements
 
 
 def session_measurements(case, name):
@@ -981,74 +1375,700 @@ def issuer_measurements(case, name):
     }
 
 
-def verify_results(path, matrix, *, require_volume=False):
-    expected = expected_cases(matrix)
-    archive_marker = "encrypted_archive_destination_remount"
-    checkpoint_marker = "encrypted_checkpoint_volume"
-    standby_marker = "encrypted_standby_verifier_remount"
-    marker = None
-    if matrix == FOCUSED[NATIVE_FOCUS]:
-        marker = archive_marker
-    elif matrix in (FOCUSED[STANDBY_FOCUS], FOCUSED[STANDBY_UPGRADE_FOCUS]):
-        marker = standby_marker
-    elif require_volume or matrix in (
-        FOCUSED[RAFT_UPGRADE_FOCUS],
-        FOCUSED[DERIVED_FOCUS],
-        FOCUSED[ROTATION_FOCUS],
-        FOCUSED[REPLICA_FOCUS],
-        FOCUSED[SESSION_FOCUS],
-        FOCUSED[CONTINUITY_FOCUS],
-        FOCUSED[TENANT_FOCUS],
-        FOCUSED[TENANT_VOLUME_FOCUS],
-        FOCUSED[OWNER_FOCUS],
-        FOCUSED[PEER_DISK_FOCUS],
+def query_revocation_steps(test):
+    """Pin the release boundaries exercised by each query fixture.
+
+    A 200 records a checked response or a committed stream whose final event
+    the client verified. A withdrawn credential must retry with 401.
+    """
+    name, _, variant = test.partition("[")
+    variant = variant.removesuffix("]")
+    denied = ("403",)
+    withdrawn = ("401:401", "403:401")
+    if name == "test_remote_document_grant_revocation":
+        # Each completed owner response is withheld, then the same key
+        # must see the narrowed and restored rows on fresh owner reads.
+        return {
+            "point-filter": ("403:404:200:200",),
+            "ranked-filter": ("403:200:200",),
+        }
+    if name == "test_shuffle_join_rechecks_right_row_grants":
+        return {
+            # The withheld join precedes fresh reads of the narrowed and
+            # restored row sets under the same credential.
+            "shuffle-left": ("403:200:200",),
+            # Denied JSON, fresh narrowed page, interrupted SSE and restored
+            # page. The client verifies the terminal error after SSE opens.
+            "shuffle-generation": ("403:200:200:200",),
+            "shuffle-regrant": denied,
+            "shuffle-key": withdrawn,
+        }
+    if name == "test_generated_graph_and_ranked_index_recheck_source_grants":
+        return {
+            "text-walk": denied,
+            "dense_seed": denied,
+            "sparse_seed": denied,
+            "snippet-walk": denied,
+            "snippet-match-key": withdrawn,
+        }
+    if name == "test_artifact_vector_search_requires_source_access":
+        steps = {
+            "embedding-role": ("403:403:403",),
+            "embedding-key": withdrawn,
+            "embedding-regrant": denied,
+            "sparse-regrant": denied,
+            "nested-embedding": denied,
+            "sparse-key": withdrawn,
+        }
+        if variant in ("3-encrypted-raft", "3-encrypted-quepaxa"):
+            steps["summary"] = ("403:200:403",)
+        return steps
+    if name in (
+        "test_retrieval_rechecks_grant_after_model_call",
+        "test_quepaxa_retrieval_revocation",
     ):
-        marker = checkpoint_marker
+        steps = {"generation": ("403:200",)}
+        if "regranted-" in variant:
+            steps["generation-regrant"] = ("403:200",)
+            if variant.startswith("ranked-"):
+                for step in ("role-filter", "membership"):
+                    steps[step] = ("403:403",)
+                    steps[f"{step}-stream"] = ("200:200",)
+        else:
+            steps["generation-key"] = withdrawn
+            steps["generation-stream-key"] = ("200:401",)
+        return steps
+    if name == "test_retrieval_rechecks_grant_before_retry_and_fallback":
+        return {
+            "retry-regrant": denied,
+            "retry-key": withdrawn,
+            "fallback-regrant": denied,
+            "fallback-key": withdrawn,
+        }
+    if name == "test_query_builder_revocation_across_tool_turns":
+        return {
+            "describe_table": denied,
+            "submit_query": denied,
+            "describe_table-key": withdrawn,
+            "submit_query-key": withdrawn,
+        }
+    if name == "test_query_builder_coordinated_revocation":
+        return dict.fromkeys(("describe_table", "submit_query"), ("403:403:403:403",))
+    if name in (
+        "test_standby_promotion_preserves_context_vectors",
+        "test_standby_promotion_preserves_ranked_graph_grants",
+    ):
+        vectors = name.endswith("_vectors")
+        steps = {
+            "pending-retrieval": ("401", "403"),
+            "pending-retrieval-stream": ("200",),
+        }
+        for role in ("primary", "promoted"):
+            steps[f"{role}-retry"] = ("401:401",) if vectors else ("401:401:401:401",)
+            if vectors:
+                # The same key loses one source row and its dependency
+                # report. Retrying the hybrid page must fail authorization.
+                steps[f"{role}-vector-row"] = ("404:404:403",)
+                # A blanket denial must not hide loss of the point grant
+                # for the row published through the replication stream.
+                steps[f"{role}-vector-point"] = ("200:200",)
+            else:
+                steps[f"{role}-ranked-key"] = ("401",)
+                # The withdrawn key cannot start either request. Its sibling
+                # can authenticate but cannot resume the old signed plan.
+                steps[f"{role}-research-resume"] = ("401:401:400:200",)
+        if vectors:
+            steps["embedding-key"] = withdrawn
+            steps["summary-key"] = ("200:401:401",)
+        else:
+            steps["disconnected-key"] = ("503:401:503:404:401",)
+            steps["pending-research"] = ("401", "403")
+            steps["pending-research-stream"] = ("401", "403", "200")
+        return steps
+    return {}
+
+
+def query_revocations(case, unmatched):
+    test = case.get("name")
+    expected = query_revocation_steps(test)
+    observed = {}
+    for prop in case.findall("./properties/property"):
+        key = prop.get("name", "")
+        if not key.startswith("query_revocation"):
+            continue
+        step = key.removeprefix("query_revocation.")
+        valid = {f"{test}:{row}": row for row in expected.get(step, ())}
+        value = prop.get("value")
+        if step in observed or value not in valid:
+            raise ValueError(f"invalid query revocation evidence: {test}/{step}")
+        unmatched.remove(prop)
+        observed[step] = [int(status) for status in valid[value].split(":")]
+    if missing := expected.keys() - observed.keys():
+        raise ValueError(f"missing query revocation evidence: {test}/{sorted(missing)}")
+    return observed
+
+
+def remote_document_grants(case, backend, unmatched):
+    # Keep both changes and the retry bound to the same remote read surface.
+    # A deleted key may be rejected by authentication or the release check.
+    observations = {}
+    for prop in case.findall("./properties/property"):
+        key = prop.get("name", "")
+        if not key.startswith("remote_document_grant"):
+            continue
+        surface = key.removeprefix("remote_document_grant.")
+        owner = REMOTE_DOCUMENT_STATUS.get(surface)
+        method = "GET" if surface in ("get_present", "get_missing") else "POST"
+        valid = {
+            f"{backend}:{method}:{owner}:403:{status}:401": status
+            for status in (401, 403)
+        }
+        value = prop.get("value")
+        if owner is None or surface in observations or value not in valid:
+            raise ValueError(
+                f"invalid remote document grant evidence: {backend}/{surface}"
+            )
+        unmatched.remove(prop)
+        observations[surface] = {
+            "owner_method": method,
+            "owner_status": owner,
+            "filter_replacement_status": 403,
+            "key_withdrawal_status": valid[value],
+            "key_retry_status": 401,
+        }
+    if missing := REMOTE_DOCUMENT_STATUS.keys() - observations.keys():
+        raise ValueError(
+            f"missing remote document grant evidence: {backend}/{sorted(missing)}"
+        )
+    return observations
+
+
+def managed_sql_grants(case, unmatched):
+    test = case.get("name")
+    properties = case.findall("./properties/property[@name='managed_sql_grant']")
+    checks = [prop.get("value") for prop in properties]
+    if checks != MANAGED_SQL_CHECKS.get(test):
+        raise ValueError(f"missing or invalid managed SQL grant evidence: {test}")
+    unmatched.difference_update(properties)
+    try:
+        elapsed = float(case.get("time", "nan"))
+    except ValueError as exc:
+        raise ValueError(f"invalid managed SQL elapsed time: {test}") from exc
+    if not math.isfinite(elapsed) or elapsed <= 0:
+        raise ValueError(f"invalid managed SQL elapsed time: {test}")
+    return {"checks": checks, "elapsed_seconds": elapsed}
+
+
+def mixed_index_recovery(case, name, unmatched):
+    """Reconcile stopped stores, interrupted quorums and the final cold reads."""
+    message = f"invalid mixed index recovery evidence: {name}"
+    props = case.findall("./properties/property[@name='mixed_index_recovery']")
+    if (
+        len(props) != 1
+        or case.find("./properties/property[@name='index_storage_only']") is not None
+    ):
+        raise ValueError(message)
+    try:
+        row = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
+        # Compare JSON types exactly. A boolean or float cannot attest a count.
+        observed = json.dumps(row, sort_keys=True)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(message) from exc
+
+    backend, phase = MIXED_INDEX_CASES[name]
+    # Group IDs are assigned at runtime. Their order follows the verified
+    # key ranges, so a merged receiver owns two sources and its neighbor one.
+    sizes = {
+        "split": (1, 1),
+        "split-rejoin": (1, 1),
+        "merge": (2, 1),
+        "rollback": (1, 1, 1),
+        "rotation": (3,),
+    }[phase]
+    if not isinstance(row, dict):
+        raise ValueError(message)
+    groups = row.get("groups")
+    restarts = row.get("restarts")
+    if (
+        not isinstance(groups, list)
+        or len(groups) != len(sizes)
+        or any(type(group) is not int or not 0 < group < 2**64 for group in groups)
+        or len(set(groups)) != len(groups)
+        or type(restarts) is not int
+        or not 1 <= restarts <= 4
+    ):
+        raise ValueError(message)
+
+    def postings(voters, *, before_insert=False):
+        probes = []
+        for group, count in zip(groups, sizes, strict=True):
+            counts = {"profiles": count, "generated": count}
+            if phase.startswith("split"):
+                counts["terms"] = count
+            if phase == "rotation":
+                # Only the first cold majority precedes the extra authored row.
+                counts = {"profiles": 2 if before_insert else 3, "generated": 2}
+            probes.extend([group, node, counts] for node in voters)
+        return sorted(probes)
+
+    quorums = []
+    if phase == "rotation":
+        quorums.append(postings((4, 6), before_insert=True))
+    if phase != "split":
+        quorums.append(postings((5, 6)))
+    cold = postings((4, 5, 6))
+    expected = {
+        "case": case.get("name"),
+        "backend": backend,
+        "groups": groups,
+        "restarts": restarts,
+        "stopped": [probe[:2] for probe in cold],
+        "rotated": [probe[:2] for probe in cold] if phase == "rotation" else [],
+        "quorums": quorums,
+        "cold": cold,
+    }
+    if phase == "rotation":
+        # Require a readable surviving pair at each stop, then verify the
+        # returning replica before another voter can lose its old key.
+        expected["rotation_checks"] = [
+            {
+                "voter": 6,
+                "envelopes": 6,
+                "surviving": postings((4, 5), before_insert=True),
+                "reopened": quorums[0],
+            },
+            {"voter": 4, "envelopes": 6, "surviving": quorums[1], "reopened": cold},
+            {
+                "voter": 5,
+                "envelopes": 6,
+                "surviving": postings((4, 6)),
+                "reopened": cold,
+            },
+        ]
+    if observed != json.dumps(expected, sort_keys=True):
+        raise ValueError(message)
+    unmatched.remove(props[0])
+    return row
+
+
+def quepaxa_restore(case, profile, unmatched):
+    """Validate worker handoff and all three protected ranges after reopen."""
+    error = "invalid QuePaxa restore evidence"
+    props = case.findall("./properties/property[@name='quepaxa_restore']")
+    if len(props) != 1:
+        raise ValueError(error)
+    try:
+        report = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(error) from exc
+    if not isinstance(report, dict) or report.keys() != {
+        "assignments",
+        "terminal_attempt",
+        "placements",
+        "verified_directories",
+        "cold",
+        "rows",
+    }:
+        raise ValueError(error)
+    voters, replicas, workers = profile
+
+    def positive(value):
+        return type(value) is int and 0 < value < 2**64
+
+    def records(key, count, width):
+        rows = report[key]
+        if (
+            not isinstance(rows, list)
+            or len(rows) != count
+            or any(
+                not isinstance(row, list)
+                or len(row) != width
+                or not all(map(positive, row))
+                for row in rows
+            )
+        ):
+            raise ValueError(error)
+        return rows
+
+    assignments = records("assignments", workers, 3)
+    terminal = report["terminal_attempt"]
+    if not positive(terminal) or any(owner > 3 for owner, _, _ in assignments):
+        raise ValueError(error)
+    if workers and terminal <= assignments[0][2]:
+        raise ValueError(error)
+    if workers == 2:
+        old, new = assignments
+        if old[0] == new[0] or old[1] >= new[1] or not old[2] < new[2] <= terminal:
+            raise ValueError(error)
+
+    placements = records("placements", 3 * replicas, 2)
+    rosters = {}
+    for group, node in placements:
+        if node not in range(4, 4 + voters):
+            raise ValueError(error)
+        rosters.setdefault(group, set()).add(node)
+    # Two root directories per node, then primary, change journal, WAL
+    # and applied state per assigned replica. Unassigned nodes count only once.
+    directories = report["verified_directories"]
+    rows = report["rows"]
+    if (
+        placements != sorted(placements)
+        or records("cold", 3 * replicas, 2) != placements
+        or len(rosters) != 3
+        or any(len(nodes) != replicas for nodes in rosters.values())
+        or (replicas < voters and len(set(map(frozenset, rosters.values()))) < 2)
+        or type(directories) is not int
+        or directories != 2 * voters + 4 * len(placements)
+        or not isinstance(rows, list)
+        or len(rows) != 2
+        or not valid_nonempty_pin(rows[0])
+        or rows[1] != rows[0]
+    ):
+        raise ValueError(error)
+    unmatched.remove(props[0])
+    return report
+
+
+def quepaxa_successors(case, restore, unmatched):
+    """Bind the cold successor pair and both replays to this restore handoff."""
+    error = "invalid QuePaxa restore successor evidence"
+    props = case.findall("./properties/property[@name='quepaxa_restore_successors']")
+    if len(props) != 1:
+        raise ValueError(error)
+    try:
+        report = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
+        receipt = report["receipt_sha256"]
+        updated = report["live"]["rows_sha256"]
+        written = report["post_write"]["rows_sha256"]
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise ValueError(error) from exc
+
+    # The replay key adds one row to the restored three. Replaying it
+    # cannot undo the later update. Only the final new write adds a fifth.
+    pins = [restore["rows"][0], receipt, updated, written]
+    if not all(map(valid_nonempty_pin, pins)) or len(set(pins)) != len(pins):
+        raise ValueError(error)
+    groups = sorted({group for group, _ in restore["placements"]})
+    # Retire 6, 5 and 4 in order. Stop 7 alongside all original processes.
+    # Only 8 and 9 serve reads before and after the cold restart.
+    placements = [
+        [[group, voter] for group in groups for voter in roster]
+        for roster in ((4, 5, 7), (4, 7, 8), (7, 8, 9))
+    ]
+    quorum = dict(
+        voters=[8, 9],
+        row_count=4,
+        rows_sha256=updated,
+        replay_status=201,
+        replay_sha256=receipt,
+    )
+    expected = dict(
+        restore_sha256=canonical_json_sha256(restore),
+        placements=placements,
+        stopped=[7, 8, 9],
+        receipt_sha256=receipt,
+        conflict_status=409,
+        live=quorum,
+        cold=quorum,
+        post_write=dict(voters=[8, 9], row_count=5, rows_sha256=written),
+    )
+    if json.dumps(report, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError(error)
+    unmatched.remove(props[0])
+    return report
+
+
+def checkpoint_replacement(case, catalog, unmatched):
+    """Reconcile the sealed prefix, the replaced slot and both cold reads."""
+    message = f"invalid managed checkpoint replacement evidence for {catalog}"
+    props = case.findall(
+        "./properties/property[@name='managed_checkpoint_replacement']"
+    )
+    if len(props) != 1:
+        raise ValueError(message)
+    try:
+        row = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(message) from exc
+    positions = ("group", "source", "alternate", "sealed", "rows")
+    rosters = ("previous", "successors", "revoked")
+    if (
+        not isinstance(row, dict)
+        or row.keys() != {"catalog", "cold_applied", *positions, *rosters}
+        or row["catalog"] != catalog
+    ):
+        raise ValueError(message)
+    for field in (*rosters, "cold_applied"):
+        values = row[field]
+        if not isinstance(values, list) or len(values) != (
+            2 if field == "cold_applied" else 3
+        ):
+            raise ValueError(message)
+        if any(type(n) is not int or not 0 < n < 2**64 for n in values):
+            raise ValueError(message)
+    if any(type(row[k]) is not int or not 0 < row[k] < 2**64 for k in positions):
+        raise ValueError(message)
+    before, after = row["previous"], row["successors"]
+    first, second = row["cold_applied"]
+    if (
+        before != sorted(set(before))
+        or after != sorted(set(after))
+        or set(before) | set(after) != {4, 5, 6, 7}
+        or sum(a != b for a, b in zip(before, after, strict=True)) != 1
+        or row["source"] not in before
+        or row["source"] not in after
+        or row["alternate"] not in before
+        or row["source"] == row["alternate"]
+        or not row["sealed"] < first < second
+        or row["revoked"] != after
+        or row["rows"] != 4
+    ):
+        raise ValueError(message)
+    unmatched.remove(props[0])
+    return row
+
+
+def managed_rotation_progress(receipts):
+    """Reconcile the three local Raft captures with the cold-roster write."""
+    message = "invalid local managed rotation evidence"
+    if len(receipts) != 3 or not all(receipts):
+        raise ValueError(message)
+    voters = []
+    seen = set()
+    previous_term = previous_index = 0
+    for receipt in receipts:
+        try:
+            row = json.loads(receipt)
+        except ValueError as exc:
+            raise ValueError(message) from exc
+        if (
+            not isinstance(row, list)
+            or len(row) != 6
+            or any(type(value) is not int or not 0 < value < 2**64 for value in row)
+        ):
+            raise ValueError(message)
+        group, voter, term, index, prefix, applied = row
+        if not voters:
+            cut = (group, prefix)
+        if (
+            (group, prefix) != cut
+            or voter not in (4, 5, 6)
+            or voter in seen
+            or term < previous_term
+            or index <= previous_index
+            or applied <= max(index, prefix)
+        ):
+            raise ValueError(message)
+        voters.append(
+            dict(voter=voter, cut_term=term, cut_index=index, applied=applied)
+        )
+        seen.add(voter)
+        previous_term, previous_index = term, index
+    return dict(group=group, recovered_prefix=prefix, voters=voters)
+
+
+# Only the responsible testcase can consume these properties. Index the
+# entire report so duplicate or misplaced evidence cannot hide alongside
+# a complete set of passing cases, including in a selected rerun.
+CASE_EVIDENCE = {
+    "relay_": "relay",
+    "native_manifest_": "native manifest",
+    "loopback_s3_": "loopback S3 TLS",
+    "managed_sql_grant": "managed SQL grant",
+    "mixed_index_recovery": "mixed index recovery",
+    "quepaxa_restore": "QuePaxa restore",
+    "quepaxa_statement_grants": "QuePaxa statement grant",
+    "managed_checkpoint_replacement": "managed checkpoint replacement",
+    "secondary_index_recovery": "secondary index",
+    "cold_data_account": "cold data account recovery",
+    "query_revocation": "query revocation",
+    "remote_document_grant": "remote document grant",
+    "ranked_revocation": "ranked revocation",
+    "peer_recovery": "peer recovery",
+}
+
+
+# These measurements are validated directly on each testcase. A duplicate
+# or contradictory copy elsewhere cannot be treated as diagnostic metadata.
+ARCHIVE_MARKER = "encrypted_archive_destination_remount"
+CHECKPOINT_MARKER = "encrypted_checkpoint_volume"
+STANDBY_MARKER = "encrypted_standby_verifier_remount"
+METADATA_MARKER = "encrypted_standby_metadata_key_remount"
+VOLUME_MARKERS = {ARCHIVE_MARKER, CHECKPOINT_MARKER, STANDBY_MARKER, METADATA_MARKER}
+DERIVED_MARKERS = {"raft_derived_storage", "quepaxa_derived_storage"}
+CASE_MEASUREMENTS = {
+    *VOLUME_MARKERS,
+    *DERIVED_MARKERS,
+    *CATALOG_CASES.values(),
+    *CUTOVER_METRICS,
+    "commit_disconnect",
+    "local_managed_rotation",
+}
+
+
+def index_case_evidence(report):
+    pending = {prefix: set() for prefix in CASE_EVIDENCE}
+    assigned = {
+        prop
+        for case in report.iter("testcase")
+        for prop in case.findall("./properties/property")
+    }
+    for prop in report.iter("property"):
+        name = prop.get("name", "")
+        if prop not in assigned and (
+            name in CASE_MEASUREMENTS
+            or name.startswith(("issuer_", "session_expiry_", "tenant_"))
+        ):
+            raise ValueError(f"misplaced case measurement: {name}")
+        for prefix, entries in pending.items():
+            if name.startswith(prefix):
+                entries.add(prop)
+                break
+    return pending
+
+
+def verify_results(path, matrix, *, require_volume=False, selection=None):
+    # Keep the full focus when selecting cases. Several checks depend on
+    # the grant, backend and volume requirements of the original inventory.
+    expected = selected_cases(matrix, selection)
+    # Only the checkpoint suite intentionally shares an identical matrix
+    # between two modes. All other mounted focuses inherit this requirement.
+    mounted = require_volume or (
+        matrix != MANAGED_CHECKPOINTS
+        and any(matrix == FOCUSED[focus] for focus in VOLUME_FOCUSES)
+    )
     seen = set()
     timings = {}
-    for case in ET.parse(path).iter("testcase"):
+    report = ET.parse(path)
+    for node in report.iter():
+        if node.tag == "testcase" and any(
+            node.find(tag) is not None for tag in ("failure", "error", "skipped")
+        ):
+            name = f"{node.get('classname')}.py::{node.get('name')}"
+            raise ValueError(f"required test did not pass: {name}")
+        if node.tag in ("failure", "error", "skipped"):
+            raise ValueError("test suite did not pass (misplaced outcome)")
+        if node.tag not in ("testsuite", "testsuites"):
+            continue
+        if any(node.get(key, "0") != "0" for key in ("errors", "failures", "skipped")):
+            raise ValueError("required test suite did not pass")
+        if "tests" in node.attrib and node.get("tests") != str(
+            sum(1 for _ in node.iter("testcase"))
+        ):
+            raise ValueError("test suite count disagrees with recorded cases")
+    pending = index_case_evidence(report)
+    for case in report.iter("testcase"):
         name = f"{case.get('classname')}.py::{case.get('name')}"
         if name not in expected or name in seen:
             raise ValueError(f"unexpected or repeated test: {name}")
-        if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
-            raise ValueError(f"required test did not pass: {name}")
-        if matrix in (FOCUSED[RAFT_DERIVED_FOCUS], FOCUSED[QUEPAXA_DERIVED_FOCUS]):
-            consensus = "Raft" if matrix == FOCUSED[RAFT_DERIVED_FOCUS] else "QuePaxa"
-            checks = [
-                (prop.get("name"), prop.get("value"))
+        # Bind the signer pair and independent verifier to this case even
+        # for selected reruns and packaged SDK restore drills.
+        if name in SIGNED_NATIVE_CASES:
+            properties = [
+                prop
                 for prop in case.findall("./properties/property")
-                if prop.get("name")
-                in ("raft_derived_storage", "quepaxa_derived_storage")
+                if prop in pending["native_manifest_"]
             ]
+            observed = {p.get("name"): p.get("value") for p in properties}
+            required = MANIFEST_EVIDENCE
+            if name == CUTOVER_CASE:
+                required = {
+                    **required,
+                    "native_manifest_post_rename_verified_generations": "2",
+                }
+            if len(properties) != len(required) or observed != required:
+                raise ValueError(f"missing or invalid native manifest evidence: {name}")
+            pending["native_manifest_"].difference_update(properties)
+            timings.setdefault("native_manifests", {})[name] = observed
+        checks = [
+            (prop.get("name"), prop.get("value"))
+            for prop in case.findall("./properties/property")
+            if prop.get("name") in DERIVED_MARKERS
+        ]
+        if consensus := DERIVED_STORAGE_CASES.get(name):
             if checks != [
                 (f"{consensus.lower()}_derived_storage", "authenticated-and-scanned")
             ]:
                 raise ValueError(
                     f"missing or invalid {consensus} storage evidence: {name}"
                 )
-        if marker:
-            markers = [
-                (prop.get("name"), prop.get("value"))
-                for prop in case.findall("./properties/property")
-                if prop.get("name")
-                in (archive_marker, checkpoint_marker, standby_marker)
-            ]
-            if markers != [(marker, volume_profile())]:
+        elif checks:
+            raise ValueError(f"misplaced derived storage evidence: {name}")
+        if name in QUEPAXA_STATEMENT_CASES:
+            properties = case.findall(
+                "./properties/property[@name='quepaxa_statement_grants']"
+            )
+            if [p.get("value") for p in properties] != [
+                "remote-warm-current-cold-both-revoked"
+            ]:
+                raise ValueError(f"invalid QuePaxa statement grant evidence: {name}")
+            pending["quepaxa_statement_grants"].difference_update(properties)
+            timings.setdefault("quepaxa_statement_grants", {})[name] = properties[
+                0
+            ].get("value")
+        # The remounted owner is a property of the case. A focused rerun
+        # must exercise the same storage path as a complete matrix.
+        expected_marker = (
+            CHECKPOINT_MARKER if mounted or name in VOLUME_ONLY_CASES else None
+        )
+        if name in ARCHIVE_REMOUNT_CASES:
+            expected_marker = ARCHIVE_MARKER
+        elif name == f"test_standby.py::{STANDBY_METADATA_CASE}":
+            expected_marker = METADATA_MARKER
+        elif name in STANDBY_REMOUNT_CASES:
+            expected_marker = STANDBY_MARKER
+        markers = [
+            (prop.get("name"), prop.get("value"))
+            for prop in case.findall("./properties/property")
+            if prop.get("name") in VOLUME_MARKERS
+        ]
+        if expected_marker:
+            if markers != [(expected_marker, volume_profile())]:
                 raise ValueError(
                     f"missing or invalid encrypted volume evidence: {name}"
                 )
-        if matrix == FOCUSED[PEER_DISK_FOCUS]:
-            # Each of three voters has a session store and apply root plus
-            # primary, change journal, WAL and apply store per shard.
-            # QuePaxa also rotates the catalog WAL and projection on each voter.
-            backend, stores = (
-                ("raft", 42) if "::test_data_raft_" in name else ("quepaxa", 24)
+        elif markers:
+            raise ValueError(f"misplaced encrypted volume evidence: {name}")
+        if name in SECONDARY_CASES:
+            backend, voters, profile = SECONDARY_CASES[name]
+            facts = case.findall(
+                "./properties/property[@name='secondary_index_recovery']"
             )
-            receipts = [
-                prop.get("value")
-                for prop in case.findall("./properties/property")
-                if prop.get("name") == "peer_recovery"
+            if [p.get("value") for p in facts] != [f"{backend}:{voters}:{profile}"]:
+                raise ValueError(f"missing or invalid secondary index evidence: {name}")
+            pending["secondary_index_recovery"].remove(facts[0])
+            timings.setdefault("secondary_index_recovery", {})[name] = {
+                "backend": backend,
+                "data_voters": voters,
+                "protection": profile,
+            }
+        if name in DATA_ACCOUNT_CASES:
+            backend = name.rsplit("[", 1)[1].removesuffix("]")
+            receipts = case.findall("./properties/property[@name='cold_data_account']")
+            wanted = {
+                f"{backend}:{node}:{provider}:4"
+                for node, provider in DATA_ACCOUNT_VOTERS.items()
+            }
+            if (
+                len(receipts) != len(wanted)
+                or {p.get("value") for p in receipts} != wanted
+            ):
+                raise ValueError(f"incomplete cold data account recovery: {name}")
+            pending["cold_data_account"].difference_update(receipts)
+            timings.setdefault("data_account_rotation", {})[backend] = [
+                {"voter": node, "provider": provider, "verified_directories": 4}
+                for node, provider in DATA_ACCOUNT_VOTERS.items()
             ]
+        if expected_marker and name in PEER_DISK_CASES:
+            # The same stopped cut covers all three metadata and data voters.
+            # Each catalog has a WAL, projection and auth store. Data has a
+            # local auth, session and apply roots plus four directories per shard.
+            test = case.get("name").partition("[")[0]
+            backend, shards = PEER_STORAGE[test]
+            stores = 3 * (3 + 3 + 4 * shards)
+            props = case.findall("./properties/property[@name='peer_recovery']")
+            pending["peer_recovery"].difference_update(props)
+            receipts = [prop.get("value") for prop in props]
             if receipts != [f"{backend}:{stores}"]:
                 raise ValueError(f"missing or invalid peer recovery evidence: {name}")
             timings.setdefault("peer_recovery", {})[name] = {
@@ -1065,6 +2085,38 @@ def verify_results(path, matrix, *, require_volume=False):
             for prop in case.findall("./properties/property")
             if prop.get("name") in CATALOG_CASES.values()
         ]
+        managed = [
+            prop.get("value")
+            for prop in case.findall("./properties/property")
+            if prop.get("name") == "local_managed_rotation"
+        ]
+        if name in MIXED_INDEX_CASES:
+            timings.setdefault("mixed_index_recovery", {})[name] = mixed_index_recovery(
+                case, name, pending["mixed_index_recovery"]
+            )
+        profile = (
+            TAKEOVER_PROFILE if name == RESTORE_DRAIN_CASE else RESTORE_CASES.get(name)
+        )
+        if profile:
+            unmatched = pending["quepaxa_restore"]
+            restore = quepaxa_restore(case, profile, unmatched)
+            if name == RESTORE_DRAIN_CASE:
+                restore["successors"] = quepaxa_successors(case, restore, unmatched)
+            timings.setdefault("quepaxa_restore", {})[name] = restore
+        if catalog := REPLACEMENT_CASES.get(name):
+            timings.setdefault("managed_checkpoint_replacement", {})[catalog] = (
+                checkpoint_replacement(
+                    case, catalog, pending["managed_checkpoint_replacement"]
+                )
+            )
+        if expected_marker and name in MANAGED_SQL_CASES:
+            timings.setdefault("managed_sql_grants", {})[name] = managed_sql_grants(
+                case, pending["managed_sql_grant"]
+            )
+        if name in ROTATION_CASES:
+            timings["local_managed_rotation"] = managed_rotation_progress(managed)
+        elif managed:
+            raise ValueError("misplaced local managed rotation evidence")
         if name in CATALOG_CASES or rotations:
             expected_key = CATALOG_CASES.get(name)
             backend = "Raft" if name == RAFT_CATALOG_CASE else "QuePaxa"
@@ -1109,21 +2161,44 @@ def verify_results(path, matrix, *, require_volume=False):
                 "successor": successor,
                 "verified_directories": 6,
             }
-        if matrix == FOCUSED[RANKED_FOCUS]:
+        if observed := query_revocations(case, pending["query_revocation"]):
+            timings.setdefault("query_revocation", {})[name] = observed
+        if name in RANKED_CASES:
             engine = name.rsplit("[", 1)[1].removesuffix("]")
-            checks = [
-                prop.get("value")
-                for prop in case.findall("./properties/property")
-                if prop.get("name") == "ranked_revocation"
-            ]
+            props = case.findall("./properties/property[@name='ranked_revocation']")
+            pending["ranked_revocation"].difference_update(props)
+            checks = [prop.get("value") for prop in props]
             if checks != ["rerank-regrant", "embedding-regrant", RANKED_PROOFS[engine]]:
                 raise ValueError(f"invalid ranked revocation evidence: {name}")
             timings.setdefault("ranked_revocation", {})[engine] = checks
+        elif case.find("./properties/property[@name='ranked_revocation']") is not None:
+            raise ValueError(f"misplaced ranked revocation evidence: {name}")
+        if name in REMOTE_DOCUMENT_CASES:
+            backend = name.rsplit("[", 1)[1].removesuffix("]")
+            timings.setdefault("remote_document_grants", {})[backend] = (
+                remote_document_grants(case, backend, pending["remote_document_grant"])
+            )
+        elif any(
+            prop.get("name", "").startswith("remote_document_grant")
+            for prop in case.findall("./properties/property")
+        ):
+            raise ValueError(f"misplaced remote document grant evidence: {name}")
+        if name == loopback_s3.CASE:
+            prop = case.find("./properties/property[@name='loopback_s3_tls']")
+            if prop is None:
+                raise ValueError("missing loopback S3 TLS evidence")
+            pending["loopback_s3_"].remove(prop)
+            timings["loopback_s3_tls"] = loopback_s3.verify(
+                json.loads(prop.get("value", ""), object_pairs_hook=unique_fields)
+            )
         if issuer := issuer_measurements(case, name):
             timings.setdefault("issuer_tls", {})[ISSUER_TESTS[name]] = issuer
-        timings.update(relay_measurements(case, name))
+        timings.update(relay_measurements(case, name, pending["relay_"]))
         timings.update(recovery_timings(case, name))
         seen.add(name)
+    for prefix, entries in pending.items():
+        if entries:
+            raise ValueError(f"duplicate or misplaced {CASE_EVIDENCE[prefix]} evidence")
     if missing := expected - seen:
         raise ValueError(f"missing required tests: {sorted(missing)}")
     return sorted(seen), timings
@@ -1134,16 +2209,20 @@ def fingerprint(path):
     return pins[-1][1], digest_pinned(pins)
 
 
-def run_suite(directory, matrix, env):
-    selectors = [
-        f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
-    ]
-    # Collect the entire fixture variant, including future operators.
-    # An unaccounted case must fail the exact evidence inventory.
-    for focus, backend in DERIVED_BACKENDS.items():
-        if matrix == FOCUSED[focus]:
-            selectors = ["test_context_sources_auth.py", "-k", backend]
-            break
+def run_suite(directory, matrix, env, *, selection=None):
+    if selection is not None:
+        # Only exact, enumerated pytest node IDs can reach the subprocess.
+        selectors = sorted(selected_cases(matrix, selection))
+    else:
+        selectors = [
+            f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
+        ]
+        # Collect the entire fixture variant, including future operators.
+        # An unaccounted case must fail the exact evidence inventory.
+        for focus, backend in DERIVED_BACKENDS.items():
+            if matrix == FOCUSED[focus]:
+                selectors = [*(f"{module}.py" for module in matrix), "-k", backend]
+                break
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "results.xml"
         subprocess.run(
@@ -1173,6 +2252,7 @@ def run_suite(directory, matrix, env):
             report,
             matrix,
             require_volume=env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1",
+            selection=selection,
         )
 
 
@@ -1239,11 +2319,34 @@ def check_released_writer(builds, released_sha256):
         raise ValueError("released writer does not match the pinned SHA-256")
 
 
-def qualify_focused(binary, focus, *, released=None, released_sha256=None, proxy=None):
+def manifest_library(path):
+    if path is None:
+        raise ValueError("signed native recovery requires --openssl-library")
+    library = path.resolve(strict=True)
+    if not library.is_file():
+        raise ValueError("--openssl-library must name a libcrypto file")
+    return library
+
+
+def qualify_focused(
+    binary,
+    focus,
+    *,
+    released=None,
+    released_sha256=None,
+    proxy=None,
+    client_binary=None,
+    openssl_library=None,
+    selection=None,
+):
     matrix = FOCUSED[focus]
     # The snapshot host is linked into the test driver. No server CLI is run.
     target = "managed_raft_driver" if focus == SNAPSHOT_FOCUS else "antfly"
     tools = {target: binary.resolve(strict=True)}
+    if client_binary is not None:
+        if focus != GO_TLS_FOCUS:
+            raise ValueError("separate TLS client requires go-sdk-ingress")
+        tools["antfly_client"] = client_binary.resolve(strict=True)
     if focus in RELEASE_FOCUSES:
         if not released or not released_sha256:
             raise ValueError("upgrade requires --released and --released-sha256")
@@ -1258,6 +2361,11 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None, proxy
         PEER_DISK_FOCUS,
     )
     required = TLS_TOOLS if tls else ()
+    if focus == SIGNED_NATIVE_FOCUS:
+        tools["libcrypto"] = manifest_library(openssl_library)
+        required = (("openssl", "ANTFLY_PQ_OPENSSL"),)
+    elif openssl_library is not None:
+        raise ValueError("unexpected --openssl-library for this focus")
     if focus in (
         TENANT_FOCUS,
         TENANT_STORAGE_FOCUS,
@@ -1268,7 +2376,7 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None, proxy
         if not os.environ.get("ANTFLY_TENANT_SDK_PROBE"):
             raise ValueError("set ANTFLY_TENANT_SDK_PROBE to the Go tenant probe")
         required = (("tenant_sdk", "ANTFLY_TENANT_SDK_PROBE"),)
-    if focus == GO_TLS_FOCUS:
+    if focus in (GO_TLS_FOCUS, CLUSTER_RELAY_FOCUS):
         if not os.environ.get("ANTFLY_GO_TLS_PROBE"):
             raise ValueError("set ANTFLY_GO_TLS_PROBE to the Go TLS probe")
         required = (
@@ -1278,29 +2386,53 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None, proxy
         )
     if focus == RANKED_FOCUS:
         required = (("go", "ANTFLY_ISSUER_GO"),)
-    if focus == ISSUER_FOCUS:
+    if focus in PROXY_FOCUSES:
         tools["proxy"] = (proxy or OUT / "s3-tls-proxy").resolve(strict=True)
-        required = (("go", "ANTFLY_ISSUER_GO"), ("openssl", "ANTFLY_PQ_OPENSSL"))
+        required = (
+            (("go", "ANTFLY_ISSUER_GO"), ("openssl", "ANTFLY_PQ_OPENSSL"))
+            if focus == ISSUER_FOCUS
+            else (("minio", None), ("aws", None))
+        )
     elif proxy is not None:
         raise ValueError("unexpected proxy for this focus")
     env = local_environment(tools, required)
+    if focus == CLUSTER_RELAY_FOCUS:
+        env["ANTFLY_E2E_CLUSTER_RELAY"] = "1"
+    if focus == SIGNED_NATIVE_FOCUS:
+        env["ANTFLY_PQ_OPENSSL_LIBRARY"] = str(tools["libcrypto"])
+    if client_binary is not None:
+        env["ANTFLY_TLS_CLIENT_BIN"] = str(tools["antfly_client"])
     if focus == ISSUER_FOCUS:
         env["ANTFLY_ISSUER_PROXY"] = str(tools["proxy"])
+    if focus == S3_FOCUS:
+        env["ANTFLY_S3_TEST_TLS_PROXY"] = str(tools["proxy"])
     if matrix is MANAGED_CHECKPOINTS or focus in (
+        ROTATION_FOCUS,
+        DATA_ACCOUNT_FOCUS,
         REPLICA_FOCUS,
+        SECONDARY_FOCUS,
+        RESTORE_FOCUS,
         SESSION_FOCUS,
         CONTINUITY_FOCUS,
         NATIVE_FOCUS,
+        SIGNED_NATIVE_FOCUS,
         PEER_FOCUS,
         PEER_DISK_FOCUS,
         OWNER_FOCUS,
         QUEPAXA_DERIVED_FOCUS,
+        REMOTE_DOCUMENT_FOCUS,
+        INDEX_UPGRADE_FOCUS,
         TENANT_STORAGE_FOCUS,
         TENANT_CHAIN_FOCUS,
         TENANT_FLEET_FOCUS,
         TENANT_VOLUME_FOCUS,
     ):
         env["ANTFLY_E2E_QUEPAXA"] = "1"
+    if focus == MANAGED_SQL_FOCUS:
+        env.update(
+            ANTFLY_MANAGED_WIDE_JOIN="1",
+            ANTFLY_MANAGED_RANGE_LOAD_ROWS=str(MANAGED_SQL_ROWS),
+        )
     if focus in VOLUME_FOCUSES:
         env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] = "1"
     builds = {name: fingerprint(path) for name, path in tools.items()}
@@ -1311,10 +2443,21 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None, proxy
             ANTFLY_RELEASED_RAFT_SHA256=released_sha256,
         )
     started = datetime.now(UTC)
-    cases, timings = run_suite(E2E, matrix, env)
-    report = report_run(
-        f"local-loopback/{focus}", tools, builds, started, cases, timings
-    )
+    if selection is None:
+        cases, timings = run_suite(E2E, matrix, env)
+        scope = f"local-loopback/{focus}"
+    else:
+        cases, timings = run_suite(E2E, matrix, env, selection=selection)
+        scope = f"local-loopback/selected-cases/{focus}"
+    if client_binary is not None:
+        scope += "/separate-client"
+    report = report_run(scope, tools, builds, started, cases, timings)
+    if selection is not None:
+        report["selection"] = {
+            "focus": focus,
+            "focus_case_count": len(expected_cases(matrix)),
+            "requested": sorted(selection),
+        }
     if focus in VOLUME_FOCUSES:
         report["volume_recovery"] = {
             "profile": volume_profile(),
@@ -1327,12 +2470,13 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None, proxy
             STANDBY_FOCUS,
             STANDBY_UPGRADE_FOCUS,
             PEER_DISK_FOCUS,
+            DATA_ACCOUNT_FOCUS,
         ):
             report["volume_recovery"]["verified_remounts"] = len(cases)
         elif focus == TENANT_VOLUME_FOCUS:
             observations = [
                 report[f"{source}_to_{target}_tenant_recovery"]
-                for source, target in TENANT_STORAGE_ROUTES.values()
+                for source, target in (TENANT_STORAGE_CASES[name] for name in cases)
             ]
             destination = sum(row["remounts"] for row in observations)
             archive = sum(row["archive_remounts"] for row in observations)
@@ -1357,6 +2501,7 @@ def qualify(
         "antfly": binary.resolve(),
         "released": released.resolve(),
         "proxy": proxy.resolve(),
+        "libcrypto": manifest_library(openssl_library),
     }
     if tools["antfly"].samefile(tools["released"]):
         raise ValueError("released plaintext writer must differ from candidate")
@@ -1377,11 +2522,7 @@ def qualify(
         ANTFLY_ISSUER_PROXY=str(tools["proxy"]),
         ANTFLY_KMS_TEST_TLS_PROXY=str(tools["proxy"]),
     )
-    server_matrix = SERVER
-    if openssl_library is not None:
-        tools["libcrypto"] = openssl_library.resolve(strict=True)
-        env["ANTFLY_PQ_OPENSSL_LIBRARY"] = str(tools["libcrypto"])
-        server_matrix = SIGNED_SERVER
+    env["ANTFLY_PQ_OPENSSL_LIBRARY"] = str(tools["libcrypto"])
     embedded_matrix = ARCHIVE
     if embedded_library is not None:
         tools["embedded"] = embedded_library.resolve(strict=True)
@@ -1390,7 +2531,7 @@ def qualify(
     check_released_writer(builds, released_sha256)
     started = datetime.now(UTC)
     # These projects have different conftest modules and must run separately.
-    cases, timings = run_suite(E2E, server_matrix, env)
+    cases, timings = run_suite(E2E, SERVER, env)
     embedded_env = env.copy()
     if embedded_library is not None:
         embedded_env.update(
@@ -1414,6 +2555,22 @@ def main():
     parser.add_argument(
         "--focus", choices=sorted(FOCUSED), help="Run a scoped local check only"
     )
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--case",
+        action="append",
+        help="Repeat to run exact case IDs within --focus and produce a partial report",
+    )
+    selection.add_argument(
+        "--list-cases",
+        action="store_true",
+        help="List the case IDs for --focus without starting any services",
+    )
+    parser.add_argument(
+        "--client-binary",
+        type=Path,
+        help="Use a separately fingerprinted Antfly SQL client for go-sdk-ingress only",
+    )
     parser.add_argument("--proxy", type=Path)
     parser.add_argument("--released", type=Path)
     parser.add_argument(
@@ -1423,7 +2580,7 @@ def main():
     parser.add_argument(
         "--openssl-library",
         type=Path,
-        help="Require both signed native recovery cases using this OpenSSL 3.5+ libcrypto",
+        help="OpenSSL 3.5+ libcrypto matching ANTFLY_PQ_OPENSSL, required for full and signed-native-primary runs",
     )
     parser.add_argument(
         "--embedded-library",
@@ -1431,6 +2588,13 @@ def main():
         help="Require strict KMS recovery and rotation through this native Python SDK library",
     )
     args = parser.parse_args()
+    if (args.case or args.list_cases) and not args.focus:
+        parser.error("--case and --list-cases require --focus")
+    if args.list_cases:
+        print(json.dumps(sorted(expected_cases(FOCUSED[args.focus])), indent=2))
+        return
+    if args.client_binary is not None and args.focus != GO_TLS_FOCUS:
+        parser.error("--client-binary requires --focus go-sdk-ingress")
     if args.binary is None:
         name = (
             "managed-raft-recovery-tests" if args.focus == SNAPSHOT_FOCUS else "antfly"
@@ -1440,13 +2604,13 @@ def main():
         if args.focus:
             if any(
                 (
-                    args.proxy and args.focus != ISSUER_FOCUS,
-                    args.openssl_library,
+                    args.proxy and args.focus not in PROXY_FOCUSES,
+                    args.openssl_library and args.focus != SIGNED_NATIVE_FOCUS,
                     args.embedded_library,
                 )
             ):
                 parser.error("focused checks cannot qualify full-suite inputs")
-            writer = {"proxy": args.proxy} if args.focus == ISSUER_FOCUS else {}
+            writer = {"proxy": args.proxy} if args.focus in PROXY_FOCUSES else {}
             if args.focus in RELEASE_FOCUSES:
                 if not args.released or not args.released_sha256:
                     parser.error("upgrade requires --released and --released-sha256")
@@ -1456,6 +2620,12 @@ def main():
                 }
             elif args.released is not None or args.released_sha256 is not None:
                 parser.error("unexpected released writer for this focus")
+            if args.focus == SIGNED_NATIVE_FOCUS:
+                writer["openssl_library"] = args.openssl_library
+            if args.client_binary is not None:
+                writer["client_binary"] = args.client_binary
+            if args.case is not None:
+                writer["selection"] = args.case
             report = qualify_focused(args.binary, args.focus, **writer)
         else:
             if not args.released or not args.released_sha256:

@@ -26,7 +26,6 @@ const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const raft_catalog = @import("../../raft/storage/catalog.zig");
 const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
 const generation_lifecycle = @import("antfly_local_sources").storage_db_generation_lifecycle;
-const backend_types = @import("antfly_local_sources").storage_backend_types;
 const lsm_backend = @import("antfly_local_sources").storage_lsm_backend;
 const validation = @import("validation.zig");
 const topology_records = @import("antfly_local_sources").common_topology_records;
@@ -41,8 +40,6 @@ pub const max_topology_bytes = seed_topology.max_topology_bytes;
 pub const max_materialized_receipt_bytes: usize = 64 * 1024 * 1024;
 pub const max_files = seed_topology.max_files;
 pub const max_file_bytes = seed_topology.max_file_bytes;
-const auth_users_namespace: backend_types.Namespace = .{ .name = "usermgr_users" };
-const auth_casbin_namespace: backend_types.Namespace = .{ .name = "usermgr_casbin" };
 
 pub const PortableAuthSeedEntry = seed_topology.PortableAuthSeedEntry;
 pub const PortableAuthSeed = seed_topology.PortableAuthSeed;
@@ -71,6 +68,28 @@ pub const MaterializedFile = struct {
     sha256: []const u8,
 };
 
+/// The wrapping key may rotate, and replay may advance the catalog revision.
+/// Both the newly enrolled directory and the imported cluster identity must
+/// remain the ones selected by the durable activation receipt.
+pub const MetadataAuthority = struct {
+    scope_id: [32]u8,
+    incarnation: @import("antfly_local_sources").metadata_incarnation.MetadataClusterIncarnation,
+
+    fn capture(store: *@import("../../metadata/storage/apply_store.zig").ApplyStore) !MetadataAuthority {
+        const backend = store.backend orelse return error.SeedMetadataTopologyMismatch;
+        const scope = backend.backend.options.wal_protection orelse return error.SeedMetadataTopologyMismatch;
+        if (!scope.managed or scope.runs == null) return error.SeedMetadataTopologyMismatch;
+        const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+        const incarnation = try store.getMetadataIncarnation(group) orelse return error.SeedMetadataTopologyMismatch;
+        if (!@import("antfly_local_sources").metadata_incarnation.isValid(incarnation)) return error.SeedMetadataTopologyMismatch;
+        return .{ .scope_id = std.fmt.bytesToHex(scope.scope_id, .lower), .incarnation = incarnation };
+    }
+
+    fn check(self: MetadataAuthority, store: *@import("../../metadata/storage/apply_store.zig").ApplyStore) !void {
+        if (!std.meta.eql(self, try capture(store))) return error.SeedMetadataTopologyMismatch;
+    }
+};
+
 pub const MaterializedReceipt = struct {
     format_version: u16 = 1,
     generation: []const u8,
@@ -81,6 +100,7 @@ pub const MaterializedReceipt = struct {
     target_local_node_id: u64,
     target_replica_id: u64,
     topology_sha256: []const u8,
+    metadata_authority: ?MetadataAuthority = null,
     aggregate_sha256: []const u8,
     file_count: usize,
     total_bytes: u64,
@@ -126,7 +146,8 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
         .ignore_unknown_fields = false,
     }) catch return error.InvalidSeedTopology;
     defer parsed.deinit();
-    try validateTopology(alloc, io, request.raw_generation_root, request.generation, parsed.value);
+    const metadata_keys = try seed_topology.metadataKeyring();
+    try validateForMaterialization(alloc, io, request.raw_generation_root, request.generation, parsed.value, metadata_keys);
 
     try data_format.ensureCompatible(alloc, io, request.live_installing_root);
     const data_root = try std.fs.path.join(alloc, &.{ request.live_installing_root, "data" });
@@ -143,11 +164,16 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
     if (parsed.value.auth_artifact) |artifact| {
         const source = try std.fs.path.join(alloc, &.{ request.raw_generation_root, artifact.path });
         defer alloc.free(source);
-        const artifact_json = try readFileAlloc(io, alloc, source, @intCast(max_file_bytes));
-        defer alloc.free(artifact_json);
+        const artifact_json = try seed_topology.readAuthFile(alloc, io, source, artifact.size_bytes);
+        defer {
+            std.crypto.secureZero(u8, artifact_json);
+            alloc.free(artifact_json);
+        }
         const auth_root = try std.fs.path.join(alloc, &.{ metadata_root, "auth" });
         defer alloc.free(auth_root);
-        try materializePortableAuthSeedToPath(alloc, auth_root, request.generation, artifact_json);
+        const seed = try seed_topology.parseAuthArtifact(alloc, request.generation, artifact, artifact_json);
+        defer seed.deinit();
+        try seed.install(alloc, lsm_backend.BackendHandle, auth_root);
     }
 
     const local_catalog_path = try std.fs.path.join(alloc, &.{ metadata_root, "local-metadata.json" });
@@ -155,14 +181,25 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
     const local_catalog_json = try std.json.Stringify.valueAlloc(alloc, parsed.value.catalog, .{ .emit_null_optional_fields = false });
     defer alloc.free(local_catalog_json);
     try writeNewFileDurably(io, local_catalog_path, local_catalog_json);
+    var metadata_authority: ?MetadataAuthority = null;
     if (parsed.value.standalone_metadata) |artifact| {
         const source_path = try std.fs.path.join(alloc, &.{ request.raw_generation_root, artifact.path });
         defer alloc.free(source_path);
         const metadata_store_root = try std.fs.path.join(alloc, &.{ metadata_root, "local-state" });
         defer alloc.free(metadata_store_root);
-        var metadata_store = try @import("../../metadata/storage/apply_store.zig").ApplyStore.init(alloc, .{ .root_dir = metadata_store_root });
+        var metadata_store = try openStandaloneMetadata(alloc, metadata_store_root, metadata_keys, false);
         defer metadata_store.deinit();
-        try metadata_store.importHotStandbyCheckpoint(io, source_path, artifact.size_bytes);
+        if (metadata_keys) |keyring| {
+            var digest: [Sha256.digest_length]u8 = undefined;
+            _ = try std.fmt.hexToBytes(&digest, artifact.sha256);
+            try metadata_store.importProtectedHotStandbyCheckpoint(io, source_path, request.generation, keyring, .{
+                .size_bytes = artifact.size_bytes,
+                .sha256 = digest,
+            });
+            metadata_authority = try MetadataAuthority.capture(&metadata_store);
+        } else {
+            try metadata_store.importHotStandbyCheckpoint(io, source_path, artifact.size_bytes);
+        }
         try verifyStandaloneMetadataTopology(alloc, &metadata_store, parsed.value);
     }
     if (parsed.value.private_provisioning) |projection| {
@@ -310,11 +347,12 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
         .target_local_node_id = request.target_local_node_id,
         .target_replica_id = request.target_replica_id,
         .topology_sha256 = &topology_sha256,
+        .metadata_authority = metadata_authority,
         .aggregate_sha256 = &aggregate_sha256,
         .file_count = files.len,
         .total_bytes = total_bytes,
         .files = files,
-    }, .{});
+    }, .{ .emit_null_optional_fields = false });
     errdefer alloc.free(receipt_json);
     const receipt_path = try std.fs.path.join(alloc, &.{ request.live_installing_root, materialized_receipt_name });
     defer alloc.free(receipt_path);
@@ -353,6 +391,13 @@ pub fn validatePublishedBeforeRuntime(
         parsed.value.file_count != parsed.value.files.len or
         !isCanonicalSha256(parsed.value.aggregate_sha256)) return error.InvalidMaterializedReceipt;
     try validateMaterializedFiles(alloc, io_impl.io(), live_root, parsed.value);
+    // A retry may have recovered a previously published live directory.
+    // Reopen its encrypted authority before making the active pointer durable.
+    const keys = try seed_topology.metadataKeyring();
+    if (keys != null or parsed.value.metadata_authority != null) {
+        var store = try openPublishedMetadata(alloc, live_root, keys, parsed.value.metadata_authority);
+        defer store.deinit();
+    }
 }
 
 pub fn loadPublishedEvidence(alloc: Allocator, live_root: []const u8, expected_generation: []const u8) !PublishedEvidence {
@@ -390,6 +435,17 @@ pub fn validateRuntimeIdentity(
     expected_generation: []const u8,
     expected_receipt_sha256: []const u8,
 ) !void {
+    return validateRuntimeIdentityWithMetadataKeyring(alloc, raw_generation_root, live_root, expected_generation, expected_receipt_sha256, try seed_topology.metadataKeyring());
+}
+
+fn validateRuntimeIdentityWithMetadataKeyring(
+    alloc: Allocator,
+    raw_generation_root: []const u8,
+    live_root: []const u8,
+    expected_generation: []const u8,
+    expected_receipt_sha256: []const u8,
+    metadata_keys: ?[]const u8,
+) !void {
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
     const receipt_path = try std.fs.path.join(alloc, &.{ live_root, materialized_receipt_name });
@@ -415,6 +471,8 @@ pub fn validateRuntimeIdentity(
     var topology = std.json.parseFromSlice(Topology, alloc, topology_json, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidSeedTopology;
     defer topology.deinit();
+    try seed_topology.requireMetadataCheckpoint(topology.value, metadata_keys);
+    if ((metadata_keys != null) != (receipt.value.metadata_authority != null)) return error.InvalidMaterializedReceipt;
     if (topology.value.auth_enabled) {
         const auth_root = try std.fs.path.join(alloc, &.{ live_root, "metadata/auth" });
         defer alloc.free(auth_root);
@@ -431,7 +489,6 @@ pub fn validateRuntimeIdentity(
     defer raft_catalog.freeReplicaRecords(alloc, records);
     // Replay can create and retire tables after installation. Use the live
     // durable catalog to decide whether a seeded shard is still expected.
-    const ApplyStore = @import("../../metadata/storage/apply_store.zig").ApplyStore;
     const Provisioning = @import("../../metadata/restore_staging.zig").ProvisioningProjection;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -439,9 +496,7 @@ pub fn validateRuntimeIdentity(
     var live_projection: ?Provisioning = null;
     defer if (live_projection) |*projection| projection.deinit(alloc);
     if (topology.value.standalone_metadata != null) {
-        const metadata_root = try std.fs.path.join(alloc, &.{ live_root, "metadata/local-state" });
-        defer alloc.free(metadata_root);
-        var metadata_store = try ApplyStore.init(alloc, .{ .root_dir = metadata_root, .read_only = true });
+        var metadata_store = try openPublishedMetadata(alloc, live_root, metadata_keys, receipt.value.metadata_authority);
         defer metadata_store.deinit();
         const revision = try metadata_store.standaloneRevision();
         if (revision < topology.value.catalog.epoch) return error.SeedMetadataTopologyMismatch;
@@ -551,6 +606,30 @@ fn policyInstallSnapshotsEqual(
     return std.mem.eql(u8, actual_json, expected_json);
 }
 
+fn openPublishedMetadata(alloc: Allocator, live_root: []const u8, keyring: ?[]const u8, expected: ?MetadataAuthority) !@import("../../metadata/storage/apply_store.zig").ApplyStore {
+    // Released plaintext receipts omit the binding. An encrypted generation
+    // can never be reopened through that compatibility path.
+    if ((keyring != null) != (expected != null)) return error.InvalidMaterializedReceipt;
+    const root = try std.fs.path.join(alloc, &.{ live_root, "metadata/local-state" });
+    defer alloc.free(root);
+    var store = try openStandaloneMetadata(alloc, root, keyring, true);
+    errdefer store.deinit();
+    if (expected) |authority| try authority.check(&store);
+    return store;
+}
+
+fn openStandaloneMetadata(alloc: Allocator, root: []const u8, keyring: ?[]const u8, read_only: bool) !@import("../../metadata/storage/apply_store.zig").ApplyStore {
+    return @import("../../metadata/storage/apply_store.zig").ApplyStore.init(alloc, .{
+        .root_dir = root,
+        .read_only = read_only,
+        .directory_keyring = if (keyring) |path| .{
+            .owner = seed_topology.metadata_owner,
+            .keyring_path = path,
+            .create_if_missing = !read_only,
+        } else null,
+    });
+}
+
 fn verifyStandaloneMetadataTopology(alloc: Allocator, store: *@import("../../metadata/storage/apply_store.zig").ApplyStore, topology: Topology) !void {
     const manager = @import("../../metadata/table_manager.zig");
     const group_id = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
@@ -642,58 +721,23 @@ pub fn validateTopology(
     expected_generation: []const u8,
     topology: Topology,
 ) !void {
+    return validateForMaterialization(alloc, io, raw_root, expected_generation, topology, try seed_topology.metadataKeyring());
+}
+
+fn validateForMaterialization(
+    alloc: Allocator,
+    io: std.Io,
+    raw_root: []const u8,
+    expected_generation: []const u8,
+    topology: Topology,
+    metadata_keys: ?[]const u8,
+) !void {
     var proof_arena = std.heap.ArenaAllocator.init(alloc);
     defer proof_arena.deinit();
     const proof_alloc = proof_arena.allocator();
     const private = topology.private_provisioning;
     if (private) |projection| _ = try @import("../../data/private_provisioning.zig").validate(proof_alloc, topology.catalog.tables, topology.catalog.ranges, projection);
-    return seed_topology.validate(alloc, io, raw_root, expected_generation, topology);
-}
-
-fn materializePortableAuthSeedToPath(
-    alloc: Allocator,
-    target_root: []const u8,
-    expected_generation: []const u8,
-    artifact_json: []const u8,
-) !void {
-    try validatePortableAuthSeedBody(alloc, expected_generation, artifact_json);
-    var parsed = std.json.parseFromSlice(PortableAuthSeed, alloc, artifact_json, .{
-        .allocate = .alloc_always,
-        .ignore_unknown_fields = false,
-    }) catch return error.InvalidPortableAuthSeed;
-    defer parsed.deinit();
-    var backend = try lsm_backend.BackendHandle.open(alloc, target_root, .{ .flush_threshold = 1 });
-    defer backend.close();
-    var store = try backend.backend.runtimeNamespaceStore(alloc);
-    defer store.deinit();
-    var batch = try store.beginBatch();
-    errdefer batch.abort();
-    for (parsed.value.entries) |entry| {
-        const namespace = if (std.mem.eql(u8, entry.namespace, auth_users_namespace.name.?))
-            auth_users_namespace
-        else if (std.mem.eql(u8, entry.namespace, auth_casbin_namespace.name.?))
-            auth_casbin_namespace
-        else
-            return error.InvalidPortableAuthSeed;
-        const key = decodeBase64Alloc(alloc, entry.key_base64) catch return error.InvalidPortableAuthSeed;
-        defer alloc.free(key);
-        const value = decodeBase64Alloc(alloc, entry.value_base64) catch return error.InvalidPortableAuthSeed;
-        defer alloc.free(value);
-        try batch.put(namespace, key, value);
-    }
-    try batch.commit();
-}
-
-fn validatePortableAuthSeedBody(alloc: Allocator, expected_generation: []const u8, artifact_json: []const u8) !void {
-    return seed_topology.validatePortableAuthSeedBody(alloc, expected_generation, artifact_json);
-}
-
-fn decodeBase64Alloc(alloc: Allocator, raw: []const u8) ![]u8 {
-    const size = try std.base64.standard.Decoder.calcSizeForSlice(raw);
-    const out = try alloc.alloc(u8, size);
-    errdefer alloc.free(out);
-    try std.base64.standard.Decoder.decode(out, raw);
-    return out;
+    return seed_topology.validateWithMetadataKeyring(alloc, io, raw_root, expected_generation, topology, metadata_keys);
 }
 
 fn validateMaterializeRequest(request: MaterializeRequest) !void {
@@ -1047,6 +1091,131 @@ test "storage.ha system catalog seed encoding retains immutable active policy pr
     try std.testing.expectEqualDeep(publication, decoded.value.system_catalog.?.policy_publications[0]);
     decoded.value.policy_install_snapshots = &.{};
     try std.testing.expectError(error.InvalidSeedTopology, validateLogicalCatalog(alloc, 4, decoded.value));
+}
+
+test "standby metadata protection binds the restarted pointer to the installed directory and incarnation" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const raw = try tmp.dir.realPathFileAlloc(io, ".", scratch);
+    const live = try std.fs.path.join(scratch, &.{ raw, "live" });
+    const root = try std.fs.path.join(scratch, &.{ live, "metadata/local-state" });
+    try fs_paths.createDirPathPortable(io, try std.fs.path.join(scratch, &.{ live, "data" }));
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"meta","keys":[{"id":"meta","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const ring = try tmp.dir.realPathFileAlloc(io, "ring", scratch);
+    const generation = "fresh-1";
+    const seed = try std.fs.path.join(scratch, &.{ raw, seed_topology.protected_metadata_name });
+    var authority: MetadataAuthority = undefined;
+    const captured = capture: {
+        var store = try openStandaloneMetadata(a, root, ring, false);
+        defer store.deinit();
+        try t.expectError(error.SeedMetadataTopologyMismatch, MetadataAuthority.capture(&store));
+        try store.replaceStandaloneCatalog(group, 0, &.{}, &.{}, "{}");
+        // Initialization is a durable command that advances the revision.
+        // Bootstrap the catalog before selecting that incarnation.
+        try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = @splat('1') });
+        authority = try MetadataAuthority.capture(&store);
+        break :capture try store.captureProtectedHotStandbyCatalogCheckpoint(a, io, group, seed, generation, ring);
+    };
+    defer captured.deinit(a);
+    const logical = try std.json.parseFromSliceLeaky(@import("../../system_catalog/projection.zig").Export, scratch, captured.catalog_json, .{});
+    const digest = std.fmt.bytesToHex(captured.checkpoint.sha256, .lower);
+    const topology_json = try std.json.Stringify.valueAlloc(scratch, Topology{
+        .generation = generation,
+        .catalog = LogicalCatalog.fromExport(logical),
+        .replicas = &.{},
+        .standalone_metadata = .{ .path = seed_topology.protected_metadata_name, .size_bytes = captured.checkpoint.size_bytes, .sha256 = &digest },
+    }, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = topology_name, .data = topology_json });
+    var hash: [32]u8 = undefined;
+    Sha256.hash(topology_json, &hash, .{});
+    const topology_hash = std.fmt.bytesToHex(hash, .lower);
+    const files = try collectMaterializedFiles(a, io, live);
+    defer freeMaterializedFiles(a, files);
+    const aggregate = aggregateFiles(files);
+    var total: u64 = 0;
+    for (files) |file| total += file.size_bytes;
+    var receipt = MaterializedReceipt{
+        .generation = generation,
+        .seed_receipt_sha256 = &digest,
+        .capture_receipt_sha256 = &digest,
+        .raw_manifest_sha256 = &digest,
+        .raw_aggregate_sha256 = &digest,
+        .target_local_node_id = 1,
+        .target_replica_id = 1,
+        .topology_sha256 = &topology_hash,
+        .aggregate_sha256 = &aggregate,
+        .file_count = files.len,
+        .total_bytes = total,
+        .files = files,
+    };
+    const historical = try std.json.Stringify.valueAlloc(scratch, receipt, .{ .emit_null_optional_fields = false });
+    try t.expect(std.mem.indexOf(u8, historical, "metadata_authority") == null);
+    try t.expect((try std.json.parseFromSliceLeaky(MaterializedReceipt, scratch, historical, .{})).metadata_authority == null);
+    receipt.metadata_authority = authority;
+    const encoded = try std.json.Stringify.valueAlloc(scratch, receipt, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "live/" ++ materialized_receipt_name, .data = encoded });
+    Sha256.hash(encoded, &hash, .{});
+    const pointer = std.fmt.bytesToHex(hash, .lower);
+    try validateRuntimeIdentityWithMetadataKeyring(a, raw, live, generation, &pointer, ring);
+    try t.expectError(error.MaterializedReceiptDigestMismatch, validateRuntimeIdentityWithMetadataKeyring(a, raw, live, generation, &digest, ring));
+    try t.expectError(error.InvalidMaterializedReceipt, openPublishedMetadata(a, live, ring, null));
+    try t.expectError(error.InvalidMaterializedReceipt, openPublishedMetadata(a, live, null, authority));
+    var wrong = authority;
+    wrong.incarnation = @splat('2');
+    try t.expectError(error.SeedMetadataTopologyMismatch, openPublishedMetadata(a, live, ring, wrong));
+
+    // Restoring the same authenticated seed twice produces the same catalog
+    // incarnation and revision, but these are two different physical stores.
+    const second = try std.fs.path.join(scratch, &.{ raw, "second" });
+    {
+        var other = try openStandaloneMetadata(a, try std.fs.path.join(scratch, &.{ second, "metadata/local-state" }), ring, false);
+        defer other.deinit();
+        try other.importProtectedHotStandbyCheckpoint(io, seed, generation, ring, captured.checkpoint);
+        const fresh = try MetadataAuthority.capture(&other);
+        try t.expectEqualDeep(authority.incarnation, fresh.incarnation);
+        try t.expect(!std.mem.eql(u8, &authority.scope_id, &fresh.scope_id));
+    }
+    try t.expectError(error.SeedMetadataTopologyMismatch, openPublishedMetadata(a, second, ring, authority));
+    {
+        var store = try openStandaloneMetadata(a, root, ring, false);
+        defer store.deinit();
+        const prior = try store.standaloneRevision();
+        try t.expect(prior >= logical.epoch);
+        try store.updateStandaloneCatalog(group, prior, .{ .auxiliary_json = "{}" });
+        try t.expect(try store.standaloneRevision() > prior);
+    }
+    try validateRuntimeIdentityWithMetadataKeyring(a, raw, live, generation, &pointer, ring);
+}
+
+test "standby metadata protection fixes the seed format and requires its catalog digest" {
+    const missing = error.InvalidStandaloneMetadataCheckpoint;
+    const checkpoint: @import("../../system_catalog/projection.zig").Export.NativeCheckpoint = .{ .size_bytes = 1234, .sha256 = @splat(7) };
+    const hex = std.fmt.bytesToHex(checkpoint.sha256, .lower);
+    var topology: Topology = .{ .generation = "keyed-cut", .catalog = .{ .epoch = 1, .tables = &.{}, .ranges = &.{}, .system_catalog = .{} }, .replicas = &.{} };
+    try seed_topology.requireMetadataCheckpoint(topology, null);
+    try std.testing.expectError(missing, seed_topology.requireMetadataCheckpoint(topology, "keys"));
+    topology.standalone_metadata = .{ .path = seed_topology.protected_metadata_name, .size_bytes = checkpoint.size_bytes, .sha256 = &hex };
+    try std.testing.expectError(missing, seed_topology.requireMetadataCheckpoint(topology, "keys"));
+    topology.catalog.native_checkpoint = checkpoint;
+    try seed_topology.requireMetadataCheckpoint(topology, "keys");
+    topology.format_version = 3;
+    try std.testing.expectError(missing, seed_topology.requireMetadataCheckpoint(topology, "keys"));
+    topology.format_version = seed_topology.topology_format_version;
+    try std.testing.expectError(missing, seed_topology.requireMetadataCheckpoint(topology, null));
+    topology.standalone_metadata.?.path = standalone_metadata_name;
+    try seed_topology.requireMetadataCheckpoint(topology, null);
+    try std.testing.expectError(missing, seed_topology.requireMetadataCheckpoint(topology, "keys"));
+    topology.standalone_metadata = null;
+    try std.testing.expectError(missing, seed_topology.requireMetadataCheckpoint(topology, "keys"));
 }
 
 test "sequence catalog seed projection requires the exact native artifact even without live sequences" {

@@ -47,6 +47,14 @@ def embedded_markers(raw):
         yield base64.b64encode(raw[offset : offset + complete])
 
 
+def vector_markers(raw):
+    """Cover native bytes and the private command's JSON byte-array encoding."""
+    yield from embedded_markers(raw)
+    # The vector sits inside a longer artifact payload. Omit brackets so
+    # the same probe catches it at any offset, including under base64.
+    yield from embedded_markers(b",".join(str(byte).encode() for byte in raw))
+
+
 def marker_windows(stream, width):
     tail = b""
     while block := stream.read(BLOCK):

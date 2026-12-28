@@ -281,6 +281,7 @@ pub fn definition(tag: Tag) Policy {
         .store_root_pq_pins => .{ .access = .read, .grant = .admin },
         .managed_checkpoint_authority => .{ .access = .read, .grant = .admin },
         .start_managed_checkpoint_policy => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .coordinator },
+        .change_managed_checkpoint => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional },
         .activate_managed_checkpoint_policy => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional },
         .native_raft_return_cutover => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .decoder = .native_return },
         .reserve_quepaxa_successor => .{ .access = .mutation, .grant = .admin, .protocol = .voter_reconfiguration },
@@ -421,11 +422,13 @@ pub fn readFailure(call: Call, err: anyerror, require_snapshot: bool) ReadDispos
     return .ordinary;
 }
 
-/// Use this only after the transport has proved rejection or non-delivery.
-/// Neither timeouts nor ambiguous acknowledgements grant retry authority.
-pub fn routedMutationError(call: Call, err: anyerror) anyerror {
-    if (call.policy().pre_admission == .not_applied and (err == error.ConcurrencyUnavailable or err == error.NotLeader))
-        return error.MetadataMutationNotApplied;
+/// Only the transport's per-call witness distinguishes a discovery deadline
+/// or a proved rejection from an interruption after possible submission.
+pub fn routedMutationError(call: Call, err: anyerror, possible_submission: bool) anyerror {
+    if (call.policy().pre_admission == .not_applied) switch (err) {
+        error.ConcurrencyUnavailable, error.NotLeader, error.DeadlineExceeded, error.Timeout => return if (possible_submission) error.MetadataMutationOutcomeUnknown else error.MetadataMutationNotApplied,
+        else => {},
+    };
     return err;
 }
 
@@ -618,6 +621,20 @@ test "catalog delegation binds only the authority of the verified command" {
     try ordinary.authorizeDelegation(.{});
     try std.testing.expectEqual(ServiceToken.inherited, ordinary.serviceToken());
     try std.testing.expectEqual(ServiceToken.policy_status, publication.serviceToken());
+    const install: Call = .{ .policy_install_snapshot = .{
+        .table_id = 5,
+        .expected_generation = 1,
+        .expected_catalog_epoch = 7,
+        .expected_phase = .pending_install,
+        .owner_group_id = 8,
+        .expected_descriptor_digest = @splat(9),
+    } };
+    try std.testing.expectError(error.Forbidden, install.authorizeDelegation(.{}));
+    try std.testing.expectError(error.Forbidden, install.authorizeDelegation(grant));
+    const owner: Context = .{ .row_policy_install_authority = true };
+    try install.authorizeDelegation(owner);
+    try std.testing.expectError(error.Forbidden, fk.authorizeDelegation(owner));
+    try std.testing.expectError(error.Forbidden, index.authorizeDelegation(owner));
     const mount: Call = .{ .native_primary_preparation_cut = undefined };
     try std.testing.expectEqual(ServiceToken.preparation, mount.serviceToken());
     const receipt: Call = .{ .sql_catalog_outcome = undefined };
@@ -626,23 +643,30 @@ test "catalog delegation binds only the authority of the verified command" {
 
 test "catalog routing preserves admission certainty and capability floors" {
     const call: Call = .{ .sql_sequence_mutate = undefined };
-    try std.testing.expectEqual(error.MetadataMutationNotApplied, call.routedMutationError(error.NotLeader));
-    try std.testing.expectEqual(error.MetadataMutationNotApplied, call.routedMutationError(error.ConcurrencyUnavailable));
-    try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, call.routedMutationError(error.MetadataMutationOutcomeUnknown));
-    try std.testing.expectEqual(error.DeadlineExceeded, call.routedMutationError(error.DeadlineExceeded));
+    try std.testing.expectEqual(error.MetadataMutationNotApplied, call.routedMutationError(error.NotLeader, false));
+    try std.testing.expectEqual(error.MetadataMutationNotApplied, call.routedMutationError(error.ConcurrencyUnavailable, false));
+    try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, call.routedMutationError(error.MetadataMutationOutcomeUnknown, true));
     const enroll: Call = .{ .store_root_enroll = undefined };
     try std.testing.expect(enroll.tracksSQLSubmission());
-    try std.testing.expectEqual(error.MetadataMutationNotApplied, enroll.routedMutationError(error.NotLeader));
-    try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, enroll.routedMutationError(error.MetadataMutationOutcomeUnknown));
+    try std.testing.expectEqual(error.MetadataMutationNotApplied, enroll.routedMutationError(error.NotLeader, false));
+    try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, enroll.routedMutationError(error.MetadataMutationOutcomeUnknown, true));
     const status: Call = .{ .store_root_enrollment_status = undefined };
     try std.testing.expectEqual(.propagate, status.readFailure(error.MetadataMutationOutcomeUnknown, false));
     try std.testing.expectEqual(.ordinary, status.readFailure(error.NotLeader, false));
     const ordinary: Call = .{ .shuffle_join_lease_remove = 5 };
-    try std.testing.expectEqual(error.NotLeader, ordinary.routedMutationError(error.NotLeader));
+    try std.testing.expectEqual(error.NotLeader, ordinary.routedMutationError(error.NotLeader, false));
     const raw: Call = .{ .schema_validation_submit = "" };
     try std.testing.expectEqual(.schema_validation, raw.wire());
-    try std.testing.expectEqual(error.MetadataMutationNotApplied, raw.routedMutationError(error.NotLeader));
-    try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, raw.routedMutationError(error.MetadataMutationOutcomeUnknown));
+    for ([_]Call{ raw, call, enroll }) |operation| {
+        for ([_]anyerror{ error.NotLeader, error.ConcurrencyUnavailable, error.DeadlineExceeded, error.Timeout }) |err| {
+            try std.testing.expectEqual(error.MetadataMutationNotApplied, operation.routedMutationError(err, false));
+            try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, operation.routedMutationError(err, true));
+        }
+        for ([_]bool{ false, true }) |possible| {
+            try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, operation.routedMutationError(error.MetadataMutationOutcomeUnknown, possible));
+            try std.testing.expectEqual(error.Timeout, ordinary.routedMutationError(error.Timeout, possible));
+        }
+    }
     for ([_]Call{ .{ .schema_validation_receipt_read = undefined }, .{ .schema_validation_status = undefined } }) |read| {
         try std.testing.expectEqual(.linearizable_receipt, read.policy().consistency);
     }
