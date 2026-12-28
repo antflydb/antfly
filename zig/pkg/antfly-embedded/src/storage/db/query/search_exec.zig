@@ -246,6 +246,10 @@ pub const SearchTextQueryExecutor = struct {
     /// Mixed embedded indexes admit both literal document keys and public
     /// aliases for binary artifact keys. Provider keys are one-to-one.
     native_artifact_ids: bool = false,
+    /// Embedded direct-member counts still owe distinctness and physical
+    /// visibility. This callback consumes native identities without projecting
+    /// an unbounded hit list. Residual filters remain on the postprocess path.
+    count_present_members: ?*const fn (?*anyopaque, Allocator, *const index_mod.IndexSnapshot, *const roaring.RoaringBitmap, QueryExecutionControl) anyerror!u32 = null,
     native_key: ?*const fn (?*anyopaque, Allocator, []const u8) anyerror![]u8 = null,
     acquire_text_source: ?*const fn (?*anyopaque, ?[]const u8) anyerror!?PinnedTextSource = null,
     /// Primary rows can disappear independently of a derived posting. Keep
@@ -17742,30 +17746,44 @@ fn searchTextQueryScoped(
                 Budget.Lease{};
             defer permit.release();
             try checkSearchRequestDeadline(effective_req);
-            break :scan if (effective_req.count_only)
-                try search_mod.executeCountCandidateWindow(alloc, snapshot, search_query, .{
+            if (effective_req.count_only) {
+                const options = search_mod.CountCandidateOptions{
                     .control = search_control,
                     .predicate = doc_predicate,
                     .limit = if (group_chunk_parents) candidate_ceiling else std.math.maxInt(u32),
-                })
-            else
-                try search_mod.execute(alloc, snapshot, .{
-                    .doc_num_predicate = doc_predicate,
-                    .query = search_query,
-                    .control = search_control,
-                    .k = if (collect_window_candidates) candidate_limit else paging.limit,
-                    .offset = if (collect_window_candidates) 0 else paging.offset,
-                    .include_stored = load_stored_in_search_engine,
-                    .distributed_text_stats = effective_req.distributed_text_stats,
-                    .minimum_competitive_score = effective_req.minimum_competitive_score,
-                    .text_navigation_plan = effective_req.text_navigation_plan,
-                    .tie_rank = effective_req.native_text_tie_rank orelse text_source.logical_tie_rank,
-                    .filter_doc_nums = native_constraints.filter_doc_nums,
-                    .filter_doc_nums_positive = native_constraints.positive_filter and native_constraints.text_include == null,
-                    .filter_doc_bitmap = native_constraints.text_include,
-                    .exclude_doc_bitmap = native_constraints.text_exclude,
-                    .exclude_doc_nums = native_constraints.exclude_doc_nums,
-                });
+                };
+                if (executor.native_artifact_ids and chunk_backed and !group_chunk_parents and !requires_field_sort and
+                    !unresolved_stored_filters and postprocess_req.resolved_doc_filter == null)
+                {
+                    if (executor.count_present_members) |count_present| {
+                        var window = try search_mod.collectCountWindow(query_scratch, snapshot, search_query, options);
+                        defer window.deinit();
+                        // A physical read may acquire its own storage permit.
+                        permit.release();
+                        const total = try count_present(executor.ctx, query_scratch, snapshot, &window.docs, search_control);
+                        try search_control.check();
+                        return .{ .alloc = alloc, .hits = &.{}, .total_hits = total };
+                    }
+                }
+                break :scan try search_mod.executeCountCandidateWindow(alloc, snapshot, search_query, options);
+            }
+            break :scan try search_mod.execute(alloc, snapshot, .{
+                .doc_num_predicate = doc_predicate,
+                .query = search_query,
+                .control = search_control,
+                .k = if (collect_window_candidates) candidate_limit else paging.limit,
+                .offset = if (collect_window_candidates) 0 else paging.offset,
+                .include_stored = load_stored_in_search_engine,
+                .distributed_text_stats = effective_req.distributed_text_stats,
+                .minimum_competitive_score = effective_req.minimum_competitive_score,
+                .text_navigation_plan = effective_req.text_navigation_plan,
+                .tie_rank = effective_req.native_text_tie_rank orelse text_source.logical_tie_rank,
+                .filter_doc_nums = native_constraints.filter_doc_nums,
+                .filter_doc_nums_positive = native_constraints.positive_filter and native_constraints.text_include == null,
+                .filter_doc_bitmap = native_constraints.text_include,
+                .exclude_doc_bitmap = native_constraints.text_exclude,
+                .exclude_doc_nums = native_constraints.exclude_doc_nums,
+            });
         };
         defer result.deinit();
         if (collect_score_timing) execute_ns += platform_time.monotonicNs() - execute_start_ns;

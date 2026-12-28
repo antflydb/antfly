@@ -726,14 +726,24 @@ const LiveFilterScan = struct {
     }
 };
 
-/// Scan one live segment at a time. Bound retained identities by the admitted
-/// window and allocate scored hits just once, after applying key predicates.
-pub fn executeCountCandidateWindow(
+/// A compressed, predicate-filtered window. Callers that need a physical
+/// presence check can release the posting scan permit before touching storage.
+pub const CountWindow = struct {
+    docs: roaring.RoaringBitmap,
+    total_hits: u32,
+    total_hits_relation: TotalHitsRelation = .exact,
+
+    pub fn deinit(self: *@This()) void {
+        self.docs.deinit();
+    }
+};
+
+pub fn collectCountWindow(
     alloc: Allocator,
     snap: *const index_mod.IndexSnapshot,
     query: SearchQuery,
     options: CountCandidateOptions,
-) !SearchResult {
+) !CountWindow {
     const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
     var programs = query_mod.PatternPrograms.init(scratch, 2 * 1024 * 1024);
     defer programs.deinit();
@@ -744,13 +754,13 @@ pub fn executeCountCandidateWindow(
     defer arena.deinit();
     const prepared = if (options.prepared) |plan| if (plan.stats.count == snap.scoringDocCount()) plan else null else null;
     const filter = try searchQueryToFilterWithPreparation(arena.allocator(), query, prepared);
+    var docs = roaring.RoaringBitmap.init(scratch);
+    errdefer docs.deinit();
     if (!options.materialize and options.predicate == null and options.limit == std.math.maxInt(u32)) {
         const count = std.math.cast(u32, try snap.countFilter(scratch, filter.withControl(control))) orelse return error.CountOverflow;
-        return .{ .alloc = alloc, .hits = &.{}, .total_hits = count };
+        return .{ .docs = docs, .total_hits = count };
     }
 
-    var docs = roaring.RoaringBitmap.init(scratch);
-    defer docs.deinit();
     var scan = LiveFilterScan.init(snap, filter, control, options.predicate);
     defer scan.deinit();
     // IDs are strictly increasing across segments. Append a tile at a
@@ -779,14 +789,27 @@ pub fn executeCountCandidateWindow(
     }
     try control.check();
     if (used != 0) try docs.addSortedAscending(batch[0..used]);
-    const hits = try alloc.alloc(ScoredHit, if (options.materialize) count else 0);
+    return .{ .docs = docs, .total_hits = count, .total_hits_relation = if (exhausted) .exact else .gte };
+}
+
+/// Scan one live segment at a time. Bound retained identities by the admitted
+/// window and allocate scored hits just once, after applying key predicates.
+pub fn executeCountCandidateWindow(
+    alloc: Allocator,
+    snap: *const index_mod.IndexSnapshot,
+    query: SearchQuery,
+    options: CountCandidateOptions,
+) !SearchResult {
+    var window = try collectCountWindow(alloc, snap, query, options);
+    defer window.deinit();
+    const hits = try alloc.alloc(ScoredHit, if (options.materialize) window.total_hits else 0);
     errdefer alloc.free(hits);
-    var it = docs.iterator();
+    var it = window.docs.iterator();
     for (hits, 0..) |*hit, i| {
-        if (i % 256 == 0) try control.check();
+        if (i % 256 == 0) try options.control.check();
         hit.* = .{ .doc_id = it.next().?, .score = 0, .id = null, .stored_data = null };
     }
-    return .{ .alloc = alloc, .hits = hits, .total_hits = count, .total_hits_relation = if (exhausted) .exact else .gte };
+    return .{ .alloc = alloc, .hits = hits, .total_hits = window.total_hits, .total_hits_relation = window.total_hits_relation };
 }
 
 fn executeGraphSearches(alloc: Allocator, result: *SearchResult, request: SearchRequest) !void {
