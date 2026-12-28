@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
+import time
 
 import pytest
 
@@ -737,14 +738,13 @@ def test_native_frozen_vectors_stay_with_their_own_keyring(tmp_path, capsys):
     profiles = {}
     primaries = {}
 
-    def create_index(db, key):
-        db.add_index(
-            dict(
-                name="profiles",
-                kind="dense_vector",
-                config_json=json.dumps(dict(field="embedding", dims=3, external=True)),
-            )
-        )
+    index_config = dict(
+        name="profiles",
+        kind="dense_vector",
+        config_json=json.dumps(dict(field="embedding", dims=3, external=True)),
+    )
+
+    def insert(db, key):
         row = {"title": key, "_embeddings": {"profiles": [1, 0, 0]}}
         db.batch_json({"inserts": {key: row}, "sync_level": "full_index"})
         db.run_until_idle()
@@ -770,7 +770,8 @@ def test_native_frozen_vectors_stay_with_their_own_keyring(tmp_path, capsys):
             directory_owner=name,
             directory_keyring=ring,
         ) as db:
-            create_index(db, name)
+            db.add_index(index_config)
+            insert(db, name)
             assert winners(db) == [name]
         envelope = store / "directory.key"
         primaries[store] = dict(
@@ -814,7 +815,21 @@ def test_native_frozen_vectors_stay_with_their_own_keyring(tmp_path, capsys):
         db.run_until_idle()
         db.batch_json({"deletes": ["current"], "sync_level": "full_index"})
         db.run_until_idle()
-        create_index(db, "new")
+        # The replay drain can finish before asynchronous cleanup releases
+        # the original name. Preserve the frozen primaries throughout.
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                db.add_index(index_config)
+                break
+            except af.BusyError as error:
+                if (
+                    error.message != "IndexArtifactCleanupPending"
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.01)
+        insert(db, "new")
 
     with af.open(primary, mode=af.OpenMode.READONLY, **options) as db:
         assert winners(db) == ["new"]
