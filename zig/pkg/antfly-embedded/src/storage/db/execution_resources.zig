@@ -3187,9 +3187,7 @@ pub const GeneratedEnrichmentNameLookup = struct {
     }
 };
 
-pub fn isSplitMetadataKey(key: []const u8) bool {
-    return std.mem.startsWith(u8, key, "splitstate:") or std.mem.startsWith(u8, key, "splitdelta:");
-}
+pub const isSplitMetadataKey = internal_keys.isSplitMetadataKey;
 
 pub fn stopNativeProjectionMaintenance(ctx: *AsyncContext) void {
     ctx.background_closing.store(true, .release);

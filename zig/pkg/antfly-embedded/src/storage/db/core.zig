@@ -2777,6 +2777,24 @@ pub const DBCore = struct {
         try self.writeIntentsExtraBatch(txn_id, intents, predicates, .{});
     }
 
+    // Check ownership when the vote is admitted. Rejecting a moved write
+    // only at resolution would strand a decision that is already durable.
+    fn validateSplitIntents(self: *DBCore, intents: []const transactions_mod.WriteIntent) !void {
+        if (!self.shard_manager.splitWriteFenceActive()) return;
+        for (intents) |intent| try self.validateParticipantKey(intent.key);
+    }
+
+    pub fn validateParticipantKey(self: *DBCore, key: []const u8) !void {
+        const integrity = @import("relational/integrity/integrity.zig");
+        if (integrity.isKey(key)) {
+            const parsed = try integrity.parseKey(key);
+            return self.validateKeyOwnership(&parsed.address.routing);
+        }
+        if (!internal_keys.isMutationMetadataKey(key)) return self.validateKeyOwnership(key);
+        if (self.shard_manager.splitWriteFenceActive() and shard_mod.isSplitBoundaryKey(key))
+            return error.SplitInProgress;
+    }
+
     pub fn writeIntentsExtraBatch(
         self: *DBCore,
         txn_id: transactions_mod.TxnId,
@@ -2784,6 +2802,7 @@ pub const DBCore = struct {
         predicates: []const transactions_mod.VersionPredicate,
         extra_batch: transactions_mod.MutationExtraBatch,
     ) !void {
+        try self.validateSplitIntents(intents);
         const lock_alloc = extra_batch.preparation_allocator orelse self.alloc;
         const user_intents = for (intents) |intent| {
             if (!std.mem.startsWith(u8, intent.key, "\x00\x00")) break true;
@@ -2822,6 +2841,7 @@ pub const DBCore = struct {
         predicates: []const transactions_mod.VersionPredicate,
         extra_batch: transactions_mod.MutationExtraBatch,
     ) !backend_erased.Ticket {
+        try self.validateSplitIntents(intents);
         var manager = try transactions_mod.TxnManager.init(extra_batch.preparation_allocator orelse self.alloc, self.store);
         defer manager.deinit();
         var bound = extra_batch;

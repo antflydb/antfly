@@ -28876,7 +28876,7 @@ pub const DB = struct {
         try self.enforceReplicationWriteGate();
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
-        try self.core.shard_manager.requireUnsealedRange();
+        try self.core.shard_manager.requireSplitStateChange(state == null);
         if (state == null) {
             try recoverInterruptedGraphSplitRetirement(self);
             try self.core.setSplitState(null);
@@ -29574,19 +29574,21 @@ pub const DB = struct {
 
         try self.requireSupportedRelationalTopology();
         if (self.core.splitState()) |intent| {
-            // After range publication only finalizeSplit may resume. In
-            // particular, re-preparing the private destination could replace
-            // its only copy with an image from an already pruned parent.
-            if (intent.phase != .prepare) return error.SplitInProgress;
+            // Only an interrupted, unpublished local copy may be rebuilt.
+            // A ready child can already be serving its own newer writes.
+            if (intent.local_copy != .copying) return error.SplitInProgress;
             if (!std.mem.eql(u8, intent.split_key, split_key)) return error.KeyOutOfRange;
         }
         if (!byteRangesEqual(self.core.byteRange(), curr_range)) return error.KeyOutOfRange;
-        if (!curr_range.contains(split_key)) return error.KeyOutOfRange;
+        if (split_key.len == 0 or !curr_range.contains(split_key)) return error.KeyOutOfRange;
         // Shared FK guards and private metadata intents cannot move owners
         // midway through a durable decision. Drain them before range transfer.
         var transaction_manager = try self.core.initTxnManager();
         defer transaction_manager.deinit();
         if (try transaction_manager.hasSchemaLeases()) return error.SchemaInUse;
+        // A previously prepared participant may still owe the moved range
+        // a commit. New votes are fenced under the same apply lock.
+        if (try transaction_manager.hasPendingIntents()) return error.SplitInProgress;
 
         const range2 = types.ByteRange{
             .start = split_key,
@@ -29610,11 +29612,15 @@ pub const DB = struct {
             _ = try @import("../lsm_backend/wal.zig").admitForOpen(physical, self.alloc, dest_dir2, key, .check_create);
         }
         if (self.core.splitState() == null) {
-            try self.core.prepareSplit(split_key);
+            try self.core.shard_manager.prepareLocalCopy(split_key);
         }
 
         try prepareSplitDestination(self, range2, dest_dir2, options);
-        if (options.prepare_only) return;
+        try self.core.shard_manager.finishLocalCopy();
+        if (options.prepare_only) {
+            try self.core.store.sync(true);
+            return;
+        }
 
         try finalizeSplitLocked(self, .{
             .start = curr_range.start,
@@ -85824,6 +85830,9 @@ fn finalizeSplitLocked(self: *DB, new_range: types.ByteRange) !void {
     var transaction_manager = try self.core.initTxnManager();
     defer transaction_manager.deinit();
     if (try transaction_manager.hasSchemaLeases()) return error.SchemaInUse;
+    // Check the durable copy boundary before graph retirement or any
+    // other destructive work. Merely having a PREPARE intent is insufficient.
+    try self.core.shard_manager.requireSealableSplit();
     const split_state = self.core.splitState() orelse return error.SplitInProgress;
     if (!std.mem.eql(u8, split_state.split_key, new_range.end) or
         !std.mem.eql(u8, self.core.byteRange().start, new_range.start)) return error.KeyOutOfRange;
@@ -173795,6 +173804,197 @@ test "statement repair split preserves the complete replay suffix at parent mani
             try std.testing.expectEqual(@as(u32, 1), result.total_hits);
         }
     }
+}
+
+test "statement repair split cannot seal a failed standalone copy even after reopening" {
+    const a = std.testing.allocator;
+    var parent = try TestDirectory.init("split-failed-copy");
+    defer parent.cleanup();
+    var blocked = try TestDirectory.init("split-not-a-directory");
+    defer blocked.cleanup();
+    var child = try TestDirectory.init("split-retry-copy");
+    defer child.cleanup();
+    const opts: OpenOptions = .{
+        .primary_backend = .{ .lsm = .{ .flush_threshold = 1 } },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    const left: types.ByteRange = .{ .start = "", .end = "doc:m" };
+    // Opening the destination as a directory fails after the durable intent.
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = blocked.path(), .data = "busy" });
+    {
+        var db = try DB.open(a, parent.path(), opts);
+        defer db.close();
+        try db.batch(.{ .writes = &.{.{ .key = "doc:m", .value = "{}" }}, .sync_level = .full_index });
+        try std.testing.expectError(error.KeyOutOfRange, db.split(db.getRange(), "", "", child.path(), true));
+        try std.testing.expect(db.core.splitState() == null);
+        try std.testing.expectError(error.NotDir, db.split(db.getRange(), "doc:m", "", blocked.path(), true));
+        try std.testing.expect(db.core.splitState().?.local_copy == .copying);
+        try std.testing.expectError(error.SplitInProgress, db.finalizeSplit(left));
+        try std.testing.expectError(error.SplitInProgress, db.core.sealSplitRange());
+        try std.testing.expectError(error.SplitInProgress, db.batchWithoutRangeValidation(.{ .deletes = &.{"doc:m"} }));
+        try db.sync(true);
+    }
+    {
+        var db = try DB.open(a, parent.path(), opts);
+        defer db.close();
+        try std.testing.expectError(error.SplitInProgress, db.finalizeSplit(left));
+        try std.testing.expectError(error.SplitInProgress, db.core.completeSplitTransition(17, "doc:m"));
+        try std.testing.expectEqualStrings("", db.getRange().end);
+        const retained = (try db.get(a, "doc:m")) orelse return error.TestUnexpectedResult;
+        defer a.free(retained);
+        try std.testing.expectEqualStrings("{}", retained);
+        try db.split(db.getRange(), "doc:m", "", child.path(), false);
+        try std.testing.expect((try db.get(a, "doc:m")) == null);
+    }
+    var right = try DB.open(a, child.path(), opts);
+    defer right.close();
+    const moved = (try right.get(a, "doc:m")) orelse return error.TestUnexpectedResult;
+    defer a.free(moved);
+    try std.testing.expectEqualStrings("{}", moved);
+}
+
+test "statement repair split rejects pending votes and restores writes after canceling an incomplete copy" {
+    const a = std.testing.allocator;
+    var parent = try TestDirectory.init("split-source-pending");
+    defer parent.cleanup();
+    var child = try TestDirectory.init("split-vote-child");
+    defer child.cleanup();
+    var db = try DB.open(a, parent.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const id = try db.beginTransaction(100);
+    try db.writeIntents(id, &.{.{ .key = "doc:z", .value = "{}" }}, &.{});
+    try std.testing.expectError(error.SplitInProgress, db.split(db.getRange(), "doc:m", "", child.path(), true));
+    try std.testing.expect(db.core.splitState() == null);
+    try db.abortTransaction(id, 200);
+
+    // A failed copy can be canceled before completion. The child never
+    // received authority, so only this transition can restore parent writes.
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = child.path(), .data = "busy" });
+    try std.testing.expectError(error.NotDir, db.split(db.getRange(), "doc:m", "", child.path(), true));
+    try db.clearSplitState();
+    try std.testing.expect(db.core.splitState() == null);
+    try db.batch(.{ .writes = &.{.{ .key = "doc:z", .value = "{}" }}, .sync_level = .full_index });
+    const retained = (try db.get(a, "doc:z")) orelse return error.TestUnexpectedResult;
+    defer a.free(retained);
+    try std.testing.expectEqualStrings("{}", retained);
+}
+
+test "statement repair split ready copy fences parent mutations and preserves independent child writes" {
+    const a = std.testing.allocator;
+    var parent = try TestDirectory.init("split-ready-parent");
+    defer parent.cleanup();
+    var child = try TestDirectory.init("split-ready-child");
+    defer child.cleanup();
+    const opts: OpenOptions = .{
+        .primary_backend = .{ .lsm = .{ .flush_threshold = 1 } },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    const left: types.ByteRange = .{ .start = "", .end = "doc:m" };
+    const update: types.BatchRequest = .{
+        .writes = &.{.{ .key = "doc:m", .value = "{\"n\":2}" }},
+        .sync_level = .full_index,
+    };
+    {
+        var db = try DB.open(a, parent.path(), opts);
+        defer db.close();
+        try db.batch(.{ .writes = &.{.{ .key = "doc:m", .value = "{}" }}, .sync_level = .full_index });
+        try db.split(db.getRange(), "doc:m", "", child.path(), true);
+        try std.testing.expectError(error.SplitInProgress, db.batch(update));
+        try std.testing.expectError(error.SplitInProgress, db.batchWithoutRangeValidation(update));
+        try std.testing.expectError(error.SplitInProgress, db.batch(.{
+            .writes = &.{.{ .key = "doc:b", .value = "{}" }},
+            .deletes = &.{"doc:m"},
+        }));
+        try std.testing.expect((try db.get(a, "doc:b")) == null);
+        try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{}" }}, .sync_level = .full_index });
+        var right = try DB.open(a, child.path(), opts);
+        defer right.close();
+        try std.testing.expect(right.core.splitState() == null);
+        try right.batch(update);
+        try right.sync(true);
+    }
+    {
+        var db = try DB.open(a, parent.path(), opts);
+        defer db.close();
+        try std.testing.expect(db.core.splitState().?.local_copy == .ready);
+        try std.testing.expectEqualStrings("", db.getRange().end);
+        try std.testing.expectError(error.SplitInProgress, db.batch(update));
+        try std.testing.expectError(error.SplitInProgress, db.batchWithoutRangeValidation(.{ .deletes = &.{"splitstate:current"} }));
+        try std.testing.expectError(error.SplitInProgress, db.batchWithoutRangeValidation(.{ .deletes = &.{range_state_mod.range_key} }));
+        // The checkpoint synthesizes a physical range write with no user
+        // keys. It must not displace the standalone parent after reopen.
+        try std.testing.expectError(error.SplitInProgress, db.batchReplicatedApply(.{
+            .split_replication = .{
+                .transition_id = 7001,
+                .attempt_epoch = 3,
+                .source_group_id = 71,
+                .destination_group_id = 72,
+                .identity_namespace = db.core.identity_namespace,
+                .operation = .checkpoint,
+                .bootstrap_sequence = 9,
+                .sequence = 9,
+            },
+            .split_checkpoint = .{
+                .kind = .destination_begin,
+                .transition_id = 7001,
+                .attempt_epoch = 3,
+                .source_group_id = 71,
+                .destination_group_id = 72,
+                .range_start = "doc:z",
+                .delta_sequence = 9,
+            },
+        }));
+        try std.testing.expect((try db.getSplitBootstrapMarker(a)) == null);
+        try std.testing.expectError(error.SplitInProgress, db.clearSplitState());
+        try std.testing.expectError(error.SplitInProgress, db.core.shard_manager.rollbackSplit());
+        try std.testing.expectError(error.SplitInProgress, db.core.completeSplitTransition(17, "doc:m"));
+        try std.testing.expectError(error.SplitInProgress, db.updateRange(left));
+        try std.testing.expectError(error.SplitInProgress, db.replacePrimaryDocumentsAndRange(a, left, &.{}));
+        try std.testing.expectError(error.SplitInProgress, db.split(db.getRange(), "doc:m", "", child.path(), false));
+        const txn = try db.beginTransaction(1_700_000_000_000_000_000);
+        try std.testing.expectError(error.SplitInProgress, db.writeIntents(txn, &.{.{ .key = "doc:z", .value = "{}" }}, &.{}));
+        try db.abortTransaction(txn, 1_700_000_000_000_000_001);
+        try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"n\":1}" }}, .sync_level = .full_index });
+        try db.finalizeSplit(left);
+        try std.testing.expect((try db.get(a, "doc:m")) == null);
+        const retained = (try db.get(a, "doc:a")) orelse return error.TestUnexpectedResult;
+        defer a.free(retained);
+        try std.testing.expectEqualStrings("{\"n\":1}", retained);
+    }
+    var right = try DB.open(a, child.path(), opts);
+    defer right.close();
+    const moved = (try right.get(a, "doc:m")) orelse return error.TestUnexpectedResult;
+    defer a.free(moved);
+    try std.testing.expectEqualStrings("{\"n\":2}", moved);
+}
+
+test "statement repair split streaming prepare still accepts and journals moved writes" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("split-streamed-copy");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.core.prepareSplit("doc:m");
+    try std.testing.expectError(error.SplitInProgress, db.finalizeSplit(.{ .start = "", .end = "doc:m" }));
+    try db.core.completeSplitTransition(17, "doc:m");
+    try db.batch(.{ .writes = &.{.{ .key = "doc:m", .value = "{}" }}, .sync_level = .full_index });
+    try std.testing.expectEqual(@as(u64, 1), db.getSplitDeltaSeq());
+    const deltas = try db.listSplitDeltaEntriesAfter(a, 0);
+    defer types.freeSplitDeltaEntries(a, deltas);
+    try std.testing.expectEqual(@as(usize, 1), deltas.len);
+    try std.testing.expect(deltas[0].writes.len != 0);
 }
 
 test "statement repair split checks the durable replay lane without background workers" {

@@ -224,6 +224,10 @@ for required in \
     "statement repair split cleanup cuts open document ranges before the replay log" \
     "statement repair split leaves an empty encoded parent at the committed tip after an abandoned reservation" \
     "statement repair split preserves the complete replay suffix at parent manifest publication" \
+    "statement repair split cannot seal a failed standalone copy even after reopening" \
+    "statement repair split rejects pending votes and restores writes after canceling an incomplete copy" \
+    "statement repair split ready copy fences parent mutations and preserves independent child writes" \
+    "statement repair split streaming prepare still accepts and journals moved writes" \
     "statement repair split checks the durable replay lane without background workers" \
     "statement repair manual visibility requires coverage of the requested suffix" \
     "io threaded visibility waits roll back a pause after cleanup retries are exhausted" \

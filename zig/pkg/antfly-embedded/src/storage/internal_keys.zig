@@ -395,6 +395,18 @@ pub fn isControlRecordKey(key: []const u8) bool {
         std.mem.startsWith(u8, key, "\x00antfly/");
 }
 
+pub fn isSplitMetadataKey(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, "splitstate:") or std.mem.startsWith(u8, key, "splitdelta:");
+}
+
+/// Classify an incoming mutation key before encoding it as a user row.
+/// Intent voting and resolution must use exactly the same key namespace.
+pub fn isMutationMetadataKey(key: []const u8) bool {
+    return isGraphRetirementKey(key) or std.mem.startsWith(u8, key, "\x00\x00__metadata__:") or
+        isSplitMetadataKey(key) or
+        isTtlKey(key);
+}
+
 pub fn isInternalUserKey(key: []const u8) bool {
     return key.len > 0 and key[0] == user_namespace;
 }

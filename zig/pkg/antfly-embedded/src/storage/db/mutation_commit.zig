@@ -1835,7 +1835,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.predicates_ns, predicates_start_ns);
             }
 
-            if (opts.validate_range_ownership) {
+            // Bypassing routing checks for ordered or prevalidated batches
+            // cannot bypass the local parent's durable split fence.
+            if (opts.validate_range_ownership or S.ownerField(self, "core").*.shard_manager.splitWriteFenceActive()) {
                 const validate_range_start_ns = monotonicTimeNs();
                 if (opts.transaction_resolution != null or scoped_restore_replication_apply or live_replication_apply) {
                     // Participant preparation routes private claims/references by
@@ -3975,6 +3977,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try write_buffers.delete_keys.appendSlice(S.ownerField(self, "alloc").*, effects.deletes);
             }
             try write_buffers.delete_keys.appendSlice(S.ownerField(self, "alloc").*, write_buffers.identity_visibility_deletes.items);
+            try S.ownerField(self, "core").*.shard_manager.validateSplitMetadata(write_buffers.store_writes.items, write_buffers.delete_keys.items);
 
             if (opts.dag_source_preview) |preview| {
                 const resolution = opts.transaction_resolution orelse return error.InvalidBatchRequest;
@@ -7140,12 +7143,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         }
 
         pub fn validateResolvedKeyOwnership(self: anytype, key: []const u8) !void {
-            const integrity = @import("relational/integrity/integrity.zig");
-            if (integrity.isKey(key)) {
-                const parsed = try integrity.parseKey(key);
-                return S.ownerField(self, "core").*.validateKeyOwnership(&parsed.address.routing);
-            }
-            if (!isMetadataKey(key)) try S.ownerField(self, "core").*.validateKeyOwnership(key);
+            return S.ownerField(self, "core").*.validateParticipantKey(key);
         }
 
         pub fn validateRestoreStagingReplicationEffects(self: anytype, alloc: Allocator, txn: anytype, req: types.BatchRequest) !void {
@@ -7714,11 +7712,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return platform.env.getenv(name);
         }
 
-        pub fn isMetadataKey(key: []const u8) bool {
-            return internal_keys.isGraphRetirementKey(key) or std.mem.startsWith(u8, key, "\x00\x00__metadata__:") or
-                isSplitMetadataKey(key) or
-                internal_keys.isTtlKey(key);
-        }
+        pub const isMetadataKey = internal_keys.isMutationMetadataKey;
 
         pub const isSplitMetadataKey = execution_resources.isSplitMetadataKey;
 
