@@ -335,11 +335,12 @@ each spare joins before its drain is requested. The continuous repair worker
 acts on committed shutdown state without scheduling a global rebalance that
 could consume the next spare. Explicit reallocation remains available. Once all
 original voters and one successor are offline, the two remaining successors
-must serve strong reads, return the original receipt for a retried write,
-reject reuse with a different payload, and preserve a later update.
+must serve strong reads and return the original receipts for both an opaque
+key and a server-issued windowed key. Reusing either key with different
+contents must fail, and a later update to the same row must survive.
 The test then crashes both successors and reopens only those two disks.
-It checks the restored rows, retries the original request again, verifies
-the later update survived, and commits a new write.
+It checks the restored rows, repeats both replay and conflict checks,
+verifies the later update survived, and commits a new write.
 
 Voter replacement reconstructs a published restore's identity from the
 job and checks the destination catalog incarnation at admission and
@@ -467,10 +468,10 @@ Identified API requests continue to use their durable logical keys. The
 public batch key is scoped to the authenticated principal and shard group.
 For that group and catalog incarnation, a retry of the original batch
 recovers its result, and reuse for different contents conflicts. Compaction
-and voter replacement preserve this evidence. The client-supplied part of
-the key is opaque. A bounded retry contract needs a way to recognize expired
-requests and a durable admission fence that rejects them before execution,
-including after a cold restart.
+and voter replacement preserve this evidence. An opaque caller-chosen key
+has no expiry. For bounded retries, the [server-issued key](#ordered-log)
+binds its validity to an ordered slot range. Voters reject expired keys
+before execution, including after a cold restart.
 
 Hosted data workers also bind private split imports, restore staging, hidden
 foreign-key child mutations, schema publication, and retired merge source

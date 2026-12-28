@@ -19521,6 +19521,22 @@ class _QuePaxaDrain:
         return frontend
 
 
+def _assert_relocated_batch_receipts(client, base, table, receipts):
+    endpoint = f"{base}/tables/{table}/batch"
+    for identity, original, receipt in receipts:
+        headers = {"Idempotency-Key": identity}
+        replay = client.post(endpoint, json=original, headers=headers, timeout=30)
+        assert replay.status_code == 201 and replay.json() == receipt, replay.text
+        conflict = client.post(
+            endpoint,
+            json={"deletes": list(original["inserts"]), "sync_level": "write"},
+            headers=headers,
+            timeout=30,
+        )
+        assert conflict.status_code == 409, conflict.text
+        assert conflict.text == "Idempotency-Key was already used for a different batch"
+
+
 def _exercise_quepaxa_drain_and_cold_recovery(
     cluster: ThreeByThreeBackupCluster,
     table: str,
@@ -19533,8 +19549,9 @@ def _exercise_quepaxa_drain_and_cold_recovery(
     drain = _QuePaxaDrain(cluster, groups)
 
     if disjoint:
-        # Capture the receipt before replacing any voter. A later update
-        # makes replay distinguishable from returning the original outcome.
+        # Opaque and windowed keys have separate indexes and WAL records.
+        # A later update makes replay distinguishable from returning either
+        # original outcome, even when both writes reported the same count.
         key = "8:000"
         snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
         (group,) = (
@@ -19545,21 +19562,34 @@ def _exercise_quepaxa_drain_and_cold_recovery(
             and (entry["end_key"] is None or key < entry["end_key"])
         )
         assert group in groups
-        headers = {"Idempotency-Key": f"{group}:before-serial-drain"}
-        original = {"sync_level": "write", "inserts": {key: {"title": "original"}}}
-        # Split activation can explicitly abort a conflicting attempt.
-        # Use the shared admission rules and keep the same request identity.
+        receipts = []
         with requests.Session() as session:
-            receipt = _batch_cluster_docs_when_writable(
-                cluster,
-                session,
-                table,
-                inserts=original["inserts"],
-                idempotency_key=headers["Idempotency-Key"],
+            rows = {key: {"title": "windowed"}}
+            issued = session.post(
+                f"{cluster.data_api_urls[0]}/tables/{table}/batch",
+                json={"sync_level": "write", "inserts": rows},
+                headers={"Idempotency-Key": f"issue:{group}"},
+                timeout=30,
             )
-        assert receipt is not None and receipt["status"] == "committed", receipt
-        later = {key: {"title": "later update"}}
-        with requests.Session() as session:
+            assert issued.status_code == 200, (issued.text, cluster.debug_logs())
+            windowed = issued.json()["idempotency_key"]
+            assert windowed.startswith("windowed-v1."), issued.json()
+            for identity, inserts in (
+                (f"{group}:before-serial-drain", {key: {"title": "original"}}),
+                (windowed, rows),
+            ):
+                # Split activation may explicitly abort an attempt. Keep the
+                # same identity through the shared admission path.
+                receipt = _batch_cluster_docs_when_writable(
+                    cluster, session, table, inserts=inserts, idempotency_key=identity
+                )
+                assert receipt is not None and receipt["status"] == "committed", receipt
+                assert_workload_state(
+                    session, cluster.data_api_urls[0], table, table_id, rows=inserts
+                )
+                original = {"sync_level": "write", "inserts": inserts}
+                receipts.append((identity, original, receipt))
+            later = {key: {"title": "later update"}}
             _batch_cluster_docs_when_writable(cluster, session, table, inserts=later)
         expected_rows = {**expected_rows, **later}
 
@@ -19584,22 +19614,7 @@ def _exercise_quepaxa_drain_and_cold_recovery(
             except AssertionError as error:
                 raise AssertionError(f"{error}\n{drain.diagnostics()}") from error
             if disjoint:
-                endpoint = f"{base}/tables/{table}/batch"
-                replay = client.post(
-                    endpoint, json=original, headers=headers, timeout=30
-                )
-                assert replay.status_code == 201 and replay.json() == receipt, (
-                    replay.text
-                )
-                conflict = client.post(
-                    endpoint,
-                    json={"deletes": list(later), "sync_level": "write"},
-                    headers=headers,
-                    timeout=30,
-                )
-                assert (
-                    conflict.status_code == 409 and "already used" in conflict.text
-                ), conflict.text
+                _assert_relocated_batch_receipts(client, base, table, receipts)
                 assert_workload_state(client, base, table, table_id, rows=later)
                 # No live copy can supply a missed handoff. Reopen just the
                 # final quorum at its enrolled addresses and replay again.
@@ -19612,15 +19627,7 @@ def _exercise_quepaxa_drain_and_cold_recovery(
                         cluster.additional_data_frontend(offset=offset)
                     )
                 assert_workload_state(client, base, table, table_id, rows=expected_rows)
-                replay = client.post(
-                    f"{base}/tables/{table}/batch",
-                    json=original,
-                    headers=headers,
-                    timeout=30,
-                )
-                assert replay.status_code == 201 and replay.json() == receipt, (
-                    replay.text
-                )
+                _assert_relocated_batch_receipts(client, base, table, receipts)
                 assert_workload_state(client, base, table, table_id, rows=later)
             response = client.post(
                 f"{base}/tables/{table}/batch",
