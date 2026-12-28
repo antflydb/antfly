@@ -24,7 +24,7 @@ to look up prior results and superseded designs.
 | Commit completion | A durable decision, participant visibility and derived coverage have distinct guarantees. | Verify coordinator projection can depend on followers. Confirm recovery at write level cannot satisfy a later indexed barrier prematurely. |
 | Bounded lifetime | Sealed windows coalesce independently of active writes. Maintenance shares bounded worker capacity. | Require writer progress, release on cancellation or failure, and two independent zero-debt observations within 30 seconds after the last confirmed write. Check memory, WAL and compaction pressure. |
 | Diagnostics and speed | Query profiles and transaction timings feed the local qualification harness. | Correlate slow requests and their critical workers. Compare identical optimized 120k workloads without competing builds. Report cold and steady-state latency separately. |
-| Authorization and applications | Local native Sources checks cover scoped text and external vectors. | Require no results after revocation and no cross-user leakage through search or delivery. Verify Engineering, private Drive, Calendar, Gmail and delegated Slack for AJ and Boris. |
+| Authorization and applications | Local native Sources checks cover scoped text and external vectors. | Require no results after revocation and no cross-user leakage through search or delivery. Verify Engineering, private Drive, Calendar, Gmail and delegated Slack with two consenting accounts. |
 | Rollout | Default activation and release remain pending. | Qualify main before backporting. Independently test v0.3.x before merge and RC. Validate development and the managed deployment before promotion. |
 
 The [visibility protocol](statement-visibility.md) defines the read cut.
@@ -317,6 +317,15 @@ and fresh results separate. Record failures, skipped arms, reader cadence,
 host contention, CPU time, queue wait and wall time alongside throughput,
 latency percentiles and retention. A failing baseline cannot establish a
 speedup. Include the release line when backport qualification begins.
+
+For diagnosis use `--size large --optimized --isolated --serial`.
+This keeps the release dataset and the medium run length. One worker
+runs three streams of 100 ordinary requests and one of 100 forced scans,
+then measures 100 replacements with no readers. Repeat without
+`--serial` for four simultaneous readers, or without either isolation
+flag for concurrent replacements. Use `--size medium` with the same
+options to change only the seed volume. Check the recorded route and
+report any fallback separately. These short runs are diagnostics.
 
 Use `--size release --reader-period-ms 100` for the paced latency gate.
 Omit the period for the separate saturation run. Both enforce the p99

@@ -2094,7 +2094,7 @@ Keep the existing statement transaction as the single owner of readers.
 - [ ] **Release.** After qualification merge and release, roll through
   development, upgrade Nectar and verify Engineering and personal Drive,
   Gmail, Calendar and Slack. Run positive, cross-account and revocation
-  checks with AJ and Boris before declaring production ready.
+  checks with two consenting users before declaring production ready.
 
 Main split acceptance requires a preserved document namespace, independent
 child root, full physical routing epochs, and rejection of old seals after
@@ -8284,7 +8284,7 @@ Colony `441b74e3c` with Antfly `9dca2cb321` passed the Sources package,
 Slack provider tests, 16 PostgreSQL permission tests and 47 dashboard
 job-status tests. Missing catalog entries remain due and recover after
 convergence. Overlong citations reject a complete Slack page and increment
-a bounded counter. Neither regression identifies the cause of AJ’s live
+a bounded counter. Neither regression identifies the cause of the live
 failures. Recheck provider outcomes and publication state after rollout.
 
 ## Sorted cursor windows

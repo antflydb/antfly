@@ -3818,6 +3818,18 @@ def test_comparison_requires_concurrent_materialization_and_complete_controls():
     assert missing(coverage(runs, order)) == {"upstream": ["confirmed_commit"]}
 
 
+def test_large_control_changes_only_seed_volume_from_medium():
+    runner = comparison_runner()
+    sizes = runner["SIZES"]
+    assert sizes["large"][:2] == sizes["release"][:2] == (120000, 16)
+    assert sizes["large"][1:] == sizes["medium"][1:] == (16, 100)
+    assert sizes["release"][2] == 1200
+    for period in (0, 100):
+        assert (
+            runner["qualification_kind"]("large", "skewed", period, 5) == "diagnostic"
+        )
+
+
 def test_maintenance_intervals_are_distinct_comparison_arms():
     runner, _, _ = comparison_coverage_fixture()
     scope = runner["qualification_kind"]
@@ -4571,11 +4583,9 @@ def test_hourly_comparison(stateful_api):
     assert os.environ["ANTFLY_E2E_DISABLE_PROCESS_REUSE"] == "1"
     name = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
     assert name == "hourly_activation"
-    rows, shards, rounds = {
-        "small": (960, 4, 20),
-        "medium": (12000, 16, 100),
-        "release": (120000, 16, 1200),
-    }[os.environ["ANTFLY_COMPARISON_SIZE"]]
+    rows, shards, rounds = comparison_runner()["SIZES"][
+        os.environ["ANTFLY_COMPARISON_SIZE"]
+    ]
     layout = os.getenv("ANTFLY_COMPARISON_LAYOUT", "skewed")
     hours, prefixes = comparison_fields(layout)
     seed_rows_by_range = [0] * shards

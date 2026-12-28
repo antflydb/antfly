@@ -29,6 +29,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ARMS = ("upstream", "off", "fresh")
+# Rows, ranges, replacement rounds. Change the data volume independently
+# of run length for the isolated and single-client controls.
+SIZES = {
+    "small": (960, 4, 20),
+    "medium": (12000, 16, 100),
+    "large": (120000, 16, 100),
+    "release": (120000, 16, 1200),
+}
 
 
 def git(path, *args):
@@ -371,7 +379,10 @@ def main():
         "output", type=Path, help="new directory for binaries and reports"
     )
     parser.add_argument(
-        "--size", choices=("small", "medium", "release"), default="small"
+        "--size",
+        choices=tuple(SIZES),
+        default="small",
+        help="large uses the release data with the medium run length for diagnosis",
     )
     parser.add_argument(
         "--layout",
@@ -569,7 +580,7 @@ def main():
             return 1
     # Mirror the order to expose cache warming and host drift. Never overlap
     # compilers and measured requests or share a database between arms.
-    order = arms + arms[::-1] if args.size in ("medium", "release") else arms
+    order = arms + arms[::-1] if args.size != "small" else arms
     for index, arm in enumerate(order):
         if arm not in manifest["binaries"]:
             continue
