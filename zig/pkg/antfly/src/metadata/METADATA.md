@@ -116,6 +116,25 @@ routers, catalog sessions, authentication, the public handler and the
 background runtime. The attached session journal determines whether the
 host can advertise SQL command ownership. The local API, restore validation
 and capability negotiation all use the same restricted source.
+
+An authenticated SQL issuer can outlive its assignment as catalog worker.
+`catalog_sessions.zig` selects a journal when each issuer transaction opens.
+Local and routed compares share the issuer's write gate. The remote protocol
+uses a consistent read cut and a conditional compare bound to the group
+incarnation. Work carrying a metadata assignment stays local and must match
+the current assignment at admission. An ownership change never transfers an
+open compare to another worker.
+
+The public SQL endpoint admits ordinary statements, prepared execution and
+managed receipt lookups on the issuing gateway. Schema rewrites, type
+retirement and population jobs acquire the restore assignment when they
+need the local job queue. The queue checks the captured generation and
+incarnation under its lock before returning a retained result or accepting
+new work. Table and cluster restores retain that same assignment across
+manifest reads and pinning. Ownership reads that need quorum repair can
+be retried before admission. A lost response after submission still
+requires observation.
+
 A dedicated PostgreSQL replication spool belongs to the host. The public
 handler and replication source worker borrow the same opened store. Both
 hosts size their HTTP executors for routed index replies and use the host

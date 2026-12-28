@@ -10439,14 +10439,11 @@ pub const AntflyApiHandler = struct {
                         self.prepared_response_budget.allocator().free(self.prepared_response.?);
                         self.prepared_response = null;
                     }
-                    if (self.adapter.connection_id) |connection_id|
-                        try prepared.closeForConnection(store, self.prepared_id.?, resource_principal, owner, now_ms, connection_id)
-                    else
-                        try prepared.close(store, self.prepared_id.?, resource_principal, owner, now_ms);
+                    try prepared.closeControlled(store, self.prepared_id.?, resource_principal, owner, now_ms, self.adapter.connection_id, self.adapter.context);
                     return;
                 }
                 if (self.prepared_mode == .execute) {
-                    resource = try prepared.loadForConnection(store, std.heap.page_allocator, self.prepared_id.?, resource_principal, owner, now_ms, self.adapter.connection_id);
+                    resource = try prepared.loadControlled(store, std.heap.page_allocator, self.prepared_id.?, resource_principal, owner, now_ms, self.adapter.connection_id, self.adapter.context);
                     const value = resource.?.value;
                     try value.verifyExecutionSession(self.adapter.session_id);
                     self.statement = value.statement;
@@ -10579,7 +10576,7 @@ pub const AntflyApiHandler = struct {
                 const response = std.json.Stringify.valueAlloc(self.prepared_response_budget.allocator(), .{ .prepared_id = @as([]const u8, &id), .expires_at_ms = expires, .owner_node_id = encoded_owner, .parameter_types = parameter_types, .parameter_descriptors = parameter_descriptors, .columns = description.binding.columns }, .{}) catch |err| return if (self.prepared_response_budget.exhausted) error.SqlProgramLimitExceeded else err;
                 errdefer self.prepared_response_budget.allocator().free(response);
                 try self.adapter.context.ensureActive();
-                try prepared.create(self.adapter.server.txn_sessions.durable.?, .{ .id = id, .principal = resource_principal, .owner_node_id = self.adapter.server.localSessionNodeId(), .expires_at_ms = expires, .database = self.adapter.database, .namespace = self.adapter.namespace, .statement = self.statement, .session_id = if (attached_id) |session| std.fmt.bytesToHex(session, .lower) else null, .connection_id = self.adapter.connection_id, .connection_generation = self.adapter.connection_generation, .setting_epoch = if (compiled.uses_current_setting) description.settings.?.epoch else null, .lookup_path = if (self.adapter.ddl_search_path) |path| path.* else null, .parameter_types = description.binding.parameter_types, .parameter_descriptors = description.binding.parameter_descriptors, .bindings = bindings.items }, now_ms);
+                try prepared.createControlled(self.adapter.server.txn_sessions.durable.?, .{ .id = id, .principal = resource_principal, .owner_node_id = self.adapter.server.localSessionNodeId(), .expires_at_ms = expires, .database = self.adapter.database, .namespace = self.adapter.namespace, .statement = self.statement, .session_id = if (attached_id) |session| std.fmt.bytesToHex(session, .lower) else null, .connection_id = self.adapter.connection_id, .connection_generation = self.adapter.connection_generation, .setting_epoch = if (compiled.uses_current_setting) description.settings.?.epoch else null, .lookup_path = if (self.adapter.ddl_search_path) |path| path.* else null, .parameter_types = description.binding.parameter_types, .parameter_descriptors = description.binding.parameter_descriptors, .bindings = bindings.items }, now_ms, self.adapter.context);
                 self.prepared_response = response;
                 return;
             }
