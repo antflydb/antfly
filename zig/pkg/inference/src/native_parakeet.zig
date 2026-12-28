@@ -327,13 +327,17 @@ pub const Model = struct {
         const arena: ?*plan_mod.Arena = if (backend == .native and planned) try plan_mod.Arena.create(allocator) else null;
         errdefer if (arena) |active| active.destroy();
         const backend_allocator = if (arena) |active| active.allocator() else allocator;
+        var stages: [6]u64 = undefined;
+        stages[0] = platform.time.monotonicNs();
         const opened = switch (backend) {
             .native => try openNative(backend_allocator, io, tensor_store, &source, names),
             .metal => try openMetal(allocator, io, &source, names, device_lane),
             .cuda => try openCuda(allocator, tensor_store, names),
         };
         errdefer opened.owner.deinit(backend_allocator, opened.compute);
+        stages[1] = platform.time.monotonicNs();
         const lane = if (device_lane) try openMetalDecoder(allocator, io, tensor_store, names) else null;
+        stages[2] = platform.time.monotonicNs();
         errdefer if (lane) |opened_lane| closeLane(allocator, opened_lane);
         var model: Model = .{
             .allocator = allocator,
@@ -361,6 +365,7 @@ pub const Model = struct {
             const decoder_cb = if (model.decoder_lane) |*opened_lane| &opened_lane.compute else &model.compute;
             if (parakeet_arch.DeviceDecoder.supported(decoder_cb)) model.device_decoder = try parakeet_arch.DeviceDecoder.init(decoder_cb, allocator, config);
         }
+        stages[3] = platform.time.monotonicNs();
         errdefer if (model.device_decoder) |*device| device.deinit();
         if (model.session.plan != null and deviceFrontend(opened.compute.kind())) {
             model.frontend = try log_mel_graph.Frontend.init(&model.compute, allocator, featureConfig(config));
@@ -368,7 +373,13 @@ pub const Model = struct {
         errdefer if (model.frontend) |*frontend| frontend.deinit(&model.compute);
         errdefer model.convolutions.deinit(&model.compute, allocator);
         errdefer model.positions.deinit(&model.compute);
+        stages[4] = platform.time.monotonicNs();
         const warmup = model.warmUp(control);
+        stages[5] = platform.time.monotonicNs();
+        std.log.info("parakeet load ms: weights {d}, decoder lane {d}, device decoder {d}, front end {d}, warm-up {d}", .{
+            (stages[1] - stages[0]) / std.time.ns_per_ms, (stages[2] - stages[1]) / std.time.ns_per_ms, (stages[3] - stages[2]) / std.time.ns_per_ms,
+            (stages[4] - stages[3]) / std.time.ns_per_ms, (stages[5] - stages[4]) / std.time.ns_per_ms,
+        });
         if (backend == .native and control == null) warmup catch {} else try warmup;
         return model;
     }
@@ -499,8 +510,10 @@ pub const Model = struct {
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
         const compute = try allocator.create(CudaCompute);
         errdefer allocator.destroy(compute);
+        const started = platform.time.monotonicNs();
         try compute.initInPlace(allocator);
         errdefer compute.deinit();
+        const initialized = platform.time.monotonicNs();
         compute.wide_f32_vendor = true;
         compute.fused_residual_layer_norm = true;
         if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_CUBLASLT_WORKSPACE_MB") == null and
@@ -517,6 +530,7 @@ pub const Model = struct {
         // "Parakeet's TDT decode in F16"). `ANTFLY_PARAKEET_CUDA_GRAPHS=1`
         // captures them (1 to 6% faster up to 10 min).
         compute.plan_frame.graphs = platform.env.getenvBoolDefault("ANTFLY_PARAKEET_CUDA_GRAPHS", false);
+        const configured = platform.time.monotonicNs();
         var weight_bytes: usize = 0;
         for (names) |name| {
             var ref = try tensor_store.describeTensor(allocator, name);
@@ -529,6 +543,7 @@ pub const Model = struct {
             } else try compute.insertWeightFromLoaded(key, &loaded);
             weight_bytes += ref.byte_len;
         }
+        std.log.info("parakeet cuda open ms: backend {d}, blas {d}, weights {d}", .{ (initialized - started) / std.time.ns_per_ms, (configured - initialized) / std.time.ns_per_ms, (platform.time.monotonicNs() - configured) / std.time.ns_per_ms });
         return .{ .owner = .{ .cuda = compute }, .compute = compute.computeBackend(), .weight_bytes = weight_bytes };
     }
 
