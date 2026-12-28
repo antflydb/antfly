@@ -48024,6 +48024,10 @@ test "api http server serves user management routes when auth is enabled" {
     defer user_resp.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 200), user_resp.status);
     try std.testing.expectEqualStrings("application/json", user_resp.content_type.?);
+    var expected_snapshot = try auth.manager.userWithPolicyStamp("alice");
+    defer expected_snapshot.user.deinit(alloc);
+    const policy_stamp = user_resp.header("X-Antfly-Policy-Stamp") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(&expected_snapshot.stamp, policy_stamp);
     var user = try std.json.parseFromSlice(usermgr_openapi.User, alloc, user_resp.body, .{});
     defer user.deinit();
     try std.testing.expectEqualStrings("alice", user.value.username);

@@ -16696,7 +16696,7 @@ pub const AntflyApiHandler = struct {
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         try ctx.setHeader("Cache-Control", "no-store");
-        try ctx.setHeader("X-Antfly-Policy-Stamp", try alloc.dupe(u8, &snapshot.stamp));
+        try ctx.setHeader("X-Antfly-Policy-Stamp", &snapshot.stamp);
         const generated = try http_server_mod.userToOpenApi(arena_impl.allocator(), snapshot.user);
         return ctx.openApiJson(generated);
     }
