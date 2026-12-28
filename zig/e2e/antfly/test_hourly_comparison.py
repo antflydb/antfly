@@ -2643,6 +2643,16 @@ def duration_bin_us(ns):
 
 CLIENT_TARGET_MS = {"normal": 50, "forced": 200}
 ADMISSION_TARGET_NS = 20_000_000
+# These clocks may overlap. Count each against its own request's admission
+# time, without adding clocks or assuming an absent observation was zero.
+PAIRED_ADMISSION_PHASES = (
+    "route_lookup",
+    "route_descriptors",
+    "visibility",
+    "retry_sleep",
+    "alignment_backoff",
+    "capture_backoff",
+)
 
 
 def record_admission_share(counts, row, phase):
@@ -2730,11 +2740,8 @@ class NativePhases:
         if elapsed >= ADMISSION_TARGET_NS:
             self.slow_admission["requests"] += 1
             for phase in (
-                "alignment_backoff",
-                "capture_backoff",
+                *PAIRED_ADMISSION_PHASES,
                 "route",
-                "route_lookup",
-                "route_descriptors",
                 "fence",
                 "pin",
                 "validate",
@@ -2808,12 +2815,12 @@ class NativePhases:
         if row is None:
             missed["incomplete"] += 1
             return
-        # Admission has its own target. Measure route shares against the
+        # Admission has its own target. Measure phase shares against the
         # paired admission time, independently of the client threshold.
         elapsed = row["admission_elapsed_ns"]
         missed["admission_measured"] += 1
         missed["admission_at_least_20ms"] += int(elapsed >= ADMISSION_TARGET_NS)
-        for phase in ("route_lookup", "route_descriptors"):
+        for phase in PAIRED_ADMISSION_PHASES:
             record_admission_share(missed, row, phase)
         if elapsed >= limit:
             bucket = "both" if row["execution_ns"] >= limit else "admission_only"
@@ -5310,13 +5317,34 @@ def test_slow_admission_uses_matching_elapsed_and_excludes_missing_clocks():
                 elapsed_ns=elapsed * 1000000, pin_ns=0, alignment_backoff_ns=10000000
             ),
         )
-        part.observe({"profile": {"execution_stats": row}}, 500000000, 1)
+        if elapsed != 42:
+            row["admission"]["visibility_ns"] = (elapsed - 10) * 1_000_000
+        if elapsed != 19:
+            row["admission"]["retry_sleep_ns"] = (elapsed - 20) * 1_000_000
+        part.observe(
+            {"profile": {"execution_stats": row}}, 500_000_000, 1, forced=elapsed == 42
+        )
         total.merge(part)
-    counts = total.report()["slow_admission"]
+    report = total.report()
+    counts = report["slow_admission"]
     assert counts == dict(
         requests=2,
         alignment_backoff_measured=2,
         alignment_backoff_at_least_half=1,
         pin_measured=2,
         pin_at_least_half=0,
+        visibility_measured=1,
+        visibility_at_least_half=1,
+        retry_sleep_measured=2,
+        retry_sleep_at_least_half=1,
     )
+    # The 19 ms admission missed only the client target. The 42 ms
+    # admission did not report visibility, and the 20 ms retry was zero.
+    normal = report["client_misses"]["normal"]
+    forced = report["client_misses"]["forced"]
+    assert normal["visibility_measured"] == 2
+    assert normal["visibility_at_least_half"] == 1
+    assert normal["retry_sleep_measured"] == 1
+    assert normal["retry_sleep_at_least_half"] == 0
+    assert "visibility_measured" not in forced
+    assert forced["retry_sleep_at_least_half"] == 1
