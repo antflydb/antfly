@@ -42775,6 +42775,33 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return try self.takeTensor(q);
     }
 
+    /// `ComputeBackend.qkvIntoCache`: the three projections through the
+    /// slots the eager decoder takes (the model's published float16 group
+    /// where there is one), K and V stored straight into their cache rows.
+    fn qkvIntoCacheOp(ctx: *anyopaque, request: *const ops.QkvIntoCacheRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (!self.provider_impl.hasDecoderRuntime()) return null;
+        var slots: [3]usize = undefined;
+        const projections = [3]struct { CT, ?CT }{ .{ request.q_weight, request.q_bias }, .{ request.k_weight, request.k_bias }, .{ request.v_weight, request.v_bias } };
+        for (projections, 0..) |projection, index| {
+            slots[index] = (try decoderRuntimeEnsureLinearSlotOp(ctx, &.{ .weight = projection[0], .bias = projection[1], .in_dim = request.in_dim, .out_dim = request.out_dim, .model_slot = .reuse })) orelse return null;
+            if (std.mem.indexOfScalar(usize, slots[0..index], slots[index]) != null) return null;
+        }
+        const k_row = try sliceRows2DOp(ctx, request.keys, request.position, 1, request.out_dim);
+        defer freeOp(ctx, k_row);
+        const v_row = try sliceRows2DOp(ctx, request.values, request.position, 1, request.out_dim);
+        defer freeOp(ctx, v_row);
+        return decoderRuntimeApplyLinearQkvIntoOp(ctx, &.{
+            .q_slot = slots[0],
+            .k_slot = slots[1],
+            .v_slot = slots[2],
+            .input = request.input,
+            .in_dim = request.in_dim,
+            .q_out_dim = request.out_dim,
+            .kv_out_dim = request.out_dim,
+        }, k_row, v_row);
+    }
+
     fn applyLinearQkvIntoDeviceRows(self: *MetalCompute, request: *const ops.DecoderRuntimeApplyLinearQkvRequest, input: MetalTensor, key: MetalTensor, value: MetalTensor) !?MetalTensor {
         return (try metal_runtime.tryApplyQuantizedRuntimeLinearQkvInto(
             self.provider_impl,
@@ -43716,6 +43743,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.conv1dIm2col = conv1dIm2colOp;
         vt.encodeLogitsChoice = whisperLogitsStatsEncodeOp;
         vt.rowSelectionStats = rowSelectionStatsOp;
+        vt.qkvIntoCache = qkvIntoCacheOp;
         vt.regions.token_selection.readLogitsStats = whisperLogitsStatsReadOp;
         vt.regions.token_selection.writeGrammar = whisperGrammarWriteOp;
         vt.embeddingLookupDeviceToken = embeddingLookupDeviceTokenOp;

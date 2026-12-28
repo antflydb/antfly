@@ -2158,6 +2158,10 @@ pub const StepOutput = union(enum) {
 pub const StatsRequest = struct {
     params: ops.WhisperLogitsParams,
     suppress: []const i32,
+    /// The step is a plan forward: a choice the statistics tensor cannot
+    /// make (a sampled draw) is written to the backend's statistics slot,
+    /// which the caller reads once the plan has run (`.encoded`).
+    planned: bool = false,
 };
 
 pub const PipelinedRequest = struct {
@@ -2585,6 +2589,14 @@ fn decodeBlockCached(
                 return .{ .logits = result };
             }
         }
+        if (request.planned and cb.vtable.encodeLogitsChoice != null) {
+            if (try cb.whisperLogitsStatsEncode(logits, &request.params, request.suppress)) {
+                try frame.finish();
+                profile.device_choice = true;
+                cache.positions += n;
+                return .encoded;
+            }
+        }
         // The statistics are read from the backend's slot, which a plan's
         // backend does not offer: it reads the logits row instead.
         if (cb.vtable.regions.token_selection.readLogitsStats != null and try cb.whisperLogitsStatsEncode(logits, &request.params, request.suppress)) {
@@ -2758,7 +2770,30 @@ fn decoderBlockCached(
         .{ .keys = layer_cache.k_self.?, .values = layer_cache.v_self.?, .position = start, .capacity = cache.capacity }
     else
         null;
-    if (profile.assigned == null and cache.preallocated() and w.qkv_slots != null and total <= cache.capacity) {
+    // One dispatch for the row's Q/K/V, K and V stored in their cache rows
+    // (the backend's `qkvIntoCache`).
+    if (profile.assigned == null) if (cache_row) |row| {
+        if (try cb.qkvIntoCache(&.{
+            .input = normed,
+            .q_weight = w.q.w,
+            .q_bias = w.q.b,
+            .k_weight = w.k.w,
+            .k_bias = w.k.b,
+            .v_weight = w.v.w,
+            .v_bias = w.v.b,
+            .keys = row.keys,
+            .values = row.values,
+            .position = row.position,
+            .in_dim = d_model,
+            .out_dim = d_model,
+        })) |q| {
+            proj = .{ .q = q, .k = row.keys, .v = row.values, .wrote_cache_banks = true };
+            in_place = true;
+            profile.fused_qkv += 1;
+            profile.in_place_kv += 1;
+        }
+    };
+    if (!in_place and profile.assigned == null and cache.preallocated() and w.qkv_slots != null and total <= cache.capacity) {
         const slots = w.qkv_slots.?;
         const request = ops.DecoderRuntimeApplyLinearQkvRequest{
             .q_slot = slots[0],

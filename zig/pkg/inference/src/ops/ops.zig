@@ -1724,6 +1724,24 @@ pub const DecoderRuntimeApplyRmsNormLinearSampleRequest = backend_contracts.Deco
 pub const DecoderRuntimeSampleResidentLogitsRequest = backend_contracts.DecoderRuntimeSampleResidentLogitsRequest;
 pub const DecoderRuntimePrepareLinearRequest = backend_contracts.DecoderRuntimePrepareLinearRequest;
 pub const DecoderRuntimeEnsureLinearSlotRequest = backend_contracts.DecoderRuntimeEnsureLinearSlotRequest;
+
+/// `ComputeBackend.qkvIntoCache`: `input` is `[1, in_dim]`; each weight is
+/// `[out_dim, in_dim]`, a null bias zero; `keys` and `values` are
+/// `[capacity, out_dim]` caches whose row `position` the call writes.
+pub const QkvIntoCacheRequest = struct {
+    input: CT,
+    q_weight: CT,
+    q_bias: ?CT,
+    k_weight: CT,
+    k_bias: ?CT,
+    v_weight: CT,
+    v_bias: ?CT,
+    keys: CT,
+    values: CT,
+    position: usize,
+    in_dim: usize,
+    out_dim: usize,
+};
 pub const DecoderRuntimeApplyLinearRequest = backend_contracts.DecoderRuntimeApplyLinearRequest;
 pub const DecoderRuntimeApplyLinearLayerNormRequest = backend_contracts.DecoderRuntimeApplyLinearLayerNormRequest;
 pub const DecoderRuntimeApplyFfnLayerNormRequest = backend_contracts.DecoderRuntimeApplyFfnLayerNormRequest;
@@ -5019,6 +5037,11 @@ pub const ComputeBackend = struct {
         /// its frame like a cache write, so a pipelined decode step chooses
         /// on the device. False declines.
         encodeLogitsChoice: ?*const fn (ctx: *anyopaque, logits: CT, params: *const WhisperLogitsParams, suppress_ids: []const i32) anyerror!bool = null,
+        /// Self-attention Q, K and V of one decoder row in one dispatch, K
+        /// and V written into row `position` of the preallocated `keys` and
+        /// `values` caches (`QkvIntoCacheRequest`); returns Q. Null declines
+        /// before writing, and the caller projects and writes them apart.
+        qkvIntoCache: ?*const fn (ctx: *anyopaque, request: *const QkvIntoCacheRequest) anyerror!?CT = null,
 
         /// Sample a token id from the last row of a [rows, dim] tensor.
         /// Backends may return null to fall back to host materialization.
@@ -8075,6 +8098,11 @@ pub const ComputeBackend = struct {
 
     pub fn clusterScreenedArgmaxTensor(self: *const ComputeBackend, request: *const ClusterScreenedArgmaxRequest) !?CT {
         const op = self.vtable.clusterScreenedArgmaxTensor orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn qkvIntoCache(self: *const ComputeBackend, request: *const QkvIntoCacheRequest) !?CT {
+        const op = self.vtable.qkvIntoCache orelse return null;
         return op(self.ptr, request);
     }
 

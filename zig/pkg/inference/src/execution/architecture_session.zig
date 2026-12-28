@@ -5619,13 +5619,6 @@ pub const WhisperNativeDecoder = struct {
     plan: ?*plan_mod.PlanCompute = null,
     /// A step needed an entry plans cannot represent: steps run eagerly.
     plan_off: bool = false,
-    /// The encoded step is a pipelined plan forward, which the plan handed
-    /// to the device itself when it ended (after waiting for the step
-    /// before it): `submit` only counts its position.
-    plan_handed: bool = false,
-    /// That plan forward waited for the step in flight before it, so the
-    /// statistics of that step can be read without waiting again.
-    plan_awaited_previous: bool = false,
 
     /// Decoder-private reservations. The caller's encoder lease and shared
     /// model/program residency are reported by their respective owners.
@@ -5652,14 +5645,6 @@ pub const WhisperNativeDecoder = struct {
         return .{ .unsupported = result != .encoded };
     }
     fn discardPending(self: *WhisperNativeDecoder) !bool {
-        if (self.plan_handed) {
-            // Already on the device: it runs, and its row past the cached
-            // positions is written again by the step that keeps it.
-            self.plan_handed = false;
-            self.encoded_position_pending = false;
-            self.submitted_step = true;
-            return true;
-        }
         if (!self.cb.backend.decoderRuntimeHasActiveFrame()) {
             if (self.encoded_position_pending) return error.PendingDecodeCancelDeclined;
             return false;
@@ -5713,14 +5698,8 @@ pub const WhisperNativeDecoder = struct {
             const request = base.request orelse return error.MissingRunRequest;
             break :budget request.workspace_bytes - try whisperSelectionWorkspace(self.config, base.session.backend());
         } else null;
-        const in_flight = self.submitted_step;
-        const result = if (try self.plannedStep(tokens, output, workspace)) |planned| planned: {
-            if (output == .pipelined and planned == .encoded) {
-                self.plan_handed = true;
-                self.plan_awaited_previous = in_flight;
-            }
-            break :planned planned;
-        } else try whisper_arch.decoderStepCachedWithWorkspace(&self.cb.backend, self.allocator, self.config, tokens, &self.cache, output, workspace);
+        const result = (try self.plannedStep(tokens, output, workspace)) orelse
+            try whisper_arch.decoderStepCachedWithWorkspace(&self.cb.backend, self.allocator, self.config, tokens, &self.cache, output, workspace);
         self.encoded_position_pending = result == .encoded;
         if (!self.encoded_position_pending) self.retireCompletedInitial();
         return result;
@@ -5732,8 +5711,8 @@ pub const WhisperNativeDecoder = struct {
     /// A failed planned step wrote only the rows a rerun writes again.
     fn plannedStep(self: *WhisperNativeDecoder, tokens: []const i64, output: whisper_arch.StepOutput, workspace: ?usize) !?whisper_arch.StepResult {
         if (self.plan_off) return null;
-        // A pipelined step is a plan forward that leaves its token on the
-        // device and goes to the device when the plan ends.
+        // A pipelined step is a plan forward encoded into a frame this
+        // decoder opens and hands to the caller, as the eager step's is.
         if (output == .pipelined and self.cb.backend.vtable.encodeLogitsChoice == null) return null;
         const plan = self.plan orelse made: {
             if (!plan_mod.requested() or !self.cache.preallocated() or self.cache.native_program != null) {
@@ -5744,7 +5723,6 @@ pub const WhisperNativeDecoder = struct {
             var options = plan_mod.optionsFor(&self.cb.backend);
             options.adopt_foreign = true;
             const made = try plan_mod.PlanCompute.create(self.allocator, self.cb.backend, options);
-            made.stream_ahead = whisper_arch.pipelinedStreamAhead();
             self.plan = made;
             break :made made;
         };
@@ -5757,21 +5735,33 @@ pub const WhisperNativeDecoder = struct {
         // free token, which gets its own plan instead of re-recording the
         // steady one.
         // A pipelined step embeds the token a previous step left in one of
-        // two device slots, alternating: one plan per slot.
+        // two device slots, alternating: one plan per slot. A device-drawn
+        // (sampled) choice records other calls than a greedy one.
         const choice: [4]usize = switch (output) {
-            .stats => |request| .{ 1 + @as(usize, request.params.suppress_count), request.params.probe_id, request.params.ts_begin, 0 },
+            .stats => |request| .{ 1 + @as(usize, request.params.suppress_count), request.params.probe_id, request.params.ts_begin, @intFromBool(request.params.mode != 0) },
             .pipelined => |request| .{ 1 + @as(usize, request.params.suppress_count), request.params.probe_id, request.params.ts_begin, if (request.device_token_slot) |slot| 2 + slot else 1 },
             else => .{ 0, 0, 0, 0 },
         };
         const key = plan_mod.key("whisper-step", &.{ tokens.len, choice[0], choice[1], choice[2], choice[3] });
-        try plan.setPipelined(output == .pipelined);
-        // A pipelined step's calls encode into one frame: its device token
-        // lookup answers only inside one, so its first forward defers the
-        // optional calls as answering instead of asking each at a segment
-        // boundary (a decline reruns the step).
-        plan.options.assume_optional_answers = output == .pipelined;
+        // The pipelined step's frame: the plan's segments encode into it
+        // (a plan opens no frame of its own inside an active one), and the
+        // caller submits it once the step before has been awaited.
+        var frame: ?@import("submission.zig").Scope = null;
+        defer if (frame) |*open| open.deinit();
+        if (output == .pipelined) {
+            var opened = try @import("submission.zig").Scope.beginDecoder(&self.cb.backend, .decode, true, true);
+            if (!opened.owns) {
+                opened.deinit();
+                return null;
+            }
+            frame = opened;
+        }
         var step_output = output;
-        if (step_output == .pipelined) step_output.pipelined.planned = true;
+        switch (step_output) {
+            .pipelined => |*request| request.planned = true,
+            .stats => |*request| request.planned = true,
+            else => {},
+        }
         // A single token after the prompt is a decode step: the backend reads
         // its cache row and live length from the device, so one recording
         // relaunches for every step.
@@ -5792,8 +5782,22 @@ pub const WhisperNativeDecoder = struct {
         };
         plan.end() catch |err| {
             if (result == .logits) self.allocator.free(result.logits);
+            // A choice the backend declined when its write ran fails the
+            // step as the eager step's declined choice does.
+            if (output == .pipelined and err == error.PlanDiverged) return error.UnsupportedOperation;
             return err;
         };
+        if (output == .stats and result == .encoded) {
+            // A sampled choice the device made in the plan's frame.
+            var stats: ops.WhisperLogitsStatsRaw = undefined;
+            if (!self.cb.backend.whisperLogitsStatsRead(output.stats.params.stats_slot, &stats)) return error.NoDecoderOutput;
+            return .{ .stats = stats };
+        }
+        if (frame) |*open| {
+            // Its commands go to the device now, behind the step in flight.
+            if (whisper_arch.pipelinedStreamAhead()) self.cb.backend.decoderRuntimeStreamFrame();
+            try open.handoff();
+        }
         return result;
     }
 
@@ -5827,13 +5831,6 @@ pub const WhisperNativeDecoder = struct {
     }
 
     fn submitStep(self: *WhisperNativeDecoder) !void {
-        if (self.plan_handed) {
-            self.plan_handed = false;
-            self.submitted_step = true;
-            self.cache.positions += 1;
-            self.encoded_position_pending = false;
-            return;
-        }
         var pending: @import("submission.zig").Pending = .{ .backend = &self.cb.backend, .active = self.submitted_step };
         defer self.submitted_step = pending.active;
         try pending.submitBorrowed();
@@ -5857,16 +5854,10 @@ pub const WhisperNativeDecoder = struct {
 
     fn awaitStep(self: *WhisperNativeDecoder, slot: usize) !?ops.WhisperLogitsStatsRaw {
         if (!self.submitted_step) return null;
-        var stats: ops.WhisperLogitsStatsRaw = undefined;
-        if (self.plan_awaited_previous) {
-            // The lookahead's plan forward waited for this step; the
-            // lookahead itself is in flight.
-            self.plan_awaited_previous = false;
-            return if (self.cb.backend.whisperLogitsStatsRead(slot, &stats)) stats else null;
-        }
         var pending: @import("submission.zig").Pending = .{ .backend = &self.cb.backend, .active = true };
         defer self.submitted_step = pending.active;
         try pending.wait();
+        var stats: ops.WhisperLogitsStatsRaw = undefined;
         defer self.retireCompletedInitial();
         return if (self.cb.backend.whisperLogitsStatsRead(slot, &stats)) stats else null;
     }
@@ -5886,8 +5877,6 @@ pub const WhisperNativeDecoder = struct {
         self.pending_observation.call(&self.cb.backend, .drain, .unavailable, retirePending, .{&self.cb.backend}) catch platform.inference_process_supervisor.restartWorker();
         self.encoded_position_pending = false;
         self.submitted_step = false;
-        self.plan_handed = false;
-        self.plan_awaited_previous = false;
     }
 
     pub fn encoderRetirementContext(self: *WhisperNativeDecoder) ?@import("cleanup_context.zig").Context {
