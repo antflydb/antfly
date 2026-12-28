@@ -381,8 +381,10 @@ fn prepareExtractionSelection(a: Allocator, command: publication.Command, catalo
     const document = command.sources[0].document_key;
     const scope = try @import("artifact_generation_scope.zig").extractionKeyAlloc(owned, document, config.name);
     const spec = generations.Spec.decode(&(command.chunk_generation orelse return error.InvalidBatchRequest).spec) catch return error.InvalidBatchRequest;
-    if (!std.meta.eql(spec.authority, publication.Authority{ .namespace = command.namespace, .epoch = command.authority_epoch, .catalog_digest = command.catalog_digest }) or
-        !std.mem.eql(u8, &spec.input_digest, &command.inputDigest())) return error.InvalidBatchRequest;
+    const authority = command.planAuthority();
+    const renewal = !std.meta.eql(spec.authority, authority);
+    if (renewal and (spec.authority.epoch >= authority.epoch or !std.mem.eql(u8, &spec.authority.namespace, &authority.namespace))) return error.InvalidBatchRequest;
+    if (!std.mem.eql(u8, &spec.input_digest, &command.inputDigest())) return error.InvalidBatchRequest;
     var plan = try extraction.Plan.init(a, scope, spec);
     defer plan.deinit();
     const root = try keys.artifactNamedPrefixAlloc(owned, document, "asset", config.name);
@@ -398,7 +400,7 @@ fn prepareExtractionSelection(a: Allocator, command: publication.Command, catalo
                 error.OutOfMemory => return err,
                 else => return error.InvalidBatchRequest,
             };
-            if (snapshot.state == .pending) return error.InvalidBatchRequest;
+            if (snapshot.state == .pending or (renewal and !snapshot.complete())) return error.InvalidBatchRequest;
             generation = snapshot.generation;
             sequence = snapshot.reprocess_sequence;
         } else if (!std.mem.eql(u8, effect.key, head) or !std.mem.eql(u8, raw, &spec.encode())) return error.InvalidBatchRequest;
@@ -426,6 +428,7 @@ fn prepareExtractionSelection(a: Allocator, command: publication.Command, catalo
             .intent = try intent.keyAlloc(owned, document, config.name),
             .receipt = receipt_key,
             .sequence = sequence,
+            .renewal = if (renewal) authority else null,
             .generation = generation,
             .config = config.producer_json,
             .repair = try @import("artifact_seed_chunks.zig").repairKeyAlloc(owned, document, config.name),
@@ -748,6 +751,32 @@ pub fn bindSelection(a: Allocator, txn: anytype, command: publication.Command, c
         if (header.value.local_chunk_digest) |claimed| {
             const actual = (try localChunkDigest(a, command.producer_name, catalogs)) orelse return error.InvalidBatchRequest;
             if (!std.mem.eql(u8, claimed, &actual)) return error.InvalidBatchRequest;
+        }
+        if (directory.renewal != null) {
+            // A new proof may certify only the already selected, sealed
+            // directory. Authenticate both public values against the same
+            // snapshot. Their revision guards are checked again at commit.
+            const prior = txn.get(fence.key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
+            const head = txn.get(plan.core.head_key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
+            if (!std.mem.eql(u8, prior, proposed_root) or !std.mem.eql(u8, head, &plan.core.spec.encode())) return error.EnrichmentSourceChanged;
+            prepared.chunk_fence.?.extraction_directory.?.prior_sequence = directory.sequence;
+            try prepared.chunk_fence.?.requireCurrent(txn);
+            if (prepared.extraction_text != null) {
+                // New consumers need logical keys. Navigation, payloads
+                // and child receipts are already durable and unchanged.
+                const view: extraction.View(@TypeOf(txn.*)) = .{ .txn = txn, .plan = plan };
+                const owned = prepared.extractionAllocator(a);
+                var cursor = try view.openCursor(a, 1);
+                defer cursor.deinit();
+                const units = try owned.alloc([]const u8, plan.core.spec.output.count - 1);
+                for (units) |*key| {
+                    const row = try cursor.next() orelse return error.ArtifactCatalogCorrupt;
+                    if (row.name.len < 2 or row.name[0] != 1) return error.ArtifactCatalogCorrupt;
+                    key.* = try keys.documentUnitArtifactKeyAlloc(owned, command.sources[0].document_key, command.producer_name, row.name[1..]);
+                }
+                try bindUnitReplay(a, prepared, null, command.sources[0].document_key, command.producer_name, units, null);
+            }
+            return;
         }
         const failed = std.mem.eql(u8, header.value.merge_plan.status, "failed");
         var prior_units: u32 = 0;
@@ -1471,6 +1500,8 @@ test "ordered artifact inventory staged extraction binds page order, producer an
         var restored_seed = try codec.decodeBorrowed(a, seed_wire);
         defer restored_seed.deinit();
         try std.testing.expectEqual(second.len, try retainedAppendBytes(restored_seed.command));
+        try std.testing.expect(restored_seed.command.requiresRepairReader());
+        try std.testing.expect(!command.requiresRepairReader());
         var captured_page = try prepareControl(a, &txn, restored_seed.command, catalogs);
         defer captured_page.deinit();
         try std.testing.expectEqualDeep(output.finish(), captured_page.page.named.append.core.next.progress);
@@ -1708,6 +1739,75 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     try std.testing.expectError(error.ArtifactPublicationPending, Accepted.open(a, &txn, next_catalog, "doc", "units"));
     try std.testing.expectEqualStrings(empty_manifest, (try extraction.readUnit(a, &txn, root)).?);
 
+    // An unchanged input (including the completed replay at 45) can
+    // publish a current proof over the exact selected directory. Until
+    // that proof commits, neither the marker nor the old head suffices.
+    {
+        var owner = try requests.capture(a, &txn, "doc", "units");
+        defer owner.deinit();
+        var renew = try owner.command(empty_publish.mutations);
+        renew.chunk_generation = empty_publish.chunk_generation;
+        renew.publication_digest = renew.digest();
+        try std.testing.expect(renew.requiresRepairReader());
+        try std.testing.expect(!empty_publish.requiresRepairReader());
+        var renewal = try prepareSelection(a, renew, catalogs);
+        defer renewal.deinit();
+        try std.testing.expectError(error.EnrichmentSourceChanged, bindSelection(a, &txn, renew, catalogs, &renewal));
+        try @import("artifact_catalog_activation.zig").stage(a, &txn, .{
+            .namespace = next_catalog.namespace,
+            .catalogs = catalogs,
+            .binding = .{
+                .epoch = next_catalog.epoch,
+                .digest = next_catalog.catalog_digest,
+                .semantic_digest = try catalogs.semanticDigest(a),
+                .effect_protocol = inventory.ordered_repair_protocol,
+            },
+        });
+        try std.testing.expectError(error.ArtifactPublicationPending, Accepted.open(a, &txn, next_catalog, "doc", "units"));
+        try bindSelection(a, &txn, renew, catalogs, &renewal);
+        try std.testing.expectEqual(0, renewal.extraction_projection.len);
+        try std.testing.expectEqual(0, renewal.extraction_deletes.len);
+        try std.testing.expectEqual(0, renewal.extraction_text.?.changed.len);
+        try txn.put(head, &encoded);
+        try std.testing.expectError(error.EnrichmentSourceChanged, bindSelection(a, &txn, renew, catalogs, &renewal));
+        // Even a fresh observation cannot publish a different directory.
+        var stale = try requests.capture(a, &txn, "doc", "units");
+        defer stale.deinit();
+        var swapped = try stale.command(renew.mutations);
+        swapped.chunk_generation = renew.chunk_generation;
+        swapped.publication_digest = swapped.digest();
+        var wrong_head = try prepareSelection(a, swapped, catalogs);
+        defer wrong_head.deinit();
+        try std.testing.expectError(error.EnrichmentSourceChanged, bindSelection(a, &txn, swapped, catalogs, &wrong_head));
+        try txn.put(head, &empty_encoded);
+        const receipt = try a.dupe(u8, try txn.get(directory.receipt));
+        defer a.free(receipt);
+        try txn.delete(directory.receipt);
+        try std.testing.expectError(error.EnrichmentSourceChanged, renewal.chunk_fence.?.requireCurrent(&txn));
+        try txn.put(directory.receipt, receipt);
+        try txn.put(primary, "replacement");
+        var changed = try requests.capture(a, &txn, "doc", "units");
+        defer changed.deinit();
+        var stale_input = try changed.command(renew.mutations);
+        stale_input.chunk_generation = renew.chunk_generation;
+        stale_input.publication_digest = stale_input.digest();
+        try std.testing.expectError(error.InvalidBatchRequest, prepareSelection(a, stale_input, catalogs));
+        try txn.put(primary, "source");
+        var renewed_proof = try provenance.fromCommand(a, renew);
+        defer renewed_proof.deinit();
+        const renewed_bytes = try provenance.encodeAlloc(a, renewed_proof.proof);
+        defer a.free(renewed_bytes);
+        var renewed_refs = try provenance.prepareDocumentReferences(a, renew);
+        defer renewed_refs.deinit();
+        const renewed_at: publication.Position = .{ .native = .{ .namespace = publication.namespaceFromBytes(authority.namespace), .sequence = 47 } };
+        try publication.stageArtifactRevisions(a, &txn, renew, renewed_at);
+        try provenance.stageIndexed(&txn, renew, renewed_bytes, renewed_at, &renewed_refs);
+        var renewed = try Accepted.open(a, &txn, next_catalog, "doc", "units");
+        defer renewed.deinit();
+        try std.testing.expectEqualDeep(empty_spec, renewed.view.plan.core.spec);
+        try std.testing.expectEqualDeep(renewed_at, renewed.position.?);
+    }
+
     // The synthetic authority change above was a read-fence probe.
     txn.abort();
     txn_open = false;
@@ -1791,7 +1891,9 @@ test "ordered artifact inventory staged extraction binds page order, producer an
             try std.testing.expectEqualStrings(expected, held_value);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, BatchCheck.run, .{ db.core.store, unit, hidden, other, payload });
+    // Normalize growth and alignment in the resettable read scope so
+    // the failure sweep visits the same allocation sites on every pass.
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, BatchCheck.run, .{ db.core.store, unit, hidden, other, payload });
     var members_page = try db.navigateHierarchyChildren(a, .{
         .hierarchy_children = .{ .parent_id = "doc", .artifact_name = "units" },
         .return_mode = .member,

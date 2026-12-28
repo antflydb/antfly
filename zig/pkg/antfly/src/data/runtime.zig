@@ -17098,7 +17098,7 @@ pub const DataServer = struct {
                 const offset = ordinal * codec.chunk_bytes;
                 hashes[ordinal] = transport.chunkDigest(ordinal, job.proposal.command[offset..@min(offset + codec.chunk_bytes, job.proposal.command.len)]);
             }
-            var begin: transport.Request = .{ .action = .begin, .model_reader = command.requiresModelReader(), .repair_reader = command.adoptsRepair(), .namespace = command.namespace, .publication_digest = command.publication_digest, .command_digest = command.publication_digest, .encoded_len = @intCast(job.proposal.command.len), .chunk_hashes = hashes[0..count], .control = transport.usesReservedControl(command.mode, job.proposal.command.len) };
+            var begin: transport.Request = .{ .action = .begin, .model_reader = command.requiresModelReader(), .repair_reader = command.requiresRepairReader(), .namespace = command.namespace, .publication_digest = command.publication_digest, .command_digest = command.publication_digest, .encoded_len = @intCast(job.proposal.command.len), .chunk_hashes = hashes[0..count], .control = transport.usesReservedControl(command.mode, job.proposal.command.len) };
             if (job.work_token == null and (command.producer_kind != .graph or job.graph_publication))
                 job.upload_term = try self.selectArtifactUploadFormat(job.proposal.group_id, table_name, &begin, job.graph_publication, cancellation.token());
             try submitArtifactPublicationBatch(job, .{ .artifact_publication_transport = begin, .sync_level = .write }, local_route);

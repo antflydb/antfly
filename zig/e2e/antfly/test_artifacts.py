@@ -1221,9 +1221,8 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     ordered = api.uses_stateful_raft
 
     def install(name, frozen=None, **options):
-        # Installing another producer can rerun the old readers in a new
-        # ordered catalog. Keep each frozen reading independent of the
-        # candidate's failure script and model responses.
+        # Count calls on each frozen reader separately from the candidate's
+        # interrupted recovery attempts across ordered catalog changes.
         reader = server
         if frozen is not None:
             if ordered:
@@ -1268,6 +1267,14 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     assert before
     assert baseline.stats()["png_requests"] == 1
     if alternate_result == "compare":
+        # A compatible deployment changes future calls. Adding a producer
+        # must leave this completed transcript on its original binding.
+        changed = api._request(
+            "PATCH",
+            _table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT) + "/enrichment",
+            {"provider": "antfly", "model": alternate},
+        )
+        assert changed.status_code == 200 and changed.json() == {}, changed.text
         # A plausible but incorrect superset must never supply candidate text.
         extra = "units_unqualified"
         other = install(extra, frozen=original + " SN9999")
@@ -1340,21 +1347,6 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
             assert result["reprocessed"] == 1, result
         current = wait_until(published, timeout_s=60)
         assert current, api.debug_logs()[-2000:]
-        if not attempt and ordered:
-            # Publication needs to make progress even after the original
-            # producer was fully settled under the previous catalog.
-            original_generation = before["generation"]
-
-            def renewed():
-                record = _manifest_ready(api, table, "pdf")
-                return (
-                    record
-                    if record and record["generation"] > original_generation
-                    else None
-                )
-
-            before = wait_until(renewed, timeout_s=60)
-            assert before, api.debug_logs()[-2000:]
         previous = current["generation"]
         quality = json.loads(current["manifest_json"])["quality_counts"]
         assert quality["retryable_pages"] == int(attempt < 2)
@@ -1375,7 +1367,14 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
         },
     )
     page = response["responses"][0]["hits"]["hits"][0]["_source"]
+    retained = _manifest_ready(api, table, "pdf")
+    assert retained["generation"] == before["generation"]
+    assert retained["manifest_json"] == before["manifest_json"]
+    if ordered:
+        assert baseline.stats()["png_requests"] == 1
     if alternate_result == "compare":
+        if ordered:
+            assert other.stats()["png_requests"] == 1
         assert page["text"].strip() == stamp
         proof = page["provenance"]
         assert proof["method"] != "ocr_retained"
@@ -4065,10 +4064,31 @@ def test_pdf_auto_ocr_only_renders_pages_without_usable_embedded_text_e2e(
     assert reader_stats["jpeg_requests"] == 0, reader_stats
 
 
-@pytest.mark.parametrize("migrate", [False, True], ids=["fresh", "schema-rebuild"])
+@pytest.fixture
+def published_pages_api(request, tmp_path):
+    # Distributed retained snapshots need an object store even for one shard.
+    if os.environ.get("ANTFLY_E2E_STATEFUL_RAFT") == "1" and not os.environ.get(
+        "ANTFLY_STATEFUL_URL"
+    ):
+        from test_cdc import _cdc_artifact_config
+        from test_secrets import TableObjectStorage
+
+        artifacts = TableObjectStorage()
+        request.addfinalizer(artifacts.close)
+        config = _cdc_artifact_config(
+            artifacts, tmp_path / "data", deployment_mode="distributed"
+        )
+        request.node.add_marker(
+            pytest.mark.fresh_antfly_process(raft_data_config=config)
+        )
+    return request.getfixturevalue("stateful_api")
+
+
+@pytest.mark.parametrize("scenario", ["fresh", "schema-rebuild", "after-replay"])
 def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
-    stateful_api, migrate
+    published_pages_api, scenario
 ):
+    stateful_api = published_pages_api
     table = f"selected_page_values_{time.time_ns()}"
     path = f"/tables/{table}"
 
@@ -4091,8 +4111,12 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
             },
         }
 
+    migrate = scenario != "fresh"
     stateful_api.post(path, {"num_shards": 1, "schema": schema(not migrate)})
     producer = _document_units_asset_enrichment()
+    # Both native pages are short labels. They must meet the configured
+    # quality threshold before a completed publication can be reused.
+    producer["producer"]["config"]["native_text"] = {"quality": {"min_chars": 7}}
     stateful_api.put(
         f"{_table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT)}/enrichment", producer
     )
@@ -4141,8 +4165,25 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
     assert wait_until(
         lambda: len(pages({"match": "PAGE", "field": "text"})) == 2, timeout_s=30
     )
+    if scenario == "after-replay":
+        ticket = stateful_api.post(
+            _table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT) + "/reprocess",
+            {"selection": "all", "exact_key": "parent", "limit": 1},
+        )
+        assert ticket["reprocessed"] == 1, ticket
+
+        def replayed():
+            record = _manifest_ready(stateful_api, table, "parent")
+            return (
+                record
+                and record["generation"] == 2
+                and len(pages({"match": "PAGE", "field": "text"})) == 2
+            )
+
+        assert wait_until(replayed, timeout_s=60), stateful_api.debug_logs()[-2000:]
     if migrate:
         generation = _manifest_ready(stateful_api, table, "parent")["generation"]
+        assert generation == (2 if scenario == "after-replay" else 1)
         before = query({"match": "PAGE", "field": "text"})
         original = sorted(
             (h["_id"], h["_source"]["text"]) for h in before["hits"]["hits"]
@@ -4158,7 +4199,11 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
 
         def rebuilt():
             status = stateful_api.get(path + "/indexes/pages")["status"]["milestones"]
-            return status["complete"]["reached"] and status["queryable"]["reached"]
+            return (
+                status["complete"]["reached"]
+                and status["queryable"]["reached"]
+                and len(pages({"match": "PAGE", "field": "text"})) == 2
+            )
 
         assert wait_until(rebuilt, timeout_s=90), stateful_api.get(
             path + "/indexes/pages"
@@ -4172,15 +4217,21 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
             == original
         )
 
-    parent = stateful_api.post(
-        path + "/query",
-        {
-            "query": {"match_all": {}},
-            "fields": ["filename"],
-            "limit": 1,
-            "order_by": [{"field": "_id"}],
-        },
-    )["responses"][0]
+    # The primary snapshot can still be catching up after the text index
+    # becomes queryable. Only retry the server's transient responses.
+    parent = wait_until(
+        lambda: stateful_api.post(
+            path + "/query",
+            {
+                "query": {"match_all": {}},
+                "fields": ["filename"],
+                "limit": 1,
+                "order_by": [{"field": "_id"}],
+            },
+        )["responses"][0],
+        timeout_s=30,
+    )
+    assert parent is not None
     snapshot = parent["remote_snapshot"]
 
     def members(hint=None, predicate=None):

@@ -67,6 +67,14 @@ upgrade to finish before retrying a blocked installation. Standalone
 servers enforcing continuous HA reject model PATCH requests, including
 those without replay.
 
+Adding an index or changing the schema can also start a new catalog epoch.
+On ordered shards, a complete extraction with a versioned source can keep
+its existing pages, generation and model attribution. Antfly checks the
+source, recipe, replay input and selected directory before renewing the
+publication. A pending repair or a comparison against another live
+publication requires a fresh check. Renewal requires artifact effect
+protocol 30. Upgrade every applying replica and hot standby before using it.
+
 ### Choosing existing work
 
 `reprocess` is an instruction on the change request. It is consumed once

@@ -421,6 +421,19 @@ pub const Command = struct {
             @import("artifact_seed_chunks.zig").isRepairKey(self.artifact_sources[0].key);
     }
 
+    /// Retained unit references and proofs over an older directory
+    /// require the same reader floor as ordered page repair. This applies
+    /// to whole commands and to the beginning of a fragmented upload.
+    pub fn requiresRepairReader(self: Command) bool {
+        if (self.adoptsRepair()) return true;
+        const page = self.chunk_generation orelse return false;
+        if (self.mode == .append_chunks)
+            return (@import("artifact_chunk_staging.zig").retainedAppendBytes(self) catch return true) != 0;
+        if (self.mode != .publish) return false;
+        const spec = @import("artifact_chunk_generation.zig").Spec.decode(&page.spec) catch return true;
+        return spec.authority.epoch != self.authority_epoch;
+    }
+
     pub fn requiresModelReader(self: Command) bool {
         return self.mode == .request_invocation or self.invocation_digest != null or self.extraction_model_binding != null or self.extraction_guarded_all;
     }

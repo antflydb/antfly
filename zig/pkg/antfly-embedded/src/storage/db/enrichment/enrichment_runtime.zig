@@ -24127,22 +24127,49 @@ const ExtractionReuse = struct {
         return false;
     }
 
-    /// A synchronous seed write already published the manifest, units
-    /// and inventory. A worker may still owe an ordered proof (including
-    /// after an epoch change). Preserve that exact generation when the
-    /// live source and recipe still name it, even on a different reader.
-    fn acceptSeed(self: @This(), token: *@import("../artifact_producer_context.zig").Token, fingerprint: []const u8, marker: ?[]const u8) !void {
+    /// A schema or consumer change can invalidate the authority without
+    /// changing the producer input. The old receipt is never sufficient.
+    /// The source version and recipe must still match. A compatible
+    /// model PATCH leaves successful output and its attribution intact.
+    /// A requested replay changes the guarded input digest.
+    fn selectedForRenewal(self: @This(), token: *const @import("../artifact_producer_context.zig").Token, manifest: []const u8) !?@import("../artifact_chunk_generation.zig").Spec {
+        const a = self.runtime.alloc;
+        const h = self.header;
+        if (h.manifest_version != 2 or (h.chunk_count != 0 and h.local_chunk_digest == null)) return null;
+        if (h.local_chunk_digest) |expected| {
+            const current = try orderedLocalChunkDigest(self.runtime, token.producer_name) orelse return null;
+            if (!std.mem.eql(u8, &current, expected)) return null;
+        }
+        const store = self.runtime.artifact_store orelse return null;
+        var txn = try store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer txn.abort();
+        try token.validate(a, &txn);
+        var reader = try @import("../artifact_extraction_generation.zig").UnitReader.open(a, &txn, token.source.document_key, token.producer_name);
+        defer reader.deinit();
+        const view = if (reader.selected) |*selected| selected else return null;
+        const spec = view.plan.core.spec;
+        if (spec.authority.epoch >= token.epoch or !std.mem.eql(u8, &spec.authority.namespace, &token.namespace) or
+            !std.mem.eql(u8, &spec.input_digest, &token.inputCommand().inputDigest())) return null;
+        if (!try view.matchesRoot(a, manifest)) return null;
+        if (spec.output.count == 0 or spec.output.count - 1 != h.unit_count) return error.InvalidDocumentExtractionState;
+        return spec;
+    }
+
+    /// A synchronous seed is authoritative even on a different reader.
+    /// Ordinary immutable publications need an exact renewal witness.
+    fn acceptRetained(self: @This(), token: *@import("../artifact_producer_context.zig").Token, fingerprint: []const u8, marker: ?[]const u8, allow_renewal: bool) !void {
         const a = self.runtime.alloc;
         const doc = self.request.doc_key;
         const name = requestArtifactName(self.request);
-        if (!self.complete or self.header.reprocess_sequence != 0 or
-            !@import("../artifact_seed_chunks.zig").protectsExtractionHeader(self.header, marker) or
-            !self.header.matches(doc, name, fingerprint)) return;
+        if (!self.complete or !self.header.matches(doc, name, fingerprint)) return;
         const manifest = self.manifest orelse return;
         if (!try extraction_completion.reusableHeader(a, self.header, manifest, fingerprint, null)) return;
         // A partial seed deliberately removed the old state and needs
         // a real pass, even if the previous root remains visible.
         const state = self.state orelse return;
+        const seed = self.header.reprocess_sequence == 0 and @import("../artifact_seed_chunks.zig").protectsExtractionHeader(self.header, marker);
+        const renewal = if (allow_renewal) try self.selectedForRenewal(token, manifest) else null;
+        if (!seed and renewal == null) return;
         const saved = try ChunkReceipt.read(a, state);
         defer saved.deinit();
         if (!std.mem.eql(u8, saved.value.fingerprint orelse return error.InvalidDocumentExtractionState, fingerprint)) return error.EnrichmentSourceChanged;
@@ -24153,6 +24180,11 @@ const ExtractionReuse = struct {
         }
         const generation = self.header.generation;
         try clearRuntimeDocumentUnitSpoolAttempts(self.runtime, doc, name);
+        if (renewal) |selected| {
+            const head = try @import("../artifact_extraction_generation.zig").headKeyAlloc(a, doc, name);
+            defer a.free(head);
+            return selectOrderedExtraction(self.runtime, self.request, token, self.manifest_key, manifest, head, selected);
+        }
         try resumeStagedExtraction(self.runtime, self.request, token, self.manifest_key, self.publication, generation, manifest);
         var inventory = try RuntimeDocumentExtractionPreviousState.decode(a, state);
         defer inventory.deinit(a);
@@ -24655,14 +24687,16 @@ fn processDocumentExtractionAsset(
     };
     if (ordered) |token| if (published.complete() and !reprocess.pending and !pending_repair and reprocess.sequence == 0) {
         if (metadata_fingerprint) |fingerprint| {
-            try reuse.acceptSeed(token, fingerprint, null);
+            // Literal comparisons depend on other live publications.
+            // A primary input digest alone cannot authorize their renewal.
+            try reuse.acceptRetained(token, fingerprint, null, !reprocess.needsLiteralReference(config));
         } else {
             const binding_key = try records.extractionKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
             defer runtime.alloc.free(binding_key);
             const binding = try storeGetOptionalAllocWithRetry(runtime, binding_key);
             defer if (binding) |bytes| runtime.alloc.free(bytes);
             if (records.extractionBindingFingerprint(binding, source_url, config_json)) |fingerprint|
-                try reuse.acceptSeed(token, fingerprint, binding);
+                try reuse.acceptRetained(token, fingerprint, binding, false);
         }
     };
     // A previous worker may have staged an unnecessary regeneration
@@ -44369,6 +44403,20 @@ const OrderedExtractionUnits = struct {
     }
 };
 
+/// A sealed directory needs one guarded selection, including when
+/// re-establishing the publication proof after a catalog transition.
+fn selectOrderedExtraction(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, token: *@import("../artifact_producer_context.zig").Token, root: []const u8, manifest: []const u8, head: []const u8, spec: @import("../artifact_chunk_generation.zig").Spec) !void {
+    const encoded = spec.encode();
+    var command = token.inputCommand();
+    command.mutations = &.{
+        .{ .family = .document_artifact, .key = root, .value = manifest, .source_index = 0 },
+        .{ .family = .document_artifact, .key = head, .value = &encoded, .source_index = 0 },
+    };
+    command.chunk_generation = .{ .spec = encoded };
+    try submitChunkGenerationCommand(runtime, token, &command, .{ .budget_error = error.PublicationEncoderAdmissionDenied, .flight_owner = logicalRequestFingerprint(request) });
+    return error.ArtifactPublicationPending;
+}
+
 /// A committed append can outlive its worker or receive a deferred head
 /// publication. Retry the selection without fetching or rendering the PDF.
 fn resumeStagedExtraction(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, token: *@import("../artifact_producer_context.zig").Token, root: []const u8, expected: reprocess_intent.Publication, generation: u64, seed: ?[]const u8) !void {
@@ -44377,8 +44425,7 @@ fn resumeStagedExtraction(runtime: *EnrichmentRuntime, request: enrichment_types
     const a = runtime.alloc;
     const scope = try @import("../artifact_generation_scope.zig").extractionKeyAlloc(a, request.doc_key, requestArtifactName(request));
     defer a.free(scope);
-    var command = try token.command(&.{});
-    const input = command.inputDigest();
+    const input = token.inputCommand().inputDigest();
     const authority: ordered_publication.Authority = .{ .namespace = token.namespace, .epoch = token.epoch, .catalog_digest = token.catalog_digest };
     var cursor: ?recovery.Cursor = null;
     while (true) {
@@ -44405,15 +44452,7 @@ fn resumeStagedExtraction(runtime: *EnrichmentRuntime, request: enrichment_types
                 break :blk try a.dupe(u8, bytes);
             };
             defer a.free(manifest);
-            const encoded = state.spec.encode();
-            command.mode = .publish;
-            command.mutations = &.{
-                .{ .family = .document_artifact, .key = root, .value = manifest, .source_index = 0 },
-                .{ .family = .document_artifact, .key = plan.core.head_key, .value = &encoded, .source_index = 0 },
-            };
-            command.chunk_generation = .{ .spec = encoded };
-            try submitChunkGenerationCommand(runtime, token, &command, .{ .budget_error = error.PublicationEncoderAdmissionDenied, .flight_owner = logicalRequestFingerprint(request) });
-            return error.ArtifactPublicationPending;
+            return selectOrderedExtraction(runtime, request, token, root, manifest, plan.core.head_key, state.spec);
         }
         cursor = page.next;
         if (cursor == null) return;

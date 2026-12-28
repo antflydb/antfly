@@ -2190,14 +2190,12 @@ pub fn AcceptedDirectory(comptime Txn: type) type {
             errdefer view.deinit();
             const selected = view.plan.core.spec.authority;
             if (!std.meta.eql(selected, authority)) {
-                // A catalog change leaves the last readable head in place.
-                // Its proof cannot satisfy this epoch. The readiness sweep
-                // must still reach dispatch to produce its replacement.
-                if (selected.epoch < authority.epoch and
-                    std.mem.eql(u8, &selected.namespace, &authority.namespace) and
-                    std.meta.eql(try publication.authority(txn), @as(?publication.Authority, authority)))
-                    return error.ArtifactPublicationPending;
-                return error.ArtifactCatalogDrift;
+                // Catalog transitions preserve the last readable directory.
+                // Only a current proof over this exact head and its complete
+                // input set can authorize it under the new catalog.
+                if (selected.epoch >= authority.epoch or !std.mem.eql(u8, &selected.namespace, &authority.namespace) or
+                    !std.meta.eql(try publication.authority(txn), @as(?publication.Authority, authority))) return error.ArtifactCatalogDrift;
+                if (!try @import("artifact_catalog_activation.zig").repairFenced(txn, authority)) return error.ArtifactPublicationPending;
             }
             const head_key = view.plan.core.head_key;
             var accepted = (try readCurrentForArtifact(alloc, txn, head_key, &view.plan.core.spec.encode())) orelse return error.ArtifactPublicationPending;

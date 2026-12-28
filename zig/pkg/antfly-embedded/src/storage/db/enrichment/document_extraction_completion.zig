@@ -110,6 +110,7 @@ pub const ManifestHeader = struct {
     source_url: []const u8 = "",
     reprocess_sequence: u64 = 0,
     reprocess_superseded: bool = false,
+    local_chunk_digest: ?[]const u8 = null,
     generation: u64 = 0,
     route_type: ?[]const u8 = null,
     merge_plan: ?Merge = null,

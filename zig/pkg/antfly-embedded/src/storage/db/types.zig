@@ -7033,7 +7033,7 @@ pub fn requiresScalarWindowRetirementProtocol(req: BatchRequest) bool {
 }
 
 pub fn requiresOrderedRepairReader(req: BatchRequest) bool {
-    if (req.artifact_publication) |command| if (command.adoptsRepair()) return true;
+    if (req.artifact_publication) |command| if (command.requiresRepairReader()) return true;
     if (req.artifact_publication_transport) |upload| if (upload.repair_reader) return true;
     return requiresCatalogEffectProtocol(req, @import("artifact_inventory.zig").ordered_repair_protocol);
 }
