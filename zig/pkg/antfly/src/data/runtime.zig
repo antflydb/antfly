@@ -13254,7 +13254,7 @@ pub const DataServer = struct {
                 if (remaining == 0) return error.Timeout;
                 var budget = catalog.budget(catalog.budget(null).nowNs() +| remaining);
                 budget.cancellation = self.cancellation;
-                reused = try self.server.confirmStatementProjection(prior, self.table, budget, .recovery);
+                reused = (try self.server.confirmStatementProjection(prior, self.table, budget, .recovery)) == .confirmed;
                 if (!reused) self.deinit();
             }
             try self.cancellation.check();
@@ -13838,41 +13838,49 @@ pub const DataServer = struct {
         table: []const u8,
         budget: antfly.public_api.table_catalog.RoutingBudget,
         comptime work: enum { close, recovery },
-    ) !bool {
-        const remote = self.remote_metadata orelse return false;
+    ) !enum { confirmed, unavailable, invalid } {
+        const remote = self.remote_metadata orelse return .invalid;
         const catalog = self.write_source.catalog;
-        const point = prior.authoritativePoint(catalog) orelse return false;
+        const point = prior.authoritativePoint(catalog) orelse return .invalid;
         if (prior.authoritativePoint(remote.catalogSource()) == null or point.tables.len != 1 or
-            point.tables[0].table_id != prior.table_id or !std.mem.eql(u8, point.tables[0].name, table)) return false;
+            point.tables[0].table_id != prior.table_id or !std.mem.eql(u8, point.tables[0].name, table)) return .invalid;
         const token = point.change_token;
         if (token.metadata_group_id == 0 or token.metadata_incarnation == null or token.revision == 0 or
-            !token.eql(antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(point.*))) return false;
+            !token.eql(antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(point.*))) return .invalid;
 
         const started = self.dataRaftMonotonicNs();
         defer self.statement_stats.add(if (work == .close) .close_projection_check_ns else .recovery_projection_check_ns, self.dataRaftMonotonicNs() -| started);
         self.statement_stats.add(if (work == .close) .close_projection_checks else .recovery_projection_checks, 1);
-        const current = try remote.probeAuthoritativeRoutingToken(budget) orelse return false;
-        return token.eql(current);
+        const current = try remote.probeAuthoritativeRoutingToken(budget) orelse return .unavailable;
+        return if (token.eql(current)) .confirmed else .invalid;
     }
 
     fn acquireStatementCloseProjection(self: *DataServer, batch: *StatementCloseProjection, table_id: u64, table: []const u8, until: u64) !?*const StatementCloseProjection.Cut {
         if (batch.point) |*prior| {
             if (prior.table_id == table_id) {
                 if (batch.verified) return prior;
-                if (try self.confirmStatementProjection(prior, table, self.write_source.catalog.budget(until), .close)) {
-                    self.statement_stats.add(.close_projection_reuses, 1);
-                    batch.verified = true;
-                    return prior;
+                switch (try self.confirmStatementProjection(prior, table, self.write_source.catalog.budget(until), .close)) {
+                    .confirmed => {
+                        self.statement_stats.add(.close_projection_reuses, 1);
+                        batch.verified = true;
+                        return prior;
+                    },
+                    // Keep at most one unverified definition while reloading.
+                    // A failed reload authorizes nothing. A later visit must
+                    // obtain a fresh authority match before using these bytes.
+                    .unavailable => std.debug.assert(batch.current() == null),
+                    .invalid => batch.clear(self.alloc),
                 }
-            }
-            batch.clear(self.alloc);
+            } else batch.clear(self.alloc);
         }
         const load_start = self.dataRaftMonotonicNs();
         defer {
             self.statement_stats.add(.close_projection_ns, self.dataRaftMonotonicNs() -| load_start);
             self.statement_stats.add(.close_projection_loads, 1);
         }
-        var fresh = try antfly.public_api.table_catalog.authoritativeTableRoutingSnapshot(self.alloc, self.write_source.catalog, table, until) orelse return null;
+        const replacement = try antfly.public_api.table_catalog.authoritativeTableRoutingSnapshot(self.alloc, self.write_source.catalog, table, until);
+        batch.clear(self.alloc);
+        var fresh = replacement orelse return null;
         if (fresh.table_id != table_id or !fresh.coversKeyspace()) {
             fresh.deinit(self.alloc);
             return error.TopologyChanged;
@@ -76614,6 +76622,7 @@ fn consumerTests() type {
                 tokens: usize = 0,
                 downloads: usize = 0,
                 unsupported: bool = false,
+                timeout_download: bool = false,
                 cancel_download: ?*std.atomic.Value(bool) = null,
 
                 fn visible(raw: *anyopaque, _: u64) u64 {
@@ -76633,6 +76642,7 @@ fn consumerTests() type {
                         return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, antfly.metadata_api.MetadataCapabilities{}, .{}) };
                     try std.testing.expect(std.mem.endsWith(u8, req.uri, "/linearizable-table-routing-snapshot"));
                     state.downloads += 1;
+                    if (state.timeout_download) return error.CatalogRoutingSnapshotTimeout;
                     if (state.cancel_download) |stop| stop.store(true, .release);
                     const Timeline = @typeInfo(@FieldType(antfly.metadata_api.CatalogRouteFence, "statement_timeline")).optional.child;
                     var tables = [_]antfly.metadata.table_manager.TableRecord{.{
@@ -76816,6 +76826,31 @@ fn consumerTests() type {
             recovery_peers.cancellation = .none;
             recovery_peers.deadline = platform_time.monotonicNs();
             try std.testing.expectError(error.Timeout, recovery_peers.deliveryRoute(group));
+
+            // The last close projection is one revision behind after the
+            // canceled recovery. Refresh it first, then fail both metadata
+            // paths. Retained bytes are never themselves authority.
+            point.cancel_download = null;
+            try point.dispatch(&server, &owner);
+            const loaded = point.downloads;
+            point.unsupported = true;
+            point.timeout_download = true;
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, point.dispatch(&server, &owner));
+            try std.testing.expect(server.statement_close_projection.current() == null);
+            try std.testing.expectEqual(loaded + 1, point.downloads);
+            point.unsupported = false;
+            const before_check = point.tokens;
+            try point.dispatch(&server, &owner);
+            try std.testing.expectEqual(before_check + 1, point.tokens);
+            try std.testing.expectEqual(loaded + 1, point.downloads);
+            // A confirmed change discards the old definition even if the
+            // replacement attempt times out. Retry needs a complete cut.
+            point.revision += 1;
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, point.dispatch(&server, &owner));
+            try std.testing.expect(server.statement_close_projection.point == null);
+            point.timeout_download = false;
+            try point.dispatch(&server, &owner);
+            try std.testing.expectEqual(loaded + 3, point.downloads);
 
             // Cancel inside remote route validation, before the participant
             // can request a read index or touch local storage. The original
