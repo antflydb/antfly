@@ -47586,7 +47586,18 @@ pub const DB = struct {
         generation: ?u64,
         policy: doc_set.BitmapPolicy,
     ) !doc_set.ResolvedDocSet {
-        var txn = try self.core.store.beginProbeTxn();
+        return self.resolveDocSetForIdsOnStoreAlloc(self.core.store, alloc, doc_ids, generation, policy);
+    }
+
+    fn resolveDocSetForIdsOnStoreAlloc(
+        self: *DB,
+        store: *docstore_mod.DocStore,
+        alloc: Allocator,
+        doc_ids: []const []const u8,
+        generation: ?u64,
+        policy: doc_set.BitmapPolicy,
+    ) !doc_set.ResolvedDocSet {
+        var txn = try store.beginProbeTxn();
         defer txn.abort();
         const resolved = try doc_identity.resolvedDocSetForIdsAtGenerationWithPolicyTxn(alloc, &txn, doc_ids, generation, policy);
         self.recordResolvedDocSet(&resolved, doc_ids.len > 0 and switch (resolved) {
@@ -65372,12 +65383,13 @@ pub const DB = struct {
         if (!algebraic_mod.ir.vectorSearchProgramMatchesTarget(planned.asProgram(), access_path.owner, layout, constrained)) return error.InvalidIndexConfig;
     }
 
+    fn hasNativeDocIdSet(req: types.SearchRequest) bool {
+        return req.filter_doc_ids_positive or req.filter_doc_ids.len > 0 or
+            req.exclude_doc_ids.len > 0 or req.resolved_doc_filter != null;
+    }
+
     fn hasNativeDocIdConstraints(req: types.SearchRequest) bool {
-        return req.filter_doc_ids_positive or
-            req.filter_doc_ids.len > 0 or
-            req.exclude_doc_ids.len > 0 or
-            req.resolved_doc_filter != null or
-            req.doc_filter_bindings.len > 0;
+        return hasNativeDocIdSet(req) or req.doc_filter_bindings.len > 0;
     }
 
     const IdentityPrefixFilterRequest = struct {
@@ -65404,6 +65416,7 @@ pub const DB = struct {
 
         var filter = if (req.resolved_doc_filter) |ptr|
             try self.normalizeResolvedDocFilterDocKeysNoLockAtGenerationAlloc(
+                self.core.store,
                 self.alloc,
                 @ptrCast(@alignCast(ptr)),
                 req.identity_read_generation,
@@ -65492,7 +65505,7 @@ pub const DB = struct {
         }
     };
 
-    fn resolvePrimaryFilterAlloc(self: *DB, req: types.SearchRequest) !?AlgebraicDocFilterRequest {
+    fn resolvePrimaryFilterAlloc(self: *DB, store: *docstore_mod.DocStore, req: types.SearchRequest) !?AlgebraicDocFilterRequest {
         // `_id` is the primary identity access path, not a user-provisioned
         // secondary index. Resolve a closed ID union directly even for callers
         // that require exact native resolution (notably canonical MATCH anchor
@@ -65504,11 +65517,24 @@ pub const DB = struct {
         {
             if (try db_query_search.exactStructuredFilterDocIdsCachedAlloc(self.alloc, req.filter_query_json, req.parsed_filter)) |doc_ids| {
                 defer freeConstDocIds(self.alloc, doc_ids);
+                var selected = try self.resolveDocSetForIdsOnStoreAlloc(store, self.alloc, doc_ids, req.identity_read_generation, .{});
+                defer selected.deinit(self.alloc);
+                var combined = if (hasNativeDocIdSet(req))
+                    (try self.resolvedDocFilterForRequestNativeConstraintsOnStoreAlloc(store, self.alloc, req)) orelse return null
+                else
+                    doc_set.ResolvedDocFilter{};
+                defer combined.deinit(self.alloc);
+                if (combined.include == .all) {
+                    combined.include = selected;
+                    selected = .none;
+                } else if (!try intersectResolvedFilterIncludeAlloc(self.alloc, &combined, &selected)) return null;
                 const resolved_filter = try self.alloc.create(doc_set.ResolvedDocFilter);
-                errdefer self.alloc.destroy(resolved_filter);
-                resolved_filter.* = try self.resolvedDocFilterForIdsAlloc(true, doc_ids, &.{}, req.identity_read_generation);
-                errdefer resolved_filter.deinit(self.alloc);
+                resolved_filter.* = combined;
+                combined = .{};
                 var next = req;
+                next.filter_doc_ids = &.{};
+                next.exclude_doc_ids = &.{};
+                next.filter_doc_ids_positive = false;
                 next.filter_query_json = "";
                 next.resolved_doc_filter = resolved_filter;
                 return .{
@@ -65524,19 +65550,35 @@ pub const DB = struct {
     // The caller holds the primary capture fence. Partial or unpublished
     // postings cannot prove membership, especially for exclusions. Retain
     // only fully lowered operands, otherwise use the paired row reader.
-    fn resolveStatementVectorFilterAlloc(self: *DB, req: types.SearchRequest, revision: u64) !?AlgebraicDocFilterRequest {
-        if (revision != self.core.nextDerivedSequence()) return null;
-        if (try self.resolvePrimaryFilterAlloc(req)) |primary| return primary;
+    fn resolveStatementVectorFilterAlloc(self: *DB, req: types.SearchRequest, revision: u64, txn: *docstore_mod.DocStore.Txn) !?AlgebraicDocFilterRequest {
+        if (revision != self.core.nextDerivedSequence() or
+            try self.core.store.lastReplaySequenceFromTxn(txn, 0) != revision) return null;
+        var store = txn.borrowStatementStore() catch |err| switch (err) {
+            error.ReadSnapshotForkUnsupported => return null,
+        };
+        defer store.close();
+        if (try self.resolvePrimaryFilterAlloc(&store, req)) |primary| return primary;
         const algebraic = self.core.index_manager.servingAlgebraicIndex(null) orelse return null;
         if (!algebraic.apply_mutex.tryLock()) return null;
         defer algebraic.apply_mutex.unlock();
-        if (algebraic.index.hasErrors() or !algebraic.index.plannerLifecycleReady() or
-            !try @import("../query.zig").algebraicIndexFreshEnoughForName(self.alloc, algebraic.config.name, self)) return null;
-        return self.searchRequestWithDirectAlgebraicDocFilterAlloc(req, algebraic.index);
+        // The primary may predate the active namespace even when the logical
+        // sequence is unchanged. A live worker sample taken now cannot prove
+        // coverage of a previously pinned transaction.
+        if (algebraic.index.projectionConfigReady()) {
+            const key = try algebraic.index.projectionConfigReadyMarkerKeyAlloc();
+            defer algebraic.index.alloc.free(key);
+            const raw = txn.get(key) catch |err| switch (err) {
+                error.NotFound => return null,
+                else => return err,
+            };
+            if (raw.len != 8 or std.mem.readInt(u64, raw[0..8], .little) != types.indexConfigHash(algebraic.config)) return null;
+        }
+        if (try @import("../query.zig").algebraicCoverageAtCut(txn, algebraic, null, revision) != revision) return null;
+        return self.searchRequestWithDirectAlgebraicDocFilterAlloc(&store, req, algebraic.index);
     }
 
     fn resolvePrimaryOrTextFilterAlloc(self: *DB, req: types.SearchRequest) !?AlgebraicDocFilterRequest {
-        if (try self.resolvePrimaryFilterAlloc(req)) |primary| return primary;
+        if (try self.resolvePrimaryFilterAlloc(self.core.store, req)) |primary| return primary;
         if (!req.require_algebraic_filter_resolution and req.doc_filter_bindings.len == 0) {
             if (try self.searchRequestWithDynamicStructuredDocFilterAlloc(req)) |direct| return direct;
         }
@@ -65576,7 +65618,7 @@ pub const DB = struct {
             if (req.require_algebraic_filter_resolution) return error.UnsupportedQueryRequest;
             return .{ .req = req };
         }
-        if (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(req, entry.index)) |direct| return direct;
+        if (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(self.core.store, req, entry.index)) |direct| return direct;
         var filter_doc_ids: [][]u8 = &.{};
         errdefer entry.index.freeDocIds(filter_doc_ids);
         var exclude_doc_ids: [][]u8 = &.{};
@@ -65684,7 +65726,12 @@ pub const DB = struct {
         }
         const resolved_filter = try self.alloc.create(doc_set.ResolvedDocFilter);
         errdefer self.alloc.destroy(resolved_filter);
-        resolved_filter.* = try self.resolvedDocFilterForIdsAlloc(filter_supported, filter_doc_ids, exclude_doc_ids, req.identity_read_generation);
+        // The fallback translates predicates into key lists. Keep any
+        // pre-resolved scope as a second conjunct, including exclusions.
+        resolved_filter.* = if (req.resolved_doc_filter != null)
+            (try self.resolvedDocFilterForRequestNativeConstraintsAlloc(self.alloc, next)) orelse return error.UnsupportedQueryRequest
+        else
+            try self.resolvedDocFilterForIdsAlloc(filter_supported, filter_doc_ids, exclude_doc_ids, req.identity_read_generation);
         errdefer resolved_filter.deinit(self.alloc);
         next.resolved_doc_filter = resolved_filter;
         entry.index.recordVectorFilterResolved(filter_doc_ids.len, exclude_doc_ids.len);
@@ -65734,7 +65781,7 @@ pub const DB = struct {
         };
     }
 
-    fn searchRequestWithDirectAlgebraicDocFilterAlloc(self: *DB, req: types.SearchRequest, index: *@import("algebraic/index.zig").Index) !?AlgebraicDocFilterRequest {
+    fn searchRequestWithDirectAlgebraicDocFilterAlloc(self: *DB, store: *docstore_mod.DocStore, req: types.SearchRequest, index: *@import("algebraic/index.zig").Index) !?AlgebraicDocFilterRequest {
         // Search requests are normalized to the current identity generation before
         // reaching this path. Algebraic ordinal postings represent the current
         // live row set, so using them directly avoids a broad identity-state scan
@@ -65752,13 +65799,13 @@ pub const DB = struct {
             }
             var binding_filter = (if (algebraic_filter_rows_are_visible)
                 try index.resolvedDocFilterForFilterJsonUncheckedAlloc(
-                    self.core.store,
+                    store,
                     binding.filter_query_json,
                     resolved_bindings.items,
                 )
             else
                 try index.resolvedDocFilterForFilterJsonWithBindingsAtGenerationAlloc(
-                    self.core.store,
+                    store,
                     binding.filter_query_json,
                     req.identity_read_generation,
                     resolved_bindings.items,
@@ -65778,8 +65825,10 @@ pub const DB = struct {
         var filter_json_resolved = false;
         var exclusion_json_resolved = false;
 
-        if (try self.resolvedDocFilterForRequestNativeConstraintsAlloc(index.alloc, req)) |initial| {
-            filter = initial;
+        if (hasNativeDocIdSet(req)) {
+            // An unrepresentable intersection cannot be discarded when
+            // another predicate resolves successfully.
+            filter = (try self.resolvedDocFilterForRequestNativeConstraintsOnStoreAlloc(store, index.alloc, req)) orelse return null;
             changed = true;
             request_constraints_resolved = true;
         }
@@ -65787,19 +65836,19 @@ pub const DB = struct {
         if (req.filter_query_json.len > 0) {
             var query_filter = (if (algebraic_filter_rows_are_visible)
                 try index.resolvedDocFilterForFilterJsonUncheckedAlloc(
-                    self.core.store,
+                    store,
                     req.filter_query_json,
                     resolved_bindings.items,
                 )
             else if (resolved_bindings.items.len > 0)
                 try index.resolvedDocFilterForFilterJsonWithBindingsAtGenerationAlloc(
-                    self.core.store,
+                    store,
                     req.filter_query_json,
                     req.identity_read_generation,
                     resolved_bindings.items,
                 )
             else
-                try index.resolvedDocFilterForFilterJsonAtGenerationCachedAlloc(self.core.store, req.filter_query_json, req.identity_read_generation, req.parsed_filter)) orelse {
+                try index.resolvedDocFilterForFilterJsonAtGenerationCachedAlloc(store, req.filter_query_json, req.identity_read_generation, req.parsed_filter)) orelse {
                 filter.deinit(index.alloc);
                 return null;
             };
@@ -65814,19 +65863,19 @@ pub const DB = struct {
         if (req.exclusion_query_json.len > 0) {
             var exclusion = (if (algebraic_filter_rows_are_visible)
                 try index.resolvedDocFilterForFilterJsonUncheckedAlloc(
-                    self.core.store,
+                    store,
                     req.exclusion_query_json,
                     resolved_bindings.items,
                 )
             else if (resolved_bindings.items.len > 0)
                 try index.resolvedDocFilterForFilterJsonWithBindingsAtGenerationAlloc(
-                    self.core.store,
+                    store,
                     req.exclusion_query_json,
                     req.identity_read_generation,
                     resolved_bindings.items,
                 )
             else
-                try index.resolvedDocFilterForFilterJsonAtGenerationCachedAlloc(self.core.store, req.exclusion_query_json, req.identity_read_generation, req.parsed_exclusion)) orelse {
+                try index.resolvedDocFilterForFilterJsonAtGenerationCachedAlloc(store, req.exclusion_query_json, req.identity_read_generation, req.parsed_exclusion)) orelse {
                 filter.deinit(index.alloc);
                 return null;
             };
@@ -65877,13 +65926,23 @@ pub const DB = struct {
         alloc: Allocator,
         req: types.SearchRequest,
     ) !?doc_set.ResolvedDocFilter {
+        return self.resolvedDocFilterForRequestNativeConstraintsOnStoreAlloc(self.core.store, alloc, req);
+    }
+
+    fn resolvedDocFilterForRequestNativeConstraintsOnStoreAlloc(
+        self: *DB,
+        store: *docstore_mod.DocStore,
+        alloc: Allocator,
+        req: types.SearchRequest,
+    ) !?doc_set.ResolvedDocFilter {
         var filter = doc_set.ResolvedDocFilter{};
         errdefer filter.deinit(alloc);
         var changed = false;
 
         if (req.resolved_doc_filter) |ptr| {
             const existing: *const doc_set.ResolvedDocFilter = @ptrCast(@alignCast(ptr));
-            filter = try self.normalizeResolvedDocFilterDocKeysNoLockAtGenerationAlloc(alloc, existing, req.identity_read_generation);
+            if (existing.hasLegacy()) return null;
+            filter = try self.normalizeResolvedDocFilterDocKeysNoLockAtGenerationAlloc(store, alloc, existing, req.identity_read_generation);
             changed = true;
         }
 
@@ -65891,7 +65950,7 @@ pub const DB = struct {
             var include = if (req.filter_doc_ids.len == 0)
                 doc_set.ResolvedDocSet.none
             else
-                try self.resolveDocSetForIdsNoLockAtGenerationAlloc(alloc, req.filter_doc_ids, req.identity_read_generation);
+                try self.resolveDocSetForIdsOnStoreAlloc(store, alloc, req.filter_doc_ids, req.identity_read_generation, .{});
             defer include.deinit(alloc);
             if (!(try intersectResolvedFilterIncludeAlloc(alloc, &filter, &include))) {
                 filter.deinit(alloc);
@@ -65901,7 +65960,7 @@ pub const DB = struct {
         }
 
         if (req.exclude_doc_ids.len != 0) {
-            var exclude = try self.resolveDocSetForIdsNoLockAtGenerationAlloc(alloc, req.exclude_doc_ids, req.identity_read_generation);
+            var exclude = try self.resolveDocSetForIdsOnStoreAlloc(store, alloc, req.exclude_doc_ids, req.identity_read_generation, .{});
             defer exclude.deinit(alloc);
             if (!(try unionResolvedFilterExcludeAlloc(alloc, &filter, &exclude))) {
                 filter.deinit(alloc);
@@ -65916,26 +65975,28 @@ pub const DB = struct {
 
     fn normalizeResolvedDocFilterDocKeysNoLockAtGenerationAlloc(
         self: *DB,
+        store: *docstore_mod.DocStore,
         alloc: Allocator,
         filter: *const doc_set.ResolvedDocFilter,
         generation: ?u64,
     ) !doc_set.ResolvedDocFilter {
         var out = doc_set.ResolvedDocFilter{
-            .include = try self.normalizeResolvedDocSetDocKeysNoLockAtGenerationAlloc(alloc, &filter.include, generation),
+            .include = try self.normalizeResolvedDocSetDocKeysNoLockAtGenerationAlloc(store, alloc, &filter.include, generation),
         };
         errdefer out.deinit(alloc);
-        out.exclude = try self.normalizeResolvedDocSetDocKeysNoLockAtGenerationAlloc(alloc, &filter.exclude, generation);
+        out.exclude = try self.normalizeResolvedDocSetDocKeysNoLockAtGenerationAlloc(store, alloc, &filter.exclude, generation);
         return out;
     }
 
     fn normalizeResolvedDocSetDocKeysNoLockAtGenerationAlloc(
         self: *DB,
+        store: *docstore_mod.DocStore,
         alloc: Allocator,
         set: *const doc_set.ResolvedDocSet,
         generation: ?u64,
     ) !doc_set.ResolvedDocSet {
         return switch (set.*) {
-            .doc_keys => |keys| try self.resolveDocSetForIdsNoLockAtGenerationAlloc(alloc, keys, generation),
+            .doc_keys => |keys| try self.resolveDocSetForIdsOnStoreAlloc(store, alloc, keys, generation, .{}),
             else => try doc_set.cloneAlloc(alloc, set),
         };
     }
@@ -69590,7 +69651,7 @@ pub const DB = struct {
         var scope: AlgebraicDocFilterRequest = .{ .req = snapshot_req };
         defer if (!transferred) scope.deinit();
         if (structured_scope) {
-            scope = (try self.resolveStatementVectorFilterAlloc(snapshot_req, captured.ann.sourceSequence())) orelse return DetachedSearchRead.decline("filter_residual");
+            scope = (try self.resolveStatementVectorFilterAlloc(snapshot_req, captured.ann.sourceSequence(), try captured.documentReadTxn())) orelse return DetachedSearchRead.decline("filter_residual");
             if (scope.resolved_doc_filter == null or scope.resolved_doc_filter.?.hasLegacy() or
                 scope.req.filter_query_json.len != 0 or scope.req.exclusion_query_json.len != 0 or scope.req.doc_filter_bindings.len != 0)
                 return DetachedSearchRead.decline("filter_residual");
@@ -70048,7 +70109,7 @@ pub const DB = struct {
         var scope: AlgebraicDocFilterRequest = .{ .req = snapshot_req };
         defer scope.deinit();
         if (structured_scope and predicate_reader == null and !scan_scope) {
-            const lowered = try self.resolveStatementVectorFilterAlloc(snapshot_req, captured.ann.sourceSequence());
+            const lowered = try self.resolveStatementVectorFilterAlloc(snapshot_req, captured.ann.sourceSequence(), try captured.documentReadTxn());
             if (lowered) |resolved| scope = resolved;
             if (scope.resolved_doc_filter == null or scope.resolved_doc_filter.?.hasLegacy() or
                 scope.req.filter_query_json.len != 0 or scope.req.exclusion_query_json.len != 0 or scope.req.doc_filter_bindings.len != 0)
@@ -101625,6 +101686,10 @@ test "db explicit doc-id filter resolution honors identity generation" {
     );
     try db.core.store.putBatchWithReplay(null, create_identity.items, &.{}, null);
 
+    var captured = try db.core.store.beginReadTxn();
+    defer captured.abort();
+    const captured_sequence = db.core.nextDerivedSequence();
+
     var delete_identity = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
     defer {
         for (delete_identity.items) |item| {
@@ -101661,6 +101726,29 @@ test "db explicit doc-id filter resolution honors identity generation" {
     var hidden_at_delete = try db.resolvedDocFilterForIdsAlloc(true, &.{"doc:a"}, &.{}, 2);
     defer hidden_at_delete.deinit(alloc);
     try std.testing.expectEqual(@as(?usize, 0), hidden_at_delete.include.estimatedCardinality());
+
+    // The identity-only edit did not advance the replay sequence. A fresh
+    // point probe would see the deletion even though the ANN retains doc:a.
+    try std.testing.expectEqual(captured_sequence, db.core.nextDerivedSequence());
+    var pinned = (try db.resolveStatementVectorFilterAlloc(.{
+        .filter_query_json =
+        \\{"doc_id":["doc:a"]}
+        ,
+        .identity_read_generation = 2,
+    }, captured_sequence, &captured)) orelse return error.TestUnexpectedResult;
+    defer pinned.deinit();
+    try std.testing.expectEqual(@as(?usize, 1), pinned.resolved_doc_filter.?.include.estimatedCardinality());
+
+    var excluded = (try db.resolveStatementVectorFilterAlloc(.{
+        .filter_query_json =
+        \\{"doc_id":["doc:a"]}
+        ,
+        .identity_read_generation = 2,
+        .exclude_doc_ids = &.{"doc:a"},
+    }, captured_sequence, &captured)) orelse return error.TestUnexpectedResult;
+    defer excluded.deinit();
+    try std.testing.expect(excluded.resolved_doc_filter.?.exclude.containsOrdinal(1));
+    try std.testing.expectEqual(0, excluded.req.exclude_doc_ids.len);
 }
 
 test "db doc set planning stats record ordinal bitmap promotion" {
@@ -102947,6 +103035,26 @@ test "db resolved doc filter normalizes doc keys before composing native ids" {
         else => return error.ExpectedOrdinalDocSet,
     }
 
+    const one =
+        \\{"doc_id":["doc:a"]}
+    ;
+    var disjoint = doc_set.ResolvedDocFilter{
+        .include = try doc_set.cloneDocKeysAlloc(alloc, &.{"doc:b"}),
+    };
+    defer disjoint.deinit(alloc);
+    var narrow = (try db.resolvePrimaryFilterAlloc(db.core.store, .{
+        .filter_query_json = one,
+        .resolved_doc_filter = &disjoint,
+    })) orelse return error.TestUnexpectedResult;
+    defer narrow.deinit();
+    try std.testing.expectEqual(@as(?usize, 0), narrow.resolved_doc_filter.?.include.estimatedCardinality());
+    var empty = (try db.resolvePrimaryFilterAlloc(db.core.store, .{
+        .filter_query_json = one,
+        .filter_doc_ids_positive = true,
+    })) orelse return error.TestUnexpectedResult;
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(?usize, 0), empty.resolved_doc_filter.?.include.estimatedCardinality());
+
     var partial_doc_key_filter = doc_set.ResolvedDocFilter{
         .include = try doc_set.cloneDocKeysAlloc(alloc, &.{ "doc:a", "missing" }),
     };
@@ -102954,6 +103062,11 @@ test "db resolved doc filter normalizes doc keys before composing native ids" {
     try std.testing.expect((try db.resolvedDocFilterForRequestNativeConstraintsAlloc(alloc, .{
         .resolved_doc_filter = &partial_doc_key_filter,
         .filter_doc_ids_positive = true,
+        .filter_doc_ids = &.{"doc:a"},
+    })) == null);
+    try std.testing.expect((try db.resolvePrimaryFilterAlloc(db.core.store, .{
+        .resolved_doc_filter = &partial_doc_key_filter,
+        .filter_query_json = one,
         .filter_doc_ids = &.{"doc:a"},
     })) == null);
 }

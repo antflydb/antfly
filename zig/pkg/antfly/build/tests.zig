@@ -8757,6 +8757,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "catchUpIndex refuses to open an apply window after its deadline",
             "algebraic storage accounting reuses transaction reads for updates",
             "algebraic index rebuilds materialized expression cache from aggregate materialization",
+            "db explicit doc-id filter resolution honors identity generation",
+            "db resolved doc filter normalizes doc keys before composing native ids",
             "execution separates queue and disjoint page costs across repair yields",
             "history preflight pairs the latest completion with its own attempts",
             "worker IO counters measure span deltas across wrap",

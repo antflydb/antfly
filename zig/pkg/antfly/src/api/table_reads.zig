@@ -18431,6 +18431,9 @@ fn tryApplyProvisionedAlgebraicDistributedAggregations(
     // index. A control-only consumer cannot do that; use the exact distributed
     // text/full-result path until the planner itself has a coarse owner ABI.
     if (comptime control_only_storage_sources) return false;
+    // The direct planner opens local databases, bypassing owner routing
+    // that binds a retained cut. Only run it for uncaptured requests.
+    if (req.native_query_cut != null) return false;
     if (group_ids.len <= 1 or req.aggregations_json.len == 0) return false;
     if (!canConsiderAlgebraicAggregations(req)) return false;
     const constraints = (try algebraicConstraintsForRequestAlloc(alloc, req)) orelse return false;
