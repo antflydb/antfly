@@ -7076,6 +7076,28 @@ pub const ManagedRaftRanges = struct {
         return try mount.host.replica.verifyCommittedRow(self.alloc, pending.term, pending.index, pending.digest, pending.conditional);
     }
 
+    var observation_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
+
+    fn observationFailed(self: *ManagedRaftRanges, pending: PendingWrite, budget_ms: u32, err: anyerror) error{ManagedWriteOutcomeUnknown} {
+        if (observation_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs())) {
+            std.log.warn("managed write observation failed group={d} term={d} index={d} budget_ms={d} err={s} raft={any}", .{
+                pending.group, pending.term, pending.index, budget_ms, @errorName(err), self.observationStatus(pending),
+            });
+        }
+        return error.ManagedWriteOutcomeUnknown;
+    }
+
+    fn observationStatus(self: *ManagedRaftRanges, pending: PendingWrite) ?RaftBatchLeaderStatusDiagnostics {
+        // Only report the original mount. Don't block an expired caller on a
+        // checkpoint install or hold the ranges mutex during log output.
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock(self.io);
+        const mount = self.mounts.get(pending.group) orelse return null;
+        if (mount.owner_epoch != pending.serial) return null;
+        const status = mount.host.raft.host.raftStatus(pending.group) orelse return null;
+        return .from(status);
+    }
+
     const RowActivationStage = enum {
         conditional,
         operation_receipts,
@@ -7199,24 +7221,17 @@ pub const ManagedRaftRanges = struct {
         // term and index, never start another proposal or refresh its grant.
         const observation_deadline = now + @as(i96, observation_ms) * std.time.ns_per_ms;
         while (std.Io.Clock.awake.now(self.io).nanoseconds < observation_deadline) {
-            control.observation.ensureActive() catch |err| {
-                std.log.warn("managed write observation interrupted group={d} term={d} index={d} err={s}", .{ pending.group, pending.term, pending.index, @errorName(err) });
-                return error.ManagedWriteOutcomeUnknown;
-            };
-            const observed = self.pollPointWrite(pending) catch |err| {
-                std.log.warn("managed write observation failed group={d} term={d} index={d} err={s}", .{ pending.group, pending.term, pending.index, @errorName(err) });
-                return error.ManagedWriteOutcomeUnknown;
-            };
+            control.observation.ensureActive() catch |err| return self.observationFailed(pending, observation_ms, err);
+            const observed = self.pollPointWrite(pending) catch |err| return self.observationFailed(pending, observation_ms, err);
             if (observed) |outcome| return ops.WriteReceipt.fromApplied(
                 pending.term,
                 pending.index,
                 outcome,
                 if (operation != null) .identified else .batch,
             );
-            self.io.sleep(.fromMilliseconds(2), .awake) catch return error.ManagedWriteOutcomeUnknown;
+            self.io.sleep(.fromMilliseconds(2), .awake) catch |err| return self.observationFailed(pending, observation_ms, err);
         }
-        std.log.warn("managed write observation timed out group={d} term={d} index={d} budget_ms={d}", .{ pending.group, pending.term, pending.index, observation_ms });
-        return error.ManagedWriteOutcomeUnknown;
+        return self.observationFailed(pending, observation_ms, error.DeadlineExceeded);
     }
 
     pub fn proposePointRows(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, accepted_index: *?u64) !void {
@@ -9762,6 +9777,27 @@ const RaftBatchLeaderStatusDiagnostics = struct {
     commit_index: u64,
     last_index: u64,
     applied_index: u64,
+
+    fn from(raft_status: raft_engine.core.Status) @This() {
+        return .{
+            .node_id = raft_status.id,
+            .role = raft_status.soft.role,
+            .leader_id = raft_status.soft.leader_id,
+            .voter_count = raft_status.conf_state.voters.len,
+            .term = raft_status.hard.current_term,
+            .election_elapsed = raft_status.election_elapsed,
+            .election_timeout = raft_status.randomized_election_timeout,
+            .votes_granted = raft_status.votes_granted,
+            .votes_rejected = raft_status.votes_rejected,
+            .votes_unknown = raft_status.votes_unknown,
+            .voters_at_last_index = raft_status.voters_at_last_index,
+            .recent_active_voters = raft_status.recent_active_voters,
+            .lowest_voter_match_index = raft_status.lowest_voter_match_index,
+            .commit_index = raft_status.hard.commit_index,
+            .last_index = raft_status.last_index,
+            .applied_index = raft_status.applied_index,
+        };
+    }
 };
 
 const RaftBatchLeaderTimeoutDiagnostics = struct {
@@ -9790,24 +9826,7 @@ fn captureRaftBatchLeaderTimeoutDiagnostics(context: RaftBatchLeaderTimeoutCaptu
     const transport_metrics = transport_host.metricsSnapshot();
     const async_metrics = context.raft.host.http_host.transport_stack.driver.metricsSnapshot();
     const status = if (context.raft.host.http_host.host.raftStatus(context.group_id)) |raft_status|
-        RaftBatchLeaderStatusDiagnostics{
-            .node_id = raft_status.id,
-            .role = raft_status.soft.role,
-            .leader_id = raft_status.soft.leader_id,
-            .voter_count = raft_status.conf_state.voters.len,
-            .term = raft_status.hard.current_term,
-            .election_elapsed = raft_status.election_elapsed,
-            .election_timeout = raft_status.randomized_election_timeout,
-            .votes_granted = raft_status.votes_granted,
-            .votes_rejected = raft_status.votes_rejected,
-            .votes_unknown = raft_status.votes_unknown,
-            .voters_at_last_index = raft_status.voters_at_last_index,
-            .recent_active_voters = raft_status.recent_active_voters,
-            .lowest_voter_match_index = raft_status.lowest_voter_match_index,
-            .commit_index = raft_status.hard.commit_index,
-            .last_index = raft_status.last_index,
-            .applied_index = raft_status.applied_index,
-        }
+        RaftBatchLeaderStatusDiagnostics.from(raft_status)
     else
         null;
     return .{
