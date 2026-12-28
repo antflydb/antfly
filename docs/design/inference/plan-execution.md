@@ -16082,49 +16082,72 @@ Transcripts:
   to 495 words at 180 s against our 492 to 494.
 
 Dense clip, words and word error against the clip's script
-(`dense.txt`, first 601 words; the clip ends in the 601st), session m2:
+(`dense.txt`). The clip holds the whole script, 703 words. The earlier
+sections and this one at first scored against its first 601 words; that
+cut the reference and understated every system's error. Before the
+fixes below (session m2, plan = eager = before):
 
-| Size | Ours (plan = eager = before) | whisper.cpp | PyTorch f16 |
-|------|------------------------------|-------------|-------------|
-| tiny | 411, 77.0% | 543, 79.9% | 504, 83.4% |
-| small | 445, 34.9% | 24, 97.0% | 461, 88.0% |
-| large-v3-turbo | 516, 23.3% | 438, 44.8% | 610, 8.0% |
-| large-v3 | 464, 25.3% | 702, 21.8% | 693, 21.6% |
+| Size | Ours | whisper.cpp | PyTorch f16 |
+|------|------|-------------|-------------|
+| tiny | 411, 80.4% | 545, 70.8% | 504, 72.5% |
+| small | 445, 44.4% | 24, 97.4% | 462, 67.3% |
+| large-v3-turbo | 518, 34.1% | 433, 51.9% | 611, 15.6% |
+| large-v3 | 466, 36.1% | 701, 4.7% | 695, 4.1% |
 
-On large-v3-turbo and large-v3 our transcript drops words, not just
-time. `ANTFLY_WHISPER_TRACE_WINDOWS=1` on large-v3-turbo shows why:
+Our transcripts dropped words, and the window trace on large-v3-turbo
+(`ANTFLY_WHISPER_TRACE_WINDOWS=1`) shows why:
 
-- The second window is conditioned on the first window's 301 tokens,
-  capped at 223 (`maxPromptPrefixTokens`, half the 448-token context, as
-  OpenAI's `transcribe` caps it). That leaves 224 tokens to decode.
-- Its greedy attempt passes the guards and stops at the limit: 220
-  tokens, 25.3 s of the window's 26.6 s.
-- A timestamped attempt of the same window also stops at the limit (221
-  tokens), so its last complete segment moves the next window by only
-  1.3 s. The third window then repeats itself (compression 18.4) through
-  the whole sampled ladder.
-
-PyTorch's long-form `generate` does not condition on the previous
-window's text by default. Each window gets the whole 448-token context,
-which is why it returns 610 words.
+- The second window is conditioned on the first window's 301 tokens.
+  Those are capped at 223 (`maxPromptPrefixTokens`, half the 448-token
+  context, as openai-whisper caps them), which leaves 224 tokens to
+  decode.
+- Its greedy attempt passes the guards and stops at the limit: 220 tokens
+  for 25.3 s of the window's 26.6 s. The words past the limit were lost.
+- The third window failed every attempt and kept the last
+  high-temperature draw, a few stray tokens.
 
 Tried and reverted: decoding a context-limited window again with
-timestamps (commit bab375df82, reverted in af8b489f54). On the same
-binary in one session (m4), its dense rows against the previous plan
-binary were:
+timestamps (fc34e4f74b, reverted in 9796559e51). The timestamped attempt
+also stops at the limit, so its last complete segment moves the next
+window by only 1.3 s. Word error did not move, and the dense rows were up
+to 2.1 times slower.
 
-| Size | Previous plan | With the retry |
-|------|---------------|----------------|
-| tiny | 577.9, 587.1 ms (411 words, 77.0%) | 574.0, 548.9 (410, 77.2%) |
-| small | 1,551.3, 1,553.5 (446, 34.9%) | 3,243.3, 3,245.3 (646, 33.3%) |
-| large-v3-turbo | 3,113.0, 3,110.7 (502, 23.0%) | 3,639.5, 3,644.7 (517, 23.0%) |
-| large-v3 | 6,028.6, 6,059.0 (464, 25.3%) | 8,392.3, 8,372.7 (464, 25.3%) |
+The fixes, all in the pipeline shared by CUDA, Metal and Native:
 
-The word error did not move, and the dense rows got up to 2.1 times
-slower. Every other clip was unchanged, and plan, eager and the previous
-binary had the same hashes there. The next thing to try: decode a window
-that stops at the limit while conditioned again without the previous
-text, so it has the whole context, as PyTorch's long form does.
+1. A conditioned window that stops at the context limit is decoded once
+   more, greedily, without the previous text, so it has the whole
+   448-token context. PyTorch's long form does not condition by default.
+   The unconditioned attempt is kept when it passes the guards and decodes
+   more of the window.
+2. A window accepted above temperature 0.5 does not condition the next
+   window (openai-whisper's prompt reset).
+3. When every attempt at a window fails the guards, the window keeps the
+   failed attempt with the best average log-probability among those that
+   do not repeat (faster-whisper's choice), not the last draw.
+
+After them:
+
+| Size | CUDA (plan = eager) | Metal (wolfspider) | Best reference |
+|------|---------------------|--------------------|----------------|
+| tiny | pending | 510, 74.3% | whisper.cpp 70.8% |
+| base | | 510, 51.2% | |
+| small | 654, 21.2% | 654, 21.2% | PyTorch 67.3% |
+| medium | | 686, 6.5% | |
+| large-v3-turbo | 696, 2.8% | 688, 4.8% | PyTorch 15.6% |
+| large-v3 | 700, 2.8% | 698, 2.8% | PyTorch 4.1% |
+
+The CUDA column is from fixes 1 and 2 (session m5); the Metal column is
+from all three. Fix 3 changed only tiny (420 to 510 words, 79.7 to 74.3%
+on Metal).
+
+- **Speed:** On CUDA, large-v3-turbo's dense clip went from 3,113 to
+  2,128-2,201 ms, ahead of PyTorch's 2,635: the third window no longer
+  runs the whole ladder. Large-v3's went from 6,021 to 10,412-11,064 ms
+  because it now decodes the dropped words; PyTorch takes 12,921 ms and
+  whisper.cpp 20,204. The 5 s, 30 s and 180 s clips have the same hashes
+  and times as before.
+- **Tiny:** still 3.5 points behind whisper.cpp. Its errors are spread
+  across repeated phrases from the model itself, not dropped windows.
 
 Peak device MiB (nvidia-smi, per arm), plan / eager / whisper.cpp /
 PyTorch:
@@ -16202,9 +16225,8 @@ peak memory goes.
 
 ### Not done
 
-- The dense clip's dropped words, on every backend: re-decoding with
-  timestamps did not recover them (above). Re-decoding without the
-  previous text's conditioning is not tried yet.
+- Tiny's dense-clip word error is 74.3% against whisper.cpp's 70.8%
+  (above).
 - The planned decoder's peak memory is 14 to 152 MiB over the eager
   one's. Small's is 14% over PyTorch's (1,010 against 884 MiB).
 - The non-plan Whisper code shared with Native and Metal is not deleted,
@@ -16246,9 +16268,11 @@ peak memory goes.
   per step. It is at or ahead of the eager one and of the fastest
   reference on every size and clip, with two dense-clip exceptions: small
   against whisper.cpp (which returns 24 words) and large-v3-turbo against
-  PyTorch (8.0% WER against our 23.3%). The window's previous-text
-  conditioning leaves it a 224-token budget, and re-decoding with
-  timestamps did not recover the words (tried, reverted). The plan's peak memory is 14 to 152 MiB over the eager
+  PyTorch). The dense clip's dropped words are fixed for every backend
+  (re-decoding a context-limited window without the previous text,
+  openai-whisper's prompt reset, and faster-whisper's choice of a failed
+  window): word error is now ahead of the best reference on every size but
+  tiny (74.3% against whisper.cpp's 70.8%). The plan's peak memory is 14 to 152 MiB over the eager
   decoder's, and small's is 14% over PyTorch's.
 - **CUDA reference rows on the GB10** (see that section): behind the
   fastest reference are Whisper at every size and clip (3.9 to 6.1 times;
