@@ -14787,6 +14787,7 @@ pub const Node = struct {
         const backend = loaded.session.backend();
         if (backend != .native and backend != .metal and backend != .cuda and backend != .pjrt) return error.UnsupportedExtractionBackend;
         execution_options.identity = try session_factory.getGlinerBoundaryIdentity(loaded.session);
+        execution_options.plan_cache = try session_factory.getGlinerBoundaryPlanCache(loaded.session);
         if (backend == .metal and session_factory.isGlinerBoundaryResidentReady(loaded.session))
             execution_options.metal_execution_policy = .optimized_v2;
         if (!test_qualification) {

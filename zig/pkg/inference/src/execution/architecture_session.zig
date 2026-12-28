@@ -7890,6 +7890,27 @@ test "declared ModernBERT GLiNER session runs the marker decision head" {
     try std.testing.expectError(error.InvalidGlinerDecisionMarkerPosition, archRunImpl(&arch, &padded_inputs, a, null));
 }
 
+/// The GLiNER2.5 model's plan cache for its device requests
+/// (`boundary_request_device.Options.plan_cache`). Its plans keep their
+/// persistent results (the model's weights) while idle: a CUDA model serves
+/// every request on one backend instance, and the cache is freed before that
+/// backend at close. Null for a model whose requests each get their own
+/// backend instance.
+pub fn getGlinerBoundaryPlanCache(session: Session) !?*plan_mod.Cache {
+    if (session.vtable != &arch_vtable) return null;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (self.arch_config != .gliner_boundary or self.backend_type != .cuda) return null;
+    platform.sync.lockYielding(&self.plan_cache_lock);
+    defer self.plan_cache_lock.unlock();
+    if (self.plan_cache) |cache| return cache;
+    const cache = try self.allocator.create(plan_mod.Cache);
+    var limits = plan_mod.Cache.Limits.fromEnv();
+    limits.keep_persistent = true;
+    cache.* = .init(self.allocator, limits);
+    self.plan_cache = cache;
+    return cache;
+}
+
 pub fn getGlinerBoundaryIdentity(session: Session) !boundary_bundle.Identity {
     if (session.vtable != &arch_vtable) return error.NotArchSession;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
@@ -11815,6 +11836,13 @@ fn archCloseWithCleanup(ptr: *anyopaque, current: @import("cleanup_context.zig")
         destroyGlideHead(self.allocator, head);
         self.glide_head = null;
     }
+    // Before the backend: idle plans may keep persistent results bound to
+    // it (`getGlinerBoundaryPlanCache`).
+    if (self.plan_cache) |cache| {
+        cache.deinit();
+        self.allocator.destroy(cache);
+        self.plan_cache = null;
+    }
     switch (self.backend_type) {
         .native => self.backend_data.native.deinitOwnedWithCleanup(current) catch platform.inference_process_supervisor.restartWorker(),
         .metal => {
@@ -11842,10 +11870,6 @@ fn archCloseWithCleanup(ptr: *anyopaque, current: @import("cleanup_context.zig")
             }
         },
         .wasm => {},
-    }
-    if (self.plan_cache) |cache| {
-        cache.deinit();
-        self.allocator.destroy(cache);
     }
     self.allocator.destroy(self);
 }

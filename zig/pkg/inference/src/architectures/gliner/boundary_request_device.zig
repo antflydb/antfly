@@ -56,6 +56,10 @@ pub const Options = struct {
     limits: Limits = .{},
     pipeline: pipeline.Options = .{},
     per_sample: []const pipeline.Options = &.{},
+    /// The model's plan cache (`getGlinerBoundaryPlanCache`); null takes
+    /// the process-wide one, whose plans free their weights after each
+    /// request.
+    plan_cache: ?*plan_mod.Cache = null,
 };
 
 pub const Plan = struct {
@@ -291,7 +295,7 @@ fn executePlanned(comptime windows: bool, cb: *const ops.ComputeBackend, allocat
     const forward = Forward{ .allocator = allocator, .output_allocator = output_allocator, .config = config, .prepared = prepared, .schemas = schemas, .options = options };
     const started = if (plan_mod.stats_requested()) platform.time.monotonicNs() else 0;
     defer if (started != 0) std.log.info("gliner boundary request us: planned={d}", .{(platform.time.monotonicNs() -| started) / 1000});
-    return plan_mod.runOnce(allocator, cb.*, planCache(), planKey(windows, config, prepared, schemas, options), .hidden, Forward, forward);
+    return plan_mod.runOnce(allocator, cb.*, options.plan_cache orelse planCache(), planKey(windows, config, prepared, schemas, options), .hidden, Forward, forward);
 }
 
 fn execute(comptime windows: bool, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema.CompiledSchema, requested_options: Options) anyerror!(if (windows) WindowResult else Result) {

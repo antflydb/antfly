@@ -51,6 +51,8 @@ pub const Options = struct {
     /// leave this null and retain their qualified eager program.
     compiled_batch_size: usize = 1,
     compiled_session: ?@import("../backends/session.zig").Session = null,
+    /// The model's plan cache for device requests (`getGlinerBoundaryPlanCache`).
+    plan_cache: ?*@import("../plan/root.zig").Cache = null,
     /// Synchronous row consumer for independent broker callers. It owns
     /// serialization failures locally; the executor never builds a combined
     /// response when this sink is installed.
@@ -574,6 +576,7 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
             pipeline_options.max_output_values = remaining_values;
             const long_options = long_executor.Options{
                 .compiled_session = options.compiled_session,
+                .plan_cache = options.plan_cache,
                 .preparations = options.preparations,
                 .identity = options.identity orelse return error.MissingGlinerBoundaryIdentity,
                 .processor = item.options.preprocessing(options.processor),
@@ -655,6 +658,7 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
                     .execution_policy = options.metal_execution_policy,
                     .limits = device_limits,
                     .pipeline = pipeline_options,
+                    .plan_cache = options.plan_cache,
                 })).outputs;
             },
             else => return error.UnsupportedGlinerBoundaryBackend,
