@@ -51,6 +51,8 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
     )
     for label, text, payload in (
         ("ISO 8859-1", "\u0080é", b"\x80\xe9"),
+        ("ISO 8859-15", "\u0080€é", b"\x80\xa4\xe9"),
+        ("LATIN9", bytes(range(1, 256)).decode("iso8859-15"), bytes(range(1, 256))),
         ("Windows 1252", "€é", b"\x80\xe9"),
         ("u.t.f 8", "雪", "雪".encode()),
         ("SQL ASCII", "é", "é".encode()),
@@ -186,6 +188,8 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
         ("SELECT convert_from(%s::bytea, %s)", (b"\xff", "UTF.8"), "22021"),
         ("SELECT convert_from(%s::bytea, %s)", (b"\x81", "Windows 1252"), "22P05"),
         ("SELECT convert_to(%s::text, %s)", ("€", "ISO 8859-1"), "22P05"),
+        ("SELECT convert_to(%s::text, %s)", ("¤", "ISO 8859-15"), "22P05"),
+        ("SELECT convert_from(%s::bytea, %s)", (b"\x00", "LATIN9"), "22021"),
         ("SELECT convert_from(%s::bytea, %s)", (b"", "UTF.8x"), "22023"),
         (encode, (b"x", " hex"), "22023"),
         (decode, ("0 F", "hex"), "22023"),
