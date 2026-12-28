@@ -187,7 +187,9 @@ pub const Planned = struct {
     round_logits: bool = false,
     /// `ops`: every intermediate the resident forward publishes as BF16
     /// (norms, projections, attention, router, branches); `full` = all + ops.
-    round_ops: bool = false,
+    round_attn: bool = false,
+    round_router: bool = false,
+    round_ffn: bool = false,
 
     pub fn create(allocator: std.mem.Allocator, cb: ComputeBackend, text: *const model.TextModel) !*Planned {
         const self = try allocator.create(Planned);
@@ -223,12 +225,14 @@ pub const Planned = struct {
         // Prompt shapes rarely repeat: a key's first forward records the
         // plan and its planned memory together, so the second replays.
         options.assume_optional_answers = true;
-        const round_mode = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_PLANNED_ROUND") orelse "";
+        const round = roundSet(@import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_PLANNED_ROUND") orelse "");
         self.* = .{
-            .round_stream = std.mem.eql(u8, round_mode, "stream") or std.mem.eql(u8, round_mode, "both") or std.mem.eql(u8, round_mode, "all") or std.mem.eql(u8, round_mode, "full"),
-            .round_kv = std.mem.eql(u8, round_mode, "kv") or std.mem.eql(u8, round_mode, "both") or std.mem.eql(u8, round_mode, "all") or std.mem.eql(u8, round_mode, "full"),
-            .round_logits = std.mem.eql(u8, round_mode, "logits") or std.mem.eql(u8, round_mode, "all") or std.mem.eql(u8, round_mode, "full"),
-            .round_ops = std.mem.eql(u8, round_mode, "ops") or std.mem.eql(u8, round_mode, "full"),
+            .round_stream = round.stream,
+            .round_kv = round.kv,
+            .round_logits = round.logits,
+            .round_attn = round.attn,
+            .round_router = round.router,
+            .round_ffn = round.ffn,
             .streamed = streamed,
             .allocator = allocator,
             .cb = cb,
@@ -589,7 +593,7 @@ pub const Planned = struct {
         const q_width = att.heads * att.dim;
         const kv_width = att.kv_heads * att.dim;
 
-        const ro = self.round_ops;
+        const ro = self.round_attn;
         const normed = try roundedIf(f, try f.rmsNorm(input, layer.input_norm, width, eps), ro);
         defer f.free(normed);
         const q_raw = try roundedIf(f, try f.linearNoBias(normed, att.q, rows, width, q_width), ro);
@@ -666,9 +670,9 @@ pub const Planned = struct {
         const encoder = side == .encoder;
         const routed = try self.routedBranch(f, layer, index, residual, rows);
         defer f.free(routed);
-        const shared = try roundedIf(f, try sharedBranch(f, ffn, residual, rows, self.round_ops), self.round_ops);
+        const shared = try roundedIf(f, try sharedBranch(f, ffn, residual, rows, self.round_ffn), self.round_ffn);
         defer f.free(shared);
-        const branches = try roundedIf(f, try f.add(shared, routed), self.round_ops);
+        const branches = try roundedIf(f, try f.add(shared, routed), self.round_ffn);
         defer f.free(branches);
         const scale = if (encoder) ffn.encoder_scale else ffn.decoder_scale;
         const hidden = (try f.rmsNormAddOutputScaleTensor(branches, ffn.post_norm, residual, scale, width, eps)) orelse fallback: {
@@ -725,14 +729,14 @@ pub const Planned = struct {
         const ffn = layer.ffn;
         const moe = layer.moe;
         const width = ffn.width;
-        const ro = self.round_ops;
+        const ro = self.round_router;
         const bare = try roundedIf(f, try need(try f.rmsNormBare(residual, width, ffn.epsilon), "rmsNormBare"), ro);
         defer f.free(bare);
         const product = try roundedIf(f, try f.multiply(bare, ffn.router_scale), ro);
         defer f.free(product);
         const router_input = try roundedIf(f, try scaled(f, product, 1.0 / @sqrt(@as(f32, @floatFromInt(width)))), ro);
         defer f.free(router_input);
-        const logits = try roundedIf(f, try f.linearNoBias(router_input, ffn.router_weight, rows, width, ffn.experts), self.round_ops);
+        const logits = try roundedIf(f, try f.linearNoBias(router_input, ffn.router_weight, rows, width, ffn.experts), self.round_router);
         defer f.free(logits);
         const routes = try need(try f.moeSelectRoutesTensor(&.{
             .layer_index = index,
@@ -744,7 +748,7 @@ pub const Planned = struct {
         }), "moeSelectRoutesTensor");
         defer f.free(routes.ids);
         defer f.free(routes.weights);
-        const normalized = try roundedIf(f, try f.rmsNorm(residual, moe.pre_norm, width, moe.epsilon), self.round_ops);
+        const normalized = try roundedIf(f, try f.rmsNorm(residual, moe.pre_norm, width, moe.epsilon), self.round_ffn);
         defer f.free(normalized);
         const inner = moe.down.columns;
         // Resident banks (CUDA) read one stacked gate/up bank; streamed
@@ -770,11 +774,33 @@ pub const Planned = struct {
             .packed_gate_up = streamed == null,
         }), "moeRoutedExperts");
         defer f.free(mixed);
-        const mixed_r = try roundedIf(f, try f.primReshape(mixed, &.{ @intCast(rows), @intCast(width) }), self.round_ops);
+        const mixed_r = try roundedIf(f, try f.primReshape(mixed, &.{ @intCast(rows), @intCast(width) }), self.round_ffn);
         defer f.free(mixed_r);
-        return roundedIf(f, try f.rmsNorm(mixed_r, moe.post_norm, width, moe.epsilon), self.round_ops);
+        return roundedIf(f, try f.rmsNorm(mixed_r, moe.post_norm, width, moe.epsilon), self.round_ffn);
     }
 };
+
+const RoundSet = struct { stream: bool = false, kv: bool = false, logits: bool = false, attn: bool = false, router: bool = false, ffn: bool = false };
+
+/// A comma-separated list of `stream`, `kv`, `logits`, `attn`, `router`,
+/// `ffn`; `ops` = attn, router and ffn; `all` = stream, kv and logits;
+/// `full` = everything.
+fn roundSet(spec: []const u8) RoundSet {
+    var set: RoundSet = .{};
+    var it = std.mem.tokenizeScalar(u8, spec, ',');
+    while (it.next()) |name| {
+        const full = std.mem.eql(u8, name, "full");
+        const all = full or std.mem.eql(u8, name, "all");
+        const op_groups = full or std.mem.eql(u8, name, "ops");
+        if (all or std.mem.eql(u8, name, "stream") or std.mem.eql(u8, name, "both")) set.stream = true;
+        if (all or std.mem.eql(u8, name, "kv") or std.mem.eql(u8, name, "both")) set.kv = true;
+        if (all or std.mem.eql(u8, name, "logits")) set.logits = true;
+        if (op_groups or std.mem.eql(u8, name, "attn")) set.attn = true;
+        if (op_groups or std.mem.eql(u8, name, "router")) set.router = true;
+        if (op_groups or std.mem.eql(u8, name, "ffn")) set.ffn = true;
+    }
+    return set;
+}
 
 /// `tensor` rounded to BF16 values when `round` (the measurement controls on
 /// `Planned`), else itself. Takes ownership.
