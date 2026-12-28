@@ -39296,7 +39296,11 @@ pub const DataServer = struct {
             if (record.phase != .cutover_pending or request.expected_cut == null) return error.InvalidQuePaxaSplitCutover;
             const digest = request.statement_decision orelse return error.InvalidQuePaxaSplitCutover;
             const authority = try self.statementSplitAuthority(controlled);
-            const delivery = try authority.load(a, table.name, table.table_id, group, digest, controlled);
+            // The authority returns a decoded decision backed by owned
+            // delivery bytes. Both are borrowed only until signing finishes.
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            const delivery = try authority.load(scratch.allocator(), table.name, table.table_id, group, digest, controlled);
             try controlled.ensureActive();
             return mount.attestStatementSplitCutover(a, request, record, table.storage, member, root, &pq, controlled, delivery);
         }
