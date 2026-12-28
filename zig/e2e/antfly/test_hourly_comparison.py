@@ -2955,6 +2955,65 @@ def record_admission_share(counts, row, phase):
         )
 
 
+def partition_delivery(row, elapsed_ns, delivery_ns):
+    elapsed = row["admission_elapsed_ns"]
+    # Partition each response independently. Before-execution contains
+    # admission. Its absence (or an inconsistent clock) must not assign
+    # all residual time to one phase. Never subtract quantiles.
+    measured = elapsed + row["execution_ns"]
+    if type(delivery_ns) is int and measured <= delivery_ns <= elapsed_ns:
+        row["delivery_outside_phases_ns"] = delivery_ns - measured
+        before = row.get("before_execution_ns")
+        if (
+            before is not None
+            and elapsed <= before <= delivery_ns - row["execution_ns"]
+        ):
+            row["preparation_outside_admission_ns"] = before - elapsed
+            # Includes uninstrumented work, transport, server handoff
+            # and client scheduling. It is not a server-only metric.
+            row["delivery_unaccounted_ns"] = delivery_ns - before - row["execution_ns"]
+
+
+def record_client_partition(missed, row, client_ns, delivery_ns):
+    """Classify the largest disjoint span on each missed request."""
+    if "delivery_unaccounted_ns" not in row:
+        return
+    spans = {
+        "preparation": row["preparation_outside_admission_ns"],
+        "admission": row["admission_elapsed_ns"],
+        "execution": row["execution_ns"],
+        "delivery_residual": row["delivery_unaccounted_ns"],
+        "client_validation": client_ns - delivery_ns,
+    }
+    largest = max(spans.values())
+    leaders = [name for name, ns in spans.items() if ns == largest]
+    missed["partitioned"] += 1
+    missed["largest_" + (leaders[0] if len(leaders) == 1 else "tie")] += 1
+    # Dispatch includes public binding and authorization. Resolution is a
+    # subset of binding. Attribute each clock separately on this request.
+    dispatch = row.get("preparation_before_dispatch_ns")
+    if dispatch is None or dispatch > spans["preparation"]:
+        return
+    binding = row.get("preparation_public_binding_ns")
+    auth = row.get("preparation_authorization_ns")
+    resolve = row.get("preparation_catalog_resolve_ns")
+    if (
+        (binding or 0) + (auth or 0) > dispatch
+        or resolve is not None
+        and (binding is None or resolve > binding)
+    ):
+        return
+    for key, value in (
+        ("dispatch", dispatch),
+        ("public_binding", binding),
+        ("authorization", auth),
+        ("catalog_resolve", resolve),
+    ):
+        if value is not None:
+            missed[key + "_measured"] += 1
+            missed[key + "_at_least_half_client"] += int(2 * value >= client_ns)
+
+
 class NativePhases:
     """One reader and route. No worker clocks are added to wall time."""
 
@@ -3020,6 +3079,8 @@ class NativePhases:
             and row.get("execution_ns")
             and row.get("worker_calls", 0) >= shards
         )
+        if complete:
+            partition_delivery(row, elapsed_ns, delivery_ns)
         if forced is not None:
             client = "forced" if forced else "normal"
             limit = CLIENT_TARGET_MS[client] * 1_000_000
@@ -3041,23 +3102,6 @@ class NativePhases:
         else:
             path = outer + ("_repinned" if repins else "_no_repins")
         elapsed = row["admission_elapsed_ns"]
-        # Partition each response independently. Before-execution contains
-        # admission. Its absence (or an inconsistent clock) must not assign
-        # all residual time to one phase. Never subtract quantiles.
-        measured = elapsed + row["execution_ns"]
-        if type(delivery_ns) is int and measured <= delivery_ns <= elapsed_ns:
-            row["delivery_outside_phases_ns"] = delivery_ns - measured
-            before = row.get("before_execution_ns")
-            if (
-                before is not None
-                and elapsed <= before <= delivery_ns - row["execution_ns"]
-            ):
-                row["preparation_outside_admission_ns"] = before - elapsed
-                # Includes uninstrumented work, transport, server handoff
-                # and client scheduling. It is not a server-only metric.
-                row["delivery_unaccounted_ns"] = (
-                    delivery_ns - before - row["execution_ns"]
-                )
         duration = duration_bin_us(elapsed)
         self.admission_paths[path][duration] += 1
         # The legacy paths partition by outer attempts and alignment.
@@ -3183,6 +3227,7 @@ class NativePhases:
         )
         missed["client_pair_unknown"] += int(not paired)
         if paired:
+            record_client_partition(missed, row, client_ns, delivery_ns)
             admission = row["admission_elapsed_ns"]
             missed["admission_at_least_half_client"] += int(2 * admission >= client_ns)
             missed["outside_admission_at_least_target"] += int(
@@ -3459,6 +3504,52 @@ def test_client_misses_pair_each_request_with_its_own_complete_clocks():
             tail_cpu_over_budget=1,
         ),
     }
+
+
+def test_client_misses_partition_each_response_and_do_not_sum_nested_binding():
+    total = NativePhases()
+    ms = 1_000_000
+    for before, delivered, resolve in (
+        (70, 85, 52),  # dispatch dominates
+        (70, 85, 60),  # inconsistent nested clocks
+        (20, 99, 0),  # uninstrumented delivery dominates
+        (20, 40, 0),  # client-side validation dominates
+        (30, 60, 0),  # tied spans
+        (None, 99, 0),  # no before-execution clock
+        (70, 55, 5),  # contradictory clocks
+    ):
+        phases = NativePhases()
+        stats = dict(
+            shards=2,
+            worker_calls=2,
+            admission=dict(elapsed_ns=10 * ms),
+            before_execution_ns=before * ms if before else None,
+            preparation=dict(
+                before_dispatch_ns=60 * ms,
+                public_binding_ns=55 * ms,
+                catalog_resolve_ns=resolve * ms,
+                authorization_ns=5 * ms,
+            ),
+            execution_ns=10 * ms,
+        )
+        phases.observe(
+            {"profile": {"execution_stats": stats}},
+            (60 if before == 30 else 100) * ms,
+            2,
+            forced=False,
+            delivery_ns=delivered * ms,
+        )
+        total.merge(phases)
+    counts = total.report()["client_misses"]["normal"]
+    assert counts["requests"] == 7 and counts["partitioned"] == 5
+    assert counts["largest_preparation"] == 2
+    assert counts["largest_delivery_residual"] == 1
+    assert counts["largest_client_validation"] == 1
+    assert counts["largest_tie"] == 1
+    assert counts["dispatch_measured"] == counts["catalog_resolve_measured"] == 1
+    assert counts["public_binding_at_least_half_client"] == 1
+    assert counts["catalog_resolve_at_least_half_client"] == 1
+    assert counts["authorization_at_least_half_client"] == 0
 
 
 def test_client_attribution_ignores_missing_and_contradictory_pairs():
