@@ -6459,18 +6459,13 @@ fn openInternalWithState(
         const current = storage.readFileAlloc(alloc, current_path, max_manifest_bytes + if (directory_owner != null) protected_wal.manifest_overhead else @as(usize, 0)) catch |err| switch (err) {
             error.FileNotFound => blk: {
                 if (read_only) return error.MissingVectorBlockManifest;
+                if (directory_owner != null and
+                    try generation_publication.needsRecoveryWithoutCurrent(alloc, storage, store.root_dir, parseWalGeneration, null))
+                {
+                    return error.MissingVectorBlockManifest;
+                }
                 const wal_path = try store.walPathAlloc(1);
                 defer alloc.free(wal_path);
-                // A concurrent initial build can already have staged blocks or
-                // empty WAL generations before the first CURRENT publication.
-                // Preserve any existing transaction log at the initial path.
-                if (directory_owner != null) {
-                    const initial = storage.fileSize(wal_path) catch |size_err| switch (size_err) {
-                        error.FileNotFound => 0,
-                        else => return size_err,
-                    };
-                    if (initial != 0) return error.MissingVectorBlockManifest;
-                }
                 try atomicReplace(alloc, storage, wal_path, &.{});
                 fresh = true;
                 break :blk try alloc.alloc(u8, 0);
@@ -10285,6 +10280,10 @@ test "enrolled vector WAL protects sealed and active vectors and restores an exa
     var other = lsm_backend.WalProtection.initForDirectory(io, &@splat(82), @splat(71));
     defer other.deinit();
     other.index_format = .graph;
+    // A staged empty generation and interrupted atomic write are safe to
+    // ignore before the first publication.
+    try tmp.dir.writeFile(io, .{ .sub_path = "live/wal-7.afvw", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "live/wal-7.afvw.tmp-1", .data = "staging" });
     const marker = "private-vector-patient-unique";
     const values = try a.alloc(f32, 20_000);
     defer a.free(values);
@@ -10311,10 +10310,15 @@ test "enrolled vector WAL protects sealed and active vectors and restores an exa
         receipt.wal_committed_bytes = logical;
         const current = try writer.encodeManifest(a, receipt);
         defer a.free(current);
-        try tmp.dir.writeFile(io, .{ .sub_path = "cut/CURRENT", .data = current });
         const cut_wal = try checkpointWalPathAlloc(a, cut, writer.wal_generation);
         defer a.free(cut_wal);
+        try std.testing.expect(writer.wal_generation > 1);
         try storage.writeFileAbsolute(cut_wal, captured);
+        // An interrupted restore can leave only a later WAL. Opening it as
+        // fresh would let the next publication replace that exact file.
+        try std.testing.expectError(error.MissingVectorBlockManifest, Store.openWriter(a, storage, cut, .{ .directory = &parent }));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "cut/wal-1.afvw", .{}));
+        try tmp.dir.writeFile(io, .{ .sub_path = "cut/CURRENT", .data = current });
         for (receipt.segments) |segment| {
             const from = try checkpointBlockPathAlloc(a, root, segment.generation, segment.shard_id);
             defer a.free(from);

@@ -776,14 +776,10 @@ pub const Store = struct {
         const current = storage.readFileAlloc(alloc, current_path, max_control_bytes + 1 + @as(usize, if (store.wal_protection != null) frames.manifest_overhead else 0)) catch |err| switch (err) {
             error.FileNotFound => {
                 if (read_only) return err;
-                if (store.wal_protection != null) {
-                    const initial = try store.walPathAlloc(1);
-                    defer alloc.free(initial);
-                    const existing = storage.fileSize(initial) catch |size_err| switch (size_err) {
-                        error.FileNotFound => 0,
-                        else => return size_err,
-                    };
-                    if (existing != 0) return error.MissingPostingCheckpoint;
+                if (store.wal_protection != null and
+                    try generation_publication.needsRecoveryWithoutCurrent(alloc, storage, store.root_dir, parseWalGeneration, authority_name))
+                {
+                    return error.MissingPostingCheckpoint;
                 }
                 try store.replaceWal(&.{});
                 return store;
@@ -1917,7 +1913,7 @@ pub const Store = struct {
     }
 
     fn artifactNameIsLive(self: *const Store, name: []const u8) bool {
-        if (generation_publication.fileGeneration(name, "wal-", ".afpw", 1)) |generation|
+        if (parseWalGeneration(name)) |generation|
             return if (self.checkpoint) |checkpoint| checkpoint.retainsWal(generation) else generation == self.wal_generation;
         if (generation_publication.fileGeneration(name, "segment-", ".afps", 0)) |generation| {
             const checkpoint = self.checkpoint orelse return false;
@@ -2094,8 +2090,12 @@ fn atomicReplace(alloc: Allocator, storage: lsm_backend.Storage, path: []const u
     try generation_publication.replaceImmutable(alloc, storage, path, contents);
 }
 
+fn parseWalGeneration(name: []const u8) ?u64 {
+    return generation_publication.fileGeneration(name, "wal-", ".afpw", 1);
+}
+
 fn isManagedArtifactName(name: []const u8) bool {
-    return generation_publication.fileGeneration(name, "wal-", ".afpw", 1) != null or
+    return parseWalGeneration(name) != null or
         generation_publication.fileGeneration(name, "segment-", ".afps", 0) != null;
 }
 
@@ -3389,6 +3389,21 @@ test "enrolled HBC posting WAL authenticates sealed extents, active snapshot cut
     try storage.writeFileAbsolute(sealed_path, sealed);
     try std.testing.expectError(error.AuthenticationFailed, Store.openScoped(a, storage, root, false, scope));
     try cut.deleteFile(io, current_name);
+    // A retained WAL alone requires recovery, even without AUTHORITY.
+    try cut.deleteFile(io, authority_name);
+    try std.testing.expectError(error.MissingPostingCheckpoint, Store.openScoped(a, storage, cut_root, false, scope));
+    try std.testing.expectError(error.FileNotFound, cut.access(io, "wal-1.afpw", .{}));
+    const preserved = try cut.readFileAlloc(io, std.fs.path.basename(active_path), a, .limited(1024));
+    defer a.free(preserved);
+    try std.testing.expectEqualSlices(u8, active[0..@intCast(cut_bytes)], preserved);
+    try cut.deleteFile(io, std.fs.path.basename(sealed_path));
+    try cut.deleteFile(io, std.fs.path.basename(active_path));
+    // Authority follows publication even when the new WAL is empty.
+    try cut.writeFile(io, .{ .sub_path = authority_name, .data = receipt });
+    try cut.writeFile(io, .{ .sub_path = std.fs.path.basename(active_path), .data = "" });
+    try std.testing.expectError(error.MissingPostingCheckpoint, Store.openScopedWithSegments(a, storage, cut_root, false, true, scope));
+    try std.testing.expectError(error.FileNotFound, cut.access(io, "wal-1.afpw", .{}));
+    try cut.deleteFile(io, authority_name);
     try cut.writeFile(io, .{ .sub_path = "wal-1.afpw", .data = sealed });
     try std.testing.expectError(error.MissingPostingCheckpoint, Store.openScoped(a, storage, cut_root, false, scope));
     const untouched = try cut.readFileAlloc(io, "wal-1.afpw", a, .limited(100 * 1024));

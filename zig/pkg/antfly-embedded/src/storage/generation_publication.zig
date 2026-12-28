@@ -44,6 +44,29 @@ pub fn fileGeneration(name: []const u8, prefix: []const u8, suffix: []const u8, 
     return fileNumber(u64, name[prefix.len .. name.len - suffix.len], minimum);
 }
 
+/// Before initializing a protected root without CURRENT, check for a durable
+/// authority marker and every WAL generation. Publication can retire wal-1.
+/// Builders can stage empty WALs, but a nonempty one needs recovery before
+/// startup reclamation can decide which files are disposable.
+pub fn needsRecoveryWithoutCurrent(
+    alloc: Allocator,
+    storage: lsm_backend.Storage,
+    root_dir: []const u8,
+    comptime parse_generation: fn ([]const u8) ?u64,
+    comptime authority_name: ?[]const u8,
+) !bool {
+    const names = try storage.listFileNamesAlloc(alloc, root_dir);
+    defer lsm_backend.Storage.freeFileNames(alloc, names);
+    for (names) |name| {
+        if (authority_name) |marker| if (std.mem.eql(u8, name, marker)) return true;
+        if (parse_generation(name) == null) continue;
+        const path = try std.fs.path.join(alloc, &.{ root_dir, name });
+        defer alloc.free(path);
+        if (try storage.fileSize(path) != 0) return true;
+    }
+    return false;
+}
+
 pub fn replaceImmutable(
     alloc: Allocator,
     storage: lsm_backend.Storage,

@@ -281,6 +281,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "protected directory text index publishes searchable ciphertext",
             "cold mapped vector blocks validate every shard before admission",
             "enrolled vector WAL protects sealed and active vectors",
+            "enrolled HBC posting WAL authenticates sealed extents",
             "vector block rebuild fence survives encrypted",
             "vector block startup recognizes only its own unpublished files",
             "vector generation startup alone discards a crashed builder spool",
