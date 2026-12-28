@@ -2245,11 +2245,17 @@ test "research agent revocation stops report generation on first pass and model 
     // access. Neither the report nor a buffered transcript may escape.
     const stream_request = try std.mem.replaceOwned(u8, std.testing.allocator, test_request, "\"stream\":false", "\"stream\":true");
     defer std.testing.allocator.free(stream_request);
-    for ([_]bool{ false, true }) |fallback| {
+    for ([_]struct { fallback: bool, denied: anyerror }{
+        .{ .fallback = false, .denied = error.RowPolicyDenied },
+        .{ .fallback = true, .denied = error.Forbidden },
+        .{ .fallback = false, .denied = error.CatalogGenerationChanged },
+        .{ .fallback = true, .denied = error.TableGenerationChanged },
+        .{ .fallback = true, .denied = error.InferenceAttributionDenied },
+    }) |case| {
         for ([_][]const u8{ test_request, stream_request }) |request| {
             var fixture = Fixture{
-                .fake = .{ .fail_tool_calls = fallback },
-                .denied = if (fallback) error.Forbidden else error.RowPolicyDenied,
+                .fake = .{ .fail_tool_calls = case.fallback },
+                .denied = case.denied,
             };
             const query_runner: QueryRunner = .{ .ptr = &fixture, .vtable = &.{ .run_query = Fixture.query } };
             const generator = fixture.fake.runners(null)[1];

@@ -2649,7 +2649,13 @@ pub const AntflyApiHandler = struct {
         return ctx.response.build();
     }
 
+    fn respondAgentReadConflict(ctx: *httpx.Context, err: anyerror) !?httpx.Response {
+        if (!retrieval_agent.isReadSourceChange(err)) return null;
+        return try jsonErrorResponse(ctx, 409, "The query source changed. Refresh the request and retry.");
+    }
+
     fn respondRetrievalReadError(ctx: *httpx.Context, err: anyerror) !?httpx.Response {
+        if (try respondAgentReadConflict(ctx, err)) |response| return response;
         const payload = retrieval_agent.retryableReadFailure(err) orelse return null;
         try ctx.setHeader("Retry-After", "1");
         return try ctx.status(if (err == error.StorageReadTemporarilyUnavailable or err == error.IndexRebuilding) 503 else 409).json(payload);
@@ -12241,6 +12247,7 @@ pub const AntflyApiHandler = struct {
     }
 
     fn researchErrorResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        if (try respondAgentReadConflict(ctx, err)) |response| return response;
         if (try respondGenerationOutputError(ctx, err)) |response| return response;
         return switch (err) {
             error.InvalidResearchAgentRequest, error.InvalidRetrievalAgentRequest, error.UnsupportedRetrievalAgentRequest => jsonErrorResponse(ctx, 400, "invalid research agent request"),
@@ -29121,7 +29128,7 @@ test "httpx agent generation output failures preserve context errors across stre
         }
     };
     const a = std.testing.allocator;
-    for ([_]anyerror{ error.AgentContextBudgetExceeded, error.ContextSummaryMissingCitation, error.InvalidContextRequest, error.TestPrivateProviderFailure, error.Forbidden, error.RowPolicyDenied, error.StaleAuthorization }) |err| {
+    for ([_]anyerror{ error.AgentContextBudgetExceeded, error.ContextSummaryMissingCitation, error.InvalidContextRequest, error.TestPrivateProviderFailure, error.Forbidden, error.RowPolicyDenied, error.StaleAuthorization, error.CatalogGenerationChanged, error.TableGenerationChanged, error.InferenceAttributionDenied }) |err| {
         var request = try httpx.Request.init(a, .POST, "http://localhost/db/v1/agents/retrieval");
         defer request.deinit();
         var ctx = httpx.Context.init(a, std.testing.io, &request);
@@ -29137,7 +29144,9 @@ test "httpx agent generation output failures preserve context errors across stre
         try std.testing.expectEqual(@as(usize, 1), transport.starts);
         try std.testing.expect(transport.closed);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transport.bytes.items, "event: error\n"));
-        if (err == error.Forbidden or err == error.RowPolicyDenied or err == error.StaleAuthorization) {
+        if (err == error.Forbidden or err == error.RowPolicyDenied or err == error.StaleAuthorization or
+            err == error.CatalogGenerationChanged or err == error.TableGenerationChanged or err == error.InferenceAttributionDenied)
+        {
             try std.testing.expect(std.mem.endsWith(u8, transport.bytes.items, "event: error\ndata: {\"error\":\"Forbidden\"}\n\n"));
         } else if (@import("agent_context.zig").failure(err)) |detail| {
             try std.testing.expect(std.mem.indexOf(u8, transport.bytes.items, @errorName(err)) != null);
@@ -29153,6 +29162,26 @@ test "httpx agent generation output failures preserve context errors across stre
         } else {
             try std.testing.expect(std.mem.indexOf(u8, transport.bytes.items, "RetrievalFailed") != null);
             try std.testing.expect(std.mem.indexOf(u8, transport.bytes.items, @errorName(err)) == null);
+        }
+    }
+}
+
+test "httpx agent generation requires readmission after a producer changes" {
+    const alloc = std.testing.allocator;
+    for ([_]anyerror{ error.CatalogGenerationChanged, error.TableGenerationChanged, error.RowPolicyCatalogChanged }) |failure| {
+        for ([_]bool{ false, true }) |research| {
+            var request = try httpx.Request.init(alloc, .POST, if (research) "http://localhost/db/v1/agents/research" else "http://localhost/db/v1/agents/retrieval");
+            defer request.deinit();
+            var ctx = httpx.Context.init(alloc, std.testing.io, &request);
+            defer ctx.deinit();
+            var response = if (research)
+                try AntflyApiHandler.researchErrorResponse(&ctx, failure)
+            else
+                (try AntflyApiHandler.respondRetrievalReadError(&ctx, failure)) orelse return error.ExpectedReadConflict;
+            defer response.deinit();
+            try std.testing.expectEqual(@as(u16, 409), response.status.code);
+            try std.testing.expect(response.headers.get("Retry-After") == null);
+            try std.testing.expect(std.mem.indexOf(u8, response.body.?, @errorName(failure)) == null);
         }
     }
 }

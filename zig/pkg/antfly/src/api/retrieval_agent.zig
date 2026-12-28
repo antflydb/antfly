@@ -727,6 +727,16 @@ fn finishAgentResult(
     return try encodeAgentResult(alloc, live.authorization, format, result);
 }
 
+/// The physical graph owner, the producer's reverse catalog binding, or
+/// the object generation can change while the caller's account stays valid.
+/// A new request must authorize the source again before using its evidence.
+pub fn isReadSourceChange(err: anyerror) bool {
+    return switch (err) {
+        error.CatalogGenerationChanged, error.TableGenerationChanged, error.RowPolicyCatalogChanged => true,
+        else => false,
+    };
+}
+
 /// Optional retrieval probes and research retries may discard operational
 /// failures. A denied or unconfirmed read must stop the entire derivation.
 pub fn isReadPolicyError(err: anyerror) bool {
@@ -738,14 +748,14 @@ pub fn isReadPolicyError(err: anyerror) bool {
         error.UnsupportedCredentialFilter,
         error.RowPolicyAuthenticationRequired,
         error.RowPolicyDenied,
-        error.RowPolicyCatalogChanged,
+        error.InferenceAttributionDenied,
         error.RowPolicyAuthorityUnavailable,
         error.RowPolicyUnsupported,
         error.RowPolicyTopologyUnsupported,
         error.RowPolicyInstallationPending,
         error.RowPolicyReadersActive,
         => true,
-        else => false,
+        else => isReadSourceChange(err),
     };
 }
 
@@ -13401,15 +13411,21 @@ test "retrieval agent optional probes tolerate preparation read churn and preser
         .{ .index = 0, .strategy = .tree, .score = 20 },
         .{ .index = 1, .strategy = .metadata, .score = 20 },
     };
-    for ([_]anyerror{ error.IdentityReadGenerationChanged, error.StorageReadTemporarilyUnavailable, error.TopologyChanged, error.OutOfMemory, error.RowPolicyDenied }) |failure| {
+    for ([_]Fixture{
+        .{ .failure = error.IdentityReadGenerationChanged },
+        .{ .failure = error.StorageReadTemporarilyUnavailable },
+        .{ .failure = error.TopologyChanged },
+        .{ .failure = error.OutOfMemory },
+        .{ .failure = error.TopologyChanged, .query_failure = error.RowPolicyDenied },
+        .{ .failure = error.TopologyChanged, .query_failure = error.InferenceAttributionDenied },
+        .{ .failure = error.TopologyChanged, .query_failure = error.CatalogGenerationChanged },
+        .{ .failure = error.TopologyChanged, .query_failure = error.TableGenerationChanged },
+    }) |setup| {
         for ([_]bool{ false, true }) |fallback| {
             var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena_impl.deinit();
             const arena = arena_impl.allocator();
-            var fixture: Fixture = if (failure == error.RowPolicyDenied)
-                .{ .failure = error.TopologyChanged, .query_failure = failure }
-            else
-                .{ .failure = failure };
+            var fixture = setup;
             const runner: QueryRunner = .{ .ptr = &fixture, .vtable = &.{ .run_query = Fixture.query, .scan_key_page = Fixture.scan } };
             const probed = if (fallback)
                 probeAgenticFallbackCandidates(std.testing.allocator, arena, runner, &raw_queries, &queries, &predicates, null, &scores, &.{ false, false })
@@ -13417,10 +13433,10 @@ test "retrieval agent optional probes tolerate preparation read churn and preser
                 const selected = maybeProbeAgenticSelection(std.testing.allocator, arena, runner, &raw_queries, &queries, &predicates, null, .{ .candidate_scores = &scores }) catch |err| break :blk @as(anyerror![]const AgenticCandidateScore, err);
                 break :blk @as(anyerror![]const AgenticCandidateScore, selected.?.candidate_scores.?);
             };
-            if (failure == error.RowPolicyDenied) {
-                try std.testing.expectError(error.RowPolicyDenied, probed);
+            if (setup.query_failure) |failure| {
+                try std.testing.expectError(failure, probed);
                 try std.testing.expectEqual(@as(usize, 1), fixture.query_calls);
-            } else if (failure == error.OutOfMemory) {
+            } else if (setup.failure == error.OutOfMemory) {
                 try std.testing.expectError(error.OutOfMemory, probed);
                 try std.testing.expectEqual(@as(usize, 0), fixture.query_calls);
             } else {
