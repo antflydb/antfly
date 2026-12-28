@@ -45,10 +45,14 @@ if [[ "$stage" == release ]]; then
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         runtime-error-identities-test api-kernel-abi-test antfly-api-artifact-http-test
         common-http-retained-io-test antfly-api-execution-budget-test
+        history-control-entry-test changefeed-http-test antfly-usermgr-test
         "-Dstorage-owner-test-filter=selected owner readiness compiled statement base owns the whole route"
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
+        "usermgr.password snapshot rejects a rotation or replacement during verification"
+        "httpx changefeed enrollment checks the original password admission against live authority"
+        "history root control driver recovers physical metadata without duplicate submission"
         "std http executor prefers an idle pool member without reserving it or bypassing shutdown"
         "public execution routing budgets shrink before privacy binding retries"
         "statement visibility and delivery failures survive independently compiled callback domains"
@@ -756,6 +760,7 @@ done
 unset ANTFLY_HOURLY_CRASH_DECISION
 [[ "$stage" != recovery ]] || exit 0
 run_case test_public_changefeed_bootstraps_multiple_partitions_and_replays owner-controls test_cdc
+run_case test_public_changefeed_multiple_tables_use_independent_row_filters owner-control-filters test_cdc
 # Every role must run the qualified artifact. Require the individual
 # fault variants by name so a narrowed parameter list fails the gate.
 (

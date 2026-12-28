@@ -2469,14 +2469,17 @@ pub const AuthenticatedIdentity = struct {
         return oauthPolicyCurrent(self.oauth_policy);
     }
 
+    pub fn localPassword(self: *const AuthenticatedIdentity) bool {
+        return self.live_user_manager != null and self.oauth_policy == null and self.gateway_policy == null and
+            !self.is_internal_service and std.mem.startsWith(u8, self.credential_principal, "basic:");
+    }
+
     /// Only the request that authenticated this local password may borrow
     /// the admission. Password rotation, role changes and account recreation
     /// all invalidate it under the manager's mutation lock.
     pub fn basicAdmissionCurrent(self: *const AuthenticatedIdentity, server: *const ApiHttpServer) !bool {
         const manager = self.live_user_manager orelse return false;
-        if (manager != server.cfg.user_manager or !server.cfg.auth_enabled or
-            self.oauth_policy != null or self.gateway_policy != null or self.is_internal_service or
-            !std.mem.startsWith(u8, self.credential_principal, "basic:")) return false;
+        if (manager != server.cfg.user_manager or !server.cfg.auth_enabled or !self.localPassword()) return false;
         const revision = self.admitted_authorization_revision orelse return false;
         const instance = self.user_instance_id orelse return false;
         manager.confirmReadRevision(revision, self.username, instance, self.credential_principal) catch |err| switch (err) {
@@ -9100,51 +9103,24 @@ pub const ApiHttpServer = struct {
 
         const value = request.authorization orelse return error.Unauthorized;
         const manager = self.cfg.user_manager orelse return error.Unauthorized;
-        const admitted_revision = manager.authorization_revision.load(.acquire);
-
-        if (std.mem.startsWith(u8, value, "Basic ")) {
-            const encoded = value["Basic ".len..];
-            const raw_size = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch return error.Unauthorized;
-            const raw = try self.alloc.alloc(u8, raw_size);
-            defer self.alloc.free(raw);
-            std.base64.standard.Decoder.decode(raw, encoded) catch return error.Unauthorized;
-            const colon_pos = std.mem.indexOfScalar(u8, raw, ':') orelse return error.Unauthorized;
-            var user = try manager.authenticateUser(raw[0..colon_pos], raw[colon_pos + 1 ..]);
-            defer user.deinit(manager.alloc);
-            const manager_permissions = try manager.getPermissionsForUser(user.username);
-            defer freePermissions(manager.alloc, manager_permissions);
-            const manager_row_filters = try manager.getRowFilters(user.username);
-            defer freeRowFilters(manager.alloc, manager_row_filters);
-            const manager_roles = try manager.getRolesForUser(user.username);
-            defer freeOwnedStrings(manager.alloc, manager_roles);
-            const credential_principal = try std.fmt.allocPrint(self.alloc, "basic:{s}", .{user.username});
-            defer self.alloc.free(credential_principal);
-            var identity = try cloneAuthenticatedIdentity(self.alloc, user.username, credential_principal, manager_permissions, manager_row_filters, user.metadata_json, manager_roles);
-            identity.live_user_manager = manager;
-            identity.admitted_authorization_revision = admitted_revision;
-            identity.user_instance_id = user.instance_id;
-            return identity;
-        }
-
-        if (std.mem.startsWith(u8, value, "ApiKey ") or std.mem.startsWith(u8, value, "Bearer ")) {
-            const encoded = if (std.mem.startsWith(u8, value, "ApiKey ")) value["ApiKey ".len..] else value["Bearer ".len..];
-            const raw_size = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch return error.Unauthorized;
-            const raw = try self.alloc.alloc(u8, raw_size);
-            defer self.alloc.free(raw);
-            std.base64.standard.Decoder.decode(raw, encoded) catch return error.Unauthorized;
-            const colon_pos = std.mem.indexOfScalar(u8, raw, ':') orelse return error.Unauthorized;
-            var validated = try manager.validateApiKey(raw[0..colon_pos], raw[colon_pos + 1 ..]);
-            defer validated.deinit(manager.alloc);
-            const credential_principal = try std.fmt.allocPrint(self.alloc, "api-key:{s}", .{raw[0..colon_pos]});
-            defer self.alloc.free(credential_principal);
-            var identity = try cloneAuthenticatedIdentity(self.alloc, validated.username, credential_principal, validated.permissions, validated.row_filter, validated.metadata_json, validated.roles);
-            identity.live_user_manager = manager;
-            identity.admitted_authorization_revision = admitted_revision;
-            identity.user_instance_id = validated.user_instance_id;
-            return identity;
-        }
-
-        return error.Unauthorized;
+        const basic = std.mem.startsWith(u8, value, "Basic ");
+        const encoded = if (basic) value["Basic ".len..] else if (std.mem.startsWith(u8, value, "ApiKey ")) value["ApiKey ".len..] else if (std.mem.startsWith(u8, value, "Bearer ")) value["Bearer ".len..] else return error.Unauthorized;
+        const raw_size = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch return error.Unauthorized;
+        const raw = try self.alloc.alloc(u8, raw_size);
+        defer self.alloc.free(raw);
+        std.base64.standard.Decoder.decode(raw, encoded) catch return error.Unauthorized;
+        const colon_pos = std.mem.indexOfScalar(u8, raw, ':') orelse return error.Unauthorized;
+        const id = raw[0..colon_pos];
+        const secret = raw[colon_pos + 1 ..];
+        var validated = if (basic) try manager.authenticatePasswordSnapshot(id, secret) else try manager.validateApiKey(id, secret);
+        defer validated.deinit(manager.alloc);
+        const credential_principal = try std.fmt.allocPrint(self.alloc, "{s}:{s}", .{ if (basic) "basic" else "api-key", id });
+        defer self.alloc.free(credential_principal);
+        var identity = try cloneAuthenticatedIdentity(self.alloc, validated.username, credential_principal, validated.permissions, validated.row_filter, validated.metadata_json, validated.roles);
+        identity.live_user_manager = manager;
+        identity.admitted_authorization_revision = validated.authorization_revision;
+        identity.user_instance_id = validated.user_instance_id;
+        return identity;
     }
 
     /// Mint a statement-scoped role proof only after both the request-start

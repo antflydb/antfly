@@ -295,6 +295,8 @@ pub const ApiKeyRecord = struct {
 };
 
 pub const ValidatedApiKey = struct {
+    /// Captured under the same lock as the instance and effective policy.
+    authorization_revision: u64,
     username: []u8,
     user_instance_id: [16]u8,
     permissions: []Permission,
@@ -1134,6 +1136,24 @@ pub const UserManager = struct {
         errdefer user.deinit(self.alloc);
         try verifyPassword(user.password_hash, password);
         return user;
+    }
+
+    /// Verify the expensive password hash outside the policy lock, then
+    /// bind the result to the same account and password under that lock.
+    pub fn authenticatePasswordSnapshot(self: *UserManager, username: []const u8, password: []const u8) !ValidatedApiKey {
+        var verified = try self.authenticateUser(username, password);
+        defer verified.deinit(self.alloc);
+        return self.snapshotVerifiedPassword(verified);
+    }
+
+    fn snapshotVerifiedPassword(self: *UserManager, verified: User) !ValidatedApiKey {
+        var lease = try self.acquireSnapshotLease();
+        defer lease.release();
+        const instance = self.user_instances.get(verified.username) orelse return error.UserNotFound;
+        const current_hash = self.users.get(verified.username) orelse return error.UserNotFound;
+        if (!std.mem.eql(u8, &instance, &verified.instance_id) or
+            !std.mem.eql(u8, current_hash, verified.password_hash)) return error.InvalidPassword;
+        return self.credentialSnapshotUnlocked(verified.username, null);
     }
 
     pub fn updatePassword(self: *UserManager, username: []const u8, new_password: []const u8) !void {
@@ -2212,6 +2232,7 @@ pub const UserManager = struct {
     fn credentialSnapshotUnlocked(self: *const UserManager, username: []const u8, key_id: ?[]const u8) !ValidatedApiKey {
         const instance = self.user_instances.get(username) orelse return error.UserNotFound;
         var result = ValidatedApiKey{
+            .authorization_revision = self.authorization_revision.load(.acquire),
             .username = try self.alloc.dupe(u8, username),
             .user_instance_id = instance,
             .permissions = &.{},
@@ -3012,6 +3033,34 @@ fn encodeBasicCredential(alloc: Allocator, key_id: []const u8, key_secret: []con
 
 fn nowNs(io: std.Io) u64 {
     return @intCast(@max(std.Io.Timestamp.now(io, .real).toNanoseconds(), 0));
+}
+
+pub fn checkPasswordSnapshotRevalidation() !void {
+    const alloc = std.testing.allocator;
+    var store = MemoryStore.init(alloc);
+    defer store.deinit();
+    var adapter = casbin.MemoryAdapter.init(alloc);
+    defer adapter.deinit();
+    var users = try UserManager.init(alloc, store.iface(), try initDefaultEnforcer(alloc, adapter.iface()));
+    defer users.deinit();
+    var first = try users.createUser("reader", "original", &.{});
+    defer first.deinit(alloc);
+
+    var verified = try users.authenticateUser("reader", "original");
+    defer verified.deinit(alloc);
+    var snapshot = try users.snapshotVerifiedPassword(verified);
+    defer snapshot.deinit(alloc);
+    try users.confirmReadRevision(snapshot.authorization_revision, "reader", first.instance_id, "basic:reader");
+    try users.updatePassword("reader", "replacement");
+    try std.testing.expectError(error.InvalidPassword, users.snapshotVerifiedPassword(verified));
+    try std.testing.expectError(error.Forbidden, users.confirmReadRevision(snapshot.authorization_revision, "reader", first.instance_id, "basic:reader"));
+
+    try users.deleteUser("reader");
+    var recreated = try users.createUser("reader", "original", &.{});
+    defer recreated.deinit(alloc);
+    var same_hash = recreated;
+    same_hash.instance_id = first.instance_id;
+    try std.testing.expectError(error.InvalidPassword, users.snapshotVerifiedPassword(same_hash));
 }
 
 test "usermgr create authenticate and persist users through store" {

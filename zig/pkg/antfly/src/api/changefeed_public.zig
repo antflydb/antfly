@@ -288,27 +288,36 @@ const Policy = struct {
     api: *http.ApiHttpServer,
     credential: http.AuthenticatedRequest,
     tables: []const TableAccess = &.{},
-    // Borrowed only by the synchronous enrollment that verified the
-    // credential. Never retained by a feed or across HTTP requests.
-    admission: ?*const http.AuthenticatedIdentity = null,
+    // Borrowed from this request only. Neither the identity nor its
+    // credential is ever stored with the feed or used for maintenance.
+    admission: *const http.AuthenticatedIdentity,
 
-    pub fn authorize(self: *Policy, state: control.State, request: Context) !void {
-        try request.ensureActive();
-        const definition = state.definition orelse return error.Forbidden;
-        if (self.admission) |user| {
-            if (try user.basicAdmissionCurrent(self.api)) {
-                try self.checkPolicy(user.*, definition, request);
-                if (!try user.basicAdmissionCurrent(self.api)) return error.Forbidden;
-                return;
-            }
-        }
-        var identity = try authenticate(self.api, self.credential);
-        defer identity.deinit(self.api.alloc);
-        return self.checkPolicy(identity, definition, request);
+    fn init(api: *http.ApiHttpServer, credential: http.AuthenticatedRequest, user: *const http.AuthenticatedIdentity, tables: []const TableAccess) Policy {
+        return .{ .api = api, .credential = credential, .admission = user, .tables = tables };
     }
 
-    fn checkPolicy(self: *Policy, identity: http.AuthenticatedIdentity, definition: control.Definition, request: Context) !void {
-        try requireOwner(identity, definition);
+    pub fn authorize(self: *Policy, state: control.State, request: Context) !void {
+        try self.check(state, request, .delivery);
+    }
+
+    fn check(self: *const Policy, state: control.State, request: Context, action: enum { delivery, close }) !void {
+        try request.ensureActive();
+        const definition = state.definition orelse return error.Forbidden;
+        var fresh: ?http.AuthenticatedIdentity = null;
+        defer if (fresh) |*user| user.deinit(self.api.alloc);
+        const user = if (try self.admission.basicAdmissionCurrent(self.api)) self.admission else blk: {
+            fresh = try authenticate(self.api, self.credential);
+            break :blk &fresh.?;
+        };
+        try requireOwner(user.*, definition);
+        if (action == .delivery) try self.checkPolicy(user.*, definition, request);
+        // A refresh can itself race a password rotation or grant change
+        // during catalog lookup. Confirm whichever admission we just used.
+        if (user.localPassword() and !try user.basicAdmissionCurrent(self.api)) return error.Forbidden;
+        try request.ensureActive();
+    }
+
+    fn checkPolicy(self: *const Policy, identity: http.AuthenticatedIdentity, definition: control.Definition, request: Context) !void {
         if (definition.tables.len != self.tables.len) return error.ChangefeedResynchronizationRequired;
         for (definition.tables, self.tables) |table, access| {
             try request.ensureActive();
@@ -577,7 +586,7 @@ pub fn inspect(api: *http.ApiHttpServer, backing: A, credential: http.Authentica
         return error.ChangefeedLeaseExpired;
     if (hasIceberg(definition) or metadataEvent(definition)) {
         const access = try authorizedIcebergTables(api, a, identity, definition, internal);
-        var policy: Policy = .{ .api = api, .credential = credential, .tables = access };
+        var policy = Policy.init(api, credential, &identity, access);
         try policy.authorize(state, internal);
     } else {
         const source = api.cfg.native_history_roots orelse return error.ChangefeedCapabilityUnsupported;
@@ -585,7 +594,7 @@ pub fn inspect(api: *http.ApiHttpServer, backing: A, credential: http.Authentica
         defer captured.deinit();
         try captured.validateInstalledRoutes(state);
         const access = try authorizedTableAccess(api, a, identity, definition, &captured, internal);
-        var policy: Policy = .{ .api = api, .credential = credential, .tables = access };
+        var policy = Policy.init(api, credential, &identity, access);
         try policy.authorize(state, internal);
     }
     return .{
@@ -637,7 +646,7 @@ pub fn renew(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedReque
         defer arena.deinit();
         const scratch = arena.allocator();
         const access = try authorizedIcebergTables(api, scratch, identity, definition, internal);
-        var policy: Policy = .{ .api = api, .credential = credential, .tables = access };
+        var policy = Policy.init(api, credential, &identity, access);
         const renewed = try renewIceberg(&client, scratch, parsed.value, &policy, now, expires_at, internal);
         if (allIceberg(definition) or metadataEvent(definition)) return renewed;
         var latest = try load(&client, scratch, id, internal);
@@ -662,7 +671,7 @@ pub fn renew(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedReque
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const access = try authorizedTableAccess(api, arena.allocator(), identity, definition, &captured, internal);
-    var policy: RootPolicy(Policy) = .{ .access = .{ .api = api, .credential = credential, .tables = access }, .io = api.inferenceIo(), .source = source, .allocator = a };
+    var policy: RootPolicy(Policy) = .{ .access = Policy.init(api, credential, &identity, access), .io = api.inferenceIo(), .source = source, .allocator = a };
     try policy.access.authorize(parsed.value, internal);
     const epoch = parsed.value.epoch;
     const authority = parsed.value.authority;
@@ -706,7 +715,7 @@ pub fn execute(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedReq
     const scratch = access_arena.allocator();
     if (metadataEvent(definition)) {
         const access = try authorizedIcebergTables(api, scratch, identity, definition, internal);
-        var policy: Policy = .{ .api = api, .credential = credential, .tables = access };
+        var policy = Policy.init(api, credential, &identity, access);
         var captured: ?source_api.Captured = null;
         defer if (captured) |*routes| routes.deinit();
         var artifact_port: ?artifacts.Port = null;
@@ -724,7 +733,7 @@ pub fn execute(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedReq
     }
     if (allIceberg(definition)) {
         const access = try authorizedIcebergTables(api, scratch, identity, definition, internal);
-        var policy: Policy = .{ .api = api, .credential = credential, .tables = access };
+        var policy = Policy.init(api, credential, &identity, access);
         return executeIceberg(&client, a, selection, limits, &policy, null, internal);
     }
     const source = api.cfg.native_history_roots orelse return error.ChangefeedCapabilityUnsupported;
@@ -733,7 +742,7 @@ pub fn execute(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedReq
         var catalog_routes = try source.capturePhysical(a, native_definition, internal);
         defer catalog_routes.deinit();
         const access = try authorizedIcebergTables(api, scratch, identity, definition, internal);
-        var policy: Policy = .{ .api = api, .credential = credential, .tables = access };
+        var policy = Policy.init(api, credential, &identity, access);
         try policy.authorize(state.value, internal);
         try stageVisibleSplits(&client, a, source, &catalog_routes, &state, selection.after, internal);
         try stageVisibleMerges(&client, a, source, &catalog_routes, &state, selection.after, internal);
@@ -745,7 +754,7 @@ pub fn execute(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedReq
     defer captured.deinit();
     if (captured.roots.len == 0) return error.ChangefeedResynchronizationRequired;
     const access = try authorizedTableAccess(api, scratch, identity, definition, &captured, internal);
-    var policy: Policy = .{ .api = api, .credential = credential, .tables = access };
+    var policy = Policy.init(api, credential, &identity, access);
     try policy.authorize(state.value, internal);
     try stageVisibleSplits(&client, a, source, &captured, &state, selection.after, internal);
     try stageVisibleMerges(&client, a, source, &captured, &state, selection.after, internal);
@@ -1058,10 +1067,7 @@ fn RootPolicy(comptime Access: type) type {
                 return error.ChangefeedConflict;
             if (Access != void) {
                 if (state.slot != null) return error.Forbidden;
-                const access = self.access;
-                var identity = try authenticate(access.api, access.credential);
-                defer identity.deinit(access.api.alloc);
-                try requireOwner(identity, state.definition orelse return error.Forbidden);
+                try self.access.check(state, request, .close);
             } else {
                 try requireMaintenancePrincipal(request);
             }
@@ -1603,11 +1609,11 @@ pub fn create(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedRequ
         .start = input.start,
     };
     if (activation or artifact) {
-        var policy: Policy = .{ .api = api, .credential = credential, .tables = access };
+        var policy = Policy.init(api, credential, &identity, access);
         return createMetadataEventFeed(a, &policy, meta, key, definition, input.lease_seconds, internal);
     }
     if (allIceberg(definition)) {
-        var policy: Policy = .{ .api = api, .credential = credential, .tables = access };
+        var policy = Policy.init(api, credential, &identity, access);
         return createIceberg(a, &policy, meta, key, definition, input.lease_seconds, null, internal);
     }
     const source = api.cfg.native_history_roots orelse return error.ChangefeedCapabilityUnsupported;
@@ -1615,7 +1621,7 @@ pub fn create(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedRequ
     if (hasIceberg(definition)) {
         var native_routes = try source.captureAdmission(a, try nativeDefinition(scratch, definition), internal);
         defer native_routes.deinit();
-        var policy: Policy = .{ .api = api, .credential = credential, .tables = access };
+        var policy = Policy.init(api, credential, &identity, access);
         return createIceberg(a, &policy, meta, key, definition, input.lease_seconds, .{ .source = source, .captured = &native_routes }, internal);
     }
     const tracing = comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
@@ -1640,7 +1646,7 @@ pub fn create(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedRequ
     const id: control.Id = control.hash(.{ .domain = "antfly:public-changefeed-create:v1", .owner = caller, .key = key })[0..16].*;
     var client: config.Client = .{ .port = meta };
     var policy: RootPolicy(Policy) = .{
-        .access = .{ .api = api, .credential = credential, .tables = access, .admission = &identity },
+        .access = Policy.init(api, credential, &identity, access),
         .io = api.inferenceIo(),
         .source = source,
         .allocator = a,
@@ -1856,7 +1862,7 @@ pub fn close(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedReque
         }
         const source = api.cfg.native_history_roots orelse return error.ChangefeedCapabilityUnsupported;
         var policy: RootPolicy(Policy) = .{
-            .access = .{ .api = api, .credential = credential },
+            .access = Policy.init(api, credential, &identity, &.{}),
             .io = api.inferenceIo(),
             .source = source,
             .allocator = a,
