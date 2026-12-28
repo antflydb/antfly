@@ -595,6 +595,27 @@ pub const TranscriptionPipeline = struct {
             replaceChosenAttempt(allocator, &chosen, attempt);
             if (!needs_fallback) break;
         };
+        // A conditioned window that stops at the context limit has more
+        // speech than the decode budget the previous text leaves it (the
+        // prefix takes up to half the context). It is decoded once more
+        // greedily without the previous text, with the whole context, as
+        // the reference long-form transcribers decode windows that their
+        // conditioning would cut (PyTorch's `generate` does not condition
+        // by default). The unconditioned attempt is kept when it passes the
+        // guards and decodes more of the window.
+        if (prompt_prefix.len > 0 and chosen.?.termination == .context_limit and self.output_token_budget.remaining != 0) {
+            observation.beginAttempt();
+            var attempt = try self.decodeAttempt(&window_decoder, &owned_input, false, enc_seq_len, enc_mask, &.{}, temperatures[0], 0, &timing, &device_waiter);
+            observation.completeAttempt();
+            errdefer attempt.deinit(allocator);
+            const passes = attempt.compression_ratio <= self.config.compression_ratio_threshold and
+                attempt.avg_logprob >= self.config.logprob_threshold;
+            const longer = attempt.termination == .eos or attempt.generated.items.len > chosen.?.generated.items.len;
+            if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
+                std.debug.print("whisper_attempt: unconditioned temperature=0.0 tokens={d} termination={s} avg_logprob={d:.3} compression={d:.2} kept={}\n", .{ attempt.generated.items.len, @tagName(attempt.termination), attempt.avg_logprob, attempt.compression_ratio, passes and longer });
+            }
+            if (passes and longer) replaceChosenAttempt(allocator, &chosen, attempt) else attempt.deinit(allocator);
+        }
         window_decoder.deinit(allocator, &timing);
         if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
             const tokens = chosen.?.generated.items;
