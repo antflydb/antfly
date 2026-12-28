@@ -995,8 +995,8 @@ fn resolveOrderedClosedLegacyTerminal(self: *DB, owner: @import("transaction_com
     return .{ .value = self.resolveOrderedClosedLegacyTerminal(owner, proof, entry) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn applyOrderedSourceProducerClosure(self: *DB, owner: @import("transaction_completion.zig").RoutedOwner, entry: db.OrderedApplyReceipt, bypass: bool) engine.Outcome(@import("source_producer_policy.zig").Closure) {
-    return .{ .value = self.applyOrderedSourceProducerClosure(owner, entry, bypass) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn applyOrderedSourceProducerClosure(self: *DB, owner: @import("transaction_completion.zig").RoutedOwner, entry: db.OrderedApplyReceipt, bypass: bool, lineage: ?[16]u8) engine.Outcome(@import("source_producer_policy.zig").Closure) {
+    return .{ .value = self.applyOrderedSourceProducerClosureAt(owner, entry, bypass, lineage) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 fn applyOrderedCommittedMutation(self: *DB, request: types.BatchRequest, identity: db.OrderedApplyReceipt, bypass_write_gate: bool) engine.Outcome(void) {
     return .{ .value = self.applyOrderedCommittedMutation(request, identity, bypass_write_gate) catch |err| return .{ .failure = .init(@errorName(err)) } };
@@ -1336,14 +1336,14 @@ fn beginSourceTransaction(self: *DB, command: @import("source_admission.zig").Co
 fn nativeSourcePlanControl(self: *DB, request: @import("source_plan_control.zig").Request) engine.Outcome(@import("source_plan_storage.zig").Status) {
     return .{ .value = self.nativeSourcePlanControl(request) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
-fn applyOrderedSourcePlanControl(self: *DB, request: @import("source_plan_control.zig").Request, entry: types.OrderedApplyReceipt, bypass_write_gate: bool) engine.Outcome(@import("source_plan_control.zig").Outcome) {
-    return .{ .value = self.applyOrderedSourcePlanControl(request, entry, bypass_write_gate) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn applyOrderedSourcePlanControl(self: *DB, request: @import("source_plan_control.zig").Request, entry: types.OrderedApplyReceipt, bypass_write_gate: bool, lineage: ?[16]u8) engine.Outcome(@import("source_plan_control.zig").Outcome) {
+    return .{ .value = self.applyOrderedSourcePlanControlAt(request, entry, bypass_write_gate, lineage) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
-fn applyOrderedSourceScopeControl(self: *DB, command: @import("source_scope_control.zig").Command, entry: types.OrderedApplyReceipt, bypass_write_gate: bool) engine.Outcome(@import("source_scope_ordered.zig").Outcome) {
-    return .{ .value = self.applyOrderedSourceScopeControl(command, entry, bypass_write_gate) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn applyOrderedSourceScopeControl(self: *DB, command: @import("source_scope_control.zig").Command, entry: types.OrderedApplyReceipt, bypass_write_gate: bool, lineage: ?[16]u8) engine.Outcome(@import("source_scope_ordered.zig").Outcome) {
+    return .{ .value = self.applyOrderedSourceScopeControlAt(command, entry, bypass_write_gate, lineage) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
-fn applyOrderedSourceRetirement(self: *DB, command: @import("source_scope_retirement.zig").Command, entry: types.OrderedApplyReceipt, bypass_write_gate: bool) engine.Outcome(@import("source_scope_retirement_ordered.zig").Recovery) {
-    return .{ .value = self.applyOrderedSourceRetirement(command, entry, bypass_write_gate) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn applyOrderedSourceRetirement(self: *DB, command: @import("source_scope_retirement.zig").Command, entry: types.OrderedApplyReceipt, bypass_write_gate: bool, lineage: ?[16]u8) engine.Outcome(@import("source_scope_retirement_ordered.zig").Recovery) {
+    return .{ .value = self.applyOrderedSourceRetirementAt(command, entry, bypass_write_gate, lineage) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 fn orderedSourceRetirementOutcome(self: *DB, query: @import("source_scope_retirement_ordered.zig").Query) engine.Outcome(@import("source_scope_retirement_ordered.zig").Recovery) {
     return .{ .value = self.orderedSourceRetirementOutcome(query) catch |err| return .{ .failure = .init(@errorName(err)) } };
@@ -1383,8 +1383,8 @@ fn provisionNativeHistoryAuthority(self: *DB, expected_namespace: [24]u8) engine
     self.provisionNativeHistoryAuthority(expected_namespace) catch |err| return .{ .failure = .init(@errorName(err)) };
     return .{ .value = {} };
 }
-fn applyOrderedHistoryConsumerControl(self: *DB, command: @import("history_consumer.zig").Command, entry: types.OrderedApplyReceipt, bypass_write_gate: bool) engine.Outcome(@import("history_ordered.zig").Outcome) {
-    return .{ .value = self.applyOrderedHistoryConsumerControl(command, entry, bypass_write_gate) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn applyOrderedHistoryConsumerControl(self: *DB, command: @import("history_consumer.zig").Command, entry: types.OrderedApplyReceipt, bypass_write_gate: bool, lineage: ?[16]u8) engine.Outcome(@import("history_ordered.zig").Outcome) {
+    return .{ .value = self.applyOrderedHistoryConsumerControlAt(command, entry, bypass_write_gate, lineage) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 fn nativeHistoryGrant(self: *DB, requested: @import("history_consumer.zig").GrantIdentity) engine.Outcome(@import("history_consumer.zig").GrantObservation) {
     return .{ .value = self.nativeHistoryGrant(requested) catch |err| return .{ .failure = .init(@errorName(err)) } };

@@ -627,6 +627,9 @@ pub const MetadataReceipt = struct {
 
     pub const Effect = union(enum) {
         metadata,
+        // Ordered owner controls advance the durable apply position but
+        // carry no rows. Legacy and installed routes must never cross.
+        control: ?Id,
         explicit: AssignmentAt,
         // Physical input carried by an already-ordered Raft command.
         rows: struct { batch: *const @import("db/types.zig").BatchRequest, clock: ?RowClock },
@@ -639,21 +642,23 @@ pub const MetadataReceipt = struct {
         self.row_time = null;
         var read = try store.beginProbeTxn();
         defer read.abort();
-        return self.prepareTxn(&read, incoming, effect, binding, null);
+        return self.prepareTxn(&read, incoming, effect, binding);
     }
 
-    pub fn prepareBackup(self: *MetadataReceipt, txn: anytype, incoming: ReceiptPosition, binding: Binding, lineage: Id) !?[]const @import("docstore.zig").KVPair {
-        return self.prepareTxn(txn, incoming, .metadata, binding, lineage);
+    pub fn prepareBoundControl(self: *MetadataReceipt, txn: anytype, incoming: ReceiptPosition, binding: Binding, lineage: Id) !?[]const @import("docstore.zig").KVPair {
+        return self.prepareTxn(txn, incoming, .{ .control = lineage }, binding);
     }
 
-    fn prepareTxn(self: *MetadataReceipt, txn: anytype, incoming: ReceiptPosition, effect: Effect, binding: ?Binding, required_lineage: ?Id) !?[]const @import("docstore.zig").KVPair {
+    fn prepareTxn(self: *MetadataReceipt, txn: anytype, incoming: ReceiptPosition, effect: Effect, binding: ?Binding) !?[]const @import("docstore.zig").KVPair {
         const receipts = @import("db/apply_receipts.zig");
         const prior = try receipts.readOrderedApplyReceiptTxn(txn);
         const disposition = try receipts.orderedApplyDisposition(prior, incoming);
         const current = try appliedHead(txn, prior, binding);
-        if (required_lineage) |lineage| {
-            const migrated = current orelse return error.MissingTimelineBaseline;
-            if (!std.meta.eql(migrated.entry.owner.lineage, lineage)) return error.IncompatibleTimeline;
+        if (effect == .control) {
+            if (effect.control) |lineage| {
+                const migrated = current orelse return error.MissingTimelineBaseline;
+                if (!std.meta.eql(migrated.entry.owner.lineage, lineage)) return error.IncompatibleTimeline;
+            } else if (current != null) return error.MissingTimelineStamp;
         }
         if (effect == .rows) {
             if (effect.rows.clock) |clock| {
@@ -678,7 +683,7 @@ pub const MetadataReceipt = struct {
         if (incoming.term < head.entry.term) return error.InvalidTimelinePosition;
         head.entry = .{ .owner = head.entry.owner, .term = incoming.term, .index = incoming.index, .predecessor = prior.?.index };
         switch (effect) {
-            .metadata => {},
+            .metadata, .control => {},
             .legacy_resolution => return error.TimelineDecisionRequired,
             .explicit => |at| {
                 if (!std.meta.eql(at.entry, head.entry)) return error.InvalidTimelinePosition;

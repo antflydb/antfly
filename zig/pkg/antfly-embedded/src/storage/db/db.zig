@@ -36246,7 +36246,11 @@ pub const DB = struct {
     /// Every deterministic rejection commits with the actual Raft apply marker.
     /// Failed reducers are aborted before the rejection is written separately.
     pub fn applyOrderedSourcePlanControl(self: *DB, request: source_plan_control.Request, entry: OrderedApplyReceipt, bypass_write_gate: bool) !source_plan_control.Outcome {
-        if (comptime storage_engine.enabled) return storage_engine.call("applyOrderedSourcePlanControl", .{ self, request, entry, bypass_write_gate });
+        return self.applyOrderedSourcePlanControlAt(request, entry, bypass_write_gate, null);
+    }
+
+    pub fn applyOrderedSourcePlanControlAt(self: *DB, request: source_plan_control.Request, entry: OrderedApplyReceipt, bypass_write_gate: bool, lineage: ?[16]u8) !source_plan_control.Outcome {
+        if (comptime storage_engine.enabled) return storage_engine.call("applyOrderedSourcePlanControl", .{ self, request, entry, bypass_write_gate, lineage });
         if (request.root.authority != .raft) return error.HistoryAuthorityRequired;
         try self.requireSourcePlanAvailable();
         var replication_mutation = if (bypass_write_gate) null else self.acquireReplicationMutationShared();
@@ -36257,15 +36261,14 @@ pub const DB = struct {
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
         try self.requireSourcePlanAvailable();
-        switch (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry)) {
-            .already_applied => {
-                var read = try self.core.store.beginReadTxn();
-                defer read.abort();
-                _ = try self.requireSourcePlanRoot(&read, request.root);
-                return source_plan_control.replay(self.alloc, &read, request, .{ .term = entry.term, .index = entry.index });
-            },
-            .apply => {},
-        }
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const pending = try metadata.prepareAt(self.core.store, entry, .{ .control = lineage }, self.statementBinding());
+        const markers = pending orelse {
+            var read = try self.core.store.beginReadTxn();
+            defer read.abort();
+            _ = try self.requireSourcePlanRoot(&read, request.root);
+            return source_plan_control.replay(self.alloc, &read, request, .{ .term = entry.term, .index = entry.index });
+        };
         var rejection: ?source_plan_control.Rejection = null;
         while (true) {
             var txn = try self.core.store.beginWriteTxn();
@@ -36288,9 +36291,7 @@ pub const DB = struct {
                 },
             };
             try source_plan_control.stageOutcome(self.alloc, &txn, request, .{ .term = entry.term, .index = entry.index }, outcome);
-            var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
-            const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
-            try txn.put(marker.key, marker.value);
+            for (markers) |marker| try txn.put(marker.key, marker.value);
             try txn.commit();
             txn_open = false;
             return outcome;
@@ -36318,7 +36319,11 @@ pub const DB = struct {
     /// authorization and the all-member decoder barrier before proposing. This
     /// layer owns physical identity, exact replay and atomic rejection markers.
     pub fn applyOrderedSourceScopeControl(self: *DB, command: @import("../source_scope_control.zig").Command, entry: OrderedApplyReceipt, bypass_write_gate: bool) !@import("../source_scope_ordered.zig").Outcome {
-        if (comptime storage_engine.enabled) return storage_engine.call("applyOrderedSourceScopeControl", .{ self, command, entry, bypass_write_gate });
+        return self.applyOrderedSourceScopeControlAt(command, entry, bypass_write_gate, null);
+    }
+
+    pub fn applyOrderedSourceScopeControlAt(self: *DB, command: @import("../source_scope_control.zig").Command, entry: OrderedApplyReceipt, bypass_write_gate: bool, lineage: ?[16]u8) !@import("../source_scope_ordered.zig").Outcome {
+        if (comptime storage_engine.enabled) return storage_engine.call("applyOrderedSourceScopeControl", .{ self, command, entry, bypass_write_gate, lineage });
         const control = @import("../source_scope_control.zig");
         const ordered = @import("../source_scope_ordered.zig");
         try command.validate();
@@ -36335,15 +36340,14 @@ pub const DB = struct {
         try self.requireSourcePlanAvailable();
         try self.requireSourcePlanPhysicalRoot(root);
         const cut: control.scope.Cut = .{ .term = entry.term, .index = entry.index };
-        switch (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry)) {
-            .already_applied => {
-                var read = try self.core.store.beginReadTxn();
-                defer read.abort();
-                _ = try self.requireSourcePlanRoot(&read, root);
-                return ordered.replay(self.alloc, &read, command, cut);
-            },
-            .apply => {},
-        }
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const pending = try metadata.prepareAt(self.core.store, entry, .{ .control = lineage }, self.statementBinding());
+        const markers = pending orelse {
+            var read = try self.core.store.beginReadTxn();
+            defer read.abort();
+            _ = try self.requireSourcePlanRoot(&read, root);
+            return ordered.replay(self.alloc, &read, command, cut);
+        };
         // Version one retains its historical rejection on first bind. The
         // new command checks the durable closure and transaction records in
         // this exact writer, independently of the metadata authorization.
@@ -36380,9 +36384,7 @@ pub const DB = struct {
                 },
             };
             try ordered.stage(self.alloc, &txn, command, cut, outcome);
-            var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
-            const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
-            try txn.put(marker.key, marker.value);
+            for (markers) |marker| try txn.put(marker.key, marker.value);
             try txn.commit();
             txn_open = false;
             return outcome;
@@ -36392,7 +36394,11 @@ pub const DB = struct {
     /// Private ordered ingress closure. This proves only cumulative producer
     /// admission closure, never old transaction drainage or source activation.
     pub fn applyOrderedSourceProducerClosure(self: *DB, owner: @import("../transaction_completion.zig").RoutedOwner, entry: OrderedApplyReceipt, bypass_write_gate: bool) !@import("../source_producer_policy.zig").Closure {
-        if (comptime storage_engine.enabled) return storage_engine.call("applyOrderedSourceProducerClosure", .{ self, owner, entry, bypass_write_gate });
+        return self.applyOrderedSourceProducerClosureAt(owner, entry, bypass_write_gate, null);
+    }
+
+    pub fn applyOrderedSourceProducerClosureAt(self: *DB, owner: @import("../transaction_completion.zig").RoutedOwner, entry: OrderedApplyReceipt, bypass_write_gate: bool, lineage: ?[16]u8) !@import("../source_producer_policy.zig").Closure {
+        if (comptime storage_engine.enabled) return storage_engine.call("applyOrderedSourceProducerClosure", .{ self, owner, entry, bypass_write_gate, lineage });
         const policy = @import("../source_producer_policy.zig");
         const basis = try @import("../source_scope.zig").Basis.fromOwner(owner);
         const root: source_plan_control.storage.Root = .{ .authority = .raft, .namespace = owner.namespace, .generation = owner.root_generation, .fence = owner.digest() };
@@ -36406,21 +36412,20 @@ pub const DB = struct {
         defer self.core.unlockApply();
         try self.requireSourcePlanAvailable();
         try self.requireSourcePlanPhysicalRoot(root);
-        const disposition = try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry);
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const pending = try metadata.prepareAt(self.core.store, entry, .{ .control = lineage }, self.statementBinding());
         var txn = try self.core.store.beginWriteTxn();
         errdefer txn.abort();
         _ = try self.requireSourcePlanRoot(&txn, root);
-        if (disposition == .already_applied) {
+        const markers = pending orelse {
             const closed = (try policy.Store.read(self.alloc, &txn, basis)) orelse return error.SourceOutcomeUnresolved;
             if (closed.first_closed_at.index > entry.index or closed.first_closed_at.term > entry.term) return error.SourceOutcomeUnresolved;
             if (closed.first_closed_at.index == entry.index and closed.first_closed_at.term != entry.term) return error.ConflictingOrderedApplyReceipt;
             txn.abort();
             return closed;
-        }
+        };
         const closed = try policy.Store.close(self.alloc, &txn, basis, .{ .term = entry.term, .index = entry.index });
-        var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
-        try txn.put(marker.key, marker.value);
+        for (markers) |marker| try txn.put(marker.key, marker.value);
         try txn.commit();
         return closed;
     }
@@ -36428,7 +36433,11 @@ pub const DB = struct {
     /// Ordered local retirement authorized by the original positive coordinator
     /// ABORT. Success/fencing, outcome and apply marker share one native commit.
     pub fn applyOrderedSourceRetirement(self: *DB, command: @import("../source_scope_retirement.zig").Command, entry: OrderedApplyReceipt, bypass_write_gate: bool) !@import("../source_scope_retirement_ordered.zig").Recovery {
-        if (comptime storage_engine.enabled) return storage_engine.call("applyOrderedSourceRetirement", .{ self, command, entry, bypass_write_gate });
+        return self.applyOrderedSourceRetirementAt(command, entry, bypass_write_gate, null);
+    }
+
+    pub fn applyOrderedSourceRetirementAt(self: *DB, command: @import("../source_scope_retirement.zig").Command, entry: OrderedApplyReceipt, bypass_write_gate: bool, lineage: ?[16]u8) !@import("../source_scope_retirement_ordered.zig").Recovery {
+        if (comptime storage_engine.enabled) return storage_engine.call("applyOrderedSourceRetirement", .{ self, command, entry, bypass_write_gate, lineage });
         const ordered = @import("../source_scope_retirement_ordered.zig");
         _ = try command.proof();
         try self.requireSourcePlanAvailable();
@@ -36444,21 +36453,18 @@ pub const DB = struct {
         try self.requireSourcePlanAvailable();
         try self.requireSourcePlanPhysicalRoot(root);
         const cut: @import("../source_scope.zig").Cut = .{ .term = entry.term, .index = entry.index };
-        const disposition = try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry);
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const pending = try metadata.prepareAt(self.core.store, entry, .{ .control = lineage }, self.statementBinding());
         {
             var read = try self.core.store.beginReadTxn();
             defer read.abort();
             _ = try self.requireSourcePlanRoot(&read, root);
-            switch (disposition) {
-                .already_applied => return ordered.replay(self.alloc, &read, command, cut),
-                .apply => {},
-            }
+            if (pending == null) return ordered.replay(self.alloc, &read, command, cut);
         }
-        var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
+        const markers = pending.?;
         var manager = try transactions_mod.TxnManager.init(self.alloc, self.core.store);
         defer manager.deinit();
-        const reply = manager.retireScopedSourceAttempt(command, cut, &.{marker}) catch |err| {
+        const reply = manager.retireScopedSourceAttempt(command, cut, markers) catch |err| {
             const reason = ordered.Rejection.fromError(err) orelse return err;
             // The failed transaction manager operation aborts staged mutations.
             // Persist only a narrow deterministic rejection and its real marker.
@@ -36466,7 +36472,7 @@ pub const DB = struct {
             errdefer txn.abort();
             _ = try self.requireSourcePlanRoot(&txn, root);
             try ordered.stageRejected(self.alloc, &txn, command, cut, reason);
-            try txn.put(marker.key, marker.value);
+            for (markers) |marker| try txn.put(marker.key, marker.value);
             try txn.commit();
             return .{ .rejected = reason };
         };
@@ -36579,7 +36585,11 @@ pub const DB = struct {
     /// results and the ordinary ordered-entry marker commit atomically. Public
     /// request admission and the all-member decoder barrier belong to the owner.
     pub fn applyOrderedHistoryConsumerControl(self: *DB, command: @import("../history_consumer.zig").Command, entry: OrderedApplyReceipt, bypass_write_gate: bool) !OrderedHistoryOutcome {
-        if (comptime storage_engine.enabled) return storage_engine.call("applyOrderedHistoryConsumerControl", .{ self, command, entry, bypass_write_gate });
+        return self.applyOrderedHistoryConsumerControlAt(command, entry, bypass_write_gate, null);
+    }
+
+    pub fn applyOrderedHistoryConsumerControlAt(self: *DB, command: @import("../history_consumer.zig").Command, entry: OrderedApplyReceipt, bypass_write_gate: bool, lineage: ?[16]u8) !OrderedHistoryOutcome {
+        if (comptime storage_engine.enabled) return storage_engine.call("applyOrderedHistoryConsumerControl", .{ self, command, entry, bypass_write_gate, lineage });
         if (self.isClosed()) return error.StorageUnavailable;
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         // Mirrored native/standby retention requires an explicit durable
@@ -36597,15 +36607,14 @@ pub const DB = struct {
         if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
         const namespace = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
         if (self.core.identity_namespace.table_id == 0) return error.HistoryAuthorityRequired;
-        switch (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry)) {
-            .already_applied => {
-                var read = try self.core.store.beginReadTxn();
-                defer read.abort();
-                _ = try @import("../source_authority.zig").require(&read, .raft, namespace);
-                return ordered.replay(&read, namespace, .{ .term = entry.term, .index = entry.index }, fingerprint);
-            },
-            .apply => {},
-        }
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const pending = try metadata.prepareAt(self.core.store, entry, .{ .control = lineage }, self.statementBinding());
+        const markers = pending orelse {
+            var read = try self.core.store.beginReadTxn();
+            defer read.abort();
+            _ = try @import("../source_authority.zig").require(&read, .raft, namespace);
+            return ordered.replay(&read, namespace, .{ .term = entry.term, .index = entry.index }, fingerprint);
+        };
         var rejection: ?ordered.Rejection = if (!std.mem.eql(u8, &namespace, &command.namespace())) .resynchronization else null;
         while (true) {
             var txn = try self.core.store.beginWriteTxn();
@@ -36626,9 +36635,7 @@ pub const DB = struct {
             };
             const record: ordered.Record = .{ .namespace = namespace, .entry = .{ .term = entry.term, .index = entry.index }, .command = fingerprint, .outcome = outcome };
             try txn.put(ordered.key, &(try record.encode()));
-            var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
-            const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
-            try txn.put(marker.key, marker.value);
+            for (markers) |marker| try txn.put(marker.key, marker.value);
             try txn.commit();
             txn_open = false;
             return outcome;
@@ -43537,7 +43544,7 @@ pub const DB = struct {
         var metadata: apply_receipts.visibility.MetadataReceipt = .{};
         const backup_markers = if (backup_lineage) |lineage| markers: {
             const entry = ordered_receipt orelse return error.InvalidOrderedApplyReceipt;
-            const writes = try metadata.prepareBackup(&txn, entry, self.statementBinding(), lineage) orelse {
+            const writes = try metadata.prepareBoundControl(&txn, entry, self.statementBinding(), lineage) orelse {
                 txn.abort();
                 return;
             };
@@ -201545,6 +201552,60 @@ test "storage.db snapshot admission binds primary graph membership before ordere
     try std.testing.expectEqualStrings("{\"n\":1}", page.result.hits[0].stored_data.?);
     try std.testing.expectEqualStrings("c", page.result.hits[1].sort_values[0].string);
     try std.testing.expectEqualStrings("{\"n\":3}", page.result.hits[1].stored_data.?);
+}
+
+test "storage.db snapshot admission recovers ordered history controls without assigning document time" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("timeline-history");
+    defer directory.cleanup();
+    const identity: doc_identity.Namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 };
+    const options: OpenOptions = .{
+        .identity_namespace = identity,
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+    };
+    const command: @import("../history_consumer.zig").Command = .{ .configure_policy = .{
+        .namespace = @import("online_source_contract.zig").namespaceBytes(identity),
+        .authority = @splat(1),
+        .previous_revision = 0,
+        .revision = 1,
+        .limit = @import("../committed_history.zig").default_limit,
+    } };
+    var foreign = command;
+    foreign.configure_policy.namespace[0] ^= 1;
+    const lineage: [16]u8 = @splat(1);
+    const policy: OrderedApplyReceipt = .{ .term = 1, .index = 2 };
+    const rejection: OrderedApplyReceipt = .{ .term = 2, .index = 3 };
+    const recovered = blk: {
+        var db = try DB.open(a, directory.path(), options);
+        defer db.close();
+        const owner = apply_receipts.visibility.Owner{ .lineage = lineage, .incarnation = db.statementBinding().domain().? };
+        const active = db.core.byteRange();
+        const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end);
+        const baseline = try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(7), bounds);
+        try std.testing.expectError(error.MissingTimelineStamp, db.applyOrderedHistoryConsumerControl(command, policy, true));
+        try std.testing.expectError(error.IncompatibleTimeline, db.applyOrderedHistoryConsumerControlAt(command, policy, true, @splat(2)));
+        try std.testing.expectEqualDeep(baseline.progress, (try db.probeMountedTimeline(lineage, bounds)).?.progress);
+        const result = try db.applyOrderedHistoryConsumerControlAt(command, policy, true, lineage);
+        try std.testing.expect(result == .applied);
+        try std.testing.expectEqualDeep(result, try db.applyOrderedHistoryConsumerControlAt(command, policy, true, lineage));
+        try std.testing.expectError(error.ConflictingOrderedApplyReceipt, db.applyOrderedHistoryConsumerControlAt(foreign, policy, true, lineage));
+        try std.testing.expectError(error.IncompatibleTimeline, db.applyOrderedHistoryConsumerControlAt(command, policy, true, @splat(2)));
+        const refused = try db.applyOrderedHistoryConsumerControlAt(foreign, rejection, true, lineage);
+        try std.testing.expectEqual(.resynchronization, refused.rejected);
+        var expected = baseline.progress;
+        expected.position = rejection;
+        try std.testing.expectEqualDeep(expected, (try db.probeMountedTimeline(lineage, bounds)).?.progress);
+        break :blk .{ .progress = expected, .bounds = bounds, .outcome = refused };
+    };
+    var db = try DB.open(a, directory.path(), options);
+    defer db.close();
+    try std.testing.expectEqualDeep(recovered.outcome, try db.applyOrderedHistoryConsumerControlAt(foreign, rejection, true, lineage));
+    try std.testing.expectEqualDeep(recovered.progress, (try db.probeMountedTimeline(lineage, recovered.bounds)).?.progress);
+    try db.applyOrderedTimelineMutation(.{ .timestamp_ns = 8, .writes = &.{.{ .key = "after", .value = "{}" }} }, .{ .term = 2, .index = 4 }, .{ .lineage = lineage, .physical = 8 }, true);
+    try std.testing.expectEqual(@as(u64, 4), (try db.probeMountedTimeline(lineage, recovered.bounds)).?.progress.position.index);
 }
 
 test "storage.db snapshot admission commits backup fences with timeline progress and preserves the visibility clock" {
