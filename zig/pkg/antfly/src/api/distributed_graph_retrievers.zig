@@ -54,6 +54,7 @@ pub const AcrossGroupsFanout = struct {
         req: db_mod.types.SearchRequest,
         table_name: []const u8,
         consistency: raft_mod.ReadConsistency,
+        required_identity_generations: ?[]const ?u64,
     ) anyerror!db_mod.types.SearchResult,
 
     fn call(
@@ -63,16 +64,52 @@ pub const AcrossGroupsFanout = struct {
         req: db_mod.types.SearchRequest,
         table_name: []const u8,
         consistency: raft_mod.ReadConsistency,
+        required_identity_generations: ?[]const ?u64,
     ) !db_mod.types.SearchResult {
         // These callbacks run on the coordinator. A ranked union, membership
         // lookup or hydration pass may outlive its grant while shards reply.
         if (req.derived_release) |release| try release.revalidate();
-        var result = try self.func(self.ctx, alloc, group_ids, req, table_name, consistency);
+        var result = try self.func(self.ctx, alloc, group_ids, req, table_name, consistency, required_identity_generations);
         errdefer result.deinit();
         if (req.derived_release) |release| try release.revalidate();
         return result;
     }
+
+    /// Reached IDs and their stored values belong to the same source
+    /// snapshot as the ranked lists. Pin each shard before the lookup and
+    /// verify the returned snapshot before using any membership or body.
+    fn callSelected(
+        self: AcrossGroupsFanout,
+        alloc: std.mem.Allocator,
+        group_ids: []const u64,
+        req: db_mod.types.SearchRequest,
+        table_name: []const u8,
+        consistency: raft_mod.ReadConsistency,
+        source: db_mod.types.SearchResult,
+    ) !db_mod.types.SearchResult {
+        // A retained carrier executes the immutable original cover. Its
+        // current routing group has no identity in that cover.
+        if (usesRetainedQueryCarrier(req)) {
+            if (group_ids.len != 1) return error.CatalogGenerationChanged;
+            return self.call(alloc, group_ids, req, table_name, consistency, null);
+        }
+        const tokens = source.shard_identity_read_generations;
+        if (tokens.len != group_ids.len or tokens.len == 0) return error.TopologyChanged;
+        const generations = try alloc.alloc(?u64, group_ids.len);
+        defer alloc.free(generations);
+        for (group_ids, generations) |group, *generation|
+            generation.* = try distributed_graph.identityReadGenerationForGroup(null, tokens, group);
+        var result = try self.call(alloc, group_ids, req, table_name, consistency, generations);
+        errdefer result.deinit();
+        try distributed_graph.validateMatchingSourceSnapshots(source, result);
+        return result;
+    }
 };
+
+pub fn usesRetainedQueryCarrier(req: db_mod.types.SearchRequest) bool {
+    const cut = req.native_query_cut orelse return false;
+    return !cut.create and cut.cover.len != 0;
+}
 
 /// Several groups fuse at the coordinator: every request with traversal
 /// retrievers, and every request that fuses more than one ranked list (each
@@ -190,6 +227,7 @@ fn admitReachedMembers(
     table_name: []const u8,
     req: db_mod.types.SearchRequest,
     consistency: raft_mod.ReadConsistency,
+    source: db_mod.types.SearchResult,
     result: *db_mod.types.GraphSearchResult,
 ) !void {
     if (result.hits.len == 0 or !requestHasMembershipFilter(req)) return;
@@ -216,7 +254,7 @@ fn admitReachedMembers(
         member_req.filter_doc_ids = candidates.items;
         member_req.filter_doc_ids_positive = true;
         member_req.exclude_doc_ids = &.{};
-        lookup = try fanout.call(alloc, group_ids, member_req, table_name, consistency);
+        lookup = try fanout.callSelected(alloc, group_ids, member_req, table_name, consistency, source);
         for (lookup.?.hits) |hit| try admitted.put(alloc, hit.id, {});
     }
     var kept: usize = 0;
@@ -299,7 +337,7 @@ fn hydrateFinalPage(
     hydrate_req.defer_stored_projection = req.defer_stored_projection;
     hydrate_req.include_all_fields = req.include_all_fields;
 
-    var hydrated = try fanout.call(alloc, group_ids, hydrate_req, table_name, consistency);
+    var hydrated = try fanout.callSelected(alloc, group_ids, hydrate_req, table_name, consistency, base.*);
     defer hydrated.deinit();
 
     var bodies = std.StringHashMapUnmanaged([]const u8).empty;
@@ -441,7 +479,7 @@ pub fn executeCoordinatorFusion(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var merged = try fanout.call(alloc, group_ids, unionRequest(req), table_name, consistency);
+    var merged = try fanout.call(alloc, group_ids, unionRequest(req), table_name, consistency, null);
     defer merged.deinit();
 
     var named_sets: std.ArrayListUnmanaged(graph_exec.NamedResultSet) = .empty;
@@ -477,7 +515,7 @@ pub fn executeCoordinatorFusion(
         );
         owned_graph_results.appendAssumeCapacity(graph_result);
         const stored = &owned_graph_results.items[owned_graph_results.items.len - 1];
-        try admitReachedMembers(alloc, fanout, group_ids, table_name, req, consistency, stored);
+        try admitReachedMembers(alloc, fanout, group_ids, table_name, req, consistency, stamp, stored);
         try named_sets.append(arena, .{
             .name = retriever.name,
             .hits = stored.hits,
@@ -707,7 +745,7 @@ test "artifact graph expansion checks live access around ranked and hydration fa
             if (self.revoked) return error.Forbidden;
         }
 
-        fn dispatch(ctx: ?*anyopaque, alloc: std.mem.Allocator, _: []const u64, _: db_mod.types.SearchRequest, _: []const u8, _: raft_mod.ReadConsistency) !db_mod.types.SearchResult {
+        fn dispatch(ctx: ?*anyopaque, alloc: std.mem.Allocator, _: []const u64, _: db_mod.types.SearchRequest, _: []const u8, _: raft_mod.ReadConsistency, _: ?[]const ?u64) !db_mod.types.SearchResult {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.calls += 1;
             self.revoked = true;
@@ -722,8 +760,132 @@ test "artifact graph expansion checks live access around ranked and hydration fa
     const fanout = AcrossGroupsFanout{ .ctx = &probe, .func = Probe.dispatch };
     for ([_]db_mod.types.SearchRequest{ unionRequest(parent), baseComponentRequest(parent, 1) }) |req| {
         probe = .{};
-        try std.testing.expectError(error.Forbidden, fanout.call(std.testing.allocator, &.{ 1, 2 }, req, "docs", .read_index));
-        try std.testing.expectError(error.Forbidden, fanout.call(std.testing.allocator, &.{ 1, 2 }, req, "docs", .read_index));
+        try std.testing.expectError(error.Forbidden, fanout.call(std.testing.allocator, &.{ 1, 2 }, req, "docs", .read_index, null));
+        try std.testing.expectError(error.Forbidden, fanout.call(std.testing.allocator, &.{ 1, 2 }, req, "docs", .read_index, null));
         try std.testing.expectEqual(@as(usize, 1), probe.calls);
     }
+}
+
+test "artifact graph expansion pins membership and stored hits to the ranked shard generations" {
+    const fixture = @import("query_authorization_test.zig");
+    const Token = db_mod.types.ShardIdentityReadGeneration;
+    const Outcome = enum { same, advanced, incomplete, duplicate, lost_reply };
+    const Probe = struct {
+        outcome: Outcome,
+        parent: *const db_mod.types.SearchRequest,
+        revoked: *bool,
+        calls: usize = 0,
+
+        fn dispatch(
+            ctx: ?*anyopaque,
+            alloc: std.mem.Allocator,
+            groups: []const u64,
+            req: db_mod.types.SearchRequest,
+            table: []const u8,
+            _: raft_mod.ReadConsistency,
+            expected: ?[]const ?u64,
+        ) !db_mod.types.SearchResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqualSlices(u64, &.{ 11, 22 }, groups);
+            try std.testing.expectEqualSlices(?u64, &.{ 101, 202 }, expected orelse return error.MissingGeneration);
+            try fixture.expectInherited(self.parent.*, req, self.revoked, self.parent.filter_query_json);
+            try std.testing.expect(req.filter_doc_ids_positive and req.filter_doc_ids.len == 1);
+            try std.testing.expectEqualStrings("visible", req.filter_doc_ids[0]);
+
+            const id = try alloc.dupe(u8, "visible");
+            errdefer alloc.free(id);
+            const body = if (req.include_stored) try alloc.dupe(u8, "payload") else null;
+            errdefer if (body) |value| alloc.free(value);
+            const hits = try alloc.alloc(db_mod.types.SearchHit, 1);
+            errdefer alloc.free(hits);
+            hits[0] = .{ .id = id, .stored_data = body };
+            const tokens = [_]Token{
+                .{ .group_id = 11, .generation = 101 },
+                .{ .group_id = 22, .generation = if (self.outcome == .advanced) 203 else 202 },
+            };
+            return .{
+                .alloc = alloc,
+                .hits = hits,
+                .total_hits = 1,
+                .shard_identity_read_generations = try alloc.dupe(Token, if (self.outcome == .lost_reply) tokens[0..1] else &tokens),
+            };
+        }
+    };
+
+    const a = std.testing.allocator;
+    const groups = [_]u64{ 11, 22 };
+    var revoked = false;
+    var req = fixture.request(&revoked);
+    req.identity_read_generation = null;
+    req.include_stored = true;
+    for ([_]Outcome{ .same, .advanced, .incomplete, .duplicate, .lost_reply }) |outcome| {
+        // Source receipt order can differ from the route and reply order.
+        var tokens = [_]Token{
+            .{ .group_id = if (outcome == .duplicate) 11 else 22, .generation = 202 },
+            .{ .group_id = 11, .generation = 101 },
+        };
+        var probe = Probe{ .outcome = outcome, .parent = &req, .revoked = &revoked };
+        const fanout = AcrossGroupsFanout{ .ctx = &probe, .func = Probe.dispatch };
+        var graph = db_mod.types.GraphSearchResult{
+            .name = try a.dupe(u8, "traverse"),
+            .hits = &.{},
+            .total_hits = 1,
+        };
+        defer graph.deinit(a);
+        {
+            const id = try a.dupe(u8, "visible");
+            errdefer a.free(id);
+            graph.hits = try a.alloc(db_mod.types.SearchHit, 1);
+            graph.hits[0] = .{ .id = id };
+        }
+        var selected = db_mod.types.SearchResult{
+            .alloc = a,
+            .hits = graph.hits,
+            .total_hits = 1,
+            .shard_identity_read_generations = if (outcome == .incomplete) tokens[0..1] else &tokens,
+        };
+
+        if (outcome == .same) {
+            try admitReachedMembers(a, fanout, &groups, "docs", req, .read_index, selected, &graph);
+            try std.testing.expectEqual(@as(usize, 1), graph.hits.len);
+            try hydrateFinalPage(a, fanout, &groups, "docs", req, .read_index, &selected);
+            try std.testing.expectEqualStrings("payload", graph.hits[0].stored_data.?);
+        } else {
+            const failure: anyerror = if (outcome == .duplicate) error.InvalidQueryResult else error.TopologyChanged;
+            try std.testing.expectError(failure, admitReachedMembers(a, fanout, &groups, "docs", req, .read_index, selected, &graph));
+            try std.testing.expectError(failure, hydrateFinalPage(a, fanout, &groups, "docs", req, .read_index, &selected));
+            try std.testing.expect(graph.hits[0].stored_data == null);
+        }
+        const calls: usize = if (outcome == .incomplete or outcome == .duplicate) 0 else 2;
+        try std.testing.expectEqual(calls, probe.calls);
+    }
+}
+
+test "artifact graph expansion preserves an existing immutable carrier cover" {
+    const Probe = struct {
+        fn dispatch(_: ?*anyopaque, a: std.mem.Allocator, groups: []const u64, req: db_mod.types.SearchRequest, _: []const u8, _: raft_mod.ReadConsistency, expected: ?[]const ?u64) !db_mod.types.SearchResult {
+            try std.testing.expect(expected == null);
+            try std.testing.expectEqualSlices(u64, &.{30}, groups);
+            try std.testing.expectEqual(@as(u64, 10), req.native_query_cut.?.cover[0].group_id);
+            return .{ .alloc = a, .hits = &.{}, .total_hits = 0 };
+        }
+    };
+    const a = std.testing.allocator;
+    const id: [64]u8 = @splat('a');
+    var req: db_mod.types.SearchRequest = .{ .native_query_cut = .{
+        .id = &id,
+        .table_id = 7,
+        .expires_ms = std.math.maxInt(u64),
+        .cover = &.{.{ .group_id = 10, .namespace = .{ .table_id = 7, .shard_id = 10, .range_id = 11 }, .start_key = "" }},
+        .recipe = .{ .schema_json = "", .read_schema_json = "", .indexes_json = "{}" },
+    } };
+    const source = db_mod.types.SearchResult{ .alloc = a, .hits = &.{}, .total_hits = 0 };
+    const fanout = AcrossGroupsFanout{ .ctx = null, .func = Probe.dispatch };
+    var result = try fanout.callSelected(a, &.{30}, baseComponentRequest(req, 1), "docs", .read_index, source);
+    defer result.deinit();
+    try std.testing.expectError(error.CatalogGenerationChanged, fanout.callSelected(a, &.{ 30, 40 }, req, "docs", .read_index, source));
+    req.native_query_cut.?.create = true;
+    try std.testing.expectError(error.TopologyChanged, fanout.callSelected(a, &.{30}, req, "docs", .read_index, source));
 }

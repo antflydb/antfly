@@ -1813,7 +1813,7 @@ fn requireStampedCrossRangeRequest(
     }
 }
 
-fn identityReadGenerationForGroup(
+pub fn identityReadGenerationForGroup(
     identity_read_generation: ?u64,
     identity_read_generations: []const db_mod.types.ShardIdentityReadGeneration,
     group_id: u64,
@@ -1847,7 +1847,7 @@ fn validateSourceSnapshotGroupSet(
     }
 }
 
-fn validateMatchingSourceSnapshots(
+pub fn validateMatchingSourceSnapshots(
     base_result: db_mod.types.SearchResult,
     match_anchor_result: db_mod.types.SearchResult,
 ) !void {

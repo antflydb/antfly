@@ -9997,10 +9997,7 @@ fn takeSingleCarrierQueryWindow(
     return owned;
 }
 
-fn usesRetainedQueryCarrier(req: db_mod.types.SearchRequest) bool {
-    const cut = req.native_query_cut orelse return false;
-    return !cut.create and cut.cover.len != 0;
-}
+const usesRetainedQueryCarrier = distributed_graph_retrievers.usesRetainedQueryCarrier;
 
 /// The carrier executes the immutable original cover, including its logical
 /// range fanout and hierarchy hydration. Its current group is only a routing
@@ -10970,9 +10967,10 @@ fn provisionedAcrossGroupsFanoutCallback(
     req: db_mod.types.SearchRequest,
     table_name: []const u8,
     consistency: raft_mod.ReadConsistency,
+    required_identity_generations: ?[]const ?u64,
 ) anyerror!db_mod.types.SearchResult {
     const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ctx.?));
-    return queryProvisionedAcrossGroups(self, alloc, group_ids, req, table_name, consistency);
+    return queryProvisionedAcrossGroupsAtGenerations(self, alloc, group_ids, req, table_name, consistency, required_identity_generations);
 }
 
 /// Hosted counterpart of `provisionedAcrossGroupsFanoutCallback`.
@@ -10983,9 +10981,10 @@ fn hostedAcrossGroupsFanoutCallback(
     req: db_mod.types.SearchRequest,
     table_name: []const u8,
     consistency: raft_mod.ReadConsistency,
+    required_identity_generations: ?[]const ?u64,
 ) anyerror!db_mod.types.SearchResult {
     const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ctx.?));
-    return queryHostedAcrossGroups(self, alloc, group_ids, req, table_name, consistency);
+    return queryHostedAcrossGroupsAtGenerations(self, alloc, group_ids, req, table_name, consistency, required_identity_generations);
 }
 
 fn requiresDistributedGraphCoordinator(
@@ -12712,9 +12711,15 @@ fn groupedSelectionFusion(
             call_req: db_mod.types.SearchRequest,
             call_table: []const u8,
             call_consistency: raft_mod.ReadConsistency,
+            selected: ?[]const ?u64,
         ) anyerror!db_mod.types.SearchResult {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            return phase(self.source, call_alloc, call_groups, call_req, call_table, call_consistency, self.distributed_text_stats, false, self.required_identity_generations, self.selected_generations);
+            if (selected) |current| {
+                if (self.required_identity_generations) |required| {
+                    if (!std.mem.eql(?u64, required, current)) return error.IdentityReadGenerationChanged;
+                }
+            }
+            return phase(self.source, call_alloc, call_groups, call_req, call_table, call_consistency, self.distributed_text_stats, false, selected orelse self.required_identity_generations, self.selected_generations);
         }
     };
     var context: Context = .{
