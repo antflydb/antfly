@@ -13055,7 +13055,10 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     for (payloads, 0..) |data, i| {
         try checkQueryDeadline(req);
         checkPinnedTemporalPayload(a, data) catch |err| switch (err) {
-            error.StatementIndexMissing, error.StatementProjectionBusy, error.StatementProjectionBehind, error.StatementScanRequired => {
+            // Here a budget decline is a small owner reply. The shared
+            // transfer limits are enforced separately on all bytes and cells,
+            // including these probes and the following exact scans.
+            error.StatementIndexMissing, error.StatementProjectionBusy, error.StatementProjectionBehind, error.StatementScanRequired, error.StatementTransferLimit => {
                 if (decline == null) decline = err;
                 covered[i] = false;
                 continue;
@@ -37712,11 +37715,10 @@ fn implementationTests() type {
             };
             const a = std.testing.allocator;
             const ids = [_]u64{ 21, 34, 55, 89 };
-            for ([_]bool{ false, true }) |missing| {
-                // The first owner may have no accelerator, or its contiguous
-                // checkpoint looked eligible until a required fact was absent.
+            for ([_]local_query_contract.TemporalDecline{ .scan_missing_temporal_index, .scan_stale_temporal_index, .scan_temporal_budget }) |declined| {
+                // An owner can also hit a local scan cap after capture.
                 var readers = [_]Reader{
-                    .{ .value = .{ .key = "01", .decline = if (missing) .scan_missing_temporal_index else .scan_stale_temporal_index }, .proof = .{ .group_id = 21, .projection_ready = if (missing) null else true } },
+                    .{ .value = .{ .key = "01", .decline = declined }, .proof = .{ .group_id = 21, .projection_ready = if (declined == .scan_missing_temporal_index) null else true } },
                     .{ .value = .{ .key = "02", .decline = null }, .proof = .{ .group_id = 34, .projection_ready = true } },
                     .{ .value = .{ .key = "03", .decline = .scan_temporal_index_not_ready }, .proof = .{ .group_id = 55, .projection_ready = false } },
                     .{ .value = .{ .key = "04", .decline = null }, .proof = .{ .group_id = 89, .projection_ready = true } },
@@ -37728,7 +37730,7 @@ fn implementationTests() type {
                 const statement: StatementTrace = .{ .stats = &stats };
                 var fold = (try reducePinnedTemporal(statement, null, a, req, &ids, &readers, &transfer, &meta)).mixed;
                 defer fold.deinit(a);
-                try std.testing.expectEqualStrings(if (missing) "scan_missing_temporal_index" else "scan_stale_temporal_index", fold.reason);
+                try std.testing.expectEqualStrings(@tagName(declined), fold.reason);
                 try std.testing.expect(stats.temporal == null);
                 var result = (try scanPinnedHistograms(statement, null, a, req, &ids, &readers, 100, &transfer, &fold, fold.reason, &meta)) orelse return error.MissingHistogram;
                 defer result.deinit();
@@ -37754,7 +37756,12 @@ fn implementationTests() type {
                 // The caller can still push exact work to all original pins.
                 stats = .{};
                 readers[3].proof.range_digest = null;
-                const expected: anyerror = if (missing) error.StatementIndexMissing else error.StatementProjectionBehind;
+                const expected: anyerror = switch (declined) {
+                    .scan_missing_temporal_index => error.StatementIndexMissing,
+                    .scan_stale_temporal_index => error.StatementProjectionBehind,
+                    .scan_temporal_budget => error.StatementTransferLimit,
+                    else => unreachable,
+                };
                 try std.testing.expectError(expected, reducePinnedTemporal(statement, null, a, req, &ids, &readers, &transfer, &meta));
                 try std.testing.expect(stats.temporal == null);
                 try std.testing.expectEqual(1, readers[1].value.folds);
