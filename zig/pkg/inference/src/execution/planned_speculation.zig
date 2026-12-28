@@ -428,6 +428,9 @@ pub fn checkRows(target: *const ComputeBackend, allocator: std.mem.Allocator, co
     };
     const rows = ids.len;
     if (rows == 0 or rows > max_rows) return error.InvalidSpeculativeK;
+    // As the round runs its verify.
+    target.decoderRuntimeSetRowInvariantKernels(true);
+    defer target.decoderRuntimeSetRowInvariantKernels(false);
     var batched: Sink = .{ .allocator = allocator };
     defer batched.deinit();
     {
