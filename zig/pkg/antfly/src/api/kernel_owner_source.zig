@@ -4943,22 +4943,6 @@ pub const ProvisionedKernelOwnerSource = struct {
         };
     }
 
-    /// The caller holds the replicated route for this log position. Never
-    /// consult current metadata or wait on a control task on the apply thread.
-    pub fn applyPreparedStatementAtRaftEntry(
-        self: *ProvisionedKernelOwnerSource,
-        alloc: std.mem.Allocator,
-        group_id: u64,
-        target: @import("../data/statement_entry.zig").Target,
-        position: db_types.OrderedApplyReceipt,
-        bytes: []const u8,
-        terminal_failure: *const fn (anyerror, db_types.BatchRequest) bool,
-    ) !void {
-        var applied = try self.applyReturningStatementAtRaftEntry(alloc, group_id, target, position, bytes, terminal_failure);
-        defer applied.deinit(alloc);
-        if (applied.backup_rejection) |err| return err;
-    }
-
     pub fn installStatementAtRaftEntry(
         self: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,
@@ -4984,24 +4968,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         lease.entry.apply_handoff_until_ns.store(0, .release);
     }
 
-    /// Keep the validated row request alive for post-commit invalidation.
-    /// The caller releases it after notifying the write source.
-    pub fn applyReturningStatementAtRaftEntry(
-        self: *ProvisionedKernelOwnerSource,
-        alloc: std.mem.Allocator,
-        group_id: u64,
-        target: @import("../data/statement_entry.zig").Target,
-        position: db_types.OrderedApplyReceipt,
-        bytes: []const u8,
-        terminal_failure: *const fn (anyerror, db_types.BatchRequest) bool,
-    ) !@import("../data/statement_entry.zig").Owned {
-        if (position.term == 0 or position.index == 0 or group_id != target.fence.route.group_id) return error.InvalidTimelinePosition;
-        var decoded = try @import("../data/statement_entry.zig").decode(alloc, target, bytes);
-        errdefer decoded.deinit(alloc);
-        try self.applyDecodedStatementAtRaftEntry(alloc, group_id, target, position, &decoded, terminal_failure, false);
-        return decoded;
-    }
-
+    /// The caller holds the replicated route and the decoded request
+    /// through post-commit invalidation. Only an isolated apply worker
+    /// may wait for bounded writer admission.
     pub fn applyDecodedStatementAtRaftEntry(
         self: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,

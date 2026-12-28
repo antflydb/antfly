@@ -4371,6 +4371,46 @@ test "compiled timeline owner metadata adapter distinguishes absent decisions fr
     try std.testing.expect(!try store.statementSplitMatches(group, .{ .table = 9, .transition = 1, .activation = @splat(1), .generation = 3, .active = true, .record = @splat(9) }, .{}));
 }
 
+// The real driver can defer any ordered entry, including an idle
+// close on a freshly mounted owner. Reuse the decoded command, position
+// and route across admission attempts, just like the ordered apply job.
+// Only writer contention is retryable here. Rejections must be observed.
+fn driveFixtureStatement(
+    source: *kernel_owner_source.ProvisionedKernelOwnerSource,
+    group: u64,
+    target: @import("../data/statement_entry.zig").Target,
+    position: @import("antfly_local_sources").storage_db_types.OrderedApplyReceipt,
+    bytes: []const u8,
+    participant: bool,
+) !void {
+    const a = std.testing.allocator;
+    const clock = @import("antfly_platform").time;
+    const terminal = struct {
+        fn check(_: anyerror, _: db_mod.types.BatchRequest) bool {
+            return false;
+        }
+    }.check;
+    var decoded = try @import("../data/statement_entry.zig").decode(a, target, bytes);
+    defer decoded.deinit(a);
+    const deadline = clock.monotonicNs() +| 2 * std.time.ns_per_s;
+    var worker = false;
+    while (true) {
+        source.applyDecodedStatementAtRaftEntry(a, group, target, position, &decoded, terminal, worker) catch |err| switch (err) {
+            error.RaftApplyWriterUnavailable => {
+                if (clock.monotonicNs() >= deadline) return err;
+                worker = true;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            },
+            else => return err,
+        };
+        if (decoded.backup_rejection) |err| return err;
+        try std.testing.expect(decoded.rows == null);
+        try std.testing.expectEqual(participant, decoded.participant_body != null);
+        return;
+    }
+}
+
 test "compiled timeline owner survives remount and rejects obsolete apply" {
     const a = std.testing.allocator;
     const client = @import("kernel_owner_client.zig");
@@ -4655,15 +4695,10 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         };
         var source = kernel_owner_source.ProvisionedKernelOwnerSource.init(a, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
         defer source.deinit();
-        const terminal = struct {
-            fn check(_: anyerror, _: db_mod.types.BatchRequest) bool {
-                return false;
-            }
-        }.check;
         const bytes = try ordered.encode(a, target, .{ .close = T.tick(11) }, null);
         defer a.free(bytes);
-        try std.testing.expectError(error.InvalidTimelinePosition, source.applyPreparedStatementAtRaftEntry(a, 22, target, .{ .term = 1, .index = 3 }, bytes, terminal));
-        try source.applyPreparedStatementAtRaftEntry(a, 21, target, .{ .term = 1, .index = 3 }, bytes, terminal);
+        try std.testing.expectError(error.InvalidTimelinePosition, driveFixtureStatement(&source, 22, target, .{ .term = 1, .index = 3 }, bytes, false));
+        try driveFixtureStatement(&source, 21, target, .{ .term = 1, .index = 3 }, bytes, false);
         // Exercise a surviving range on a table-wide topology change.
         // Neither a freeze nor a release assigns a new document timestamp.
         var change = ordered.SealCommand{
@@ -4675,7 +4710,7 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         for (4..6) |index| {
             const encoded = try change.encode(a, target);
             defer a.free(encoded);
-            for (0..2) |_| try source.applyPreparedStatementAtRaftEntry(a, 21, target, .{ .term = 2, .index = index }, encoded, terminal);
+            for (0..2) |_| try driveFixtureStatement(&source, 21, target, .{ .term = 2, .index = index }, encoded, false);
             // Cold verification after losing the host's catalog and owner cache.
             source.deinit();
             source = kernel_owner_source.ProvisionedKernelOwnerSource.init(a, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
@@ -4716,18 +4751,7 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         defer a.free(prepare);
         for ([_][]const u8{ begin, prepare }, 6..) |command, index| {
             for (0..2) |_| {
-                var applied = for (0..2000) |_| {
-                    const result = source.applyReturningStatementAtRaftEntry(a, 21, target, .{ .term = 2, .index = index }, command, terminal) catch |err| switch (err) {
-                        error.RaftApplyWriterUnavailable => {
-                            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
-                            continue;
-                        },
-                        else => return err,
-                    };
-                    break result;
-                } else return error.ParticipantAdmissionTimeout;
-                defer applied.deinit(a);
-                try std.testing.expect(applied.rows == null and applied.participant_body != null);
+                try driveFixtureStatement(&source, 21, target, .{ .term = 2, .index = index }, command, true);
             }
         }
     }
