@@ -176,20 +176,23 @@ pub const Module = struct {
     /// The geometry and range a one-row decode step at `q.start` records
     /// with when the kernels read its position from the device (`run` and
     /// `appendReplay` with a `replay_position`): planned from the end of
-    /// the step's last page, as `hybrid_paged_kv.Cache.replayBinding`
-    /// plans from its capture bound, so every step whose cache ends in that
-    /// page launches the same grid, splits and scratch. The page fields
-    /// stay the step's own, which change once a page. Null where `run`
-    /// would refuse a replayed launch.
-    pub fn replayPlan(self: *const Module, ctx: *const Context, q: Query, range: Range) ?Replayed {
+    /// the page table, `table_pages` long, as
+    /// `hybrid_paged_kv.Cache.replayBinding` plans from its capture bound,
+    /// so every step reading the same table launches the same grid, splits
+    /// and scratch. Past the window the shared program derives the first
+    /// page from the position too. Null where `run` would refuse a replayed
+    /// launch.
+    pub fn replayPlan(self: *const Module, ctx: *const Context, q: Query, range: Range, table_pages: usize) ?Replayed {
         if (q.rows != 1 or q.start < 3 or range.page_tokens == 0 or range.visible_end != @as(usize, q.start) + 1) return null;
         if (q.window == 0 and range.first_page != 0) return null;
-        const end = std.math.mul(usize, range.first_page + range.page_count, range.page_tokens) catch return null;
+        if (table_pages < range.page_count) return null;
+        const end = std.math.mul(usize, range.first_page + table_pages, range.page_tokens) catch return null;
         if (end < range.visible_end or end > std.math.maxInt(u32)) return null;
         var query = q;
         query.start = @intCast(end - 1);
         var replay = range;
         replay.visible_end = end;
+        replay.page_count = table_pages;
         if (range.visible_start != 0) {
             // Past the window only the shared program takes a replayed
             // position (`run`).

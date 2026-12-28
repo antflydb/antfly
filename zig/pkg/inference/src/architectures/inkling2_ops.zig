@@ -892,10 +892,20 @@ const Step = struct {
                 id.* = @intCast(self.append.pageId(group, logical) orelse return error.InvalidKvRange);
             if (table.* == null or !std.mem.eql(i32, held.items, ids)) {
                 // On the raw backend, not `self.cb`: this tensor must outlive
-                // the forward that uploads it (see `Step.raw_cb`).
+                // the forward that uploads it (see `Step.raw_cb`). One table
+                // as long as the sequence's longest range holds the ids at a
+                // fixed address, so a recorded step reads every page's.
                 const fresh = (try self.raw_cb.fromConstantBytes(std.mem.sliceAsBytes(ids), .i32, &.{@intCast(ids.len)})) orelse return declinedAt(@src());
-                if (table.*) |old| self.raw_cb.free(old);
-                table.* = fresh;
+                defer self.raw_cb.free(fresh);
+                const capacity = try self.seq.pages.layout.pageCapacity(.full);
+                if (ids.len > capacity) return error.InvalidKvRange;
+                if (table.* == null) {
+                    const zeros = try self.allocator.alloc(i32, capacity);
+                    defer self.allocator.free(zeros);
+                    @memset(zeros, 0);
+                    table.* = (try self.raw_cb.fromConstantBytes(std.mem.sliceAsBytes(zeros), .i32, &.{@intCast(capacity)})) orelse return declinedAt(@src());
+                }
+                if (!try self.raw_cb.copyElements(&.{ .dst = table.*.?, .dst_first = 0, .src = fresh, .src_first = 0, .count = ids.len })) return declinedAt(@src());
                 held.clearRetainingCapacity();
                 try held.appendSlice(self.seq.allocator, ids);
             }
@@ -903,11 +913,9 @@ const Step = struct {
         }
     }
 
-    /// `seq.page_tables[group]`'s plan identity: stable most steps (reused
-    /// in place while the page assignment is unchanged), but `uploadPageIds`
-    /// above replaces it with a fresh tensor whenever the KV page table
-    /// grows (observed every ~16 tokens here, one page's worth) — the same
-    /// changing-address hazard `historyRole` guards against, just rarer.
+    /// `seq.page_tables[group]`'s plan identity: one tensor for the
+    /// sequence's life, which `uploadPageIds` rewrites in place when a page
+    /// opens.
     fn pageIdsRole(group_index: usize) u64 {
         return plan_mod.key("inkling2-page-ids", &.{group_index});
     }
@@ -1436,7 +1444,12 @@ pub fn stepRowsPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, a
         // recording, as the resident decoder keys its graphs by history
         // side, so a relaunch finds its inputs where the recording had them.
         const key = if (rows == 1 and features == null) plan_mod.key("inkling2-ops-step", &.{position & 1}) else plan_mod.key("inkling2-ops-step-rows", &.{ rows, @intFromBool(features != null) });
-        plan.beginStepWithExtra(key, position, position + rows, &.{position -| @as(usize, text.sliding_window_size)});
+        // The page fields of both groups' ranges move once a page; as step
+        // values they keep one recording across pages where the backend
+        // plans from the whole page table (`Sequence.page_tables`).
+        const full = try result.append.stagedRange(.full);
+        const sliding = try result.append.stagedRange(.sliding);
+        plan.beginStepWithExtra(key, position, position + rows, &.{ position -| @as(usize, text.sliding_window_size), full.page_count, sliding.first_page, sliding.page_count });
         var forward = plan.backend();
         var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &result.append, .position = @intCast(position), .rows = rows, .features = features };
         var detached: [visit_count][4]?CT = @splat(@splat(null));

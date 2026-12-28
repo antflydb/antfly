@@ -32775,11 +32775,11 @@ fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAt
     const rows: usize = q.rows;
     const channels: usize = @as(usize, q.kv_heads) * 128;
     // A decode step's row reads its cache row from the step's words and
-    // plans from its last page's end (`replayPlan`), so one recording
-    // serves every step until the page table moves. Any other launch at
+    // plans from its page table's end (`replayPlan`), so one recording
+    // serves every step reading that table. Any other launch at
     // the step's position bakes the position in.
     const replay: ?struct { bank: buffer_mod.DeviceBuffer, plan: relative.Replayed } = if (plan_frame_mod.stepScalars(self, q.start)) |bank|
-        if (self.relative_attention.replayPlan(&self.ctx, q, request.range)) |planned| .{ .bank = bank, .plan = planned } else broken: {
+        if (self.relative_attention.replayPlan(&self.ctx, q, request.range, tensorFromCt(request.page_ids).elem_count)) |planned| .{ .bank = bank, .plan = planned } else broken: {
             plan_frame_mod.breakStepFor(self, "relative attention shape");
             break :broken null;
         }

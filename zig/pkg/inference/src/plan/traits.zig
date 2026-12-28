@@ -240,9 +240,10 @@ pub fn stepOperands(comptime op: Op) []const []const u8 {
         .concatRows2D => &.{"#3"},
         // enc_seq: the live key rows of a cached prefix
         .crossAttention => &.{"#7"},
-        // The step's cache row and the visible key range; the range's page
-        // fields move once a page, by value.
-        .pagedRelativeAttention => &.{ "attention.start", "range.visible_start", "range.visible_end" },
+        // The step's cache row, the visible key range and its pages: a
+        // backend that reads the row from the device plans from the whole
+        // page table, so a new page changes no launch.
+        .pagedRelativeAttention => &.{ "attention.start", "range.visible_start", "range.visible_end", "range.first_page", "range.page_count" },
         .logScaledHeadNorm => &.{"position"},
         // A block drafter's position and its live key count.
         .headRmsRope => &.{"start"},
