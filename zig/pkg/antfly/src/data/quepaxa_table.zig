@@ -2746,10 +2746,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 var observed = try projection.observeSplitControl(self.peer.alloc, group);
                 defer observed.deinit(self.peer.alloc);
                 if (observed.terminal) |terminal| if (terminal.outcome == .finalized) {
-                    const budget = self.apply.write_source.catalog.budget(null);
-                    const catalog_deadline = budget.nowNs() +| (clock.deadline_ns.? -| clock.nowNs());
-                    var routing = (try catalog.authoritativeTableRoutingSnapshot(self.peer.alloc, self.apply.write_source.catalog, self.binding.table, catalog_deadline)) orelse
-                        return error.TopologyChanged;
+                    var routing = try captureFinalizedSplitRouting(self.peer.alloc, self.apply.write_source.catalog, self.binding.table, clock, cancellation);
                     defer routing.deinit(self.peer.alloc);
                     try self.requireFinalizedSourceRange(self.peer.alloc, &routing, observed);
                 };
@@ -5651,6 +5648,50 @@ test "QuePaxa coalesces ordered counter transforms without crossing a same-key b
     blocked.work.req = first.req;
     blocked.work.fence.catalog_revision += 1;
     try std.testing.expect(!batch.tryAppend(&blocked));
+}
+
+// Split validation continues the same quorum operation. Translate only
+// the remaining time into the catalog clock and keep cancellation active.
+fn captureFinalizedSplitRouting(alloc: std.mem.Allocator, source: catalog.CatalogSource, table: []const u8, clock: catalog.RoutingBudget, cancellation: types.CancellationToken) !catalog.AuthoritativeTableRoutingSnapshot {
+    const budget = source.requestBudget(.{ .deadline_ns = clock.deadline_ns, .deadline_io = clock.io, .cancellation = cancellation });
+    return (try catalog.captureTableRouting(alloc, source, table, budget, true)) orelse error.TopologyChanged;
+}
+
+test "QuePaxa mounted finalized split validation keeps the quorum deadline and cancellation" {
+    const Fixture = struct {
+        calls: usize = 0,
+        stop: std.atomic.Value(bool) = .init(false),
+        deadline: u64,
+
+        fn admin(_: *anyopaque) !metadata.AdminSnapshot {
+            return error.UnexpectedAdminRead;
+        }
+
+        fn freeAdmin(_: *anyopaque, _: *metadata.AdminSnapshot) void {}
+        fn freeRouting(_: *anyopaque, _: *metadata.CatalogRoutingSnapshot) void {}
+
+        fn capture(ptr: *anyopaque, table: []const u8, budget: catalog.RoutingBudget, authoritative: bool) !metadata.CatalogRoutingSnapshot {
+            const state: *@This() = @ptrCast(@alignCast(ptr));
+            state.calls += 1;
+            try std.testing.expect(authoritative);
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqual(@as(?u64, state.deadline), budget.deadline_ns);
+            state.stop.store(true, .release);
+            try budget.checkpoint();
+            return error.TestUnexpectedResult;
+        }
+    };
+    var fixture = Fixture{ .deadline = std.math.maxInt(u64) - 1 };
+    const source = catalog.CatalogSource{ .ptr = &fixture, .vtable = &.{
+        .admin_snapshot = Fixture.admin,
+        .free_admin_snapshot = Fixture.freeAdmin,
+        .table_routing_snapshot_with_budget = Fixture.capture,
+        .free_routing_snapshot = Fixture.freeRouting,
+    } };
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, captureFinalizedSplitRouting(std.testing.allocator, source, "docs", .{ .deadline_ns = 0 }, .none));
+    try std.testing.expectEqual(0, fixture.calls);
+    try std.testing.expectError(error.Canceled, captureFinalizedSplitRouting(std.testing.allocator, source, "docs", .{ .deadline_ns = fixture.deadline }, .fromAtomic(&fixture.stop)));
+    try std.testing.expectEqual(1, fixture.calls);
 }
 
 test "QuePaxa mounted delivered projection reuses only the unchanged unsplit quorum cut" {

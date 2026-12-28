@@ -13318,7 +13318,7 @@ pub const DataServer = struct {
         digest: [32]u8,
         route_digest: [32]u8,
 
-        fn validateDecisionOwner(self: *const @This(), next: @This(), group: u64, barrier: ?antfly.raft.ReadSafetyBarrier, deadline: u64) !void {
+        fn validateDecisionOwner(self: *const @This(), next: @This(), group: u64, barrier: ?antfly.raft.ReadSafetyBarrier, deadline: u64, cancellation: antfly.db.types.CancellationToken) !void {
             if (self.before.native != null or next.before.native != null) return error.ReadUnavailable;
             if (self.before.term != next.before.term or self.before.incarnation != next.before.incarnation or
                 self.before.local_mount != next.before.local_mount or self.before.local_catalog != next.before.local_catalog or
@@ -13341,15 +13341,17 @@ pub const DataServer = struct {
                     prior.configuration != current.configuration or !std.meta.eql(prior.incarnation, current.incarnation) or
                     (self.before.applied_index == next.before.applied_index and !std.meta.eql(prior.prefix, current.prefix)))
                     return error.ReadUnavailable;
-                if (self.before.applied_index != next.before.applied_index)
-                    try reads.validateRetainedProof(group, self.before, deadline, .none);
+                if (self.before.applied_index != next.before.applied_index) {
+                    try reads.validateRetainedProof(group, self.before, deadline, cancellation);
+                    try cancellation.check();
+                }
             } else if (next.before.quepaxa != null or barrier != null or self.before.term == 0 or self.before.incarnation == 0)
                 return error.ReadUnavailable;
         }
 
-        fn refreshDecision(self: *@This(), next: @This(), group: u64, barrier: ?antfly.raft.ReadSafetyBarrier, deadline: u64) !void {
+        fn refreshDecision(self: *@This(), next: @This(), group: u64, barrier: ?antfly.raft.ReadSafetyBarrier, deadline: u64, cancellation: antfly.db.types.CancellationToken) !void {
             if (!std.meta.eql(self.participant, next.participant)) return error.ReadUnavailable;
-            try self.validateDecisionOwner(next, group, barrier, deadline);
+            try self.validateDecisionOwner(next, group, barrier, deadline, cancellation);
             self.before = next.before;
             self.probe = next.probe;
             self.replay_sequence = next.replay_sequence;
@@ -13560,8 +13562,14 @@ pub const DataServer = struct {
                     .mounted => |mounted| mounted.readSafetyBarrier(),
                     .raft => null,
                 } else null;
+                // A retained prefix may require a fresh quorum round. Borrow
+                // both guards only for this synchronous owner validation.
+                const guards = antfly.public_api.table_catalog.AdmissionCancellation{
+                    .request = route.visibility_cancellation,
+                    .admission = fence.admission_cancellation,
+                };
                 if (!std.meta.eql(sample.participant, refreshed.participant)) {
-                    try sample.validateDecisionOwner(refreshed, group_id, barrier, probe_deadline);
+                    try sample.validateDecisionOwner(refreshed, group_id, barrier, probe_deadline, guards.token());
                     const observed = refreshed.participant orelse return error.ReadUnavailable;
                     // Recovery may have won the race while we read the other
                     // participants. Discard the plan even if proof fails.
@@ -13570,7 +13578,7 @@ pub const DataServer = struct {
                     }
                     return error.ReadUnavailable;
                 }
-                try sample.refreshDecision(refreshed, group_id, barrier, probe_deadline);
+                try sample.refreshDecision(refreshed, group_id, barrier, probe_deadline, guards.token());
             }
         }
         return .{ .proposal = sample };
@@ -32392,6 +32400,7 @@ pub const DataServer = struct {
                 }
                 const barrier = mounted.readSafetyBarrier();
                 try barrier.vtable.validate_frozen.?(barrier.ptr, group_id, cut.proof, deadline_ns, cancellation);
+                try cancellation.check();
                 if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
                 return .{
                     .participant = cut.observed.participant orelse return error.ReadUnavailable,
@@ -76089,10 +76098,10 @@ fn consumerTests() type {
                     7 => changed.route_digest = @splat(17),
                     else => changed.before.local_catalog = 9,
                 }
-                try std.testing.expectError(error.ReadUnavailable, original.refreshDecision(changed, 2, null, 0));
+                try std.testing.expectError(error.ReadUnavailable, original.refreshDecision(changed, 2, null, 0, .none));
                 try std.testing.expectEqual(10, original.before.applied_index);
             }
-            try original.refreshDecision(advanced, 2, null, 0);
+            try original.refreshDecision(advanced, 2, null, 0, .none);
             try std.testing.expectEqual(11, original.before.applied_index);
             try std.testing.expectEqual(T.tick(8), original.probe.progress.closed);
 
@@ -76100,14 +76109,21 @@ fn consumerTests() type {
             const History = struct {
                 calls: usize = 0,
                 available: bool = false,
+                stop: ?*std.atomic.Value(bool) = null,
 
                 fn wait(_: *anyopaque, _: u64, _: []const u8) anyerror!void {
                     return error.UnexpectedReadIndex;
                 }
-                fn validate(ptr: *anyopaque, group: u64, proof: Barrier.FrozenProof, deadline: ?u64, _: antfly.db.types.CancellationToken) anyerror!void {
+                fn validate(ptr: *anyopaque, group: u64, proof: Barrier.FrozenProof, deadline: ?u64, cancellation: antfly.db.types.CancellationToken) anyerror!void {
                     const state: *@This() = @ptrCast(@alignCast(ptr));
                     state.calls += 1;
                     try std.testing.expect(group == 2 and proof.applied_index == 11 and deadline == 99);
+                    if (state.stop) |signal| {
+                        try cancellation.check();
+                        // The quorum can finish successfully as the worker closes.
+                        signal.store(true, .release);
+                        try std.testing.expect(cancellation.isCancelled());
+                    }
                     if (!state.available) return error.ReadUnavailable;
                 }
             };
@@ -76116,8 +76132,8 @@ fn consumerTests() type {
             var mounted = original;
             mounted.probe.progress.position.term = 5;
             mounted.before = .{ .applied_index = 11, .quepaxa = .{ .mount_generation = 3, .incarnation = @splat(2), .configuration = 5, .prefix = @splat(9) } };
-            try std.testing.expectError(error.ReadUnavailable, original.refreshDecision(mounted, 2, barrier, 99));
-            try mounted.refreshDecision(mounted, 2, barrier, 99);
+            try std.testing.expectError(error.ReadUnavailable, original.refreshDecision(mounted, 2, barrier, 99, .none));
+            try mounted.refreshDecision(mounted, 2, barrier, 99, .none);
             for (0..4) |i| {
                 var changed = mounted;
                 switch (i) {
@@ -76126,19 +76142,25 @@ fn consumerTests() type {
                     2 => changed.before.quepaxa.?.incarnation = @splat(1),
                     else => changed.before.quepaxa.?.prefix = @splat(8),
                 }
-                try std.testing.expectError(error.ReadUnavailable, mounted.refreshDecision(changed, 2, barrier, 99));
+                try std.testing.expectError(error.ReadUnavailable, mounted.refreshDecision(changed, 2, barrier, 99, .none));
             }
             try std.testing.expectEqual(0, history.calls);
             var later = mounted;
             later.before.applied_index += 1;
             later.probe.progress.position.index += 1;
             later.before.quepaxa.?.prefix = @splat(10);
-            try std.testing.expectError(error.ReadUnavailable, mounted.refreshDecision(later, 2, barrier, 99));
+            try std.testing.expectError(error.ReadUnavailable, mounted.refreshDecision(later, 2, barrier, 99, .none));
             try std.testing.expectEqual(11, mounted.before.applied_index);
             history.available = true;
-            try mounted.refreshDecision(later, 2, barrier, 99);
+            var closing = std.atomic.Value(bool).init(false);
+            history.stop = &closing;
+            try std.testing.expectError(error.Canceled, mounted.refreshDecision(later, 2, barrier, 99, .fromAtomic(&closing)));
+            try std.testing.expectEqual(11, mounted.before.applied_index);
+            try std.testing.expectEqual(11, mounted.probe.progress.position.index);
+            history.stop = null;
+            try mounted.refreshDecision(later, 2, barrier, 99, .none);
             try std.testing.expectEqual(12, mounted.before.applied_index);
-            try std.testing.expectEqual(2, history.calls);
+            try std.testing.expectEqual(3, history.calls);
         }
 
         test "statement protocol preflight shares one authoritative route per roster" {

@@ -437,6 +437,8 @@ for required in \
     "QuePaxa scheduled voters cannot occupy every worker behind a stalled shard" \
     "QuePaxa routed rows survive a linked owner restart" \
     "QuePaxa mounted baseline checks exact prefix and recovers a lost protocol response" \
+    "QuePaxa mounted finalized split validation keeps the quorum deadline and cancellation" \
+    "QuePaxa mounted delivered projection reuses only the unchanged unsplit quorum cut" \
     "QuePaxa two mounted groups isolate a withheld storage completion" \
     "QuePaxa two mounted groups expire an orphaned prepare after coordinator replacement" \
     "QuePaxa two mounted groups recover a decision after coordinator replacement" \
