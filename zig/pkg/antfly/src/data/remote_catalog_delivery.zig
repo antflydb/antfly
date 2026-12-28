@@ -225,71 +225,80 @@ pub fn deliver(
     return result;
 }
 
-test "remote metadata mutation failover preserves ambiguous and deterministic outcomes" {
-    for ([_]Options{ .{}, .{ .retry = .conditional }, .{ .retry = .contended }, .{ .retry = .coordinator } }) |options| {
-        try std.testing.expect(options.canTryNext(error.NotLeader));
-        try std.testing.expect(options.canTryNext(error.RaftMutationRequestNotSent));
-        try std.testing.expectEqual(options.retry == .conditional or options.retry == .contended, options.canTryNext(error.MetadataMutationNotApplied));
-        for ([_]anyerror{ error.MetadataMutationOutcomeUnknown, error.TableNotFound, error.TableAlreadyExists, error.OutOfMemory, error.Timeout, error.DeadlineExceeded }) |err|
-            try std.testing.expect(!options.canTryNext(err));
-    }
-}
-
-test "remote metadata mutation discovery preserves forwarding budget for the configured leader" {
-    const follower_one = antfly.metadata_api.MetadataRuntimeTopology{
-        .metadata_group_id = 9,
-        .metadata_raft_local_node_id = 1,
-        .metadata_raft_role = "follower",
-        .metadata_raft_leader_id = 3,
-    };
-    const follower_two = antfly.metadata_api.MetadataRuntimeTopology{
-        .metadata_group_id = 9,
-        .metadata_raft_local_node_id = 2,
-        .metadata_raft_role = "follower",
-        .metadata_raft_leader_id = 3,
-    };
-    const leader = antfly.metadata_api.MetadataRuntimeTopology{
-        .metadata_group_id = 9,
-        .metadata_raft_local_node_id = 3,
-        .metadata_raft_role = "leader",
-        .metadata_raft_leader_id = 3,
-    };
-    const leaderless = antfly.metadata_api.MetadataRuntimeTopology{
-        .metadata_group_id = 9,
-        .metadata_raft_local_node_id = 1,
-        .metadata_raft_role = "candidate",
-        .metadata_raft_leader_id = null,
-    };
-
-    var fallback_storage: [3]usize = undefined;
-    var discovery = EndpointDiscovery.init(&fallback_storage);
-    var delivery_order: [3]usize = undefined;
-    var delivery_count: usize = 0;
-    for ([_]antfly.metadata_api.MetadataRuntimeTopology{ follower_one, follower_two, leader }, 0..) |status, index| {
-        if (discovery.observe(index, status)) |preferred_index| {
-            delivery_order[delivery_count] = preferred_index;
-            delivery_count += 1;
+// Both data runtime roots import this module. The delivery checks use
+// only the client contract and belong to the consumer test executable.
+const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
+    @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "remote metadata mutation failover preserves ambiguous and deterministic outcomes" {
+        for ([_]Options{ .{}, .{ .retry = .conditional }, .{ .retry = .contended }, .{ .retry = .coordinator } }) |options| {
+            try std.testing.expect(options.canTryNext(error.NotLeader));
+            try std.testing.expect(options.canTryNext(error.RaftMutationRequestNotSent));
+            try std.testing.expectEqual(options.retry == .conditional or options.retry == .contended, options.canTryNext(error.MetadataMutationNotApplied));
+            for ([_]anyerror{ error.MetadataMutationOutcomeUnknown, error.TableNotFound, error.TableAlreadyExists, error.OutOfMemory, error.Timeout, error.DeadlineExceeded }) |err|
+                try std.testing.expect(!options.canTryNext(err));
         }
     }
-    for (discovery.fallbacks()) |fallback_index| {
-        delivery_order[delivery_count] = fallback_index;
-        delivery_count += 1;
+
+    test "remote metadata mutation discovery preserves forwarding budget for the configured leader" {
+        const follower_one = antfly.metadata_api.MetadataRuntimeTopology{
+            .metadata_group_id = 9,
+            .metadata_raft_local_node_id = 1,
+            .metadata_raft_role = "follower",
+            .metadata_raft_leader_id = 3,
+        };
+        const follower_two = antfly.metadata_api.MetadataRuntimeTopology{
+            .metadata_group_id = 9,
+            .metadata_raft_local_node_id = 2,
+            .metadata_raft_role = "follower",
+            .metadata_raft_leader_id = 3,
+        };
+        const leader = antfly.metadata_api.MetadataRuntimeTopology{
+            .metadata_group_id = 9,
+            .metadata_raft_local_node_id = 3,
+            .metadata_raft_role = "leader",
+            .metadata_raft_leader_id = 3,
+        };
+        const leaderless = antfly.metadata_api.MetadataRuntimeTopology{
+            .metadata_group_id = 9,
+            .metadata_raft_local_node_id = 1,
+            .metadata_raft_role = "candidate",
+            .metadata_raft_leader_id = null,
+        };
+
+        var fallback_storage: [3]usize = undefined;
+        var discovery = EndpointDiscovery.init(&fallback_storage);
+        var delivery_order: [3]usize = undefined;
+        var delivery_count: usize = 0;
+        for ([_]antfly.metadata_api.MetadataRuntimeTopology{ follower_one, follower_two, leader }, 0..) |status, index| {
+            if (discovery.observe(index, status)) |preferred_index| {
+                delivery_order[delivery_count] = preferred_index;
+                delivery_count += 1;
+            }
+        }
+        for (discovery.fallbacks()) |fallback_index| {
+            delivery_order[delivery_count] = fallback_index;
+            delivery_count += 1;
+        }
+        try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 0, 1 }, delivery_order[0..delivery_count]);
+
+        var driver = antfly.public_api.raft_mutation_forwarding.AbsoluteDriver.init(2_000 * std.time.ns_per_ms);
+        const forwarding = driver.nextContext(1_000 * std.time.ns_per_ms, 50 * std.time.ns_per_ms).?;
+        driver.recordDelivered(forwarding);
+        try std.testing.expectEqual(@as(u8, 1), driver.forwards_remaining);
+
+        var follower_only_storage: [2]usize = undefined;
+        var follower_only = EndpointDiscovery.init(&follower_only_storage);
+        try std.testing.expect(follower_only.observe(7, follower_one) == null);
+        try std.testing.expect(follower_only.observe(8, follower_two) == null);
+        try std.testing.expectEqualSlices(usize, &[_]usize{ 7, 8 }, follower_only.fallbacks());
+
+        var leaderless_storage: [1]usize = undefined;
+        var leaderless_discovery = EndpointDiscovery.init(&leaderless_storage);
+        try std.testing.expect(leaderless_discovery.observe(9, leaderless) == null);
+        try std.testing.expectEqualSlices(usize, &[_]usize{9}, leaderless_discovery.fallbacks());
     }
-    try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 0, 1 }, delivery_order[0..delivery_count]);
+};
 
-    var driver = antfly.public_api.raft_mutation_forwarding.AbsoluteDriver.init(2_000 * std.time.ns_per_ms);
-    const forwarding = driver.nextContext(1_000 * std.time.ns_per_ms, 50 * std.time.ns_per_ms).?;
-    driver.recordDelivered(forwarding);
-    try std.testing.expectEqual(@as(u8, 1), driver.forwards_remaining);
-
-    var follower_only_storage: [2]usize = undefined;
-    var follower_only = EndpointDiscovery.init(&follower_only_storage);
-    try std.testing.expect(follower_only.observe(7, follower_one) == null);
-    try std.testing.expect(follower_only.observe(8, follower_two) == null);
-    try std.testing.expectEqualSlices(usize, &[_]usize{ 7, 8 }, follower_only.fallbacks());
-
-    var leaderless_storage: [1]usize = undefined;
-    var leaderless_discovery = EndpointDiscovery.init(&leaderless_storage);
-    try std.testing.expect(leaderless_discovery.observe(9, leaderless) == null);
-    try std.testing.expectEqualSlices(usize, &[_]usize{9}, leaderless_discovery.fallbacks());
+comptime {
+    if (@import("builtin").is_test) _ = consumer_tests;
 }
