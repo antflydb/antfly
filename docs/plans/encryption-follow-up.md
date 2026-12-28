@@ -17,9 +17,60 @@ behavior.
   Exercise repair and reprocessing after a table is replaced under the same
   name. Check both the HTTP status response and deferred work on the physical
   writer. Earlier row-move tests cover a different authorization boundary.
-- [ ] Verify that changing a scanned generation or the managed catalog
+- [x] Verify that changing a scanned generation or the managed catalog
   blocks key retirement. Repeat with a fresh inventory and confirm that
-  every retained copy is accounted for before approving retirement.
+  every retained copy is accounted for before approving retirement. See
+  [retained-file and catalog checks](#retained-file-and-catalog-checks).
+
+### Maintenance ownership on the merged code
+
+On December 28 UTC, the Zig sources at `ff15a3270c` passed 405 test
+executions on macOS arm64 with Zig 0.17.0, including both sides of the
+compiled storage boundary. No tests skipped, failed or leaked. The run
+used Debug with `-Dstrip=true -Dmetal=false -Dcuda=false -j1` and these
+targets.
+
+- `antfly-api-artifact-http-test` rejected a repair or reprocessing
+  job when the original table ID no longer matched. Catalog-backed jobs
+  with no recorded owner also failed without an HTTP principal.
+- `antfly-artifact-execution-policy-local-api-test` and `antfly-privacy-test`
+  checked cursor identity and the owner attached to a privacy scan.
+- `antfly-storage-owner-test` with
+  `-Dstorage-owner-test-filter="opaque storage owner rejects detached artifact jobs"`
+  exercised the [compiled writer](../../zig/pkg/antfly/src/storage/kernel_owner_test.zig).
+  It rejected stale repair and scan requests, deferred submissions and
+  both extraction and invocation observations.
+
+At `2d9b607941` all 276 [architecture checks](../../scripts/ci/test_zig_scratch_policy.py)
+passed. They include the coordinator handoff for ordinary repair, durable
+cancellation and reprocessing. A changed physical owner stops a deferred
+page before the caller can record an individual document failure.
+
+### Retained-file and catalog checks
+
+At `8236b9601f`, the [native lifecycle tests](../../scripts/test_managed_lifecycle.py)
+ran on macOS arm64 with Python 3.12.11 and the stripped Debug SDK
+`56a54f87d386`. All four combinations of table type and inventory change
+passed. The two existing cold rewrap tests passed alongside them. The
+combined run of `test_managed_lifecycle.py`, `test_recovery_authority.py`
+and `test_verify_key_retirement_evidence.py` passed 2,870 tests in
+349 seconds with the same SDK and stripped Debug CLI `50a1b7ccd337`.
+
+| Change during inspection | Result on the next complete scan |
+|---|---|
+| Replace the closed predecessor with identical encrypted bytes on a new inode | The original inspection failed. Reopening authenticated both versions. They shared a file ID and required different wrapping keys. |
+| Create a second managed table after the initial catalog read | The original inspection failed. The fresh scan covered both active tables and the retained predecessor. |
+
+The [fleet tests](../../scripts/test_verify_key_retirement_evidence.py)
+also changed an active or retained file after the local scan and before
+the final decision. Each interrupted decision and each stale retry returned
+`unverified` without a dependency manifest. Updating only the tree digest
+still failed when a third file lacked a descriptor. Including that file
+accounted for all six file and field dependencies and identified the sole
+remaining use of the retirement key. After removal, the verifier required
+a matching reclaim receipt before reporting `verified_clear`. The other
+retained predecessor stayed in the manifest. These cases use synthetic
+fleet inventories and do not authorize retirement in a hosted environment.
 
 ## December 28 UTC local qualification summary
 
