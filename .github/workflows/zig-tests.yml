@@ -912,6 +912,9 @@ jobs:
             -Dtest-filter='data raft apply store verifies transfer keys'
           zig build antfly-raft-storage-test "${flags[@]}" \
             -Dtest-filter='raft snapshot rewrap authenticates source and retry'
+          # Exercise real voter probes, the restore decoder floor and the
+          # HTTP distinction between rejected and uncertain index changes.
+          zig build quepaxa-http-test antfly-index-alias-http-test "${flags[@]}"
 
       - name: Check offline standby recovery and verifier archive admission
         if: needs.changes.outputs.zig_tests == 'true'
@@ -921,6 +924,7 @@ jobs:
         run: |
           test -x "$ANTFLY_BIN"
           uv run --locked --project zig/e2e/antfly python -m pytest -q \
+            zig/e2e/antfly/test_catalog_mutations.py \
             zig/e2e/antfly/test_released_root_proofs.py \
             zig/e2e/antfly/test_checkpoint_verifier_archive.py \
             zig/e2e/antfly/test_standby.py::test_standby_auth_seed_offline_retirement

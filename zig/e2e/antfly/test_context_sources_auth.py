@@ -1116,8 +1116,10 @@ def test_artifact_row_filter_checks_bound_source_image(
     ordered = source_kind in ("ordered", "truncated")
     exhaustive = source_kind not in ("graph", "truncated")
     if source_kind == "graph":
-        api.post(
-            "/tables/row_sources/indexes/links",
+        create_index_with_retry(
+            api,
+            "row_sources",
+            "links",
             {"type": "graph", "edge_types": [{"name": "cites", "field": "links"}]},
         )
         api.batch_write(
@@ -1658,8 +1660,10 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             }
         }
         if uses_graph:
-            api.post(
-                "/tables/ranked_articles/indexes/links",
+            create_index_with_retry(
+                api,
+                "ranked_articles",
+                "links",
                 {"type": "graph", "edge_types": [{"name": "cites"}]},
             )
             for start, target in (("start", "middle"), ("middle", "article")):
@@ -1708,8 +1712,10 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             _enrichment(echo_generator, {"reference": reference}),
         )
         if generated_index:
-            api.post(
-                "/tables/ranked_inputs/indexes/notes",
+            create_index_with_retry(
+                api,
+                "ranked_inputs",
+                "notes",
                 {
                     "type": "full_text",
                     "sources": [{"artifact": "note", "field": "statement"}],
@@ -1859,8 +1865,10 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             },
         ),
     )
-    api.post(
-        "/tables/ranked_descendants/indexes/digest_search",
+    create_index_with_retry(
+        api,
+        "ranked_descendants",
+        "digest_search",
         {
             "type": "full_text",
             "sources": [{"artifact": "digest", "field": "statement"}],
@@ -2235,8 +2243,10 @@ def test_hierarchy_unit_scope_preserves_independent_source_grants(
             "chunk_overlap": 50,
         },
     )
-    api.post(
-        "/tables/unit_outputs/indexes/page_text",
+    create_index_with_retry(
+        api,
+        "unit_outputs",
+        "page_text",
         {"type": "full_text", "field": "text", "artifact_name": "chunks"},
     )
     pdf = (
@@ -2345,8 +2355,10 @@ def test_hierarchy_member_hint_requires_source_access(
             },
         ),
     )
-    api.post(
-        "/tables/member_outputs/indexes/brief_text",
+    create_index_with_retry(
+        api,
+        "member_outputs",
+        "brief_text",
         {
             "type": "full_text",
             "sources": [{"artifact": "brief", "field": "statement"}],
@@ -4339,8 +4351,10 @@ def _check_manual_match(api, path, *, allowed, marker, target_table=None):
 
 def _ranked_graph_source(api, generator):
     """Generate one ranked note from a walk whose middle hop can be revoked."""
-    api.post(
-        "/tables/inputs/indexes/links",
+    create_index_with_retry(
+        api,
+        "inputs",
+        "links",
         {"type": "graph", "edge_types": [{"name": "cites"}]},
     )
     rows = {"end": {"org": "permitted", "title": "protected moon reference"}}
@@ -4374,8 +4388,10 @@ def _ranked_graph_source(api, generator):
         "/tables/notes/artifacts/note/enrichment",
         _enrichment(generator, {"reference": {"query": walk, "fields": ["title"]}}),
     )
-    api.post(
-        "/tables/notes/indexes/lookup",
+    create_index_with_retry(
+        api,
+        "notes",
+        "lookup",
         {
             "type": "full_text",
             "sources": [{"artifact": "note", "field": "statement"}],
@@ -4431,8 +4447,51 @@ def _check_ranked_graph_path(api, *, middle):
     assert {node["key"] for node in nodes} == ({"middle", "end"} if middle else set())
 
 
+def _check_ranked_note(api, revoked):
+    """Read the generated ranking input directly under the same credential."""
+    base = "/tables/notes/documents/note"
+    row = api.request_raw("GET", base + "?fields=body,_artifacts.note")
+    report = api.request_raw("GET", base + "/artifacts/note/dependencies")
+    ranked = api.request_raw(
+        "POST",
+        "/tables/notes/query",
+        json={
+            "full_text_index": "lookup",
+            "full_text_search": {"field": "statement", "match": "moon"},
+            "highlight": {"fields": ["statement"]},
+            "limit": 1,
+        },
+    )
+    assert "row_digest" not in report.text and "evidence_ref" not in report.text
+    # Losing the briefs' other input cannot remove access to the note.
+    if revoked is None or revoked == "edge_inputs":
+        for response in (row, report, ranked):
+            assert response.status_code == 200
+        note = row.json()
+        assert note["body"] == "context"
+        assert "protected moon reference" in (_statement_from_row(note, "note") or "")
+        inputs = report.json()["versions"][-1]["inputs"]
+        assert {source["key"] for source in inputs} == {"middle", "end"}
+        _assert_artifact_highlight(ranked.json(), "note", "note", "moon")
+        return
+
+    if revoked == "notes":
+        assert row.status_code == 403
+        assert '"body"' not in row.text and '"_artifacts"' not in row.text
+    else:
+        # The graph source or only its middle hop is hidden. The ranking
+        # table remains readable but its generated statement must disappear.
+        assert row.status_code == 200
+        assert row.json() == {"body": "context"}
+    assert report.status_code == (404 if revoked == "middle" else 403)
+    assert "versions" not in report.text
+    assert "moon" not in row.text and "moon" not in report.text
+    _assert_query_withheld(ranked, ("moon", "af1:asset:"))
+
+
 def _check_ranked_graph_impact(api, output, keys, *, revoked=None):
-    """Check each direct reverse edge from the graph through the ranked note to both briefs."""
+    """Check the note and each reverse edge from the graph to both briefs."""
+    _check_ranked_note(api, revoked)
     # The ranked snapshot records the hit by its artifact ID.
     ranked = "af1:asset:" + _artifact_identity("note", "note")
     note = [("notes", "note", "note")]
@@ -5216,7 +5275,9 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     assert "brief" not in api.get(path).get("_artifacts", {})
     denied(inherited)
     _restart_artifact_cluster(api)
-    denied(cold=isinstance(api, _QuePaxaArtifactApi))
+    # Both backends can register before the first distributed graph read.
+    # Only the public control may wait for the cold readiness envelope.
+    denied(cold=True)
     denied(inherited)
     if ranked_graph:
         check_ranked_chain(403, revoked="edge_inputs")
@@ -5295,8 +5356,10 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
             assert row["end_key"] is None or key < row["end_key"]
 
     forms = {"logical": table, "physical": physical, "local": None}
-    api.post(
-        f"/tables/{table}/indexes/manual",
+    create_index_with_retry(
+        api,
+        table,
+        "manual",
         {"type": "graph", "edge_types": [{"name": name} for name in forms]},
     )
     edges = {}
@@ -5498,8 +5561,10 @@ def test_graph_target_rechecks_its_own_artifact_sources(
             "sync_level": "enrichments",
         },
     )
-    api.post(
-        "/tables/links/indexes/manual",
+    create_index_with_retry(
+        api,
+        "links",
+        "manual",
         {
             "type": "graph",
             "edge_types": [
@@ -6247,8 +6312,10 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator, request):
                 },
             ),
         )
-        api.post(
-            "/tables/answers/indexes/brief_search",
+        create_index_with_retry(
+            api,
+            "answers",
+            "brief_search",
             {
                 "type": "full_text",
                 "sources": [{"artifact": "brief", "field": "statement"}],
@@ -6987,8 +7054,10 @@ def _exercise_restore_binding(
             )
 
     seed(source, sources, "full_text")
-    api.post(
-        f"/tables/{output}/indexes/brief_search",
+    create_index_with_retry(
+        api,
+        output,
+        "brief_search",
         {"type": "full_text", "sources": [{"artifact": "brief", "field": "statement"}]},
     )
     if cluster is not None:
@@ -7231,8 +7300,10 @@ def test_vector_backfill_with_unrelated_rows(
             },
         },
     )
-    api.post(
-        "/tables/historical/indexes/semantic",
+    create_index_with_retry(
+        api,
+        "historical",
+        "semantic",
         {
             "type": "embeddings",
             # Title-only documents are intentional. Strict coverage would

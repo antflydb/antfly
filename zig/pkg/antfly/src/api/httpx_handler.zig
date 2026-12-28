@@ -16031,28 +16031,34 @@ pub const AntflyApiHandler = struct {
             @import("index_aliases.zig").remove(self.api_server, ctx.allocator, table, name, ctx.header("If-Match"), operationContext(ctx, identity))
         else
             @import("index_aliases.zig").executeObserved(self.api_server, ctx.allocator, table, name, body, operationContext(ctx, identity), &observed_etag);
-        const response = result catch |err| {
-            if (err == error.MetadataMutationOutcomeUnknown) {
-                try ctx.setHeader(metadata_http_routes.Routes.raft_mutation_outcome_header, metadata_http_routes.Routes.raft_mutation_outcome_unknown);
-                try ctx.setHeader("Retry-After", "1");
-            }
-            return jsonErrorResponse(ctx, switch (err) {
-                error.TableNotFound, error.IndexNotFound, error.IndexAliasNotFound, error.NotFound => 404,
-                error.InvalidIndexAliasRequest => 400,
-                error.HAReadOnlyStandby, error.HAFencedPrimary, error.HAPromotedStandbyRequiresPrimaryOpen => 409,
-                error.IndexAliasPreconditionRequired => 428,
-                error.IndexAliasPreconditionFailed => 412,
-                error.MetadataTopologyCommandTooLarge, error.IndexAliasNameConflict, error.IndexAliasExpectedIndexMismatch, error.IndexAliasIdempotencyConflict, error.IncompatibleIndexAliasTarget, error.IndexAliasGraphConflict, error.IndexReferencedByAlias, error.IndexAliasTargetNotReady, error.IndexAliasReceiptCapacity, error.TableGenerationChanged, error.TableTransitionActive, error.VectorMigrationActive, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings, error.Conflict => 409,
-                error.UnsupportedOperation, error.IndexAliasProtocolUpgradeRequired, error.TableTopologyProtocolUpgradeRequired => 501,
-                error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress, error.MetadataLinearizableReadTimeout, error.MetadataMutationOutcomeUnknown => 503,
-                error.Canceled, error.Cancelled => 499,
-                error.DeadlineExceeded => 504,
-                else => 500,
-            }, @errorName(err));
-        };
+        const response = result catch |err| return indexAliasRequestError(ctx, err);
         defer ctx.allocator.free(response);
         if (observed_etag) |tag| try ctx.setHeader("ETag", tag);
         return jsonResponse(ctx, 200, response);
+    }
+
+    fn indexAliasRequestError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        if (err == error.MetadataMutationOutcomeUnknown or err == error.MetadataMutationNotApplied) {
+            const wire = metadata_http_routes.Routes;
+            try ctx.setHeader(wire.raft_mutation_outcome_header, if (err == error.MetadataMutationNotApplied)
+                wire.raft_mutation_outcome_not_applied
+            else
+                wire.raft_mutation_outcome_unknown);
+            try ctx.setHeader("Retry-After", "1");
+        }
+        return jsonErrorResponse(ctx, switch (err) {
+            error.TableNotFound, error.IndexNotFound, error.IndexAliasNotFound, error.NotFound => 404,
+            error.InvalidIndexAliasRequest => 400,
+            error.HAReadOnlyStandby, error.HAFencedPrimary, error.HAPromotedStandbyRequiresPrimaryOpen => 409,
+            error.IndexAliasPreconditionRequired => 428,
+            error.IndexAliasPreconditionFailed => 412,
+            error.MetadataTopologyCommandTooLarge, error.IndexAliasNameConflict, error.IndexAliasExpectedIndexMismatch, error.IndexAliasIdempotencyConflict, error.IncompatibleIndexAliasTarget, error.IndexAliasGraphConflict, error.IndexReferencedByAlias, error.IndexAliasTargetNotReady, error.IndexAliasReceiptCapacity, error.TableGenerationChanged, error.TableTransitionActive, error.VectorMigrationActive, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings, error.Conflict => 409,
+            error.UnsupportedOperation, error.IndexAliasProtocolUpgradeRequired, error.TableTopologyProtocolUpgradeRequired => 501,
+            error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress, error.MetadataLinearizableReadTimeout, error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown => 503,
+            error.Canceled, error.Cancelled => 499,
+            error.DeadlineExceeded => 504,
+            else => 500,
+        }, @errorName(err));
     }
 
     pub fn getTableIndexAlias(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, alias_name: []const u8) !httpx.Response {
@@ -17565,6 +17571,30 @@ test "httpx index alias routes register with the generated API" {
     try handler.initRuntime(a);
     defer handler.deinitRuntime();
     try handler.registerRoutes(&server);
+}
+
+test "httpx index alias distinguishes superseded metadata from an unknown result" {
+    var request = try httpx.Request.init(std.testing.allocator, .PUT, "/tables/docs/index-aliases/live");
+    defer request.deinit();
+    const wire = metadata_http_routes.Routes;
+    for ([_]anyerror{ error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown, error.TableGenerationChanged }) |failure| {
+        var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try AntflyApiHandler.indexAliasRequestError(&ctx, failure);
+        defer response.deinit();
+        const outcome = response.headers.get(wire.raft_mutation_outcome_header);
+        if (failure == error.TableGenerationChanged) {
+            try std.testing.expectEqual(@as(u16, 409), response.status.code);
+            try std.testing.expect(outcome == null);
+            continue;
+        }
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        try std.testing.expectEqualStrings("1", response.headers.get("retry-after").?);
+        try std.testing.expectEqualStrings(if (failure == error.MetadataMutationNotApplied)
+            wire.raft_mutation_outcome_not_applied
+        else
+            wire.raft_mutation_outcome_unknown, outcome.?);
+    }
 }
 
 test "httpx index alias GET permits readers and mutations require table admin and conditional deletion" {
