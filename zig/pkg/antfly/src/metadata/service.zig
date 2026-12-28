@@ -15704,6 +15704,17 @@ pub const MetadataHttpService = struct {
         _ = try self.ensureLinearizableReadMode(request, hasRequestControl(request));
     }
 
+    /// Waiting for ReadIndex must not contend with the owner servicing it.
+    /// Only standalone hosts drive the runtime on the request thread. Recheck
+    /// after admission in case a managed owner registered while we waited.
+    fn progressReadBarrier(self: *MetadataHttpService, request: api_operation.RequestContext, passive: bool) !?MetadataRaftDiagnosticsSnapshot {
+        if (self.proposal_progress_driver.notifyManagedOwner() or passive) return null;
+        try self.lockRuntimeForRequest(request);
+        defer self.unlockRuntime();
+        if (!try self.runRequestRaftProgressLocked()) return null;
+        return self.raftDiagnosticsSnapshotLocked();
+    }
+
     fn ensureLinearizableReadMode(
         self: *MetadataHttpService,
         request: api_operation.RequestContext,
@@ -15746,25 +15757,15 @@ pub const MetadataHttpService = struct {
                         },
                         else => return err,
                     };
+                    // Keep the last submission in timeout diagnostics even
+                    // when all later polls only notify the managed owner.
+                    latest_raft_diagnostics_snapshot = self.raftDiagnosticsSnapshotLocked();
                 }
                 next_request_ns = now_ns + retry_ns;
                 retry_ns = @min(retry_ns * 2, linearizable_metadata_read_max_retry_ns);
             }
-            var raft_diagnostics_snapshot: MetadataRaftDiagnosticsSnapshot = .{};
-            var drove_progress = false;
-            if (passive) {
-                _ = self.proposal_progress_driver.notifyManagedOwner();
-            } else {
-                self.lockRuntime();
-                defer self.unlockRuntime();
-                // Registered runtimes coalesce a wake instead of persisting
-                // on the request thread. Standalone callers retain their
-                // fallback drain without advancing election time.
-                drove_progress = try self.runRequestRaftProgressLocked();
-                raft_diagnostics_snapshot = self.raftDiagnosticsSnapshotLocked();
+            if (try self.progressReadBarrier(request, passive)) |raft_diagnostics_snapshot| {
                 latest_raft_diagnostics_snapshot = raft_diagnostics_snapshot;
-            }
-            if (drove_progress) {
                 raft_rounds += 1;
                 if (raft_diagnostics_snapshot.last_runtime_round) |round| {
                     if (round.elapsed_ns > slowest_round.elapsed_ns) slowest_round = round;
@@ -27848,6 +27849,12 @@ test "metadata http service linearizable reads leave elections to the cadence dr
     try svc.runLifecycleRound();
     try std.testing.expectEqual(before_read, svc.raft.host.http_host.host.runtime_host.virtualTimeMs());
 
+    // The standalone fallback still services ReadIndex without advancing
+    // election time. A passive request never inherits this responsibility.
+    try std.testing.expect(try svc.progressReadBarrier(.{}, true) == null);
+    try std.testing.expect(try svc.progressReadBarrier(.{}, false) != null);
+    try std.testing.expectEqual(before_read, svc.raft.host.http_host.host.runtime_host.virtualTimeMs());
+
     const WakeProbe = struct {
         calls: usize = 0,
         stop_reads: ?*MetadataHttpService = null,
@@ -27861,6 +27868,16 @@ test "metadata http service linearizable reads leave elections to the cadence dr
     try svc.registerManagedProgressOwner(.{ .ptr = &wake_probe, .notify_fn = WakeProbe.notify });
     defer svc.releaseManagedProgressOwner();
     try std.testing.expectError(error.MetadataProgressAlreadyOwned, svc.registerManagedProgressOwner(.{ .ptr = &wake_probe, .notify_fn = WakeProbe.notify }));
+    {
+        // Emulate a busy owner. If a poll tries to acquire the shared
+        // runtime mutex, it will hit the deadline instead of notifying.
+        const before = wake_probe.calls;
+        svc.lockRuntime();
+        defer svc.unlockRuntime();
+        const request = api_operation.RequestContext{ .deadline_ns = platform_time.monotonicNs() + 20 * std.time.ns_per_ms };
+        try std.testing.expect(try svc.progressReadBarrier(request, false) == null);
+        try std.testing.expectEqual(before + 1, wake_probe.calls);
+    }
     const applied_before = svc.raft.host.http_host.host.raftStatus(2910).?.applied_index;
     const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .upsert_table = .{ .table_id = 100, .name = "owned_progress" } });
     try svc.runRaftProgressOnly();

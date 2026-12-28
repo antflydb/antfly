@@ -3572,7 +3572,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const statement_worker_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[1],
-        .filters = &.{ "statement recovery", "metadata split admission", "transition service invalidates completed observations", "statement frontier legacy replay", "metadata table topology protocol requires", "mixed metadata batches preserve every named decoder", "statement split decisions require both timeline", "statement split reply binds the receiver", "restore staging authority HTTP rejects unscoped requests" },
+        .filters = &.{ "statement recovery", "metadata split admission", "metadata http service linearizable reads leave elections", "transition service invalidates completed observations", "statement frontier legacy replay", "metadata table topology protocol requires", "mixed metadata batches preserve every named decoder", "statement split decisions require both timeline", "statement split reply binds the receiver", "restore staging authority HTTP rejects unscoped requests" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/statement_test_runner.zig"), .mode = .simple },
     });
     const statement_worker_run = addFilteredTestRunArtifact(b, statement_worker_tests);
