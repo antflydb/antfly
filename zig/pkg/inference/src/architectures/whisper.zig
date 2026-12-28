@@ -2827,6 +2827,35 @@ fn decoderBlockCached(
             dst_live = false;
         }
     }
+    // A prompt block's rows the same way: K and V straight into their cache
+    // rows, the causal attention over views of them.
+    if (profile.assigned == null and !in_place and !attend_to_cache and cache.preallocated() and total <= cache.capacity) {
+        const keys = layer_cache.k_self.?;
+        const values = layer_cache.v_self.?;
+        if (try cb.qkvIntoCache(&.{
+            .input = normed,
+            .q_weight = w.q.w,
+            .q_bias = w.q.b,
+            .k_weight = w.k.w,
+            .k_bias = w.k.b,
+            .v_weight = w.v.w,
+            .v_bias = w.v.b,
+            .keys = keys,
+            .values = values,
+            .rows = dec_seq,
+            .in_dim = d_model,
+            .out_dim = d_model,
+        }, start)) |q| {
+            errdefer stepRelease(cb, profile, q);
+            const k_view = try cb.sliceRows2D(allocator, keys, start, dec_seq, d_model);
+            errdefer stepRelease(cb, profile, k_view);
+            const v_view = try cb.sliceRows2D(allocator, values, start, dec_seq, d_model);
+            proj = .{ .q = q, .k = k_view, .v = v_view };
+            in_place = true;
+            profile.fused_qkv += 1;
+            profile.in_place_kv += 1;
+        }
+    }
     if (!in_place) {
         proj = try projectQkv(cb, w, normed, dec_seq, d_model, profile, cache_row);
         in_place = proj.wrote_cache_banks;
@@ -3051,6 +3080,7 @@ fn checkPlannedDecodeSteps(cb: ComputeBackend, reference: ComputeBackend) !void 
         try std.testing.expectEqual(want.len, got.len);
         for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-5);
     }
+    std.debug.print("whisper plan: {d} forwards, {d} guided, {d} diverged, {d} segments\n", .{ plan.stats.forwards, plan.stats.guided_forwards, plan.stats.divergences, plan.stats.segments });
     try std.testing.expectEqual(eager_cache.positions, planned_cache.positions);
     // The cache writes stayed inside the segments: one segment per step,
     // ending at the logits readback.

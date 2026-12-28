@@ -42787,11 +42787,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             slots[index] = (try decoderRuntimeEnsureLinearSlotOp(ctx, &.{ .weight = projection[0], .bias = projection[1], .in_dim = request.in_dim, .out_dim = request.out_dim, .model_slot = .reuse })) orelse return null;
             if (std.mem.indexOfScalar(usize, slots[0..index], slots[index]) != null) return null;
         }
-        const k_row = try sliceRows2DOp(ctx, request.keys, position, 1, request.out_dim);
+        const k_row = try sliceRows2DOp(ctx, request.keys, position, request.rows, request.out_dim);
         defer freeOp(ctx, k_row);
-        const v_row = try sliceRows2DOp(ctx, request.values, position, 1, request.out_dim);
+        const v_row = try sliceRows2DOp(ctx, request.values, position, request.rows, request.out_dim);
         defer freeOp(ctx, v_row);
-        if (try decoderRuntimeApplyLinearQkvIntoOp(ctx, &.{
+        if (request.rows == 1) if (try decoderRuntimeApplyLinearQkvIntoOp(ctx, &.{
             .q_slot = slots[0],
             .k_slot = slots[1],
             .v_slot = slots[2],
@@ -42800,8 +42800,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .q_out_dim = request.out_dim,
             .kv_out_dim = request.out_dim,
         }, k_row, v_row)) |q| return q;
-        // Slots the fused kernel has no form for (float16 ones): three row
-        // projections, K and V stored straight into their rows, as the
+        // Rows or slots the fused kernel has no form for (float16 ones):
+        // three projections, K and V stored straight into their rows, as the
         // dense schedule's are.
         const q = (try decoderRuntimeApplyLinearOp(ctx, &.{ .slot = slots[0], .input = request.input, .in_dim = request.in_dim, .out_dim = request.out_dim })) orelse return null;
         errdefer freeOp(ctx, q);

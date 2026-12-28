@@ -1738,6 +1738,8 @@ pub const QkvIntoCacheRequest = struct {
     v_bias: ?CT,
     keys: CT,
     values: CT,
+    /// Rows of `input`, written to the cache rows from the call's position.
+    rows: usize = 1,
     in_dim: usize,
     out_dim: usize,
 };
@@ -5036,8 +5038,9 @@ pub const ComputeBackend = struct {
         /// its frame like a cache write, so a pipelined decode step chooses
         /// on the device. False declines.
         encodeLogitsChoice: ?*const fn (ctx: *anyopaque, logits: CT, params: *const WhisperLogitsParams, suppress_ids: []const i32) anyerror!bool = null,
-        /// Self-attention Q, K and V of one decoder row in one dispatch, K
-        /// and V written into row `position` of the preallocated `keys` and
+        /// Self-attention Q, K and V of decoder rows (one dispatch for a single
+        /// row where the backend fuses them), K and V written into the rows
+        /// from `position` of the preallocated `keys` and
         /// `values` caches (`QkvIntoCacheRequest`; the position apart, so a
         /// plan sees it as the step's scalar); returns Q. Null declines
         /// before writing, and the caller projects and writes them apart.
