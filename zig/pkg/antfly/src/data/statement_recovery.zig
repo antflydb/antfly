@@ -440,6 +440,7 @@ fn resumeDecisionInner(driver: anytype, stats: *Recovery, hint: Probe, retry_cut
     if (hint.ordinal != 0 or (hint.phase != .aborted and hint.phase != .committed)) return error.InvalidTimelineDecision;
     var first = try coordinator(driver, stats, hint);
     const leader = first.groups[0];
+    const purge = retry_cut != 0 and first.timestamp < retry_cut;
     const others = first.groups[1..first.count];
     // Trust only the live coordinator. A pre-existing seal can hide an
     // interrupted retirement, even when the incoming hint predates it.
@@ -477,11 +478,15 @@ fn resumeDecisionInner(driver: anytype, stats: *Recovery, hint: Probe, retry_cut
             }
             try deliver(driver, stats, group, .retire);
         }
+        // The terminal batch returns after ordered apply or verified
+        // idempotent replay. A lost reply propagates to the recovery loop.
+        // A fresh coordinator proof is needed only to authorize deletion.
         try deliver(driver, stats, leader, .retire);
+        if (!purge) return;
         first = try coordinator(driver, stats, hint);
         if (first.retired == 0) return error.IncompleteDelivery;
     }
-    if (retry_cut == 0 or first.timestamp >= retry_cut) return;
+    if (!purge) return;
     for (others, 1..) |group, i| {
         const member = try follower(driver, stats, first, i, .purge);
         if (member.phase == .absent) continue;
@@ -555,8 +560,11 @@ test "retained read client search cohort resumes a single participant after eith
         ack: local.storage_db_types.BatchRequest,
         drop: ?Action = null,
         sent: usize = 0,
+        observations: usize = 0,
+        leave_unretired: bool = false,
 
         pub fn coordinator(self: *@This()) !Probe {
+            self.observations += 1;
             return self.record;
         }
         pub fn beginOperation(_: *@This()) !void {}
@@ -573,7 +581,7 @@ test "retained read client search cohort resumes a single participant after eith
                 },
                 .retire => {
                     try std.testing.expectEqual(1, self.record.certified);
-                    self.record.retired = 1;
+                    if (!self.leave_unretired) self.record.retired = 1;
                 },
                 else => return error.UnexpectedDelivery,
             }
@@ -588,12 +596,25 @@ test "retained read client search cohort resumes a single participant after eith
     const ack = local.storage_db_types.BatchRequest{ .sync_level = .write, .transaction = .{ .acknowledge_many = .{ .txn_id = @splat(7), .participants = &.{name} } } };
     var hint = Probe{ .count = 1, .timestamp = 9, .phase = .committed, .logical = @splat(8) };
     hint.groups[0] = 7;
+    for ([_]u64{ 0, hint.timestamp }) |cutoff| {
+        var completed = Driver{ .record = hint, .ack = ack };
+        try resumeDecision(&completed, hint, cutoff);
+        try std.testing.expectEqual(1, completed.record.retired);
+        try std.testing.expectEqual(2, completed.observations); // decision and seal
+    }
+    // Even a success reply cannot replace a retirement proof for purge.
+    var unconfirmed = Driver{ .record = hint, .ack = ack, .leave_unretired = true };
+    try std.testing.expectError(error.IncompleteDelivery, resumeDecision(&unconfirmed, hint, hint.timestamp + 1));
+    try std.testing.expectEqual(3, unconfirmed.observations);
+    try std.testing.expectEqual(2, unconfirmed.sent);
     for ([_]Action{ .seal, .retire }) |cut| {
         var before = Driver{ .record = hint, .ack = ack, .drop = cut };
         try std.testing.expectError(error.LostReply, resumeDecision(&before, hint, 0));
         var after = Driver{ .record = before.record, .ack = ack };
         try resumeDecision(&after, hint, 0);
+        try std.testing.expectEqual(1, after.observations);
         try resumeDecision(&after, hint, 0);
+        try std.testing.expectEqual(2, after.observations);
         try std.testing.expectEqual(2, before.sent + after.sent);
         try std.testing.expect(try ordered.terminalReplay(std.testing.allocator, "docs", 7, ack, after.record));
     }
