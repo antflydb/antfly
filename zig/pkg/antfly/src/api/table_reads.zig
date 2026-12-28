@@ -12187,6 +12187,9 @@ test "retained read client search cohort revalidates caller authority before cro
 test "retained read client search cohort keeps derived release at the coordinator through graph rebinding" {
     const Gate = struct {
         allowed: bool = true,
+        fn deny(_: ?*const anyopaque, _: std.mem.Allocator, _: []const u8) !db_mod.types.GraphTableReadAuthorization {
+            return .{ .allowed = false };
+        }
         fn check(ptr: *anyopaque) !void {
             const gate: *@This() = @ptrCast(@alignCast(ptr));
             if (!gate.allowed) return error.Forbidden;
@@ -12197,6 +12200,7 @@ test "retained read client search cohort keeps derived release at the coordinato
         .full_text = .{ .match = .{ .field = "body", .text = "needle" } },
         .authorization_filter_query_json = "{\"doc_id\":[\"allowed\"]}",
         .privacy_policy_version = @as([64]u8, @splat('a')),
+        .graph_table_read_authorizer = .{ .ctx = null, .authorize_table = Gate.deny },
         .derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&gate, Gate.check),
         .limit = 32,
     };
@@ -12205,6 +12209,8 @@ test "retained read client search cohort keeps derived release at the coordinato
         request.filter_query_json = scope;
         const owner = (try scopedRankedShardRequest(std.testing.allocator, request, true)) orelse return error.TestUnexpectedResult;
         try std.testing.expect(owner.derived_release == null);
+        try std.testing.expect(owner.graph_table_read_authorizer == null);
+        try std.testing.expect(request.graph_table_read_authorizer != null);
         try std.testing.expectEqualStrings(scope, owner.filter_query_json);
         try std.testing.expectEqualStrings(request.authorization_filter_query_json, owner.authorization_filter_query_json);
         try std.testing.expectEqual(request.privacy_policy_version, owner.privacy_policy_version);
@@ -12530,6 +12536,13 @@ fn planShard(alloc: std.mem.Allocator, coordinator: db_mod.types.SearchRequest, 
     // Preserve all row filters and policy versions on the owner request.
     var req = coordinator;
     req.derived_release = null;
+    // Authenticated HTTP requests can carry a graph callback even when
+    // this owner has no graph work. It borrows the coordinator's identity
+    // and cannot be retained or serialized with a storage reader.
+    if (req.graph_queries.len == 0 and req.graph_retrievers.len == 0 and
+        req.graph_metric_queries.len == 0 and req.graph_metric_rerank == null and
+        req.graph_query_transport == null)
+        req.graph_table_read_authorizer = null;
     if (req.hasDistributedFloor()) {
         if (req.read_mode != .at_least or req.minimum_revision != null) return error.InvalidQueryRequest;
         // The coordinator owns the lower bound. A storage owner must
