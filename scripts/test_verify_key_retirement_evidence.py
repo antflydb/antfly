@@ -240,9 +240,16 @@ def test_all_scopes_clear_or_report_dependency(retirement, capsys, field):
         ("local", {"directory_envelope_coverage": []}),
         ("ebs", {"status": "unverified"}),
         ("ebs", {"ebs_default_kms_key_arn": "old"}),
+        ("ebs", {"ebs_default_kms_key_arn": None}),
+        ("ebs", {"ebs_default_key_reference": "alias/aws/ebs"}),
+        ("ebs", {"ebs_default_uses_retiring_key": True}),
+        ("ebs", {"ebs_default_uses_retiring_key": 0}),
         ("ebs", {"audit_principal": "wrong"}),
         ("vaults", {"vaults": []}),
         ("s3", {"audit": "retained-backup-keys"}),
+        ("s3", {"bucket_key_arn": None}),
+        ("s3", {"bucket_default_uses_retiring_key": True}),
+        ("s3", {"bucket_default_uses_retiring_key": 0}),
     ],
 )
 def test_missing_or_mismatched_evidence_fails_closed(retirement, audit, change):
@@ -796,7 +803,11 @@ def test_fleet_recomputes_hidden_local_ebs_and_vault_dependencies(retirement, ca
             status="verified_other_key",
         )
     ]
-    reports["ebs"]["ebs_default_kms_key_arn"] = "previous"
+    # The EBS flag describes only its own scope. The fleet still has to
+    # find this key, selected for retirement by a different scope.
+    reports["ebs"].update(
+        ebs_default_kms_key_arn="previous", ebs_default_uses_retiring_key=False
+    )
     reports["ebs"]["snapshots"][0]["associated_kms_key_arns"] = ["previous"]
     vault = reports["vaults"]["vaults"][0]
     vault["recovery_points"] = [
@@ -1834,6 +1845,7 @@ def test_gcs_fleet_reconciles_bucket_and_object_revisions(
         ("local", lambda r: r["copies"][0].update(ref="other")),
         ("local", lambda r: r["copies"][0].update(expected_sha256="aa" * 32)),
         ("ebs", lambda r: r.update(snapshots=[])),
+        ("ebs", lambda r: r.pop("ebs_default_uses_retiring_key")),
         ("ebs", lambda r: r.update(ebs_default_uses_retiring_key=True)),
         ("ebs", lambda r: r.update(ebs_default_kms_key_arn=None)),
         ("ebs", lambda r: r.update(ebs_default_kms_key_arn="alias/current")),
@@ -1849,6 +1861,7 @@ def test_gcs_fleet_reconciles_bucket_and_object_revisions(
         ("vaults", lambda r: r["vaults"][0].update(recovery_points=[])),
         ("view", lambda r: r.update(vaults=[])),
         ("s3", lambda r: r.update(copies=[])),
+        ("s3", lambda r: r.pop("bucket_default_uses_retiring_key")),
         ("s3", lambda r: r.update(bucket_default_uses_retiring_key=True)),
         ("s3", lambda r: r["copies"][0].update(recovery_profile="other")),
         ("s3", lambda r: r["copies"][0].update(sha256="ab" * 31 + "cc")),
@@ -8787,6 +8800,33 @@ def pin_gcs_lite_recovery(tmp_path, entry, audit, source):
 
 
 @pytest.mark.parametrize(
+    "change",
+    [
+        {"incomplete_reasons": ["provider_confirmation_failed"]},
+        {"restore_token": "soft-deleted-copy"},
+    ],
+)
+def test_gcs_restore_rejects_conflicting_generation_evidence(
+    inventories, tmp_path, change
+):
+    plan, reports, write, now = inventories
+    entry, audit, source = live_gcs_generation(plan, reports, tmp_path, size=512)
+    path, restore = pin_gcs_lite_recovery(tmp_path, entry, audit, source)
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    restore.update(change)
+    path.write_text(json.dumps(restore))
+    entry["archive_recoveries"][0]["report_sha256"] = hashlib.sha256(
+        path.read_bytes()
+    ).hexdigest()
+    report = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert report["status"] == evidence.UNVERIFIED
+    assert report["fleet"]["unverified_scopes"] == ["gcs"]
+    assert "dependency_manifest" not in report
+    scope = next(row for row in report["scopes"] if row["id"] == "gcs")
+    assert scope["archive_recovery_count"] == 0
+
+
+@pytest.mark.parametrize(
     "fault",
     [
         None,
@@ -12460,6 +12500,17 @@ def test_s3_fleet_binds_download_across_transport_plans(
     if conflict:
         assert set(result["fleet"]["unverified_scopes"]) == {"s3", "nested"}
         assert all("recovery_transport" not in row for row in result["scopes"])
+
+
+def test_s3_incomplete_restore_does_not_discharge_version(pinned_s3_versions):
+    _, _, receipts, verify = pinned_s3_versions
+    receipts[0]["incomplete_reasons"] = ["version_confirmation_failed"]
+    report = verify()
+    assert report["status"] == evidence.UNVERIFIED
+    assert report["fleet"]["unverified_scopes"] == ["s3"]
+    assert "dependency_manifest" not in report
+    scope = next(row for row in report["scopes"] if row["id"] == "s3")
+    assert scope["archive_recovery_count"] == 1
 
 
 @pytest.mark.parametrize("section", ["archive", "file_protection"])

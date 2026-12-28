@@ -1339,7 +1339,7 @@ def local_status(report, scope, keys, ciphers, fleet):
     return DEPENDENCY if dependency else CLEAR
 
 
-def cloud_status(mode, report, keys, ciphers, fleet):
+def cloud_status(mode, report, keys, ciphers, fleet, *, pinned_inventory=False):
     targets = RetirementTargets(keys)
 
     def provider(references, *, require_version=False, **resource):
@@ -1361,10 +1361,32 @@ def cloud_status(mode, report, keys, ciphers, fleet):
         return bool(expected)
 
     def default_in_use(key, kind):
+        # A default key is a dependency even on an empty scope. Older
+        # reports can supply an opaque ID without a separate reference.
+        # Only the explicit AWS-managed EBS alias permits a null key.
+        if mode == EBS and (
+            pinned_inventory or "ebs_default_key_reference" in report or key is None
+        ):
+            validate_default_key(
+                report.get("ebs_default_key_reference", key),
+                key,
+                report["account_id"],
+                report["region"],
+            )
+        elif mode == S3 and pinned_inventory:
+            validate_s3_key(key, report["region"])
+        else:
+            string_set([key])
         expected, unknown = provider([key], default=kind)
         if unknown:
             raise ValueError("unresolved default key evidence")
-        return bool(expected)
+        # Older scope-only reports can omit this field. If they supply it,
+        # require the same boolean as a pinned inventory, even on empty scopes.
+        flag = f"{kind}_default_uses_retiring_key"
+        used = bool(expected)
+        if (pinned_inventory or flag in report) and report.get(flag) is not used:
+            raise ValueError("inconsistent default key dependency")
+        return used
 
     matches = []
     if mode == EBS:
@@ -1499,8 +1521,6 @@ def cloud_status(mode, report, keys, ciphers, fleet):
         if len(identities) != len(copies):
             raise ValueError("duplicate S3 version evidence")
         validate_s3_heads(report, identities)
-        if fleet:
-            string_set([report["bucket_key_arn"]])
         matches.append(default_in_use(report["bucket_key_arn"], "bucket"))
         for copy in copies:
             dependencies = application_dependencies(
@@ -1601,7 +1621,9 @@ def match_report(entry, report, start, end, now, fleet):
     else:
         if any(report.get(field) != value for field, value in scope.items()):
             raise ValueError("cloud scope or audit identity differs from plan")
-        status = cloud_status(mode, report, keys, ciphers, fleet)
+        status = cloud_status(
+            mode, report, keys, ciphers, fleet, pinned_inventory="inventory" in entry
+        )
     if mode in (LOCAL, S3) and "key_dependency_version" in entry:
         for copy in report["copies"]:
             if mode != LOCAL or copy["status"] != "destruction_confirmed":
@@ -2051,25 +2073,6 @@ def match_inventory(
             retained_only_refs=retained_only_refs,
             require_voter_controls=entry.get("key_dependency_version") == 1,
         )
-    if mode in (EBS, S3):
-        # The default is a dependency even if no resource has been created yet.
-        key, flag = (
-            ("ebs_default_kms_key_arn", "ebs_default_uses_retiring_key")
-            if mode == EBS
-            else ("bucket_key_arn", "bucket_default_uses_retiring_key")
-        )
-        if mode == EBS:
-            # Older inventory reports omitted the reference for direct ARNs.
-            validate_default_key(
-                report.get("ebs_default_key_reference", report[key]),
-                report[key],
-                scope["account_id"],
-                scope["region"],
-            )
-        else:
-            validate_s3_key(report[key], scope["region"])
-        if report[flag] is not (report[key] in entry["retiring_keys"]):
-            raise ValueError("inconsistent default key dependency")
     if mode == EBS:
         expected = ebs_retirement_inventory(raw, scope["account_id"], scope["region"])
         actual = tuple(
@@ -2751,7 +2754,7 @@ def read_restore_receipt(pin, audit, sources, now, roster=None):
         not_after=now,
         error=error,
     )
-    if report.get("status") != "verified":
+    if report.get("status") != "verified" or report.get("incomplete_reasons", []) != []:
         raise ValueError(error)
     return report
 
@@ -2778,6 +2781,7 @@ def match_gcs_restore(pin, audit, copy, sources, now, roster=None):
         )
         or report["object"] != copy["name"]
         or report["generation"] != copy["generation"]
+        or report.get("restore_token") is not None
         or report["state"] != copy["state"]
         or ("deleted_at" in report) != (copy["state"] == "noncurrent")
         or ("deleted_at" in report) != ("deleted_at" in copy)
