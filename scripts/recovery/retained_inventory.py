@@ -997,6 +997,7 @@ def primary_spool_member(path):
             return True
     if path.name not in {
         "directory.key",
+        "directory.key.next",
         "restore-source.scope",
         "restore-source.released",
         "restore-source.native-manifest",
@@ -1015,6 +1016,10 @@ def restore_primary_envelopes(generations):
     Only the engine can authenticate scope.enc and the payload on resume.
     """
     for tree in generations:
+        # primaryCipher uses writeAtomic. Its unpublished envelope may
+        # require a different key, even before the spool marker is written.
+        if tree.name == "directory.key.next" and primary_spool_member(tree):
+            raise ValueError("pending restore decoder key")
         if tree.name != PRIMARY_SPOOL:
             if tree.name == "progress-primary.enc" and tree.parent.name.startswith(
                 "table-db.restore-source-"

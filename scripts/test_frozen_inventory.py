@@ -1682,6 +1682,16 @@ def test_physical_decoder_pinned_in_sibling_and_full_walk(voter, state):
         assert not current_generations(pins.items())
     key.write_bytes(b"rewrapped")
     assert table_sibling_snapshot(table)[0] != digest
+    # An interrupted atomic write can leave an independently wrapped key
+    # beside the committed decoder key. The latter cannot vouch for both.
+    pending = decoder / "directory.key.next"
+    pending.write_bytes(b"pending")
+    with pytest.raises(ValueError, match="pending restore decoder key"):
+        table_sibling_snapshot(table)
+    for track in (False, True):
+        with pytest.raises(ValueError, match="pending restore decoder key"):
+            directory_envelope_members(group, track_payloads=track)
+    pending.unlink()
     key.unlink()
     with pytest.raises(ValueError, match="primary spool"):
         table_sibling_snapshot(table)
@@ -1691,7 +1701,16 @@ def test_physical_decoder_pinned_in_sibling_and_full_walk(voter, state):
 @pytest.mark.parametrize("narrow", [False, True])
 @pytest.mark.parametrize(
     "fault",
-    ["valid", "unlisted", "wrong_owner", "missing", "marker", "scope", "manifest"],
+    [
+        "valid",
+        "unlisted",
+        "wrong_owner",
+        "missing",
+        "pending",
+        "marker",
+        "scope",
+        "manifest",
+    ],
 )
 def test_mounted_primary_spool_needs_separate_decoder_audit(
     tmp_path, spool_row, state, narrow, fault
@@ -1735,6 +1754,8 @@ def test_mounted_primary_spool_needs_separate_decoder_audit(
         )
     if fault == "missing":
         (decoder / "directory.key").unlink()
+    elif fault == "pending":
+        (decoder / "directory.key.next").write_bytes(b"pending")
     elif fault == "marker":
         (tree / "scope.enc").write_bytes(bytes(39))
     elif fault == "scope":
@@ -1761,7 +1782,10 @@ def test_mounted_primary_spool_needs_separate_decoder_audit(
         )
 
     if fault != "valid":
-        with pytest.raises(ValueError):
+        with pytest.raises(
+            ValueError,
+            match="pending restore decoder key" if fault == "pending" else None,
+        ):
             verify()
         return
     assert verify()["verified_envelopes"] == 2
