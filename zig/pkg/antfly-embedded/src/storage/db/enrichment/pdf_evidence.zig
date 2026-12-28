@@ -181,17 +181,18 @@ pub fn frozenContactGrid(a: Allocator, before: []const u8, after: []const u8) !?
         std.mem.indexOfAny(u8, after, "<>!|") != null) return null;
     const stamp = nativeStamp(after) orelse return null;
     if (!std.mem.endsWith(u8, std.mem.trimEnd(u8, after, &std.ascii.whitespace), stamp)) return null;
-    var prefix = std.mem.tokenizeAny(u8, before[0..start], &std.ascii.whitespace);
-    while (prefix.next()) |word| if (extraction.footerIdentifier(word) or extraction.numberedLabel(word)) return null;
     if (extraction.identifiersConflict(stamp, before)) return null;
     var rest = before[start + tag.len ..];
     var labels = std.mem.tokenizeAny(u8, after, &std.ascii.whitespace);
-    // Reject a conflicting identifier in the heading, or a fragment
-    // (e.g. a filename missing its extension) amongst the labels.
-    var requested = while (labels.next()) |word| {
-        if (extraction.footerIdentifier(word)) return null;
-        if (extraction.numberedLabel(word)) break word;
-    } else return null;
+    // The witness supplies an entire reading. Dropping or normalizing a
+    // heading is a substitution even if every remaining filename matches.
+    var prefix = std.mem.tokenizeAny(u8, before[0..start], &std.ascii.whitespace);
+    while (prefix.next()) |word| {
+        if (extraction.footerIdentifier(word) or extraction.numberedLabel(word) or
+            !std.mem.eql(u8, word, labels.next() orelse return null)) return null;
+    }
+    var requested = labels.next() orelse return null;
+    if (!extraction.numberedLabel(requested)) return null;
     var candidate_footer: ?[]const u8 = null;
     var matched: usize = 0;
     var total: usize = 0;
@@ -264,6 +265,13 @@ test "content aware OCR protects contact sheet cells only on bound ordered filen
     const result = (try frozenContactGrid(a, grid, current)).?;
     defer a.free(result);
     try std.testing.expectEqualStrings("<table><tr>" ++ "<td></td>" ++ "<td></td>" ++ "<td></td>" ++ "<td></td>" ++ "</tr><tr><td>01.JPG</td><td>02.JPG</td><td>03.JPG</td><td>04.JPG</td></tr></table>\n7 TEST000012", result);
+    const titled = "Plate A-7\n\n" ++ grid;
+    const agreed = (try frozenContactGrid(a, titled, "Plate\tA-7\r\n" ++ current)).?;
+    defer a.free(agreed);
+    try std.testing.expect(std.mem.startsWith(u8, agreed, "Plate A-7\n\n<table>"));
+    for ([_][]const u8{ current, "Plate A-8\n" ++ current, "Plate a-7\n" ++ current, "Plate A-7\nextra\n" ++ current, "Plate A-7 00.J\n" ++ current }) |changed|
+        try std.testing.expect(try frozenContactGrid(a, titled, changed) == null);
+    try std.testing.expect(try frozenContactGrid(a, grid, "New heading\n" ++ current) == null);
     for ([_][]const u8{ "TEST000012", "01.JPG\n7 TEST000013", "01.JPG 02.JPG 03.JPG 04.JPG\n7\nTEST000012", "03.JPG 01.JPG\n7\nTEST000012", "03.JPG 33.JPG\n7\nTEST000012", "02.JPG 02.JPG\n7\nTEST000012", "02.JPG 03partial\n7\nTEST000012", "01.JPG\n8\nTEST000012", "01.JPG\n7\nTEST000013" }) |v|
         try std.testing.expect(try frozenContactGrid(a, grid, v) == null);
     for ([_][]const u8{ "image_1.pnX", "x1.png", "http://1.png", "image_1.png) word", "image_1.png)![image](image_1.png" }) |bad| {
