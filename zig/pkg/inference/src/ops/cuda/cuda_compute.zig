@@ -17590,6 +17590,56 @@ test "CUDA idle temporaries retire oldest first without waiting for the device" 
     try std.testing.expectEqual(@as(usize, 4 << 20), compute.temp_buffers.bytes);
 }
 
+test "CUDA op scratch is recorded and replayed at its bound in a planned forward and borrowed from its region outside one" {
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const ctx: *anyopaque = &compute;
+    const bound: usize = 1 << 20;
+    // Outside a planned forward: the kind's region, the same address each
+    // call, and nothing left in the temporary cache.
+    const cached = compute.temp_buffers.bytes;
+    var first = try takeOpScratch(&compute, .relative_attention, 4096, bound);
+    try std.testing.expectEqual(@as(u64, 0), first.owned.ptr);
+    const region = first.buffer.ptr;
+    first.release(&compute);
+    var again = try takeOpScratch(&compute, .relative_attention, 8192, bound);
+    try std.testing.expectEqual(region, again.buffer.ptr);
+    again.release(&compute);
+    try std.testing.expectEqual(cached, compute.temp_buffers.bytes);
+
+    // The forward that records the layout asks for the bound, so a replay
+    // at a longer live length takes the same place.
+    try std.testing.expect(!plan_arena.beginForward(ctx, 0x5c7a));
+    var recorded = try takeOpScratch(&compute, .relative_attention, 4096, bound);
+    try std.testing.expectEqual(bound, recorded.buffer.len);
+    recorded.release(&compute);
+    plan_arena.endForward(ctx, true);
+    for ([_]usize{ 65536, 4096, bound }) |live| {
+        try std.testing.expect(plan_arena.beginForward(ctx, 0x5c7a));
+        var replayed = try takeOpScratch(&compute, .relative_attention, live, bound);
+        try std.testing.expect(compute.plan_arena.planner.?.owns(replayed.buffer.ptr));
+        replayed.release(&compute);
+        plan_arena.endForward(ctx, true);
+    }
+    try std.testing.expectEqual(@as(u64, 0), plan_arena.divergence(&compute).count);
+
+    // Sized by the live length instead, the replay parts from its recording
+    // and the arena names where.
+    try std.testing.expect(!plan_arena.beginForward(ctx, 0x5c7b));
+    var live_recorded = try takeOpScratch(&compute, .gated_residual, 4096, 0);
+    live_recorded.release(&compute);
+    plan_arena.endForward(ctx, true);
+    try std.testing.expect(plan_arena.beginForward(ctx, 0x5c7b));
+    var live_replayed = try takeOpScratch(&compute, .gated_residual, 8192, 0);
+    live_replayed.release(&compute);
+    plan_arena.endForward(ctx, true);
+    const parted = plan_arena.divergence(&compute);
+    try std.testing.expectEqual(@as(u64, 1), parted.count);
+    try std.testing.expectEqual(@import("../../plan/layout.zig").Planner.Miss.other_size, parted.first.?.why);
+    try std.testing.expectEqual(@as(usize, 8192), parted.first.?.requested);
+    try std.testing.expectEqual(@as(usize, 4096), parted.first.?.recorded);
+}
+
 test "CUDA plan rehearsal gives an unframed segment the step words and reserved KV of its frame" {
     var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
     defer compute.deinit();
@@ -32213,12 +32263,9 @@ fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExp
         self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1)
         ffn.activation_precision = .bf16;
     const scratch_bytes = block.ffnScratchBytes(ffn) catch return null;
-    var temporary: buffer_mod.DeviceBuffer = .{};
-    defer releaseDeviceBuffer(self, &temporary);
-    const scratch = (try opScratch(self, .routed_experts, scratch_bytes)) orelse blk: {
-        temporary = try allocDeviceBuffer(self, scratch_bytes);
-        break :blk temporary;
-    };
+    var lease = try takeOpScratch(self, .routed_experts, scratch_bytes, 0);
+    defer lease.release(self);
+    const scratch = lease.buffer;
     const shape = try dupeShape(self.allocator, &.{ @intCast(request.total), @intCast(request.hidden_size) });
     const count = try checkedMul(request.total, request.hidden_size);
     var output = try OwnedF32Output.fromOwnedShapeBytes(self, shape, count, try checkedMul(count, @sizeOf(u16)));
@@ -32472,22 +32519,55 @@ fn patchAttentionCudnn(self: *CudaCompute, output: buffer_mod.DeviceBuffer, q: b
     return cudnn.executeVision(key, q.ptr, k.ptr, v.ptr, output.ptr, workspace.ptr);
 }
 
+/// Whether this call's allocations must not depend on live lengths: inside
+/// a graph capture, and anywhere in a planned forward, whose layout the
+/// unframed recording fixes for every framed replay (`plan_arena.zig`).
+/// Ops size scratch and choose routes from static bounds (a layer's
+/// capacity, a plan's declared bound) while this holds.
+pub fn fixedLayout(self: *const CudaCompute) bool {
+    return plan_arena.active(self) or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active;
+}
+
 pub const OpScratch = enum { gated_residual, routed_experts, relative_attention };
 
-/// `bytes` of the op kind's scratch region, valid until the kind's next
-/// call. Calls run in stream order, so each call's kernels finish reading
-/// the region before the next call's kernels write it. A region that has
-/// to grow is released (stream-ordered) and replaced. Null inside an
-/// execution scope or a graph capture, which own their allocations.
-fn opScratch(self: *CudaCompute, kind: OpScratch, bytes: usize) !?buffer_mod.DeviceBuffer {
-    if (self.execution_scope != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
+/// Scratch an op needs only during its own call (`takeOpScratch`).
+pub const OpScratchLease = struct {
+    buffer: buffer_mod.DeviceBuffer,
+    /// What `release` gives back: a planned or scoped allocation, or
+    /// nothing for a borrowed region.
+    owned: buffer_mod.DeviceBuffer = .{},
+
+    pub fn release(lease: *OpScratchLease, self: *CudaCompute) void {
+        releaseDeviceBuffer(self, &lease.owned);
+        lease.buffer = .{};
+    }
+};
+
+/// `bytes` of scratch for one call of an op kind, released after the call's
+/// kernels are queued. `bound` is the most the call can need under its
+/// static shape (a cache's capacity, a plan's declared bound; at least
+/// `bytes`, or 0 when `bytes` is already static).
+///
+/// Where the layout is fixed (`fixedLayout`: a planned forward, recorded or
+/// replayed, or a capture) the scratch is an ordinary operation allocation
+/// of `max(bytes, bound)`: the arena records it in the unframed recording
+/// and places it in each replay at the same size and order, so a frame
+/// never misses its place as live lengths grow. Elsewhere it borrows the
+/// kind's grow-only region: calls run in stream order, so each call's
+/// kernels finish reading the region before the next call's write it, and
+/// no temporary per call waits in the cache for the next synchronization.
+pub fn takeOpScratch(self: *CudaCompute, kind: OpScratch, bytes: usize, bound: usize) !OpScratchLease {
+    if (fixedLayout(self) or self.execution_scope != null) {
+        const planned = try allocOperationScratch(self, @max(1, bytes, bound));
+        return .{ .buffer = planned, .owned = planned };
+    }
     const region = &self.op_scratch[@backingInt(kind)];
     const wanted = @max(bytes, 256);
     if (region.len < wanted) {
-        if (region.ptr != 0) releaseDeviceBuffer(self, region);
+        if (region.ptr != 0) retireDeviceBuffer(self, region);
         region.* = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, std.mem.alignForward(usize, wanted, 1 << 20), .command_workspace);
     }
-    return try region.borrowRange(0, wanted);
+    return .{ .buffer = try region.borrowRange(0, wanted) };
 }
 
 /// `bf16Linear`'s activation, in place on the projection's own output.
@@ -32617,12 +32697,11 @@ fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAt
     const page_ids = tensorFromCt(request.page_ids).buffer;
     try self.relative_attention.appendStaged(&self.ctx, view, page_ids, .{ .key = staged[0].buffer, .value = staged[1].buffer }, q.start, channels * 2);
     const scratch_bytes = @max(1, try relative.scratchBytes(q, request.range.visible_start, request.range.visible_end));
-    var temporary: buffer_mod.DeviceBuffer = .{};
-    defer releaseDeviceBuffer(self, &temporary);
-    const scratch = (try opScratch(self, .relative_attention, scratch_bytes)) orelse blk: {
-        temporary = try allocDeviceBuffer(self, scratch_bytes);
-        break :blk temporary;
-    };
+    // A narrow call's splits follow its visible keys; a planned forward
+    // asks for the most it can take, so its layout holds at every depth.
+    var lease = try takeOpScratch(self, .relative_attention, scratch_bytes, relative.narrowScratchBound(q));
+    defer lease.release(self);
+    const scratch = lease.buffer;
     try self.relative_attention.run(&self.ctx, .{
         // Wide appends take the tensor-core prefill tiles, as the resident
         // decoder's prefill does; the module checks the rest of the shape.
@@ -32659,12 +32738,9 @@ fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) an
     const shape: @import("residual_block_mix_bf16.zig").Shape = .{ .rows = request.rows, .width = request.width };
     const plane = std.mem.alignForward(usize, rows * width * 4, 256);
     const rank_bytes = std.mem.alignForward(usize, rows * rank * 2, 256);
-    var temporary: buffer_mod.DeviceBuffer = .{};
-    defer releaseDeviceBuffer(self, &temporary);
-    const scratch = (try opScratch(self, .gated_residual, 4 * plane + rank_bytes)) orelse blk: {
-        temporary = try allocDeviceBuffer(self, 4 * plane + rank_bytes);
-        break :blk temporary;
-    };
+    var lease = try takeOpScratch(self, .gated_residual, 4 * plane + rank_bytes, 0);
+    defer lease.release(self);
+    const scratch = lease.buffer;
     const message = try scratch.borrowRange(0, plane);
     const pair = try scratch.borrowRange(plane, plane);
     const gate_values = try scratch.borrowRange(2 * plane, 2 * plane);
@@ -35338,7 +35414,10 @@ fn gqaPagedAttentionInto(
         const full_capacity = if (scalar_graph) attention.kv_sequence_len else cudaSplitAttentionCapacity(
             attention.kv_sequence_len,
             layer.capacity_tokens,
-            split_scalars.ptr != 0 or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active,
+            // A planned forward takes the capacity whether its frame records
+            // or not: the forward that records the arena's layout runs
+            // unframed, and its scratch must have the frames' size.
+            split_scalars.ptr != 0 or fixedLayout(self),
             warp_f16 and cudaDebugGraphPersistentReplayEnabled(self),
         );
         // The F16 warp kernel partitions the visible window from its first
