@@ -111,6 +111,7 @@ pub const paths = [_][]const u8{
     "src/tile/families/native/cuda/spatial_pool_gemm.cu",
     "src/tile/families/native/cuda/tensor_layout.cu",
     "src/tile/families/native/cuda/training.cu",
+    "src/tile/families/native/cuda/window_rows_warp.cu",
     "src/tile/families/native/cuda_argmax.zig",
     "src/tile/families/native/cuda_attention_decode_wide.zig",
     "src/tile/families/native/cuda_attention_gqa_decode.zig",

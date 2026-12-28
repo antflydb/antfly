@@ -161,7 +161,7 @@ test "attention bit identity: windowed rows match the frozen warp attention" {
             .{ .f = encoder, .ok = true, .dynamic = true },
             .{ .f = local, .ok = c.seq <= 512 and c.masked, .dynamic = false },
         };
-        try compute.kernels.launchWindowRowsAttentionF32(&compute.ctx, candidate_out, qd, kd, vd, mask_arg, c.batch, c.seq, c.heads, c.dim, c.radius);
+        try compute.kernels.launchGeneratedWindowRows(&compute.ctx, candidate_out, qd, kd, vd, mask_arg, c.batch, c.seq, c.heads, c.dim, c.radius);
         try compute.ctx.synchronize();
         const candidate = try a.alloc(f32, count);
         defer a.free(candidate);
@@ -415,7 +415,7 @@ test "attention timing: frozen and generated attention kernels" {
                     if (rep >= 2) base[rep - 2] = us;
                 } else {
                     switch (c.what) {
-                        .window => try compute.kernels.launchWindowRowsAttentionF32(&compute.ctx, out, qd, qd, qd, mask_arg, c.batch, c.seq, c.heads, c.dim, c.seq),
+                        .window => try compute.kernels.launchGeneratedWindowRows(&compute.ctx, out, qd, qd, qd, mask_arg, c.batch, c.seq, c.heads, c.dim, c.seq),
                         .tiles => _ = try compute.kernels.launchAttentionTilesF16(&compute.ctx, out, qd, qd, qd, mask_arg, c.batch, c.seq, c.heads, c.dim, false, 1.0 / @sqrt(@as(f32, @floatFromInt(c.dim)))),
                     }
                     const us = try compute.ctx.endProfileEventPairUs(pair);

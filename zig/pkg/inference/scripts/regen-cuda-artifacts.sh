@@ -330,6 +330,7 @@ required_symbols=(
   antfly_attention_window_tiles_f16_m64_d64
   antfly_flash_attention_unmasked_f16_hd64_w8
   antfly_head_major_attention_f32
+  antfly_window_rows_warp_f32
   antfly_attention_tiles_bf16_d72_token_major
   antfly_attention_tiles_bf16_d72_head_major
   antfly_gliner_boundary_attention_f32

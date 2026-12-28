@@ -2787,6 +2787,9 @@ pub const KernelModule = struct {
     /// Generated from `tile/attention_unmasked.zig` `flashRows`.
     attention_flash_rows_f16_d64_w4: driver_mod.CUfunction = null,
     attention_flash_rows_f16_d64_w8: driver_mod.CUfunction = null,
+    /// The hand-written windowed row attention for short sequences
+    /// (`window_rows_warp.cu`).
+    window_rows_warp_f32: driver_mod.CUfunction = null,
     /// The hand-written head-major row attention (`head_major_attention.cu`).
     head_major_attention_f32: driver_mod.CUfunction = null,
     /// The hand-written eight-warp flash rows (`flash_attention_hd64_w8.cu`).
@@ -9334,7 +9337,40 @@ pub const KernelModule = struct {
     /// token-major Q/K/V/output of `heads * dim` columns, optional I64 key
     /// padding (a null buffer admits every key), radius at least `seq` for
     /// unwindowed attention.
+    /// Windowed row attention for the route: sequences under 2,048 keys take
+    /// the hand-written kernel (`window_rows_warp.cu`), longer ones the
+    /// generated description (`launchGeneratedWindowRows`), which is
+    /// bit-identical and faster there but 3-4% slower on short unmasked rows.
     pub fn launchWindowRowsAttentionF32(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, radius: usize) driver_mod.Error!void {
+        const function = self.window_rows_warp_f32 orelse return self.launchGeneratedWindowRows(ctx, dst, q, k, v, mask, batch, seq, heads, dim, radius);
+        if (seq >= 2048) return self.launchGeneratedWindowRows(ctx, dst, q, k, v, mask, batch, seq, heads, dim, radius);
+        if (batch == 0 or seq == 0 or (dim != 64 and dim != 128) or heads == 0) return error.InvalidCudaState;
+        const count = try checkedTensorElements(try checkedTensorElements(batch, seq), try checkedTensorElements(heads, dim));
+        try checkBytes(dst, count);
+        try checkBytes(q, count);
+        try checkBytes(k, count);
+        try checkBytes(v, count);
+        if (mask.ptr != 0) try checkRawBytes(mask, try checkedTensorElements(batch, seq) * @sizeOf(i64));
+        // The compact score window: at most 2 * radius + 1 keys of the sequence.
+        const span = if (radius < seq) @min(seq, 2 * radius + 1) else seq;
+        var dst_ptr = dst.ptr;
+        var q_ptr = q.ptr;
+        var k_ptr = k.ptr;
+        var v_ptr = v.ptr;
+        var mask_ptr = mask.ptr;
+        var batch32 = try toU32(batch);
+        var seq32 = try toU32(seq);
+        var heads32 = try toU32(heads);
+        var dim32 = try toU32(dim);
+        var radius32 = try toU32(@min(radius, seq));
+        var params = [_]?*anyopaque{ @ptrCast(&dst_ptr), @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&mask_ptr), @ptrCast(&batch32), @ptrCast(&seq32), @ptrCast(&heads32), @ptrCast(&dim32), @ptrCast(&radius32) };
+        try ctx.makeCurrent();
+        try ctx.launchKernel(function, try toU32(batch * seq * heads), 1, 1, 128, 1, 1, try toU32(4 * span), ctx.stream, &params, null);
+        ctx.noteKernelLaunch();
+    }
+
+    /// The generated windowed rows (`attention_unmasked.window_rows`).
+    pub fn launchGeneratedWindowRows(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, radius: usize) driver_mod.Error!void {
         const desc = attention_unmasked.window_rows;
         if (batch == 0 or seq == 0 or seq > desc.schedule.row_block.max_keys or (dim != 64 and dim != 128) or heads == 0) return error.InvalidCudaState;
         const count = try checkedTensorElements(try checkedTensorElements(batch, seq), try checkedTensorElements(heads, dim));

@@ -21317,18 +21317,18 @@ extern "C" __global__ void __launch_bounds__(32) antfly_attention_score_softmax_
     if (row >= p.rows || h >= p.heads || b >= p.batch) return;
     const size_t base = ((size_t)(b * p.heads + h) * p.rows + row) * p.width;
     float maximum = (__int_as_float(0xff800000));
-    for (unsigned int key = tid; key < p.width; key += 32u) maximum = fmaxf(maximum, (true) ? scores[base + key] : (__int_as_float(0xff800000)));
+    for (unsigned int key = tid; key < p.width; key += blockDim.x) maximum = fmaxf(maximum, (true) ? scores[base + key] : (__int_as_float(0xff800000)));
     for (unsigned int off = 16u; off > 0u; off >>= 1u) maximum = fmaxf(maximum, __shfl_down_sync(0xffffffffu, maximum, off));
     maximum = __shfl_sync(0xffffffffu, maximum, 0);
     float sum = 0.0f;
-    for (unsigned int key = tid; key < p.width; key += 32u) {
+    for (unsigned int key = tid; key < p.width; key += blockDim.x) {
         const float value = (true) ? expf(__fsub_rn(scores[base + key], maximum)) : 0.0f;
         probabilities[base + key] = value;
         sum = __fadd_rn(sum, value);
     }
     for (unsigned int off = 16u; off > 0u; off >>= 1u) sum = __fadd_rn(sum, __shfl_down_sync(0xffffffffu, sum, off));
     sum = __shfl_sync(0xffffffffu, sum, 0);
-    for (unsigned int key = tid; key < p.width; key += 32u) probabilities[base + key] = sum > 0.0f ? __fdiv_rn(probabilities[base + key], sum) : 0.0f;
+    for (unsigned int key = tid; key < p.width; key += blockDim.x) probabilities[base + key] = sum > 0.0f ? __fdiv_rn(probabilities[base + key], sum) : 0.0f;
 }
 // tile-codegen:end attention.score_softmax.0 family
 // tile-codegen:begin attention.score_softmax.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
@@ -21351,7 +21351,7 @@ extern "C" __global__ void __launch_bounds__(1024) antfly_attention_score_softma
     __shared__ float partial[32];
     __shared__ float total[1];
     float maximum = (__int_as_float(0xff800000));
-    for (unsigned int key = tid; key < p.width; key += 1024u) maximum = fmaxf(maximum, (true) ? scores[base + key] : (__int_as_float(0xff800000)));
+    for (unsigned int key = tid; key < p.width; key += blockDim.x) maximum = fmaxf(maximum, (true) ? scores[base + key] : (__int_as_float(0xff800000)));
     for (unsigned int off = 16u; off > 0u; off >>= 1u) maximum = fmaxf(maximum, __shfl_down_sync(0xffffffffu, maximum, off));
     if (lane == 0u) partial[sg] = maximum;
     __syncthreads();
@@ -21364,7 +21364,7 @@ extern "C" __global__ void __launch_bounds__(1024) antfly_attention_score_softma
     maximum = total[0];
     __syncthreads();
     float sum = 0.0f;
-    for (unsigned int key = tid; key < p.width; key += 1024u) {
+    for (unsigned int key = tid; key < p.width; key += blockDim.x) {
         const float value = (true) ? expf(__fsub_rn(scores[base + key], maximum)) : 0.0f;
         probabilities[base + key] = value;
         sum = __fadd_rn(sum, value);
@@ -21380,7 +21380,7 @@ extern "C" __global__ void __launch_bounds__(1024) antfly_attention_score_softma
     __syncthreads();
     sum = total[0];
     __syncthreads();
-    for (unsigned int key = tid; key < p.width; key += 1024u) probabilities[base + key] = sum > 0.0f ? __fdiv_rn(probabilities[base + key], sum) : 0.0f;
+    for (unsigned int key = tid; key < p.width; key += blockDim.x) probabilities[base + key] = sum > 0.0f ? __fdiv_rn(probabilities[base + key], sum) : 0.0f;
 }
 // tile-codegen:end attention.score_softmax.1 family
 
@@ -22469,6 +22469,80 @@ extern "C" __global__ void antfly_head_major_attention_f32(ANTFLY_CUDA_HEAD_MAJO
     }
 }
 // tile-codegen:end attention.head_major family
+// tile-codegen:begin attention.window_rows_warp family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// Four warps score independent keys. No block barrier inside the key loop.
+// All reductions and activations remain FP32; no tensor-core narrowing.
+template<unsigned int MaxSequence, bool CompactScores>
+__device__ __forceinline__ void antfly_small_warp_attention_impl(float* dst, const float* q, const float* k, const float* v,
+    const long long* mask, unsigned int batch, unsigned int seq,
+    unsigned int heads, unsigned int dim, unsigned int radius, float* scores){
+    const unsigned int row = blockIdx.x;
+    if (row >= batch * seq * heads || seq == 0u || seq > MaxSequence ||
+        (dim != 64u && dim != 128u) || blockDim.x != 128u) return;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u;
+    const unsigned int head = row % heads, qi = (row / heads) % seq;
+    const unsigned int b = row / (heads * seq), hidden = heads * dim;
+    const unsigned int base = (b * seq + qi) * hidden + head * dim;
+    const unsigned int begin = qi > radius ? qi - radius : 0u;
+    const unsigned int end = radius >= seq - 1u - qi ? seq : qi + radius + 1u;
+    float query[4];
+    #pragma unroll
+    for (unsigned int j = 0; j < 4u; ++j)
+        query[j] = lane + j * 32u < dim ? q[base + lane + j * 32u] : 0.0f;
+    __shared__ float partial[4];
+    __shared__ float maximum, denominator;
+    for (unsigned int ki = begin + warp; ki < end; ki += 4u) {
+        const bool valid = !mask || mask[b * seq + ki] != 0ll;
+        float dot = 0.0f;
+        if (valid) {
+            const unsigned int kb = (b * seq + ki) * hidden + head * dim;
+            #pragma unroll
+            for (unsigned int j = 0; j < 4u; ++j)
+                if (lane + j * 32u < dim) dot += query[j] * k[kb + lane + j * 32u];
+        }
+        for (unsigned int shift = 16u; shift; shift >>= 1u)
+            dot += __shfl_down_sync(0xffffffffu, dot, shift);
+        if (lane == 0u) scores[ki - (CompactScores ? begin : 0u)] = valid ? dot * rsqrtf((float)dim) : -INFINITY;
+    }
+    __syncthreads();
+    float m = -INFINITY;
+    for (unsigned int ki = begin + tid; ki < end; ki += 128u) m = fmaxf(m, scores[ki - (CompactScores ? begin : 0u)]);
+    for (unsigned int shift = 16u; shift; shift >>= 1u)
+        m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, shift));
+    if (lane == 0u) partial[warp] = m;
+    __syncthreads();
+    if (tid == 0u) maximum = fmaxf(fmaxf(partial[0], partial[1]), fmaxf(partial[2], partial[3]));
+    __syncthreads();
+    float sum = 0.0f;
+    for (unsigned int ki = begin + tid; ki < end; ki += 128u) {
+        float p = isfinite(maximum) ? expf(scores[ki - (CompactScores ? begin : 0u)] - maximum) : 0.0f;
+        scores[ki - (CompactScores ? begin : 0u)] = p;
+        sum += p;
+    }
+    for (unsigned int shift = 16u; shift; shift >>= 1u)
+        sum += __shfl_down_sync(0xffffffffu, sum, shift);
+    if (lane == 0u) partial[warp] = sum;
+    __syncthreads();
+    if (tid == 0u) denominator = (partial[0] + partial[1]) + (partial[2] + partial[3]);
+    __syncthreads();
+    if (tid < dim) {
+        float acc = 0.0f;
+        for (unsigned int ki = begin; ki < end; ++ki)
+            acc += scores[ki - (CompactScores ? begin : 0u)] * v[(b * seq + ki) * hidden + head * dim + tid];
+        dst[base + tid] = denominator > 0.0f ? acc / denominator : 0.0f;
+    }
+}
+
+// Dynamic shared scores cover only the attended key window (at most 8192).
+extern "C" __global__ void antfly_window_rows_warp_f32(
+    float* dst, const float* q, const float* k, const float* v,
+    const long long* mask, unsigned int batch, unsigned int seq,
+    unsigned int heads, unsigned int dim, unsigned int radius
+) {
+    extern __shared__ float scores[];
+    antfly_small_warp_attention_impl<8192u, true>(dst, q, k, v, mask, batch, seq, heads, dim, radius, scores);
+}
+// tile-codegen:end attention.window_rows_warp family
 
 // tile-codegen:begin layer_norm.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_add_layer_norm_sum_f32(
