@@ -9107,9 +9107,11 @@ fn runGlideReadout(
 fn runPlannedDecoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, key: u64, comptime Forward: type, forward: Forward) !?[]f32 {
     if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return null;
     const cache = try planCache(self);
+    glide_mod.trace.mark("plan cache");
     // A long forward gains nothing from CUDA graphs, and its chunked
     // recurrence and staged projections run outside captures.
     if (try plan_mod.runOnceUncaptured(allocator, cb.*, cache, key, .fallback, Forward, forward)) |result| {
+        glide_mod.trace.mark("planned forward");
         if (plan_mod.stats_requested()) std.debug.print("decider plan: forward through a plan ({d} idle plans, {d} hits, {d} misses)\n", .{ cache.idleCount(), cache.stats.hits, cache.stats.misses });
         return result;
     }

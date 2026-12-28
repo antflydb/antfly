@@ -300,6 +300,8 @@ fn deciderParity(backend: @import("backends/backends.zig").BackendType) !void {
     if (env.getenv("ANTFLY_DECIDER_BENCH_RUNS")) |raw| {
         const runs = try std.fmt.parseInt(usize, raw, 10);
         if (runs == 0 or runs > 1000) return error.InvalidBenchmarkRuns;
+        // Plan stats (`ANTFLY_INFERENCE_PLAN_STATS=1`) log at info.
+        if (env.getenvBool("ANTFLY_DECIDER_TEST_LOG")) std.testing.log_level = .info;
         const samples = try a.alloc(u64, runs);
         const batches = if (states.len == 1) states.len else states.len + 1;
         for (0..batches) |i| {
@@ -308,6 +310,8 @@ fn deciderParity(backend: @import("backends/backends.zig").BackendType) !void {
             for (0..runs + 3) |iteration| {
                 var output = std.heap.ArenaAllocator.init(gpa);
                 defer output.deinit();
+                // `ANTFLY_GLIDE_TRACE=1` prints each request's host stages.
+                glide.trace.begin();
                 const start = std.Io.Timestamp.now(std.testing.io, .awake);
                 const result = try pipeline.execute(output.allocator(), gpa, session, tok, &config, batch, questions, null, .{});
                 const elapsed = start.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).nanoseconds;

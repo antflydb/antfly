@@ -496,6 +496,7 @@ const Forward = struct {
         };
         defer cb.free(hidden);
         if (profile.enabled) profile.embed_ns = Profile.now() - run_started;
+        glide.trace.mark("forward embed");
 
         // One command-buffer frame for the whole stack: per-layer submit/wait
         // lets the GPU drop clocks between layers (2-4x slower, erratic).
@@ -569,6 +570,7 @@ const Forward = struct {
             }
         }
 
+        glide.trace.mark("forward layers recorded");
         const tail_started = Profile.now();
         const rows = self.plan.readout_rows.len;
         const gathered = if (hidden_rows == rows and rows != n) hidden else try self.gatherReadout(hidden, hidden_size);
@@ -590,7 +592,9 @@ const Forward = struct {
             defer cb.free(weight_ct);
             const logits = try cb.linearNoBias(final, weight_ct, rows, hidden_size, glide.max_options);
             defer cb.free(logits);
-            return cb.toFloat32(logits, self.allocator);
+            const host = try cb.toFloat32(logits, self.allocator);
+            glide.trace.mark("forward readback");
+            return host;
         }
         const out = try cb.toFloat32(final, self.allocator);
         if (dump_file) |file| {
