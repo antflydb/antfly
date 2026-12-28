@@ -1227,6 +1227,13 @@ pub const ApplyStore = struct {
     }
 
     pub fn statementRouteBytesForEntry(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, bytes: []const u8) ![]u8 {
+        return self.projectStatementEntry(alloc, group_id, term, index, bytes, .route);
+    }
+
+    /// Historical replay pays for the second projection only after discovering
+    /// a newer route. Bind identity, route and ancestry under the same shard
+    /// lease. A concurrently superseded route cannot authorize the first read.
+    pub fn projectStatementEntry(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, bytes: []const u8, kind: enum { route, predecessor }) ![]u8 {
         if (!self.native_source_delegate) return error.StorageKernelOwnerUnavailable;
         if (group_id == 0 or term == 0 or index == 0 or bytes.len > @import("../statement_entry.zig").max_bytes or
             (!@import("../statement_entry.zig").looksLikeEntry(bytes) and !statement_control.changesRoute(bytes))) return error.InvalidDataApplyBatch;
@@ -1242,7 +1249,26 @@ pub const ApplyStore = struct {
             .entry_type = .normal,
             .data = bytes,
         })) return error.ConflictingDataApplyBatch;
-        return shard_state_store.statementRouteBytes(&group_store.store, alloc, group_id);
+        const current = try shard_state_store.statementRouteBytes(&group_store.store, alloc, group_id);
+        if (kind == .route) return current;
+        defer alloc.free(current);
+        const prior = try shard_state_store.predecessorStatementCut(&group_store.store, alloc, group_id, term, index, current) orelse return error.InvalidTimelinePosition;
+        if (statement_control.changesRoute(bytes)) {
+            const install = try statement_control.decodeInstall(alloc, group_id, .{ .term = term, .index = index }, bytes);
+            defer install.deinit();
+            const encoded = try install.record.encode(alloc, group_id);
+            defer alloc.free(encoded);
+            if (!std.mem.eql(u8, encoded[0..32], &prior.entry_digest)) return error.InvalidTimelineOwner;
+        }
+        const proof: @import("../../storage/data_raft_projection_wire.zig").StatementPredecessor = .{
+            .current_route = current[0..32].*,
+            .frozen_term = prior.frozen.term,
+            .frozen_index = prior.frozen.index,
+            .plan = prior.seal.plan,
+            .bounds = prior.seal.bounds,
+            .copy = prior.seal.copy,
+        };
+        return proof.encode(alloc);
     }
 
     /// Read the irreversible protocol floor without waiting for an import.

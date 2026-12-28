@@ -76,6 +76,45 @@ const Kind = enum(u8) {
     split_deltas = 4,
     byte_range = 5,
     batch_admission = 6,
+    statement_predecessor = 7,
+};
+
+/// Recovery only. Recheck the active route digest before using this
+/// result. Never use a raw projection alone as evidence of native apply.
+pub const StatementPredecessor = struct {
+    current_route: [32]u8,
+    frozen_term: u64,
+    frozen_index: u64,
+    plan: [32]u8,
+    bounds: [32]u8,
+    copy: [32]u8,
+
+    pub fn encode(self: @This(), alloc: std.mem.Allocator) ![]u8 {
+        var writer = try Writer.init(alloc, .statement_predecessor);
+        errdefer writer.deinit();
+        try writer.int(u64, self.frozen_term);
+        try writer.int(u64, self.frozen_index);
+        inline for (.{ self.current_route, self.plan, self.bounds, self.copy }) |bytes|
+            try writer.bytes_list.appendSlice(alloc, &bytes);
+        return writer.finish();
+    }
+
+    pub fn decode(encoded: []const u8) !@This() {
+        var reader = try Reader.init(encoded, .statement_predecessor);
+        const term = try reader.int(u64);
+        const index = try reader.int(u64);
+        if (term == 0 or index == 0 or reader.encoded.len - reader.position != 128)
+            return error.InvalidProjectionWire;
+        const bytes = reader.encoded[reader.position..];
+        return .{
+            .current_route = bytes[0..32].*,
+            .frozen_term = term,
+            .frozen_index = index,
+            .plan = bytes[32..64].*,
+            .bounds = bytes[64..96].*,
+            .copy = bytes[96..128].*,
+        };
+    }
 };
 
 pub const ReturnReceiptMatch = union(enum) {
@@ -724,6 +763,21 @@ test "projection wire round trips split control and handoff" {
 
 test "projection wire rejects truncation and trailing bytes" {
     const alloc = std.testing.allocator;
+    const prior: StatementPredecessor = .{
+        .current_route = @splat(1),
+        .frozen_term = 3,
+        .frozen_index = 4,
+        .plan = @splat(2),
+        .bounds = @splat(3),
+        .copy = @splat(4),
+    };
+    const cut = try prior.encode(alloc);
+    defer alloc.free(cut);
+    try std.testing.expectEqualDeep(prior, try StatementPredecessor.decode(cut));
+    for (0..cut.len) |size| try std.testing.expectError(error.InvalidProjectionWire, StatementPredecessor.decode(cut[0..size]));
+    const longer = try std.mem.concat(alloc, u8, &.{ cut, "x" });
+    defer alloc.free(longer);
+    try std.testing.expectError(error.InvalidProjectionWire, StatementPredecessor.decode(longer));
     const encoded = try encodeRangeAlloc(alloc, .{ .start = "a", .end = "z" });
     defer alloc.free(encoded);
     try std.testing.expectError(error.InvalidProjectionWire, decodeRangeAlloc(alloc, encoded[0 .. encoded.len - 1]));

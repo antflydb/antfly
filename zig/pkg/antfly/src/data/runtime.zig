@@ -1359,10 +1359,14 @@ pub const RaftTableApplyStateMachine = struct {
         owner: *antfly.public_api.ProvisionedKernelOwnerSource,
         projection: *DataRaftApplyStore,
         bytes: []u8,
-        prepared: ?struct {
-            record: std.json.Parsed(@import("statement_route.zig").Record),
-            decoded: @import("statement_entry.zig").Owned,
-        } = null,
+        result: union(enum) {
+            pending,
+            covered,
+            prepared: struct {
+                record: std.json.Parsed(@import("statement_route.zig").Record),
+                decoded: @import("statement_entry.zig").Owned,
+            },
+        } = .pending,
         group: u64,
         term: u64,
         submitted_ns: u64 = 0,
@@ -1377,12 +1381,19 @@ pub const RaftTableApplyStateMachine = struct {
             // lock as durable projection. Never borrow that lock from the
             // consensus driver, even when collecting a completed projection.
             {
-                var record = try job.projection.statementRouteForEntry(job.alloc, job.group, job.term, job.index, job.bytes);
+                const projected = try job.projection.statementRouteForEntry(job.alloc, job.group, job.term, job.index, job.bytes);
+                var record = projected.route;
+                if (projected.predecessor) |prior| {
+                    defer record.deinit();
+                    try job.owner.verifyStatementPredecessor(job.alloc, &record.value, prior);
+                    job.result = .covered;
+                    return;
+                }
                 errdefer record.deinit();
                 const decoded = try @import("statement_entry.zig").decode(job.alloc, record.value.target(), job.bytes);
-                job.prepared = .{ .record = record, .decoded = decoded };
+                job.result = .{ .prepared = .{ .record = record, .decoded = decoded } };
             }
-            const prepared = &job.prepared.?;
+            const prepared = &job.result.prepared;
             if (!prepared.decoded.independentStorageApply()) return;
             if (DataServer.statement_test_faults) {
                 const env = @import("antfly_platform").env;
@@ -1414,7 +1425,8 @@ pub const RaftTableApplyStateMachine = struct {
         }
 
         pub fn deinit(job: *@This()) void {
-            if (job.prepared) |*prepared| {
+            if (job.result == .prepared) {
+                const prepared = &job.result.prepared;
                 prepared.decoded.deinit(job.alloc);
                 prepared.record.deinit();
             }
@@ -2255,7 +2267,7 @@ pub const RaftTableApplyStateMachine = struct {
                 .encoded = witness,
                 .committed_term = term,
             });
-            self.advanceRetryApplyCheckpoint(group_id, index, term, false);
+            self.advanceRetryApplyCheckpoint(group_id, index, term, .snapshot);
         }
         try self.publishAppliedReady(group_id, index, &.{}, index);
         if (completed <= index) self.clearRetryApplyCheckpoint(group_id);
@@ -2525,12 +2537,24 @@ pub const RaftTableApplyStateMachine = struct {
         return checkpoint.completed_index;
     }
 
+    // A later Ready can redeliver entries already subsumed by a
+    // snapshot without carrying the snapshot again. Publish the lack
+    // of individual command evidence with the checkpoint itself.
+    fn coverSnapshotWaitersLocked(self: *RaftTableApplyStateMachine, group_id: u64, index: u64) void {
+        if (index == 0 or self.apply_outcomes.count() == 0) return;
+        var outcomes = self.apply_outcomes.iterator();
+        while (outcomes.next()) |slot| {
+            if (slot.key_ptr.group_id != group_id or slot.key_ptr.index > index) continue;
+            if (slot.value_ptr.outcome == .pending) slot.value_ptr.outcome = .unknown;
+        }
+    }
+
     fn advanceRetryApplyCheckpoint(
         self: *RaftTableApplyStateMachine,
         group_id: u64,
         completed_index: u64,
         completed_term: u64,
-        exact_entry_completed: bool,
+        evidence: enum { exact, covered, snapshot },
     ) void {
         if (completed_index == 0) return;
         lockAtomic(&self.applied_mutex);
@@ -2544,15 +2568,16 @@ pub const RaftTableApplyStateMachine = struct {
         } else if (completed_index == checkpoint.completed_index) {
             std.debug.assert(completed_term == checkpoint.completed_term);
         }
-        if (exact_entry_completed) {
-            const outcome = self.apply_outcomes.getPtr(.{
-                .group_id = group_id,
-                .index = completed_index,
-            }) orelse return;
-            if (outcome.outcome == .pending) {
-                outcome.outcome = if (outcome.expected_term == completed_term) .succeeded else .unknown;
-            }
-        }
+        if (evidence == .snapshot) return self.coverSnapshotWaitersLocked(group_id, completed_index);
+        // Snapshot and predecessor coverage prove state, never the
+        // result of a request. Resolve any waiter before Ready publication.
+        if (self.apply_outcomes.count() == 0) return;
+        const outcome = self.apply_outcomes.getPtr(.{
+            .group_id = group_id,
+            .index = completed_index,
+        }) orelse return;
+        if (outcome.outcome == .pending)
+            outcome.outcome = if (evidence == .exact and outcome.expected_term == completed_term) .succeeded else .unknown;
     }
 
     fn clearRetryApplyCheckpoint(self: *RaftTableApplyStateMachine, group_id: u64) void {
@@ -2592,7 +2617,7 @@ pub const RaftTableApplyStateMachine = struct {
 
     /// Raw apply has already validated the ordered entry and durably
     /// recorded its identity. Reopen only that binding, never a live route.
-    fn applyStatementEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry, can_dispatch: bool, driver: ApplyDriver) !void {
+    fn applyStatementEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry, can_dispatch: bool, driver: ApplyDriver) !enum { exact, covered } {
         if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
         const projection = self.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
@@ -2606,18 +2631,24 @@ pub const RaftTableApplyStateMachine = struct {
                     error.ApplyWorkersBusy => return error.RaftApplyWriterUnavailable,
                     error.IntentConflict, error.TimelineVersionConflict => {
                         self.recordApplyFailure(group_id, entry.index, entry.term, if (err == error.IntentConflict) .intent_conflict else .version_conflict);
-                        return;
+                        return .exact;
                     },
                     else => return err,
                 } orelse unreachable;
                 defer job.deinit();
-                if (job != .native) return error.ApplyIdentityMismatch;
-                const prepared = if (job.native.prepared) |*v| v else return error.ApplyIdentityMismatch;
-                if (!std.mem.eql(u8, job.native.bytes, entry.data)) return error.ApplyIdentityMismatch;
+                if (job != .native or !std.mem.eql(u8, job.native.bytes, entry.data)) return error.ApplyIdentityMismatch;
+                const prepared = switch (job.native.result) {
+                    .pending => return error.ApplyIdentityMismatch,
+                    .covered => return .covered,
+                    .prepared => |*v| v,
+                };
                 const target = prepared.record.value.target();
-                if (!prepared.decoded.independentStorageApply())
-                    return self.applyInlineStatement(owner, group_id, entry, target, &prepared.decoded);
-                return self.finishStatementEntry(group_id, entry, target.table, target.fence.table_id, &prepared.decoded);
+                if (!prepared.decoded.independentStorageApply()) {
+                    try self.applyInlineStatement(owner, group_id, entry, target, &prepared.decoded);
+                } else {
+                    try self.finishStatementEntry(group_id, entry, target.table, target.fence.table_id, &prepared.decoded);
+                }
+                return .exact;
             }
             if (!self.storage_closing and !@import("statement_route.zig").changesRoute(entry.data)) {
                 if (!workers.hasCapacity()) return error.RaftApplyWriterUnavailable;
@@ -2643,12 +2674,17 @@ pub const RaftTableApplyStateMachine = struct {
                 return error.RaftApplyWriterUnavailable;
             }
         };
-        var record = try projection.statementRouteForEntry(self.alloc, group_id, entry.term, entry.index, entry.data);
+        const projected_entry = try projection.statementRouteForEntry(self.alloc, group_id, entry.term, entry.index, entry.data);
+        var record = projected_entry.route;
         defer record.deinit();
         const checkpoint_member = switch (driver) {
             .raft => null,
             .quepaxa => |binding| try (binding orelse return error.InvalidTimelineOwner).placementFor(group_id, entry.term, record.value.fence),
         };
+        if (projected_entry.predecessor) |prior| {
+            try owner.verifyStatementPredecessor(self.alloc, &record.value, prior);
+            return .covered;
+        }
         const control = @import("statement_route.zig");
         if (control.changesRoute(entry.data)) {
             const install = try control.decodeInstall(self.alloc, group_id, record.value.installed, entry.data);
@@ -2663,12 +2699,14 @@ pub const RaftTableApplyStateMachine = struct {
                 .raft => null,
                 .quepaxa => |binding| (binding orelse return error.InvalidTimelineOwner).statement_config orelse return error.InvalidTimelineOwner,
             };
-            return owner.installStatementAtOrderedEntry(self.alloc, &install, member, config);
+            try owner.installStatementAtOrderedEntry(self.alloc, &install, member, config);
+            return .exact;
         }
         const target = record.value.target();
         var decoded = try @import("statement_entry.zig").decode(self.alloc, target, entry.data);
         defer decoded.deinit(self.alloc);
-        return self.applyInlineStatement(owner, group_id, entry, target, &decoded);
+        try self.applyInlineStatement(owner, group_id, entry, target, &decoded);
+        return .exact;
     }
 
     fn applyInlineStatement(self: *RaftTableApplyStateMachine, owner: *antfly.public_api.ProvisionedKernelOwnerSource, group_id: u64, entry: raft_engine.core.Entry, target: @import("statement_entry.zig").Target, decoded: *@import("statement_entry.zig").Owned) !void {
@@ -3020,13 +3058,7 @@ pub const RaftTableApplyStateMachine = struct {
         // A snapshot proves state convergence through its index, but not the
         // typed outcome of a command this process did not execute. Never turn
         // a leadership-change/snapshot race into a false successful write.
-        if (snapshot_index > 0 and self.apply_outcomes.count() != 0) {
-            var outcomes = self.apply_outcomes.iterator();
-            while (outcomes.next()) |entry| {
-                if (entry.key_ptr.group_id != group_id or entry.key_ptr.index > snapshot_index) continue;
-                if (entry.value_ptr.outcome == .pending) entry.value_ptr.outcome = .unknown;
-            }
-        }
+        self.coverSnapshotWaitersLocked(group_id, snapshot_index);
 
         // Successful outcomes are published only for exact log entries that
         // this state machine completed. This loop runs under the same lock as
@@ -3088,7 +3120,14 @@ pub const RaftTableApplyStateMachine = struct {
         // transitions this waiter to success or a typed deterministic failure.
         const nonce = self.next_apply_outcome_nonce;
         self.next_apply_outcome_nonce +%= 1;
-        result.value_ptr.* = .{ .nonce = nonce, .expected_term = expected_term };
+        // A waiter registered between native checkpoint advancement and
+        // publication missed its own disposition. Never infer success on retry.
+        const through = if (self.retry_apply_checkpoints.get(group_id)) |cp| cp.completed_index else 0;
+        result.value_ptr.* = .{
+            .nonce = nonce,
+            .expected_term = expected_term,
+            .outcome = if (index <= @max(through, self.applied_indexes.get(group_id) orelse 0)) .unknown else .pending,
+        };
         return .{ .group_id = group_id, .index = index, .nonce = nonce };
     }
 
@@ -3504,7 +3543,7 @@ pub const RaftTableApplyStateMachine = struct {
                 if (installed != value.metadata.index) return error.NativeSnapshotRequired;
             } else try self.write_source.installRaftSnapshotGroupLocal(self.alloc, group_id, value.data);
             completed_index = value.metadata.index;
-            self.advanceRetryApplyCheckpoint(group_id, value.metadata.index, value.metadata.term, false);
+            self.advanceRetryApplyCheckpoint(group_id, value.metadata.index, value.metadata.term, .snapshot);
         };
         for (committed_entries) |entry| {
             if (entry.index > last_index) last_index = entry.index;
@@ -3519,7 +3558,7 @@ pub const RaftTableApplyStateMachine = struct {
                     if (!own_projection) return error.InvalidRequestIdentity;
                     try self.applyIdentifiedRows(group_id, entry, request.admitted);
                     completed_index = entry.index;
-                    self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, true);
+                    self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, .exact);
                     continue;
                 }
             }
@@ -3561,21 +3600,21 @@ pub const RaftTableApplyStateMachine = struct {
                     self.recordApplyFailure(group_id, entry.index, entry.term, .SchemaValidationCommandRejected);
                 };
                 completed_index = entry.index;
-                self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, true);
+                self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, .exact);
                 continue;
             }
             if (entry.entry_type == .normal and @import("statement_route.zig").isDrain(entry.data)) {
                 // Raw projection already committed the admission barrier.
                 _ = try @import("statement_route.zig").decodeDrain(self.alloc, group_id, entry.data);
                 completed_index = entry.index;
-                self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, true);
+                self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, .exact);
                 continue;
             }
             if (entry.entry_type == .normal and (@import("statement_entry.zig").looksLikeEntry(entry.data) or @import("statement_route.zig").changesRoute(entry.data))) {
                 defer if (trace) {
                     statement_ns = platform_time.monotonicNs() -| projected;
                 };
-                self.applyStatementEntry(group_id, entry, driver == .raft and snapshot == null and !own_projection, driver) catch |err| switch (@as(anyerror, err)) {
+                const disposition = self.applyStatementEntry(group_id, entry, driver == .raft and snapshot == null and !own_projection, driver) catch |err| switch (@as(anyerror, err)) {
                     error.ArtifactCatalogDrift, error.HistoryFull, error.RowPolicyReadersActive, error.OnlineSourcePinPending => return error.RaftApplyWriterUnavailable,
                     error.SplitSourceProjectionNotReady,
                     error.StorageBusy,
@@ -3589,7 +3628,7 @@ pub const RaftTableApplyStateMachine = struct {
                     else => return err,
                 };
                 completed_index = entry.index;
-                self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, true);
+                self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, if (disposition == .exact) .exact else .covered);
                 continue;
             }
             if (entry.entry_type == .normal and data_raft_batch.looksLikeEnvelope(entry.data)) {
@@ -3598,37 +3637,37 @@ pub const RaftTableApplyStateMachine = struct {
                 if (applying == .source_legacy_terminal) {
                     try self.applyLegacyTerminalForEntry(group_id, entry.index, entry.term, applying.source_legacy_terminal.value());
                     completed_index = entry.index;
-                    self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, true);
+                    self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, .exact);
                     continue;
                 }
                 if (applying == .source_producer_closure) {
                     try self.applySourceProducerClosureForEntry(group_id, entry.index, entry.term, applying.source_producer_closure.value());
                     completed_index = entry.index;
-                    self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, true);
+                    self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, .exact);
                     continue;
                 }
                 if (applying == .source_retirement) {
                     try self.applySourceRetirementForEntry(group_id, entry.index, entry.term, applying.source_retirement.value());
                     completed_index = entry.index;
-                    self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, true);
+                    self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, .exact);
                     continue;
                 }
                 if (applying == .source_scope_control) {
                     try self.applySourceScopeForEntry(group_id, entry.index, entry.term, applying.source_scope_control.value());
                     completed_index = entry.index;
-                    self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, true);
+                    self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, .exact);
                     continue;
                 }
                 if (applying == .source_plan) {
                     try self.applySourcePlanForEntry(group_id, entry.index, entry.term, applying.source_plan.value());
                     completed_index = entry.index;
-                    self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, true);
+                    self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, .exact);
                     continue;
                 }
                 if (applying == .history_control) {
                     try self.applyHistoryControlForEntry(group_id, entry.index, entry.term, applying.history_control.value());
                     completed_index = entry.index;
-                    self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, true);
+                    self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, .exact);
                     continue;
                 }
                 const decoded = applying.batch;
@@ -3661,7 +3700,7 @@ pub const RaftTableApplyStateMachine = struct {
                         };
                         self.recordApplyFailure(group_id, entry.index, entry.term, ExpectedApplyFailure.fromError(reason).?);
                         completed_index = entry.index;
-                        self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, true);
+                        self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, .exact);
                         continue;
                     };
                 }
@@ -3754,7 +3793,7 @@ pub const RaftTableApplyStateMachine = struct {
                 }
             }
             completed_index = entry.index;
-            self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, true);
+            self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, .exact);
         }
         if (last_index > 0) {
             try self.publishAppliedReady(group_id, snapshot_index, committed_entries, last_index);
@@ -67786,6 +67825,68 @@ fn consumerTests() type {
             try std.testing.expect((try DataServer.waitPublishedPrefixProgress(&server, 7, 6, 1)).? == .unchanged);
             try std.testing.expectEqual(0, sm.completion_groups.count());
             try std.testing.expectEqual(0, sm.read_barriers.progress_waiters);
+        }
+
+        test "data raft read safety barrier preserves unknown outcomes for replay below a successor" {
+            var sm = try RaftTableApplyStateMachine.init(
+                std.testing.allocator,
+                "/tmp/unused-historical-outcome",
+                antfly.public_api.table_catalog.emptyCatalogSource(),
+                null,
+            );
+            defer sm.deinit();
+            const entries = [_]raft_engine.core.Entry{
+                .{ .term = 3, .index = 4, .entry_type = .normal, .data = &.{} },
+                .{ .term = 3, .index = 5, .entry_type = .normal, .data = &.{} },
+                .{ .term = 3, .index = 6, .entry_type = .normal, .data = &.{} },
+            };
+            _ = try sm.prepareRetryApplyCheckpoint(7, null, &entries);
+            try sm.registerApplyOutcomeWaiter(7, 4, 3);
+            sm.advanceRetryApplyCheckpoint(7, 4, 3, .covered);
+            sm.advanceRetryApplyCheckpoint(7, 5, 3, .covered);
+            try sm.registerApplyOutcomeWaiter(7, 5, 3);
+            try sm.registerApplyOutcomeWaiter(7, 6, 3);
+            sm.advanceRetryApplyCheckpoint(7, 6, 3, .exact);
+            try sm.publishAppliedReady(7, 0, &entries, 6);
+            try std.testing.expect(sm.takeApplyOutcome(7, 4).? == .unknown);
+            try std.testing.expect(sm.takeApplyOutcome(7, 5).? == .unknown);
+            try std.testing.expect(sm.takeApplyOutcome(7, 6).? == .succeeded);
+            try std.testing.expectEqual(0, sm.completion_groups.count());
+        }
+
+        test "data raft read safety barrier retains snapshot coverage across a different ready" {
+            var sm = try RaftTableApplyStateMachine.init(
+                std.testing.allocator,
+                "/tmp/unused-snapshot-retry-waiters",
+                antfly.public_api.table_catalog.emptyCatalogSource(),
+                null,
+            );
+            defer sm.deinit();
+            const entries = [_]raft_engine.core.Entry{
+                .{ .term = 3, .index = 4, .entry_type = .normal, .data = &.{} },
+                .{ .term = 3, .index = 5, .entry_type = .normal, .data = &.{} },
+                .{ .term = 3, .index = 6, .entry_type = .normal, .data = &.{} },
+            };
+            _ = try sm.prepareRetryApplyCheckpoint(7, null, &.{});
+            for (2..7) |index| try sm.registerApplyOutcomeWaiter(7, index, 3);
+            try sm.registerApplyOutcomeWaiter(8, 4, 3);
+            sm.advanceRetryApplyCheckpoint(7, 2, 3, .exact);
+            sm.recordApplyRejection(7, 3, 3, .intent_conflict, false);
+            sm.advanceRetryApplyCheckpoint(7, 3, 3, .exact);
+            sm.advanceRetryApplyCheckpoint(7, 5, 3, .snapshot);
+            // The driver stalled at 6. A new Ready includes 4 and 5
+            // as ordinary entries instead of repeating the snapshot.
+            try std.testing.expectEqual(5, try sm.prepareRetryApplyCheckpoint(7, null, &entries));
+            sm.advanceRetryApplyCheckpoint(7, 6, 3, .exact);
+            try sm.publishAppliedReady(7, 0, &entries, 6);
+            try sm.publishAppliedReady(8, 0, entries[0..1], 4);
+            try std.testing.expect(sm.takeApplyOutcome(7, 2).? == .succeeded);
+            try std.testing.expect(sm.takeApplyOutcome(7, 3).?.failed == .intent_conflict);
+            try std.testing.expect(sm.takeApplyOutcome(7, 4).? == .unknown);
+            try std.testing.expect(sm.takeApplyOutcome(7, 5).? == .unknown);
+            try std.testing.expect(sm.takeApplyOutcome(7, 6).? == .succeeded);
+            try std.testing.expect(sm.takeApplyOutcome(8, 4).? == .succeeded);
+            try std.testing.expectEqual(0, sm.completion_groups.count());
         }
 
         test "data raft read safety barrier observes publication after a write without earlier subscribers" {

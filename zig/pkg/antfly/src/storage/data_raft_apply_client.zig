@@ -309,7 +309,12 @@ pub const RaftApplyStore = struct {
         if (response.ptr != null) return error.InvalidDataApplyBatch;
     }
 
-    pub fn statementRouteForEntry(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, bytes: []const u8) !std.json.Parsed(@import("../data/statement_route.zig").Record) {
+    pub const EntryRoute = struct {
+        route: std.json.Parsed(@import("../data/statement_route.zig").Record),
+        predecessor: ?projection_wire.StatementPredecessor = null,
+    };
+
+    pub fn statementRouteForEntry(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, bytes: []const u8) !EntryRoute {
         var response = try self.projection(.{ .kind = .statement_route, .group_id = group_id, .after_sequence = index, .through_sequence = term, .after_key = .fromSlice(bytes) });
         defer abi.antfly_storage_owner_buffer_destroy(&response);
         if (response.ptr == null) return error.MissingTimelineBaseline;
@@ -321,13 +326,24 @@ pub const RaftApplyStore = struct {
                 group_id, term, index, parsed.value.installed.term, parsed.value.installed.index, install,
             });
         }
+        if (index < parsed.value.installed.index) {
+            var prefix = try self.projection(.{ .kind = .statement_predecessor, .group_id = group_id, .after_sequence = index, .through_sequence = term, .after_key = .fromSlice(bytes) });
+            defer abi.antfly_storage_owner_buffer_destroy(&prefix);
+            if (prefix.ptr == null) return error.MissingTimelineBaseline;
+            const prior = try projection_wire.StatementPredecessor.decode(prefix.slice());
+            if (!std.mem.eql(u8, response.slice()[0..32], &prior.current_route)) return error.InvalidTimelineOwner;
+            if (index > prior.frozen_index or prior.frozen_index >= parsed.value.installed.index or term > prior.frozen_term or
+                prior.frozen_term > parsed.value.installed.term or (index == prior.frozen_index and term != prior.frozen_term))
+                return error.InvalidTimelinePosition;
+            return .{ .route = parsed, .predecessor = prior };
+        }
         if (install) {
             if (parsed.value.installed.term != term or parsed.value.installed.index != index)
                 return error.InvalidTimelinePosition;
         } else {
             _ = try parsed.value.forEntry(group_id, .{ .term = term, .index = index });
         }
-        return parsed;
+        return .{ .route = parsed };
     }
 
     pub fn legacyBatchProtocolVersionForRequest(self: *RaftApplyStore, group_id: u64) !u16 {

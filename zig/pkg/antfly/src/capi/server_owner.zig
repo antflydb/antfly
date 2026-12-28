@@ -5673,7 +5673,7 @@ pub fn dataApplyStoreProjection(
                 else => return storageOwnerStatusFromError(err),
             };
         },
-        .statement_route, .check_statement_successor => blk: {
+        .statement_route, .statement_predecessor, .check_statement_successor => blk: {
             if (request.after_key.ptr == null or request.after_key.len == 0 or
                 request.after_key.len > @import("../data/statement_entry.zig").max_bytes or
                 !std.meta.eql(request.*, kernel_owner_abi.DataApplyProjectionRequest{
@@ -5687,7 +5687,7 @@ pub fn dataApplyStoreProjection(
                 handle.store.checkStatementHandoff(alloc, request.group_id, request.through_sequence, request.after_sequence, request.after_key.slice()) catch |err| return storageOwnerStatusFromError(err);
                 return .ok;
             }
-            break :blk handle.store.statementRouteBytesForEntry(alloc, request.group_id, request.through_sequence, request.after_sequence, request.after_key.slice()) catch |err|
+            break :blk handle.store.projectStatementEntry(alloc, request.group_id, request.through_sequence, request.after_sequence, request.after_key.slice(), if (request.kind == .statement_predecessor) .predecessor else .route) catch |err|
                 return storageOwnerStatusFromError(err);
         },
         .verify_native_raft_import => blk: {

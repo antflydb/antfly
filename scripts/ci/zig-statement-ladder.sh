@@ -232,6 +232,10 @@ flags=(--prefix "$prefix" -Dstatement-timeline=fresh -Dstatement-terminal-trace=
     -Dtest-filter="managed raft progress driver publishes source failure" \
     -Dtest-filter="managed raft progress driver coalesces request wakes" \
     2>&1 | tee "$reports/component.log"
+"${build[@]}" antfly-data-storage-test "${flags[@]}" \
+    -Dtest-filter="shard state snapshot recovers the installed statement route after owner replacement" \
+    -Dtest-filter="projection wire rejects truncation and trailing bytes" \
+    2>&1 | tee -a "$reports/component.log"
 "${build[@]}" antfly-data-runtime-test "${flags[@]}" \
     -Dtest-filter="remote routing point reads" \
     -Dtest-filter="privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
@@ -437,6 +441,9 @@ for required in \
     "data raft read safety barrier queues registered timeline status only after coverage" \
     "data raft read safety barrier tracker failure cannot unlock the next publication owner" \
     "data raft ordered history local submission confirms through real Raft and ReadIndex" \
+    "shard state snapshot recovers the installed statement route after owner replacement" \
+    "projection wire rejects truncation and trailing bytes" \
+    "data raft read safety barrier preserves unknown outcomes for replay below a successor" \
     "data raft read safety barrier observes publication after a write without earlier subscribers" \
     "data raft read safety barrier reopens the last busy close once after its own apply" \
     "data raft read safety barrier wakes each busy owner only after its own prefix is ready" \

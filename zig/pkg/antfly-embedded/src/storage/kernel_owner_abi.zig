@@ -1143,6 +1143,8 @@ pub const DataApplyProjectionKind = enum(u32) {
     statement_baseline = 18,
     /// Validate prospective handoff at next position without changing state.
     check_statement_successor = 19,
+    /// Recheck the exact retained entry and return its validated split lineage.
+    statement_predecessor = 20,
 };
 
 /// One bounded projection read. Fields unused by `kind` must remain zero.

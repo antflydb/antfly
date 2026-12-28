@@ -113,6 +113,45 @@ pub const Record = struct {
         }
     }
 
+    /// Raw apply can run ahead of native apply by one handoff. In that
+    /// case the last sealed parent, including its exact split and copy,
+    /// is the only predecessor that can prove native coverage.
+    pub fn requireNativeCoverage(self: *const Record, lease: anytype, prior: @import("../storage/data_raft_projection_wire.zig").StatementPredecessor) !void {
+        try self.validate(lease.group);
+        const visibility = local.storage_db_apply_receipts.visibility;
+        const ns = self.fence.route.identity_namespace;
+        if (!std.mem.eql(u8, lease.table, self.table) or
+            !lease.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }))
+            return error.InvalidTimelineOwner;
+        const owner: visibility.Owner = .{
+            .lineage = self.fence.statement_timeline.?.lineage,
+            .incarnation = lease.binding.domain() orelse return error.InvalidTimelineOwner,
+        };
+        const frozen: visibility.SourceSeal = .{ .plan = prior.plan, .bounds = prior.bounds, .copy = prior.copy };
+        try frozen.validate();
+        var used_parent_bounds = false;
+        const observed = lease.replayHead(owner.lineage, self.bounds) catch |err| blk: {
+            if (err != error.InvalidTimelineOwner or std.meta.eql(self.bounds, frozen.bounds)) return err;
+            used_parent_bounds = true;
+            break :blk try lease.replayHead(owner.lineage, frozen.bounds);
+        };
+        const head = observed orelse return error.MissingTimelineBaseline;
+        if (!std.meta.eql(owner, head.owner)) return error.InvalidTimelineOwner;
+        if (head.position.index < self.installed.index) {
+            if (head.position.index != prior.frozen_index or head.position.term != prior.frozen_term or
+                !std.meta.eql(head.seal orelse return error.InvalidTimelineBaseline, frozen))
+                return error.InvalidTimelineBaseline;
+            return;
+        }
+        if (used_parent_bounds) return error.InvalidTimelineOwner;
+        try self.requireInstalledPosition(head.position);
+    }
+
+    fn requireInstalledPosition(self: *const Record, position: Position) !void {
+        if (position.index < self.installed.index or position.term < self.installed.term or
+            (position.index == self.installed.index and position.term != self.installed.term)) return error.InvalidTimelinePosition;
+    }
+
     pub fn forEntry(self: *const Record, group: u64, position: Position) !Target {
         try self.validate(group);
         if (position.index <= self.installed.index or position.term < self.installed.term)
@@ -159,8 +198,8 @@ pub fn verifyPrimary(record: ?*const Record, group: u64, applied: u64, db: anyty
     if (!std.meta.eql(expected, owner orelse return error.MissingTimelineBaseline)) return error.InvalidTimelineOwner;
     const progress = try visibility.Progress.load(&txn, expected);
     const position = progress.position;
-    if (position.index > applied or position.index < route.installed.index or position.term < route.installed.term or
-        (position.index == route.installed.index and position.term != route.installed.term)) return error.InvalidTimelinePosition;
+    if (position.index > applied) return error.InvalidTimelinePosition;
+    try route.requireInstalledPosition(position);
 }
 
 const max_body = 16 * 1024 * 1024;

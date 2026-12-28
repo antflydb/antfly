@@ -4974,6 +4974,19 @@ pub const ProvisionedKernelOwnerSource = struct {
         };
     }
 
+    pub fn verifyStatementPredecessor(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        record: *const @import("../data/statement_route.zig").Record,
+        prior: @import("../storage/data_raft_projection_wire.zig").StatementPredecessor,
+    ) !void {
+        const group = record.fence.route.group_id;
+        var lease = try self.acquireOrderedApplyLease(alloc, group, record.table, record.descriptor, false, record.installed);
+        defer lease.deinit();
+        try record.requireNativeCoverage(try lease.owner().timelineOwner(record.table, group), prior);
+        lease.entry.apply_handoff_until_ns.store(0, .release);
+    }
+
     pub fn installStatementAtRaftEntry(
         self: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,

@@ -1913,7 +1913,15 @@ const RouteLineage = struct {
     }
 
     fn validate(edges: []const u8, route: []const u8, installed: StatementPosition) !void {
-        if (edges.len == 0) return;
+        _ = try inspect(edges, route, installed, null);
+    }
+
+    fn inspect(edges: []const u8, route: []const u8, installed: StatementPosition, replay: ?StatementPosition) !?StatementPredecessor {
+        if (edges.len == 0) {
+            if (replay != null) return error.InvalidTimelineOwner;
+            return null;
+        }
+        var entry_digest: ?[32]u8 = null;
         if (edges.len > limit or edges.len % size != 0 or route.len < 32) return error.InvalidTimelineOwner;
         var last = StatementPosition{ .term = 0, .index = 0 };
         for (0..edges.len / size) |i| {
@@ -1925,10 +1933,33 @@ const RouteLineage = struct {
             const next = try decodeStatementEffect(edge[208..224]);
             if (frozen.index <= last.index or frozen.term < last.term or next.index <= frozen.index or next.term < frozen.term)
                 return error.InvalidTimelinePosition;
+            if (replay) |entry| {
+                if (std.mem.allEqual(u8, edge[0..32], 0)) return error.InvalidTimelineOwner;
+                // Install belongs to the next route. Freeze is the last
+                // statement on the prior one. Never cover slots in between.
+                if (entry.index >= next.index) {
+                    if (entry.term < next.term or (entry.index == next.index and entry.term != next.term))
+                        return error.InvalidTimelinePosition;
+                } else if (entry_digest == null) {
+                    if (entry.index > frozen.index or entry.term > frozen.term or
+                        (entry.index == frozen.index and entry.term != frozen.term))
+                        return error.InvalidTimelinePosition;
+                    entry_digest = edge[0..32].*;
+                }
+            }
             last = next;
         }
-        if (!std.meta.eql(last, installed) or !std.mem.eql(u8, edges[edges.len - size + 32 ..][0..32], route[0..32]))
+        const tail = edges[edges.len - size ..];
+        if (!std.meta.eql(last, installed) or !std.mem.eql(u8, tail[32..64], route[0..32]))
             return error.InvalidTimelineOwner;
+        if (replay == null) return null;
+        return .{
+            .frozen = try decodeStatementEffect(tail[96..208]),
+            .seal = (try decodeStatementSeal(tail[96..208])) orelse return error.InvalidTimelineOwner,
+            .previous_digest = tail[0..32].*,
+            .previous_drain = tail[64..96].*,
+            .entry_digest = entry_digest orelse return error.InvalidTimelinePosition,
+        };
     }
 
     fn append(txn: *docstore.DocStore.Txn, a: std.mem.Allocator, group: u64, old: []const u8, next: []const u8, position: StatementPosition, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
@@ -1956,6 +1987,48 @@ const RouteLineage = struct {
         try writes.append(a, .{ .key = key, .value = data });
     }
 };
+
+/// A value-only proof. The native owner may still be at the last frozen
+/// parent when the raw successor has been committed. An earlier replayed
+/// entry can belong to a different route further back in this same chain.
+pub const StatementPredecessor = struct {
+    frozen: StatementPosition,
+    seal: statement_visibility.SourceSeal,
+    previous_digest: [32]u8,
+    previous_drain: [32]u8,
+    entry_digest: [32]u8,
+};
+
+/// The caller checks the exact log identity under the group lease and
+/// independently proves the mounted native receipt before skipping replay.
+/// A null result leaves the ordinary install / apply checks in force.
+pub fn predecessorStatementCut(store: *docstore.DocStore, alloc: std.mem.Allocator, group: u64, term: u64, index: u64, route_bytes: []const u8) !?StatementPredecessor {
+    if (term == 0 or index == 0) return error.InvalidTimelinePosition;
+    const route = try statement_route.decode(alloc, group, route_bytes);
+    defer route.deinit();
+    const installed = route.value.installed;
+    if (index >= installed.index) {
+        if (term < installed.term or (index == installed.index and term != installed.term)) return error.InvalidTimelinePosition;
+        return null;
+    }
+
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    const current = try statementRouteValue(&txn, group) orelse return error.MissingTimelineBaseline;
+    if (!std.mem.eql(u8, route_bytes, current) or
+        !std.meta.eql(route.value.logical_digest, try statementDrainTxn(&txn, group) orelse return error.InvalidTimelineOwner))
+        return error.InvalidTimelineOwner;
+    const head = try statementHeadTxn(&txn, group);
+    if (head.position.index < installed.index or head.position.term < installed.term or
+        (head.position.index == installed.index and head.position.term != installed.term))
+        return error.InvalidTimelinePosition;
+    if (head.seal) |seal| {
+        if (!std.meta.eql(seal.bounds, route.value.bounds) or head.position.index == installed.index)
+            return error.InvalidTimelineOwner;
+    }
+    // Read the borrowed edge bytes last. No further reads may replace them.
+    return RouteLineage.inspect(try RouteLineage.read(&txn, group), route_bytes, installed, .{ .term = term, .index = index });
+}
 
 pub const StatementCut = struct {
     edges: []const u8 = &.{},
@@ -6492,6 +6565,49 @@ test "shard state snapshot recovers the installed statement route after owner re
                     try std.testing.expectEqualStrings("doc:m", (try replacement_stream.documentRange(91)).end);
                     const cut = (try snapshotStatementCut(a, 91, replacement_stream, 32)).?;
                     const drain = try snapshotStatementDrain(91, replacement_stream);
+                    // Cold replay can start at the old install or freeze even
+                    // when raw apply has already replaced the route. The native
+                    // checkpoint is still at the exact predecessor here.
+                    const historical = (try predecessorStatementCut(&projection, a, 91, 1, 30, cut.route)).?;
+                    try std.testing.expectEqualDeep(point.position, historical.frozen);
+                    try std.testing.expectEqualDeep(point.seal.?, historical.seal);
+                    try std.testing.expectEqualDeep(incoming.?[0..32].*, historical.previous_digest);
+                    try std.testing.expectEqualDeep(recovered.value.logical_digest, historical.previous_drain);
+                    try std.testing.expectEqualDeep(historical.previous_digest, historical.entry_digest);
+                    try std.testing.expectEqualDeep(historical, (try predecessorStatementCut(&projection, a, 91, point.position.term, 31, cut.route)).?);
+                    try std.testing.expect(try predecessorStatementCut(&projection, a, 91, 3, 32, cut.route) == null);
+                    try std.testing.expect(try predecessorStatementCut(&projection, a, 91, 4, 33, cut.route) == null);
+                    try std.testing.expectError(error.InvalidTimelinePosition, predecessorStatementCut(&projection, a, 91, point.position.term + 1, 31, cut.route));
+                    try std.testing.expectError(error.InvalidTimelinePosition, predecessorStatementCut(&projection, a, 91, 4, 32, cut.route));
+                    try std.testing.expectError(error.InvalidTimelinePosition, predecessorStatementCut(&projection, a, 91, 2, 33, cut.route));
+                    try std.testing.expectError(error.InvalidTimelineOwner, predecessorStatementCut(&target, a, 91, 1, 29, incoming.?));
+                    try std.testing.expectError(error.InvalidTimelineOwner, predecessorStatementCut(&projection, a, 91, 1, 29, incoming.?));
+                    {
+                        // Prepend a synthetic retained edge with a no-op gap
+                        // between freeze 27 and install 30. Only the final
+                        // frozen parent can prove the mounted native head.
+                        var history: [RouteLineage.size * 2]u8 = undefined;
+                        const first = history[0..RouteLineage.size];
+                        @memcpy(first, cut.edges);
+                        @memcpy(history[RouteLineage.size..], cut.edges);
+                        first[32..64].* = historical.previous_digest;
+                        @memset(first[0..32], 7);
+                        @memset(first[64..96], 8);
+                        std.mem.writeInt(u64, first[96..104], 1, .little);
+                        std.mem.writeInt(u64, first[104..112], 27, .little);
+                        std.mem.writeInt(u64, first[208..216], 1, .little);
+                        std.mem.writeInt(u64, first[216..224], 30, .little);
+                        const earliest: StatementPosition = .{ .term = 1, .index = 26 };
+                        const ancestor = (try RouteLineage.inspect(&history, cut.route, successor_route.installed, earliest)).?;
+                        try std.testing.expectEqualDeep(first[0..32].*, ancestor.entry_digest);
+                        try std.testing.expectEqualDeep(historical.frozen, ancestor.frozen);
+                        try std.testing.expectEqualDeep(historical, (try RouteLineage.inspect(&history, cut.route, successor_route.installed, recovered.value.installed)).?);
+                        try std.testing.expectError(error.InvalidTimelinePosition, RouteLineage.inspect(&history, cut.route, successor_route.installed, .{ .term = 1, .index = 28 }));
+                        try std.testing.expectError(error.InvalidTimelinePosition, RouteLineage.inspect(&history, cut.route, successor_route.installed, .{ .term = 2, .index = 30 }));
+                        // A matching early window cannot bypass a broken link.
+                        history[RouteLineage.size] ^= 1;
+                        try std.testing.expectError(error.InvalidTimelineOwner, RouteLineage.inspect(&history, cut.route, successor_route.installed, earliest));
+                    }
                     try requireRetainedStatementCut(a, &source, 91, 31, drain, cut);
                     try requireRetainedStatementCut(a, &projection, 91, 32, drain, cut);
                     try std.testing.expectError(error.InvalidTimelinePosition, requireRetainedStatementCut(a, &source, 91, 32, drain, cut));
@@ -6512,6 +6628,18 @@ test "shard state snapshot recovers the installed statement route after owner re
                         binding: receipts.visibility.Binding,
                         group: u64 = 91,
                         table: []const u8,
+                        active_bounds: [32]u8,
+
+                        pub fn replayHead(self: @This(), lineage: [16]u8, expected_bounds: [32]u8) !?receipts.visibility.Progress {
+                            if (!std.meta.eql(expected_bounds, self.active_bounds)) return error.InvalidTimelineOwner;
+                            var tx = try self.store.beginReadTxn();
+                            defer tx.abort();
+                            const effective = receipts.visibility.Owner{ .lineage = lineage, .incarnation = self.binding.domain() orelse return error.InvalidTimelineOwner };
+                            const marker = try receipts.readOrderedApplyReceiptTxn(&tx) orelse return null;
+                            try receipts.visibility.verifyHead(&tx, effective, marker);
+                            return try receipts.visibility.Progress.load(&tx, effective);
+                        }
+
                         pub fn applyOrderedTimelineBaseline(_: @This(), _: receipts.visibility.Entry, _: @FieldType(receipts.visibility.Progress, "closed"), _: [32]u8) !receipts.visibility.InstalledBaseline {
                             return error.UnexpectedInitialInstall;
                         }
@@ -6532,9 +6660,30 @@ test "shard state snapshot recovers the installed statement route after owner re
                             return .{ .binding = self.binding, .progress = try receipts.visibility.Progress.load(&tx, entry.owner) };
                         }
                     };
-                    const native_check = Native{ .store = &checkpoint, .binding = mounted, .table = successor_route.table };
+                    var native_check = Native{ .store = &checkpoint, .binding = mounted, .table = successor_route.table, .active_bounds = historical.seal.bounds };
+                    const claim: @import("../../storage/data_raft_projection_wire.zig").StatementPredecessor = .{
+                        .current_route = cut.route[0..32].*,
+                        .frozen_term = historical.frozen.term,
+                        .frozen_index = historical.frozen.index,
+                        .plan = historical.seal.plan,
+                        .bounds = historical.seal.bounds,
+                        .copy = historical.seal.copy,
+                    };
+                    try installed_route.value.requireNativeCoverage(native_check, claim);
+                    var other_owner = native_check;
+                    other_owner.binding.namespace.range_id += 1;
+                    try std.testing.expectError(error.InvalidTimelineOwner, installed_route.value.requireNativeCoverage(other_owner, claim));
+                    var stale_claim = claim;
+                    stale_claim.frozen_index -= 1;
+                    try std.testing.expectError(error.InvalidTimelineBaseline, installed_route.value.requireNativeCoverage(native_check, stale_claim));
+                    stale_claim = claim;
+                    stale_claim.copy[0] ^= 1;
+                    try std.testing.expectError(error.InvalidTimelineBaseline, installed_route.value.requireNativeCoverage(native_check, stale_claim));
                     try std.testing.expectError(error.InvalidTimelineBaseline, activation.Split.Installed.recover(a, &prepared, prepared.next.ranges[0], proof, key.public_key, 0, &installed_route.value, native_check, key));
                     try std.testing.expectEqualDeep(accepted, try handoff.applyReplica(a, prepared.next.ranges[0].placement, native_check));
+                    try std.testing.expectError(error.InvalidTimelineOwner, installed_route.value.requireNativeCoverage(native_check, claim));
+                    native_check.active_bounds = installed_route.value.bounds;
+                    try installed_route.value.requireNativeCoverage(native_check, claim);
                     const confirmed = try activation.Split.Installed.recover(a, &prepared, prepared.next.ranges[0], proof, key.public_key, 0, &installed_route.value, native_check, key);
                     try std.testing.expectEqualDeep(installed_left, confirmed);
                 }
