@@ -1363,6 +1363,17 @@ fences and checkpoint approvals still need data voter proofs. Catalog
 activation alone does not grant permission to serve data. Qualify the
 encrypted lifecycle separately for each supported data voter configuration.
 
+Managed relational writes keep their [operation ticket](../../pkg/antfly/src/api/sql/execution/managed_relation.zig)
+across metadata ownership changes and data checkpoint installation.
+The issuer can route a fresh journal read to the new owner while a
+previously opened compare stays fenced. After a lost response, observe
+the original ticket with the same principal, statement and bound values.
+An unavailable observation leaves the outcome unresolved. A committed
+zero-row result remains final even if a matching row appears later.
+The [checkpoint runner](../../e2e/antfly/README.md#packaged-transport-and-recovery-qualification)
+checks the default and AES-GCM file ciphers under both catalogs. The
+managed cohort uses Raft in each case.
+
 The [paired catalog tests](../../e2e/antfly/test_system_catalog.py) cover
 cold recovery for these SQL payloads. Connected subscriptions require
 a dedicated PostgreSQL logical publisher. Both engines passed initial

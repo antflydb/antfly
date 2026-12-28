@@ -10,6 +10,7 @@ test_distributed_artifact_replay.py::test_distributed_chunk_embeddings[before_ro
 test_distributed_artifact_replay.py::test_distributed_chunk_embeddings[after_chunks-{engine}]
 test_distributed_privacy.py::test_distributed_privacy_scan_recovers_lost_submission_reply[{engine}]
 test_grouped_sources.py::test_distributed_grouped_generation_survives_cold_data_quorum[{engine}]
+test_managed_enrollment.py::test_managed_enrollment_publishes_after_pgwire_client_disconnect[relational-handoff-{engine}]
 test_metadata_mutation_discovery.py::test_backup_restore_discovers_leader_past_stalled_topology[{engine}]
 test_metadata_mutation_discovery.py::test_catalog_mutations_do_not_wait_for_diagnostic_status[all-{engine}]
 test_metadata_mutation_discovery.py::test_lost_drop_reply_cannot_retire_a_same_name_successor[drop_reply-{engine}]

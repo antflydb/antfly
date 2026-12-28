@@ -231,6 +231,8 @@ class Recorder:
         cluster = item.funcargs.get("three_by_three_backup_cluster")
         if cluster is None:
             cluster = item.funcargs.get("tenant_cluster")
+        if cluster is None:
+            cluster = item.funcargs.get("managed_enrollment_cluster")
         if cluster is not None:
             with self.observe_cluster(item, cluster):
                 yield

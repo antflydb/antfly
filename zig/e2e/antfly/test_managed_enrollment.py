@@ -28,6 +28,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import statistics
 import struct
 import subprocess
@@ -209,6 +210,59 @@ def test_managed_point_receipt_reconciles_only_the_original_operation(monkeypatc
     with pytest.raises(AssertionError, match="receipt unavailable"):
         _try_identified_managed_write(post, peers, request)
     assert post.call_count == 1
+
+
+def _managed_document_get(
+    client, url, *, params=None, auth=None, private_values=(), timeout_s=30
+):
+    """Retry an unavailable read across handoff. Every access decision is final."""
+    deadline = time.monotonic() + timeout_s
+    attempts = Counter()
+
+    def probe():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            result = client.get(
+                url, auth=auth, params=params, timeout=min(5, remaining)
+            )
+        except (requests.Timeout, requests.ConnectionError) as error:
+            attempts[type(error).__name__] += 1
+            return None
+        if result.status_code in (503, 504):
+            if any(value and value in result.text for value in private_values):
+                pytest.fail("private value in managed read error")
+            attempts[result.status_code] += 1
+            return None
+        return result
+
+    response = wait_until(
+        probe,
+        timeout_s=timeout_s,
+        interval_s=0.25,
+        ready_when=lambda result: result is not None,
+    )
+    assert response is not None, ("managed GET unavailable", dict(attempts))
+    return response
+
+
+def test_managed_document_get_preserves_the_first_access_decision():
+    for status in (200, 403, 404, 409, 500):
+        client = Mock()
+        decision = requests.Response()
+        decision.status_code = status
+        client.get.side_effect = [requests.ReadTimeout(), decision]
+        assert _managed_document_get(client, "http://fixture", timeout_s=3) is decision
+        assert client.get.call_count == 2
+    for status in (503, 504):
+        client = Mock()
+        client.get.return_value = Mock(status_code=status, text="sensitive")
+        with pytest.raises(pytest.fail.Exception, match="private value"):
+            _managed_document_get(
+                client, "http://fixture", private_values=("sensitive",)
+            )
+        assert client.get.call_count == 1
 
 
 def _submit_document_batch(send, *, timeout_s):
@@ -557,13 +611,26 @@ def _reserve_enrollment_through_pgwire(conn, statement, enrollment_id):
         nonlocal last_rejection
         try:
             conn.execute(statement)
-        except psycopg.errors.TooManyConnections as error:
+        except (
+            psycopg.errors.TooManyConnections,
+            psycopg.errors.LockNotAvailable,
+        ) as error:
+            # Other 55P03 errors report lock contention without saying
+            # whether this enrollment took effect. Require the exact proof
+            # of rejection in addition to the retry flag.
+            primary = error.diag.message_primary or ""
+            if isinstance(error, psycopg.errors.LockNotAvailable):
+                refusal = "The database was busy with competing work; the statement was not applied."
+                rejected = primary in (
+                    refusal,
+                    refusal + " Retry the complete statement after a bounded delay.",
+                )
+            else:
+                rejected = primary.startswith(preadmission_messages)
             detail = json.loads(error.diag.message_detail or "{}")
             if (
                 conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
-                or not (error.diag.message_primary or "").startswith(
-                    preadmission_messages
-                )
+                or not rejected
                 or not isinstance(detail, dict)
                 or detail.keys() != {"retryable"}
                 or detail["retryable"] is not True
@@ -581,6 +648,50 @@ def _reserve_enrollment_through_pgwire(conn, statement, enrollment_id):
     receipt = wait_until(reserve, timeout_s=30, interval_s=0.25)
     assert receipt is not None, last_rejection
     return receipt
+
+
+def test_managed_enrollment_retries_only_a_proven_prefix_refusal():
+    psycopg = pytest.importorskip("psycopg")
+
+    class Busy(psycopg.errors.LockNotAvailable):
+        @property
+        def diag(self):
+            return Mock(message_primary=str(self), message_detail='{"retryable":true}')
+
+    class Pending(psycopg.errors.ObjectNotInPrerequisiteState):
+        @property
+        def diag(self):
+            return Mock(message_detail='{"state":"pending","idempotency_key":"p"}')
+
+    rejected = Busy(
+        "The database was busy with competing work; the statement was not applied."
+        " Retry the complete statement after a bounded delay."
+    )
+    conn = Mock(autocommit=True)
+    conn.info.transaction_status = psycopg.pq.TransactionStatus.IDLE
+    conn.execute.side_effect = [rejected, Pending()]
+    receipt = _reserve_enrollment_through_pgwire(conn, "CREATE TABLE t", "p")
+    assert receipt["idempotency_key"] == "p"
+    assert [call.args for call in conn.execute.call_args_list] == [
+        ("CREATE TABLE t",)
+    ] * 2
+
+    for failure in (
+        Busy("The database resource is temporarily locked."),
+        Busy(str(rejected) + " A prior submission remains unresolved."),
+        psycopg.errors.StatementCompletionUnknown(),
+    ):
+        conn.reset_mock()
+        conn.execute.side_effect = failure
+        with pytest.raises(type(failure)):
+            _reserve_enrollment_through_pgwire(conn, "CREATE TABLE t", "p")
+        conn.execute.assert_called_once()
+    conn.reset_mock()
+    conn.info.transaction_status = psycopg.pq.TransactionStatus.INTRANS
+    conn.execute.side_effect = rejected
+    with pytest.raises(Busy):
+        _reserve_enrollment_through_pgwire(conn, "CREATE TABLE t", "p")
+    conn.execute.assert_called_once()
 
 
 def _delayed_duplicate_cluster(resources):
@@ -1096,6 +1207,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         *,
         root_parent,
         backend="raft",
+        data_backend="raft",
+        receipt_handoff=False,
         previous_metadata_package=None,
         previous_data_package=None,
         native_backup=False,
@@ -1103,16 +1216,17 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         data_health=False,
     ):
         self.pgwire_retained_bytes = pgwire_retained_bytes
+        self.receipt_handoff = receipt_handoff
         self.previous_metadata_package = previous_metadata_package
         self.previous_data_package = previous_data_package
         self.native_backup = native_backup
-        # Native primary data voters use their own election and mount proofs.
-        # Vary the catalog engine independently of those data voters.
+        # The ordinary shard host and catalog can vary independently. The
+        # protected file cohort still has its own Raft mount and voter proofs.
         super().__init__(
             binary,
             root_parent=root_parent,
             backend=backend,
-            data_backend="raft",
+            data_backend=data_backend,
             data_health=data_health,
         )
 
@@ -1390,6 +1504,25 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             self.restart_crashed_node(metadata=True, index=self.previous_metadata_index)
             assert self.wait_for_metadata_work_owner() + 1 == origin
         return origin
+
+    def transfer_receipt_owner(self, origin):
+        # Keep the authenticated SQL connection on its original process.
+        # A new local user on another node has a different principal ID.
+        former = origin - 1
+        assert self.wait_for_metadata_work_owner() == former
+        process = self.metadata_procs[former]
+        process.send_signal(signal.SIGSTOP)
+        try:
+            successor = wait_until(
+                lambda: self.metadata_work_owner_once(request_timeout_s=0.5),
+                timeout_s=30,
+                interval_s=0.25,
+                ready_when=lambda worker: worker is not None and worker != former,
+            )
+            assert successor is not None and successor != former, self.debug_logs()
+        finally:
+            process.send_signal(signal.SIGCONT)
+        return successor
 
     def upgrade_metadata_follower(self, origin):
         index = self.previous_metadata_index
@@ -2090,9 +2223,18 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             assert public.headers["Cache-Control"] == "private, no-store"
             assert int(public.headers["X-Antfly-Version"]) > 0
 
+            def read_document(url, params=None, *, timeout_s=30):
+                return _managed_document_get(
+                    session,
+                    url,
+                    params=params,
+                    private_values=(notes, diagnosis),
+                    timeout_s=timeout_s,
+                )
+
             def check_projection(fields, expected, endpoint=document):
-                response = session.get(
-                    endpoint, params={"decrypt": "true", "fields": fields}, timeout=5
+                response = read_document(
+                    endpoint, {"decrypt": "true", "fields": fields}
                 )
                 assert response.status_code == 200, response.text
                 assert response.json() == expected
@@ -2409,24 +2551,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     later_keys = ("checkpoint-failover",)
                 self.cold_restart_data_voters(before_start=checkpoint_audit)
 
-                def reopened_document():
-                    # A cold quorum can take longer than a single HTTP read.
-                    # Retry only this idempotent probe inside the restart deadline.
-                    try:
-                        result = session.get(document, timeout=5)
-                    except (requests.Timeout, requests.ConnectionError):
-                        return None
-                    if result.status_code == 503:
-                        return None
-                    result.raise_for_status()
-                    assert result.status_code == 200
-                    return result
-
-                reopened = wait_until(reopened_document, timeout_s=45)
-                assert reopened is not None, self.debug_logs()
+                reopened = read_document(document, timeout_s=45)
+                assert reopened.status_code == 200, self.debug_logs()
                 assert reopened.json() == public_row
                 for key in later_keys:
-                    result = session.get(tables + f"/documents/{key}", timeout=5)
+                    result = read_document(tables + f"/documents/{key}")
                     assert result.status_code == 200, result.text
                     assert result.json() == public_row
                 if checkpoint_compaction:
@@ -2436,12 +2565,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     reopened.headers["X-Antfly-Version"]
                     == public.headers["X-Antfly-Version"]
                 )
-                assert (
-                    session.get(
-                        document, params={"decrypt": "true"}, timeout=5
-                    ).status_code
-                    == 403
-                )
+                assert read_document(document, {"decrypt": "true"}).status_code == 403
                 if diagnosis_roles:
                     # The three coordinators authenticate independently. Route
                     # the same selection through each after checkpoint transfer.
@@ -2472,10 +2596,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         requests.delete(
                             destination, auth=admin, params={"role": role}, timeout=5
                         ).raise_for_status()
-                        denied = session.get(
-                            endpoint,
-                            params={"decrypt": "true", "fields": selection},
-                            timeout=5,
+                        denied = read_document(
+                            endpoint, {"decrypt": "true", "fields": selection}
                         )
                         assert denied.status_code == 403
                         assert notes not in denied.text and diagnosis not in denied.text
@@ -2483,7 +2605,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     requests.post(
                         membership, auth=admin, json={"role": role}, timeout=5
                     ).raise_for_status()
-                decrypted = session.get(document, params={"decrypt": "true"}, timeout=5)
+                decrypted = read_document(document, {"decrypt": "true"})
                 assert decrypted.status_code == 200, decrypted.text
                 assert decrypted.json() == private_row
                 assert (
@@ -2492,10 +2614,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 )
                 if checkpoint_compaction:
                     for key in later_keys:
-                        decrypted = session.get(
-                            tables + f"/documents/{key}",
-                            params={"decrypt": "true"},
-                            timeout=5,
+                        decrypted = read_document(
+                            tables + f"/documents/{key}", {"decrypt": "true"}
                         )
                         assert decrypted.status_code == 200, decrypted.text
                         assert decrypted.json() == private_row
@@ -2642,7 +2762,10 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
     )
     with ExitStack() as resources:
         volume = os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1"
-        rotation = request.node.name == "test_live_replica_rotation_waits_for_quorum"
+        rotation = (
+            getattr(request.node, "originalname", request.node.name)
+            == "test_live_replica_rotation_waits_for_quorum"
+        )
         child_proof = (
             request.node.name
             == "test_initial_child_pq_floor_survives_metadata_quorum_restart"
@@ -2669,20 +2792,24 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             spill_root = tmp_path / "managed-sql-spill"
             spill_root.mkdir(mode=0o700)
             monkeypatch.setenv("ANTFLY_SQL_SPILL_DIR", str(spill_root.resolve()))
-        cluster_type = (
-            _strict_tls_enrollment_cluster(tmp_path, resources)
-            if strict_pq
-            else _enrollment_cluster_with_restore_gate(resources)
-            if signed_manifest
-            else _enrollment_cluster_with_rotation_gate(resources)
-            if request.node.name == "test_live_replica_rotation_waits_for_quorum"
-            else _document_confirmation_cluster(resources)
-            if callspec is not None and callspec.id in ("document", "document-quepaxa")
-            else _delayed_duplicate_cluster(resources)
-            if callspec is not None
-            and callspec.id in ("relational", "relational-quepaxa")
-            else ManagedEnrollmentCluster
-        )
+        scenario = callspec.id if callspec is not None else None
+        if strict_pq:
+            cluster_type = _strict_tls_enrollment_cluster(tmp_path, resources)
+        elif signed_manifest:
+            cluster_type = _enrollment_cluster_with_restore_gate(resources)
+        elif rotation:
+            cluster_type = _enrollment_cluster_with_rotation_gate(resources)
+        elif scenario in ("document", "document-quepaxa", "document-quepaxa-host"):
+            cluster_type = _document_confirmation_cluster(resources)
+        elif scenario in (
+            "relational",
+            "relational-quepaxa",
+            "relational-handoff-raft",
+            "relational-handoff-quepaxa",
+        ):
+            cluster_type = _delayed_duplicate_cluster(resources)
+        else:
+            cluster_type = ManagedEnrollmentCluster
         cluster = cluster_type(
             str(binary),
             root_parent=tmp_path,
@@ -4638,10 +4765,31 @@ def _enrollment_variants(
         checkpoint_compaction,
         file_cipher,
     )
-    return (
+    variants = (
         pytest.param({"backend": "raft"}, *settings, id=test_id),
         _quepaxa_backend(*settings, test_id=f"{test_id}-quepaxa"),
     )
+    if test_id == "document":
+        variants += (
+            _quepaxa_backend(
+                *settings, test_id=f"{test_id}-quepaxa-host", data_backend="quepaxa"
+            ),
+        )
+    if test_id == "relational":
+        variants += (
+            pytest.param(
+                {"backend": "raft", "receipt_handoff": True},
+                *settings,
+                id="relational-handoff-raft",
+            ),
+            _quepaxa_backend(
+                *settings,
+                test_id="relational-handoff-quepaxa",
+                data_backend="quepaxa",
+                receipt_handoff=True,
+            ),
+        )
+    return variants
 
 
 @pytest.mark.parametrize(
@@ -5005,6 +5153,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 url = http_sql_url + f"/prepared/{prepared_id}/execute"
 
             reconcile = False
+            attempts = Counter()
 
             def call():
                 nonlocal reconcile
@@ -5017,19 +5166,30 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                         auth=(writer, password),
                         timeout=5,
                     )
-                except (requests.ConnectionError, requests.Timeout):
+                except (requests.ConnectionError, requests.Timeout) as error:
+                    attempts[attempt, type(error).__name__] += 1
                     reconcile = action == "execute"
                     return None
                 if response.status_code in (503, 504) or (
                     response.status_code == 409
                     and response.json().get("code") == "40003"
                 ):
+                    # Do not include ticket bytes, SQL parameters or response
+                    # bodies in the retry diagnostics.
+                    try:
+                        code = response.json().get("code")
+                    except (ValueError, AttributeError):
+                        code = None
+                    if not isinstance(code, str) or len(code) != 5:
+                        code = None
+                    attempts[attempt, response.status_code, code] += 1
                     reconcile = action == "execute"
                     return None
                 if reconcile:
                     assert response.status_code == 200, response.text
                     state = response.json()["managed_write"]["state"]
                     assert state in ("unknown", "committed"), state
+                    attempts[attempt, state] += 1
                     # Reissue the same ticket to check the original SQL
                     # completion, including when OBSERVE found its receipt.
                     reconcile = False
@@ -5042,7 +5202,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 interval_s=0.25,
                 ready_when=lambda result: result is not None,
             )
-            assert response is not None, cluster.debug_logs()
+            assert response is not None, (dict(attempts), cluster.debug_logs())
             assert response.status_code == expected, response.text
             assert response.headers.get("Cache-Control") == "no-store"
             return response.json()
@@ -5287,6 +5447,21 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 ).statusmessage
                 == "DELETE 0"
             )
+            # Interrupt the catalog worker after acknowledgement and before
+            # observing the outcome. Do not execute the DELETE again.
+            if cluster.receipt_handoff:
+                # Hold a second ticket across the same transfer, this time
+                # before the first execution can reach a data voter.
+                pending_args = ("pgwire-managed-pending",)
+                pending = select(
+                    writer_conn,
+                    "MANAGED WRITE PREPARE " + pg_managed_delete,
+                    pending_args,
+                    prepare=True,
+                )
+                pending_ticket = json.loads(pending.fetchone()[0])["ticket"]
+                assert pending_ticket != pg_ticket
+                successor = cluster.transfer_receipt_owner(origin)
             pg_receipt = json.loads(
                 select(
                     writer_conn, pg_observe, (pg_managed_key,), prepare=True
@@ -5296,6 +5471,30 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 pg_receipt["state"] == "committed"
                 and pg_receipt["outcome"] == "no_match"
             )
+            if cluster.receipt_handoff:
+                lookup = (
+                    f"MANAGED WRITE OBSERVE '{pending_ticket}' " + pg_managed_delete
+                )
+                submit = (
+                    f"MANAGED WRITE EXECUTE '{pending_ticket}' " + pg_managed_delete
+                )
+                before = select(writer_conn, lookup, pending_args, prepare=True)
+                assert json.loads(before.fetchone()[0]) == {"state": "unknown"}
+                executed = select(
+                    writer_conn, submit, pending_args, prepare=True, observe=lookup
+                )
+                assert executed.statusmessage == "DELETE 0"
+                after = select(writer_conn, lookup, pending_args, prepare=True)
+                accepted = json.loads(after.fetchone()[0])
+                assert accepted["state"] == "committed"
+                assert accepted["outcome"] == "no_match"
+                assert int(accepted["index"]) > int(pg_receipt["index"])
+                # Keep both HTTP paths on the issuing gateway. The earlier
+                # DELETE must return its no-match receipt, even though the
+                # row now exists and another gateway owns restore work.
+                verify_http_retry()
+                verify_http_prepared_retry()
+                assert cluster.wait_for_metadata_work_owner() == successor
             assert (
                 writer_conn.execute(
                     pg_insert, (pg_managed_key, 27, notes), prepare=True
@@ -6474,6 +6673,14 @@ def test_initial_child_pq_floor_survives_metadata_quorum_restart(
     assert orphan.status_code == 409, orphan.text
 
 
+@pytest.mark.parametrize(
+    "managed_enrollment_cluster",
+    [
+        pytest.param({"backend": "raft", "data_backend": "raft"}, id="raft"),
+        _quepaxa_backend(data_backend="quepaxa"),
+    ],
+    indirect=True,
+)
 def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
     psycopg = pytest.importorskip("psycopg")
     cluster = managed_enrollment_cluster
@@ -6496,24 +6703,22 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
         )
     )
     leader = cluster.current_metadata_worker_id()
-    with (
-        psycopg.connect(
-            host=cluster.host,
-            port=cluster.pgwire_ports[leader - 1],
-            dbname="default",
-            user=admin[0],
-            password=admin[1],
-            autocommit=True,
-            connect_timeout=10,
-        ) as conn,
-        pytest.raises(psycopg.Error) as pending,
-    ):
-        conn.execute(
+    with psycopg.connect(
+        host=cluster.host,
+        port=cluster.pgwire_ports[leader - 1],
+        dbname="default",
+        user=admin[0],
+        password=admin[1],
+        autocommit=True,
+        connect_timeout=10,
+    ) as conn:
+        _reserve_enrollment_through_pgwire(
+            conn,
             f"CREATE TABLE {name} () WITH (antfly.storage_mode='protected_document', "
             f"antfly.managed_encryption='{grants}', antfly.primary_key_policy='{policy}', "
-            f"antfly.enrollment_id='{enrollment}')"
+            f"antfly.enrollment_id='{enrollment}')",
+            enrollment,
         )
-    assert pending.value.sqlstate == "55000", str(pending.value)
     table_target = {"database": "default", "namespace": "public", "table": name}
     enrollment_read = {
         "managed_table_enrollment_status": {
@@ -6827,10 +7032,14 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
             for i in range(lane, count + suffix_rows, 4):
                 url = table_url + f"/documents/row-{i}"
                 if i % batch_size == 0 or i in (count - 1, count + suffix_rows - 1):
-                    public = client.get(url, timeout=10)
+                    public = _managed_document_get(
+                        client, url, private_values=(marker,)
+                    )
                     assert public.status_code == 200, (i, public.status_code)
                     assert public.json() == {"visits": i}
-                recovered = client.get(url, params={"decrypt": "true"}, timeout=10)
+                recovered = _managed_document_get(
+                    client, url, params={"decrypt": "true"}, private_values=(marker,)
+                )
                 assert recovered.status_code == 200, (i, recovered.status_code)
                 assert recovered.json() == history(i), i
 
@@ -6841,30 +7050,22 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
 
     # Exercise both the migrated prefix and the post-rotation suffix through
     # every ingress. A cold voter must not resurrect the former grant.
+    def fetch(api, number, params):
+        return _managed_document_get(
+            requests,
+            api + table_path + f"/documents/row-{number}",
+            params=params,
+            auth=(user, password),
+            private_values=(marker,),
+        )
+
     def check_access(allowed):
         for api in cluster.data_api_urls:
             for number in (0, count - 1, count + suffix_rows - 1):
-                url = api + table_path + f"/documents/row-{number}"
-
-                def fetch(params):
-                    result = requests.get(
-                        url, auth=(user, password), params=params, timeout=10
-                    )
-                    return None if result.status_code == 503 else result
-
-                public = wait_until(
-                    lambda: fetch({}),
-                    timeout_s=30,
-                    ready_when=lambda response: response is not None,
-                )
-                assert public is not None and public.status_code == 200
+                public = fetch(api, number, {})
+                assert public.status_code == 200, (api, number, public.status_code)
                 assert public.json() == {"visits": number}
-                private = wait_until(
-                    lambda: fetch({"decrypt": "true"}),
-                    ready_when=lambda response: response is not None,
-                    timeout_s=30,
-                )
-                assert private is not None
+                private = fetch(api, number, {"decrypt": "true"})
                 if allowed:
                     assert private.status_code == 200 and private.json() == history(
                         number

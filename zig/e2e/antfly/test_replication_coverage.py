@@ -50,7 +50,10 @@ def test_public_route_match_preserves_encoded_keys_and_action_suffixes():
     assert coverage.match("GET", "/internal/v1/owners") is None
 
 
-@pytest.mark.parametrize("fixture", ["three_by_three_backup_cluster", "tenant_cluster"])
+@pytest.mark.parametrize(
+    "fixture",
+    ["three_by_three_backup_cluster", "tenant_cluster", "managed_enrollment_cluster"],
+)
 @pytest.mark.parametrize("failure", [None, "call", "teardown"])
 def test_replication_report_pairs_only_successful_same_scenario_requests(
     monkeypatch, tmp_path, fixture, failure
@@ -366,6 +369,37 @@ def test_catalog_dispatch_requires_exact_features_and_protocol_after_teardown(tm
     ):
         record("quepaxa", True, capabilities={**_catalog_contract(), field: value})
         assert list(matrix.catalog_capability_failures(build())), (field, value)
+
+
+def test_drop_recovery_needs_the_gateway_outcome_even_with_a_matching_create():
+    import replication_matrix as matrix
+
+    case = matrix._DROP_REPLY
+    coverage = Coverage(
+        {"/db/v1/tables/{tableName}": {"post": {}, "get": {}, "delete": {}}}
+    )
+    build = {f"{role}_sha256": "candidate" for role in ("metadata", "data", "cli")}
+    build["tests"] = list(matrix.node_ids([case]))
+    for engine in ("raft", "quepaxa"):
+        coverage.record(
+            case,
+            f"{engine}/{engine}",
+            {
+                ("data", f"{verb} /db/v1/tables/{{tableName}}")
+                for verb in ("POST", "GET")
+            },
+            ("candidate",) * 3,
+            set(),
+            {("data", "DELETE /db/v1/tables/{tableName}", 409, "unknown-v1")},
+        )
+    report = dict(coverage.report(), builds=[build], excluded_binary_changes=[])
+    assert not list(matrix.scenario_failures(report, [case], "candidate"))
+    # A passing focused pair cannot certify the complete release matrix.
+    assert list(matrix.failures(report, [case], "candidate"))
+    report["routes"]["DELETE /db/v1/tables/{tableName}"]["matched_outcomes"].clear()
+    assert list(matrix.scenario_failures(report, [case], "candidate")) == [
+        f"Missing paired data gateway outcome unknown-v1 for DELETE /db/v1/tables/{{tableName}} in {case}"
+    ]
 
 
 def test_release_matrix_requires_one_candidate_and_all_matched_cases():
