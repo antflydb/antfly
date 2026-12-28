@@ -35,6 +35,7 @@ const notices = local.storage_db_enrichment_context_notices;
 const command_mod = local.storage_db_enrichment_context_dependency_command;
 const host_json = local.storage_db_context_host_wire;
 const table_reads = local.api_table_read_source;
+const CatalogRouteFence = local.metadata_catalog_route_contract.CatalogRouteFence;
 const db_types = local.storage_db_types;
 
 pub const identity_prefix = "srv:";
@@ -305,7 +306,7 @@ pub const Primitives = struct {
     /// Every group of a table.
     groups_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8) anyerror![]const u64,
     /// The group owning `key` in `table_name`.
-    group_for_key_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8, key: []const u8) anyerror!u64,
+    route_for_key_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8, key: []const u8) anyerror!CatalogRouteFence,
     /// The catalog (allocated in `a`).
     tables_fn: *const fn (ptr: *anyopaque, a: Allocator) anyerror![]const TableInfo,
     reads_fn: *const fn (ptr: *anyopaque) table_reads.TableReadSource,
@@ -637,11 +638,15 @@ pub const Host = struct {
         }
     }
 
-    /// A group-local context read on the group owning `key`.
+    /// The storage control uses an empty key. Route it with the original
+    /// document's identity, including when the owner is on a different node.
     fn groupRead(self: *Host, alloc: Allocator, a: Allocator, table: []const u8, key: []const u8, read_json: []const u8) ![]u8 {
         const p = self.primitives;
-        const group = try p.group_for_key_fn(p.ptr, a, table, key);
-        var response = (try p.reads_fn(p.ptr).lookupGroupLocal(alloc, group, table, "", .{ .relational_topology_json = read_json }, .read_index)) orelse return error.ContextSourceTableUnavailable;
+        const fence = try p.route_for_key_fn(p.ptr, a, table, key);
+        var response = (try p.reads_fn(p.ptr).lookupCapturedGroup(alloc, fence, table, "", .{
+            .relational_topology_json = read_json,
+            .retry_remote_read_index = true,
+        }, .read_index)) orelse return error.ContextSourceTableUnavailable;
         defer response.deinit(alloc);
         return alloc.dupe(u8, response.json);
     }
@@ -1097,6 +1102,64 @@ test "context host cancels scoped planning and submission on owner close" {
     try std.testing.expect(closing.load(.acquire));
 }
 
+test "context host pins graph and artifact controls to the source document range" {
+    const Fake = struct {
+        reads: usize = 0,
+        fn capture(_: *anyopaque, _: Allocator, table: []const u8, key: []const u8) !CatalogRouteFence {
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqualStrings("z", key);
+            return .{
+                .metadata_group_id = 1,
+                .catalog_revision = 11,
+                .table_id = 20,
+                .topology_epoch = 3,
+                .route = .{ .group_id = 9, .range_id = 91, .identity_namespace = .{ .table_id = 20, .shard_id = 9, .range_id = 91 } },
+                .admission_deadline_ns = std.math.maxInt(u64),
+            };
+        }
+        fn source(ptr: *anyopaque) table_reads.TableReadSource {
+            return .{ .ptr = ptr, .vtable = &.{ .lookup = undefined, .lookup_captured_group = lookup, .scan = undefined, .query = undefined } };
+        }
+        fn lookup(ptr: *anyopaque, a: Allocator, fence: CatalogRouteFence, table: []const u8, key: []const u8, opts: db_types.LookupOptions, consistency: local.storage_read_consistency.ReadConsistency) !?table_reads.LookupResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqualStrings("", key);
+            try std.testing.expectEqual(9, fence.route.group_id);
+            try std.testing.expectEqual(91, fence.route.range_id);
+            try std.testing.expectEqual(3, fence.topology_epoch);
+            try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), opts.execution_deadline_ns);
+            try std.testing.expect(opts.retry_remote_read_index and consistency == .read_index);
+            try std.testing.expect(std.mem.indexOf(u8, opts.relational_topology_json, "\"key\":\"z\"") != null);
+            self.reads += 1;
+            return .{ .json = try a.dupe(u8, "[]"), .version = 1 };
+        }
+    };
+    var fake: Fake = .{};
+    var host = Host{ .primitives = .{
+        .ptr = &fake,
+        .propose_fn = undefined,
+        .is_leader_fn = undefined,
+        .groups_fn = undefined,
+        .route_for_key_fn = Fake.capture,
+        .tables_fn = undefined,
+        .reads_fn = Fake.source,
+        .collect = .{ .collect_fn = testCollect },
+        .parse_query_fn = undefined,
+    } };
+    const a = std.testing.allocator;
+    const edges = try host.call(a, @backingInt(host_json.Op.edges), 2, "docs",
+        \\{"table":"","node":"z","graph_index":"links"}
+    );
+    defer a.free(edges);
+    const inputs = try host.call(a, @backingInt(host_json.Op.artifact_inputs), 2, "docs",
+        \\{"table":"","key":"z","names":["summary"]}
+    );
+    defer a.free(inputs);
+    try std.testing.expectEqualStrings("[]", edges);
+    try std.testing.expectEqualStrings("[]", inputs);
+    try std.testing.expectEqual(2, fake.reads);
+}
+
 test "context host delivers notices to every group of the dependent table" {
     const alloc = std.testing.allocator;
     const Fake = struct {
@@ -1116,8 +1179,8 @@ test "context host delivers notices to every group of the dependent table" {
             for (out, 0..) |*g, i| g.* = 10 + i;
             return out;
         }
-        fn groupForKey(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) anyerror!u64 {
-            return 10;
+        fn routeForKey(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) anyerror!CatalogRouteFence {
+            return error.UnexpectedContextRead;
         }
         fn tables(_: *anyopaque, a: Allocator) anyerror![]const TableInfo {
             const out = try a.alloc(TableInfo, 2);
@@ -1134,7 +1197,7 @@ test "context host delivers notices to every group of the dependent table" {
     };
     var fake = Fake{};
     defer fake.proposals.deinit(alloc);
-    var host = Host{ .primitives = .{ .ptr = &fake, .propose_fn = Fake.propose, .is_leader_fn = Fake.isLeader, .groups_fn = Fake.groups, .group_for_key_fn = Fake.groupForKey, .tables_fn = Fake.tables, .reads_fn = Fake.reads, .collect = .{ .collect_fn = testCollect }, .parse_query_fn = Fake.parseQuery } };
+    var host = Host{ .primitives = .{ .ptr = &fake, .propose_fn = Fake.propose, .is_leader_fn = Fake.isLeader, .groups_fn = Fake.groups, .route_for_key_fn = Fake.routeForKey, .tables_fn = Fake.tables, .reads_fn = Fake.reads, .collect = .{ .collect_fn = testCollect }, .parse_query_fn = Fake.parseQuery } };
     const out = try host.call(alloc, @backingInt(host_json.Op.deliver), 10, "orgs", "{\"dependent\":\"srv:9\",\"notice\":\"n\"}");
     alloc.free(out);
     try std.testing.expectEqual(@as(usize, 3), fake.proposals.items.len);
@@ -1266,8 +1329,8 @@ test "context host caches catalog declarations until the catalog changes" {
         fn groups(_: *anyopaque, a: Allocator, _: []const u8) anyerror![]const u64 {
             return a.dupe(u64, &.{1});
         }
-        fn groupForKey(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) anyerror!u64 {
-            return 1;
+        fn routeForKey(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) anyerror!CatalogRouteFence {
+            return error.UnexpectedContextRead;
         }
         fn reads(_: *anyopaque) table_reads.TableReadSource {
             unreachable;
@@ -1277,7 +1340,7 @@ test "context host caches catalog declarations until the catalog changes" {
         }
     };
     var fake = Fake{};
-    var host = Host{ .primitives = .{ .ptr = &fake, .propose_fn = Fake.propose, .is_leader_fn = Fake.isLeader, .groups_fn = Fake.groups, .group_for_key_fn = Fake.groupForKey, .tables_fn = Fake.tables, .reads_fn = Fake.reads, .collect = .{ .collect_fn = countingTestCollect }, .parse_query_fn = Fake.parseQuery } };
+    var host = Host{ .primitives = .{ .ptr = &fake, .propose_fn = Fake.propose, .is_leader_fn = Fake.isLeader, .groups_fn = Fake.groups, .route_for_key_fn = Fake.routeForKey, .tables_fn = Fake.tables, .reads_fn = Fake.reads, .collect = .{ .collect_fn = countingTestCollect }, .parse_query_fn = Fake.parseQuery } };
     defer host.deinit();
     test_collect_calls = 0;
     // No context sources anywhere: idle maintenance can skip the sweep.

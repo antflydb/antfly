@@ -12080,23 +12080,11 @@ pub const ProvisionedTableWriteSource = struct {
             // Validate transition state and the route on one cut while holding
             // the group and table gates through Raft index assignment.
             var budget = self.catalog.budget(admission_deadline_ns);
-            const CancellationPair = struct {
-                request: db_mod.types.CancellationToken,
-                admission: db_mod.types.CancellationToken,
-
-                fn check(ptr: *const anyopaque) !void {
-                    const pair: *const @This() = @ptrCast(@alignCast(ptr));
-                    try pair.request.check();
-                    try pair.admission.check();
-                }
-
-                fn cancelled(ptr: *const anyopaque) bool {
-                    const pair: *const @This() = @ptrCast(@alignCast(ptr));
-                    return pair.request.isCancelled() or pair.admission.isCancelled();
-                }
+            const pair: @import("antfly_local_sources").api_routing_budget.AdmissionCancellation = .{
+                .request = cancellation,
+                .admission = fence.admission_cancellation,
             };
-            const pair: CancellationPair = .{ .request = cancellation, .admission = fence.admission_cancellation };
-            budget.cancellation = if (pair.admission.ptr == null or std.meta.eql(pair.request, pair.admission)) pair.request else if (pair.request.ptr == null) pair.admission else .{ .ptr = &pair, .check_fn = CancellationPair.check, .is_cancelled_fn = CancellationPair.cancelled };
+            budget.cancellation = pair.token();
             table_catalog.validateRaftDecision(self.catalog, table_name, fence, budget) catch |err| switch (err) {
                 error.TableNotFound, error.TopologyChanged => return error.DecisionNotProposed,
                 else => return err,

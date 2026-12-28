@@ -7743,6 +7743,7 @@ pub const HostedProvisionedTableReadSource = struct {
     fn sourceVTable(comptime with_privacy: bool) TableReadSource.VTable {
         return .{
             .admit_statement_read_group_local_routed = admitStatementReadGroupRouted,
+            .lookup_captured_group = lookupCapturedGroup,
             .open_relational_snapshot_cohort = openRelationalSnapshotCohort,
             .open_frozen_relational_span = openFrozenRelationalSpan,
             .privacy_policy_version = if (with_privacy) privacyPolicyVersion else null,
@@ -7864,14 +7865,57 @@ pub const HostedProvisionedTableReadSource = struct {
             captured_source.route_fence = fence;
             return captured_source.lookupGroupLocal(alloc, group_id, table_name, key, native_opts, consistency);
         }
+        return self.lookupReplicatedGroup(alloc, group_id, table_name, key, scoped_opts, consistency);
+    }
+
+    fn lookupCapturedGroup(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        fence: metadata_api.CatalogRouteFence,
+        table_name: []const u8,
+        key: []const u8,
+        opts: db_mod.types.LookupOptions,
+        consistency: raft_mod.ReadConsistency,
+    ) !?LookupResponse {
         try checkLookupOptionsActive(opts);
-        var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(opts)), group_id, routePolicyForConsistency(consistency))) orelse {
+        const group = fence.route.group_id;
+        // Hidden generations and native owners have their own admission
+        // rules. They must never fall through to a different voter.
+        if (fence.route.execution == .native_local or opts.restore_staging_scope != null or opts.restore_staging_plan_id != null)
+            return lookupGroupLocalRouted(ptr, alloc, fence, group, table_name, key, opts, consistency);
+        const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
+        var routes: [1]table_catalog.CatalogGroupRoute = undefined;
+        var pinned: RoutePinnedCatalog = undefined;
+        var routed: HostedProvisionedTableReadSource = undefined;
+        try self.bindRouteFence(alloc, table_name, fence, &routes, &pinned, &routed);
+        return routed.lookupReplicatedGroup(alloc, group, table_name, key, opts, consistency);
+    }
+
+    fn lookupReplicatedGroup(
+        self: *HostedProvisionedTableReadSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        key: []const u8,
+        scoped_opts: db_mod.types.LookupOptions,
+        consistency: raft_mod.ReadConsistency,
+    ) !?LookupResponse {
+        try checkLookupOptionsActive(scoped_opts);
+        const router = self.router.withBudget(.fromRequest(scoped_opts));
+        var route = (table_router.resolveGroupRoute(alloc, self.catalog, router, group_id, routePolicyForConsistency(consistency)) catch |err| fallback: {
+            // The worker assignment can be vacant while a cold quorum can
+            // already certify reads. Change only the endpoint selection.
+            // The selected voter must still honor the route and read index.
+            if (err != error.GroupLeaderUnavailable or !router.vtable.prefer_projection_worker or
+                consistency != .read_index or !scoped_opts.retry_remote_read_index) return err;
+            break :fallback try table_router.resolveGroupRoute(alloc, self.catalog, router, group_id, .any_active);
+        }) orelse {
             // A catalog route proves the group exists. Failure to discover a
             // serving replica is availability, never an absence proof.
             return error.StorageReadTemporarilyUnavailable;
         };
         defer route.deinit(alloc);
-        try checkLookupOptionsActive(opts);
+        try checkLookupOptionsActive(scoped_opts);
 
         const initial = lookupViaRoute(self, alloc, route, group_id, table_name, key, scoped_opts, consistency) catch |err| switch (err) {
             error.AuthoritativeLookupMissing => return null,
@@ -7879,7 +7923,7 @@ pub const HostedProvisionedTableReadSource = struct {
             // Only opt-in idempotent reads can try another active replica.
             // Keep the same catalog cut, proof, deadline and consistency.
             error.Timeout, error.StorageReadTemporarilyUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout => {
-                if (!opts.retry_remote_read_index or consistency != .read_index) return err;
+                if (!scoped_opts.retry_remote_read_index or consistency != .read_index) return err;
                 try checkLookupOptionsActive(scoped_opts);
                 return lookupAcrossActivePlacements(self, alloc, group_id, table_name, key, scoped_opts, consistency, route);
             },
@@ -20340,6 +20384,15 @@ fn consumerTests() type {
                 activity_active: usize = 0,
                 route_unavailable: bool = false,
                 catalog_route_missing: bool = false,
+                captured_only: bool = false,
+                projection_error: ?anyerror = null,
+                cancel_on_discovery: ?*std.atomic.Value(bool) = null,
+                fn work(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?table_router.GroupRoute {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.cancel_on_discovery) |signal| signal.store(true, .release);
+                    if (self.projection_error) |err| return err;
+                    return null;
+                }
                 fn readIndexBeforeAdmission(ptr: *anyopaque, _: u64, _: []const u8) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     // Raft apply needs exclusive admission. A second barrier
@@ -20375,7 +20428,9 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     return if (self.remote) 2 else 1;
                 }
-                fn localStatus(_: *anyopaque, _: u64) raft_mod.HostedReplicaStatus {
+                fn localStatus(ptr: *anyopaque, _: u64) raft_mod.HostedReplicaStatus {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.captured_only) return .absent;
                     return .active;
                 }
                 fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, _: u64) !?[]u8 {
@@ -20403,15 +20458,24 @@ fn consumerTests() type {
                     if (!self.remote) return error.UnexpectedReplicaRead;
                     self.reads += 1;
                     self.attempt_ms = req.timeout_ms;
+                    if (self.captured_only) {
+                        const header = req.header(metadata_api.catalog_route_fence_header) orelse return error.MissingRouteFence;
+                        const observed = try std.json.parseFromSlice(metadata_api.CatalogRouteFence, alloc, header, .{});
+                        defer observed.deinit();
+                        try std.testing.expectEqual(@as(u64, 7), observed.value.route.group_id);
+                        try std.testing.expectEqual(@as(u64, 1), observed.value.table_id);
+                        try std.testing.expectEqual(@as(u64, 1), observed.value.topology_epoch);
+                    }
                     if (self.reads <= self.timeouts) return error.Timeout;
                     if (self.reads <= self.unavailable) return error.ConnectionRefused;
                     const headers = try alloc.alloc(http_common.Header, 2);
                     headers[0] = .{ .name = try alloc.dupe(u8, metadata_api.catalog_route_fence_ack_header), .value = try alloc.dupe(u8, if (self.acknowledge) "1" else "") };
                     headers[1] = .{ .name = try alloc.dupe(u8, metadata_api.read_index_absence_header), .value = try alloc.dupe(u8, self.absence) };
-                    return .{ .status = self.status, .headers = headers, .body = try alloc.dupe(u8, "not found") };
+                    return .{ .status = self.status, .headers = headers, .body = try alloc.dupe(u8, if (self.captured_only) "[]" else "not found") };
                 }
-                fn resolve(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
+                fn resolve(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, query: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.captured_only and (query != .group or query.group != 7)) return error.UnexpectedKeyRouting;
                     if (self.catalog_route_missing) return .not_found;
                     const groups = try alloc.alloc(table_catalog.CatalogGroupRoute, 1);
                     groups[0] = .{ .group_id = 7, .range_id = 7, .identity_namespace = .{ .table_id = 1, .shard_id = 7, .range_id = 7 } };
@@ -20528,6 +20592,62 @@ fn consumerTests() type {
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, hosted.source().lookup(std.testing.allocator, "rows", "absent", .{}, .read_index));
             try std.testing.expectEqual(@as(usize, 1), fixture.reads);
             const retry: db_mod.types.LookupOptions = .{ .retry_remote_read_index = true };
+            // A metadata-only coordinator has no local shard. Both attempts
+            // must carry the selected range even though the key is empty.
+            {
+                const a = std.testing.allocator;
+                var coordinator = hosted;
+                coordinator.local_read_source = null;
+                var routing = coordinator.router.vtable.*;
+                routing.prefer_projection_worker = true;
+                routing.projection_work_route = Fixture.work;
+                coordinator.router.vtable = &routing;
+                fixture.captured_only = true;
+                fixture.status = 200;
+                fixture.reads = 0;
+                const cut = (try table_catalog.routedGroupIdSnapshotUntil(a, catalog, "rows", 7, null)).fence().?;
+                var options = retry;
+                options.relational_topology_json =
+                    \\{"mode":"context_read","context":{"op":"artifact_publication_audience","key":"","names":["units"]}}
+                ;
+                fixture.projection_error = error.Forbidden;
+                try std.testing.expectError(error.Forbidden, coordinator.source().lookupCapturedGroup(a, cut, "rows", "", options, .read_index));
+                fixture.projection_error = error.GroupLeaderUnavailable;
+                options.retry_remote_read_index = false;
+                try std.testing.expectError(error.GroupLeaderUnavailable, coordinator.source().lookupCapturedGroup(a, cut, "rows", "", options, .read_index));
+                try std.testing.expectEqual(@as(usize, 0), fixture.reads);
+                options.retry_remote_read_index = true;
+                var row = (try coordinator.source().lookupCapturedGroup(a, cut, "rows", "", options, .read_index)) orelse return error.MissingEvidence;
+                defer row.deinit(a);
+                try std.testing.expectEqualStrings("[]", row.json);
+                try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+                var stale = cut;
+                stale.topology_epoch += 1;
+                try std.testing.expectError(error.TopologyChanged, coordinator.source().lookupCapturedGroup(a, stale, "rows", "", options, .read_index));
+                var expired = cut;
+                expired.admission_deadline_ns = 0;
+                try std.testing.expectError(error.Timeout, coordinator.source().lookupCapturedGroup(a, expired, "rows", "", options, .read_index));
+                options.execution_deadline_ns = options.executionNowNs() +| std.time.ns_per_s;
+                try std.testing.expectError(error.Timeout, coordinator.source().lookupCapturedGroup(a, expired, "rows", "", options, .read_index));
+                var cancelled = cut;
+                var signal = std.atomic.Value(bool).init(true);
+                cancelled.admission_cancellation = .fromAtomic(&signal);
+                try std.testing.expectError(error.Canceled, coordinator.source().lookupCapturedGroup(a, cancelled, "rows", "", options, .read_index));
+                // Either token can be canceled during discovery. A failed
+                // worker lookup must observe it before contacting a voter.
+                var request_signal = std.atomic.Value(bool).init(false);
+                options.cancellation = .fromAtomic(&request_signal);
+                for ([_]*std.atomic.Value(bool){ &signal, &request_signal }) |token| {
+                    signal.store(false, .release);
+                    request_signal.store(false, .release);
+                    fixture.cancel_on_discovery = token;
+                    try std.testing.expectError(error.Cancelled, coordinator.source().lookupCapturedGroup(a, cancelled, "rows", "", options, .read_index));
+                }
+                fixture.cancel_on_discovery = null;
+                try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+                fixture.status = 404;
+                fixture.captured_only = false;
+            }
             fixture.reads = 0;
             try std.testing.expect((try hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index)) == null);
             try std.testing.expectEqual(@as(usize, 2), fixture.reads);

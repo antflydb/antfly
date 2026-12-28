@@ -14826,14 +14826,16 @@ pub const DataServer = struct {
         return a.dupe(u64, routes.group_ids);
     }
 
-    fn contextGroupForKey(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, key: []const u8) anyerror!u64 {
+    fn contextRouteForKey(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, key: []const u8) anyerror!antfly.metadata_api.CatalogRouteFence {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const catalog = antfly.public_api.table_catalog;
         const source = self.write_source.catalog;
         const deadline = source.budget(null).nowNs() +| 5 * std.time.ns_per_s;
         const route = try catalog.routedGroupSnapshotUntil(a, source, table_name, key, deadline);
-        const selected = route.route orelse return error.TopologyChanged;
-        return selected.group_id;
+        var fence = route.fence() orelse return error.TopologyChanged;
+        fence.admission_deadline_ns = deadline;
+        fence.admission_deadline_io = source.io;
+        return fence;
     }
 
     const ContextTableRead = struct {
@@ -18249,7 +18251,7 @@ pub const DataServer = struct {
             .begin_work_fn = beginContextWork,
             .propose_work_fn = proposeContextWork,
             .groups_fn = contextGroups,
-            .group_for_key_fn = contextGroupForKey,
+            .route_for_key_fn = contextRouteForKey,
             .tables_fn = contextTables,
             .query_table_fn = contextQueryTable,
             .reads_fn = contextReads,

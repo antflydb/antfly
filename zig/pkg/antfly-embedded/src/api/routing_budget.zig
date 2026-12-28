@@ -79,6 +79,32 @@ pub const RoutingBudget = struct {
     }
 };
 
+/// A routed operation can be canceled by the request or by the admission
+/// that pinned its catalog view. The returned token borrows this pair until
+/// the synchronous dispatch and all of its attempts have finished.
+pub const AdmissionCancellation = struct {
+    const Token = @import("antfly_cancellation").CancellationToken;
+    request: Token,
+    admission: Token,
+
+    pub fn token(self: *const AdmissionCancellation) Token {
+        if (self.admission.ptr == null or std.meta.eql(self.request, self.admission)) return self.request;
+        if (self.request.ptr == null) return self.admission;
+        return .{ .ptr = self, .check_fn = check, .is_cancelled_fn = cancelled };
+    }
+
+    fn check(ptr: *const anyopaque) !void {
+        const pair: *const AdmissionCancellation = @ptrCast(@alignCast(ptr));
+        try pair.request.check();
+        try pair.admission.check();
+    }
+
+    fn cancelled(ptr: *const anyopaque) bool {
+        const pair: *const AdmissionCancellation = @ptrCast(@alignCast(ptr));
+        return pair.request.isCancelled() or pair.admission.isCancelled();
+    }
+};
+
 pub const RouteBudget = struct {
     clock: RoutingBudget = .{},
     cancellation: ?@import("antfly_cancellation").CancellationToken = null,

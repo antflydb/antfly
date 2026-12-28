@@ -19274,24 +19274,6 @@ pub const ApiHttpServer = struct {
         return if (read.physical.len == 0) null else read;
     }
 
-    /// A point evidence read and an audience shard both use a private
-    /// empty-key control. Keep the original route through admission instead
-    /// of resolving the selected group again under a different catalog cut.
-    fn artifactEvidenceSource(
-        reads: table_reads.TableReadSource,
-        captured: metadata_api.CatalogRouteFence,
-        opts: db_mod.types.LookupOptions,
-    ) table_reads.TableReadSource {
-        if (reads.route_fence != null or reads.vtable.lookup_group_local_routed == null) return reads;
-        var scoped = reads;
-        var fence = captured;
-        fence.admission_deadline_ns = opts.execution_deadline_ns;
-        fence.admission_deadline_io = opts.execution_io;
-        fence.admission_cancellation = opts.cancellation orelse .none;
-        scoped.route_fence = fence;
-        return scoped;
-    }
-
     // Independent read-index lookups share a deadline. Keep request-owned
     // allocators and lineage maps on the coordinator, even on failure.
     const AudienceWave = struct {
@@ -19300,8 +19282,8 @@ pub const ApiHttpServer = struct {
             json: ?[]const u8 = null,
             failure: ?anyerror = null,
 
-            fn run(slot: *@This(), reads: table_reads.TableReadSource, group: u64, name: []const u8, opts: db_mod.types.LookupOptions) void {
-                const result = reads.lookupGroupLocal(slot.arena.allocator(), group, name, "", opts, .read_index) catch |err| {
+            fn run(slot: *@This(), reads: table_reads.TableReadSource, fence: metadata_api.CatalogRouteFence, name: []const u8, opts: db_mod.types.LookupOptions) void {
+                const result = reads.lookupCapturedGroup(slot.arena.allocator(), fence, name, "", opts, .read_index) catch |err| {
                     slot.failure = switch (err) {
                         error.InvalidArgument, error.InvalidEnumTag, error.UnknownField, error.UnexpectedHttpStatus => error.StorageReadTemporarilyUnavailable,
                         else => err,
@@ -19322,11 +19304,11 @@ pub const ApiHttpServer = struct {
             const groups = span.group_ids[offset..];
             const slots = self.slots[0..@min(groups.len, if (io != null) self.slots.len else 1)];
             var tasks: std.Io.Group = .init;
-            for (slots, groups[0..slots.len], offset..) |*slot, group, index| {
-                const scoped = artifactEvidenceSource(reads, span.fenceAt(index), opts);
+            for (slots, offset..) |*slot, index| {
+                const fence = span.fenceAt(index);
                 if (io) |executor| {
-                    tasks.async(executor, Slot.run, .{ slot, scoped, group, name, opts });
-                } else Slot.run(slot, scoped, group, name, opts);
+                    tasks.async(executor, Slot.run, .{ slot, reads, fence, name, opts });
+                } else Slot.run(slot, reads, fence, name, opts);
             }
             if (io) |executor| tasks.await(executor) catch return error.Cancelled;
             for (slots) |slot| {
@@ -19371,6 +19353,7 @@ pub const ApiHttpServer = struct {
                 defer wave.deinit();
                 const slots = try wave.read(if (span.group_ids.len - offset > 1) self.sharedApiIo() else null, reads, &span, offset, owner.name, .{
                     .relational_topology_json = control,
+                    .retry_remote_read_index = true,
                     .execution_deadline_ns = deadline,
                     .cancellation = request.cancellation,
                 });
@@ -23002,12 +22985,12 @@ pub const ApiHttpServer = struct {
         defer alloc.free(query);
         const control: db_mod.types.LookupOptions = .{
             .relational_topology_json = query,
+            .retry_remote_read_index = true,
             .execution_deadline_ns = request.deadline_ns,
             .execution_io = request.deadline_io,
             .cancellation = request.cancellation,
         };
-        const scoped = artifactEvidenceSource(reads, fence, control);
-        var result = try scoped.lookupGroupLocal(alloc, fence.route.group_id, table, "", control, .read_index);
+        var result = try reads.lookupCapturedGroup(alloc, fence, table, "", control, .read_index);
         errdefer if (result) |*row| row.deinit(alloc);
         try request.ensureActive();
         return result;

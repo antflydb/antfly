@@ -2794,6 +2794,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_unit_default_filters = [_][]const u8{
         "context host caches catalog declarations",
         "context host cancels scoped planning",
+        "context host pins graph and artifact controls",
         "external dense readiness requires complete artifact publication",
         "external embeddings index readiness does not require table doc coverage",
         "compiled CHECK",

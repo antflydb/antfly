@@ -6,6 +6,7 @@ test_backup_restore.py::test_three_by_three_restore_recovers_after_coordinator_c
 test_changefeed_cluster.py::test_artifact_changefeed_keeps_its_start_after_cold_data_restart[{engine}]
 test_changefeed_cluster.py::test_changefeed_renewal_survives_worker_handoff_and_cold_majority[{engine}]
 test_context_sources.py::test_hosted_context_maintenance_rebuilds_from_another_shard[cold-majority-{engine}]
+test_context_sources.py::test_hosted_context_maintenance_rebuilds_from_another_shard[live-{engine}]
 test_distributed_artifact_replay.py::test_distributed_manifest_and_job[{engine}]
 test_distributed_artifact_replay.py::test_distributed_generator_rotation[leaf-{engine}]
 test_distributed_artifact_replay.py::test_distributed_repair_clears_artifact_debt[{engine}]
