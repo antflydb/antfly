@@ -189,11 +189,12 @@ class Index(NamedTuple):
     targets: Targets
     pending: Pending
     applied: set[str]
+    budget_retries: set[str]
 
 
 def read_index(index: Path) -> Index:
     if not index.exists():
-        return Index({}, {}, {}, set())
+        return Index({}, {}, {}, set(), set())
     data = json.loads(index.read_text())
     entries = {key: Entry(*value) for key, value in data["entries"].items()}
     targets = validated_targets(data["targets"])
@@ -217,7 +218,15 @@ def read_index(index: Path) -> Index:
             raise ValueError("invalid manifest ownership")
     applied = set(data.get("applied", []))
     validate(*applied)
-    return Index(entries, targets, pending, applied)
+    retries = set(data.get("budget_retries", []))
+    validate(*retries)
+    # Older interrupted budget sweeps left only a manifest edge in
+    # pending. Recover those while the untracked manifest still exists.
+    if "budget_retries" not in data:
+        retries.update(
+            e.output for e in entries.values() if not e.tracked and e.output in pending
+        )
+    return Index(entries, targets, pending, applied, retries)
 
 
 def write_index(index: Path, state: Index) -> None:
@@ -229,6 +238,7 @@ def write_index(index: Path, state: Index) -> None:
         "pending": combined_inputs(state.pending),
         "pending_profiles": state.pending,
         "applied": sorted(state.applied),
+        "budget_retries": sorted(state.budget_retries),
     }
     with tempfile.TemporaryDirectory(dir=index.parent) as tmp:
         staged = Path(tmp) / INDEX
@@ -384,7 +394,7 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     index = cache / INDEX
     if cache.is_symlink() or index.is_symlink() or not (cache / "h").is_dir():
         return
-    previous, targets, pending, applied = read_index(index)
+    previous, targets, pending, applied, retries = read_index(index)
     stamps = manifests(cache)
     changed = [
         key
@@ -439,7 +449,10 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
             if not pending[digest]:
                 del pending[digest]
 
-    state = Index(entries, targets, pending, receipts)
+    # Preserve dependency edges across manifest unlink without granting
+    # graph ownership to a budget victim. A graph replacement takes priority.
+    retries = {d for d in retries if d in pending and pending[d].keys() == {UNOWNED}}
+    state = Index(entries, targets, pending, receipts, retries)
     dependencies = combined_inputs(pending)
     # Partial cache cleanup can remove a consumer without rebuilding it.
     # Forget only absent versions with neither a manifest nor a current record.
@@ -451,6 +464,8 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     for inputs in dependencies.values():
         protected.update(inputs)
     for versions in targets.values():
+        if retries:
+            retries.difference_update(versions)
         known.update(versions)
         for inputs in versions.values():
             protected.update(inputs)
@@ -464,12 +479,14 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
             if not versions:
                 del targets[target]
         for digest in missing:
+            retries.discard(digest)
             pending.pop(digest, None)
             dependencies.pop(digest, None)
 
     # Graph retirement takes precedence. Under pressure, only cold compiler
     # leaves without any graph or manifest consumers may also retire.
     protected.update(d for d, count in owners.items() if count > 1)
+    known.difference_update(retries)
     managed, unmanaged, victims = inventory(objects, known, protected, entries)
 
     def report(amount: int, status: str) -> None:
@@ -487,16 +504,18 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
         for output, inputs in versions.items():
             roots.add(output)
             roots.update(inputs)
-    candidates = {d for d in pending.keys() - roots if artifact(objects / d)}
+    candidates = {d for d in pending.keys() - roots - retries if artifact(objects / d)}
     order = retirement_order(candidates, dependencies, entries)
     order.extend(victims)
     candidates = set(order)
-    if candidates:
-        if not idle(cache.parent) or (
-            cache.parent != Path.cwd() and not idle(Path.cwd())
-        ):
-            report(0, "busy, retired")
-            return
+    busy = bool(candidates) and (
+        not idle(cache.parent) or (cache.parent != Path.cwd() and not idle(Path.cwd()))
+    )
+    if busy:
+        # We hold the exclusive launcher lock. Commit stable observations
+        # and compact journals even if a direct build prevents eviction.
+        order.clear()
+        candidates.clear()
     if cache.is_symlink() or manifests(cache) != stamps:
         return
     # Recheck after the activity probe in case a consumer was restored.
@@ -510,7 +529,7 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
             return
         planned += info.size
     if preview:
-        report(planned, "would retire")
+        report(planned, "busy, would retire" if busy else "would retire")
         for digest in order:
             print(f"Zig cache: would retire {objects / digest}", file=sys.stderr)
         return
@@ -521,6 +540,8 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
         if entry.output in candidates:
             links[entry.output] = key
             if entry.inputs:
+                if entry.output in victims:
+                    retries.add(entry.output)
                 merge_inputs(
                     pending.setdefault(entry.output, {}), UNOWNED, entry.inputs
                 )
@@ -542,7 +563,8 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
         shutil.rmtree(path)
         print(f"Zig cache: retired {path}", file=sys.stderr)
         pending.pop(digest, None)
-    report(planned, "retired")
+        retries.discard(digest)
+    report(planned, "busy, retired" if busy else "retired")
     write_index(index, state)
     for journal in backlog:
         journal.unlink()

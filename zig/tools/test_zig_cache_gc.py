@@ -221,6 +221,77 @@ class CacheTest(unittest.TestCase):
                 self.assertTrue(unrelated.exists())
                 self.assertTrue(self.new.exists())
 
+    def test_interrupted_budget_eviction_retries_under_pressure(self):
+        victim = self.historical("1" * 32)
+        dep = self.historical("2" * 32)
+        self.mapping[OTHER] = victim.name
+        manifest = self.h / OTHER
+        manifest.write_text(f"o/{dep.name}/probe_zcu.o")
+        with (
+            mock.patch.object(gc, "idle", return_value=True),
+            mock.patch.dict(os.environ, {gc.UNMANAGED_LIMIT: "0"}),
+            mock.patch.object(
+                gc.time, "time_ns", return_value=time.time_ns() + 2 * gc.GRACE_NS
+            ),
+        ):
+            with mock.patch.object(Path, "unlink", side_effect=OSError("busy")):
+                with self.assertRaisesRegex(OSError, "busy"):
+                    gc.collect("zig", self.cache, self.current)
+            self.assertTrue(manifest.exists())
+            # Simulate a checkpoint from the original v9 budget collector.
+            import json
+
+            index = self.cache / gc.INDEX
+            data = json.loads(index.read_text())
+            self.assertEqual(data.pop("budget_retries"), [victim.name])
+            index.write_text(json.dumps(data))
+            remove = shutil.rmtree
+
+            def interrupt(path, *args, **kwargs):
+                if path == victim:
+                    raise OSError("interrupted")
+                return remove(path, *args, **kwargs)
+
+            with mock.patch.object(shutil, "rmtree", side_effect=interrupt):
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    gc.collect("zig", self.cache, self.current)
+            self.assertFalse(manifest.exists())
+            with mock.patch.dict(os.environ, {gc.UNMANAGED_LIMIT: "1"}):
+                gc.collect("zig", self.cache, self.current)
+            self.assertTrue(victim.exists())
+            gc.collect("zig", self.cache, self.current)
+            self.assertFalse(victim.exists())
+            self.assertTrue(dep.exists())
+            gc.collect("zig", self.cache, self.current)
+            self.assertFalse(dep.exists())
+
+    def test_busy_budget_compacts_journals_and_defers_deletion(self):
+        victim = self.historical("1" * 32)
+
+        def build():
+            record = Path(os.environ[gc.JOURNAL]) / "0"
+            record.write_bytes(KEY.encode() + b"\0" + os.fsencode(self.new) + b"\0\0")
+            return 0
+
+        with (
+            mock.patch.dict(os.environ, {gc.UNMANAGED_LIMIT: "0"}),
+            mock.patch.object(
+                gc.time, "time_ns", return_value=time.time_ns() + 2 * gc.GRACE_NS
+            ),
+        ):
+            with mock.patch.object(gc, "idle", return_value=False):
+                for _ in range(4):
+                    self.assertEqual(gc.run("zig", build, cache=self.cache), 0)
+                    self.assertFalse(gc.observations(self.cache))
+                    state = gc.read_index(self.cache / gc.INDEX)
+                    self.assertEqual(state.targets, self.current)
+                    self.assertIn(OLD, state.pending)
+                    self.assertEqual(len(state.applied), 1)
+                    self.assertTrue(self.old.exists() and victim.exists())
+            with mock.patch.object(gc, "idle", return_value=True):
+                self.assertEqual(gc.run("zig", build, cache=self.cache), 0)
+            self.assertFalse(self.old.exists() or victim.exists())
+
     def test_budget_preserves_shared_inputs_and_ambiguous_owners(self):
         dep = self.historical("1" * 32)
         ambiguous = self.historical("2" * 32)
@@ -355,9 +426,9 @@ class CacheTest(unittest.TestCase):
             gc.collect("zig", self.cache, {OTHER: {NEW: []}})
             self.assertTrue(self.old.exists())
             gc.collect("zig", self.cache, {OTHER: {consumer.name: [NEW]}})
-            _, targets, pending, _ = gc.read_index(self.cache / gc.INDEX)
-            self.assertNotIn(consumer.name, pending)
-            self.assertEqual(targets[OTHER][consumer.name], [NEW])
+            state = gc.read_index(self.cache / gc.INDEX)
+            self.assertNotIn(consumer.name, state.pending)
+            self.assertEqual(state.targets[OTHER][consumer.name], [NEW])
             self.assertFalse(self.old.exists())
             self.assertTrue(consumer.exists())
             self.assertTrue(self.new.exists())
@@ -498,7 +569,7 @@ class CacheTest(unittest.TestCase):
                 self.assertEqual(gc.run("zig", failed, cache=self.cache), 1)
             gc.collect("zig", self.cache, self.current)
             self.assertTrue(self.old.exists())
-            _, targets, _, _ = gc.read_index(self.cache / gc.INDEX)
+            targets = gc.read_index(self.cache / gc.INDEX).targets
             self.assertEqual(set(targets[OTHER][consumer.name]), {OLD, NEW, dep.name})
             gc.collect("zig", self.cache, {OTHER: {consumer.name: [NEW]}})
             self.assertFalse(self.old.exists())
@@ -519,9 +590,9 @@ class CacheTest(unittest.TestCase):
             gc.collect("zig", self.cache, self.current)
             self.assertFalse(self.old.exists())
             self.assertTrue(self.new.exists())
-            _, targets, pending, _ = gc.read_index(index)
-            self.assertNotIn(OTHER, targets)
-            self.assertNotIn(OLD, pending)
+            state = gc.read_index(index)
+            self.assertNotIn(OTHER, state.targets)
+            self.assertNotIn(OLD, state.pending)
 
     def test_missing_manifest_keeps_present_or_uncertain_consumer(self):
         with mock.patch.object(gc, "idle", return_value=True):
