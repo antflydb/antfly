@@ -2940,15 +2940,19 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const rows = if (mutation) |value| value.* else types.BatchRequest{};
             const check_owner = mutation != null or read.control != null;
             var routing: catalog.AuthoritativeTableRoutingSnapshot = undefined;
-            var gate = source.acquireProposalWithRouting(
+            var gate = try source.acquireProposalWithRouting(
                 alloc,
                 read.table,
                 read.fence,
                 deadline,
                 read.cancellation,
-                rows.transaction != null and rows.transaction.? == .resolve,
+                if (rows.transaction) |txn| switch (txn) {
+                    .resolve => .decision,
+                    .begin => .begin,
+                    else => .ordinary,
+                } else .ordinary,
                 if (check_owner) &routing else null,
-            ) catch |err| return catalog.catalogAdmissionFailure(rows.transaction != null and rows.transaction.? == .begin, err);
+            );
             errdefer gate.deinit();
             if (check_owner) {
                 defer routing.deinit(alloc);
@@ -4228,7 +4232,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 };
                 const chosen = proposed: {
                     var routing: catalog.AuthoritativeTableRoutingSnapshot = undefined;
-                    var admission = try source.acquireProposalWithRouting(a, table, fence, deadline, cancellation, false, &routing);
+                    var admission = try source.acquireProposalWithRouting(a, table, fence, deadline, cancellation, .ordinary, &routing);
                     defer admission.deinit();
                     defer routing.deinit(a);
                     try checkRouteScope(fence, &routing);
@@ -4882,7 +4886,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const index = blk: {
                     const decision = fence.protocol == metadata.CatalogRouteFence.decision_protocol;
                     var routing: catalog.AuthoritativeTableRoutingSnapshot = undefined;
-                    var admission = source.acquireProposalWithRouting(a, table, fence, deadline, cancellation, decision, &routing) catch |err|
+                    var admission = source.acquireProposalWithRouting(a, table, fence, deadline, cancellation, if (decision) .decision else .ordinary, &routing) catch |err|
                         return rowPreDispatchError(err, work);
                     defer admission.deinit();
                     defer routing.deinit(a);

@@ -12046,6 +12046,8 @@ pub const ProvisionedTableWriteSource = struct {
         return self.acquireProposalAdmission(alloc, table_name, fence, deadline_ns, cancellation, .ordinary);
     }
 
+    pub const ProposalPhase = enum { ordinary, begin, decision };
+
     pub fn acquireProposalAdmission(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
@@ -12053,15 +12055,28 @@ pub const ProvisionedTableWriteSource = struct {
         fence: metadata_api.CatalogRouteFence,
         deadline_ns: u64,
         cancellation: db_mod.types.CancellationToken,
-        phase: enum { ordinary, begin, decision },
+        phase: ProposalPhase,
     ) !RoutedWriteAdmission {
-        return self.acquireProposalWithRouting(alloc, table_name, fence, deadline_ns, cancellation, phase == .decision, null) catch |err|
-            return table_catalog.catalogAdmissionFailure(phase == .begin, err);
+        return self.acquireProposalWithRouting(alloc, table_name, fence, deadline_ns, cancellation, phase, null);
     }
 
     /// When requested, return the authoritative cut under the same structural
     /// gate. The caller releases it before dropping admission.
     pub fn acquireProposalWithRouting(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        fence: metadata_api.CatalogRouteFence,
+        deadline_ns: u64,
+        cancellation: db_mod.types.CancellationToken,
+        phase: ProposalPhase,
+        routing_out: ?*table_catalog.AuthoritativeTableRoutingSnapshot,
+    ) !RoutedWriteAdmission {
+        return self.admitProposal(alloc, table_name, fence, deadline_ns, cancellation, phase == .decision, routing_out) catch |err|
+            return table_catalog.catalogAdmissionFailure(phase == .begin, err);
+    }
+
+    fn admitProposal(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
         table_name: []const u8,

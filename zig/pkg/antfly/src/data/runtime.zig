@@ -36373,12 +36373,19 @@ pub const DataServer = struct {
                     required_protocol_version = @max(required_protocol_version, minimum_protocol_version);
                 }
                 const admission_source = if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else &self.write_source;
-                // A queued producer or a prepared vote may still have the
-                // original placement after an index replacement. Rebind only
-                // its projection under ordinary admission, never a decision gate.
+                const phase: antfly.public_api.ProvisionedTableWriteSource.ProposalPhase = if (req.transaction) |txn| switch (txn) {
+                    .begin => .begin,
+                    .resolve => .decision,
+                    else => .ordinary,
+                } else .ordinary;
+                // BEGIN can bind its first owner observation to the very same
+                // authoritative point as PREPARE. Still check the transaction
+                // epoch after sampling the applied prefix. Never substitute a
+                // cached or unbounded point for that final authority check.
+                const paired_begin = phase == .begin and admission_source.catalog.vtable.table_routing_snapshot_with_budget != null;
                 const bind_projection = linked_storage and req.restore_staging_scope == null and route.initial_child_bootstrap == null and !completion_command and proposal_fence != null and
                     proposal_fence.?.statement_timeline != null and
-                    ((req.transaction != null and req.transaction.? == .prepare) or req.artifact_catalog != null or
+                    (paired_begin or (req.transaction != null and req.transaction.? == .prepare) or req.artifact_catalog != null or
                         req.artifact_publication != null or req.artifact_publication_transport != null);
                 var projection: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
                 defer if (projection) |*point| point.deinit(alloc);
@@ -36432,7 +36439,7 @@ pub const DataServer = struct {
                             fence,
                             admission_deadline_ns,
                             signal_pair.token(),
-                            false,
+                            phase,
                             &point,
                         );
                         projection = point;
@@ -36447,11 +36454,7 @@ pub const DataServer = struct {
                         route.visibility_cancellation,
                         // Only catalog validation before Raft submission can
                         // certify that this BEGIN never reached the log.
-                        if (req.transaction) |mutation| switch (mutation) {
-                            .resolve => .decision,
-                            .begin => .begin,
-                            else => .ordinary,
-                        } else .ordinary,
+                        phase,
                     );
                 }
                 // A split destination is admitted by its exact transition,
@@ -77347,6 +77350,19 @@ fn consumerTests() type {
                     try budget.checkpoint();
                     return read(ptr, budget.deadline_ns);
                 }
+                fn decision(ptr: *anyopaque, request: antfly.metadata_api.DecisionAdmissionRequest, budget: routes.RoutingBudget) !antfly.metadata_api.DecisionAdmission {
+                    const context: *@This() = @ptrCast(@alignCast(ptr));
+                    try budget.checkpoint();
+                    const check = request.route_check orelse return error.TestUnexpectedResult;
+                    try std.testing.expectEqual(11, check.route.group_id);
+                    return .{
+                        .metadata_group_id = 1,
+                        .metadata_incarnation = realm,
+                        .catalog_revision = if (context.split) 18 else 17,
+                        .stable = !context.split,
+                        .route_checked = true,
+                    };
+                }
                 fn free(ptr: *anyopaque, _: *antfly.metadata_api.CatalogRoutingSnapshot) void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.releases += 1;
@@ -77403,9 +77419,34 @@ fn consumerTests() type {
                 .linearizable_routing_snapshot = Catalog.read,
                 .table_routing_snapshot_with_budget = Catalog.point,
                 .free_routing_snapshot = Catalog.free,
+                .decision_admission = Catalog.decision,
             } };
             server.background_jobs_shutdown = .init(false);
             const deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
+            {
+                // A single authoritative table read admits BEGIN and owns
+                // the descriptor projection. A subsequent split must still
+                // fail the post-observation epoch check and any new BEGIN.
+                const catalog = server.write_source.catalog;
+                var writer = antfly.public_api.ProvisionedTableWriteSource.init("/unused", catalog);
+                defer writer.deinit();
+                const fence = try server.statementGroupFence(a, "docs", 11, deadline);
+                const before = state.captures;
+                var point: routes.AuthoritativeTableRoutingSnapshot = undefined;
+                var admitted = try writer.acquireProposalWithRouting(a, "docs", fence, deadline, .none, .begin, &point);
+                defer admitted.deinit();
+                defer point.deinit(a);
+                const checked = point.authoritativePoint(catalog) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(17, checked.catalog_revision);
+                try routes.validateRaftBegin(catalog, "docs", fence, fence.topology_epoch, catalog.budget(null));
+                try std.testing.expectEqual(before + 1, state.captures);
+                state.split = true;
+                defer state.split = false;
+                try std.testing.expectError(error.GroupLeaderUnavailable, routes.validateRaftBegin(catalog, "docs", fence, fence.topology_epoch, catalog.budget(null)));
+                var rejected: routes.AuthoritativeTableRoutingSnapshot = undefined;
+                try std.testing.expectError(error.GroupLeaderUnavailable, writer.acquireProposalWithRouting(a, "docs", fence, deadline, .none, .begin, &rejected));
+                try std.testing.expectError(error.TopologyChanged, writer.acquireProposalWithRouting(a, "docs", fence, deadline, .none, .ordinary, &rejected));
+            }
             for ([_]u64{ 22, 33 }) |group| {
                 try std.testing.expectEqual(state.captures, state.releases);
                 const fence = try server.statementGroupFence(a, "docs", 11, deadline);
