@@ -15363,6 +15363,123 @@ live-length split. The Q4 receipts are re-bound strictly.
   2026-12-26).
 - The F32 projections behind BERT's remaining gap to PyTorch bf16.
 
+## The Decider and GLiDE on plans, round two, 2026-12-28
+
+Follow-up to the section above. Every row in this section is a plan
+forward unless it says eager (the same ops forward with
+`ANTFLY_INFERENCE_PLAN=0`, non-plan) or base (`3151a44ecf`, the
+hand-built GLiDE forward, non-plan).
+
+### Metal measurements moved to wolfspider
+
+The earlier Metal rows came from the laptop while other sessions compiled
+on it (13 GB of zig processes, swap full). The same release binary on an
+idle wolfspider (M4 Max 36 GB) ran 8,192 tokens in 7.1 s, not 12.1, and
+16,384 in 17.2 s, not 30.1. Every Metal row below is from wolfspider, with
+llama.cpp v1.2.0 Metal and PyTorch 2.16 MPS (BF16 backbone) in the same
+sessions.
+
+### What changed
+
+- **Frames carry across segment attention** (`Options.carry_frames`, on for
+  the decoder plans, `ANTFLY_INFERENCE_PLAN_CARRY_FRAMES=0` turns it off).
+  Segment attention is a borrowed plan entry: it ended the command frame
+  before it (submit, wait) and ran outside any frame, so a Decider forward
+  was ten frames with the device idle while each was encoded. Now the
+  segment before the attention is handed to the device without a wait, the
+  attention encodes into the open frame and the next segment continues it;
+  the frame is submitted at the next host read or the forward's end. A
+  152-token forward is one frame, and the host encodes while the device
+  runs (the frame timeline shows encoding ending as the device does: the
+  forward is bound by device time, about 126 ms).
+- **Metal's GEMM attention route keeps long rows.** At 16,384 tokens the
+  GEMM route took 17.7 s and the flash route 32.9 s (measured, both forced).
+  The route was bounded by 256 MiB twice, in the Zig planner and in the
+  Objective-C encoder, so a Decider row past about 64,000 tokens fell to
+  flash (653 s at 65,536 on the laptop). The bound is now the caller's
+  (`SegmentAttentionGrouped.metal_workspace_limit_bytes`, 2 GiB from the
+  GLiDE decoder: one KV head's 128-row tile over 262,144 keys), and the
+  encoder only checks the buffer it was given. CUDA's admission keeps its
+  256 MiB term.
+- **CUDA memory at 8,192 tokens.** A replayed forward held its arena next
+  to the idle temporaries earlier forwards cached (about 1 GiB). The CUDA
+  arena now trims the idle temporary cache before it grows.
+- **GLiDE's text readouts** (`featureRows`) run the same ops forward through
+  a plan (`runPlannedDecoder`, keyed by shape). `fullAttentionCuda`,
+  `linearAttention`, `linearAttentionCuda`, `linearAttentionCudaProjections`
+  and `linearAttentionMetal` are deleted, with the per-layer recurrent state
+  arrays. GLiDE image readouts (27B, CUDA) take the same ops forward without
+  a plan.
+
+### Metal (wolfspider)
+
+Median ms; ours was built from `c66c6c511e`, the same code as `a1715f870f`
+after the rebase onto `plan-2106`.
+
+| Tokens | Plan | Plan, no carry | Eager | llama.cpp | PyTorch MPS |
+|---:|---:|---:|---:|---:|---:|
+| 152 | 151.9 | 170.3 | 162.9 | **136.3** | 150.6 |
+| 164 | 166.9 | 188.3 | 176.9 | **155.5** | 161.0 |
+| 363 | 299.9 | 326.2 | 307.1 | **292.0** | 313.4 |
+| 152 + 164 + 363 | **516.3** | 556.9 | 530.5 | 583.7 | 880.1 |
+| 8,192 | **6,941** | 7,294 | 6,987 | 7,381 | 7,335 |
+| 16,384 | **16,175** | 16,825 | 16,266 | 17,816 | 18,803 |
+| 38,912 | **59,827** | – | – | out of memory | no result in an hour (earlier, laptop) |
+| 65,536 | **140,301** | – | – | – | – |
+
+The llama.cpp and MPS rows ran in the first wolfspider session (with the
+previous plan binary at 163 / 185 / 313 / 538 ms, 7,100 and 17,179 ms). Before the route change
+the plan took 17,179 ms at 16,384 and 70,078 at 38,912 (per-KV-head GEMM
+tiles) and 386,128 at 65,536 (flash); 0.0063 largest probability
+difference at 65,536. 0 flips everywhere; ours keeps
+the largest probability differences of the section above. Peak footprint
+of ours: 0.74 GB short, 2.8 GB at 8,192, 4.8 GB at 16,384, 8.2 GB at
+38,912, 14.2 GB at 65,536 (weights mapped, not in the footprint); MPS 11.5, 13.6 and 16.8 GB;
+llama.cpp 0.55, 1.1 and 2.3 GB with a 10.4 GB RSS (it maps its GGUF).
+
+### CUDA (GB10)
+
+ReleaseFast of the tree before the rebase, quiet GPU (three samples at or
+under 5% before each arm), alternated with PyTorch's graph:
+
+| Tokens | Plan | PyTorch graph | Device MiB: plan / PyTorch |
+|---:|---:|---:|---|
+| 8,192 | **1,124** | 1,239 | 10,597 / 10,652 (was 11,298) |
+| 131,072 (three samples each) | 43,388 / 43,040 / 42,630 | 42,939 / 41,400 / 53,438 | 28,323 / 32,008 |
+
+At 131,072 the medians are 43.04 against 42.94 s, level within the
+spread of PyTorch's own samples.
+
+### GLiDE qualification
+
+The fixtures were captured again (`capture_reference.py`, CPU FP32, the
+pinned `glide/` packages fetched into the model store beside the
+checkpoints). `glide-bench --mode both --budget 8192 --max-dlogit 0.05
+--max-dprob 0.01`, base (hand-built) against new (plan), alternated twice,
+second pair shown; every run 0 flips with identical largest differences:
+
+| Model | Backend | Single, base / plan ms | Batched, base / plan ms | max dlogit / dprob |
+|---|---|---|---|---|
+| GLiDE-0.8B | CUDA | 586.7 / 587.7 | 629.6 / 553.1 | 0.00331 / 0.00104 |
+| GLiDE-2B | CUDA | 934.6 / 943.6 | 888.9 / 849.1 | 0.00233 / 0.00032 |
+| GLiDE-0.8B | Metal | 2,093.6 / 1,987.8 | 1,908.7 / 1,859.9 | 0.00003 / 0.000006 |
+| GLiDE-2B | Metal | 4,433.0 / 4,278.2 | 4,013.7 / 3,952.6 | 0.00003 / 0.00001 |
+
+GLiDE-0.4B is a ModernBERT encoder and does not use this forward. GLiDE-27B
+(midloop, images) has no checkpoint on these hosts and was not run.
+
+### Not done
+
+- **Metal below 400 tokens**: 152 ms against llama.cpp's 136 at 152 tokens,
+  167 against 155 at 164, 300 against 292 at 363. The forward is now one frame bound by device time
+  (about 126 ms of kernels); the rest of the gap is per-request host time
+  outside the forward (about 20 ms). Not profiled per kernel.
+- **GLiDE-2B single prompts on CUDA** are 1% slower than the hand-built
+  forward (943.6 against 934.6 ms); batched they are 4% faster.
+- **CUDA 131,072 tokens** is level with PyTorch, not ahead.
+- Metal past 65,536 tokens (131,072 would need about twice 65,536's 14 GB
+  footprint next to the mapped weights) and GLiDE-27B were not run.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
