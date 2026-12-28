@@ -142862,6 +142862,22 @@ fn expectWorkerlessInlineTextCut(mixed: bool) !void {
     const first = completion.sequence orelse return error.MissingVisibilityTarget;
     const entry = db.core.textIndexEntry("ft").?;
     try std.testing.expectEqual(@as(?u64, null), entry.pendingRevision());
+    if (mixed) {
+        // The seed has already published a usable cold reader. Idle
+        // publication coalesces later writes. Require the new boundary
+        // explicitly here, leaving the cold case completely unprimed.
+        var current = try db.search(a, .{
+            .index_name = "ft",
+            .full_text = .{ .match = .{ .field = "content", .text = "bamboo" } },
+            .read_mode = .at_least,
+            .minimum_revision = first,
+            .include_stored = true,
+            .limit = 2,
+        });
+        defer current.deinit();
+        try std.testing.expectEqual(@as(?u64, first), current.read_revision);
+        try std.testing.expectEqual(writes.len, current.hits.len);
+    }
     try db.batch(.{ .writes = &.{.{ .key = "same", .value = "{\"content\":\"cedar\"}" }}, .sync_level = .write });
     try std.testing.expect(db.core.nextDerivedSequence() > first);
     const published = entry.acquireCut() orelse return error.MissingInlinePublication;
@@ -142885,6 +142901,7 @@ fn expectWorkerlessInlineTextCut(mixed: bool) !void {
             .limit = 2,
         });
         defer scoped.deinit();
+        try std.testing.expectEqual(@as(?u64, first), scoped.read_revision);
         try std.testing.expectEqual(@as(usize, 1), scoped.hits.len);
         try std.testing.expectEqualStrings(write.key, scoped.hits[0].id);
         try std.testing.expect(std.mem.indexOf(u8, scoped.hits[0].stored_data.?, "bamboo") != null);
