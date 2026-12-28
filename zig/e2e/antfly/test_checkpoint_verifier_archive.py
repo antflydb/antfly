@@ -232,7 +232,8 @@ def _hybrid_rows(root=100, *, generation=0):
 def test_checkpoint_verifier_archive_preserves_activation_boundary(storage, tmp_path):
     identity, verifier, marker = _hybrid_rows()
     activation = _activation(version=339)
-    original = _checkpoint([activation, _enrollment(99), identity, verifier, marker])
+    public = [_enrollment(99), identity, verifier]
+    original = _checkpoint([activation, *public, marker])
     pin = hashlib.sha256(original).hexdigest()
     source = tmp_path / "checkpoint"
     archive = tmp_path / "archive"
@@ -242,6 +243,35 @@ def test_checkpoint_verifier_archive_preserves_activation_boundary(storage, tmp_
     saved = archive.read_bytes()
     assert marker[0] not in saved
     assert activation[0] not in saved
+
+    # Activating a policy can leave every public verifier byte unchanged.
+    # Both cuts can then reconstruct the expected output with the wrong
+    # archive unless its own header is checked against the trusted digest.
+    before = _activation(version=338)
+    previous = _checkpoint([before, *public])
+    previous_pin = hashlib.sha256(previous).hexdigest()
+    previous_archive = tmp_path / "before-activation"
+    source.write_bytes(previous)
+    storage(source, previous_archive, previous_pin, pq_verifiers=1)
+    payload = _checkpoint(public)[8:]
+    assert saved == b"AFVER001" + bytes.fromhex(pin) + payload
+    assert previous_archive.read_bytes() == (
+        b"AFVER001" + bytes.fromhex(previous_pin) + payload
+    )
+    source.write_bytes(_checkpoint([before]))
+    storage(source, output, previous_pin, archive=archive, reject=True)
+    prior_output = tmp_path / "recovered-before"
+    storage(
+        source, prior_output, previous_pin, archive=previous_archive, pq_verifiers=1
+    )
+    assert prior_output.read_bytes() == previous
+
+    source.write_bytes(_checkpoint([activation, marker]))
+    storage(source, output, pin, archive=previous_archive, reject=True)
+    unknown = tmp_path / "unknown-version"
+    for magic in (b"AFVER000", b"AFVER002"):
+        unknown.write_bytes(magic + saved[8:])
+        storage(source, output, pin, archive=unknown, reject=True)
 
     source.write_bytes(_checkpoint([activation]))
     storage(source, output, pin, archive=archive, reject=True)
