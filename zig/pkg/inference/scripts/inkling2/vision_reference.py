@@ -108,7 +108,8 @@ def rotary(t, gx, gy, heads):
         dtype=torch.float32,
         device=t.device,
     )
-    ys, xs = torch.divmod(torch.arange(gx * gy, device=t.device), gx)
+    index = torch.arange(gx * gy, device=t.device)
+    ys, xs = index // gx, index % gx
     x = torch.cat([torch.zeros(1, device=t.device), xs.float() + 1])
     y = torch.cat([torch.zeros(1, device=t.device), ys.float() + 1])
     angle = torch.cat(
