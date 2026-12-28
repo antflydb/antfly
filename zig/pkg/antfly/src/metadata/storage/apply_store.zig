@@ -108482,8 +108482,8 @@ fn runManagedHiddenTableRecovery() !void {
         try std.testing.expectEqual(rows.len - 1, incomplete.items.len);
         try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, incomplete.items));
     }
-    const abi = @import("kernel_owner_abi");
-    const server_owner = @import("../../capi/server_owner.zig");
+    const server_owner = @import("antfly_source_root").antfly_sources.storage_test_provider;
+    const abi = server_owner.kernel_owner_abi;
     var storage_context: ?*anyopaque = null;
     var owner_io = io;
     const owner_io_borrow = @import("antfly_runtime_abi").io_abi.Borrow.init(&owner_io);

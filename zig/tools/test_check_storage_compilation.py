@@ -164,7 +164,10 @@ class LiteralSourceOwnership(unittest.TestCase):
                 self.assertTrue(root.is_file(), name)
                 path = measurement.literal_import_path(root, physical_db)
                 self.assertIsNone(path, path)
-                if (
+                if name in {
+                    "storage_kernel_owner_test_root.zig",
+                    "enrichment_compute_test_root.zig",
+                } or (
                     name.startswith("runtime_")
                     and name != "runtime_distributed_root.zig"
                 ):

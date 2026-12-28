@@ -849,8 +849,8 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
         // The storage kernel revalidates the offer and seal, and denies reuse
         // of an already populated stage even for an identical authorization.
         {
-            const abi = @import("kernel_owner_abi");
-            const server = @import("../capi/server_owner.zig");
+            const server = @import("antfly_source_root").antfly_sources.storage_test_provider;
+            const abi = server.kernel_owner_abi;
             var context: ?*anyopaque = null;
             var owner_io = io;
             const borrow = @import("antfly_runtime_abi").io_abi.Borrow.init(&owner_io);

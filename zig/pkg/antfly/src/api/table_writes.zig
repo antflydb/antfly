@@ -34095,17 +34095,7 @@ const resolveWritesForSchemaValidation = physical_local_write.resolveWritesForSc
 
 const transactionWritesToBatchWrites = @import("antfly_local_sources").api_local_table_writes.transactionWritesToBatchWrites;
 
-pub fn routedDocumentBatch(table: distributed_txn.TableCommitRequest, sync_level: db_mod.types.SyncLevel) db_mod.types.BatchRequest {
-    return .{
-        .source_producer = table.source_producer,
-        .seed_report = table.seed_report,
-        .commit_requires = table.commit_requires,
-        .writes = transactionWritesAsBatchWrites(table.writes),
-        .deletes = table.deletes,
-        .transforms = table.transforms,
-        .sync_level = sync_level,
-    };
-}
+pub const routedDocumentBatch = @import("antfly_local_sources").api_local_table_writes.routedDocumentBatch;
 
 const transactionWritesAsBatchWrites = @import("antfly_local_sources").api_local_table_writes.transactionWritesAsBatchWrites;
 

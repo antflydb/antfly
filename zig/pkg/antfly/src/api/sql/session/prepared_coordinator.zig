@@ -1518,7 +1518,7 @@ pub fn recoverIdentifiedGraphAfterRouteChange(
     key: local.api_operation.ShardWriteIdentity,
 ) !?distributed.CommitOutcome {
     if (server.cfg.dag_preparation == null or tables.len != 1 or sync != .write) return null;
-    var batch = @import("../../table_writes.zig").routedDocumentBatch(tables[0], sync);
+    var batch = local.api_local_table_writes.routedDocumentBatch(tables[0], sync);
     batch.seed_report = null;
     if (!batch.hasOnlyOrdinaryDocumentEffects()) return null;
 
@@ -1575,7 +1575,7 @@ pub fn commitGraphMutation(
     var claimed_table: u64 = 0;
     const identified: ?registry.GraphRequest = if (context.batch_identity) |key| identified: {
         if (tables.len != 1 or sync != .write) return error.IdentifiedBatchUnsupported;
-        var batch = @import("../../table_writes.zig").routedDocumentBatch(tables[0], sync);
+        var batch = local.api_local_table_writes.routedDocumentBatch(tables[0], sync);
         batch.seed_report = null;
         if (!batch.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
         const request = try identifiedGraphRequest(scratch, tables[0].table_name, batch, key);
