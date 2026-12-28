@@ -1840,6 +1840,24 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 28 catalog replay across Raft delivery boundaries
+
+The [tenant outage scenario](../../e2e/antfly/test_tenant_failover.py)
+exposed a follower that had applied the same Raft log as its peers but
+reported an empty catalog. Replaying the captured history through index
+120 in batches of 1, 2 or 4 entries recovered two tables and two ranges at
+catalog revision 75. Batches of 16, 24 or 120 entries stopped reconciliation
+at revision 24. The follower prepared several dependent steps against the
+same old catalog and consumed valid later steps as stale proposals.
+
+The [metadata apply store](../../pkg/antfly/src/metadata/storage/apply_store.zig)
+now commits the predecessor before preparing the next reconciliation step.
+All six replays recovered both tables and ranges at revision 75. QuePaxa
+already applies one certified catalog entry at a time. The shared invariant
+is that the ordered history determines the catalog, regardless of how it
+arrives. The regression runs with
+`zig build raft-metadata-snapshot-compat-test -Dstrip=true` from `zig/`.
+
 ### December 28 table creation and resolver retirement
 
 The [catalog reply tests](../../e2e/antfly/test_metadata_mutation_discovery.py)
