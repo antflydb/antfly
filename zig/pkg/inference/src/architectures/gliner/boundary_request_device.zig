@@ -231,16 +231,14 @@ pub fn runWindowsWithOutputAllocator(cb: *const ops.ComputeBackend, allocator: s
     return execute(true, cb, allocator, output_allocator, config, prepared, schemas, options);
 }
 
-/// Whether boundary requests run through a plan
-/// (`ANTFLY_INFERENCE_GLINER_PLAN`, on unless `0`; `ANTFLY_INFERENCE_PLAN=0`
-/// turns every plan off).
+/// Whether boundary requests run through a plan: by default; with
+/// `ANTFLY_INFERENCE_GLINER_PLAN=0` or `ANTFLY_INFERENCE_PLAN=0` they run
+/// directly on the backend's region (being removed).
 pub fn planRequested() bool {
     if (!plan_mod.requested()) return false;
-    const value = platform.env.getenv("ANTFLY_INFERENCE_GLINER_PLAN") orelse return planned_by_default;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_GLINER_PLAN") orelse return true;
     return !std.mem.eql(u8, value, "0");
 }
-
-pub var planned_by_default = false;
 
 /// The plans kept between boundary requests, shared by every boundary model
 /// of the process: a plan is checked out by its forward key, which names the
