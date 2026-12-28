@@ -701,6 +701,13 @@ pub const CloseSchedule = struct {
         self.deferFloor(i, @backingInt(at), goal.physical_ns);
     }
 
+    pub fn preProposalBusy(err: anyerror) bool {
+        return switch (err) {
+            error.MountedOwnerPending, error.ReadUnavailable, error.StorageBusy, error.RaftApplyWriterUnavailable => true,
+            else => false,
+        };
+    }
+
     /// A visit has already consumed its cursor position. Retry a busy
     /// owner briefly, then retain the same target for the next sweep.
     pub fn retryBusy(self: *CloseSchedule, table: []const u8, goal: ?Target, err: anyerror, attempt: usize, remaining_ns: u64) !bool {
@@ -712,8 +719,7 @@ pub const CloseSchedule = struct {
                 self.retry(table, goal);
                 return false;
             },
-            error.MountedOwnerPending, error.ReadUnavailable, error.StorageBusy, error.RaftApplyWriterUnavailable => {},
-            else => return err,
+            else => if (!preProposalBusy(err)) return err,
         }
         if (attempt + 1 < visit_attempts and remaining_ns > busy_retry_ns) return true;
         self.retry(table, goal);
@@ -783,9 +789,29 @@ pub const CloseSchedule = struct {
             const last = job.started_ns +| minimum_spacing;
             if (next.attempt + 1 == visit_attempts and last < limit)
                 next.ready_ns = @max(next.ready_ns, last);
+            queue.append(next);
+            return true;
+        }
+
+        fn append(queue: *Retries, next: Visit) void {
             std.debug.assert(queue.count < capacity);
             queue.jobs[(queue.head + queue.count) % capacity] = next;
             queue.count += 1;
+        }
+
+        pub fn canWatch(queue: *const Retries, job: Visit, goal: Target) bool {
+            return queue.count == 0 and job.attempt + 1 == visit_attempts and goal.decision != null;
+        }
+
+        /// A wake authorizes just one fresh probe. The regular loop checks
+        /// shutdown, the catalog deadline, placement and frontier again.
+        pub fn afterProgress(queue: *Retries, job: Visit, fallback: ?Target, now: u64, end: u64) bool {
+            if (!queue.canWatch(job, fallback orelse return false) or now >= @min(job.deadline(), end)) return false;
+            var next = job;
+            next.attempt += 1;
+            next.fallback = fallback;
+            next.ready_ns = now;
+            queue.append(next);
             return true;
         }
 
