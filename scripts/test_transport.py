@@ -180,6 +180,51 @@ def test_optional_evidence_is_typed_even_on_hybrid_links(inputs, field, invalid)
 
 
 @pytest.mark.parametrize("leg", [0, 1], ids=["ingress", "upstream"])
+@pytest.mark.parametrize(
+    "policy,require_1024,require_pq_auth",
+    [
+        ("require_hybrid", False, False),
+        ("require_mlkem1024", True, False),
+        ("require_mlkem1024_mldsa87", True, True),
+    ],
+)
+def test_proxy_rejection_controls_follow_each_leg_policy(
+    inputs, leg, policy, require_1024, require_pq_auth
+):
+    plan, data = inputs
+    # Both sessions negotiated the strongest profile. Only the pinned
+    # minimum on each leg determines its required negative controls.
+    plan["hops"][0]["policy"] = "require_mlkem1024_mldsa87"
+    data["hops"][0].update(
+        key_exchange="SecP384r1MLKEM1024",
+        mlkem768_rejected=True,
+        server_signature="ML-DSA-87",
+        chain_mldsa87=True,
+        classical_signature_rejected=True,
+    )
+    plan["hops"][leg]["policy"] = policy
+    row = data["hops"][leg]
+    verify(plan, data, NOW)
+    for field, mandatory in (
+        ("classical_kex_rejected", True),
+        ("mlkem768_rejected", require_1024),
+        ("classical_signature_rejected", require_pq_auth),
+    ):
+        del row[field]
+        if mandatory:
+            with pytest.raises(ValueError, match=row["id"]):
+                verify(plan, data, NOW)
+            row[field] = False
+            with pytest.raises(ValueError, match=row["id"]):
+                verify(plan, data, NOW)
+        else:
+            verify(plan, data, NOW)
+            row[field] = False
+            verify(plan, data, NOW)
+        row[field] = True
+
+
+@pytest.mark.parametrize("leg", [0, 1], ids=["ingress", "upstream"])
 def test_proxy_rejects_one_sided_session_evidence(inputs, leg):
     plan, data = inputs
     del data["hops"][leg]

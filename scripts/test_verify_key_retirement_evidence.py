@@ -18682,25 +18682,74 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(
     "table",
     ["table-db", "table-db.restore-stage-1-a", "table-db/frozen-archive-" + "ab" * 32],
 )
-def test_fleet_requires_each_text_segment_generation(retirement, tmp_path, table):
-    from collect_vector_inventory import collect
+def test_fleet_requires_each_secondary_generation(
+    retirement, tmp_path, table, monkeypatch
+):
+    import collect_vector_inventory as collector
+    from recovery.encrypted_indexes import (
+        verify_graph_inventory,
+        verify_text_inventory,
+        verify_vector_inventory,
+    )
     from recovery.index_controls import SecondaryInventory
     from recovery.retained_inventory import directory_envelope_members
 
     root = tmp_path / "replica"
     primary = root / table
-    live = primary / "indexes/body/segments/1.seg"
-    retained = primary / ".repair-shadow-12-0/indexes/body/segments/1.seg"
-    for path in live, retained:
-        path.parent.mkdir(parents=True)
-        path.write_bytes(str(path.relative_to(primary)).encode())
+    retained = primary / ".repair-shadow-12-0"
+    vector_block = "vector-blocks/block-1-0.afvb"
+    payloads = (
+        "indexes/body/segments/1.seg",
+        "indexes/links/forward/runs/1.tbl",
+        "indexes/links/reverse/runs/1.tbl",
+        vector_block,
+    )
+    paths = set()
+    for generation in primary, retained:
+        for member in payloads:
+            path = generation / member
+            path.parent.mkdir(parents=True)
+            contents = str(path.relative_to(primary)).encode()
+            path.write_bytes(contents)
+            paths.add(str(path))
+            if path.suffix == ".tbl":
+                store = path.parent.parent
+                digest = hashlib.sha256(contents).digest()
+                marker, manifest = store / "wal.protection", store / "manifest.bin"
+                marker.write_bytes(digest * 2)
+                manifest.write_bytes(b"AFDMCK04" + digest * 2)
+                paths.update((str(marker), str(manifest)))
     (primary / "directory.key").write_bytes(b"wrapped key")
     binary, ring = tmp_path / "cli", tmp_path / "ring"
     binary.touch()
     ring.touch()
-    document = collect(binary, primary, "node", ring)
+    # The active vector control covers only its own directory. The retained
+    # block has the same generation and shard but no live control reference.
+    control = primary / "vector-blocks/CURRENT"
+    control.write_bytes(b"current")
+    paths.add(str(control))
+    block = dict(shard=0, logical_bytes=42, admission_checksum=19)
+    checkpoint = dict(
+        active_extent=dict(generation=2, committed_bytes=0),
+        sealed_extents=[],
+        segments=[dict(generation=1, **block)],
+    )
+
+    def probe(_binary, _primary, _owner, _ring, item, command):
+        assert command == "index-control" and item["path"] == str(control)
+        return dict(checkpoint, sha256=collector.file_sha256(control).hex())
+
+    monkeypatch.setattr(collector, "_probe", probe)
+    document = collector.collect(binary, primary, "node", ring)
     copies = document["copies"]
-    assert {row["path"] for row in copies[1:]} == {str(live), str(retained)}
+    assert {row["path"] for row in copies[1:]} == paths
+    for row in copies:
+        if row.get("kind") == "exact_vector_block":
+            live = row["path"] == str(primary / vector_block)
+            assert ("control_ref" in row) == live
+    verify_vector_inventory([primary], copies)
+    verify_text_inventory([primary], copies, "body")
+    verify_graph_inventory([primary], copies)
 
     # Simulate verified native receipts. The collector, mounted comparison
     # and detached retirement review all use their production code.
@@ -18721,10 +18770,20 @@ def test_fleet_requires_each_text_segment_generation(retirement, tmp_path, table
             object_id="dd" * 16,
             expected_sha256=row["sha256"],
         )
+        identity = ("kind", "index_name", "envelope_sha256", "lsm_scope", "control_ref")
+        receipt.update({field: row[field] for field in identity if field in row})
+        if row["format"] == "directory_index_control":
+            receipt.update(checkpoint)
         if row["format"] == "directory_index_artifact":
-            for field in ("kind", "index_name", "artifact_id", "envelope_sha256"):
-                receipt[field] = row[field]
-            receipt["index_cipher"] = "aes256-gcm"
+            receipt.update(artifact_id=row["artifact_id"], index_cipher="aes256-gcm")
+            if row["kind"] == "exact_vector_block":
+                receipt.update(block)
+        if row["format"] == "directory_manifest_artifact":
+            receipt.update(
+                manifest_id=0,
+                sequence=0,
+                manifest_cipher_counts={"aes256-gcm": int(row["kind"] == "sealed")},
+            )
         results[row["ref"]] = receipt
 
     def check_mounted():
@@ -18744,7 +18803,11 @@ def test_fleet_requires_each_text_segment_generation(retirement, tmp_path, table
         local["report_sha256"] = hashlib.sha256(
             (tmp_path / local["report"]).read_bytes()
         ).hexdigest()
-        return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+        detached = root.rename(tmp_path / "detached")
+        try:
+            return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+        finally:
+            detached.rename(root)
 
     check_mounted()
     (coverage,) = report["directory_envelope_coverage"]
@@ -18762,19 +18825,35 @@ def test_fleet_requires_each_text_segment_generation(retirement, tmp_path, table
         for entry in resources
     )
 
-    # Re-export both documents without the retained segment. The current
-    # segment has the same logical ID, but cannot satisfy the physical scan.
-    missing = next(row for row in copies if row["path"] == str(retained))
-    copies.remove(missing)
-    del results[missing["ref"]]
-    with pytest.raises(ValueError, match="missing or duplicated index member"):
-        check_mounted()
-    result = reconcile()
-    assert result["status"] == evidence.UNVERIFIED
-    assert result["scopes"][0]["reason"] == (
-        "secondary index coverage differs from inventory"
-    )
-    assert "dependency_manifest" not in result
+    # The live file with the same logical ID cannot stand in for a
+    # retained payload omitted from both the inventory and its audit.
+    for member in payloads:
+        path = retained / member
+        missing = next(row for row in copies if row["path"] == str(path))
+        copies.remove(missing)
+        receipt = results.pop(missing["ref"])
+        mounted_error = "missing or duplicated index member"
+        if missing["kind"] == "text_segment":
+            with pytest.raises(ValueError, match="missing text segment"):
+                verify_text_inventory([primary], copies, "body")
+        elif missing["kind"] == "exact_vector_block":
+            mounted_error = "missing vector member in physical primary scope"
+            with pytest.raises(ValueError, match="missing vector member"):
+                verify_vector_inventory([primary], copies)
+        else:
+            with pytest.raises(ValueError, match="missing retained graph"):
+                verify_graph_inventory([primary], copies)
+        with pytest.raises(ValueError, match=mounted_error):
+            check_mounted()
+        result = reconcile()
+        assert result["status"] == evidence.UNVERIFIED
+        assert result["scopes"][0]["reason"] == (
+            "secondary index coverage differs from inventory"
+        )
+        assert "dependency_manifest" not in result
+        copies.append(missing)
+        results[missing["ref"]] = receipt
+    assert reconcile()["status"] == evidence.CLEAR
 
 
 def test_empty_table_index_scan_requires_pinned_fleet_report(inventories, tmp_path):
