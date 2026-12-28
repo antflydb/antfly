@@ -47,6 +47,7 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
         "privacy compact bindings exclude retained job bytes and refresh at semantic publication"
+        "catalog projection waiter recovers a canceled policy builder"
         "catalog projection routing generation cancellation preserves shared flights and recovers builders"
         "privacy standalone compact bindings refresh on policy publication and survive progress"
         "certified graph point cohorts translate privacy deadlines before retained capture"
@@ -247,6 +248,7 @@ for required in \
     ${release_checks[@]+"${release_checks[@]}"} \
     "completion live owner capture uses authoritative catalog and rejects replacement descriptors" \
     "metadata raft apply store query definition validates the physical record and releases failed projections" \
+    "metadata raft apply store catalog projection uses storage snapshot independently from apply mutex" \
     "system catalog native memory ownership survives raft replay and reopen" \
     "remote routing point reads reuse a generation published while waiting for refresh" \
     "privacy remote read bindings pin metadata identity and never fall back to full catalogs" \

@@ -2075,10 +2075,27 @@ pub const RaftApplyStore = struct {
         group_id: u64,
         deadline_ns: ?u64,
     ) !CatalogProjectionSnapshot {
+        return self.captureCatalogProjectionWithBudget(alloc, group_id, .{ .deadline_ns = deadline_ns });
+    }
+
+    pub fn captureCatalogProjectionWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, budget: ProjectionBudget) !CatalogProjectionSnapshot {
+        try budget.checkpoint();
+        const Callback = struct {
+            fn canceled(ptr: ?*anyopaque) callconv(.c) u8 {
+                const token: *const @import("antfly_cancellation").CancellationToken = @ptrCast(@alignCast(ptr.?));
+                return @intFromBool(token.isCancelled());
+            }
+        };
+        // Older providers still take the native deadline in arg0. The
+        // synchronous request borrows only a nonblocking probe.
         return self.projectionWithAllocator(CatalogProjectionSnapshot, alloc, .{
             .kind = .catalog_projection,
             .group_id = group_id,
-            .arg0 = deadline_ns orelse 0,
+            .arg0 = (ProjectionBudget{}).deadlineFrom(budget) orelse 0,
+            .control = if (budget.cancellation.is_cancelled_fn != null) .{
+                .cancellation_ctx = @ptrCast(@constCast(&budget.cancellation)),
+                .cancellation_fn = Callback.canceled,
+            } else .{},
         }) catch |err| switch (err) {
             error.Timeout => error.CatalogRoutingSnapshotTimeout,
             else => err,

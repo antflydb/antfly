@@ -4100,11 +4100,11 @@ pub fn metadataApplyStoreProjection(
             break :blk metadataProjectionJson(alloc, out_json, value);
         },
         .catalog_projection => blk: {
-            const value = handle.store.captureCatalogProjection(
-                alloc,
-                request.group_id,
-                if (request.arg0 == 0) null else request.arg0,
-            ) catch |err| break :blk if (err == error.CatalogRoutingSnapshotTimeout)
+            if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
+            const value = handle.store.captureCatalogProjectionWithBudget(alloc, request.group_id, .{
+                .deadline_ns = if (request.arg0 == 0) null else request.arg0,
+                .cancellation = ownerQueryCancellation(&request.control),
+            }) catch |err| break :blk if (err == error.CatalogRoutingSnapshotTimeout)
                 .timeout
             else
                 storageOwnerStatusFromError(err);

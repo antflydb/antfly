@@ -8354,15 +8354,10 @@ pub const MetadataService = struct {
         return self.catalog_epoch.load(.acquire);
     }
 
-    fn catalogProjectionCapture(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        metadata_group_id: u64,
-        deadline_ns: ?u64,
-    ) !metadata_storage.raft_apply_store.CatalogProjectionSnapshot {
+    fn catalogProjectionCapture(ptr: *anyopaque, alloc: std.mem.Allocator, metadata_group_id: u64, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget) !metadata_storage.raft_apply_store.CatalogProjectionSnapshot {
         const self: *MetadataService = @ptrCast(@alignCast(ptr));
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        return try store.captureCatalogProjection(alloc, metadata_group_id, deadline_ns);
+        return store.captureCatalogProjectionWithBudget(alloc, metadata_group_id, budget);
     }
 
     fn metadataServiceProjectionSignal(ptr: *anyopaque, signal: metadata_storage.raft_apply_store.ProjectionSignal) void {
@@ -11155,15 +11150,10 @@ pub const MetadataHttpService = struct {
         return self.catalog_epoch.load(.acquire);
     }
 
-    fn catalogProjectionCapture(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        metadata_group_id: u64,
-        deadline_ns: ?u64,
-    ) !metadata_storage.raft_apply_store.CatalogProjectionSnapshot {
+    fn catalogProjectionCapture(ptr: *anyopaque, alloc: std.mem.Allocator, metadata_group_id: u64, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget) !metadata_storage.raft_apply_store.CatalogProjectionSnapshot {
         const self: *MetadataHttpService = @ptrCast(@alignCast(ptr));
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        return try store.captureCatalogProjection(alloc, metadata_group_id, deadline_ns);
+        return store.captureCatalogProjectionWithBudget(alloc, metadata_group_id, budget);
     }
 
     fn metadataHttpServiceProjectionSignal(ptr: *anyopaque, signal: metadata_storage.raft_apply_store.ProjectionSignal) void {

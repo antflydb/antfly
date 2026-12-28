@@ -15119,16 +15119,6 @@ fn decodeMetadataCheckpoint(bytes: []const u8) !AppliedMetadataCheckpoint {
 pub const CatalogProjectionSnapshot = apply_contract.CatalogProjectionSnapshot;
 pub const CatalogCursor = apply_contract.CatalogCursor;
 
-fn catalogProjectionDeadline(deadline_ns: ?u64, deadline_io: ?@import("antfly_runtime_abi").io_abi.Borrow) !void {
-    if (deadline_ns) |deadline| {
-        const now_ns: u64 = if (deadline_io) |borrow| blk: {
-            var receiver = try borrow.receive();
-            break :blk @intCast(@max(0, std.Io.Clock.awake.now(receiver.io()).nanoseconds));
-        } else platform_time.monotonicNs();
-        if (now_ns >= deadline) return error.CatalogRoutingSnapshotTimeout;
-    }
-}
-
 pub const ExtensionMemberKey = struct {
     extension_name: []const u8,
     object_kind: extension_domain.ExtensionObjectKind,
@@ -26146,7 +26136,7 @@ pub const ApplyStore = struct {
             .system_catalog = state.value,
             .policy_install_snapshots = policy_install_snapshots,
             .tables = if (checkpoint == null) try self.exportResolverTablesTxn(a, txn, group_id) else try self.listTablesTxn(a, txn, group_id),
-            .ranges = try self.listRangesTxnUntil(a, txn, group_id, null, null),
+            .ranges = try self.listRangesTxn(a, txn, group_id),
             .extension_packages = if (auxiliary) |value| value.extension_packages else try catalogRowsTxn(extension_domain.PackageManifest, a, txn, group_id, extensionPackagePrefixForGroup, decodeExtensionPackageRecord),
             .sql_extension_controls = if (auxiliary) |value| value.sql_extension_controls else try sqlExtensionControlsTxn(a, txn, group_id),
             .installed_extensions = if (auxiliary) |value| value.installed_extensions else try catalogRowsTxn(extension_domain.InstalledExtension, a, txn, group_id, installedExtensionPrefixForGroup, decodeInstalledExtensionRecord),
@@ -42720,43 +42710,12 @@ pub const ApplyStore = struct {
     }
 
     fn listTablesTxn(
-        self: *ApplyStore,
-        alloc: std.mem.Allocator,
-        txn: *docstore.DocStore.Txn,
-        group_id: u64,
-    ) ![]metadata.TableRecord {
-        return try self.listTablesTxnUntil(alloc, txn, group_id, null, null);
-    }
-
-    fn listTablesTxnUntil(
         _: *ApplyStore,
         alloc: std.mem.Allocator,
         txn: *docstore.DocStore.Txn,
         group_id: u64,
-        deadline_ns: ?u64,
-        deadline_io: ?@import("antfly_runtime_abi").io_abi.Borrow,
     ) ![]metadata.TableRecord {
-        try catalogProjectionDeadline(deadline_ns, deadline_io);
-        var prefix_buf: [128]u8 = undefined;
-        const prefix = try tablePrefixForGroup(&prefix_buf, group_id);
-        const kvs = try docstore.DocStore.scanPrefixTxn(alloc, txn, prefix);
-        defer freeKvs(alloc, kvs);
-        try catalogProjectionDeadline(deadline_ns, deadline_io);
-        const out = try alloc.alloc(metadata.TableRecord, kvs.len);
-        var filled: usize = 0;
-        errdefer {
-            for (out[0..filled]) |record| {
-                metadata_table_manager.freeTable(alloc, record);
-            }
-            alloc.free(out);
-        }
-        for (kvs, 0..) |kv, i| {
-            if (i % 64 == 0) try catalogProjectionDeadline(deadline_ns, deadline_io);
-            out[i] = try decodeTableRecord(alloc, kv.value);
-            filled = i + 1;
-        }
-        try catalogProjectionDeadline(deadline_ns, deadline_io);
-        return out;
+        return projectionRows(metadata.TableRecord, alloc, txn, group_id, .{});
     }
 
     pub const InspectionCatalog = struct {
@@ -42828,44 +42787,55 @@ pub const ApplyStore = struct {
         deadline_ns: ?u64,
         deadline_io: ?@import("antfly_runtime_abi").io_abi.Borrow,
     ) !CatalogProjectionSnapshot {
-        try catalogProjectionDeadline(deadline_ns, deadline_io);
+        return self.captureCatalogProjectionWithBudget(alloc, group_id, .{ .deadline_ns = deadline_ns, .io = deadline_io });
+    }
+
+    const ProjectionBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
+
+    pub fn captureCatalogProjectionWithBudget(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, input: ProjectionBudget) !CatalogProjectionSnapshot {
+        try input.checkpoint();
+        // The reader checks the full token again after this transaction.
+        // Only the nonblocking probe may run while storage owns a cursor.
+        var budget = input;
+        budget.cancellation.check_fn = null;
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
-
-        var revision_key_buf: [160]u8 = undefined;
-        const revision_key = try catalogRevisionKeyForGroup(&revision_key_buf, group_id);
-        const applied = txn.get(revision_key) catch |err| switch (err) {
-            error.NotFound => null,
-            else => return err,
-        };
-        const catalog_revision = if (applied) |encoded| blk: {
-            if (encoded.len < @sizeOf(u64)) return error.InvalidMetadataApplyBatch;
-            break :blk std.mem.readInt(u64, encoded[0..8], .little);
-        } else 0;
-
-        var incarnation_key_buf: [160]u8 = undefined;
-        const incarnation_key = try metadataIncarnationKeyForGroup(&incarnation_key_buf, group_id);
-        const incarnation_encoded = txn.get(incarnation_key) catch |err| switch (err) {
-            error.NotFound => null,
-            else => return err,
-        };
-        const incarnation = if (incarnation_encoded) |encoded|
-            (try decodeMetadataIncarnationRecord(encoded)).incarnation
-        else
-            null;
-
-        const tables = try self.listTablesTxnUntil(alloc, &txn, group_id, deadline_ns, deadline_io);
+        const cursor = try readCatalogCursorTxn(&txn, group_id);
+        const tables = try projectionRows(metadata.TableRecord, alloc, &txn, group_id, budget);
         errdefer self.freeTables(alloc, tables);
-        try catalogProjectionDeadline(deadline_ns, deadline_io);
-        const ranges = try self.listRangesTxnUntil(alloc, &txn, group_id, deadline_ns, deadline_io);
-        errdefer self.freeRanges(alloc, ranges);
-        try catalogProjectionDeadline(deadline_ns, deadline_io);
-        return .{
-            .metadata_incarnation = incarnation,
-            .catalog_revision = catalog_revision,
-            .tables = tables,
-            .ranges = ranges,
+        const ranges = try projectionRows(metadata.RangeRecord, alloc, &txn, group_id, budget);
+        return .{ .metadata_incarnation = cursor.metadata_incarnation, .catalog_revision = cursor.revision, .tables = tables, .ranges = ranges };
+    }
+
+    // Decode while scanning. A full scanPrefixTxn copy would make the
+    // largest allocation and disk walk uninterruptible.
+    fn projectionRows(comptime Row: type, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, budget: ProjectionBudget) ![]Row {
+        var buf: [128]u8 = undefined;
+        const prefix = try switch (Row) {
+            metadata.TableRecord => tablePrefixForGroup(&buf, group_id),
+            metadata.RangeRecord => rangePrefixForGroup(&buf, group_id),
+            else => @compileError("unsupported projection record"),
         };
+        const decode = if (Row == metadata.TableRecord) decodeTableRecord else decodeRangeRecord;
+        const freeRow = if (Row == metadata.TableRecord) metadata_table_manager.freeTable else metadata_table_manager.freeRange;
+        var rows: std.ArrayList(Row) = .empty;
+        errdefer {
+            for (rows.items) |row| freeRow(alloc, row);
+            rows.deinit(alloc);
+        }
+        try budget.checkpoint();
+        var cursor = try txn.openForwardPrefixCursor(prefix);
+        defer cursor.close();
+        var entry = try cursor.seekAtOrAfter(prefix);
+        while (entry) |kv| : (entry = try cursor.next()) {
+            if (!std.mem.startsWith(u8, kv.key, prefix)) break;
+            const row = try decode(alloc, kv.value);
+            errdefer freeRow(alloc, row);
+            try budget.checkpointIndex(rows.items.len);
+            try rows.append(alloc, row);
+        }
+        try budget.checkpoint();
+        return rows.toOwnedSlice(alloc);
     }
 
     /// Capture the policy version and revision from the same committed
@@ -42910,7 +42880,7 @@ pub const ApplyStore = struct {
     }
 
     fn captureCatalogTablePoint(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, name: []const u8, deadline_ns: ?u64, comptime with_definition: bool) !CatalogProjectionSnapshot {
-        try catalogProjectionDeadline(deadline_ns, null);
+        try ProjectionBudget.init(deadline_ns).checkpoint();
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         // A route request must never repair a missing durable index or take
@@ -45745,41 +45715,12 @@ pub const ApplyStore = struct {
     }
 
     fn listRangesTxn(
-        self: *ApplyStore,
-        alloc: std.mem.Allocator,
-        txn: *docstore.DocStore.Txn,
-        group_id: u64,
-    ) ![]metadata.RangeRecord {
-        return try self.listRangesTxnUntil(alloc, txn, group_id, null, null);
-    }
-
-    fn listRangesTxnUntil(
         _: *ApplyStore,
         alloc: std.mem.Allocator,
         txn: *docstore.DocStore.Txn,
         group_id: u64,
-        deadline_ns: ?u64,
-        deadline_io: ?@import("antfly_runtime_abi").io_abi.Borrow,
     ) ![]metadata.RangeRecord {
-        try catalogProjectionDeadline(deadline_ns, deadline_io);
-        var prefix_buf: [128]u8 = undefined;
-        const prefix = try rangePrefixForGroup(&prefix_buf, group_id);
-        const kvs = try docstore.DocStore.scanPrefixTxn(alloc, txn, prefix);
-        defer freeKvs(alloc, kvs);
-        try catalogProjectionDeadline(deadline_ns, deadline_io);
-        const out = try alloc.alloc(metadata.RangeRecord, kvs.len);
-        var filled: usize = 0;
-        errdefer {
-            for (out[0..filled]) |record| metadata_table_manager.freeRange(alloc, record);
-            alloc.free(out);
-        }
-        for (kvs, 0..) |kv, i| {
-            if (i % 64 == 0) try catalogProjectionDeadline(deadline_ns, deadline_io);
-            out[i] = try decodeRangeRecord(alloc, kv.value);
-            filled = i + 1;
-        }
-        try catalogProjectionDeadline(deadline_ns, deadline_io);
-        return out;
+        return projectionRows(metadata.RangeRecord, alloc, txn, group_id, .{});
     }
 
     pub fn freeRanges(_: *ApplyStore, alloc: std.mem.Allocator, records: []metadata.RangeRecord) void {
@@ -84873,6 +84814,31 @@ test "metadata raft apply store catalog projection uses storage snapshot indepen
             platform_time.monotonicNs() -| 1,
         ),
     );
+
+    // The first row has decoded when the second nonblocking check fires.
+    // A lease-renewing checkpoint must not run in the read transaction.
+    const CancelScan = struct {
+        probes: usize = 0,
+        checks: usize = 0,
+
+        fn probe(ptr: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.probes += 1;
+            return self.probes == 2;
+        }
+
+        fn check(ptr: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.checks += 1;
+            if (self.checks > 1) return error.UnexpectedStorageCheckpoint;
+        }
+    };
+    var stop: CancelScan = .{};
+    try std.testing.expectError(error.Canceled, store.captureCatalogProjectionWithBudget(std.testing.allocator, 41, .{
+        .cancellation = .{ .ptr = &stop, .check_fn = CancelScan.check, .is_cancelled_fn = CancelScan.probe },
+    }));
+    try std.testing.expectEqual(@as(usize, 2), stop.probes);
+    try std.testing.expectEqual(@as(usize, 1), stop.checks);
 
     // Projection scans must retain the caller's clock across every page.
     var vopr_io = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 7 * std.time.ns_per_s });
