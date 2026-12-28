@@ -104,8 +104,7 @@ const OutputBudget = struct {
         return self.claim(now, bytes, null) != 0;
     }
 
-    // Full grants for the original writers. A trailing directory may use
-    // just the remaining whole pages, including after a large scan section.
+    // Optional partial grants use only whole pages of residual credit.
     fn claim(self: *@This(), now: u64, bytes: usize, page: ?usize) usize {
         if (bytes == 0 or bytes > burst) return 0;
         const limit = now +| (burst / refill * std.time.ns_per_s);
@@ -128,16 +127,45 @@ const OutputBudget = struct {
 pub const Output = enum {
     postings,
     tables,
+    leveled_tables,
     vector_directory,
 
     fn budget(self: Output) *OutputBudget {
         return switch (self) {
             .postings, .vector_directory => &output_budgets[0],
             .tables => &output_budgets[1],
+            .leveled_tables => &output_budgets[2],
         };
     }
 };
-var output_budgets: [2]OutputBudget = @splat(.{});
+var output_budgets: [3]OutputBudget = @splat(.{});
+
+// Flushes can exhaust the general budget just before compaction replaces
+// their runs. Only leveled output can draw on the separate reserve. Spend
+// any available shared credit first, without charging the same pages twice.
+fn claimLeveled(shared: ?*OutputBudget, reserve: *OutputBudget, now: u64, bytes: usize, page: usize) usize {
+    if (bytes > output_burst) return 0;
+    const common = if (shared) |b| b.claim(now, bytes, page) else 0;
+    return common + reserve.claim(now, bytes - common, page);
+}
+
+test "lifetime pressure leveled output has bounded credit independent of flushes" {
+    try std.testing.expect(Output.leveled_tables.budget() != Output.tables.budget());
+    try std.testing.expect(Output.leveled_tables.budget() != Output.postings.budget());
+    var shared: OutputBudget = .{};
+    var reserve: OutputBudget = .{};
+    const t = std.time.ns_per_s;
+    try std.testing.expect(shared.take(t, 15 * MiB));
+    try std.testing.expectEqual(4 * MiB, claimLeveled(&shared, &reserve, t, 4 * MiB, 4096));
+    try std.testing.expect(!shared.take(t, 4096));
+    try std.testing.expectEqual(13 * MiB, claimLeveled(&shared, &reserve, t, output_burst, 4096));
+    try std.testing.expectEqual(0, claimLeveled(&shared, &reserve, t, 4096, 4096));
+    try std.testing.expectEqual(2 * MiB, claimLeveled(null, &reserve, 2 * t, 3 * MiB, 4096));
+    try std.testing.expect(shared.take(2 * t, 2 * MiB));
+    try std.testing.expectEqual(0, claimLeveled(null, &reserve, 3 * t, output_burst + 4096, 4096));
+    try std.testing.expectEqual(0, claimLeveled(null, &reserve, 3 * t, 4095, 4096));
+    try std.testing.expectEqual(4096, claimLeveled(null, &reserve, 3 * t, 4097, 4096));
+}
 
 test "lifetime pressure directory retention uses residual posting credit in whole pages" {
     try std.testing.expect(Output.postings.budget() == Output.vector_directory.budget());
@@ -160,9 +188,12 @@ test "lifetime pressure output admission declines both writers under pressure" {
     var ledger = Ledger{};
     try std.testing.expectEqual(0, ledger.claimOutput(.tables, 4096));
     try std.testing.expectEqual(0, ledger.claimOutput(.postings, 4096));
+    try std.testing.expectEqual(0, ledger.claimOutput(.leveled_tables, 4096));
     ledger.retain_postings = true;
     ledger.retain_tables = true;
+    ledger.retain_leveled_tables = true;
     ledger.pressured.store(true, .release);
+    try std.testing.expectEqual(0, ledger.claimOutput(.leveled_tables, 4096));
     try std.testing.expectEqual(0, ledger.claimOutput(.tables, 4096));
     try std.testing.expectEqual(0, ledger.claimOutput(.postings, 4096));
 }
@@ -192,6 +223,7 @@ pub const Ledger = struct {
     retain_postings: bool = false,
     retain_vector_directory: bool = false,
     retain_tables: bool = false,
+    retain_leveled_tables: bool = false,
     // Only the synthetic observer can opt its counting wrapper into the
     // separate page ledger. Never bypass a quota or failing allocator.
     test_merge_parent: if (builtin.is_test) ?Allocator else void = if (builtin.is_test) null else {},
@@ -215,6 +247,7 @@ pub const Ledger = struct {
             .retain_postings = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_POSTING_PAGES"),
             .retain_vector_directory = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_VECTOR_DIRECTORY"),
             .retain_tables = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES"),
+            .retain_leveled_tables = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_LEVELED_PAGES"),
             .flex_windows = perf.enabled("ANTFLY_EXPERIMENT_FLEX_REPLAY"),
             .enabled = .{
                 perf.enabledOverride("ANTFLY_EXPERIMENT_CONSTRUCTION_SCRATCH") orelse all,
@@ -243,10 +276,14 @@ pub const Ledger = struct {
         if (!(switch (kind) {
             .postings => self.retain_postings,
             .tables => self.retain_tables,
+            .leveled_tables => self.retain_leveled_tables,
             .vector_directory => self.retain_vector_directory,
         })) return 0;
+        const now = @import("antfly_platform").time.monotonicNs();
+        if (kind == .leveled_tables)
+            return claimLeveled(if (self.retain_tables) Output.tables.budget() else null, kind.budget(), now, bytes, std.heap.pageSize());
         const unit = if (kind == .vector_directory) std.heap.pageSize() else null;
-        return kind.budget().claim(@import("antfly_platform").time.monotonicNs(), bytes, unit);
+        return kind.budget().claim(now, bytes, unit);
     }
 
     pub fn blockAdmissionLevel(self: *const Ledger) u64 {

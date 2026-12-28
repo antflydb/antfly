@@ -2308,7 +2308,8 @@ pub const ResourceManager = struct {
 
     pub fn monitorFilePressure(self: *const ResourceManager) bool {
         return self.file_pressure or self.lifetimes.io_signal or self.lifetimes.adaptive_blocks or self.lifetimes.flex_windows or
-            self.lifetimes.retain_postings or self.lifetimes.retain_vector_directory or self.lifetimes.retain_tables;
+            self.lifetimes.retain_postings or self.lifetimes.retain_vector_directory or
+            self.lifetimes.retain_tables or self.lifetimes.retain_leveled_tables;
     }
 
     pub fn trimDuringQueries(self: *ResourceManager) u64 {
@@ -7241,6 +7242,16 @@ test "post-ingest trim respects active leases and aggregate soft limits across o
     manager.foreground_write_quiet_until_ns.store(2, .release);
     try std.testing.expectEqual(17, manager.trimAfterIngestAt(later));
     manager.observeUsage(.hbc_node_metadata_cache, &a.bytes, 0);
+}
+
+test "lifetime pressure monitoring runs with only leveled table retention enabled" {
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.file_pressure = false;
+    manager.lifetimes = .{};
+    try std.testing.expect(!manager.monitorFilePressure());
+    manager.lifetimes.retain_leveled_tables = true;
+    try std.testing.expect(manager.monitorFilePressure());
 }
 
 test "post-ingest trim makes bounded progress through a steady stream of readers" {

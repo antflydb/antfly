@@ -229,6 +229,7 @@ def run(args):
         ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH=int(args.scratch),
         ANTFLY_EXPERIMENT_COMPACT_METADATA_READS=int(args.compact),
         ANTFLY_EXPERIMENT_RETAIN_VECTOR_DIRECTORY=int(args.retain_directory),
+        ANTFLY_EXPERIMENT_RETAIN_LEVELED_PAGES=int(args.retain_leveled),
     )
     if args.defer_rewrite:
         settings["ANTFLY_EXPERIMENT_DEFER_SERVING_REWRITE"] = 1
@@ -316,6 +317,7 @@ if __name__ == "__main__":
         "owners",
         "retain",
         "retain-directory",
+        "retain-leveled",
         "defer-rewrite",
         "grouped",
         "pace-merges",
