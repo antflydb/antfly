@@ -507,6 +507,9 @@ for required in \
     "retained read client search cohort counts work against retry cadence" \
     "retained read client search cohort isolates installing bounds and rediscovers displaced owners" \
     "retained read client search cohort bounds graph and ranked cleanup to one owner allowance" \
+    "retained read client search cohort shares one immutable cleanup allowance across retries and owners" \
+    "retained read client search cohort expires immutable replacements and cancels between closes without skipping fences" \
+    "retained read client search cohort bounds preparation and retained pin transport by the same allowance" \
     "retained read client search cohort releases a failed graph pin after its fence and before readmission" \
     "retained read client search cohort interrupts only failed published pin cooldowns on local apply" \
     "retained read client search cohort drains a statement owner after the last shared pin" \

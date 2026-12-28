@@ -3664,6 +3664,8 @@ pub const ProvisionedTableReadSource = struct {
         position_hint: sc.PositionHint = .{ .load = currentPosition },
         telemetry_statement_id: u128 = 0,
         admission_deadline_ns: ?u64,
+        lease_cleanup: ?*sc.LeaseCleanup = null,
+        cleanup_peers: usize = 1,
         descriptors: ?table_read_source.StatementDescriptors = null,
         prepared_remote: ?Client.Ranked = null,
         failed_graph: ?@import("antfly_local_sources").storage_statement_read_fence.Snapshot = null,
@@ -3719,7 +3721,14 @@ pub const ProvisionedTableReadSource = struct {
 
         fn releasePreparation(self: *@This()) void {
             std.debug.assert(self.held == null);
-            if (self.prepared_remote) |*remote| remote.deinitWithGraph(self.failed_graph);
+            if (self.prepared_remote) |*remote| {
+                var fallback = sc.LeaseCleanup{ .deadline_ns = self.admission_deadline_ns, .cancellation = self.request.cancellation };
+                const budget = self.lease_cleanup orelse &fallback;
+                const share = budget.begin(self.cleanup_peers);
+                defer budget.finish(share);
+                remote.client.cleanup_timeout_ms = share.timeout_ms;
+                remote.deinitWithGraph(self.failed_graph);
+            }
             self.prepared_remote = null;
             self.failed_graph = null;
         }
@@ -3849,6 +3858,9 @@ pub const ProvisionedTableReadSource = struct {
             return failure;
         };
         const pins = if (local) &cohort.pins else &cohort;
+        // The admission clock expires independently of a successfully
+        // retained query. Keep its unspent allowance and the caller's clock.
+        pins.lease_cleanup.deadline_ns = req.execution_deadline_ns;
         pins.telemetry_statement_id = span.statement_id;
         pins.admission = observation;
         return cohort;
@@ -3894,6 +3906,9 @@ pub const ProvisionedTableReadSource = struct {
         // may use a different clock. Never shorten the lifetime of admitted pins.
         prepared.statement_admission_ns = deadline;
         defer prepared.statement_admission_ns = null;
+        var cleanup = @import("search_cohort.zig").LeaseCleanup{ .deadline_ns = deadline, .cancellation = req.cancellation };
+        prepared.lease_cleanup = &cleanup;
+        defer prepared.lease_cleanup = null;
         prepared.replay_budget = budget;
         defer prepared.replay_budget = null;
         const start = platform_time.monotonicNs();
@@ -4077,6 +4092,7 @@ pub const ProvisionedTableReadSource = struct {
             };
             turn.stopPhase();
             if (platform_time.monotonicNs() >= deadline) {
+                if (!local) candidate.releasePinsUsing(&cleanup);
                 candidate.deinit();
                 try checkQueryDeadline(req);
                 return error.Timeout;
@@ -4095,6 +4111,8 @@ pub const ProvisionedTableReadSource = struct {
         if (count > 256) return error.QueryCandidateBudgetExceeded;
         try validateResolvedDocFilterForGroups(a, self.catalog, table, prepared.group_ids, req);
         const admission_deadline = prepared.statement_admission_ns orelse req.execution_deadline_ns;
+        var local_cleanup = sc.LeaseCleanup{ .deadline_ns = admission_deadline, .cancellation = req.cancellation };
+        const cleanup = prepared.lease_cleanup orelse &local_cleanup;
         var admission = req;
         admission.execution_deadline_ns = admission_deadline;
         const opts = db_mod.types.ScanOptions{ .privacy_policy_version = req.privacy_policy_version, .execution_deadline_ns = admission_deadline, .cancellation = req.cancellation };
@@ -4120,10 +4138,13 @@ pub const ProvisionedTableReadSource = struct {
         defer a.free(groups);
         var ready: usize = 0;
         defer {
-            var cleanup = sc.Cleanup{};
-            for (groups[0..ready]) |*group| cleanup.remaining += @intFromBool(group.prepared_remote != null);
+            var remaining: usize = 0;
+            for (groups[0..ready]) |*group| remaining += @intFromBool(group.prepared_remote != null);
             for (groups[0..ready]) |*group| {
-                if (group.prepared_remote) |*remote| remote.client.cleanup_timeout_ms = cleanup.next();
+                if (group.prepared_remote != null) {
+                    group.cleanup_peers = remaining;
+                    remaining -= 1;
+                }
                 group.deinit();
             }
         }
@@ -4165,7 +4186,7 @@ pub const ProvisionedTableReadSource = struct {
                 if (router) |r| if (r.localNodeId() == 0)
                     return error.CatalogGenerationChanged;
             }
-            state.* = .{ .alloc = if (parallel) |pool| pool.memory.allocator() else a, .source = self, .table = table, .route = route, .catalog_fence = f, .request = &req, .encoded = "", .graph_indexes = prepared.ranked_graph_indexes, .published_admission = prepared.published_admission, .telemetry_statement_id = prepared.telemetry_statement_id, .consistency = consistency, .admission_deadline_ns = admission_deadline };
+            state.* = .{ .alloc = if (parallel) |pool| pool.memory.allocator() else a, .source = self, .table = table, .route = route, .catalog_fence = f, .request = &req, .encoded = "", .graph_indexes = prepared.ranked_graph_indexes, .published_admission = prepared.published_admission, .telemetry_statement_id = prepared.telemetry_statement_id, .consistency = consistency, .admission_deadline_ns = admission_deadline, .lease_cleanup = cleanup, .cleanup_peers = if (parallel) |pool| pool.width else 1 };
             ready += 1;
             if (route == .remote) {
                 // A local-only capability must never issue remote tokens.
@@ -4218,7 +4239,7 @@ pub const ProvisionedTableReadSource = struct {
                 g.descriptors = batch;
             };
         }
-        const options: sc.Options = .{ .parallel = parallel, .capture_turn = prepared.capture_turn, .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .floor_time = prepared.statement_floor_time, .replay_budget = prepared.replay_budget, .allow_single_publication = prepared.allow_single_publication, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .required_lineage = try prepared.requiredLineage(), .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation };
+        const options: sc.Options = .{ .parallel = parallel, .capture_turn = prepared.capture_turn, .lease_cleanup = cleanup, .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .floor_time = prepared.statement_floor_time, .replay_budget = prepared.replay_budget, .allow_single_publication = prepared.allow_single_publication, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .required_lineage = try prepared.requiredLineage(), .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation };
         if (self.join_statement) |binding| if (binding.view.join_targets.len != 0) {
             binding.reset();
             const clock = self.catalog.budget(self.catalog.deadlineFrom(.{ .deadline_ns = admission_deadline }));
@@ -4375,6 +4396,7 @@ pub const ProvisionedTableReadSource = struct {
 
     const PreparedSpanRead = struct {
         statement_admission_ns: ?u64 = null,
+        lease_cleanup: ?*@import("search_cohort.zig").LeaseCleanup = null,
         statement_minimums: []const u64 = &.{},
         statement_floor_time: ?u128 = null,
         statement_floor_domain: ?[16]u8 = null,
@@ -6669,6 +6691,7 @@ pub const ProvisionedTableReadSource = struct {
         else
             try self.acquireOwnerRankedCohort(a, table, prepared, ranges, req, consistency);
         errdefer {
+            if (!local) if (prepared.lease_cleanup) |cleanup| candidate.releasePinsUsing(cleanup);
             candidate.deinit();
             if (!local) {
                 if (self.join_statement) |binding| binding.reset();
@@ -25522,6 +25545,67 @@ fn consumerTests() type {
                 try std.testing.expectError(error.RetainedReadSequenceMismatch, attempt);
                 try std.testing.expect(!fixture.bad_order);
                 try std.testing.expectEqual(3, fixture.step);
+            }
+        }
+
+        test "retained read client search cohort bounds preparation and retained pin transport by the same allowance" {
+            const sc = @import("search_cohort.zig");
+            const Group = ProvisionedTableReadSource.RankedGroup;
+            const Probe = struct {
+                calls: usize = 0,
+                timeout_ms: ?u32 = null,
+
+                fn execute(raw: *anyopaque, _: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.calls += 1;
+                    self.timeout_ms = request.timeout_ms;
+                    return error.ConnectionResetByPeer;
+                }
+            };
+            const a = std.testing.allocator;
+            const Reason = enum { expired, cancelled, exhausted, available };
+            for ([_]Reason{ .expired, .cancelled, .exhausted, .available }) |reason| {
+                const signal = std.atomic.Value(bool).init(reason == .cancelled);
+                for ([_]bool{ false, true }) |retained| {
+                    var budget = sc.LeaseCleanup{ .deadline_ns = if (reason == .expired) 0 else null, .cancellation = .fromAtomic(&signal) };
+                    budget.remaining_ns.store(if (reason == .exhausted) 0 else 20 * std.time.ns_per_ms, .monotonic);
+                    var probe: Probe = .{};
+                    const client = try a.create(Group.Client);
+                    client.* = .{
+                        .alloc = a,
+                        .executor = .{ .ptr = &probe, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Probe.execute } },
+                        .uri = try a.dupe(u8, "http://ranked/"),
+                        .route = try a.dupe(u8, "{}"),
+                        .schema_version = 1,
+                        .deadline_ns = std.math.maxInt(u64),
+                        .token = .{ .incarnation = 1, .sequence = 1, .slot = 0 },
+                        .connection = 2,
+                    };
+                    const remote = Group.Client.Ranked{ .client = client, .proof = undefined, .pinned = retained };
+                    if (retained) {
+                        var pins = sc.Cohort(RoutedRankedPin){ .alloc = a, .readers = try a.alloc(sc.Reader(RoutedRankedPin), 1), .lease_cleanup = budget };
+                        pins.readers[0] = .{ .proof = undefined, .remote = true, .value = .{ .request = .{}, .owner = .{ .remote = remote } } };
+                        pins.deinit();
+                    } else {
+                        var group = Group{
+                            .alloc = a,
+                            .source = undefined,
+                            .table = "docs",
+                            .route = .{ .remote = .{ .node_id = 2, .base_uri = try a.dupe(u8, "http://ranked") } },
+                            .catalog_fence = undefined,
+                            .consistency = .read_index,
+                            .request = &.{},
+                            .encoded = "",
+                            .admission_deadline_ns = null,
+                            .lease_cleanup = &budget,
+                            .prepared_remote = remote,
+                        };
+                        group.releasePreparation();
+                        group.deinit();
+                    }
+                    try std.testing.expectEqual(@as(usize, @intFromBool(reason == .available)), probe.calls);
+                    if (reason == .available) try std.testing.expect(probe.timeout_ms.? > 0 and probe.timeout_ms.? <= 20);
+                }
             }
         }
 

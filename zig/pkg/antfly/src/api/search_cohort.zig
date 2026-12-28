@@ -757,7 +757,7 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
             try config.check();
             const owner = if (refresh) part.forRefresh() else part;
             const reader = (try retry.step(Pin, a, owner, config, !refresh and config.required_lineage == null, !refresh or !part.recapturable)) orelse return false;
-            if (refresh) try installReplacement(Pin, dest, reader) else dest.* = reader;
+            if (refresh) try installReplacement(Pin, dest, reader, config) else dest.* = reader;
             return true;
         }
     };
@@ -847,6 +847,9 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
 
 pub const Options = struct {
     parallel: ?*ParallelCapture = null,
+    // Borrowed only during admission. Every lane and retry shares this
+    // allowance. The joined cohort takes the balance by value.
+    lease_cleanup: ?*LeaseCleanup = null,
     /// Extra primary relations require an overlapping current cut. Their
     /// timestamps are not comparable to this table's logical clock.
     companion: ?Companion = null,
@@ -945,6 +948,11 @@ pub const Options = struct {
     fn check(self: Options) !void {
         if (self.cancellation) |cancel| if (cancel.isCancelled()) return error.Cancelled;
         if (self.deadline_ns) |deadline| if (time.monotonicNs() >= deadline) return error.Timeout;
+    }
+
+    fn retire(self: Options, comptime Pin: type, reader: *Reader(Pin)) void {
+        var fallback = LeaseCleanup{ .deadline_ns = self.deadline_ns, .cancellation = self.cancellation };
+        releaseReader(Pin, reader, self.lease_cleanup orelse &fallback, if (self.parallel) |pool| pool.width else 1);
     }
 };
 
@@ -1106,6 +1114,7 @@ pub fn Cohort(comptime Pin: type) type {
         alloc: std.mem.Allocator,
         readers: []Reader(Pin),
         parallel: ?*ParallelCapture = null,
+        lease_cleanup: LeaseCleanup = .{},
         revision_domain: ?[16]u8 = null,
         telemetry_statement_id: u128 = 0,
         admission: ?@import("antfly_local_sources").api_query_contract.operation_trace.Admission = null,
@@ -1129,9 +1138,13 @@ pub fn Cohort(comptime Pin: type) type {
         /// The response owns its rows after reduction. Detach the readers
         /// before transport backpressure, leaving deferred cleanup harmless.
         pub fn releasePins(self: *@This()) void {
+            self.releasePinsUsing(&self.lease_cleanup);
+        }
+
+        pub fn releasePinsUsing(self: *@This(), cleanup: *LeaseCleanup) void {
             const readers = self.readers;
             self.readers = &.{};
-            releaseReaders(Pin, readers);
+            releaseReadersWithBudget(Pin, readers, cleanup);
             self.alloc.free(readers);
             if (self.parallel) |pool| pool.destroy();
             self.parallel = null;
@@ -1149,6 +1162,7 @@ pub fn Cohort(comptime Pin: type) type {
 /// overrun, attempt each close with the minimum nonzero wire timeout:
 /// request expiry does not mean an owner's apply fence has expired.
 pub const Cleanup = struct {
+    const limit_ns = 512 * std.time.ns_per_ms;
     remaining: usize = 0,
     deadline_ns: ?u64 = null,
 
@@ -1170,7 +1184,7 @@ pub const Cleanup = struct {
     }
 
     fn at(self: *@This(), now: u64) u32 {
-        if (self.deadline_ns == null) self.deadline_ns = now +| 512 * std.time.ns_per_ms;
+        if (self.deadline_ns == null) self.deadline_ns = now +| limit_ns;
         const available = (self.deadline_ns.? -| now) / std.time.ns_per_ms;
         const share = available / self.remaining;
         self.remaining -= 1;
@@ -1193,25 +1207,132 @@ test "retained read client search cohort shares cleanup across unreachable owner
     try std.testing.expectEqual(1, budget.at(std.time.ns_per_s));
 }
 
-fn releaseReader(comptime Pin: type, reader: *Reader(Pin), budget: *Cleanup) void {
+/// Immutable leases expire on the owner. A zero allowance means release
+/// local resources without attempting transport. Live fences use Cleanup.
+/// Reserve before calling a peer so concurrent lanes cannot each spend the
+/// full balance. Charge elapsed cleanup time only, excluding query work.
+pub const LeaseCleanup = struct {
+    deadline_ns: ?u64 = null,
+    cancellation: ?CancellationToken = null,
+    remaining_ns: std.atomic.Value(u64) = .init(Cleanup.limit_ns),
+
+    pub const Slice = struct {
+        start_ns: u64,
+        timeout_ms: u32 = 0,
+    };
+
+    pub fn begin(self: *LeaseCleanup, remaining: usize) Slice {
+        if (self.cancellation) |cancel| if (cancel.isCancelled()) return .{ .start_ns = 0 };
+        return self.beginAt(remaining, time.monotonicNs());
+    }
+
+    fn beginAt(self: *LeaseCleanup, remaining: usize, now: u64) Slice {
+        std.debug.assert(remaining != 0);
+        const expired = Slice{ .start_ns = now };
+        const until = (self.deadline_ns orelse std.math.maxInt(u64)) -| now;
+        var balance = self.remaining_ns.load(.monotonic);
+        while (true) {
+            const available = @min(until, balance);
+            if (available < std.time.ns_per_ms) return expired;
+            const ms: u32 = @intCast(std.math.clamp(available / std.time.ns_per_ms / remaining, 1, 100));
+            const after = available - @as(u64, ms) * std.time.ns_per_ms;
+            balance = self.remaining_ns.cmpxchgWeak(balance, after, .monotonic, .monotonic) orelse
+                return .{ .start_ns = now, .timeout_ms = ms };
+        }
+    }
+
+    pub fn finish(self: *LeaseCleanup, slice: Slice) void {
+        if (slice.timeout_ms == 0) return;
+        self.finishAt(slice, time.monotonicNs());
+    }
+
+    fn finishAt(self: *LeaseCleanup, slice: Slice, now: u64) void {
+        if (slice.timeout_ms == 0) return;
+        const held = @as(u64, slice.timeout_ms) * std.time.ns_per_ms;
+        const elapsed = now -| slice.start_ns;
+        if (elapsed < held) {
+            _ = self.remaining_ns.fetchAdd(held - elapsed, .monotonic);
+        } else if (elapsed > held) {
+            // A transport or scheduler overrun also consumes the allowance.
+            var balance = self.remaining_ns.load(.monotonic);
+            while (balance != 0)
+                balance = self.remaining_ns.cmpxchgWeak(balance, balance -| (elapsed - held), .monotonic, .monotonic) orelse break;
+        }
+    }
+};
+
+test "retained read client search cohort shares one immutable cleanup allowance across retries and owners" {
+    const ms = std.time.ns_per_ms;
+    for ([_]u64{ 0, ms - 1, ms, 5 * ms, 96 * ms, 800 * ms }) |left| {
+        var budget = LeaseCleanup{ .deadline_ns = left };
+        var elapsed: u64 = 0;
+        for (0..16) |i| {
+            const slice = budget.beginAt(16 - i, elapsed);
+            try std.testing.expect(slice.timeout_ms <= 100);
+            elapsed += @as(u64, slice.timeout_ms) * ms;
+            budget.finishAt(slice, elapsed);
+        }
+        try std.testing.expectEqual(@min(left / ms * ms, Cleanup.limit_ns), elapsed);
+        try std.testing.expectEqual(0, budget.beginAt(1, elapsed).timeout_ms);
+    }
+
+    // Reserve four independent lanes at once. A later retry can only
+    // borrow unused time, including when the native clock is near its end.
+    const end = std.math.maxInt(u64);
+    const start = end - 8 * ms;
+    var budget = LeaseCleanup{ .deadline_ns = end };
+    var reservations: [4]LeaseCleanup.Slice = undefined;
+    for (&reservations, 0..) |*slice, i| {
+        slice.* = budget.beginAt(4 - i, start);
+        try std.testing.expectEqual(2, slice.timeout_ms);
+    }
+    try std.testing.expectEqual(0, budget.beginAt(1, start).timeout_ms);
+    for (reservations) |slice| budget.finishAt(slice, start + ms);
+    const retry = budget.beginAt(1, start + ms);
+    try std.testing.expectEqual(4, retry.timeout_ms);
+    budget.finishAt(retry, end);
+    try std.testing.expectEqual(0, budget.remaining_ns.load(.monotonic));
+
+    var delayed: LeaseCleanup = .{};
+    const first = delayed.beginAt(1, 0);
+    delayed.finishAt(first, 500 * ms);
+    const last = delayed.beginAt(1, 500 * ms);
+    try std.testing.expectEqual(12, last.timeout_ms);
+    delayed.finishAt(last, 600 * ms);
+    try std.testing.expectEqual(0, delayed.beginAt(1, 600 * ms).timeout_ms);
+}
+
+fn releaseReader(comptime Pin: type, reader: *Reader(Pin), budget: *LeaseCleanup, remaining: usize) void {
     if (@hasDecl(Pin, "setCleanupTimeout")) {
-        if (reader.remote) reader.value.setCleanupTimeout(budget.next());
+        if (reader.remote) {
+            const share = budget.begin(remaining);
+            defer budget.finish(share);
+            reader.value.setCleanupTimeout(share.timeout_ms);
+            reader.value.deinit();
+            return;
+        }
     }
     reader.value.deinit();
 }
 
 fn releaseReaders(comptime Pin: type, readers: []Reader(Pin)) void {
+    var budget: LeaseCleanup = .{};
+    releaseReadersWithBudget(Pin, readers, &budget);
+}
+
+fn releaseReadersWithBudget(comptime Pin: type, readers: []Reader(Pin), budget: *LeaseCleanup) void {
     // Remote close may wait on transport. Retire local versions first,
     // including a partially pinned cohort on cancellation or proof failure.
     // Only the independent location flag survives deinit of the pin.
-    var budget = Cleanup{};
-    for (readers) |*entry| budget.remaining += @intFromBool(entry.remote);
+    var remaining: usize = 0;
+    for (readers) |*entry| remaining += @intFromBool(entry.remote);
     inline for (.{ false, true }) |remote| {
         var i = readers.len;
         while (i > 0) {
             i -= 1;
             if (readers[i].remote != remote) continue;
-            releaseReader(Pin, &readers[i], &budget);
+            releaseReader(Pin, &readers[i], budget, remaining);
+            if (remote) remaining -= 1;
         }
     }
 }
@@ -1239,6 +1360,65 @@ test "retained read client search cohort retires local versions before remote cl
     releaseReaders(Pin, &readers);
     try std.testing.expectEqual(4, n);
     try std.testing.expectEqualSlices(u8, &.{ 2, 0, 3, 1 }, &order);
+}
+
+test "retained read client search cohort expires immutable replacements and cancels between closes without skipping fences" {
+    const Record = struct {
+        signal: std.atomic.Value(bool) = .init(false),
+        released: usize = 0,
+        calls: usize = 0,
+        fence_ms: u32 = 0,
+        fences: usize = 0,
+
+        fn releaseFence(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.fences += 1;
+        }
+    };
+    const Pin = struct {
+        record: *Record,
+        timeout_ms: ?u32 = null,
+
+        pub fn setCleanupTimeout(self: *@This(), ms: u32) void {
+            self.timeout_ms = ms;
+        }
+        pub fn deinit(self: *@This()) void {
+            self.record.released += 1;
+            if (self.timeout_ms.? > 0) {
+                self.record.calls += 1;
+                self.record.signal.store(true, .release);
+            }
+        }
+    };
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |expired| {
+        var record: Record = .{};
+        var cleanup = LeaseCleanup{ .cancellation = .fromAtomic(&record.signal), .deadline_ns = if (expired) 0 else null };
+        const opts = Options{ .table_id = 7, .topology_epoch = 2, .lease_cleanup = &cleanup };
+        const readers = try a.alloc(Reader(Pin), 16);
+        const original = Reader(Pin){
+            .proof = .{ .table_id = 7, .topology_epoch = 2, .group_id = 1, .identity_generation = 1, .read_revision = 1, .target_revision = 1 },
+            .remote = true,
+            .value = .{ .record = &record },
+        };
+        @memset(readers, original);
+        var rejected = original;
+        rejected.proof.schema_version = 2;
+        const result = installReplacement(Pin, &readers[0], rejected, opts);
+        try installReplacement(Pin, &readers[0], original, opts);
+        var cohort = Cohort(Pin){ .alloc = a, .readers = readers, .lease_cleanup = cleanup };
+        cohort.releasePins();
+        cohort.deinit();
+        try std.testing.expectError(error.CatalogGenerationChanged, result);
+        try std.testing.expectEqual(@as(usize, if (expired) 0 else 1), record.calls);
+        try std.testing.expectEqual(18, record.released);
+
+        var storage = [_]Fence{.{ .remote = true, .ptr = &record, .cleanup_timeout_ms = &record.fence_ms, .validate_fn = undefined, .release_fn = Record.releaseFence }};
+        var fences = FenceBatch{ .slots = &storage, .held = 1 };
+        fences.release();
+        try std.testing.expectEqual(1, record.fences);
+        try std.testing.expect(record.fence_ms > 0 and record.fence_ms <= 100);
+    }
 }
 
 fn checkCover(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), opts: Options) !void {
@@ -1403,7 +1583,11 @@ fn commonInstant(alloc: std.mem.Allocator, readers: anytype, opts: Options) !?vi
     return selected;
 }
 
-fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), opts: Options) !Cohort(Pin) {
+fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), requested: Options) !Cohort(Pin) {
+    var local_cleanup = LeaseCleanup{ .deadline_ns = requested.deadline_ns, .cancellation = requested.cancellation };
+    var opts = requested;
+    const cleanup = requested.lease_cleanup orelse &local_cleanup;
+    opts.lease_cleanup = cleanup;
     if (opts.floor_time != null and (opts.required_lineage == null or opts.minimums.len != 0)) return error.InvalidQueryRequest;
     if (opts.minimums.len != 0 and opts.minimums.len != participants.len) return error.InvalidQueryRequest;
     // All pins, including overlap fallback and replacement readers, can
@@ -1412,7 +1596,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     const readers = try alloc.alloc(Reader(Pin), participants.len);
     errdefer alloc.free(readers);
     var pinned: usize = 0;
-    errdefer releaseReaders(Pin, readers[0..pinned]);
+    errdefer releaseReadersWithBudget(Pin, readers[0..pinned], cleanup);
     // With immutable local owners, prove overlap using the primary
     // mutation epoch. Every pin precedes every validation. If no primary
     // changed in its interval, all primary cuts coexisted at the last pin.
@@ -1586,7 +1770,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
             const instant = selected orelse return error.StatementFloorPending;
             if (@backingInt(instant) < floor) return error.StatementFloorPending;
         }
-        return .{ .alloc = alloc, .readers = readers, .revision_domain = domain, .catalog_timeline = opts.required_lineage != null, .read_time = selected orelse return error.IndexRebuilding };
+        return .{ .alloc = alloc, .readers = readers, .lease_cleanup = cleanup.*, .revision_domain = domain, .catalog_timeline = opts.required_lineage != null, .read_time = selected orelse return error.IndexRebuilding };
     }
 
     // Without a shared timeline only the primary versions captured by
@@ -1600,7 +1784,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     }
     if (try requiresPhysicalAlignment(readers, opts)) try alignAtFence(Pin, alloc, participants, readers, opts);
     try opts.check();
-    return .{ .alloc = alloc, .readers = readers, .revision_domain = domain };
+    return .{ .alloc = alloc, .readers = readers, .lease_cleanup = cleanup.*, .revision_domain = domain };
 }
 
 /// Each logical window is proven independently. Losing the final
@@ -1616,8 +1800,7 @@ fn captureAttempt(comptime Pin: type, alloc: std.mem.Allocator, part: Participan
     // to route discovery even if its local bounds have also changed.
     var reader = try repin(Pin, alloc, part, opts, defer_proof);
     if (part.opening_range_digest) |expected| {
-        var cleanup = Cleanup{ .remaining = 1, .deadline_ns = opts.deadline_ns };
-        errdefer releaseReader(Pin, &reader, &cleanup);
+        errdefer opts.retire(Pin, &reader);
         const actual = reader.proof.range_digest orelse return error.CatalogGenerationChanged;
         if (!std.mem.eql(u8, &actual, &expected)) {
             if (opts.capture_turn) |turn| turn.enter(.validate, part.group_id);
@@ -1766,15 +1949,14 @@ fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant
 
 fn replaceReader(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), entry: *Reader(Pin), opts: Options, defer_proof: bool) !void {
     const replacement = try captureWindow(Pin, alloc, part.forRefresh(), opts, defer_proof, !defer_proof and !part.recapturable);
-    try installReplacement(Pin, entry, replacement);
+    try installReplacement(Pin, entry, replacement, opts);
 }
 
-fn installReplacement(comptime Pin: type, entry: *Reader(Pin), issued: Reader(Pin)) !void {
+fn installReplacement(comptime Pin: type, entry: *Reader(Pin), issued: Reader(Pin), opts: Options) !void {
     var replacement = issued;
-    var cleanup: Cleanup = .{ .remaining = 1 };
-    errdefer releaseReader(Pin, &replacement, &cleanup);
+    errdefer opts.retire(Pin, &replacement);
     try validateReplacement(Pin, entry.proof, &replacement);
-    releaseReader(Pin, entry, &cleanup);
+    opts.retire(Pin, entry);
     entry.* = replacement;
 }
 
@@ -2100,7 +2282,7 @@ fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
             try part.admit(part.ctx);
             var replacement = try repin(Pin, alloc, part, opts, false);
             var transferred = false;
-            defer if (!transferred) replacement.value.deinit();
+            defer if (!transferred) opts.retire(Pin, &replacement);
             const next = replacement.proof;
             // A migration during legacy replay invalidates the whole cut.
             if (next.visibility_window != null) return error.CatalogGenerationChanged;
@@ -2123,7 +2305,7 @@ fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
             if (next.identity_generation != original.identity)
                 return error.IndexRebuilding;
             replacement.fenced = original;
-            entry.value.deinit();
+            opts.retire(Pin, entry);
             entry.* = replacement;
             transferred = true;
             pending -= 1;
@@ -2148,7 +2330,7 @@ fn consumeReservation(comptime Pin: type, entry: *Reader(Pin), target: u64) !boo
 fn repin(comptime Pin: type, parent: std.mem.Allocator, part: Participant(Pin), opts: Options, defer_proof: bool) !Reader(Pin) {
     const alloc = if (opts.parallel) |pool| pool.memory.allocator() else parent;
     var pinned: ?Reader(Pin) = null;
-    errdefer if (pinned) |*entry| entry.value.deinit();
+    errdefer if (pinned) |*entry| opts.retire(Pin, entry);
     if (opts.capture_turn) |turn| turn.enter(.fence, part.group_id);
     if (!defer_proof and opts.required_lineage != null and opts.companion == null) {
         if (part.pin_published) |capture| {
