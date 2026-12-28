@@ -2296,7 +2296,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     }
     try std.testing.expectError(error.RowPolicyCatalogChanged, (try ranked.reader(ids[1])).componentStats(alloc, 0));
     try std.testing.expectError(error.RowPolicyCatalogChanged, (try ranked.reader(ids[1])).searchShard(alloc, &.{right_stats}));
-    try std.testing.expectError(error.RowPolicyCatalogChanged, mixed.readers[1].value.owner.remote.validateCurrent());
+    try std.testing.expectError(error.RowPolicyCatalogChanged, (try mixed.pins.reader(ids[1])).owner.remote.validateCurrent());
 }
 
 fn namedTextLists() !void {

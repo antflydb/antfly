@@ -22912,7 +22912,7 @@ test "metadata service proposes split transitions into the metadata group" {
     try svc.campaignMetadataGroup();
     try svc.runRound();
 
-    try svc.upsertTable(.{ .table_id = 20, .requires_statement_timeline = true, .name = "docs" });
+    try svc.upsertTable(.{ .table_id = 20, .name = "docs", .schema_json = raft_service.test_transition_table_contract.schema_json });
     try svc.upsertRange(.{
         .group_id = 2001,
         .range_id = 2001,
@@ -22936,6 +22936,7 @@ test "metadata service proposes split transitions into the metadata group" {
             .table_contract = .{
                 .table_id = 20,
                 .table_name = "docs",
+                .schema_json = raft_service.test_transition_table_contract.schema_json,
                 .indexes_json = "{}",
                 .source_identity = .{ .shard_id = 2001, .range_id = 2001 },
                 .target_identity = .{ .shard_id = 2001, .range_id = 2001 },
@@ -23309,7 +23310,7 @@ test "metadata service can apply reconciliation plan proposals" {
 
     var manager = metadata_table_manager.TableManager.init(std.testing.allocator);
     defer manager.deinit();
-    try manager.upsertTable(.{ .table_id = 10, .requires_statement_timeline = true, .name = "docs" });
+    try manager.upsertTable(.{ .table_id = 10, .name = "docs", .schema_json = raft_service.test_transition_table_contract.schema_json });
     try manager.upsertRange(.{
         .group_id = 2101,
         .range_id = 2101,
@@ -23456,7 +23457,7 @@ test "metadata control loop preserves prepared state while renewing its lease" {
     try svc.campaignMetadataGroup();
     try svc.runRound();
 
-    try svc.upsertTable(.{ .table_id = 20, .requires_statement_timeline = true, .name = "docs" });
+    try svc.upsertTable(.{ .table_id = 20, .name = "docs", .schema_json = raft_service.test_transition_table_contract.schema_json });
     try svc.upsertRange(.{ .group_id = 2201, .table_id = 20, .start_key = "doc:a", .end_key = "doc:m" });
     try svc.upsertRange(.{ .group_id = 2202, .table_id = 20, .start_key = "doc:m", .end_key = "doc:z" });
     try runServiceRounds(&svc, 8);

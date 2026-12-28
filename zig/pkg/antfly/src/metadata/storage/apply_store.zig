@@ -22035,8 +22035,11 @@ fn verifyRestorePublicationForTest(transaction_bound: bool, marked: bool) !void 
     defer loaded.deinit();
     try std.testing.expectEqual(restore_staging.State.published, loaded.value.state);
     var cursor: u64 = 0;
-    const initial: ?u64 = if (marked) targets[1].table.table_id else null;
-    try std.testing.expectEqual(initial, try store.nextFreshStatement(group_id, &cursor, .{}));
+    // Every restored document destination must be discoverable after restart.
+    if (marked) for (targets) |target| {
+        try std.testing.expectEqual(target.table.table_id, (try store.nextFreshStatement(group_id, &cursor, .{})).?);
+    };
+    try std.testing.expect(try store.nextFreshStatement(group_id, &cursor, .{}) == null);
     if (decision_operation) |operation| {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();

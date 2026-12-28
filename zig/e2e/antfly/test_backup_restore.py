@@ -6231,8 +6231,15 @@ def test_manual_split_requires_enrolled_quorum_before_reservation(
     with requests.Session() as client:
         # Placement can converge before statement activation. This test
         # deliberately withholds every root until the split is rejected.
+        # Leave time to observe the committed table after the server's
+        # entire 30-second write-quorum observation window elapses.
         pending = _create_cluster_table_when_admitted(
-            cluster, client, name, {"num_shards": 1}, allow_pending_statement=True
+            cluster,
+            client,
+            name,
+            {"num_shards": 1},
+            timeout_s=60,
+            allow_pending_statement=True,
         )
         assert pending["statement_ready"] is False
         topology = wait_until(
