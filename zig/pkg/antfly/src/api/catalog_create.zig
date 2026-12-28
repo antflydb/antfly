@@ -71,14 +71,54 @@ pub fn submit(
     if (request.tablespace_name) |tablespace| if (identity) |value| {
         if (!http.permissionsAllow(value.permissions, .tablespace, tablespace, .read)) return error.Forbidden;
     };
+    alloc.free(try submitScoped(server, alloc, scope, physical_name, request, context));
+}
+
+fn submitScoped(server: *Server, alloc: std.mem.Allocator, scope: catalog.Target, physical_name: []const u8, request: tables.CreateTableRequest, context: Context) ![]u8 {
     const body = try tables.encodeStoredCreateTableRequestAlloc(alloc, request);
     defer alloc.free(body);
-    const result = try server.source.systemCatalog(alloc, context, .{ .mutate = .{
+    return server.source.systemCatalog(alloc, context, .{ .mutate = .{
         .mutation = .{ .action = .create, .kind = .table, .database = scope.database, .namespace = scope.namespace, .name = scope.table, .tablespace = request.tablespace_name },
         .create_table_json = body,
         .physical_name = physical_name,
     } });
-    alloc.free(result);
+}
+
+/// Only the transaction that reserved this name can identify the table that
+/// a failed restore may remove. Do not infer that identity from a later read.
+pub fn reserveForRestore(server: *Server, physical_name: []const u8, request: tables.CreateTableRequest) !?@import("../metadata/topology_protocol.zig").CreateReceipt {
+    const alloc = server.alloc;
+    const target = (try catalog.restoreTarget(alloc, physical_name)) orelse
+        return server.source.createTableWithReceipt(alloc, physical_name, request);
+    defer target.deinit(alloc);
+    if (request.storage) |settings| try settings.requireServerPrimaryAvailable();
+    if (server.source.vtable.system_catalog == null)
+        return server.source.createTableWithReceipt(alloc, physical_name, request);
+    const expanded = try tables.expandSchemaDerivedAlgebraicIndexesAlloc(alloc, physical_name, request.indexes_json orelse tables.default_indexes_json, tables.effectiveSchemaJson(request.schema_json));
+    defer alloc.free(expanded);
+    var prepared = request;
+    prepared.indexes_json = expanded;
+    const bytes = try submitScoped(server, alloc, target.value, physical_name, prepared, .{});
+    defer alloc.free(bytes);
+    const result = std.json.parseFromSlice(catalog.MutationResult, alloc, bytes, .{ .ignore_unknown_fields = true }) catch return error.MetadataMutationOutcomeUnknown;
+    defer result.deinit();
+    const resource = result.value.resource orelse return error.MetadataMutationOutcomeUnknown;
+    if (result.value.revision == 0 or resource.kind != .table or resource.id == 0 or
+        !std.mem.eql(u8, resource.name, target.value.table) or !std.mem.eql(u8, resource.storage_name, physical_name))
+        return error.MetadataMutationOutcomeUnknown;
+    return .{ .table_id = resource.id, .fence = .{ .catalog = result.value.revision } };
+}
+
+pub fn rollbackRestoreReservation(server: *Server, physical_name: []const u8, creation: ?@import("../metadata/topology_protocol.zig").CreateReceipt) void {
+    const committed = creation orelse return;
+    var receipt = server.source.dropTableBound(server.alloc, committed.dropTarget(physical_name)) catch |err| {
+        switch (err) {
+            error.TableNotFound, error.TableGenerationChanged, error.TableDropBindingChanged => {},
+            else => std.log.warn("restore reservation cleanup failed table_id={d} err={s}", .{ committed.table_id, @errorName(err) }),
+        }
+        return;
+    };
+    receipt.deinit(server.alloc);
 }
 
 pub const Stage = enum { prepare, begin };

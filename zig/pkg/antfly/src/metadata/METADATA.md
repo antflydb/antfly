@@ -291,6 +291,15 @@ retired table ID to leave the projection. The name may already belong to
 a new table. Even after a request timeout, HTTP and MCP pass storage the
 exact cleanup contract. Only a fresh ownership proof permits physical
 cleanup. Direct stores without a table ID still wait for name absence.
+
+Restore can reserve a missing table before it writes any rows. If restore
+fails before storage commits, cleanup uses the ID and generation from the
+[creation receipt](topology_protocol.zig). Physical creates return the table
+transition generation. Scoped creates return the committed catalog revision.
+The catalog checks this fence before proposing a drop, even when recreating
+a physical name would produce the same ID. Without a matching receipt,
+cleanup leaves the table in place for reconciliation.
+
 An extension that committed before
 observation failed returns a pending result. Dry runs skip observation.
 

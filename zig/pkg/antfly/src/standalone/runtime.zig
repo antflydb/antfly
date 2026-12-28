@@ -1296,6 +1296,7 @@ const LocalStandaloneMetadata = struct {
                 .linearizable_routing_snapshot = catalogRoutingSnapshot,
                 .free_routing_snapshot = catalogFreeRoutingSnapshot,
                 .create_table = createTable,
+                .create_table_with_receipt = createTableWithReceipt,
                 .replace_table_definition = replaceTableDefinition,
                 .replication_sources_supported = replicationSourcesSupported,
                 .get_lake_index_lifecycle = if (durable) getLakeIndexLifecycle else null,
@@ -5314,6 +5315,10 @@ const LocalStandaloneMetadata = struct {
     }
 
     pub fn createTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: antfly.public_api.tables.CreateTableRequest) !void {
+        _ = try createTableWithReceipt(ptr, alloc, table_name, req);
+    }
+
+    fn createTableWithReceipt(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: antfly.public_api.tables.CreateTableRequest) !?antfly.metadata.topology_protocol.CreateReceipt {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         var locked = try self.lockMutation();
         defer locked.deinit();
@@ -5333,6 +5338,10 @@ const LocalStandaloneMetadata = struct {
         for (ranges) |range| try mutation.upsertRange(self, range);
         self.epoch +|= 1;
         try self.commitCatalogCreate(alloc, &mutation, .{ .table = table, .ranges = ranges });
+        // A direct standalone CREATE can reuse a name-derived ID. Keep the
+        // mutation epoch that committed this reservation under the same lock.
+        if (self.epoch == std.math.maxInt(u64)) return null;
+        return .{ .table_id = table.table_id, .fence = .{ .transition = self.epoch } };
     }
 
     // The caller owns the shared mutation barrier and catalog lock. The WAL
@@ -5660,6 +5669,7 @@ const LocalStandaloneMetadata = struct {
         defer locked.deinit();
         const table = self.findTableByNameLocked(target.name) orelse return if (target.expected_table_id != null) error.TableDropBindingChanged else error.TableNotFound;
         target.check(table.table_id) catch return error.TableDropBindingChanged;
+        try target.checkCreation(self.epoch, self.systemCatalogState().revision);
         if (table.storage_migration != null) return error.VectorMigrationActive;
         const table_id = table.table_id;
         const ranges = try self.manager.listRanges(alloc);
@@ -20218,11 +20228,14 @@ test "standalone table storage defaults persist for object tables across reopen 
     defer backend.deinit();
     var previous_generation: u64 = 0;
     var previous_table_id: u64 = 0;
+    var original: antfly.metadata.topology_protocol.CreateReceipt = undefined;
+    var replacement: antfly.metadata.topology_protocol.CreateReceipt = undefined;
     {
         var metadata = try LocalStandaloneMetadata.init(a, 1, 1, "http://127.0.0.1:8080", ".", path, backend.ptr(), null, .local);
         defer metadata.deinit();
-        try LocalStandaloneMetadata.createTable(&metadata, a, "objects", .{ .storage = .{ .engine = .object } });
+        original = (try LocalStandaloneMetadata.createTableWithReceipt(&metadata, a, "objects", .{ .storage = .{ .engine = .object } })).?;
         const table = metadata.manager.findTableByName("objects").?;
+        try std.testing.expectEqual(table.table_id, original.table_id);
         try std.testing.expectEqual(@as(u32, 0), table.min_ranges);
         try std.testing.expectEqual(@as(u16, 0), table.desired_replica_count);
         try std.testing.expectEqual(@as(usize, 0), metadata.manager.ranges.count());
@@ -20237,13 +20250,26 @@ test "standalone table storage defaults persist for object tables across reopen 
         try std.testing.expectEqual(previous_generation, metadata.manager.findTableByName("objects").?.object_storage_generation);
         try std.testing.expectError(error.TableVisibilityTimeout, LocalStandaloneMetadata.waitCatalog(&metadata, .{ .name = "former-name", .demand = .{ .retired_table = previous_table_id } }));
         try std.testing.expectError(error.InvalidTableId, LocalStandaloneMetadata.waitCatalog(&metadata, .{ .name = "objects", .demand = .{ .retired_table = 0 } }));
-        var dropped = try LocalStandaloneMetadata.dropTableExact(&metadata, a, .{ .name = "objects", .expected_table_id = previous_table_id });
+        var dropped = try LocalStandaloneMetadata.dropTableExact(&metadata, a, original.dropTarget("objects"));
         defer dropped.deinit(a);
         try LocalStandaloneMetadata.waitCatalog(&metadata, .{ .name = "objects", .demand = .{ .retired_table = previous_table_id } });
-        try LocalStandaloneMetadata.createTable(&metadata, a, "objects", .{ .storage = .{ .engine = .object } });
+        replacement = (try LocalStandaloneMetadata.createTableWithReceipt(&metadata, a, "objects", .{ .storage = .{ .engine = .object } })).?;
         const recreated = metadata.manager.findTableByName("objects").?;
         try std.testing.expect(recreated.table_id != previous_table_id or recreated.object_storage_generation != previous_generation);
+        try std.testing.expect(replacement.fence.transition > original.fence.transition);
+        try std.testing.expectError(error.TableDropBindingChanged, LocalStandaloneMetadata.dropTableExact(&metadata, a, original.dropTarget("objects")));
         try std.testing.expectEqual(@as(usize, 0), metadata.manager.ranges.count());
+    }
+    {
+        var metadata = try LocalStandaloneMetadata.init(a, 1, 1, "http://127.0.0.1:8080", ".", path, backend.ptr(), null, .local);
+        defer metadata.deinit();
+        // Force the same-ID case even on a store which allocates a fresh ID.
+        var stale = original.dropTarget("objects");
+        stale.expected_table_id = replacement.table_id;
+        try std.testing.expectError(error.TableDropBindingChanged, LocalStandaloneMetadata.dropTableExact(&metadata, a, stale));
+        try std.testing.expectEqual(replacement.table_id, metadata.manager.findTableByName("objects").?.table_id);
+        var dropped = try LocalStandaloneMetadata.dropTableExact(&metadata, a, replacement.dropTarget("objects"));
+        defer dropped.deinit(a);
     }
 }
 

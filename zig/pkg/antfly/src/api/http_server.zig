@@ -15524,9 +15524,10 @@ pub const ApiHttpServer = struct {
             return if (target_exists_at_publication) error.TableAlreadyExists else error.TableNotFound;
         }
 
-        var created_metadata = false;
+        const created_metadata = !target_exists;
+        var creation: ?@import("../metadata/topology_protocol.zig").CreateReceipt = null;
         var storage_committed = false;
-        errdefer if (created_metadata and !storage_committed) self.source.dropTable(self.alloc, table_name) catch {};
+        errdefer if (!storage_committed) catalog_create.rollbackRestoreReservation(self, table_name, creation);
         if (!target_exists) {
             var create_req = backups_api.createTableRequestFromManifest(self.alloc, &manifest) catch {
                 return error.UnsupportedBackupFormat;
@@ -15540,17 +15541,8 @@ pub const ApiHttpServer = struct {
                 self.alloc.free(schema);
                 create_req.schema_json = initial_schema;
             }
-            const logical_target = try system_catalog.restoreTarget(self.alloc, table_name);
-            defer if (logical_target) |target| target.deinit(self.alloc);
-            const logical_name = if (logical_target) |target| try target.value.resourceNameAlloc(self.alloc) else try self.alloc.dupe(u8, table_name);
-            defer self.alloc.free(logical_name);
-            (if (logical_target != null) self.createRestoredTable(logical_name, table_name, create_req) else self.source.createTable(self.alloc, table_name, create_req)) catch |err| switch (err) {
-                error.UnsupportedOperation => {},
-                else => return err,
-            };
-            if (try self.tableExists(table_name)) created_metadata = true;
+            creation = try catalog_create.reserveForRestore(self, table_name, create_req);
             try self.waitForMetadataProjection(table_name, tables_api.effectiveSchemaJson(create_req.schema_json), create_req.indexes_json orelse tables_api.default_indexes_json);
-            created_metadata = true;
         }
 
         var previous_definition: ?metadata_table_manager.TableRecord = null;
@@ -15561,6 +15553,7 @@ pub const ApiHttpServer = struct {
         defer if (replacement_indexes) |value| self.alloc.free(value);
         if (replace_existing or created_metadata) {
             previous_definition = (try self.loadOwnedTableRecord(self.alloc, table_name)) orelse return error.TableNotFound;
+            if (creation) |receipt| if (previous_definition.?.table_id != receipt.table_id) return error.TableGenerationChanged;
             // A physical generation reopens under the target's catalog storage
             // settings. Reject a mismatch while the old generation is live.
             if (manifest.format == .native and manifest.content_policy == .complete and
@@ -28888,16 +28881,6 @@ pub const ApiHttpServer = struct {
             else => return err,
         };
         alloc.free(result);
-    }
-
-    fn createRestoredTable(self: *ApiHttpServer, logical_name: []const u8, physical_name: []const u8, request: tables_api.CreateTableRequest) !void {
-        if (request.storage) |settings| try settings.requireServerPrimaryAvailable();
-        if (self.source.vtable.system_catalog == null) return self.source.createTable(self.alloc, physical_name, request);
-        const expanded = try tables_api.expandSchemaDerivedAlgebraicIndexesAlloc(self.alloc, physical_name, request.indexes_json orelse tables_api.default_indexes_json, tables_api.effectiveSchemaJson(request.schema_json));
-        defer self.alloc.free(expanded);
-        var prepared = request;
-        prepared.indexes_json = expanded;
-        return catalog_create.submit(self, self.alloc, try system_catalog.Target.parse(logical_name), physical_name, prepared, null, .{});
     }
 
     pub fn sealCatalogReplicationSources(self: *ApiHttpServer, alloc: std.mem.Allocator, json: []const u8, source_table: []const u8, principal: []const u8, authorizer: stored_destination_authorization.Authorizer, context: api_operation.RequestContext) ![]u8 {
@@ -63756,6 +63739,82 @@ test "api http server durability-pending restore preserves committed metadata" {
     try std.testing.expect(!source.dropped);
     try std.testing.expectEqual(@as(usize, 2), write_source.restore_calls);
     try std.testing.expect(std.mem.indexOf(u8, terminal_restore, "\"succeeded\"") != null);
+}
+
+test "api restore rollback uses only the catalog creation receipt across name reuse" {
+    const topology = @import("../metadata/topology_protocol.zig");
+    const Fixture = struct {
+        table_id: u64 = 41,
+        generation: u64 = 3,
+        attempted_id: ?u64 = null,
+        invalid_reply: bool = false,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return error.UnexpectedStatusRead;
+        }
+
+        fn create(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: tables_api.CreateTableRequest) !?topology.CreateReceipt {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{ .table_id = self.table_id, .fence = .{ .transition = self.generation } };
+        }
+
+        fn mutate(ptr: *anyopaque, a: std.mem.Allocator, _: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(input == .mutate and input.mutate.mutation.action == .create);
+            return std.json.Stringify.valueAlloc(a, system_catalog.MutationResult{
+                .revision = 3,
+                .resource = .{
+                    .kind = .table,
+                    .id = self.table_id,
+                    .name = input.mutate.mutation.name,
+                    .storage_name = if (self.invalid_reply) "other" else input.mutate.physical_name.?,
+                },
+            }, .{});
+        }
+
+        fn drop(ptr: *anyopaque, a: std.mem.Allocator, target: topology.DropTarget) !topology.DropResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.attempted_id = target.expected_table_id;
+            try target.check(self.table_id);
+            try target.checkCreation(self.generation, self.generation);
+            const old_id = self.table_id;
+            self.table_id = 0;
+            return .{ .table_id = old_id, .expected_transition_generation = 1, .group_ids = try a.alloc(u64, 0) };
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{};
+    var server = ApiHttpServer.init(a, .{}, .{ .ptr = &fixture, .vtable = &.{
+        .status = Fixture.status,
+        .system_catalog = Fixture.mutate,
+        .create_table_with_receipt = Fixture.create,
+        .drop_table_exact = Fixture.drop,
+    } }, null, null);
+    defer server.deinit();
+    const physical = try system_catalog.restoreStorageNameAlloc(a, "table:0123456789abcdef0123456789abcdef", .{ .table = "docs" });
+    defer a.free(physical);
+    for ([_][]const u8{ "docs", physical }) |name| {
+        fixture = .{};
+        const created = try catalog_create.reserveForRestore(&server, name, .{});
+        try std.testing.expectEqual(@as(u64, 41), created.?.table_id);
+        try std.testing.expectEqual(@as(topology.CreationFence, if (std.mem.eql(u8, name, "docs")) .{ .transition = 3 } else .{ .catalog = 3 }), created.?.fence);
+        fixture.table_id = 42;
+        catalog_create.rollbackRestoreReservation(&server, name, null);
+        try std.testing.expect(fixture.attempted_id == null);
+        catalog_create.rollbackRestoreReservation(&server, name, created);
+        try std.testing.expectEqual(created.?.table_id, fixture.attempted_id.?);
+        try std.testing.expectEqual(@as(u64, 42), fixture.table_id);
+        fixture.table_id = 41;
+        fixture.generation = 5;
+        catalog_create.rollbackRestoreReservation(&server, name, created);
+        try std.testing.expectEqual(@as(u64, 41), fixture.table_id);
+        fixture.generation = 3;
+        catalog_create.rollbackRestoreReservation(&server, name, created);
+        try std.testing.expectEqual(@as(u64, 0), fixture.table_id);
+    }
+    fixture = .{ .invalid_reply = true };
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, catalog_create.reserveForRestore(&server, physical, .{}));
+    try std.testing.expect(fixture.attempted_id == null);
 }
 
 test "api restore rollback preserves a concurrently replaced table definition" {

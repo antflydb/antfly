@@ -394,15 +394,36 @@ def test_lost_drop_reply_cannot_retire_a_same_name_successor(
     )
     assert replacement and replacement[0] != initial[0], cluster.debug_logs()
 
-    # Simulate delayed delivery of the first binding at the catalog. A
-    # preflight refusal from a non-owner is insufficient evidence.
-    def rejected():
+    # Physical names can change too. Exercise the ID guard against an
+    # existing name, and the two restore guards against a matching ID.
+    def replacement_name():
+        return next(
+            (
+                record["name"]
+                for snapshot in cluster.metadata_snapshots()
+                if snapshot is not None
+                for record in snapshot["tables"]
+                if int(record["table_id"]) == replacement[0]
+            ),
+            None,
+        )
+
+    current = wait_until(replacement_name, timeout_s=30)
+    assert current, cluster.debug_logs()
+    wrong_id = {**original.mutation, "table_name": current}
+    same_id = {**wrong_id, "expected_table_id": replacement[0]}
+    stale = [original.mutation, wrong_id]
+    for kind in ("catalog", "transition"):
+        stale.append({**same_id, "creation_fence": {kind: (1 << 63) - 1}})
+
+    # A preflight refusal from a non-owner is insufficient evidence.
+    def rejected(mutation):
         for voter, origin in enumerate(cluster.metadata_admin_urls):
             if cluster.metadata_procs[voter].poll() is not None:
                 continue
             result = requests.post(
                 origin + TABLE_MUTATION,
-                json=original.mutation,
+                json=mutation,
                 headers={
                     **internal_service_headers(),
                     "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
@@ -423,13 +444,19 @@ def test_lost_drop_reply_cannot_retire_a_same_name_successor(
             return True
         return False
 
-    assert wait_until(rejected, timeout_s=30), cluster.debug_logs()
+    for mutation in stale:
+        assert wait_until(lambda mutation=mutation: rejected(mutation), timeout_s=30), (
+            cluster.debug_logs()
+        )
     # Recover without the server that returned the lost receipt. Its
     # in-memory request history cannot protect the successor on this quorum.
     stopped = cluster.metadata_admin_urls.index(original.upstream)
     survivors = tuple(i for i in range(len(cluster.metadata_procs)) if i != stopped)
     cluster.restart_cold_majority(metadata=True, voters=survivors)
-    assert wait_until(rejected, timeout_s=60), cluster.debug_logs()
+    for mutation in stale:
+        assert wait_until(lambda mutation=mutation: rejected(mutation), timeout_s=60), (
+            cluster.debug_logs()
+        )
     assert wait_until(
         lambda: cluster.refresh_table_identity(table, api.s), timeout_s=60
     )

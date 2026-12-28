@@ -29,6 +29,7 @@ const raft_mutation_forwarding = @import("raft_mutation_forwarding.zig");
 pub fn bind(methods: anytype) void {
     methods.system_catalog = HttpRoutedCatalog.call;
     methods.create_table = HttpRoutedTableMutations.createTable;
+    methods.create_table_with_receipt = HttpRoutedTableMutations.createTableWithReceipt;
     methods.drop_table = HttpRoutedTableMutations.dropTable;
     methods.drop_table_exact = HttpRoutedTableMutations.dropTableExact;
 }
@@ -95,12 +96,18 @@ const HttpRoutedTableMutations = struct {
     }
 
     pub fn createTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: tables_api.CreateTableRequest) anyerror!void {
+        _ = try createTableWithReceipt(ptr, alloc, table_name, req);
+    }
+
+    fn createTableWithReceipt(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: tables_api.CreateTableRequest) anyerror!?@import("../metadata/topology_protocol.zig").CreateReceipt {
         const svc = cast(ptr);
         var prepared = try PreparedCreate.init(alloc, table_name, req);
         defer prepared.deinit(alloc);
         const deadline_ns = platform_time.monotonicNs() +|
             @as(u64, raft_mutation_forwarding.max_remaining_ms) * std.time.ns_per_ms;
+        var creation: ?@import("../metadata/topology_protocol.zig").CreateReceipt = null;
         const ops: CreateOps = .{
+            .creation = &creation,
             .svc = svc,
             .alloc = alloc,
             .request = .{ .deadline_ns = deadline_ns },
@@ -109,6 +116,7 @@ const HttpRoutedTableMutations = struct {
             .body = prepared.body,
         };
         try runRoutedTableMutation(svc, ops);
+        return creation;
     }
 
     pub fn dropTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) anyerror!void {
@@ -169,6 +177,7 @@ const HttpRoutedTableMutations = struct {
     };
 
     const CreateOps = struct {
+        creation: *?@import("../metadata/topology_protocol.zig").CreateReceipt,
         svc: *metadata_service.MetadataHttpService,
         alloc: std.mem.Allocator,
         request: api_operation.RequestContext,
@@ -177,7 +186,7 @@ const HttpRoutedTableMutations = struct {
         body: []const u8,
 
         pub fn local(self: @This()) anyerror!void {
-            try metadata_table_topology_mutations.create(
+            self.creation.* = try metadata_table_topology_mutations.createWithReceipt(
                 self.svc,
                 self.alloc,
                 self.request,
@@ -197,9 +206,8 @@ const HttpRoutedTableMutations = struct {
             const orchestration_url = peer.orchestration_url orelse return error.NotLeader;
             std.log.info("forwarding table create to metadata leader table={s} leader={d}", .{ self.table_name, peer.node_id });
             var client = self.svc.tableMutationForwardClient();
-            try client.forwardTableMutation(
+            self.creation.* = try client.forwardTableCreateWithReceipt(
                 orchestration_url,
-                .create_table,
                 self.table_name,
                 self.body,
                 forwarding,

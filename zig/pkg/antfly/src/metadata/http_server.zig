@@ -339,7 +339,7 @@ pub const AdminSource = struct {
         preflight_table_mutation_authority: ?*const fn (ptr: *anyopaque) anyerror!void = null,
         recover_table_mutation_authority: ?*const fn (ptr: *anyopaque, remaining_ms: u32) anyerror!void = null,
         create_table: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: tables_api.CreateTableRequest) anyerror!void = null,
-        create_table_with_context: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, req: tables_api.CreateTableRequest) anyerror!void = null,
+        create_table_with_context: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, req: tables_api.CreateTableRequest) anyerror!?@import("topology_protocol.zig").CreateReceipt = null,
         replace_table_definition: ?*const fn (ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) anyerror!void = null,
         replace_table_definition_stamped: ?*const fn (ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) anyerror!metadata_api.CatalogMutationStamp = null,
         replace_table_definition_stamped_with_context: ?*const fn (*anyopaque, operation.RequestContext, metadata_table_manager.TableRecord, metadata_table_manager.TableRecord) anyerror!metadata_api.CatalogMutationStamp = null,
@@ -516,11 +516,12 @@ pub const AdminSource = struct {
         return try fn_ptr(self.ptr, alloc, table_name, req);
     }
 
-    pub fn createTableWithContext(self: AdminSource, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, req: tables_api.CreateTableRequest) !void {
+    pub fn createTableWithContext(self: AdminSource, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, req: tables_api.CreateTableRequest) !?@import("topology_protocol.zig").CreateReceipt {
         if (self.vtable.create_table_with_context) |create|
             return try create(self.ptr, alloc, request, table_name, req);
         try request.ensureActive();
-        return try self.createTable(alloc, table_name, req);
+        try self.createTable(alloc, table_name, req);
+        return null;
     }
 
     pub fn replaceTableDefinition(self: AdminSource, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {
@@ -3142,7 +3143,7 @@ pub const MetadataHttpServer = struct {
         return self.source.createTable(alloc, table_name, request);
     }
 
-    fn createTableOperationWithContext(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, create_request: tables_api.CreateTableRequest) !void {
+    fn createTableOperationWithContext(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, create_request: tables_api.CreateTableRequest) !?@import("topology_protocol.zig").CreateReceipt {
         const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
         return self.source.createTableWithContext(alloc, request, table_name, create_request);
     }
@@ -3320,6 +3321,8 @@ pub const MetadataHttpServer = struct {
         ) catch return ctx.status(400).text("invalid forwarded table mutation");
         defer forwarded.deinit();
         const expected_version = if (forwarded.value.expected_table_id != null) routes.Routes.bound_drop_protocol_version else routes.Routes.table_mutation_protocol_version;
+        if (forwarded.value.creation_fence != null and forwarded.value.expected_table_id == null)
+            return ctx.status(400).text("missing drop identity");
         if (forwarded.value.expected_table_id) |id| {
             if (id == 0 or forwarded.value.kind != .drop_table) return ctx.status(400).text("invalid drop identity");
         }
@@ -3367,7 +3370,11 @@ pub const MetadataHttpServer = struct {
                 forwarded.value.table_name,
                 create_request.?,
             ),
-            .drop_table => try self.executeMetadataDropTable(ctx, forwarded_request, .{ .name = forwarded.value.table_name, .expected_table_id = forwarded.value.expected_table_id }),
+            .drop_table => try self.executeMetadataDropTable(ctx, forwarded_request, .{
+                .name = forwarded.value.table_name,
+                .expected_table_id = forwarded.value.expected_table_id,
+                .creation_fence = forwarded.value.creation_fence,
+            }),
         };
         if (response.status.code >= 200 and response.status.code < 300) {
             try response.headers.set(
@@ -3402,7 +3409,7 @@ pub const MetadataHttpServer = struct {
         table_name: []const u8,
         request: tables_api.CreateTableRequest,
     ) !httpx.Response {
-        self.tableOperations().create(ctx.allocator, request_context, table_name, request) catch |err| switch (err) {
+        const creation = self.tableOperations().createWithReceipt(ctx.allocator, request_context, table_name, request) catch |err| switch (err) {
             error.TableAlreadyExists => return ctx.status(409).text("table already exists"),
             error.InvalidCreateTableRequest, error.UnsupportedCreateTableRequest, error.InvalidArgument => return ctx.status(400).text("invalid create table request"),
             error.ManagedPrimaryKeyPolicyUnavailable => return ctx.status(501).text("managed primary key policies are unavailable on this server"),
@@ -3420,6 +3427,12 @@ pub const MetadataHttpServer = struct {
             },
             else => return metadataMutationError(ctx, err),
         };
+        if (creation) |receipt| {
+            if (receipt.fence != .transition) return error.MetadataMutationOutcomeUnknown;
+            // HTTPx takes its own copy. Allow two decimal u64s and framing.
+            var encoded: [44]u8 = undefined;
+            try ctx.setHeader(routes.Routes.table_creation_receipt_header, try std.fmt.bufPrint(&encoded, "v1:{d}:{d}", .{ receipt.table_id, receipt.fence.transition }));
+        }
         return ctx.status(201).text("created");
     }
 

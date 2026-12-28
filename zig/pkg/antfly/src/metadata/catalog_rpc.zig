@@ -238,7 +238,7 @@ pub fn metadataMutationError(ctx: *httpx.Context, err: anyerror) !httpx.Response
     if (err == error.InvalidRestoreProgressRequest)
         return ctx.status(400).text("invalid restore progress request");
     if (err == error.ReallocationProtocolUpgradeRequired)
-        return ctx.status(503).text("metadata voter upgrade required");
+        return ctx.status(503).text(routes.Routes.reallocation_upgrade_required);
     if (err == error.TableTopologyProtocolUpgradeRequired) {
         try ctx.setHeader("Retry-After", "1");
         try ctx.setHeader(

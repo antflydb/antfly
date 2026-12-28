@@ -38671,6 +38671,9 @@ pub const DataServer = struct {
         var registration_uncertain = false;
         while (true) {
             remote_metadata.registerNode(record) catch |err| switch (err) {
+                // A failed preflight can recover on the next discovery pass.
+                // It is never evidence to strip capabilities from the record.
+                error.MetadataMutationNotApplied => return error.StoreRegistrationNotVisible,
                 error.TableTopologyProtocolUpgradeRequired => {
                     // Only a definite pre-proposal decoder verdict permits
                     // fallback. An enrolled reader or signing claim must survive it.
