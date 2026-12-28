@@ -237,7 +237,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const production_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, true);
     // CREATE marks eligible distributed tables. Recovery installs durable
     // preparations only. Neither mode discovers candidates by catalog name.
-    const timeline_mode = b.option(enum { off, recover, fresh }, "statement-timeline", "Distributed statement timelines (off, recover existing preparations, fresh for eligible creates)") orelse .off;
+    const timeline_mode = b.option(enum { off, recover, fresh }, "statement-timeline", "Distributed statement timelines (off, recover committed creates and preparations, fresh for eligible creates)") orelse .off;
     production_build_options.addOption(bool, "statement_decoder", timeline_mode != .off);
     production_build_options.addOption(bool, "statement_fresh", timeline_mode == .fresh);
     // The off control can run identical WAL workers for the comparison.

@@ -12134,10 +12134,13 @@ pub const MetadataHttpService = struct {
 
     /// Fresh CREATE queues the physical table id in the same transaction as
     /// the definition. That entry survives PREPARE, snapshots and leader
-    /// replacement, and disappears on activation or DROP. A recovery-only
-    /// build can resume durable preparations but cannot start new ones.
+    /// replacement, and disappears on activation or DROP. A committed
+    /// marker obligates every decoder-capable successor to finish the
+    /// initialization, even if that successor never marks new tables.
     pub const ActivationCursor = struct {
         after: u64 = 0,
+        pending_after: u64 = 0,
+        pending_first: bool = false,
         yield_after_progress: bool = false,
         sibling_due_ns: u64 = 0,
 
@@ -12177,7 +12180,18 @@ pub const MetadataHttpService = struct {
 
         fn next(self: *@This(), store: anytype, group: u64, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget, comptime fresh: bool) !?u64 {
             if (fresh) return store.nextFreshStatement(group, &self.after, budget);
-            return store.nextPendingStatement(group, &self.after, budget);
+
+            // Recovery also supports preparations predating the CREATE queue.
+            // Alternate the first seek so a blocked table or a long receipt
+            // page cannot starve either prefix. Never share resume keys.
+            const pending = self.pending_first;
+            self.pending_first = !pending;
+            if (pending) {
+                if (try store.nextPendingStatement(group, &self.pending_after, budget)) |id| return id;
+                return store.nextFreshStatement(group, &self.after, budget);
+            }
+            if (try store.nextFreshStatement(group, &self.after, budget)) |id| return id;
+            return store.nextPendingStatement(group, &self.pending_after, budget);
         }
     };
 
@@ -12223,10 +12237,8 @@ pub const MetadataHttpService = struct {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const bytes = try store.getStatementPreparationWithBudget(a, self.metadata_group_id, table, budget) orelse {
-            if (fresh) return initializeStatementTimeline(self, table, installer, deadline, cancellation);
-            return false;
-        };
+        const bytes = try store.getStatementPreparationWithBudget(a, self.metadata_group_id, table, budget) orelse
+            return initializeStatementTimeline(self, table, installer, deadline, cancellation);
         const plan = try TimelineActivation.decode(a, TimelineActivation.Intent, bytes);
         if (plan.ranges.len == 0 or plan.ranges.len > 4096) return error.InvalidTableTransitionFence;
         const allowance = @as(u64, @intCast(plan.ranges.len)) * 2 * std.time.ns_per_s;
@@ -23802,14 +23814,22 @@ test "statement recovery follows the durable queue without catalog discovery" {
         }
     };
     const Recover = struct {
+        markers: bool = false,
+
+        fn nextFreshStatement(self: *@This(), _: u64, after: *u64, _: anytype) !?u64 {
+            if (!self.markers) return null;
+            after.* += 1;
+            return after.*;
+        }
+
         fn nextPendingStatement(_: *@This(), _: u64, after: *u64, _: anytype) !?u64 {
             // Two pages of receipts followed by one unresolved preparation.
             after.* = @min(after.* + 32, 66);
             return if (after.* == 66) 66 else null;
         }
     };
-    // Neither store implements a catalog listing, name lookup or the other
-    // queue. The production mode chooses its only work source at compile time.
+    // Neither store implements catalog discovery. Normal creation never
+    // even needs to know how to walk historical preparation receipts.
     var fresh_store = Fresh{};
     var recovering_store = Recover{};
     var fresh = Cursor{};
@@ -23817,9 +23837,19 @@ test "statement recovery follows the durable queue without catalog discovery" {
     for (1..4) |id| try std.testing.expectEqual(@as(?u64, id), try fresh.next(&fresh_store, 1, .{}, true));
     for (1..3) |step| {
         try std.testing.expect(try recovering.next(&recovering_store, 1, .{}, false) == null);
-        try std.testing.expectEqual(step * 32, recovering.after);
+        try std.testing.expectEqual(step * 32, recovering.pending_after);
+        try std.testing.expectEqual(0, recovering.after);
     }
     try std.testing.expectEqual(@as(?u64, 66), try recovering.next(&recovering_store, 1, .{}, false));
+
+    // A replacement decoder finds a pre-PREPARE obligation immediately.
+    // A full initialization backlog cannot indefinitely skip prior votes.
+    recovering_store.markers = true;
+    recovering = .{};
+    for ([_]u64{ 1, 2, 3, 4, 5, 66 }) |table|
+        try std.testing.expectEqual(@as(?u64, table), try recovering.next(&recovering_store, 1, .{}, false));
+    try std.testing.expectEqual(5, recovering.after);
+    try std.testing.expectEqual(66, recovering.pending_after);
 }
 
 test "statement frontier legacy replay requires explicit commands and preserves the head across service rounds" {
@@ -23998,7 +24028,12 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         stale_request.generation += 1;
         try std.testing.expectError(error.InvalidTableTransitionFence, MetadataHttpService.activateStatementFor(&svc, 99, stale_request, transport, request));
         try std.testing.expectEqual(@as(usize, 0), receiver.attempts);
-        try std.testing.expectError(error.Timeout, MetadataHttpService.activateStatementFor(&svc, 99, expected, transport, request));
+        // A recovery-only leader takes over after CREATE, before PREPARE.
+        // Lose the first installation reply and verify durable work below.
+        var successor: MetadataHttpService.ActivationCursor = .{};
+        try std.testing.expectError(error.Timeout, MetadataHttpService.resumeOneStatementFor(&svc, &successor, transport, .none, false));
+        try std.testing.expectEqual(head.table, successor.after);
+        try std.testing.expectEqual(1, receiver.attempts);
         var activation_cursor: MetadataHttpService.ActivationCursor = .{};
         var recovery = std.heap.ArenaAllocator.init(a);
         defer recovery.deinit();

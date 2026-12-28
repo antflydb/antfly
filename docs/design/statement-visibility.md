@@ -11,8 +11,9 @@ Never infer a new timeline from an existing table's local counters.
 ## Qualification controls
 
 Use `-Dstatement-timeline=fresh` for a new distributed test cluster.
-The `recover` mode resumes durable preparations after restart without
-starting new ones. The `off` build is a comparison control. Creating a
+The `recover` mode finishes durable CREATE reservations and preparations
+after restart or leadership change. It never reserves new tables.
+The `off` build is a comparison control. Creating a
 table establishes its identity. Reads and table names cannot enroll a
 table or create a timeline.
 
@@ -1191,8 +1192,10 @@ new query.
 In fresh mode CREATE queues the eligible table ID with its definition.
 Before PREPARE the metadata leader rechecks identity, eligibility, locks
 and ownership. The queue cannot activate another incarnation, an incomplete
-restore or an unmarked existing table. Recovery-only servers resume durable
-preparations. Neither mode enumerates tables by name.
+restore or an unmarked existing table. A recovery-only leader alternates
+between the CREATE queue and preparation receipts with independent cursors.
+This also covers a committed CREATE whose first leader failed before
+PREPARE. Neither mode enumerates tables by name.
 
 ## Migration and failure tests
 
