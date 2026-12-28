@@ -71654,6 +71654,41 @@ test "ordered artifact inventory named extraction member pagination seeks the se
     defer candidates.deinit();
     try std.testing.expectEqual(1, candidates.hits.len);
     try std.testing.expectEqualStrings(second, candidates.hits[0].id);
+
+    const physical = try internal_keys.documentUnitArtifactKeyAlloc(a, "other", "pages", "physical");
+    defer a.free(physical);
+    try db.core.store.put(physical, "{}");
+    // IDs-only and count visibility must not retain or hash page bodies,
+    // even in mixed searches with obsolete rows and embedded NULs.
+    const PresenceCheck = struct {
+        fn run(alloc: Allocator, owner: *DB, hits: []const types.SearchHit) !void {
+            var reads: usize = 0;
+            extraction.test_unit_payload_reads = &reads;
+            defer extraction.test_unit_payload_reads = null;
+            const visible = try filterPresentSearchHitsMany(owner, alloc, hits, null, null);
+            defer alloc.free(visible);
+            try std.testing.expectEqualSlices(bool, &.{ true, false, true, false, true }, visible);
+            try std.testing.expectEqual(0, reads);
+        }
+    };
+    const hits = [_]types.SearchHit{
+        .{ .id = second }, .{ .id = stale }, .{ .id = physical }, .{ .id = @constCast("missing") }, .{ .id = first },
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, PresenceCheck.run, .{ &db, &hits });
+
+    var reads: usize = 0;
+    extraction.test_unit_payload_reads = &reads;
+    defer extraction.test_unit_payload_reads = null;
+    try std.testing.expect(!try isNonvisibleStoredSearchKeyCallback(&db, a, first));
+    try std.testing.expect(try isNonvisibleStoredSearchKeyCallback(&db, a, stale));
+    const many = try a.alloc(types.SearchHit, 519);
+    defer a.free(many);
+    for (many, 0..) |*hit, i| hit.* = hits[i % hits.len];
+    var stop: std.atomic.Value(bool) = .init(false);
+    const visible = try filterPresentSearchHitsMany(&db, a, many, null, &stop);
+    defer a.free(visible);
+    for (visible, 0..) |kept, i| try std.testing.expectEqual((i % hits.len) % 2 == 0, kept);
+    try std.testing.expectEqual(0, reads);
 }
 
 test "db artifact member navigation reads selected logical chunks without whole-source completion" {
@@ -72636,7 +72671,16 @@ fn filterPresentSearchHitsMany(
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const ProbeKey = struct { key: []const u8, hit_index: usize };
+    const ProbeKey = struct {
+        key: []const u8,
+        hit_index: usize,
+
+        fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
+            return std.mem.order(u8, lhs.key, rhs.key) == .lt;
+        }
+    };
+    var ordinary: usize = 0;
+    var unit_start = hits.len;
     const pending = try scratch.alloc(ProbeKey, hits.len);
     // Probe each member's own row. Ancestor hydration may belong to another
     // range; an absent local source/unit is not proof this member is missing.
@@ -72651,28 +72695,52 @@ fn filterPresentSearchHitsMany(
             try artifact_ids.internalKeyForArtifactRefAlloc(scratch, artifact_ref)
         else
             try encodeStoreLookupKeyAlloc(self, scratch, hit.id);
-        pending[i] = .{ .key = key, .hit_index = i };
-    }
-    std.mem.sort(ProbeKey, pending, {}, struct {
-        fn lessThan(_: void, a: ProbeKey, b: ProbeKey) bool {
-            return std.mem.order(u8, a.key, b.key) == .lt;
+        // Partition into the same allocation. Units use a pinned
+        // directory. All other hits retain the bulk physical probe.
+        if (key.len != 0 and key[key.len - 1] == 0 and internal_keys.isDocumentUnitArtifactRecordKey(key)) {
+            unit_start -= 1;
+            pending[unit_start] = .{ .key = key, .hit_index = i };
+        } else {
+            pending[ordinary] = .{ .key = key, .hit_index = i };
+            ordinary += 1;
         }
-    }.lessThan);
+    }
     try control.check();
-    const keys = try scratch.alloc([]const u8, pending.len);
-    const batch_size = if (stop != null) @min(batch_limit, keys.len) else keys.len;
-    const values = try scratch.alloc(?[]const u8, batch_size);
-    for (pending, 0..) |item, i| keys[i] = item.key;
+    std.debug.assert(unit_start == ordinary);
+    std.mem.sort(ProbeKey, pending[0..ordinary], {}, ProbeKey.lessThan);
+    try control.check();
     var txn: ?docstore_mod.DocStore.Txn = null;
     defer if (txn) |*active| active.abort();
+    if (unit_start < pending.len) {
+        const unit_hits = pending[unit_start..];
+        std.mem.sort(ProbeKey, unit_hits, {}, ProbeKey.lessThan);
+        try control.check();
+        // Mixed batches must see the same cut for the parent and units.
+        txn = try self.core.store.beginReadTxn();
+        const read = &txn.?;
+        var cursor = try read.openPhysicalKeyCursorAdapter();
+        defer cursor.close();
+        var units: @import("artifact_extraction_generation.zig").PublishedUnits = .{};
+        defer units.deinit();
+        for (unit_hits, 0..) |item, i| {
+            if (i % batch_limit == 0) try control.check();
+            if (!units.matches(item.key)) try units.select(alloc, read, item.key, true);
+            keep[item.hit_index] = try units.present(item.key, &cursor);
+        }
+        try control.check();
+        if (ordinary == 0) return keep;
+    }
+    const keys = try scratch.alloc([]const u8, ordinary);
+    for (pending[0..ordinary], 0..) |item, i| keys[i] = item.key;
+    const batch_size = if (stop != null) @min(batch_limit, keys.len) else keys.len;
+    const values = try scratch.alloc(?[]const u8, batch_size);
     // Presence only needs the primary reference, not its decoded vector.
     var members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc);
     defer members.deinit();
-    const pin_units = @import("artifact_extraction_generation.zig").containsUnit(keys);
     var start: usize = 0;
     while (start < keys.len) {
         try control.check();
-        if (txn == null) txn = if (pin_units) try self.core.store.beginReadTxn() else try self.core.store.beginProbeTxn();
+        if (txn == null) txn = try self.core.store.beginProbeTxn();
         const active = &txn.?;
         const end = start + @min(batch_size, keys.len - start);
         const batch_keys = keys[start..end];
@@ -73355,9 +73423,20 @@ fn isNonvisibleStoredSearchKeyCallback(
     const store_key = try encodeStoreLookupKeyAlloc(self, alloc, key);
     defer alloc.free(store_key);
     {
-        var txn = if (internal_keys.isDocumentUnitArtifactRecordKey(store_key)) try self.core.store.beginReadTxn() else try self.core.store.beginProbeTxn();
-        defer txn.abort();
-        _ = (try @import("artifact_extraction_generation.zig").readPublishedMember(alloc, &txn, store_key)) orelse return true;
+        if (internal_keys.isDocumentUnitArtifactRecordKey(store_key)) {
+            var read = try self.core.store.beginReadTxn();
+            defer read.abort();
+            var units: @import("artifact_extraction_generation.zig").PublishedUnits = .{};
+            defer units.deinit();
+            try units.select(alloc, &read, store_key, true);
+            var cursor = try read.openPhysicalKeyCursorAdapter();
+            defer cursor.close();
+            if (!try units.present(store_key, &cursor)) return true;
+        } else {
+            var txn = try self.core.store.beginProbeTxn();
+            defer txn.abort();
+            _ = (try @import("artifact_chunk_generation.zig").readMember(alloc, &txn, store_key)) orelse return true;
+        }
     }
     return try isExpiredDocumentKey(self, alloc, key);
 }

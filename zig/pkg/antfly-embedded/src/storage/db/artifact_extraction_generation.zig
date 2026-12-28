@@ -126,9 +126,12 @@ pub const UnitReader = struct {
         const a = self.scratch.child_allocator;
         const directory = try scopes.extractionKeyAlloc(a, doc, producer);
         defer a.free(directory);
-        const next = try View(Txn).open(a, self.txn, directory);
+        // Only the owned plan escapes. Keep head and progress reads out
+        // of the parent transaction's arena on long multi-producer scans.
+        const page = try self.nextPage();
+        const next = try View(Scope).open(a, page.scope, directory);
         if (self.selected) |*view| view.deinit();
-        self.selected = next;
+        self.selected = if (next) |view| .{ .txn = self.txn, .plan = view.plan } else null;
     }
 
     /// Readers of the public inventory must use its units. Before
@@ -309,6 +312,26 @@ pub const PublishedUnits = struct {
         return self.physical.?.retired(key);
     }
 
+    /// Presence checks share a key-only cursor. A complete directory
+    /// authenticates the name and ordinal. Check its backing key as well,
+    /// without pulling either a stale physical body or the selected page.
+    pub fn present(self: *@This(), key: []const u8, cursor: *UnitReader.Txn.CursorAdapter) !bool {
+        if (self.unlisted(key)) return false;
+        const reader = &self.reader.?;
+        const physical = if (reader.selected) |*selected| blk: {
+            const page = try reader.nextPage();
+            const directory = View(UnitReader.Scope){ .txn = page.scope, .plan = selected.plan };
+            const found = try directory.findUnit(page.alloc, key[self.prefix.len..]) orelse return false;
+            break :blk try numberedKey(page.alloc, selected.plan.core.row_prefix, found.ordinal);
+        } else key;
+        if (try cursor.seekAtOrAfter(physical)) |row| {
+            if (std.mem.eql(u8, row.key, physical)) return true;
+        }
+        if (reader.selected != null) return error.ArtifactCatalogCorrupt;
+        if (self.physical != null) return error.InvalidDocumentExtractionState;
+        return false;
+    }
+
     /// Batch values, unlike a page cursor, must survive producer changes.
     /// Borrow them from the transaction, with only temporary name storage.
     pub fn get(self: *@This(), key: []const u8, preloaded: ?struct { value: ?[]const u8 }) !?[]const u8 {
@@ -316,13 +339,8 @@ pub const PublishedUnits = struct {
         const reader = &self.reader.?;
         if (reader.selected) |*view| {
             const a = reader.scratch.child_allocator;
-            const encoded = key[self.prefix.len .. key.len - 2];
-            const borrowed = try keys.decodeBodyView(encoded);
-            const id = borrowed orelse try keys.decodeBodyAlloc(a, encoded);
-            defer if (borrowed == null) a.free(id);
-            const name = try unitNameAlloc(a, id);
-            defer a.free(name);
-            return view.get(a, name);
+            const found = try view.findUnit(a, key[self.prefix.len..]) orelse return null;
+            return try view.readEntry(a, found);
         }
         const raw = if (preloaded) |loaded| loaded.value else reader.txn.get(key) catch |err| if (err == error.NotFound) null else return err;
         if (raw == null and self.physical != null) return error.InvalidDocumentExtractionState;
@@ -757,6 +775,8 @@ pub const PreparedAppend = struct {
     }
 };
 
+pub threadlocal var test_unit_payload_reads: ?*usize = null;
+
 pub fn View(comptime Txn: type) type {
     return struct {
         txn: *Txn,
@@ -788,6 +808,17 @@ pub fn View(comptime Txn: type) type {
             if (!std.mem.eql(u8, found.name, name) or found.ordinal >= self.plan.core.spec.output.count) return error.ArtifactCatalogCorrupt;
             return found;
         }
+        /// The already-encoded logical suffix includes its terminator.
+        /// Append it verbatim after the unit tag, including escaped NULs.
+        fn findUnit(self: *const @This(), alloc: std.mem.Allocator, suffix: []const u8) !?Descriptor {
+            const index = try std.mem.concat(alloc, u8, &.{ self.plan.names, "\x01", suffix });
+            defer alloc.free(index);
+            const raw = self.txn.get(index) catch |err| if (err == error.NotFound) return null else return err;
+            const found = try Descriptor.decode(raw, self.plan.core.spec.id());
+            if (found.ordinal >= self.plan.core.spec.output.count or found.name.len < 2 or
+                found.name[0] != 1 or !keys.componentEquals(suffix, 0, found.name[1..])) return error.ArtifactCatalogCorrupt;
+            return found;
+        }
         /// A seed written by a pre-30 replica could supersede the
         /// public root without retiring its old generation pointer.
         /// Distinguish that case from a broken immutable directory.
@@ -806,6 +837,9 @@ pub fn View(comptime Txn: type) type {
         }
         fn readEntry(self: *const @This(), alloc: std.mem.Allocator, found: Descriptor) ![]const u8 {
             const name = found.name;
+            if (@import("builtin").is_test and name[0] == 1) {
+                if (test_unit_payload_reads) |reads| reads.* += 1;
+            }
             const key = try numberedKey(alloc, self.plan.core.row_prefix, found.ordinal);
             defer alloc.free(key);
             const payload = self.txn.get(key) catch |err| if (err == error.NotFound) return error.ArtifactCatalogCorrupt else return err;
