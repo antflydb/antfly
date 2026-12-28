@@ -53263,7 +53263,7 @@ const RemoteMetadataSource = struct {
 
     // Only repeat side-effect-free catalog reads. A connection failure
     // after write dispatch cannot establish that a mutation was rejected.
-    fn retryRoutingRead(err: anyerror) bool {
+    pub fn retryRoutingRead(err: anyerror) bool {
         return switch (err) {
             error.ConcurrencyUnavailable,
             error.ConnectionRefused,
@@ -78108,6 +78108,9 @@ fn consumerTests() type {
                 probes: usize = 0,
                 second_error: ?anyerror = null,
                 committed: bool = false,
+                cold: enum { ready, election, assignment, disconnected } = .ready,
+                refused_last: bool = false,
+                first_response: enum { normal, not_admitted, ambiguous } = .normal,
 
                 fn topology(ptr: *anyopaque, a: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
                     if (request.method == .POST) {
@@ -78115,6 +78118,18 @@ fn consumerTests() type {
                         fixture.calls += 1;
                         const wire = @import("../metadata/http_routes.zig").Routes;
                         try std.testing.expect(std.mem.endsWith(u8, request.uri, wire.internal_table_schema_mutation_suffix));
+                        if (fixture.calls == 1 and fixture.first_response != .normal) {
+                            // The same 503 requires different decisions depending
+                            // on whether the leader supplied non-admission proof.
+                            if (fixture.first_response == .ambiguous) return .{ .status = 503 };
+                            const http = antfly.common.http.http_common;
+                            const proof = try a.alloc(antfly.common.http.Header, 1);
+                            errdefer a.free(proof);
+                            const key = try a.dupe(u8, http.metadata_mutation_not_admitted_header);
+                            errdefer a.free(key);
+                            proof[0] = .{ .name = key, .value = try a.dupe(u8, http.metadata_mutation_not_admitted_value) };
+                            return .{ .status = 503, .headers = proof };
+                        }
                         const headers = try a.alloc(antfly.common.http.Header, 1);
                         errdefer a.free(headers);
                         const name = try a.dupe(u8, wire.raft_mutation_outcome_header);
@@ -78128,12 +78143,24 @@ fn consumerTests() type {
                     try std.testing.expectEqual(.GET, request.method);
                     const probe: *@This() = @ptrCast(@alignCast(ptr));
                     probe.probes += 1;
+                    const owner = std.mem.startsWith(u8, request.uri, "http://owner.test/");
+                    if (probe.cold == .disconnected) {
+                        // Refuse every probe (including the client's local
+                        // transport retry) until discovery comes back around.
+                        if (owner) probe.refused_last = true;
+                        if (!probe.refused_last or owner) return error.ConnectionRefused;
+                        probe.cold = .election;
+                    }
+                    const ready = probe.cold == .ready or probe.probes > 3;
                     return .{
                         .status = 200,
                         .body = try std.json.Stringify.valueAlloc(a, antfly.metadata_api.MetadataRuntimeTopology{
                             .metadata_group_id = 9,
                             .metadata_incarnation = @splat('1'),
-                            .catalog_endpoint = if (std.mem.startsWith(u8, request.uri, "http://owner.test/")) .worker else .command,
+                            .catalog_endpoint = if (probe.cold == .election) null else if (owner and ready) .worker else .command,
+                            .metadata_raft_local_node_id = if (owner) 3 else 1,
+                            .metadata_raft_leader_id = if (ready) 3 else null,
+                            .metadata_raft_role = if (owner and ready) "leader" else "follower",
                         }, .{}),
                     };
                 }
@@ -78201,6 +78228,52 @@ fn consumerTests() type {
             try source.withMetadataMutationApiClientControlled(void, Direct.worker, &direct, null, .{ .routing = .assigned_worker });
             try std.testing.expectEqual(1, direct.calls);
             try std.testing.expectEqual(3, direct.probes);
+
+            // The listeners can reopen before the cold majority agrees on
+            // an authority. Only discovery may repeat during that window.
+            inline for (.{ .election, .assignment, .disconnected }) |mode| {
+                var recovering: Direct = .{ .cold = mode };
+                var cold = try RemoteMetadataSource.initWithRequestExecutors(
+                    a,
+                    &.{ "http://first.test", "http://second.test", "http://owner.test" },
+                    &.{.{ .ptr = &recovering, .vtable = &.{ .execute = Direct.topology } }},
+                    std.testing.io,
+                );
+                defer cold.deinit();
+                try cold.withMetadataMutationApiClientControlled(void, Direct.worker, &recovering, null, .{
+                    .routing = if (mode == .assignment) .assigned_worker else .direct,
+                });
+                if (mode == .disconnected) {
+                    try std.testing.expect(recovering.refused_last);
+                    try std.testing.expect(recovering.probes >= 6);
+                } else try std.testing.expectEqual(6, recovering.probes);
+                try std.testing.expectEqual(1, recovering.calls);
+            }
+
+            // A just-elected leader can be visible before it can admit
+            // mutations. Exercise the real HTTP decoder on both outcomes.
+            inline for (.{ .not_admitted, .ambiguous }) |response| {
+                var recovering: Direct = .{ .cold = .election, .first_response = response, .committed = true };
+                var cold = try RemoteMetadataSource.initWithRequestExecutors(
+                    a,
+                    &.{ "http://first.test", "http://second.test", "http://owner.test" },
+                    &.{.{ .ptr = &recovering, .vtable = &.{ .execute = Direct.topology } }},
+                    std.testing.io,
+                );
+                defer cold.deinit();
+                const result = cold.statusSource().mutateSchema(a, "docs", .merge_patch, "{}", null);
+                if (response == .not_admitted) {
+                    var applied = try result;
+                    defer applied.deinit(a);
+                    try std.testing.expectEqual(2, applied.version);
+                    try std.testing.expectEqual(2, recovering.calls);
+                    try std.testing.expectEqual(9, recovering.probes);
+                } else {
+                    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, result);
+                    try std.testing.expectEqual(1, recovering.calls);
+                    try std.testing.expectEqual(6, recovering.probes);
+                }
+            }
 
             // A successful response can still fail while copying the owned
             // result to the caller. Fence stale reads without another POST.

@@ -66,7 +66,9 @@ def metadata_transport_fault(monkeypatch, request):
     }.get(mode)
     withhold_prepared_outcome = mode == "prepared_abort_unconfirmed"
     drop_sequence = mode == "sequence_reply"
-    drop_schema = mode == "schema_reply"
+    drop_schema = mode in ("schema_reply", "schema_rediscovery")
+    rejected = set()
+    rediscovered = set()
     drop_table = mode == "drop_reply"
     drop_create = mode in ("create_reply", "create_unconfirmed")
     table_reply = drop_create or drop_schema or drop_table
@@ -87,6 +89,12 @@ def metadata_transport_fault(monkeypatch, request):
         def forward(self):
             nonlocal handoff_operation
             with fault_lock:
+                if (
+                    self.command == "GET"
+                    and self.path == fault_path
+                    and self.server.upstream in rejected
+                ):
+                    rediscovered.add(self.server.upstream)
                 stall = (
                     enabled.is_set()
                     and not (prepared_action or drop_sequence or table_reply)
@@ -132,6 +140,26 @@ def metadata_transport_fault(monkeypatch, request):
                 and self.command == "POST"
                 and self.path.endswith("/schema:mutate")
             )
+            if schema_request and mode == "schema_rediscovery":
+                # A newly visible voter may still refuse admission. Reject
+                # each destination until the gateway refreshes its topology.
+                with fault_lock:
+                    if committed_reply:
+                        # Count redelivery even when a different voter would
+                        # refuse that particular attempt before admission.
+                        committed_reply[0].replayed = True
+                    refuse = self.server.upstream not in rediscovered
+                    if refuse:
+                        rejected.add(self.server.upstream)
+                if refuse:
+                    self.send_response(503)
+                    self.send_header("X-Antfly-Metadata-Mutation-Not-Admitted", "true")
+                    self.send_header(
+                        "X-Antfly-Raft-Mutation-Outcome", "not-proposed-v1"
+                    )
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
             drop_request = (
                 drop_table
                 and enabled.is_set()
@@ -196,6 +224,10 @@ def metadata_transport_fault(monkeypatch, request):
                                 )
                             )
                             observed.set()
+                            if schema_request and mode == "schema_rediscovery":
+                                # Same status, no proof. This time the real
+                                # catalog has already applied the mutation.
+                                self.send_error(503)
                             self.close_connection = True
                             return
                 if call and response.ok:
@@ -527,7 +559,9 @@ def test_lost_drop_reply_cannot_retire_a_same_name_successor(
 
 
 @backups.both_replication_backends
-@pytest.mark.parametrize("metadata_transport_fault", ["schema_reply"], indirect=True)
+@pytest.mark.parametrize(
+    "metadata_transport_fault", ["schema_reply", "schema_rediscovery"], indirect=True
+)
 def test_schema_commit_lost_reply_is_observed_without_redelivery(
     metadata_transport_fault, three_by_three_backup_cluster, replicated_api
 ):
