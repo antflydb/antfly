@@ -619,6 +619,15 @@ const OrdinalWork = struct {
     ranges: u64 = 0,
     resolution_ns: u64 = 0,
     hbc_ns: u64 = 0,
+    // Nested profile counters. Compare phases independently, never sum
+    // constraints and their ordinal or filtered-document subphases.
+    constraint_ns: u64 = 0,
+    constraint_docs_ns: u64 = 0,
+    constraint_keys_ns: u64 = 0,
+    result_keys_ns: u64 = 0,
+    projection_ns: u64 = 0,
+    request_ns: u64 = 0,
+    admission_ns: u64 = 0,
 };
 
 const Search = struct {
@@ -1174,6 +1183,13 @@ const Fixture = struct {
                 .ranges = p.ordinal_range_lookups,
                 .resolution_ns = p.constraint_ordinals_ns,
                 .hbc_ns = p.hbc_search_ns,
+                .constraint_ns = p.constraint_ns,
+                .constraint_docs_ns = p.constraint_docs_ns,
+                .constraint_keys_ns = p.constraint_keys_ns,
+                .result_keys_ns = p.doc_key_resolve_ns,
+                .projection_ns = p.load_projected_document_ns,
+                .request_ns = p.db_request_ns,
+                .admission_ns = p.db_access_wait_ns,
             };
             break :blk profiled.result;
         } else try db.search(if (filtered) arena.allocator() else a, req);

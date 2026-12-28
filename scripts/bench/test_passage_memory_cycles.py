@@ -119,11 +119,22 @@ class MemoryCycles(unittest.TestCase):
 
     def test_coverage_probe_arms_only_change_marker_reads(self):
         switch = "ANTFLY_EXPERIMENT_COVERAGE_BATCH_READS"
-        for name in ("keep_with_directory", "keep_with_reserve"):
+        for name in (
+            "keep_with_directory",
+            "keep_with_reserve",
+            "leveled_keep",
+            "keep_vector_pair",
+        ):
             baseline = posting_environment({switch: "1"}, name)
             self.assertEqual(baseline[switch], "0")
             self.assertEqual(
                 posting_environment({}, name + "_batched"), baseline | {switch: "1"}
+            )
+            reserve = "ANTFLY_EXPERIMENT_RESERVE_VECTOR_DIRECTORY"
+            self.assertEqual(posting_environment({reserve: "1"}, name)[reserve], "0")
+            self.assertEqual(
+                posting_environment({}, name + "_reserved_directory"),
+                baseline | {switch: "1", reserve: "1"},
             )
 
     def test_posting_activity_counts_reads_separately_from_clean_page_advice(self):
