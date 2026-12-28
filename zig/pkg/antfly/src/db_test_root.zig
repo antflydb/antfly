@@ -18,6 +18,7 @@ test {
     _ = @import("antfly_local_sources").storage_db_snapshot_admission;
     _ = @import("antfly_local_sources").storage_db_relational_integrity_integration_test;
     _ = @import("antfly_local_sources").storage_db_authority_invalidation;
+    _ = @import("antfly_local_sources").storage_wal_io_policy;
     _ = @import("antfly_local_sources").storage_db_schema_registry;
     _ = @import("antfly_local_sources").storage_db_row_policy_gate;
     _ = @import("storage/hot_standby/restore_staging_integration_test.zig");

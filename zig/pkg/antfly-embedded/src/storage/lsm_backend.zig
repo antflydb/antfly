@@ -700,16 +700,6 @@ fn normalizeOptionsForDurability(options: Options) Options {
     return normalized;
 }
 
-fn writePressureDuringBulkIngestEnvEnabled() bool {
-    const raw = platform.env.getenv("ANTFLY_LSM_WRITE_PRESSURE_DURING_BULK") orelse return false;
-    if (raw.len == 0) return true;
-    if (std.ascii.eqlIgnoreCase(raw, "0")) return false;
-    if (std.ascii.eqlIgnoreCase(raw, "false")) return false;
-    if (std.ascii.eqlIgnoreCase(raw, "no")) return false;
-    if (std.ascii.eqlIgnoreCase(raw, "off")) return false;
-    return true;
-}
-
 pub const IoRuntime = storage_io.RuntimeKind;
 pub const Storage = storage_io.Storage;
 pub const ScratchStorage = @import("lsm_backend/scratch_storage.zig").ScratchStorage;
@@ -5942,7 +5932,7 @@ pub const Backend = struct {
         self.syncTrackedInMemoryStateUsageCurrentLocked();
         if (self.root_dir != null) {
             try self.finishSortedIngest(input_bytes);
-        } else if (self.bulkIngestActive() and self.writePressureDuringBulkIngestEnabled()) {
+        } else if (self.bulkIngestActive() and self.options.write_pressure_during_bulk_ingest) {
             try self.enforceWritePressure();
         }
         return true;
@@ -6352,7 +6342,7 @@ pub const Backend = struct {
 
         if (self.bulkIngestActive()) {
             self.markManifestDirty();
-            if (!worker_turn and self.writePressureDuringBulkIngestEnabled()) {
+            if (!worker_turn and self.options.write_pressure_during_bulk_ingest) {
                 try self.enforceWritePressure();
             }
             return true;
@@ -6477,7 +6467,7 @@ pub const Backend = struct {
         if (self.immutable_flush_debt != 0 and !self.immutable_flush_job_in_flight) self.scheduleImmutableFlushJob();
         if (self.bulkIngestActive()) {
             self.markManifestDirty();
-            if (!worker_turn and self.writePressureDuringBulkIngestEnabled()) {
+            if (!worker_turn and self.options.write_pressure_during_bulk_ingest) {
                 try self.enforceWritePressure();
             }
             return true;
@@ -6739,7 +6729,7 @@ pub const Backend = struct {
         if (self.root_dir != null) {
             if (self.bulkIngestActive()) {
                 self.markManifestDirty();
-                if (self.writePressureDuringBulkIngestEnabled()) {
+                if (self.options.write_pressure_during_bulk_ingest) {
                     try self.enforceWritePressure();
                 }
             } else {
@@ -6774,7 +6764,7 @@ pub const Backend = struct {
         if (self.root_dir != null) {
             if (self.bulkIngestActive()) {
                 self.markManifestDirty();
-                if (self.writePressureDuringBulkIngestEnabled()) {
+                if (self.options.write_pressure_during_bulk_ingest) {
                     try self.enforceWritePressure();
                 }
             } else {
@@ -6814,7 +6804,7 @@ pub const Backend = struct {
         }
         try self.installSortedRuns(&new_runs, start_ns);
 
-        if (self.bulkIngestActive() and self.writePressureDuringBulkIngestEnabled()) {
+        if (self.bulkIngestActive() and self.options.write_pressure_during_bulk_ingest) {
             try self.enforceWritePressure();
         }
     }
@@ -9779,7 +9769,7 @@ pub const Backend = struct {
     }
 
     fn enforcePressureLocked(self: *Backend, scheduled: bool) anyerror!void {
-        if (self.bulkIngestActive() and !self.writePressureDuringBulkIngestEnabled()) return;
+        if (self.bulkIngestActive() and !self.options.write_pressure_during_bulk_ingest) return;
         if (self.write_pressure_enforcing) return;
         self.write_pressure_enforcing = true;
         defer self.write_pressure_enforcing = false;
@@ -9991,10 +9981,6 @@ pub const Backend = struct {
         }
         if (self.active_bulk_ingest_batches <= 1 and !has_immutable) return false;
         return self.mutable.entryCount() + incoming.entryCount() >= @max(@as(usize, 1), self.options.flush_threshold);
-    }
-
-    fn writePressureDuringBulkIngestEnabled(self: *const Backend) bool {
-        return self.options.write_pressure_during_bulk_ingest or writePressureDuringBulkIngestEnvEnabled();
     }
 
     pub fn beginBulkIngestSession(self: *Backend) !void {

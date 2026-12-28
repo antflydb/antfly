@@ -3348,8 +3348,6 @@ fn listNamesWithIo(allocator: Allocator, io: anytype, path: []const u8, kind: st
     return try names.toOwnedSlice(allocator);
 }
 
-var append_sync_demand: @import("../wal_io_policy.zig").Demand = .{};
-
 fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8, sync: bool, may_have_appended: ?*bool) !void {
     const trace = @import("../db/write_stall_trace.zig");
     const AppendTimer = @import("../db/operation_trace.zig").IoTimer;
@@ -3404,8 +3402,6 @@ fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8,
     phase.end(.append_end_ns);
     trace.sourcePhase("lsm_append_written");
     if (sync) {
-        append_sync_demand.enter();
-        defer append_sync_demand.leave();
         trace.sourcePhase("lsm_append_fsync");
         const timer = AppendTimer.begin();
         const synced = trace.syncAppend(file, io);
@@ -4787,13 +4783,6 @@ const NativeAtomicWriteSink = struct {
         std.debug.assert(self.file_sync == null);
         // Only this inode's fsync and close leave the owner thread. Keep sink
         // allocation, rename, and all writer/manifest state on the builder.
-        // Under foreground pressure stop launching additional background
-        // workers. Complete this shard inline so even sustained arrivals
-        // cannot starve the checkpoint. Already started syncs still join.
-        if (append_sync_demand.serializeBuilder() and @import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SYNC_PRIORITY")) {
-            self.file_sync = .{ .any_future = null, .result = self.syncCheckpointFile() };
-            return;
-        }
         if (checkpoint_sync_workers.fetchAdd(1, .acquire) < 8) {
             if (self.state.threaded.io().concurrent(syncOnWorker, .{self})) |future| {
                 self.file_sync = future;

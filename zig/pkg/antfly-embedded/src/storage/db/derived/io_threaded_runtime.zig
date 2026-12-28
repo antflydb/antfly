@@ -52,6 +52,7 @@ const Worker = struct {
     stop: bool = false,
     // Accessed only by this worker's serial dispatch.
     dense_apply_budget: @import("replay_quantum.zig").DenseApplyBudget = .{},
+    test_interactive_replay: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     test_dense_apply_ns: if (builtin.is_test) ?u64 else void = if (builtin.is_test) null else {},
     test_record_boundaries: if (builtin.is_test) ?bool else void = if (builtin.is_test) null else {},
     paused: bool = false,
@@ -2016,10 +2017,10 @@ fn prepareWorkerReplayWindow(runtime: *DerivedRuntime, worker: *Worker) !WorkerR
 }
 
 fn interactiveReplay(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplayWindow) bool {
-    return worker.kind.kind == .dense_vector and !window.forced and
+    if (comptime !builtin.is_test) return false;
+    return worker.test_interactive_replay and worker.kind.kind == .dense_vector and !window.forced and
         runtime.backlog.resource_manager != null and
-        runtime.backlog.resource_manager.?.foreground_query_sessions.load(.acquire) != 0 and
-        @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_INTERACTIVE_REPLAY");
+        runtime.backlog.resource_manager.?.foreground_query_sessions.load(.acquire) != 0;
 }
 
 fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplayWindow) !derived_worker.CatchUpStats {
@@ -2345,14 +2346,15 @@ fn appendTestThreadedRuntimeRecord(log: *change_journal_mod.Journal, alloc: Allo
 
 test "io threaded replay keeps the target sampled before source capture" {
     // Allow both records in the forced dispatch if the target fence is lost.
-    try exerciseInteractiveReplay(true);
+    try exerciseInteractiveReplay(true, true);
 }
 
 test "interactive replay yields only after publication and advances under continuous foreground demand" {
-    try exerciseInteractiveReplay(false);
+    try exerciseInteractiveReplay(false, false);
+    try exerciseInteractiveReplay(false, true);
 }
 
-fn exerciseInteractiveReplay(forced: bool) !void {
+fn exerciseInteractiveReplay(forced: bool, paced: bool) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2391,11 +2393,12 @@ fn exerciseInteractiveReplay(forced: bool) !void {
     var worker: Worker = .{ .runtime = &runtime, .name = &name, .kind = .{ .name = &name, .kind = .dense_vector }, .applied_sequence = 0, .persisted_sequence = 0, .target_sequence = 1 };
     manager.foreground_query_sessions.store(1, .release);
     defer manager.foreground_query_sessions.store(0, .release);
+    worker.test_interactive_replay = paced;
     runtime.force_catch_up_sequence = if (forced) 2 else 0;
     capture.require_capture_worker = &worker;
     defer _ = closeWorkerCatchUpState(&runtime, &worker, 0, false) catch {};
     const delay = workerStep(&worker) orelse return error.MissingReplayWake;
-    if (!forced and @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_INTERACTIVE_REPLAY")) {
+    if (!forced and paced) {
         try std.testing.expect(delay > 0 and delay <= 50);
     } else try std.testing.expectEqual(0, delay);
     try std.testing.expect(!worker.catch_up_open and worker.replay_cursor == null);

@@ -256,6 +256,19 @@ def measure(command, env, log, path):
             raise ValueError("missing resource samples or unreclaimed fixture files")
 
 
+def statement_environment(parent, rate, allocator, buckets):
+    # Historical binaries still interpret retired scheduler overrides. Run
+    # both arms with only the controls declared by this workload.
+    env = {k: v for k, v in parent.items() if not k.startswith("ANTFLY_")}
+    env["ANTFLY_BENCH_STATEMENT"] = "1"
+    env["ANTFLY_STATEMENT_WRITES_PER_SECOND"] = str(rate)
+    if allocator == "runtime":
+        env["ANTFLY_STATEMENT_RUNTIME_ALLOCATOR"] = "1"
+    if buckets:
+        env["ANTFLY_STATEMENT_BUCKETS"] = "1"
+    return env
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="built storage test executable")
@@ -291,19 +304,7 @@ def main():
     if args.rounds < 1 or args.rate < 0:
         parser.error("rounds must be positive and rate must be nonnegative")
     args.directory.mkdir(parents=True)
-    env = dict(
-        os.environ,
-        ANTFLY_BENCH_STATEMENT="1",
-        ANTFLY_STATEMENT_WRITES_PER_SECOND=str(args.rate),
-    )
-    if args.allocator == "runtime":
-        env["ANTFLY_STATEMENT_RUNTIME_ALLOCATOR"] = "1"
-    else:
-        env.pop("ANTFLY_STATEMENT_RUNTIME_ALLOCATOR", None)
-    if args.buckets:
-        env["ANTFLY_STATEMENT_BUCKETS"] = "1"
-    else:
-        env.pop("ANTFLY_STATEMENT_BUCKETS", None)
+    env = statement_environment(os.environ, args.rate, args.allocator, args.buckets)
     datasets = {"candidate": []}
     if args.baseline:
         datasets["baseline"] = []

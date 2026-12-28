@@ -22,7 +22,30 @@ import sys
 import tempfile
 import unittest
 
-from statement_reads import disk_usage, unlinked_usage
+from statement_reads import disk_usage, statement_environment, unlinked_usage
+
+
+class EnvironmentTest(unittest.TestCase):
+    def test_both_builds_use_the_declared_workload(self):
+        parent = {
+            "PATH": "tools",
+            "ANTFLY_EXPERIMENT_SYNC_PRIORITY": "1",
+            "ANTFLY_STATEMENT_BUCKETS": "1",
+            "ANTFLY_STATEMENT_RUNTIME_ALLOCATOR": "1",
+        }
+        env = statement_environment(parent, 17, "testing", False)
+        self.assertEqual(
+            env,
+            {
+                "PATH": "tools",
+                "ANTFLY_BENCH_STATEMENT": "1",
+                "ANTFLY_STATEMENT_WRITES_PER_SECOND": "17",
+            },
+        )
+        active = statement_environment(parent, 0, "runtime", True)
+        self.assertEqual(active["ANTFLY_STATEMENT_BUCKETS"], "1")
+        self.assertEqual(active["ANTFLY_STATEMENT_RUNTIME_ALLOCATOR"], "1")
+        self.assertNotIn("ANTFLY_EXPERIMENT_SYNC_PRIORITY", active)
 
 
 @unittest.skipUnless(sys.platform in ("darwin", "linux"), "native process metrics")

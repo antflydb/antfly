@@ -395,6 +395,9 @@ for required in \
     "io threaded visibility waits never credit a replacement with an earlier flush" \
     "issue1015 visibility truncation timeouts release claims and retain cleanup credit" \
     "io threaded dense completion yields a durable prefix without breaking source capture" \
+    "source vector payloads published readers and WAL suffix progress obey extent limits" \
+    "io threaded replay keeps the target sampled before source capture" \
+    "interactive replay yields only after publication and advances under continuous foreground demand" \
     "db dense checkpoint persistence serializes with index apply" \
     "data runtime indexed acknowledgement binds delivered projections to committed participants" \
     "data runtime indexed acknowledgement schedules a full report without structural refresh" \
@@ -418,6 +421,8 @@ for required in \
     "time series pinned pending ordered rows preserve replay until the full index barrier" \
     "time series pinned pending ordered rows recover the checkpoint before redelivery" \
     "retained read owner owns controls across capture release and cursor expiry" \
+    "retained read owner binds unit payloads to scored leases and rechecks policy after expansion" \
+    "retained read client search cohort binds unit passages to the ordered winner batch" \
     "retained read client search cohort ranked captures share exclusion until the last release" \
     "retained read client search cohort ranked captures bound each group and validate debt on join" \
     "retained read client search cohort attributes only unambiguous worker conflicts" \
