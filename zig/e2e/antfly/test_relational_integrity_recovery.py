@@ -1201,6 +1201,40 @@ def _assert_coordinated_ttl(cluster, *, gate=None, return_to_owner=False):
             )
 
 
+def _poll_fk_read(session, path, *, params=None):
+    """One GET within a caller's existing visibility wait. Preserve a real 404."""
+    try:
+        response = session.get(path, params=params, timeout=5)
+    except requests.Timeout:
+        return None
+    if response.status_code in (503, 504):
+        return None
+    return response
+
+
+def test_fk_visibility_timeout_never_proves_absence():
+    attempts = []
+
+    class Observer:
+        @staticmethod
+        def get(path, *, params, timeout):
+            attempts.append((path, params, timeout))
+            if len(attempts) == 1:
+                raise requests.ReadTimeout()
+            response = requests.Response()
+            response.status_code = [503, 504, 404, 403][len(attempts) - 2]
+            return response
+
+    def read():
+        return _poll_fk_read(Observer(), "/child", params={"consistency": "read_index"})
+
+    for _ in range(3):
+        assert read() is None
+    assert read().status_code == 404
+    assert read().status_code == 403
+    assert attempts == [("/child", {"consistency": "read_index"}, 5)] * 5
+
+
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
@@ -1250,10 +1284,10 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
         )
 
         def child_schema_visible():
-            response = session.get(
-                f"{cluster.data_api_urls[0]}/tables/{child}", timeout=5
+            response = _poll_fk_read(
+                session, f"{cluster.data_api_urls[0]}/tables/{child}"
             )
-            if response.status_code in (404, 503, 504):
+            if response is None or response.status_code == 404:
                 return False
             schema = backups._check_response(response)["schema"]
             assert schema["foreign_keys"][0]["not_valid"] is True
@@ -1263,15 +1297,12 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
 
         def original_rows_recovered():
             for table, key in ((parent, "0:parent"), (child, "z:child")):
-                try:
-                    observed = session.get(
-                        f"{cluster.data_api_urls[0]}/tables/{table}/documents/{key}",
-                        params={"consistency": "read_index"},
-                        timeout=5,
-                    )
-                except requests.Timeout:
-                    return False
-                if observed.status_code in (404, 503, 504):
+                observed = _poll_fk_read(
+                    session,
+                    f"{cluster.data_api_urls[0]}/tables/{table}/documents/{key}",
+                    params={"consistency": "read_index"},
+                )
+                if observed is None or observed.status_code == 404:
                     return False
                 assert backups._check_response(observed) == {"id": 17}
             return True
@@ -1322,10 +1353,10 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
         )
 
         def validated():
-            response = session.get(
-                f"{cluster.data_api_urls[0]}/tables/{child}", timeout=5
+            response = _poll_fk_read(
+                session, f"{cluster.data_api_urls[0]}/tables/{child}"
             )
-            if response.status_code in (503, 504):
+            if response is None:
                 return False
             keys = backups._check_response(response)["schema"]["foreign_keys"]
             assert len(keys) == 1 and keys[0]["name"] == "parent_fk"
@@ -1338,12 +1369,14 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
 
         def children_absent():
             for key in ("z:child", "8:new-child"):
-                response = session.get(
+                response = _poll_fk_read(
+                    session,
                     f"{cluster.data_api_urls[0]}/tables/{child}/documents/{key}",
                     params={"consistency": "read_index"},
-                    timeout=5,
                 )
-                assert response.status_code in (200, 404, 503, 504), response.text
+                if response is None:
+                    return False
+                assert response.status_code in (200, 404), response.text
                 if response.status_code != 404:
                     return False
             return True
@@ -1398,8 +1431,8 @@ def test_initial_partial_fk_builds_parent_support_before_publishing(
         child_path = f"{cluster.data_api_urls[0]}/tables/{child}"
 
         def child_published():
-            response = session.get(child_path, timeout=5)
-            if response.status_code in (404, 503, 504):
+            response = _poll_fk_read(session, child_path)
+            if response is None or response.status_code == 404:
                 return False
             schema = backups._check_response(response)["schema"]
             return any(
@@ -1467,7 +1500,10 @@ def test_initial_fk_publishes_sql_identity_counter(
             )
 
         def child_published():
-            response = session.get(f"{base}/tables/{child}", timeout=5)
+            response = _poll_fk_read(session, f"{base}/tables/{child}")
+            if response is None:
+                return False
+            assert response.status_code in (200, 404), response.text
             return response.status_code == 200
 
         assert wait_until(child_published, timeout_s=90), cluster.debug_logs()
@@ -2031,8 +2067,8 @@ def test_publish_not_valid_fk_with_existing_rows(
             assert accepted["fk_generation_publication_id"]
 
         def published():
-            observed = session.get(child_url, timeout=5)
-            if observed.status_code in (503, 504):
+            observed = _poll_fk_read(session, child_url)
+            if observed is None:
                 return False
             schema = backups._check_response(observed)["schema"]
             if schema.get("version", 0) != accepted["schema_version"]:
