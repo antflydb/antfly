@@ -535,11 +535,21 @@ pub const Model = struct {
         compute.tf32_projections = platform.env.getenvBool("ANTFLY_PARAKEET_CUDA_TF32");
         const configured = platform.time.monotonicNs();
         var weight_bytes: usize = 0;
+        // The upload reads nearly the whole checkpoint in file order: restore
+        // readahead on its mapping for the loop (the reader advises random
+        // access). With random advice the driver faulted the mapped pages in
+        // one at a time and the 2.5 GB load took 160 to 190 s whenever the
+        // file had left the page cache.
+        var upload_read: c_file.MmapRegion.SequentialRead = .{};
+        defer upload_read.deinit();
         for (names) |name| {
             var ref = try tensor_store.describeTensor(allocator, name);
             defer ref.deinit(allocator);
             var loaded = if (try loadQuantizedOnly(allocator, tensor_store, &ref)) |value| value else try tensor_store.loadTensorRef(&ref);
             defer loaded.deinit();
+            if (upload_read.bytes.len == 0) if (loaded.tensor.mmap_source_bytes) |file| {
+                upload_read = c_file.MmapRegion.SequentialRead.begin(file, file);
+            };
             const key = try allocator.dupe(u8, name);
             if (loaded.quantized_storage == null and loaded.tensor.dtype == .f16 and loaded.tensor.shape.len == 2) {
                 try compute.insertF16WeightFromTensor(key, &loaded.tensor);
