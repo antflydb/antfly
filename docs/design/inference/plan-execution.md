@@ -11705,6 +11705,17 @@ boundary device Metal", "on plans", "plan compute"): 79 selected, 68
 passed, 11 skipped (multilingual checkpoints absent), including the
 planned base pipeline parity.
 
+
+**Tests.** These ran on the deletion tree. CUDA (glowworm, Debug, filters
+"GLiNER2.5 multilingual frozen CUDA family profiles", "gliner boundary
+device CUDA", "plan compute"): 69 selected, 66 passed, 3 skipped. Before
+the deletion, the variants without a plan asserted that no `toFloat32`
+readback happened, because the region's own download avoided it. Both
+variants now read back through `toFloat32`, as the plan always did, so the
+assertion was removed. Metal (wolfspider, Debug, filters "gliner boundary
+device Metal", "on plans", "plan compute"): 80 selected, 69 passed, 11
+skipped (multilingual checkpoints absent).
+
 ## Whisper on Metal: failed windows, a half cross-attention cache, base and medium, concurrency, 2026-12-26
 
 One M4 Max (36 GB, shared; load average 2 to 9 while timing, noted per
