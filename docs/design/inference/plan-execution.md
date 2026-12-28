@@ -8209,9 +8209,28 @@ commits, same sweep, its own session under the GPU lock with a quiet GPU):
 The planned tower is now 0.4 to 1.2% faster than the block loop on every
 page. Its device peak is 24 MiB below the block loop's on the 1,024 and dense
 pages, and below vLLM's fair 4,454. On the full-size pages it is 219 MiB
-(4.4%) above the block loop's 4,987 and 25% above vLLM's fair 4,180. Not yet
-traced: the ops forward's live set on a chunked page (the direct forward
-showed the same 5,179).
+(4.4%) above the block loop's 4,987 and 25% above vLLM's fair 4,180.
+
+The full-page excess came from the row chunking the ops forward took from
+the Metal block loop. `ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN=1` over one
+16 Mpx page put the allocation ledger's peaks level (4,760 MiB for the block
+loop, 4,777 for the chunked tower), so the excess was outside the ledger
+(vendor workspaces; inferred, not split further). On CUDA the block loop
+never chunked: its fused entries take 65,536 rows. Chunked, the
+layer-norm/linear chains split around each chunk's copy, so the fused Q/K/V
+and output-residual rewrites did not match a full page. The ops forward now
+chunks only below `BackendTraits.projection_row_limit` (Metal 16,384; CUDA
+unbounded; 89a3b57f39). Same sweep after it (its own session, quiet GPU):
+
+| Page | Planned tower | Device MiB, peak |
+|------|---------------|------------------|
+| 1,024 rows | 5,369.0 | 3,301 |
+| dense, 4,096 rows | 83,750.1 | 3,301 |
+| 8,160 rows | 51,175.8 | 4,966 |
+| 16,384 rows | 98,682.3 | 4,966 |
+
+The full-page peak is now 21 MiB below the block loop's 4,987. It is still
+19% above vLLM's fair 4,180, as the block loop was.
 
 All four pages are behind vLLM, as on 2026-12-26 (1.09 and 1.27 times),
 and more at depth: the 16 Mpx page's 16,398-token context decodes 3,800
@@ -8221,6 +8240,42 @@ the dense page's time in decode kernels, decode attention at depth 23%),
 which on CUDA still runs the reader's non-plan executor (below). Not
 profiled again this round. The full-size pages' device peak is above
 vLLM's fair figure (4,987 for the block loop against 4,180).
+
+### The reader's decode on plans
+
+Which decode each backend's read route takes (server logs, ReleaseFast):
+
+- Metal reads through the continuous reader (`reader_epoch`), but a page
+  that has the model to itself decodes in its own pipeline through the
+  single-sequence planned step (`plain kv: decode planned ...
+  scheduler=true lease=true`, `gpt-plain-step` plans). That decode is planned
+  already; the prompt prefill is not.
+- CUDA reads through the cohort route by default (`generation_batching`
+  mode off, so `lightOnContinuousEnabled` is false): each page's pipeline
+  decodes through the executor's non-plan LightOn path (`plain kv: decode
+  unplanned (serves=false ... lock=false)`). The reader epoch's executor,
+  where `PlannedBatch` was wired in (`ANTFLY_LIGHTONOCR3_PLANNED_DECODE`),
+  serves only CUDA's continuous mode and multi-page Metal cohorts, so it
+  never ran in these measurements.
+
+CUDA with the pipeline's planned step (`ANTFLY_GPT_PLAIN_KV_QWEN35=1`),
+same binary and session as the table above:
+
+| Page | Non-plan decode | Planned step | Text | Device MiB, peak (planned) |
+|------|-----------------|--------------|------|----------------------------|
+| 1,024 rows | 5,369.0 | 5,742.1 | same | 3,331 |
+| dense, 4,096 rows | 83,750.1 | 88,223.6 | same | 3,331 |
+| 8,160 rows | 51,175.8 | 52,967.5 | | 5,277 |
+| 16,384 rows | 98,682.3 | 100,950.5 | | 5,277 |
+
+The planned step gives the same text and is 2.3 to 7% slower. Its plan stats
+over the run: 7,217 forwards, 7,203 guided, about one segment each, but
+`0 as one submission (0 relaunched)` and `last declined frame: PlanDiverged
+at gatedFfnNoBias`. Every step runs unrecorded, kernel by kernel, where the
+non-plan path replays a bounded CUDA graph. Getting the step recorded and
+relaunched (the divergence at `gatedFfnNoBias`, the step operands of the
+recurrent layers, `cacheAppendAttention` and the embedding lookup) is the
+next piece. The non-plan decode graph stays until then.
 
 ### Tests
 
