@@ -2053,8 +2053,10 @@ pub const ProvisionedKernelOwnerSource = struct {
     replica_root_dir: []const u8,
     catalog: table_catalog.CatalogSource,
     read_safety_barrier: read_gate.ReadSafetyBarrier,
-    /// Catalog and coordinator progress can precede local voter replay.
-    require_local_replay: bool = false,
+    /// Catalog publication can precede an individual voter's ordered apply.
+    require_schema_replay: bool = false,
+    /// A backup coordinator may observe the drained fence on another voter.
+    require_backup_seal_replay: bool = false,
     /// True only when ordinary tables are served by a single local owner.
     standalone_snapshot_owner: bool = false,
     /// Selected once by the hosting runtime before any owner is opened.
@@ -5740,7 +5742,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // The coordinator can observe a drained fence through a different
         // voter. Catch up the actual capture node before taking its lease.
         // Only retry the read proof, never an attempted native seal.
-        if (self.require_local_replay) {
+        if (self.require_backup_seal_replay) {
             var delay_ms: u32 = 1;
             while (true) {
                 self.read_safety_barrier.waitReadSafeControlled(group_id, "backup-seal", .{
@@ -12168,18 +12170,36 @@ pub const ProvisionedKernelOwnerSource = struct {
             error.SchemaReplayRequired => {
                 // No registry lock or cold slot may be held here. Replay can
                 // itself require a cold writer with the old pinned descriptor.
-                const now = platform_time.monotonicNs();
-                const budget = if (controls.execution_deadline_ns) |end| end -| now else 5 * std.time.ns_per_s;
-                try self.read_safety_barrier.waitReadSafeControlled(group_id, "schema-open", .{
-                    .timeout_ms = @intCast(@min(5000, std.math.divCeil(u64, budget, std.time.ns_per_ms) catch unreachable)),
-                    .cancellation = controls.cancellation orelse .none,
-                });
+                if (try schemaRequiresReplay(self.alloc, raw_descriptor.schema_json)) {
+                    const now = platform_time.monotonicNs();
+                    const budget = if (controls.execution_deadline_ns) |end| end -| now else 5 * std.time.ns_per_s;
+                    try self.read_safety_barrier.waitReadSafeControlled(group_id, "schema-open", .{
+                        .timeout_ms = @intCast(@min(5000, std.math.divCeil(u64, budget, std.time.ns_per_ms) catch unreachable)),
+                        .cancellation = controls.cancellation orelse .none,
+                    });
+                }
                 // Recheck identity and catalog freshness after the wait. The
                 // proof is only for this descriptor and this open attempt.
                 return self.tryOpenProjectedDescriptor(group_id, table_name, path, raw_descriptor, physical, admission, residency, controls, true);
             },
             else => return err,
         };
+    }
+
+    /// Even at version zero, a public foreign key or partition can be the
+    /// result of ordered hidden-child provisioning. Installing its schema
+    /// on an empty replica would invalidate the earlier provision command.
+    /// Skip nested schema/index definitions and inspect only the root.
+    fn schemaRequiresReplay(alloc: std.mem.Allocator, bytes: []const u8) !bool {
+        const Shape = struct {
+            version: u32 = 0,
+            foreign_keys: ?[]const struct {} = null,
+            sql_partition: ?struct {} = null,
+        };
+        var shape = try std.json.parseFromSlice(Shape, alloc, bytes, .{ .ignore_unknown_fields = true });
+        defer shape.deinit();
+        if (shape.value.version != 0 or shape.value.sql_partition != null) return true;
+        return if (shape.value.foreign_keys) |keys| keys.len != 0 else false;
     }
 
     fn tryOpenProjectedDescriptor(
@@ -12192,7 +12212,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         admission: LeaseAdmission,
         residency: Residency,
         controls: ReadControls,
-        replay_proven: bool,
+        schema_replay_checked: bool,
     ) !Lease {
         var descriptor = raw_descriptor;
         descriptor.indexes_json = physical.bytes;
@@ -12424,9 +12444,9 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         // Only cold catalog-driven opens install a new schema. An ordered
         // apply uses its own logged descriptor and must never wait on itself.
-        if (self.require_local_replay and !replay_proven and !controls.historical_raft_apply and
+        if (self.require_schema_replay and !schema_replay_checked and !controls.historical_raft_apply and
             !controls.durable_catalog and controls.catalog_observation != null and
-            OpeningLookup.ordinary(raw_descriptor) and (schemaVersionFromJson(raw_descriptor.schema_json) orelse 0) != 0)
+            OpeningLookup.ordinary(raw_descriptor) and raw_descriptor.schema_json.len != 0)
             return error.SchemaReplayRequired;
 
         // A queued query gets one admission attempt before background work
@@ -18374,7 +18394,7 @@ test "backup seal retries local replay admission and refuses a changed topology 
     const Source = ProvisionedKernelOwnerSource;
     var source = Source.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), .{ .ptr = &barrier, .vtable = &.{ .wait_read_safe = Barrier.wait } });
     defer source.deinit();
-    source.require_local_replay = true;
+    source.require_backup_seal_replay = true;
     try std.testing.expectError(error.TopologyChanged, Source.backupPinControl(&source, std.testing.allocator, "docs", 7, .{ .seal = .{
         .id = "capture",
         .fence = .{
@@ -18393,6 +18413,10 @@ test "backup seal retries local replay admission and refuses a changed topology 
 
 test "cold schema open waits outside admission and rechecks catalog after replay" {
     const Source = ProvisionedKernelOwnerSource;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/catalog", .{tmp.sub_path});
+    defer std.testing.allocator.free(root);
     const Barrier = struct {
         fn wait(ptr: *anyopaque, group: u64, _: []const u8) !void {
             const source: *Source = @ptrCast(@alignCast(ptr));
@@ -18403,17 +18427,28 @@ test "cold schema open waits outside admission and rechecks catalog after replay
             source.catalog_observations.getPtr(group).?.revision += 1;
         }
     };
-    var source = Source.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    var source = Source.init(std.testing.allocator, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
     defer source.deinit();
-    source.require_local_replay = true;
+    source.require_schema_replay = true;
+    try std.testing.expect(!try Source.schemaRequiresReplay(std.testing.allocator, "{\"version\":0,\"foreign_keys\":[],\"sql_partition\":null}"));
+    try std.testing.expect(!try Source.schemaRequiresReplay(std.testing.allocator, "{\"types\":{\"foreign_keys\":[{}],\"version\":1}}"));
+    try std.testing.expect(try Source.schemaRequiresReplay(std.testing.allocator, "{\"version\":0,\"foreign\\u005fkeys\":[{}]}"));
     source.read_safety_barrier = .{ .ptr = &source, .vtable = &.{ .wait_read_safe = Barrier.wait } };
-    try std.testing.expectError(error.StorageKernelOwnerStaleDescriptor, source.acquireDescriptorOnce(1, "docs", "/unused", .{
-        .lsm_root_generation = 7,
-        .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
-        .schema_json = "{\"version\":1}",
-    }, .exclusive_if_idle, .resident, .{ .catalog_observation = .{ .metadata_group_id = 11, .revision = 42 } }));
-    try std.testing.expectEqual(@as(u64, 43), source.catalog_observations.get(1).?.revision);
-    try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
+    // A new voter can see a published child before replay reaches the
+    // ordered provision and release. Both commands use schema version zero.
+    for ([_][]const u8{
+        "{\"version\":1}",
+        "{\"version\":0,\"foreign_keys\":[{\"name\":\"child_parent\"}]}",
+        "{\"sql_partition\":{\"parent\":{}},\"version\":0}",
+    }, 1..) |schema, group| {
+        try std.testing.expectError(error.StorageKernelOwnerStaleDescriptor, source.acquireDescriptorOnce(group, "docs", root, .{
+            .lsm_root_generation = 7,
+            .identity = .{ .table_id = 1, .shard_id = group, .range_id = group },
+            .schema_json = schema,
+        }, .exclusive_if_idle, .resident, .{ .catalog_observation = .{ .metadata_group_id = 11, .revision = 42 } }));
+        try std.testing.expectEqual(@as(u64, 43), source.catalog_observations.get(group).?.revision);
+        try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
+    }
 }
 
 test "owner descriptor catalog watermark advances model replay only for an installed projection" {
