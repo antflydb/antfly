@@ -763,6 +763,7 @@ pub fn replaceTableDefinitionGuardedWithContextReceipt(
         try ensureCatalogMutationRead(service, context);
         if (!try store.resolverProjectionValid(service.alloc, service.metadata_group_id, replacement)) return error.ResolverCurationConflict;
         try store.validateTableIndexMutation(service.metadata_group_id, expected, replacement);
+        try @import("antfly_local_sources").api_index_metadata.aliases.validateDefaultTextMutation(service.alloc, expected.indexes_json, replacement.indexes_json);
         if (replacement.lake_index_catalog_json.len != 0 or expected.lake_index_catalog_json.len != 0) {
             try ensureCatalogMutationRead(service, context);
             var arena = std.heap.ArenaAllocator.init(service.alloc);

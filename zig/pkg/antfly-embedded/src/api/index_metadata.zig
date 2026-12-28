@@ -21,6 +21,84 @@ pub const isOpaqueEntry = shared.isOpaqueEntry;
 pub const isValidIndexName = shared.isValidIndexName;
 pub const aliases = @import("index_aliases.zig");
 
+/// Public embedding indexes own their generated chunks under this name.
+/// Admission, vector lowering and serverless projection must agree.
+pub fn embeddingChunkNameAlloc(alloc: std.mem.Allocator, index_name: []const u8) ![]u8 {
+    return std.fmt.allocPrint(alloc, "{s}_chunks", .{index_name});
+}
+
+pub fn indexDefinitionName(value: std.json.Value) ![]const u8 {
+    const object = switch (value) {
+        .object => |object| object,
+        else => return error.InvalidTableIndexMetadata,
+    };
+    const name_value = object.get("name") orelse return error.InvalidTableIndexMetadata;
+    return switch (name_value) {
+        .string => |name| if (name.len > 0) name else error.InvalidTableIndexMetadata,
+        else => error.InvalidTableIndexMetadata,
+    };
+}
+
+pub fn indexDefinitionConfigValue(value: std.json.Value) std.json.Value {
+    const object = switch (value) {
+        .object => |object| object,
+        else => return value,
+    };
+    return object.get("config") orelse value;
+}
+
+pub fn looksLikeStoredAlgebraicIndexConfig(value: std.json.Value) bool {
+    if (value != .object) return false;
+    if (value.object.get("schema_version") == null and
+        (value.object.get("version") == null or value.object.get("table") == null)) return false;
+    return value.object.get("group_fields") != null or
+        value.object.get("measure_fields") != null or
+        value.object.get("time_fields") != null or
+        value.object.get("materializations") != null;
+}
+
+/// Borrow the same physical definitions for admission and reconciliation.
+/// Older storage catalogs use a list with the index kind on the outer item
+/// and the sources and incarnation inside its config.
+pub const PhysicalIndexes = struct {
+    object: std.json.ObjectMap,
+    items: ?[]const std.json.Value,
+    cursor: usize = 0,
+
+    pub const Entry = struct {
+        name: []const u8,
+        definition: std.json.Value,
+        config: std.json.Value,
+        stored: bool,
+    };
+
+    pub fn init(object: std.json.ObjectMap) !PhysicalIndexes {
+        const items = if (object.get("indexes")) |value| switch (value) {
+            .array => |array| array.items,
+            else => return error.InvalidTableIndexMetadata,
+        } else null;
+        return .{ .object = object, .items = items };
+    }
+
+    pub fn next(self: *PhysicalIndexes) !?Entry {
+        if (self.items) |items| {
+            if (self.cursor == items.len) return null;
+            const item = items[self.cursor];
+            self.cursor += 1;
+            return .{ .name = try indexDefinitionName(item), .definition = item, .config = indexDefinitionConfigValue(item), .stored = true };
+        }
+        while (self.cursor < self.object.count()) {
+            const i = self.cursor;
+            self.cursor += 1;
+            const name = self.object.keys()[i];
+            if (isReservedEntry(name)) continue;
+            const value = self.object.values()[i];
+            return .{ .name = name, .definition = value, .config = value, .stored = false };
+        }
+        return null;
+    }
+};
+
 /// Used by routing and by runtimes that cannot coordinate domain votes.
 pub fn declaresDag(index: std.json.Value) bool {
     if (index != .object) return false;

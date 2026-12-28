@@ -306,6 +306,21 @@ boundary change separately before sending content.
    job and retained reader. Remove dependencies in reverse order. No automatic
    deletion or garbage collection runs as part of promotion.
 
+## Retiring default text sources
+
+An artifact with `full_text_index: true` feeds every full-text index that
+has no explicit artifact sources. This includes the automatically created
+`full_text_index_v0`. A chunker's inline full-text configuration also opts in,
+including when an embedding index owns the chunker. In that case dropping
+the embedding index also removes a text source.
+
+Keep the route enabled when adjusting chunk size or reprocessing existing
+documents. The catalog returns HTTP 409 if a request removes the producer
+or disables the route while a dependent index remains. To withdraw the
+route, move serving reads to a replacement with explicit sources, retire
+each dependent index, then update the producer. Recreate any default
+indexes still needed and wait for backfill before switching reads back.
+
 ## Creating indexes on a populated table
 
 On ordered shards the catalog establishes obligations for every producer

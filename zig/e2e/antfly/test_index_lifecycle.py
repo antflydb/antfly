@@ -2342,15 +2342,15 @@ def test_table_chunker_full_text_index_routes_template_chunks(
     table_api, openai_embedder
 ):
     def query_ids(table_name: str) -> list[str]:
-        return _response_hit_ids(
-            table_api.query_table(
-                table_name,
-                {
-                    "full_text_search": {"field": "body", "match": "routing"},
-                    "limit": 5,
-                },
-            )
-        )
+        query = {
+            "full_text_search": {"field": "body", "match": "routing"},
+            "limit": 5,
+        }
+        # Stateful search returns members by default. Serverless publishes
+        # the synthesized text on the source document itself.
+        if table_api.backend == "stateful":
+            query.update(fields=[], hierarchy={"group_by": {"level": "source"}})
+        return _response_hit_ids(table_api.query_table(table_name, query))
 
     def publish_with_chunker(full_text_enabled: bool) -> tuple[str, dict]:
         table_name = f"template_chunk_full_text_{table_api.backend}_{time.time_ns()}_{'on' if full_text_enabled else 'off'}"
@@ -2588,6 +2588,14 @@ def test_mutable_table_chunker_full_text_index_persists_chunks(
     assert len(chunks) >= 2
     assert chunks[0]["body"].startswith("alpha")
     assert any(chunk["body"].startswith("beta") for chunk in chunks)
+
+    # The index also owns the chunk producer feeding the implicit text
+    # consumer. Dropping it first would leave postings across restarts.
+    path = f"/tables/{table_name}/indexes/{index_name}"
+    removed = stateful_api._request("DELETE", path)
+    assert removed.status_code == 409, removed.text
+    stateful_api.delete_index(table_name, "full_text_index_v0")
+    stateful_api.delete_index(table_name, index_name)
 
 
 def test_serverless_chunker_full_text_index_reports_publication_status(
