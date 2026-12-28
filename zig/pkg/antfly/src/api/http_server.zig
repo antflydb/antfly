@@ -31064,43 +31064,7 @@ pub const ApiHttpServer = struct {
         defer parsed.deinit();
         const job = parsed.value;
         if (!std.mem.eql(u8, job.table_name, table_name)) return publicOperationTextResponse(alloc, 404, "not found");
-        const protected = self.cfg.auth_enabled or request.principal != null;
-        const bounded = if (protected) try artifactReadBudget(request) else request;
-        if (protected) {
-            const owner_id = job.owner_table_id orelse return publicOperationTextResponse(alloc, 404, "not found");
-            var arena = std.heap.ArenaAllocator.init(alloc);
-            defer arena.deinit();
-            const a = arena.allocator();
-            const catalog = ProjectionCatalog.capture(self, a, bounded, table_name, owner_id) catch |err| switch (err) {
-                error.TableNotFound, error.CatalogGenerationChanged => return publicOperationTextResponse(alloc, 404, "not found"),
-                else => return err,
-            };
-            const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
-            const selected = try @import("context_index_access.zig").selectAlloc(a, catalog.owner.indexes_json, .{ .fields = &.{"_artifacts"} });
-            self.requireDerivedProjectionReads(alloc, bounded, reads, catalog.tables, catalog.owner, selected.roots, .maintenance) catch |err| switch (err) {
-                error.Forbidden, error.NotFound, error.ContextSourceTableUnavailable => return publicOperationTextResponse(alloc, 404, "not found"),
-                else => return err,
-            };
-        } else if (job.control == null and repair_jobs.isTerminalPhase(job.phase)) {
-            // A terminal report obtains a live failure summary during rendering.
-            self.requireCatalogJobOwner(table_name, job.owner_table_id) catch |err| switch (err) {
-                error.NotFound => return publicOperationTextResponse(alloc, 404, "not found"),
-                else => return err,
-            };
-        }
-        try bounded.ensureActive();
-        var response = try self.catalogJobResponseAlloc(alloc, repair_jobs.JobState, 200, encoded);
-        errdefer response.deinit(alloc);
-        self.requireCatalogJobOwner(table_name, job.owner_table_id) catch |err| switch (err) {
-            error.NotFound => {
-                const missing = try publicOperationTextResponse(alloc, 404, "not found");
-                response.deinit(alloc);
-                return missing;
-            },
-            else => return err,
-        };
-        try bounded.ensureActive();
-        return response;
+        return self.readCatalogJob(alloc, request, job);
     }
 
     pub fn handlePublicAdvanceTableRepairJob(self: *ApiHttpServer, table_name: []const u8, encoded_job_id: []const u8) !public_table_http.OwnedResponse {
@@ -31559,31 +31523,7 @@ pub const ApiHttpServer = struct {
         if (!std.mem.eql(u8, parsed.value.table_name, table_name) or !std.mem.eql(u8, parsed.value.artifact_name, artifact_name)) {
             return try publicOperationTextResponse(alloc, 404, "not found");
         }
-        if (self.cfg.auth_enabled or request.principal != null) {
-            var arena = std.heap.ArenaAllocator.init(alloc);
-            defer arena.deinit();
-            const bounded = try artifactReadBudget(request);
-            const catalog = try ProjectionCatalog.capture(self, arena.allocator(), bounded, table_name, null);
-            if (parsed.value.owner_table_id != catalog.owner.table_id) return publicOperationTextResponse(alloc, 404, "not found");
-            const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
-            self.requireDerivedProjectionReads(alloc, bounded, reads, catalog.tables, catalog.owner, &.{artifact_name}, .range) catch |err| switch (err) {
-                error.Forbidden, error.NotFound, error.ContextSourceTableUnavailable => return publicOperationTextResponse(alloc, 404, "not found"),
-                else => return err,
-            };
-            try bounded.ensureActive();
-        }
-        var response = try self.catalogJobResponseAlloc(alloc, artifact_reprocess_jobs.JobState, 200, encoded);
-        errdefer response.deinit(alloc);
-        self.requireCatalogJobOwner(table_name, parsed.value.owner_table_id) catch |err| switch (err) {
-            error.NotFound => {
-                const missing = try publicOperationTextResponse(alloc, 404, "not found");
-                response.deinit(alloc);
-                return missing;
-            },
-            else => return err,
-        };
-        try request.ensureActive();
-        return response;
+        return self.readCatalogJob(alloc, request, parsed.value);
     }
 
     pub fn handlePublicAdvanceDocumentArtifactReprocessJob(self: *ApiHttpServer, table_name: []const u8, encoded_artifact_name: []const u8, encoded_job_id: []const u8) !public_table_http.OwnedResponse {
@@ -33176,24 +33116,60 @@ pub const ApiHttpServer = struct {
         return try repair_jobs.remainingFailuresAlloc(arena, listed.issues, listed.has_more);
     }
 
-    fn catalogJobResponse(self: *ApiHttpServer, comptime State: type, status: u16, encoded: []const u8) !public_table_http.OwnedResponse {
-        return self.catalogJobResponseAlloc(self.alloc, State, status, encoded);
+    /// Status can include keys, failure details and cursors from any shard.
+    /// A point grant cannot authorize a whole job, even if that row is visible.
+    fn readCatalogJob(self: *ApiHttpServer, alloc: std.mem.Allocator, request: api_operation.RequestContext, job: anytype) !public_table_http.OwnedResponse {
+        const repair = @TypeOf(job) == repair_jobs.JobState;
+        const protected = self.cfg.auth_enabled or request.principal != null;
+        const bounded = if (protected) try artifactReadBudget(request) else request;
+        if (protected) {
+            const owner_id = job.owner_table_id orelse return publicOperationTextResponse(alloc, 404, "not found");
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const catalog = ProjectionCatalog.capture(self, a, bounded, job.table_name, owner_id) catch |err| switch (err) {
+                error.TableNotFound, error.CatalogGenerationChanged => return publicOperationTextResponse(alloc, 404, "not found"),
+                else => return err,
+            };
+            const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
+            const roots: []const []const u8 = if (comptime repair)
+                (try @import("context_index_access.zig").selectAlloc(a, catalog.owner.indexes_json, .{ .fields = &.{"_artifacts"} })).roots
+            else
+                &.{job.artifact_name};
+            self.requireDerivedProjectionReads(alloc, bounded, reads, catalog.tables, catalog.owner, roots, if (comptime repair) .maintenance else .range) catch |err| switch (err) {
+                error.Forbidden, error.NotFound, error.ContextSourceTableUnavailable => return publicOperationTextResponse(alloc, 404, "not found"),
+                else => return err,
+            };
+        }
+        try bounded.ensureActive();
+        var response = try self.renderCatalogJob(alloc, 200, job);
+        errdefer response.deinit(alloc);
+        try bounded.ensureActive();
+        return response;
     }
 
-    fn catalogJobResponseAlloc(self: *ApiHttpServer, alloc: std.mem.Allocator, comptime State: type, status: u16, encoded: []const u8) !public_table_http.OwnedResponse {
-        var arena = std.heap.ArenaAllocator.init(self.alloc);
+    fn catalogJobResponse(self: *ApiHttpServer, comptime State: type, status: u16, encoded: []const u8) !public_table_http.OwnedResponse {
+        var parsed = try std.json.parseFromSlice(State, self.alloc, encoded, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        return self.renderCatalogJob(self.alloc, status, parsed.value);
+    }
+
+    /// Consumes a freshly parsed job. Recheck the table after reading live
+    /// summaries and resolving names, including on advance and cancel.
+    fn renderCatalogJob(self: *ApiHttpServer, alloc: std.mem.Allocator, status: u16, job: anytype) !public_table_http.OwnedResponse {
+        const State = @TypeOf(job);
+        var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        var state = try std.json.parseFromSliceLeaky(State, a, encoded, .{ .ignore_unknown_fields = true });
+        var state = job;
+        state.owner_table_id = null;
         if (comptime State == artifact_reprocess_jobs.JobState) {
-            state.owner_table_id = null;
             state.model_binding = null;
             // This freshly parsed cursor array belongs to the response
             // arena. Keep deferred range markers in the durable job only.
             for (@constCast(state.shard_cursors)) |*cursor| cursor.initial_bound = null;
         }
         if (comptime State == repair_jobs.JobState) {
-            state.owner_table_id = null;
             state.auto_advance = null;
             state.pending_observation = null;
             state.pending_index_groups = null;
@@ -33207,6 +33183,10 @@ pub const ApiHttpServer = struct {
             if (state.control == null and repair_jobs.isTerminalPhase(state.phase)) {
                 // Live from the repair issues, which stay the source of truth
                 // after the job finishes.
+                self.requireCatalogJobOwner(job.table_name, job.owner_table_id) catch |err| switch (err) {
+                    error.NotFound => return publicOperationTextResponse(alloc, 404, "not found"),
+                    else => return err,
+                };
                 const remaining = try self.remainingRepairFailures(
                     a,
                     state.table_name,
@@ -33220,6 +33200,10 @@ pub const ApiHttpServer = struct {
         var names = RestoreCatalogNames{ .source = self.source, .arena = a };
         const target = try system_catalog.Target.parse(try names.resolve(state.table_name));
         state.table_name = try target.displayNameAlloc(a);
+        self.requireCatalogJobOwner(job.table_name, job.owner_table_id) catch |err| switch (err) {
+            error.NotFound => return publicOperationTextResponse(alloc, 404, "not found"),
+            else => return err,
+        };
         return .{ .status = status, .json = true, .body = try std.json.Stringify.valueAlloc(alloc, state, .{ .emit_null_optional_fields = false }) };
     }
 
