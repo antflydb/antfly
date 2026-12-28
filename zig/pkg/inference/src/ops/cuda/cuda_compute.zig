@@ -17536,6 +17536,39 @@ test "CUDA temporary cache trims idle buffers to a budget, oldest first" {
     try std.testing.expectEqual(@as(usize, 0), compute.temp_buffers.bytes);
 }
 
+/// Give back `bytes` of idle temporaries, oldest first, through the deferred
+/// frees: the device may still be running work that used them, and nothing
+/// here waits for it.
+pub fn retireIdleTemporaries(self: *CudaCompute, bytes: usize) void {
+    while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
+    defer self.temp_buffer_mutex.unlock();
+    const keep = self.temp_buffers.bytes -| bytes;
+    while (self.temp_buffers.bytes > keep and self.temp_buffers.buffers.items.len != 0) {
+        var idle = self.temp_buffers.orderedRemove(0);
+        evictTempBufferUnlocked(self, &idle);
+    }
+}
+
+test "CUDA idle temporaries retire oldest first without waiting for the device" {
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    try trimTemporaryCache(&compute, 0);
+    var buffers: [3]buffer_mod.DeviceBuffer = undefined;
+    for (&buffers, [_]usize{ 1 << 20, 2 << 20, 4 << 20 }) |*buffer, bytes| buffer.* = try allocDeviceBuffer(&compute, bytes);
+    for (&buffers) |*buffer| releaseDeviceBuffer(&compute, buffer);
+    const cached = compute.temp_buffers.bytes;
+    try std.testing.expectEqual(@as(usize, 7 << 20), cached);
+    const queued = compute.stats.deferred_free_queued;
+    // Two MiB asked for: the 1 MiB buffer is not enough, so the 2 MiB one
+    // goes too and the newest stays.
+    retireIdleTemporaries(&compute, 2 << 20);
+    try std.testing.expectEqual(@as(usize, 4 << 20), compute.temp_buffers.bytes);
+    // Both went to the deferred frees, which wait for the stream later.
+    if (cudaDeferredFreeEnabled()) try std.testing.expectEqual(queued + 2, compute.stats.deferred_free_queued);
+    retireIdleTemporaries(&compute, 0);
+    try std.testing.expectEqual(@as(usize, 4 << 20), compute.temp_buffers.bytes);
+}
+
 fn evictIdleTempBytes(self: *CudaCompute, bytes: usize) void {
     const keep = self.temp_buffers.bytes -| bytes;
     while (self.temp_buffers.bytes > keep) {

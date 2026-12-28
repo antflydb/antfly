@@ -66,10 +66,15 @@ const Owner = struct {
         const self = owner.self;
         const before = self.temp_buffers.bytes;
         // A replayed forward places what earlier forwards cached as idle
-        // temporaries: give those back first, so the device holds the arena
-        // instead of both (the Decider at 8,192 tokens held about 1 GiB of
-        // each; Whisper large-v3's planned peak stacked the same way).
-        cuda_compute.trimTemporaryCache(self, 0) catch {};
+        // temporaries: give back as much of the cache as the arena takes, so
+        // the device holds the arena instead of both (the Decider at 8,192
+        // tokens held about 1 GiB of each; Whisper large-v3's planned peak
+        // stacked the same way). Through the deferred frees, without waiting
+        // for the device: a decode step's first replay grows the arena while
+        // the step before it runs, and emptying the whole cache with a
+        // synchronization (A4B after a 31,775-token prefill: 636 MB) held
+        // that replay's launch 9 ms behind the device.
+        cuda_compute.retireIdleTemporaries(self, bytes -| self.plan_arena.buffer.len);
         const grown = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, bytes, .command_workspace) catch return null;
         noteGrow(self.plan_arena.buffer.len, bytes, before, self.temp_buffers.bytes);
         var old = self.plan_arena.buffer;
