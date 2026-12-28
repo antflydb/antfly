@@ -306,8 +306,19 @@ def verify_s3_tls(
     def recovery_read(operation, principal):
         return operation in ("GetObject", "HeadObject") and principal == recovery[1]
 
+    request_id = (
+        recovery_transport.download.request["request_id"]
+        if recovery_transport is not None
+        else None
+    )
     for event in records:
         event_id = event.get("eventID")
+        if (
+            request_id is not None
+            and event.get("requestID") == request_id
+            and event_id != recovery[0]
+        ):
+            raise VerificationError("ambiguous S3 recovery request ID")
         parameters = event.get("requestParameters") or {}
         operation = event.get("eventName")
         is_s3 = event.get("eventSource") == "s3.amazonaws.com"

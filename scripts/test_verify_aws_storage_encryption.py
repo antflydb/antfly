@@ -140,7 +140,7 @@ def s3_transport_fixture(report, resource, suffix=""):
     return dict(report=report, plan=plan, evidence=evidence, records=[write, read])
 
 
-def replay_s3_transport(root, fixture, *, stale=None, extra=()):
+def replay_s3_transport(root, fixture, *, stale=None, extra=(), records=None):
     manifest = {"version": 1}
     for name in ("report", "plan", "evidence"):
         path = root / f"{name}.json"
@@ -154,7 +154,9 @@ def replay_s3_transport(root, fixture, *, stale=None, extra=()):
         with (root / f"{stale}.json").open("a") as changed:
             changed.write(" ")
     log = root / "events.json"
-    log.write_text(json.dumps({"Records": fixture["records"]}))
+    if records is None:
+        records = fixture["records"]
+    log.write_text(json.dumps({"Records": records}))
     write, read = fixture["records"][:2]
     argv = [
         "--region",
@@ -283,6 +285,37 @@ class AwsEncryptionTest(unittest.TestCase):
             self.assertEqual(len(proof["route_sha256"]), 64)
             self.assertEqual(len(proof["event_sha256"]), 64)
             self.assertNotIn("s3-request", message)
+
+            # Duplicate exports of the same event are fine. A different
+            # transfer cannot claim the GET observed by both TLS endpoints,
+            # even if it would otherwise be outside this drill's filters.
+            write, read = fixture["records"]
+            other = deepcopy(read)
+            other.update(eventID="unrelated", requestID="unrelated-request")
+            other["requestParameters"]["key"] = "other.afe"
+            other["userIdentity"]["arn"] += "-other"
+            for extra in (deepcopy(read), other):
+                self.assertEqual(
+                    replay_s3_transport(root, fixture, records=[write, read, extra])[0],
+                    0,
+                )
+            collision = dict(other, requestID=read["requestID"])
+            for records in ([write, read, collision], [collision, write, read]):
+                # Keep the writer and reader event IDs independently pinned.
+                self.assertEqual(
+                    replay_s3_transport(root, fixture, records=records)[0], 1
+                )
+
+            # The same pinned evidence must still be fresh after reading
+            # the complete export. A TLS observation can predate the GET.
+            older = deepcopy(fixture)
+            older["evidence"]["hops"][0]["observed_at"] = (
+                now - timedelta(seconds=290)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for elapsed, expected in ((2, 0), (20, 1), (-1, 1)):
+                with patch("recovery.s3_transport.datetime") as clock:
+                    clock.now.side_effect = [now, now + timedelta(seconds=elapsed)]
+                    self.assertEqual(replay_s3_transport(root, older)[0], expected)
 
             for name in ("report", "plan", "evidence", "manifest"):
                 with self.subTest(stale=name):

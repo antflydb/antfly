@@ -75,22 +75,41 @@ def inputs(path, digest):
         or not all(isinstance(config[k], str) and config[k].strip() for k in files)
     ):
         raise VerificationError("invalid S3 transport manifest")
-    docs = {name: pin_file(path.parent / config[name]) for name in files}
+    sources = {name: pin_file(path.parent / config[name]) for name in files}
     with inventory_call(
-        (*pins, *(pin for observed in docs.values() for pin in observed))
+        (*pins, *(pin for observed in sources.values() for pin in observed))
     ):
-        yield (
-            digest,
-            config["report_sha256"],
-            {
-                name: read_verified_document(
-                    observed,
-                    config[name + "_sha256"],
-                    f"S3 transport {name} digest mismatch",
-                )
-                for name, observed in docs.items()
-            },
-        )
+        docs = {
+            name: read_verified_document(
+                observed,
+                config[name + "_sha256"],
+                f"S3 transport {name} digest mismatch",
+            )
+            for name, observed in sources.items()
+        }
+        # Resolve the exact service request before filtering any data
+        # events. Even an otherwise unrelated event can claim its ID.
+        report, plan = docs["report"], docs["plan"]
+        started = datetime.now(UTC)
+        checked = transport.verify(plan, docs["evidence"], started)
+        _check_restore(report)
+        restore = observation(report, config["report_sha256"])
+        (download,) = bind(plan, checked, [restore], started).values()
+        window = {
+            "oldest_observation": min(
+                report["started_at"],
+                min(h["observed_at"] for h in checked["verified_hops"]),
+            ),
+            "max_age_seconds": plan["max_age_seconds"],
+        }
+        object_transport.check_freshness(window, started)
+        yield ScopedRestore(digest, checked, download)
+        # A large export can outlive the approval window. Include every
+        # handshake and the whole restore, just as for retirement evidence.
+        finished = datetime.now(UTC)
+        if finished < started:
+            raise VerificationError("clock moved backwards during S3 verification")
+        object_transport.check_freshness(window, finished)
 
 
 def _digest(value):
@@ -255,25 +274,20 @@ def _check_restore(report):
         raise VerificationError("missing S3 restore key dependency")
 
 
+@dataclass(frozen=True)
+class ScopedRestore:
+    manifest_sha256: str
+    verified: dict
+    download: Download
+
+
 def verify(inputs, region, bucket, key, version, write, read, tls_policy, other_reads):
     """A fresh-key drill must also prove which version its writer produced."""
-    digest, report_sha256, docs = inputs
-    report, plan = docs["report"], docs["plan"]
-    now = datetime.now(UTC)
-    checked = transport.verify(plan, docs["evidence"], now)
-    _check_restore(report)
-    object_transport.check_freshness(
-        {
-            "oldest_observation": report["started_at"],
-            "max_age_seconds": plan["max_age_seconds"],
-        },
-        now,
-    )
-    downloads = bind(plan, checked, [observation(report, report_sha256)], now)
-    download = downloads.get(selector(read))
+    checked, download = inputs.verified, inputs.download
+    report = download.report
     writer_id = write["userIdentity"].get("principalId")
     if (
-        download is None
+        selector(read) != (bucket, key, version, report["recovery_principal"])
         or download.region != region
         or (report["bucket"], report["object_key"], report["version"])
         != (bucket, key, version)
@@ -289,12 +303,10 @@ def verify(inputs, region, bucket, key, version, write, read, tls_policy, other_
     download.confirm_get(read)
     for attempt in other_reads:
         download.confirm_session(attempt)
-        if attempt["requestID"] == read["requestID"]:
-            raise VerificationError("ambiguous S3 recovery request ID")
     probe = download.request["probe_id"]
     if tls_policy == "require_mlkem1024" and any(
         hop.get("probe_id") == probe and hop["policy"] == "require_hybrid"
-        for hop in plan["hops"]
+        for hop in checked["verified_hops"]
     ):
         raise VerificationError(
             "S3 route lacks required post-quantum exchange controls"
@@ -303,7 +315,7 @@ def verify(inputs, region, bucket, key, version, write, read, tls_policy, other_
         "deployment": checked["deployment"],
         "run_id": checked["run_id"],
         "probe_id": probe,
-        "manifest_sha256": digest,
+        "manifest_sha256": inputs.manifest_sha256,
         **object_transport.recovery_record(
             object_transport.route_digests(checked),
             download.request,

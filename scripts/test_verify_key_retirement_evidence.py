@@ -11661,6 +11661,7 @@ def pinned_s3_versions(inventories, tmp_path):
         "range",
         "different_request",
         "reused_request",
+        "out_of_scope_request",
         "different_group",
         "bad_retry",
         "unpinned_retry",
@@ -11743,6 +11744,12 @@ def test_s3_fleet_requires_exact_tls_receipts_for_identical_versions(
         b["requestID"] = "unrelated"
     elif fault == "reused_request":
         records[1].append(dict(b, eventID="same-request"))
+    elif fault == "out_of_scope_request":
+        collision = deepcopy(b)
+        collision["eventID"] = "different-object"
+        collision["requestParameters"]["key"] = "other.afe"
+        collision["userIdentity"]["arn"] += "-other"
+        records[0].insert(0, collision)
     elif fault == "different_group":
         b["tlsDetails"]["keyExchange"] = "X25519MLKEM768"
     elif fault == "bad_retry":
