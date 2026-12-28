@@ -120,6 +120,8 @@ const Options = struct {
     /// Measurement: adaptive rounds start from zero acceptance, so the
     /// request alternates plain steps and probe rounds.
     speculation_plain_first: bool = false,
+    /// Measurement: planned rounds one at a time (no pipelined next round).
+    speculation_unpipelined: bool = false,
     speculation_calibration: generation.SpeculationCalibration = .none,
     no_chat_template: bool = false,
     enable_thinking: ?bool = null,
@@ -536,6 +538,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .speculation_requested = opts.draft_model != null and opts.speculation_policy != .off,
         .speculation_policy = opts.speculation_policy,
         .speculation_plain_first = opts.speculation_plain_first,
+        .speculation_unpipelined = opts.speculation_unpipelined,
         .speculation_calibration = opts.speculation_calibration,
         .cache_compaction_ratio = opts.cache_compaction_ratio,
         .ignore_eos = opts.ignore_eos,
@@ -7963,6 +7966,8 @@ fn parseArgs(args: []const []const u8) !Options {
             }
         } else if (std.mem.eql(u8, arg, "--speculation-plain-first")) {
             opts.speculation_plain_first = true;
+        } else if (std.mem.eql(u8, arg, "--speculation-unpipelined")) {
+            opts.speculation_unpipelined = true;
         } else if (std.mem.eql(u8, arg, "--speculation-policy")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -9326,7 +9331,7 @@ test "video CLI accepts one clip and rejects conflicting inputs" {
 
 fn printUsage() void {
     print(
-        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path | --prompt-lookup] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--speculation-plain-first] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
+        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path | --prompt-lookup] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--speculation-plain-first] [--speculation-unpipelined] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
         \\  Loads a native GGUF/SafeTensors model and prints generated text to stdout.
         \\  --a4b-worker HOST BIN GGUF END_LAYER repeats contiguous Gemma 4 A4B Metal stages over SSH. Use - for the positional GGUF and local for a local worker.
         \\  --a4b-timeout-seconds SECONDS sets an optional deadline for the whole distributed request.

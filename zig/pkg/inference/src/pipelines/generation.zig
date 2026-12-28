@@ -501,6 +501,9 @@ pub const GenerationConfig = struct {
     /// Measurement and tests: adaptive planned rounds start from zero
     /// acceptance, so the request alternates plain steps and probe rounds.
     speculation_plain_first: bool = false,
+    /// Measurement: planned rounds run one at a time instead of launching
+    /// the next before the current one is read.
+    speculation_unpipelined: bool = false,
     /// Explicit calibration state for auto speculative decoding. Unknown Gemma4
     /// MTP buckets stay target-only unless callers opt into probing or provide
     /// a previously positive calibration result.
@@ -7973,8 +7976,8 @@ pub const NativeGenerationPipeline = struct {
     /// Whether planned rounds can run pipelined on `cb`: a round's frame is
     /// submitted before the one ahead of it is read, as planned greedy
     /// steps are (`PlainKvDecode.pipelines`).
-    fn pipelinedRounds(cb: *const ComputeBackend) bool {
-        return PlainKvDecode.pipelines(cb) and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_SPECULATION_PIPELINE", true);
+    fn pipelinedRounds(cb: *const ComputeBackend, config: GenerationConfig) bool {
+        return PlainKvDecode.pipelines(cb) and !config.speculation_unpipelined;
     }
 
     const PendingRound = struct {
@@ -8115,7 +8118,7 @@ pub const NativeGenerationPipeline = struct {
             if (decode_state.total_tokens + 1 == seq_len.*) try decode_state.appendGeneratedToken();
             if (decode_state.total_tokens != seq_len.*) return error.InvalidSpeculativeState;
             plain.drain(&self.cb);
-            try plain.plan.setPipelined(policy != null and pipelinedRounds(&self.cb));
+            try plain.plan.setPipelined(policy != null and pipelinedRounds(&self.cb, config));
             if (platform.env.getenvBool("ANTFLY_INFERENCE_SPECULATION_COMPARE_DRAFT")) self.compareCompanionDraft(planned, plain, decode_state, token_ids[start], start) catch |err| std.debug.print("speculation compare failed: {s}\n", .{@errorName(err)});
 
             // The verify writes rows start..start+count: account them first, as
