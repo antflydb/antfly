@@ -1000,6 +1000,52 @@ Table flush count alone does not identify a slow control. The sampler
 labels early catch-up intervals it could not cover as
 `capture_started_late`. Their cgroup counters remain in the fixture log.
 
+#### Replay identical acknowledged bytes
+
+Use the process fixture to isolate storage lookup work from differences in
+flush order between independent ingestions. Run in a dedicated writable
+directory with Python 3.11 or newer and the Linux memory-cycle binary.
+The runner creates its own synthetic database, waits for the first 64
+rows to be searchable, holds dense catch-up and acknowledges the remaining
+writes at write durability. The seed process intentionally exits with code
+86 before clean shutdown. Each child recovers a separate writable copy.
+The runner verifies all relative names and file contents by SHA-256 before
+opening each copy and rechecks the seed after each run. The optional
+`--cold` hint applies only to the copy. It cannot guarantee eviction.
+
+```sh
+export ANTFLY_EXPERIMENT_RETAIN_VECTOR_DIRECTORY=1
+export ANTFLY_EXPERIMENT_RETAIN_POSTING_PAGES=1
+export ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES=0
+python3 passage_frozen_replay.py ./memory-cycle-bench marker-results --cold
+python3 passage_frozen_replay.py ./memory-cycle-bench cache-results --cold \
+  --arms batch reserve combined leveled
+```
+
+The first command uses point, batch, batch, point order. The second
+keeps batched coverage probes throughout. The reserve arm sets
+`ANTFLY_EXPERIMENT_RESERVE_VECTOR_DIRECTORY=1` so earlier quantized
+postings can spend at most half the 16 MiB shared output burst. The
+leveled arm enables only the additional leveled-table credit. Combined
+enables both. These are advisory policies for clean output pages.
+
+Compare `replay_us` from before open through the full-index barrier.
+It includes `open_us`. The fixture records neither foreground ingestion
+throughput nor HTTP readiness during that interval. Each run checks
+the same ordered search digest across five phases and against the first
+copy. It checks exact coverage after recovery and reopen, then updates
+513 documents, deletes four, and reinserts them outside the timed phases.
+Only use results with a final `complete.json`. Compare copies within
+one invocation. Independent seeds may differ in layout and geometry.
+
+In one 204,800-row Linux crossover at 300 read IOPS, point recovery took
+119.76 and 116.59 s. Batching took 82.04 and 82.09 s. Spans above the
+logging threshold charged 34.65–38.38 CPU seconds to marker lookups
+with points and 0.53–0.59 s with batches. All four recovered the same
+rankings and 82.08% synthetic recall at ten. Recovery read roughly
+1.22 GB in every arm. First-pass p95 ranged from 111 to 198 ms, so
+this comparison supports a recovery CPU improvement only.
+
 For a diagnostic that omits explicit sync, collection
 and reclamation, set the final three switches above to zero in both arms.
 Preserve normal sync in qualification. Check the sum of reads across

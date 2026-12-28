@@ -243,6 +243,9 @@ def maintenance_summary(lines, bounds):
 def catchup_summary(events, bounds):
     """Summarize long stages. Workers can overlap each other and client waits."""
     result = {}
+    first, last = (
+        ("recovery", "recovery") if "recovery" in bounds else ("update", "full_index")
+    )
     for event in events:
         kind, stage = event.get("kind"), event.get("stage")
         if kind == "client":
@@ -268,7 +271,7 @@ def catchup_summary(events, bounds):
         end = metric(event, "end_unix_ns")
         if not valid or not begin or end <= begin:
             raise ValueError("invalid catch-up stage")
-        if end <= bounds["update"][0] or begin >= bounds["full_index"][1]:
+        if end <= bounds[first][0] or begin >= bounds[last][1]:
             continue
         phase = next(
             (name for name, (a, b) in bounds.items() if a <= begin and end <= b),
@@ -300,14 +303,11 @@ def verify_intervals(events, truth, queries, *, progress=None, stages=()):
         "warm",
     )
     if progress is not None or stages:
-        if tuple(item.get("phase") for item in progress or ()) != (
-            "update",
-            "ack_sample",
-            "full_index",
-        ):
+        prefix = tuple(item.get("phase") for item in progress or ())
+        if prefix not in (("update", "ack_sample", "full_index"), ("recovery",)):
             raise ValueError("incomplete catch-up intervals")
         events = [*progress, *events]
-        phases = ("update", "ack_sample", "full_index", *phases)
+        phases = (*prefix, *phases)
     if tuple(item.get("phase") for item in events) != phases or len(truth) != 1:
         raise ValueError("incomplete I/O intervals or exhaustive reference")
     result = {}
