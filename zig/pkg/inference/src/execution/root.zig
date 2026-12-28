@@ -73,6 +73,7 @@ pub const decoder_stage = @import("decoder_stage.zig");
 
 pub const speculative_activation = @import("speculative_activation.zig");
 pub const planned_speculation = @import("planned_speculation.zig");
+pub const speculative_round = @import("speculative_round.zig");
 
 test {
     _ = capture;

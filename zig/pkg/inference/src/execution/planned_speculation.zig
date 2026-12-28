@@ -123,12 +123,7 @@ fn newestRowFirst() bool {
 }
 
 /// Drafts the target's choices accept, before the first that differs.
-pub fn matchedDrafts(drafts: []const i64, choices: []const u32) usize {
-    for (drafts, 0..) |draft, i| {
-        if (draft < 0 or choices[i] != @as(u32, @intCast(draft))) return i;
-    }
-    return drafts.len;
-}
+pub const matchedDrafts = @import("speculative_round.zig").matchedDrafts;
 
 /// One round: `k` drafts after `newest` (at `start`, whose row is not
 /// written yet), from `activation` (the hidden state that chose `newest`,
@@ -642,14 +637,6 @@ fn draftStep(
         break :token (try backend.argmaxTokenTensor(logits, vocab, &.{})) orelse return error.UnsupportedBackend;
     };
     return .{ .token = token, .activation = projected };
-}
-
-test "matched drafts stop at the first draft the target does not choose" {
-    const choices = [_]u32{ 5, 7, 9, 11 };
-    try std.testing.expectEqual(@as(usize, 0), matchedDrafts(&.{ 4, 7, 9 }, &choices));
-    try std.testing.expectEqual(@as(usize, 2), matchedDrafts(&.{ 5, 7, 1 }, &choices));
-    try std.testing.expectEqual(@as(usize, 3), matchedDrafts(&.{ 5, 7, 9 }, &choices));
-    try std.testing.expectEqual(@as(usize, 0), matchedDrafts(&.{}, &choices));
 }
 
 /// A verify's rows (one-row steps over copies of one sequence's views, as

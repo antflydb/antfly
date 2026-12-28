@@ -218,6 +218,7 @@ test {
     _ = execution.decoder_stage;
     _ = execution.speculative_activation;
     _ = execution.planned_speculation;
+    _ = execution.speculative_round;
     _ = execution.encoder_decoder_runtime;
     _ = execution.seq2seq_runtime;
     _ = execution.sequence_pool;
