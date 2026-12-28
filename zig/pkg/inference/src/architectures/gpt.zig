@@ -8471,7 +8471,15 @@ fn decoderBlockImpl(
     var qk_already_roped = paged_heads != null or projected.prepared_rope;
     var fused_q_rope: ?CT = null;
     var fused_k_rope: ?CT = null;
-    if (paged_heads == null and !shares_kv and config.family == .gemma and config.position_encoding == .rope and batch == 1) fused_blk: {
+    // A Gemma 4 assistant's layers read their keys from the target's donor
+    // layers: only the queries take the fused norm, RoPE and scale. Without
+    // it each layer reshapes its normed queries through the host and scales
+    // them in a call of its own, two segment breaks a layer under a plan.
+    // Planned steps only (`plain_kv`), which read the donor rows and take
+    // no keys.
+    const fuse_queries_only = shares_kv and config.gemma4_mtp_assistant and
+        decode_context != null and decode_context.?.plain_kv != null;
+    if (paged_heads == null and (!shares_kv or fuse_queries_only) and config.family == .gemma and config.position_encoding == .rope and batch == 1) fused_blk: {
         const rope_dim = config.layerRopeActiveDim(layer);
         const rope_theta = config.layerRopeEffectiveTheta(layer);
         const offset = positionOffset(seq_len, total, decode_context);
@@ -8479,6 +8487,10 @@ fn decoderBlockImpl(
         const q_scale = if (config.global_head_dim != 0) @sqrt(@as(f32, @floatFromInt(head_dim))) else 1.0;
         fused_q_rope = try maybeApplyQKHeadNormRope(cb, allocator, config, Q, total, num_heads * head_dim, layer, "q", head_dim, rope_dim, rope_theta, config.rope_freq_scale, offset, total, consecutive_pairs, q_scale, &name_buf);
         if (fused_q_rope == null) break :fused_blk;
+        if (fuse_queries_only) {
+            qk_already_roped = true;
+            break :fused_blk;
+        }
         fused_k_rope = try maybeApplyQKHeadNormRope(cb, allocator, config, K, total, num_kv_heads * head_dim, layer, "k", head_dim, rope_dim, rope_theta, config.rope_freq_scale, offset, total, consecutive_pairs, 1.0, &name_buf);
         if (fused_k_rope == null) {
             if (fused_q_rope) |tensor| freeTensorWithCleanup(cb, tensor, raw_overrides.cleanup);
