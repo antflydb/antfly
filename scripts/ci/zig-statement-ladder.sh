@@ -402,6 +402,7 @@ for required in \
     "retained read client search cohort drains a statement owner after the last shared pin" \
     "retained read client search cohort keeps one pin when its completed prefix advances" \
     "retained read client search cohort bounds completed prefix refresh to one Raft mount" \
+    "scan profiling separates elapsed and same thread CPU" \
     "history preflight pairs the latest completion with its own attempts" \
     "worker IO counters measure span deltas across wrap" \
     "projected root fields evaluate hourly scan predicates without scratch allocations" \

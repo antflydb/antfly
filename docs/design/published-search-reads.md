@@ -369,6 +369,15 @@ For paced runs also reconstruct admission at the intended three-to-one
 mix from the raw latencies. This checks whether missed slots masked a
 slow stream. Keep `--layout balanced` as a separate control.
 
+For diagnostic runs with `ANTFLY_SLOW_OPERATION_MS=0`, compare
+`temporal_scan.scan.cpu` with the elapsed time of each phase on that
+same operation. This splits worker CPU into ordinal lookup, visibility
+and loading, filtering and folding, and remaining cursor and page work.
+The CPU parts sum to `thread_cpu_ns`. A missing clock or interrupted
+sample leaves the breakdown unavailable. Page timings stay in internal
+diagnostics because even the number of scanned pages can disclose rows
+excluded by policy. Use ordinary logging for performance comparisons.
+
 Capture setup, sampled and teardown host load. Sample competing processes
 every second independently of disk walks and write progress. The resource
 sampler runs every ten writes and records missed samples when its only

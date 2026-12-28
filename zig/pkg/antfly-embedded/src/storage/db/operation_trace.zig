@@ -545,12 +545,85 @@ pub const ScanPhases = struct {
     filter_and_fold_ns: u64 = 0,
     cursor_and_other_ns: u64 = 0,
 
+    cpu: ?Cpu = null,
+
+    const Clock = struct {
+        wall: u64,
+        cpu: ?u64,
+    };
+
+    const Cpu = struct {
+        directory_ns: u64 = 0,
+        visibility_and_load_ns: u64 = 0,
+        filter_and_fold_ns: u64 = 0,
+        cursor_and_other_ns: u64 = 0,
+
+        fn observe(self: *@This(), a: Clock, b: Clock, c: Clock, d: Clock) bool {
+            const start = a.cpu orelse return false;
+            const mapped = b.cpu orelse return false;
+            const loaded = c.cpu orelse return false;
+            const finished = d.cpu orelse return false;
+            if (start > mapped or mapped > loaded or loaded > finished) return false;
+            self.directory_ns +|= mapped - start;
+            self.visibility_and_load_ns +|= loaded - mapped;
+            self.filter_and_fold_ns +|= finished - loaded;
+            return true;
+        }
+    };
+
+    /// Page-level thread clocks are diagnostic work. Limit them to runs
+    /// explicitly configured to capture every operation.
+    pub fn init() @This() {
+        return .{ .cpu = if (threshold() == 0) .{} else null };
+    }
+
+    pub fn mark(self: *const @This()) Clock {
+        return .{ .wall = time.monotonicNs(), .cpu = if (self.cpu != null) time.threadCpuNs() else null };
+    }
+
+    pub fn page(self: *@This(), a: Clock, b: Clock, c: Clock, d: Clock) void {
+        self.directory_ns +|= b.wall -| a.wall;
+        self.visibility_and_load_ns +|= c.wall -| b.wall;
+        self.filter_and_fold_ns +|= d.wall -| c.wall;
+        if (self.cpu) |*cpu| if (!cpu.observe(a, b, c, d)) {
+            self.cpu = null;
+        };
+    }
+
+    fn report(self: @This(), thread_ns: ?u64) @This() {
+        var sample = self;
+        if (sample.cpu) |*cpu| {
+            const accounted = cpu.directory_ns +| cpu.visibility_and_load_ns +| cpu.filter_and_fold_ns;
+            if (thread_ns == null or thread_ns.? < accounted) {
+                sample.cpu = null;
+            } else cpu.cursor_and_other_ns = thread_ns.? - accounted;
+        }
+        return sample;
+    }
+
     pub fn finish(self: *@This(), elapsed: u64, opens: usize, seeks: usize) void {
         self.directory_opens = opens;
         self.directory_seeks = seeks;
         self.cursor_and_other_ns = elapsed -| self.directory_ns -| self.visibility_and_load_ns -| self.filter_and_fold_ns;
     }
 };
+
+test "scan profiling separates elapsed and same thread CPU" {
+    var measurements = ScanPhases{ .cpu = .{} };
+    measurements.page(.{ .wall = 2, .cpu = 50 }, .{ .wall = 300, .cpu = 70 }, .{ .wall = 350, .cpu = 80 }, .{ .wall = 600, .cpu = 100 });
+    measurements.page(.{ .wall = 700, .cpu = 110 }, .{ .wall = 900, .cpu = 120 }, .{ .wall = 940, .cpu = 122 }, .{ .wall = 960, .cpu = 126 });
+    measurements.finish(1000, 1, 2);
+    const sample = measurements.report(100);
+    try std.testing.expectEqual(498, sample.directory_ns);
+    try std.testing.expectEqual(90, sample.visibility_and_load_ns);
+    try std.testing.expectEqual(270, sample.filter_and_fold_ns);
+    try std.testing.expectEqual(142, sample.cursor_and_other_ns);
+    try std.testing.expectEqualDeep(ScanPhases.Cpu{ .directory_ns = 30, .visibility_and_load_ns = 12, .filter_and_fold_ns = 24, .cursor_and_other_ns = 34 }, sample.cpu.?);
+    try std.testing.expect(measurements.report(null).cpu == null);
+    try std.testing.expect(measurements.report(65).cpu == null);
+    measurements.page(.{ .wall = 970, .cpu = 128 }, .{ .wall = 980, .cpu = null }, .{ .wall = 990, .cpu = 131 }, .{ .wall = 999, .cpu = 134 });
+    try std.testing.expect(measurements.report(100).cpu == null);
+}
 
 /// Non-overlapping time spent rebuilding one generation during one turn.
 /// Count setup and teardown even for a yielded page. No row or index name
@@ -767,7 +840,7 @@ pub const Span = struct {
             .recovery = self.recovery,
             .repair = self.repair,
             .commit = self.commit,
-            .scan = self.scan,
+            .scan = if (self.scan) |scan| scan.report(cpu) else null,
         });
         flight.logEvent("{s}", .{line});
     }

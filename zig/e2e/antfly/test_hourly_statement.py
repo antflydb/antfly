@@ -1799,6 +1799,25 @@ COMMIT_FIELDS = (
 )
 
 
+SCAN_DURATIONS = (
+    "directory_ns",
+    "visibility_and_load_ns",
+    "filter_and_fold_ns",
+    "cursor_and_other_ns",
+)
+
+
+def scan_cpu_sample(scan, thread_ns):
+    cpu = scan.get("cpu")
+    if not isinstance(cpu, dict) or type(thread_ns) is not int:
+        return None
+    if not all(type(cpu.get(k)) is int and 0 <= cpu[k] < 2**64 for k in SCAN_DURATIONS):
+        return None
+    if sum(cpu[k] for k in SCAN_DURATIONS) != thread_ns:
+        return None
+    return {k: cpu[k] for k in SCAN_DURATIONS}
+
+
 def slow_operation_summary(stream, *, pair_commit=False):
     # Keep the CPU, wall and wait measurements from the *same* event.
     # Never aggregate across statements to infer critical path attribution.
@@ -1867,13 +1886,13 @@ def slow_operation_summary(stream, *, pair_commit=False):
                         "pages",
                         "directory_opens",
                         "directory_seeks",
-                        "directory_ns",
-                        "visibility_and_load_ns",
-                        "filter_and_fold_ns",
-                        "cursor_and_other_ns",
+                        *SCAN_DURATIONS,
                     )
                     if type(scan.get(name)) is int and 0 <= scan[name] < 2**64
                 }
+                cpu = scan_cpu_sample(scan, sample.get("thread_cpu_ns"))
+                if cpu is not None:
+                    sample["scan"]["cpu"] = cpu
             sample.update(
                 execution_timings(
                     {
@@ -2025,6 +2044,27 @@ def test_scan_diagnostics_keep_one_complete_operation():
     }
 
 
+def test_scan_cpu_requires_complete_phases_from_the_reported_thread():
+    cpu = dict(zip(SCAN_DURATIONS, (40, 10, 60, 20), strict=True))
+
+    def sample(thread_ns, **overrides):
+        record = dict(
+            event="slow_operation",
+            operation="temporal_scan",
+            wall_ns=1000,
+            thread_cpu_ns=thread_ns,
+            scan=dict(cpu={**cpu, **overrides}),
+        )
+        return slow_operation_summary([json.dumps(record)])["temporal_scan"]["scan"]
+
+    assert sample(130, path="unrelated") == {"cpu": cpu}
+    assert sample(None) == {}
+    assert sample(129) == {}
+    assert sample(131) == {}
+    assert sample(130, directory_ns=None) == {}
+    assert sample(91, directory_ns=True) == {}
+
+
 def test_queued_worker_dominates_shorter_inclusive_operation():
     base = {"event": "slow_operation", "operation": "consensus_apply"}
     delayed = {
@@ -2146,16 +2186,10 @@ def check_operation_logs(path, table_name, shards):
                     <= phases["pages"]
                     <= record["rows_scanned"]
                 )
-                measured = sum(
-                    phases[key]
-                    for key in (
-                        "directory_ns",
-                        "visibility_and_load_ns",
-                        "filter_and_fold_ns",
-                        "cursor_and_other_ns",
-                    )
-                )
+                measured = sum(phases[key] for key in SCAN_DURATIONS)
                 assert 0 <= measured <= record["wall_ns"]
+                if phases.get("cpu") is not None:
+                    assert scan_cpu_sample(phases, record["thread_cpu_ns"]) is not None
                 assert record["statement_id"] in admitted
                 assert record["shard"] > 0
                 scans[record["statement_id"]].add(record["shard"])

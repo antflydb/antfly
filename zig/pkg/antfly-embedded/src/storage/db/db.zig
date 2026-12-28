@@ -67856,9 +67856,9 @@ pub const DB = struct {
                     // Include an interrupted page. Its directory can open
                     // before a later cancellation or a visibility failure.
                     if (timed) collector.phases.pages +|= 1;
-                    const started = if (timed) platform_time.monotonicNs() else 0;
+                    const started = if (timed) collector.phases.mark() else undefined;
                     const mapped = try collector.directory.lookupOrdered(page_alloc, collector.keys[0..collector.used]);
-                    const mapped_at = if (timed) platform_time.monotonicNs() else 0;
+                    const mapped_at = if (timed) collector.phases.mark() else undefined;
                     var included: usize = 0;
                     for (mapped, 0..) |entry, i| {
                         const ordinal = entry orelse return error.IdentityReadGenerationChanged;
@@ -67879,7 +67879,7 @@ pub const DB = struct {
                         try @import("privacy_read.zig").requireUnprotectedPrimary(view.db, page_alloc);
                         break :blk collector.bodies[0..included];
                     } else try loadStoredSearchDocumentsManyAt(view.db, page_alloc, keys, &view.request, null, .{ .txn = view.txn, .schema = view.schema });
-                    const loaded_at = if (timed) platform_time.monotonicNs() else 0;
+                    const loaded_at = if (timed) collector.phases.mark() else undefined;
                     for (keys, docs, collector.ordinals[0..included]) |id, value, ordinal| {
                         try collector.pin.validateCurrent();
                         const temp = collector.scratch.allocator();
@@ -67899,11 +67899,7 @@ pub const DB = struct {
                         try collector.accept(id, ordinal, doc);
                     }
                     if (collector.batch) |*projected| try projected.drain(collector.fold.?);
-                    if (timed) {
-                        collector.phases.directory_ns +|= mapped_at -| started;
-                        collector.phases.visibility_and_load_ns +|= loaded_at -| mapped_at;
-                        collector.phases.filter_and_fold_ns +|= platform_time.monotonicNs() -| loaded_at;
-                    }
+                    if (timed) collector.phases.page(started, mapped_at, loaded_at, collector.phases.mark());
                     collector.used = 0;
                     collector.canonical = true;
                     collector.input_bytes = 0;
@@ -67949,6 +67945,7 @@ pub const DB = struct {
                 .batch = if (histograms) |fold| try Batch.init(a, fold, &predicates) else null,
                 .membership = membership,
                 .fold = histograms,
+                .phases = if (histograms != null) .init() else .{},
                 .alloc = a,
                 .scratch = .init(a),
                 .pending = .init(a),
