@@ -40,6 +40,7 @@ from recovery.key_dependency import (
     managed_descriptors,
     managed_envelope_bindings,
     MANAGED_CIPHERS,
+    valid_name,
 )
 from recovery.managed_generations import JOURNAL_LOCKS, LITE_STAGE, require_idle
 from recovery.tenant_backups import identifier
@@ -105,12 +106,26 @@ def _check_member(path, info):
         require_idle(Path(os.fsdecode(path)), file_generation(info), allow_payload=True)
 
 
-def _generation(directory, visit_file=None):
+def _generation(directory, visit_file=None, *, visit_table=None):
+    table_dir = os.fsencode(directory / "embedded/tables")
+    prefix = table_dir + os.fsencode(os.sep)
+
+    def visit(path, info):
+        # Native generations are flat. A retained copy in a subdirectory
+        # contributes to the tree digest but has no catalog dependency row.
+        if path.endswith(b".aflite") and path.startswith(prefix):
+            if os.path.dirname(path) != table_dir:
+                raise ValueError("untracked_managed_generation")
+            if visit_table is not None:
+                visit_table(os.fsdecode(os.path.basename(path)), info)
+        if visit_file is not None:
+            visit_file(path, info)
+
     return root_generation(
         directory,
         (1 << 63) - 1,
         independent=True,
-        visit_file=visit_file,
+        visit_file=visit,
         check_member=_check_member,
     )
 
@@ -451,6 +466,21 @@ def _collect(name, table, secret, reclaimed):
     )
 
 
+def _catalog_names(db, secret):
+    if lifecycle.migration_reservations(db, secret):
+        raise ValueError("pending plaintext migration")
+    rows = db.list_tables()
+    if not isinstance(rows, (list, tuple)):
+        raise ValueError("invalid managed table inventory")
+    names = set()
+    for name in rows:
+        if not valid_name(name) or name in names:
+            raise ValueError("invalid managed table inventory")
+        names.add(name)
+    names.discard("default")
+    return names
+
+
 def inspect(
     directory,
     options,
@@ -486,30 +516,23 @@ def inspect(
 
     # A later table can take minutes to authenticate. Pin earlier files
     # across that work and SDK close using the two existing metadata walks.
-    table_dir = os.fsencode(directory / "embedded/tables")
     generations = {}
 
-    def observe(path, info):
-        if path.endswith(b".aflite") and os.path.dirname(path) == table_dir:
-            generations[path] = file_generation(info)
+    def observe(name, info):
+        generations[name] = file_generation(info)
 
-    def confirm(path, info):
-        if path.endswith(b".aflite") and os.path.dirname(path) == table_dir:
-            before = generations.pop(path, None)
-            after = file_generation(info)
-            # An offline inventory opens active and retained children read-only.
-            if before != after:
-                raise ValueError("managed generation changed during inspection")
+    def confirm(name, info):
+        # An offline inventory opens active and retained children read-only.
+        if generations.pop(name, None) != file_generation(info):
+            raise ValueError("managed generation changed during inspection")
 
-    _generation(directory, observe)
+    _generation(directory, visit_table=observe)
     reclaimed = tuple(reclaimed)
     approved = _completed_reclaims(reclaimed, secret, store, sources)
     with lifecycle.open_offline(
         directory, mount or {}, options, secret, check_store
     ) as db:
-        if db.pending_plaintext_migrations(operator_secret=secret):
-            raise ValueError("pending plaintext migration")
-        names = set(db.list_tables()) - {"default"}
+        names = _catalog_names(db, secret)
         managed, ordinary = managed_table_inventory(
             dict(
                 tables=list(names.difference(ordinary_tables)),
@@ -527,6 +550,10 @@ def inspect(
             name: _collect(name, db.protected_table(name), secret, approved)
             for name in managed
         }
+        # The file walk cannot detect an ordinary table or a migration
+        # reservation added while another table's predecessors were read.
+        if _catalog_names(db, secret) != names:
+            raise ValueError("managed table inventory changed during inspection")
     if not tables or approved:
         raise ValueError("missing managed table or unmatched reclaim approval")
     receipt = dict(
@@ -536,9 +563,9 @@ def inspect(
         ordinary_tables=ordinary,
     )
     # Exhaust the descriptor walk, including its final coverage check.
-    for _ in _components(directory, receipt):
+    for _ in _components(receipt, generations.keys()):
         pass
-    receipt["generation"] = _generation(directory, confirm).digest.hex()
+    receipt["generation"] = _generation(directory, visit_table=confirm).digest.hex()
     if generations:
         raise ValueError("managed generation changed during inspection")
     check_store()
@@ -576,7 +603,7 @@ def _check_reclaims(name, row):
             successors.add(item["file_id"])
 
 
-def _components(directory, receipt):
+def _components(receipt, observed_files):
     tables = receipt["tables"]
     descriptors = managed_descriptors(
         [dict(row["active"], table=name) for name, row in tables.items()],
@@ -685,11 +712,13 @@ def _components(directory, receipt):
                     *managed_envelope_bindings(item["key_dependencies"]),
                 ),
             )
-    if files != {p.name for p in (directory / "embedded/tables").glob("*.aflite")}:
+    # Use the census from the pinned tree walk. A second directory listing
+    # can observe a different generation or silently omit unreadable entries.
+    if files != observed_files:
         raise ValueError("managed file coverage mismatch")
 
 
-def _verified_generation(directory, envelopes):
+def _verified_generation(directory, envelopes, table_files=None):
     # The embedded table inventory covers Lite generations. The surrounding
     # directory keys have independent local audit rows and key providers.
     def check(path, info):
@@ -702,7 +731,11 @@ def _verified_generation(directory, envelopes):
         if digest_pinned([(key, file_generation(info))]) != expected:
             raise ValueError("changed managed root envelope")
 
-    return _generation(directory, check)
+    def observe(name, _info):
+        if table_files is not None:
+            table_files.add(name)
+
+    return _generation(directory, check, visit_table=observe)
 
 
 def reconcile(pins, sources, fleet, inventory_dir, report, *, observations=pin_file):
@@ -723,7 +756,8 @@ def reconcile(pins, sources, fleet, inventory_dir, report, *, observations=pin_f
         doc = read_verified_document(
             receipt_pins, pin["sha256"], "changed managed receipt"
         )
-        generation = _verified_generation(directory, envelopes)
+        table_files = set()
+        generation = _verified_generation(directory, envelopes, table_files)
         sources.append((directory, generation))
         if (
             type(doc["version"]) is not int
@@ -736,7 +770,7 @@ def reconcile(pins, sources, fleet, inventory_dir, report, *, observations=pin_f
             != pin["tables"]
         ):
             raise ValueError("stale managed directory or policy")
-        for components, resource, bindings in _components(directory, doc):
+        for components, resource, bindings in _components(doc, table_files):
             fleet.envelope_bindings.extend(bindings)
             fleet.components(
                 RetainedDependencies(components, True),

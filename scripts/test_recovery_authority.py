@@ -116,6 +116,16 @@ def test_managed_directory_refuses_unpublished_private_generation(tmp_path, memb
         managed.inspect(tmp_path, {}, bytes(32))
 
 
+def test_managed_inspection_refuses_nested_lite_copies_before_open(tmp_path):
+    from recovery import managed
+
+    archive = tmp_path / "embedded/tables/retained"
+    archive.mkdir(parents=True)
+    (archive / "2.aflite").write_bytes(b"retained predecessor")
+    with pytest.raises(ValueError, match="untracked_managed_generation"):
+        managed.inspect(tmp_path, {}, bytes(32))
+
+
 @pytest.mark.parametrize("fault", ["short", "link", "symlink"])
 def test_provider_download_requires_exact_private_file(tmp_path, fault):
     archive = tmp_path / "retained.afe"

@@ -1601,8 +1601,13 @@ def test_invalid_native_migration_target_never_pins_a_plan(tmp_path, invalid):
         source_sha256="ea" * 32,
     )
     checkpoint = tmp_path / "receipt"
+    expected = (
+        "invalid lifecycle table"
+        if "table" in invalid
+        else "invalid migration target or source"
+    )
     for dry_run in [True, False]:
-        with pytest.raises(ValueError, match="invalid migration target or source"):
+        with pytest.raises(ValueError, match=expected):
             advance(
                 None,
                 dict(plan, **invalid),
@@ -4394,7 +4399,45 @@ def test_managed_inspection_rechecks_embedded_mount(tmp_path, monkeypatch, bound
     assert db.configure_protected_tables.call_count == int(
         boundary in {"configure", "coverage"}
     )
-    assert db.list_tables.call_count == int(boundary == "coverage")
+    assert db.list_tables.call_count == 2 * int(boundary == "coverage")
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing", "duplicate", "published", "reservation", "reordered"]
+)
+def test_managed_inspection_rechecks_table_coverage(
+    tmp_path, monkeypatch, fault, rewrap_table
+):
+    from recovery import managed
+
+    tables = tmp_path / "embedded/tables"
+    tables.mkdir(parents=True)
+    (tables / "2.aflite").touch()
+    af, db = Mock(), Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    db.protected_table.return_value = rewrap_table
+    before, after = ["default", "docs"], ["docs", "default"]
+    jobs = [[], []]
+    if fault == "missing":
+        jobs[0] = None
+    elif fault == "duplicate":
+        before.append("docs")
+    elif fault == "published":
+        after.append("other")
+    elif fault == "reservation":
+        # The catalog can reserve the target before creating its first file.
+        jobs[1] = [
+            dict(table="other", table_id=3, file_id="aa" * 16, stage_id="bb" * 16)
+        ]
+    db.pending_plaintext_migrations.side_effect = jobs
+    db.list_tables.side_effect = [before, after]
+    if fault == "reordered":
+        receipt = managed.inspect(tmp_path, {}, bytes(32))
+        assert list(receipt["tables"]) == ["docs"]
+    else:
+        with pytest.raises(ValueError, match="migration|managed table inventory"):
+            managed.inspect(tmp_path, {}, bytes(32))
 
 
 @pytest.mark.parametrize("boundary", ["repin", "close"])
@@ -4626,6 +4669,41 @@ def test_invalid_rotation_cannot_strand_earlier_members(tmp_path, monkeypatch, i
     later.write_text(json.dumps(dict(rotation(), field_key_id="é" * 512)))
     assert call("--dry-run")["phase"] == "planned"
     assert not list(state.iterdir())
+
+
+@pytest.mark.parametrize("kind", ["recover", "retire", "rotate", "rewrap"])
+@pytest.mark.parametrize(
+    "name", ["default", "docs\x00suffix", "é" * 513], ids=("default", "nul", "size")
+)
+def test_fleet_requires_named_table_before_dispatch(
+    tmp_path, monkeypatch, kind, name, rewrap_table
+):
+    import managed_fleet
+
+    call, _, state = mock_fleet(tmp_path)
+    if kind == "rotate":
+        plan = rotation()
+    elif kind == "rewrap":
+        plan = rewrap_plan(rewrap_table, secrets.token_bytes(32), "file", "new")
+    else:
+        plan = dict(
+            operation=kind,
+            table="docs",
+            expected_file_id="ab" * 16,
+            version=None,
+            envelope_sha256="cd" * 32,
+        )
+    target = tmp_path / "rotate"
+    target.write_text(json.dumps(dict(plan, table=name)))
+    step = Mock(side_effect=AssertionError("attempted to open invalid member"))
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    for flags in [("--dry-run",), ()]:
+        with pytest.raises(ValueError, match="invalid lifecycle table"):
+            call(*flags)
+        assert not list(state.iterdir())
+    step.assert_not_called()
+    target.write_text(json.dumps(dict(plan, table="é" * 512)))
+    assert call("--dry-run")["phase"] == "planned"
 
 
 def test_fleet_preflight_checks_entire_roster_before_mutation(tmp_path, monkeypatch):

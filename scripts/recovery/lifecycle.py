@@ -98,12 +98,12 @@ def _validate(plan):
         kind in _FIELDS and set(plan) == _FIELDS[kind] | {"operation", "table"},
         "invalid lifecycle plan",
     )
-    for field in ("table", "source"):
-        if field in plan:
-            _require(
-                isinstance(plan[field], str) and plan[field].strip(),
-                "missing lifecycle target",
-            )
+    # Every operation opens a named managed table. Reject targets the
+    # catalog cannot own before approving a fleet or pinning a checkpoint.
+    _require(
+        valid_name(plan["table"]) and plan["table"] != "default",
+        "invalid lifecycle table",
+    )
     for field in (
         "expected_file_id",
         "operation_id",
@@ -150,8 +150,8 @@ def _validate(plan):
         )
     if kind == "migrate":
         _require(
-            valid_name(plan["table"])
-            and plan["table"] != "default"
+            isinstance(plan["source"], str)
+            and plan["source"].strip()
             and "\x00" not in plan["source"]
             and valid_nonempty_pin(plan["source_sha256"]),
             "invalid migration target or source",

@@ -4002,6 +4002,27 @@ def test_managed_directory_agrees_with_rekeyed_archive(
     assert "dependency_manifest" not in result
 
 
+def test_nested_managed_copy_requires_independent_evidence(managed_directory_receipt):
+    from recovery.generations import root_generation
+
+    files, receipt, reconcile = managed_directory_receipt
+    prior = receipt["tables"]["documents"]["retired"][0]
+    prior["file_wrapping_key_id"] = "retained"
+    prior["key_dependencies"]["file"]["key_reference"] = "retained"
+    assert reconcile()["status"] == evidence.CLEAR
+    # A retained copy sharing the active or retired basename is outside
+    # the flat catalog census. Even a fresh tree digest cannot attest its keys.
+    archive = files / "retained"
+    archive.mkdir()
+    (archive / "2.aflite").write_bytes(b"retained generation")
+    generation = root_generation(files.parent.parent, 4096, independent=True)
+    receipt["generation"] = generation.digest.hex()
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]
+    assert "dependency_manifest" not in result
+
+
 def test_unpublished_managed_generation_blocks_replay(managed_directory_receipt):
     files, _, reconcile = managed_directory_receipt
     assert reconcile()["status"] == evidence.DEPENDENCY
