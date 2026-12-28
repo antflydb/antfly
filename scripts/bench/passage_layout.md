@@ -122,18 +122,46 @@ below to zero. On other platforms these two switches default to zero.
 | --- | --- |
 | `ANTFLY_EXPERIMENT_ORDINAL_EXPAND=0` | Require at least 1/8 density within the selected ordinal span |
 | `ANTFLY_EXPERIMENT_ORDINAL_SCOPE=1` | Reuse positions across unrelated memtable writes when the pinned LSM view proves the index's ordinal key prefix is unaffected |
+| `ANTFLY_EXPERIMENT_ORDINAL_COMPACTION=1` | Request the scoped proof and preserve it across ordinary value-preserving LSM merges |
 | `ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=0` | Require reuse before filling an empty slot |
 | `ANTFLY_EXPERIMENT_ORDINAL_PARTIAL=1` | Gather missing positions from a partially valid window in batches of up to 256 and scatter back to request order |
 | `ANTFLY_EXPERIMENT_ORDINAL_TWO_WAY=1` | Probe a second slot for an existing match or a vacant slot before replacing the preferred entry |
 | `ANTFLY_EXPERIMENT_ORDINAL_MIB=64` or `128` | Raise the shared mapping ceiling from 32 MiB when the manager admits the directory. Payloads are charged as they become resident |
 
-The scoped identity includes the full immutable run version, namespace,
-encoded index prefix and ordered IDs of every pinned memtable that has any
-entry under that prefix. One lower-bound probe per table includes point
-tombstones. A compaction or restore that replaces the run version still
-invalidates the identity. Backends without a prefix proof and oversized
-identities fall back to the whole snapshot proof or an uncached read.
-Every request still computes its own authorized selection.
+The scoped identity includes the immutable run version, namespace, encoded
+index prefix and ordered IDs of all pinned memtables containing that prefix,
+including point tombstones. A new run version normally invalidates the proof.
+With ordinal compaction enabled, an ordinary merge can inherit the point-value
+identity of its final validated input version under the publication lock. This
+keeps a concurrent flush fenced even when the merge has to rebase. Splits, GC,
+flushes and restored backends acquire fresh identities. Full snapshot keys
+always track the physical version. Unsupported or oversized proofs fall back
+to a whole snapshot key or uncached reads. Every query computes its own
+authorized selection.
+
+Run the synthetic comparison from `zig/` after building
+`install-ordinal-lookup-bench`. Each group contributes 3,840 mappings
+split between two disjoint selections. The fixture warms them, consolidates
+the overlapping L0 runs and checks all returned IDs and cache hit counts
+under full, scoped and inherited proofs. It measures mapping resolution alone.
+Use `ANTFLY_BENCH_ORDINAL_MERGE_STRIDE=10` for two disjoint 10% selections
+instead of the default 50%. Setting the group count to 1,024 spans all
+2,048 slots of the 32 MiB cache.
+
+```sh
+ANTFLY_BENCH_ORDINAL_MERGE_GROUPS=64 ANTFLY_BENCH_ORDINAL_IO=1 \
+  ./zig-out/bin/ordinal-lookup-bench --test-filter 'bounded LSM consolidation'
+```
+
+For a server run, `ANTFLY_BENCH_ORDINAL_IO=1` logs numeric coverage for
+completed scans of at least 256 positions. Pass that log to
+`scripts/bench/passage_transition_io.py TIMELINE --ordinals LOG`. Groups
+use completion time. Proof changes compare consecutive observations of
+the same index on the same cache. The first observation, intervening
+indexes, unavailable proofs and busy trace locks give unknown comparisons.
+A changed proof can map to an empty slot. Slot outcomes count requested
+positions before partial recovery. Hits already include partial hits.
+No index names, keys, selections or IDs appear in the events.
 
 The `dense bulk-ingest populates primary ordinal windows through unrelated`
 test reads 4,096 IDs after each of five unrelated updates. With first fill
@@ -264,11 +292,14 @@ python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench
   ordinal_fill ordinal_expand ordinal_control
 ```
 
-All five cases clear inherited ordinal overrides and enable snapshot
-ranges and windows. The control explicitly disables all four treatments.
-The subsequent cases add expanded windows, first fill, the three-position
-cursor and the bounded prefix in succession. The third case matches the
-Linux defaults. All five use the same collection settings.
+The ordinal cases clear inherited ordinal overrides and enable snapshot
+ranges and windows. The five cases shown add expanded windows, first fill,
+the three-position cursor and the bounded prefix in succession. The third
+case matches Linux defaults. For the compaction comparison, omit the slot
+override and substitute `--cases ordinal_fill ordinal_scoped ordinal_preserved
+ordinal_preserved ordinal_scoped ordinal_fill`. The last two treatments
+use the prefix proof and then add inheritance. All cases use the same
+collection settings.
 The test-only slot mask scales the placement of ordinal mappings while
 leaving file pages, page size, memory accounting and eviction intact.
 Omit `--mapping-slots` to use the real cache capacity. The allowed override
@@ -732,6 +763,41 @@ anonymous RSS measure different quantities. Never add these values. A
 zero live count after close confirms that all tracked allocations were freed.
 The process may still retain allocator pages.
 
+### Measuring interference from a background merge
+
+`ANTFLY_EXPERIMENT_LSM_MERGE_PACING=1` checks foreground demand at
+the first optional merge input read and before each new batch of up to
+128 KiB or eight input requests across its streams. An oversized scalar
+block takes a batch of its own. A joined read is charged once. The check
+can delay each batch by up to 50 ms. Cancellation checks continue at row
+boundaries. Required merges retain their original policy. The control
+checks for foreground demand every 256 consumed entries.
+
+In a Linux cgroup with a known device limit, use the same stripped
+`ordinal-lookup-bench` for all arms. Set `ANTFLY_BENCH_DENSE_IO_DEVICE`
+to the actual device number from the cgroup. Run each arm in its own
+writable directory, then reverse their order.
+
+```sh
+export ANTFLY_BENCH_DENSE_IO_DEVICE=253:16 ANTFLY_BENCH_MERGE_IO=1
+for arm in solo rows paced paced rows solo; do
+    ANTFLY_BENCH_MERGE_SOLO=$([ "$arm" = solo ] && echo 1 || echo 0) \
+    ANTFLY_EXPERIMENT_LSM_MERGE_PACING=$([ "$arm" = paced ] && echo 1 || echo 0) \
+      ./zig-out/bin/ordinal-lookup-bench --test-filter 'persisted merge interference'
+done
+```
+
+Each arm verifies eviction on its own temporary files and checks 512
+cold random mapped reads with a deterministic order by default. Increase
+`ANTFLY_BENCH_MERGE_PROBES` to a power of two through 32,768 to span
+several device scheduling periods at higher IOPS. Both merge arms use
+grouped reads and consolidate two runs of 2,048 overlapping keys. All
+arms check the newest value for each key and reread the probe pages after
+the worker finishes. Foreground I/O covers both threads over the probe
+interval and overlaps total I/O. The repeat counters are separate.
+The fixture measures storage contention and reference correctness.
+It does not measure HBC ranking, end-to-end search or large-cache eviction.
+
 ### Forward merge reads
 
 The opt-in `ANTFLY_EXPERIMENT_LSM_MERGE_READS=1` experiment groups
@@ -755,6 +821,12 @@ ANTFLY_BENCH_DENSE_IO_DEVICE=253:16 ANTFLY_BENCH_MAINTENANCE_IO=1 \
   --cases collect merge_reads merge_reads collect --cycles 1 --rows 65536 \
   --filtered --transition-queries 128 --idle-ms 15000 --cycle-truth --check-order
 ```
+
+For a comparison with the same grouped reader and scratch settings, use
+`--cases merge_reads merge_paced merge_paced merge_reads`. In
+`passage_memory_crossover.py`, the independent flags are `--pace-merges`,
+`--ordinal-scope`, `--ordinal-compaction` and `--trace-ordinals`. Use traces
+for attribution and repeat without tracing for latency.
 
 The controlled fixture holds the initial replay boundary fixed. Run
 another comparison without `--cycle-truth` to check schedule sensitivity.

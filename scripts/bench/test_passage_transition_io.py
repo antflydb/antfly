@@ -16,10 +16,53 @@
 import json
 import unittest
 
-from passage_transition_io import maintenance_summary, transition_io, verify_intervals
+from passage_transition_io import (
+    maintenance_summary,
+    ordinal_summary,
+    transition_io,
+    verify_intervals,
+)
 
 
 class PhaseTests(unittest.TestCase):
+    def test_ordinal_misses_and_changed_proofs_are_independent(self):
+        def event(**changes):
+            row = dict(
+                end_unix_ns=4,
+                requested=10,
+                aligned=True,
+                proof_changed=True,
+                positions=dict(
+                    hit=1, empty=3, busy=0, different_source=0, conflict=0, incomplete=5
+                ),
+                hits=4,
+                partial=3,
+                ranges=1,
+                private_key="never return this",
+            )
+            row.update(changes)
+            return "test prefix ordinal_io " + json.dumps(row)
+
+        bounds = {"dense": (1, 5)}
+        result = ordinal_summary(
+            [event(), event(proof_changed=False), event(end_unix_ns=5)], bounds
+        )
+        self.assertNotIn("private_key", str(result))
+        raced = ordinal_summary([event(partial=6, hits=7)], bounds)
+        self.assertEqual(raced["dense"]["changed"]["hits"], 7)
+        self.assertEqual(result["dense"]["changed"]["empty"], 3)
+        self.assertEqual(result["dense"]["same"]["hits"], 4)
+        self.assertEqual(result["outside"]["changed"]["bypass"], 1)
+        for bad in (
+            dict(hits=5),
+            dict(requested=8),
+            dict(ranges=9),
+            dict(proof_changed=1),
+            dict(positions=None),
+        ):
+            with self.assertRaises(ValueError):
+                ordinal_summary([event(**bad)], bounds)
+
     def test_lsm_paths_do_not_double_count_shared_memory_or_device_bytes(self):
         def sample(a, b):
             return "maintenance_io " + json.dumps(

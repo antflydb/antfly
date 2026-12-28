@@ -18,6 +18,7 @@
 import argparse
 import json
 import math
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -32,7 +33,7 @@ def metric(row, name, *, floating=False):
     return value
 
 
-def transition_io(lines, maintenance=None):
+def transition_io(lines, maintenance=None, ordinals=None):
     """Read only allowlisted numeric fields and stop before the process restart."""
     # The original driver's idle-io.json is the query repeat after five quiet
     # minutes. Only its transition samples bracket the actual quiet period.
@@ -91,7 +92,69 @@ def transition_io(lines, maintenance=None):
         windows[name] = values
     if maintenance is not None:
         windows["maintenance"] = maintenance_summary(maintenance, bounds)
+    if ordinals is not None:
+        windows["ordinals"] = ordinal_summary(ordinals, bounds)
     return windows
+
+
+def ordinal_summary(lines, bounds):
+    """Group completed scans by phase. Slot state and proof changes can overlap."""
+    result = {}
+    reasons = ("hit", "empty", "busy", "different_source", "conflict", "incomplete")
+    for line in lines:
+        marker = "ordinal_io {"
+        if marker not in line:
+            continue
+        row = json.loads("{" + line.split(marker, 1)[1])
+        end = metric(row, "end_unix_ns")
+        requested = metric(row, "requested")
+        changed = row["proof_changed"]
+        aligned = row["aligned"]
+        if (
+            not end
+            or not requested
+            or type(aligned) is not bool
+            or (changed is not None and type(changed) is not bool)
+        ):
+            raise ValueError("invalid ordinal scan")
+        positions = row["positions"]
+        if positions is None and (aligned or changed is not None):
+            raise ValueError("uncached ordinal scan has a proof")
+        stats = {
+            k: metric(positions, k) if positions is not None else 0 for k in reasons
+        }
+        hits = metric(row, "hits")
+        partial = metric(row, "partial")
+        ranges = metric(row, "ranges")
+        bypass = requested - sum(stats.values())
+        if (
+            bypass < 0
+            or hits != stats["hit"] + partial
+            # Another caller can fill an empty or conflicting slot between
+            # the initial lookup and the partial recovery pass.
+            or partial > requested - bypass - stats["hit"]
+            or hits + ranges > requested
+        ):
+            raise ValueError("inconsistent ordinal coverage")
+        phase = next(
+            (name for name, (lo, hi) in bounds.items() if lo <= end < hi), "outside"
+        )
+        proof = "unknown" if changed is None else "changed" if changed else "same"
+        group = result.setdefault(phase, {}).setdefault(proof, {})
+        stats.update(
+            scans=1,
+            requested=requested,
+            bypass=bypass,
+            hits=hits,
+            partial=partial,
+            ranges=ranges,
+            aligned_scans=int(aligned),
+        )
+        for key, count in stats.items():
+            group[key] = group.get(key, 0) + count
+    if not result:
+        raise ValueError("no ordinal events recorded")
+    return result
 
 
 def add_lsm_detail(group, event):
@@ -233,11 +296,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--maintenance", type=Path, help="Worker log on the same Unix clock"
     )
+    parser.add_argument(
+        "--ordinals", type=Path, help="ANTFLY_BENCH_ORDINAL_IO log on the same clock"
+    )
     args = parser.parse_args()
-    with args.timeline.open() as source:
-        if args.maintenance:
-            with args.maintenance.open() as log:
-                result = transition_io(source, log)
-        else:
-            result = transition_io(source)
+    with args.timeline.open() as source, ExitStack() as stack:
+        maintenance = (
+            stack.enter_context(args.maintenance.open()) if args.maintenance else None
+        )
+        ordinals = stack.enter_context(args.ordinals.open()) if args.ordinals else None
+        result = transition_io(source, maintenance, ordinals)
         print(json.dumps(result, allow_nan=False))

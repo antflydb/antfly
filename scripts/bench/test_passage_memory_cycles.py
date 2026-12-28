@@ -130,19 +130,26 @@ class MemoryCycles(unittest.TestCase):
             ),
         )
 
-    def test_merge_flags_are_independent_in_all_four_cases(self):
+    def test_merge_flags_are_independent_in_all_cases(self):
         reads = "ANTFLY_EXPERIMENT_LSM_MERGE_READS"
         scratch = "ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH"
-        inherited = {reads: "1", scratch: "1", "other": "keep"}
+        pacing = "ANTFLY_EXPERIMENT_LSM_MERGE_PACING"
+        inherited = {reads: "1", scratch: "1", pacing: "1", "other": "keep"}
         for name, x, y in (
             ("collect", "0", "0"),
             ("merge_reads", "1", "0"),
+            ("merge_paced", "1", "0"),
             ("merge_scratch", "0", "1"),
             ("merge_both", "1", "1"),
         ):
             self.assertEqual(
                 merge_environment(inherited, name),
-                {reads: x, scratch: y, "other": "keep"},
+                {
+                    reads: x,
+                    scratch: y,
+                    pacing: str(int(name == "merge_paced")),
+                    "other": "keep",
+                },
             )
         self.assertEqual(inherited[scratch], "1")
 
@@ -307,7 +314,15 @@ class MemoryCycles(unittest.TestCase):
             "ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS": "0",
             "OTHER": "1",
         }
-        switches = ("EXPAND", "FIRST_FILL", "INTERLEAVED", "WINDOW_PREFIX")
+        switches = (
+            "EXPAND",
+            "FIRST_FILL",
+            "INTERLEAVED",
+            "WINDOW_PREFIX",
+            "SCOPE",
+            "COMPACTION",
+        )
+        base[prefix + "COMPACTION"] = "1"
         cases = ("control", "expand", "fill", "cursor", "prefix")
         for enabled, case in enumerate(cases):
             with self.subTest(case=case):
@@ -324,6 +339,11 @@ class MemoryCycles(unittest.TestCase):
                     },
                 )
         self.assertIs(ordinal_environment(base, "collect"), base)
+        control = ordinal_environment(base, "ordinal_fill")
+        scoped = ordinal_environment(base, "ordinal_scoped")
+        merged = ordinal_environment(base, "ordinal_preserved")
+        self.assertEqual(scoped, control | {prefix + "SCOPE": "1"})
+        self.assertEqual(merged, scoped | {prefix + "COMPACTION": "1"})
 
     def test_filtered_transition_requires_complete_counter_and_reference_evidence(self):
         phases = ("indexed", "idle", "intervention", "reopened", "warm")

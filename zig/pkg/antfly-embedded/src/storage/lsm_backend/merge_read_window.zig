@@ -25,6 +25,10 @@ loaded: usize = 0,
 /// Only whole forward scans opt in. The caller keeps the same backing file
 /// for this window's lifetime. Returned bytes expire at the next read.
 pub fn read(self: *Window, reader: anytype, base: usize, blocks: anytype, index: usize) !?[]const u8 {
+    return self.readPaced(reader, base, blocks, index, null);
+}
+
+pub fn readPaced(self: *Window, reader: anytype, base: usize, blocks: anytype, index: usize, pacer: anytype) !?[]const u8 {
     if (self.buffer.len == 0) return null;
     const block = blocks[index].window;
     const start: usize = block.physicalRelativeOffset();
@@ -43,6 +47,9 @@ pub fn read(self: *Window, reader: anytype, base: usize, blocks: anytype, index:
         extent += size;
     }
     if (extent == len) return null;
+    if (comptime @TypeOf(pacer) != @TypeOf(null)) {
+        if (pacer) |p| try p.beforeRead(extent);
+    }
     self.loaded = 0;
     reader.readRangeInto(try std.math.add(u64, base, start), self.buffer[0..extent]) catch |err| {
         // A reader may need another allocation for aligned I/O or to
