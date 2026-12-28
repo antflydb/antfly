@@ -16715,14 +16715,17 @@ pub const DataServer = struct {
         const class = try artifactPublicationClass(self.alloc, namespace, command, require_control);
         const attempt_work = if (raft_work) |work| encodeRaftWork(group_id, work) else authored_work;
         const proposal = (try self.artifact_publication_queue.reserveForWork(io, self.alloc, group_id, namespace, command, class, attempt_work, receipt)) orelse return;
-        errdefer self.artifact_publication_queue.release(io, proposal);
         errdefer if (receipt) |out| {
             out.release();
             out.* = .{};
         };
-        const job = try self.alloc.create(ArtifactPublicationJob);
-        errdefer self.alloc.destroy(job);
+        const job = self.alloc.create(ArtifactPublicationJob) catch |err| {
+            self.artifact_publication_queue.release(io, proposal);
+            return err;
+        };
         job.* = .{ .server = self, .proposal = proposal, .io = io, .raft_work = raft_work, .work_token = quepaxa_work, .scheduled = scheduled };
+        errdefer deinitArtifactPublicationJob(job);
+        if (class == .producer and self.artifact_publication_queue.followGeneration(io, proposal, job)) return;
         try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = runArtifactPublicationJob, .deinit = deinitArtifactPublicationJob });
     }
 
@@ -16763,14 +16766,43 @@ pub const DataServer = struct {
         work_token: ?@import("quepaxa_table.zig").WorkToken = null,
         scheduled: ?DeferredWork = null,
         work_fence: ?antfly.metadata_api.CatalogRouteFence = null,
+
+        /// Complete one attempt and transfer the following task, if any,
+        /// into the current worker. Upload handoff moves the entire slot.
+        fn advance(self: *ArtifactPublicationJob) bool {
+            if (!self.owns_proposal) return false;
+            self.owns_proposal = false;
+            const server = self.server;
+            if (self.table_name) |name| server.alloc.free(name);
+            const raw = server.artifact_publication_queue.finishAndTakeNext(self.io, self.proposal, self.observed) orelse return false;
+            const next: *ArtifactPublicationJob = @ptrCast(@alignCast(raw));
+            self.* = next.*;
+            server.alloc.destroy(next);
+            return true;
+        }
     };
 
     fn runArtifactPublicationJob(ptr: *anyopaque) !void {
-        return runArtifactPublicationJobInner(ptr) catch |err| {
-            const job: *ArtifactPublicationJob = @ptrCast(@alignCast(ptr));
-            std.log.debug("artifact publication proposal deferred group_id={d} chunk={d} error={s}", .{ job.proposal.group_id, job.next_chunk, @errorName(err) });
-            return err;
-        };
+        const job: *ArtifactPublicationJob = @ptrCast(@alignCast(ptr));
+        var completed: usize = 0;
+        while (true) {
+            runArtifactPublicationJobInner(job) catch |err| {
+                std.log.debug("artifact publication proposal deferred group_id={d} chunk={d} error={s}", .{ job.proposal.group_id, job.next_chunk, @errorName(err) });
+                return err;
+            };
+            if (!job.advance()) return;
+            completed += 1;
+            // Let other owners run between bursts. If the executor is
+            // full, retain the admitted page and make progress in place.
+            if (completed == 4) {
+                const server = job.server;
+                const runtime = server.backend_runtime orelse return error.Canceled;
+                if (!runtime.durable_jobs.isAccepting()) return error.Canceled;
+                const owner = try server.dataServerBackgroundOwnerId(runtime);
+                if (submitArtifactPublicationSuccessor(job, runtime, owner)) return;
+                completed = 0;
+            }
+        }
     }
 
     fn artifactPublicationRoute(cancellation: *const antfly.raft.transport.http_common.RequestCancellation, local_only: bool) DataRaftBatchRoute {
@@ -17287,12 +17319,10 @@ pub const DataServer = struct {
 
     fn deinitArtifactPublicationJob(ptr: *anyopaque) void {
         const job: *ArtifactPublicationJob = @ptrCast(@alignCast(ptr));
-        const self = job.server;
-        if (job.owns_proposal) {
-            if (job.table_name) |name| self.alloc.free(name);
-            self.artifact_publication_queue.finish(job.io, job.proposal, job.observed);
-        }
-        self.alloc.destroy(job);
+        // A failed or canceled append cannot release a later page for
+        // execution. Publish abandonment for every dependent attempt.
+        while (job.advance()) {}
+        job.server.alloc.destroy(job);
     }
 
     const CompletionRecoveryJob = struct {
@@ -78342,6 +78372,99 @@ fn implementationTests() type {
                 .free_admin_snapshot = CatalogProbe.free,
                 .admin_snapshot_with_budget = CatalogProbe.adminWithBudget,
             };
+            {
+                // Only one worker is available. A selection must follow its
+                // own append without occupying a second worker or overtaking
+                // it. Other generations remain independently schedulable.
+                const local = @import("antfly_local_sources");
+                const publication = local.storage_db_artifact_publication;
+                const generations = local.storage_db_artifact_chunk_generation;
+                const chunks = local.storage_db_artifact_chunk_manifest;
+                const codec = local.storage_db_artifact_publication_transport_codec;
+                const scope = try chunks.keyAlloc(alloc, "doc", "units");
+                defer alloc.free(scope);
+                const empty = chunks.Builder.init().finish();
+                var command: publication.Command = .{
+                    .mode = .append_chunks,
+                    .producer_kind = .enrichment,
+                    .namespace = @splat(1),
+                    .authority_epoch = 1,
+                    .catalog_digest = @splat(2),
+                    .producer_name = "units",
+                    .producer_artifact_name = "units",
+                    .producer_generation = 1,
+                    .sources = &.{.{ .document_key = "doc", .content_digest = @splat(3), .timestamp = 4, .input_position = null }},
+                    .mutations = &.{},
+                    .publication_digest = @splat(0),
+                };
+                const spec = try generations.Spec.init(command.planAuthority(), scope, command.inputDigest(), empty, 1);
+                const encoded = spec.encode();
+                command.chunk_generation = .{ .spec = encoded, .previous = empty };
+                command.publication_digest = command.digest();
+                const append = try codec.encodeAlloc(alloc, command);
+                defer alloc.free(append);
+                var first: artifact_publication_dispatch.Receipt = .{};
+                defer first.release();
+                try DataServer.enqueueTrackedArtifactPublication(&server, 17, command.namespace, append, &first);
+                defer if (lane.pending) |task| {
+                    lane.pending = null;
+                    task.deinit(task.ptr);
+                };
+                var plan = try generations.Plan.init(alloc, scope, spec);
+                defer plan.deinit();
+                command.mode = .publish;
+                command.chunk_generation = .{ .spec = encoded };
+                command.mutations = &.{
+                    .{ .family = .document_artifact, .key = plan.head_key, .value = &encoded, .source_index = 0 },
+                    .{ .family = .document_artifact, .key = scope, .value = &empty.encode(), .source_index = 0 },
+                };
+                command.publication_digest = command.digest();
+                const select = try codec.encodeAlloc(alloc, command);
+                defer alloc.free(select);
+                var last: artifact_publication_dispatch.Receipt = .{};
+                defer last.release();
+                try DataServer.enqueueTrackedArtifactPublication(&server, 17, command.namespace, select, &last);
+                try std.testing.expectEqual(2, server.artifact_publication_queue.jobs);
+                try std.testing.expectEqual(.active, first.observe().?.state);
+                try std.testing.expectEqual(.active, last.observe().?.state);
+                try std.testing.expectError(error.ConcurrencyUnavailable, DataServer.enqueueArtifactPublication(&server, 18, command.namespace, select));
+                const task = lane.pending.?;
+                lane.pending = null;
+                task.deinit(task.ptr);
+                try std.testing.expect(first.abandoned());
+                try std.testing.expect(last.abandoned());
+                try std.testing.expectEqual(0, server.artifact_publication_queue.jobs);
+                try std.testing.expectEqual(0, server.artifact_publication_queue.bytes);
+
+                // The earlier reservation can still be copying its bytes.
+                // A retry can observe it, but cannot submit a later page.
+                {
+                    const q = &server.artifact_publication_queue;
+                    const starting = (try q.reserve(std.testing.io, alloc, 17, command.namespace, append)).?;
+                    defer q.release(std.testing.io, starting);
+                    try std.testing.expect((try q.reserve(std.testing.io, alloc, 17, command.namespace, append)) == null);
+                    try std.testing.expectError(error.ResourceLimitExceeded, q.reserve(std.testing.io, alloc, 17, command.namespace, select));
+                }
+                var previous: artifact_publication_dispatch.Receipt = .{};
+                defer previous.release();
+                var next: artifact_publication_dispatch.Receipt = .{};
+                defer next.release();
+                try DataServer.enqueueTrackedArtifactPublication(&server, 17, command.namespace, append, &previous);
+                try DataServer.enqueueTrackedArtifactPublication(&server, 17, command.namespace, select, &next);
+                const current: *DataServer.ArtifactPublicationJob = @ptrCast(@alignCast(lane.pending.?.ptr));
+                current.observed = .{ .state = .ordered, .term = 3, .index = 5 };
+                try std.testing.expect(current.advance());
+                try std.testing.expectEqual(1, server.artifact_publication_queue.jobs);
+                try std.testing.expectEqualSlices(u8, select, current.proposal.command);
+                try std.testing.expectEqual(.ordered, previous.observe().?.state);
+                try std.testing.expectEqual(5, previous.observe().?.index);
+                try std.testing.expectEqual(.active, next.observe().?.state);
+                current.observed = .{ .state = .ordered, .term = 3, .index = 6 };
+                try std.testing.expect(!current.advance());
+                try std.testing.expectEqual(6, next.observe().?.index);
+                try std.testing.expectEqual(0, server.artifact_publication_queue.jobs);
+                try std.testing.expectEqual(0, server.artifact_publication_queue.bytes);
+            }
             const BusyOwner = struct {
                 mutex: *std.atomic.Mutex,
                 checks: usize = 0,

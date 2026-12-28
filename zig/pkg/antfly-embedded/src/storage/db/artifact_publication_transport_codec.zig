@@ -36,6 +36,30 @@ pub fn controlAdmissionHint(bytes: []const u8) bool {
     const mode = std.enums.fromInt(@FieldType(publication.Command, "mode"), bytes[4]) orelse return false;
     return mode != .publish and mode != .append_chunks;
 }
+
+/// Locally queued pages of one immutable generation share a trailer.
+/// This is only a scheduling hint. Do not decode or hash the (potentially
+/// large) payload on the caller's thread. The worker still verifies it.
+pub fn generationAdmissionHint(bytes: []const u8) ?Digest {
+    const spec_size = @sizeOf(@FieldType(publication.ChunkGeneration, "spec"));
+    // Generation tag, spec, previous flag, retirement flag, envelope checksum.
+    const minimum = 1 + spec_size + 2 + @sizeOf(Digest);
+    if (bytes.len < minimum + 36 or bytes.len > max_encoded_bytes or !std.mem.eql(u8, bytes[0..4], magic)) return null;
+    const mode = std.enums.fromInt(@FieldType(publication.Command, "mode"), bytes[4]) orelse return null;
+    const previous: usize = switch (mode) {
+        .append_chunks => @import("artifact_chunk_manifest.zig").encoded_len,
+        .publish => 0,
+        else => return null,
+    };
+    if (bytes.len < minimum + previous + 36) return null;
+    const page = bytes[bytes.len - minimum - previous ..];
+    if (page[0] != 2 or page[1 + spec_size] != @intFromBool(previous != 0) or page[2 + spec_size + previous] != 0) return null;
+    const spec = @import("artifact_chunk_generation.zig").Spec.decode(page[1..][0..spec_size]) catch return null;
+    if (!std.mem.eql(u8, &spec.authority.namespace, bytes[6..30])) return null;
+    // The immutable spec already ends in a checksum over every field.
+    return page[1 + spec_size - @sizeOf(Digest) ..][0..@sizeOf(Digest)].*;
+}
+
 /// A pending baseline for this owner will be recomputed after apply; changing
 /// the observed Raft watermark must not enqueue another copy of its large bound.
 pub fn baselineAdmissionHint(bytes: []const u8) bool {
