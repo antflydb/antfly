@@ -140,6 +140,7 @@ with pytest.MonkeyPatch.context() as patch:
     from recovery.rolling import prepare_restart
     from recovery.restart_files import RestartFiles
     from recovery.encrypted_indexes import (
+        index_lsm_stores,
         GraphEdge,
         verify_dense_postings,
         verify_graph_files,
@@ -23036,6 +23037,47 @@ def test_restore_wait_diagnostics_only_observes_the_admitted_job():
     assert "private" not in repr(observed)
 
 
+def _handoff_indexes_published(primary):
+    # This is only a live readiness check. After SIGKILL the stopped audit
+    # authenticates the controls, every payload and their committed lengths.
+    if not (primary / "directory.key").is_file():
+        return False
+    terms = index_lsm_stores(primary, "terms")
+    forward, reverse = (
+        index_lsm_stores(primary, "links", direction)
+        for direction in ("forward", "reverse")
+    )
+    if not terms or {p.parent for p in forward}.isdisjoint(p.parent for p in reverse):
+        return False
+    return all(
+        (store / "wal.protection").is_file() for store in (*terms, *forward, *reverse)
+    ) and any(primary.rglob("posting-segments/CURRENT"))
+
+
+def test_handoff_volume_loss_waits_for_every_live_index_control(tmp_path):
+    (tmp_path / "directory.key").touch()
+    stores = ["terms", "links/reverse", "links/forward"]
+    for name in stores:
+        path = tmp_path / "indexes" / name
+        (path / "wal").mkdir(parents=True)
+        (path / "wal.protection").touch()
+    assert not _handoff_indexes_published(tmp_path)
+    tip = tmp_path / "indexes/dense/posting-segments/CURRENT"
+    tip.parent.mkdir(parents=True)
+    tip.touch()
+    assert _handoff_indexes_published(tmp_path)
+    for name in stores:
+        marker = tmp_path / "indexes" / name / "wal.protection"
+        marker.unlink()
+        assert not _handoff_indexes_published(tmp_path)
+        marker.touch()
+    shadow = tmp_path / "repair-shadow" / "indexes/terms"
+    (shadow / "runs").mkdir(parents=True)
+    assert not _handoff_indexes_published(tmp_path)
+    (shadow / "wal.protection").touch()
+    assert _handoff_indexes_published(tmp_path)
+
+
 def _reopen_before_volume_loss(cluster, node):
     index = node - 4
     proc = cluster.data_procs[index]
@@ -23735,8 +23777,23 @@ def _cross_backend_table_recovery(
                         )
                 surviving_nodes = source.data_node_ids[:2]
                 if indexes:
-                    _reopen_before_volume_loss(source, source.data_node_ids[2])
+                    outgoing = source.data_node_ids[2]
+                    _reopen_before_volume_loss(source, outgoing)
                     _assert_group_local_rows(source, source_topology, documents)
+                    # A cold primary can serve rows before its secondary
+                    # projections finish reopening. Lose this disk only once
+                    # the outgoing voter has a recoverable index inventory.
+                    root = (
+                        source.data_volumes[outgoing - 4] / f"data-{outgoing}-replicas"
+                    )
+                    primaries = [
+                        root / f"group-{group}/table-db" for group in source_topology[1]
+                    ]
+                    assert primaries and wait_until(
+                        lambda: all(_handoff_indexes_published(p) for p in primaries),
+                        timeout_s=45,
+                        interval_s=0.25,
+                    ), (outgoing, source_topology[1], source.debug_logs())
                 lost = source.data_procs[2]
                 lost.kill()
                 lost.wait(timeout=10)

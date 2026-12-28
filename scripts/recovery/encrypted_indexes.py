@@ -206,15 +206,20 @@ def _payload_files(lane):
         yield path
 
 
-def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
-    verify = partial(_verify_index_file, binary, primary, owner, ring, name)
-    stores = [
+def index_lsm_stores(primary, name, subdir=""):
+    """Enumerate the live primary and its repair shadows, excluding frozen roots."""
+    return [
         path / subdir
         for path in primary.rglob("indexes/*")
         if path.name == name
         and _index_owner(path, {primary}) == primary
         and ((path / subdir / "wal").is_dir() or (path / subdir / "runs").is_dir())
     ]
+
+
+def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
+    verify = partial(_verify_index_file, binary, primary, owner, ring, name)
+    stores = index_lsm_stores(primary, name, subdir)
     if not stores:
         raise ValueError(f"missing {scope} index store: {primary}")
     verified = set()
