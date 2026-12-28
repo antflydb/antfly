@@ -2751,11 +2751,23 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
             assert leader is not None, cluster.debug_logs()
             return leader - 1
 
-        def snapshot():
-            return cluster.metadata_snapshot(coordinator_index(10), request_timeout_s=3)
+        def topology_during_recovery():
+            # Each poll observes one complete cut from the current worker.
+            # A missed read after a coordinator restart proves no progress.
+            try:
+                return cluster.metadata_snapshot(
+                    coordinator_index(10), request_timeout_s=3
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                cluster.assert_processes_alive()
+                return None
 
-        def checkpoint():
-            for status in snapshot().get("replication_source_statuses", []):
+        def checkpoint(view=None):
+            if view is None:
+                view = topology_during_recovery()
+            if view is None:
+                return None
+            for status in view.get("replication_source_statuses", []):
                 if int(status["table_id"]) == table_id:
                     return status.get("accepted_stream_checkpoint")
             return None
@@ -2793,7 +2805,8 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
             )
         owner = fault.original["source_owner"]
         donor = int(owner["group_id"])
-        view = snapshot()
+        view = wait_until(topology_during_recovery, timeout_s=30)
+        assert view, cluster.debug_logs()
         ranges = sorted(
             (row for row in view["ranges"] if int(row["table_id"]) == table_id),
             key=lambda row: row["start_key"],
@@ -2846,12 +2859,6 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
         cluster.restart_crashed_node(metadata=True, index=coordinator)
         with fault.lock:
             fault.merge_permitted = True
-
-        def topology_during_recovery():
-            try:
-                return snapshot()
-            except (requests.ConnectionError, requests.Timeout):
-                return None
 
         if fault.window == "cdc_accepted":
 
@@ -2931,7 +2938,9 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
         stale_reply = None
 
         def merge_finished():
-            state = snapshot()
+            state = topology_during_recovery()
+            if state is None:
+                return False
             merge_progress["donor_placements"] = [
                 (placement["record"]["local_node_id"], placement["serving_state"])
                 for placement in state["placement_intents"]
@@ -2968,7 +2977,8 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
             f"stale replay status={stale_reply}, merge={merge_progress}\n"
             f"{cluster.debug_logs()}"
         )
-        assert checkpoint() == after
+        after_replay = wait_until(topology_during_recovery, timeout_s=20)
+        assert after_replay and checkpoint(after_replay) == after, cluster.debug_logs()
         with fault.lock:
             original_token = fault.upload_token(fault.original)
             original_commits = fault.committed_transactions.get(original_token, set())
@@ -2994,7 +3004,8 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
         ), cluster.debug_logs()
 
         if not wait_until(merge_finished, timeout_s=60):
-            state = snapshot()
+            state = topology_during_recovery()
+            assert state, cluster.debug_logs()
             donor_placements = [
                 placement
                 for placement in state["placement_intents"]
