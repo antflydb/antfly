@@ -57,6 +57,20 @@ pub const PackedQkvCall = struct {
     hidden: usize,
 };
 
+/// Three separate strict F32 projections of one input (`boundaryQkv`), as
+/// the three `linear` requests they replace, in query, key, value order.
+pub const QkvCall = struct {
+    input: CT,
+    query_weight: CT,
+    query_bias: CT,
+    key_weight: CT,
+    key_bias: CT,
+    value_weight: CT,
+    value_bias: CT,
+    rows: usize,
+    hidden: usize,
+};
+
 pub const FusedFfnRequest = struct {
     input: CT,
     residual: CT,

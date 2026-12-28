@@ -117,6 +117,9 @@ pub const Context = struct {
     staged: [4]?struct { source: CT, copy: CT } = @splat(null),
     scoped_commands: bool = false,
     packed_qkv_enabled: bool = false,
+    /// Planned, without a packed resident matrix: the three projections as
+    /// one `boundaryQkv` entry (CUDA).
+    qkv_composite: bool = false,
     fused_ffn_enabled: bool = false,
     scope_generation: ?u64 = null,
     scope_start_dispatches: u64 = 0,
@@ -253,8 +256,12 @@ pub const Context = struct {
             self.scoped_commands = false;
             self.packed_qkv_enabled = policy == .optimized_v2 and self.cb.kind() == .metal and self.cb.vtable.boundaryPackedQkv != null and
                 !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_PACKED_QKV");
-            self.fused_ffn_enabled = policy == .optimized_v2 and self.cb.kind() == .metal and self.cb.boundaryFusedFfnAvailable() and
-                !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN");
+            self.fused_ffn_enabled = ((policy == .optimized_v2 and self.cb.kind() == .metal) or self.cb.kind() == .cuda) and
+                self.encoder_precision == .f32 and self.cb.boundaryFusedFfnAvailable() and
+                !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN") and
+                !platform.env.getenvBool("ANTFLY_INFERENCE_GLINER_PLAN_SEPARATE_FFN");
+            self.qkv_composite = !self.packed_qkv_enabled and self.encoder_precision == .f32 and self.cb.vtable.boundaryQkv != null and
+                !platform.env.getenvBool("ANTFLY_INFERENCE_GLINER_PLAN_SEPARATE_QKV");
             self.stage_downloads = self.cb.vtable.stageReadback != null and
                 !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_STAGED_DOWNLOADS");
             self.segment_dispatches = max_segment_dispatches;
@@ -647,6 +654,7 @@ pub const Context = struct {
     }
 
     pub fn linearQkv(self: *Context, input: CT, rows: usize, hidden: usize, layer: usize) !?device.PackedQkvResult {
+        if (self.qkv_composite) return try self.qkvComposite(input, rows, hidden, layer);
         if (!self.packed_qkv_enabled or !self.resident_weights or self.encoder_precision != .f32 or self.cb.kind() != .metal or
             (!self.planned and self.cb.vtable.regions.relative_boundary.packedQkv == null)) return null;
         if (layer > std.math.maxInt(u32)) return error.InvalidBoundaryDeviceShape;
@@ -701,11 +709,54 @@ pub const Context = struct {
         return result;
     }
 
+    /// The three projections of one layer as one planned entry. The same
+    /// linears as three `linear` calls, so the same values.
+    fn qkvComposite(self: *Context, input: CT, rows: usize, hidden: usize, layer: usize) !device.PackedQkvResult {
+        if (layer > std.math.maxInt(u32)) return error.InvalidBoundaryDeviceShape;
+        var names: [6][192]u8 = undefined;
+        const projections = [_][]const u8{ "query_proj", "key_proj", "value_proj" };
+        var weights: [3]CT = undefined;
+        var biases: [3]CT = undefined;
+        for (projections, 0..) |projection, index| {
+            weights[index] = try self.weight(try std.fmt.bufPrint(&names[2 * index], "encoder.layer.{d}.attention.self.{s}.weight", .{ layer, projection }), &.{ @intCast(hidden), @intCast(hidden) });
+            biases[index] = try self.weight(try std.fmt.bufPrint(&names[2 * index + 1], "encoder.layer.{d}.attention.self.{s}.bias", .{ layer, projection }), &.{@intCast(hidden)});
+        }
+        const output_bytes = try bytes(try count(&.{ rows, hidden }));
+        const total_output_bytes = try std.math.mul(usize, output_bytes, 3);
+        // Each strict linear owns one product while it adds its bias.
+        try self.reserve(try std.math.add(usize, total_output_bytes, output_bytes));
+        try self.entries.ensureUnusedCapacity(self.allocator, 3);
+        const result = try self.cb.boundaryQkv(&.{
+            .input = input,
+            .query_weight = weights[0],
+            .query_bias = biases[0],
+            .key_weight = weights[1],
+            .key_bias = biases[1],
+            .value_weight = weights[2],
+            .value_bias = biases[2],
+            .rows = rows,
+            .hidden = hidden,
+        });
+        errdefer {
+            self.cb.free(result.query);
+            self.cb.free(result.key);
+            self.cb.free(result.value);
+        }
+        try self.check();
+        self.entries.appendAssumeCapacity(.{ .tensor = result.query, .bytes = output_bytes });
+        self.entries.appendAssumeCapacity(.{ .tensor = result.key, .bytes = output_bytes });
+        self.entries.appendAssumeCapacity(.{ .tensor = result.value, .bytes = output_bytes });
+        self.current_bytes += total_output_bytes;
+        self.stats.device_dispatches += 3;
+        return result;
+    }
+
     /// Optional strict FP32 Metal FFN. Its two GEMM products remain in the
     /// admitted encoder arena and only the normalized hidden state escapes.
     pub fn fusedFfn(self: *Context, input: CT, residual: CT, rows: usize, hidden: usize, intermediate: usize, layer: usize, eps: f32) !?CT {
         const bf16_cuda = !self.planned and self.encoder_precision == .bf16 and self.cb.kind() == .cuda and @import("../../ops/cuda/families/gliner/gliner25_bf16_ffn.zig").plan(rows, hidden, intermediate) != null;
-        if ((!bf16_cuda and (!self.fused_ffn_enabled or !self.resident_weights or self.encoder_precision != .f32 or self.cb.kind() != .metal)) or
+        if ((!bf16_cuda and (!self.fused_ffn_enabled or self.encoder_precision != .f32 or
+            (!self.planned and (!self.resident_weights or self.cb.kind() != .metal)))) or
             !(if (self.planned) self.cb.boundaryFusedFfnAvailable() else self.cb.glinerBoundaryFusedFfnAvailable())) return null;
         if (layer > std.math.maxInt(u32) or !std.math.isFinite(eps) or eps <= 0) return error.InvalidBoundaryDeviceShape;
         var names: [6][192]u8 = undefined;

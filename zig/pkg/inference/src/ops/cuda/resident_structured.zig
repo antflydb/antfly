@@ -664,6 +664,50 @@ pub fn boundaryLinear(ctx: *anyopaque, call: *const boundary.LinearCall) anyerro
     return boundaryPlanned(ctx, .{ .linear_reduced = .{ .input = call.input, .weight = call.weight, .bias = call.bias, .rows = call.rows, .in_dim = call.in_dim, .out_dim = call.out_dim, .precision = call.precision } });
 }
 
+/// `boundaryQkv`: the three `linear` requests of the direct path, in order.
+pub fn boundaryQkv(ctx: *anyopaque, call: *const boundary.QkvCall) anyerror!boundary.PackedQkvResult {
+    const self = backend(ctx);
+    const query = try boundaryPlanned(ctx, .{ .linear = .{ .input = call.input, .weight = call.query_weight, .bias = call.query_bias, .rows = call.rows, .in_dim = call.hidden, .out_dim = call.hidden } });
+    errdefer api.freeTensor(self, query);
+    const key = try boundaryPlanned(ctx, .{ .linear = .{ .input = call.input, .weight = call.key_weight, .bias = call.key_bias, .rows = call.rows, .in_dim = call.hidden, .out_dim = call.hidden } });
+    errdefer api.freeTensor(self, key);
+    const value = try boundaryPlanned(ctx, .{ .linear = .{ .input = call.input, .weight = call.value_weight, .bias = call.value_bias, .rows = call.rows, .in_dim = call.hidden, .out_dim = call.hidden } });
+    return .{ .query = query, .key = key, .value = value };
+}
+
+/// `boundaryFusedFfn` as the direct path's five requests (first linear,
+/// GELU, second linear, residual add, norm) in one entry: one plan node.
+pub fn boundaryFusedFfn(ctx: *anyopaque, r: *const boundary.FusedFfnRequest) anyerror!CT {
+    const self = backend(ctx);
+    const first = try boundaryPlanned(ctx, .{ .linear = .{ .input = r.input, .weight = r.first_weight, .bias = r.first_bias, .rows = r.rows, .in_dim = r.hidden, .out_dim = r.intermediate } });
+    defer api.freeTensor(self, first);
+    var gelu = boundary.Kernel{ .kind = .gelu };
+    gelu.dims[0] = std.math.cast(u32, r.rows * r.intermediate) orelse return error.InvalidBoundaryDeviceShape;
+    gelu.inputs[0] = first;
+    const activated = try boundaryPlanned(ctx, .{ .kernel = gelu });
+    defer api.freeTensor(self, activated);
+    const second = try boundaryPlanned(ctx, .{ .linear = .{ .input = activated, .weight = r.second_weight, .bias = r.second_bias, .rows = r.rows, .in_dim = r.intermediate, .out_dim = r.hidden } });
+    defer api.freeTensor(self, second);
+    var add = boundary.Kernel{ .kind = .add };
+    add.dims[0] = std.math.cast(u32, r.rows * r.hidden) orelse return error.InvalidBoundaryDeviceShape;
+    add.inputs[0] = r.residual;
+    add.inputs[1] = second;
+    const sum = try boundaryPlanned(ctx, .{ .kernel = add });
+    defer api.freeTensor(self, sum);
+    var norm = boundary.Kernel{ .kind = .norm };
+    norm.dims[0] = std.math.cast(u32, r.rows) orelse return error.InvalidBoundaryDeviceShape;
+    norm.dims[1] = std.math.cast(u32, r.hidden) orelse return error.InvalidBoundaryDeviceShape;
+    norm.inputs[0] = sum;
+    norm.inputs[1] = r.norm_weight;
+    norm.inputs[2] = r.norm_bias;
+    norm.scalars[0] = r.eps;
+    return boundaryPlanned(ctx, .{ .kernel = norm });
+}
+
+pub fn boundaryFusedFfnAvailable(_: *anyopaque) bool {
+    return true;
+}
+
 pub fn boundaryEmbedding(ctx: *anyopaque, call: *const boundary.EmbeddingCall) anyerror!CT {
     return boundaryPlanned(ctx, .{ .embedding_reduced = .{ .weight = call.weight, .ids = call.ids, .vocabulary = call.vocabulary, .width = call.width, .precision = call.precision } });
 }

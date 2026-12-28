@@ -4794,6 +4794,9 @@ pub const ComputeBackend = struct {
         /// device has the fused program.
         boundaryPackedQkv: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.PackedQkvCall) anyerror!gliner_boundary_device.PackedQkvResult = null,
         boundaryFusedFfn: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.FusedFfnRequest) anyerror!CT = null,
+        /// The three projections as one entry (one plan node instead of
+        /// three), each the same strict linear as `boundaryLinear`.
+        boundaryQkv: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.QkvCall) anyerror!gliner_boundary_device.PackedQkvResult = null,
         boundaryFusedFfnAvailable: ?*const fn (ctx: *anyopaque) bool = null,
         /// A copy of `input` (F32) in host-visible storage, written by the
         /// device in the segment that produced it: reading it back then needs
@@ -7167,6 +7170,11 @@ pub const ComputeBackend = struct {
     pub fn stageReadback(self: *const ComputeBackend, input: CT) !?CT {
         const op = self.vtable.stageReadback orelse return null;
         return try op(self.ptr, input);
+    }
+
+    pub fn boundaryQkv(self: *const ComputeBackend, call: *const gliner_boundary_device.QkvCall) !gliner_boundary_device.PackedQkvResult {
+        const op = self.vtable.boundaryQkv orelse return error.UnsupportedGlinerBoundaryPackedQkv;
+        return op(self.ptr, call);
     }
 
     pub fn boundaryFusedFfnAvailable(self: *const ComputeBackend) bool {
