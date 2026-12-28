@@ -753,7 +753,7 @@ test "SQL relation access filters managed joins before decryption and preserves 
         try std.testing.expect(upper.inclusive);
     }
 
-    // IN uses a closed interval, or one point for duplicate keys.
+    // IN and equality disjunctions use a closed interval or one point for duplicate keys.
     // A NULL alternative cannot add a match. An invalid key or computed
     // alternative disables the entire optimization, never just that item.
     var listed = try @import("compiler.zig").compile(a,
@@ -761,8 +761,13 @@ test "SQL relation access filters managed joins before decryption and preserves 
         \\ON s.item=m._id WHERE s.item IN ($1, $2, $3)
     , .{});
     defer listed.deinit();
+    var either = try @import("compiler.zig").compile(a,
+        \\SELECT s.item, digest(m.notes, 'sha256') FROM scores s LEFT JOIN records m
+        \\ON s.item=m._id WHERE s.item=$1 OR $2=s.item OR s.item=$3
+    , .{});
+    defer either.deinit();
     const ListCase = struct { keys: [3]?[]const u8, point: ?[]const u8 = null, span: ?[2][]const u8 = null };
-    for ([_]ListCase{
+    for ([_]*const @TypeOf(listed){ &listed, &either }) |statement| for ([_]ListCase{
         .{ .keys = .{ "z", "Z", "a" }, .span = .{ "Z", "z" } },
         .{ .keys = .{ "c", null, "a" }, .span = .{ "a", "c" } },
         .{ .keys = .{ "other", "other", null }, .point = "other" },
@@ -770,7 +775,7 @@ test "SQL relation access filters managed joins before decryption and preserves 
         .{ .keys = .{ "", "second", "first" } },
         .{ .keys = .{ null, null, null } },
     }) |case| {
-        const bound = try @import("describe.zig").bind(owned, backend, &listed, &.{ .string, .string, .string });
+        const bound = try @import("describe.zig").bind(owned, backend, statement, &.{ .string, .string, .string });
         const invocation = bound.parameter_invocation.?;
         var values: [3]std.json.Value = undefined;
         for (case.keys, &values) |key, *out| out.* = if (key) |text| .{ .string = text } else .null;
@@ -779,6 +784,8 @@ test "SQL relation access filters managed joins before decryption and preserves 
             defer invocation.deinitFrame();
             break :block try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
         };
+        const original = bound.relation.?.scans[1].request;
+        try std.testing.expect(original.primary_key == null and original.managed_primary_bounds.lower == null and original.managed_primary_bounds.upper == null);
         const managed = scans[1];
         try std.testing.expectEqualStrings("notes", managed.table.managed_private_projections[0]);
         try std.testing.expectEqual(0, managed.request.conditions.len);
@@ -793,7 +800,7 @@ test "SQL relation access filters managed joins before decryption and preserves 
             try std.testing.expectEqualStrings(span[0], low.key);
             try std.testing.expectEqualStrings(span[1], high.key);
         } else try std.testing.expect(bounds.lower == null and bounds.upper == null);
-    }
+    };
 
     // ON can reduce matches on the nullable side only. A strict endpoint
     // wins a tie, even when the weaker comparison was collected first.
@@ -812,6 +819,11 @@ test "SQL relation access filters managed joins before decryption and preserves 
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item NOT IN ('a','z')", .lower = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s LEFT JOIN records m ON s.item=m._id AND s.item IN ('a','z')", .lower = .{ null, null } },
         .{ .sql = "SELECT l.notes FROM records l JOIN records r ON l.private_tag=r._id WHERE l.private_tag IN ('a','z')", .lower = .{ null, null } },
+        .{ .sql = "SELECT l.notes FROM records l JOIN records r ON l._id=r._id WHERE l._id='a' OR r._id='z'", .lower = .{ null, null } },
+        .{ .sql = "SELECT l.notes FROM records l JOIN records r ON l.private_tag=r._id WHERE l.private_tag='a' OR l.private_tag='z'", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s LEFT JOIN records m ON s.item=m._id AND (s.item='a' OR s.item='z')", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item='a' OR s.item=lower('Z')", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item='a' OR s.item=7::text", .lower = .{ null, null } },
     }) |case| {
         errdefer std.debug.print("failed relation interval case {s}\n", .{case.sql});
         var query = try @import("compiler.zig").compile(a, case.sql, .{});
@@ -835,6 +847,8 @@ test "SQL relation access filters managed joins before decryption and preserves 
         .{ .sql = "SELECT r.notes FROM records l LEFT JOIN records r ON l._id=r._id WHERE l._id='a'", .expected = .{ "a", "a" } },
         .{ .sql = "SELECT l.notes FROM records l RIGHT JOIN records r ON l._id=r._id WHERE r._id='b'", .expected = .{ "b", "b" } },
         .{ .sql = "SELECT l.notes FROM records l LEFT JOIN records r ON l._id=r._id AND r._id='b'", .expected = .{ null, "b" } },
+        .{ .sql = "SELECT l.notes FROM records l JOIN records r ON r._id=l._id WHERE l._id='a' OR 'a'::text=l._id", .expected = .{ "a", "a" } },
+        .{ .sql = "SELECT r.notes FROM records l LEFT JOIN records r ON l._id=r._id AND (r._id='b' OR 'b'=r._id)", .expected = .{ null, "b" } },
         .{ .sql = "SELECT r.notes FROM records l FULL JOIN records r ON l._id=r._id AND l._id='a'", .expected = .{ null, null } },
         .{ .sql = "SELECT r.notes FROM records l JOIN records r ON l._id=r._id WHERE l._id='a' AND r._id='b'", .expected = .{ "a", "b" } },
         .{ .sql = "SELECT l.notes FROM records l JOIN records r ON lower(l._id)=r._id WHERE l._id='A'", .expected = .{ "A", null } },

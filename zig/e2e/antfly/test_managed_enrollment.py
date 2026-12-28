@@ -8190,6 +8190,16 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def native_alternatives(first, second):
+            return reads.execute(
+                "SELECT n.score, digest(l.notes, 'sha256') FROM range_native n "
+                "LEFT JOIN range_labels l ON n.id = l._id "
+                "WHERE n.id = %s OR %s = n.id OR n.id = NULL ORDER BY n.score",
+                (first, second),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def native_interval(low, high):
             return reads.execute(
                 "SELECT n.score, l.notes FROM range_native n "
@@ -8341,6 +8351,17 @@ def test_clustered_managed_relational_range_reads(
             return reads.execute(
                 "SELECT digest(r.notes, 'sha256'), hmac(r.notes, l.notes, 'sha256'), "
                 "encode(digest(decode(encode(l.notes, 'base64'), 'base64'), 'sha256'), 'hex') "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def protected_bits():
+            # The label supplies only the replacement bit. Its grant must
+            # still be checked when the caller receives just a count.
+            return reads.execute(
+                "SELECT pg_catalog.bit_count(set_bit(r.notes, 0, get_bit(l.notes, 2))) "
                 "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
                 "WHERE r.visits > 0 ORDER BY r.visits",
                 binary=True,
@@ -9167,6 +9188,17 @@ def test_clustered_managed_relational_range_reads(
                     hashlib.sha256(rows[0][2]).hexdigest(),
                 ),
             ]
+
+            def expected_bits(payload, label):
+                modified = bytearray(payload)
+                modified[0] = (modified[0] & 0xFE) | ((label[0] >> 2) & 1)
+                return sum(byte.bit_count() for byte in modified)
+
+            assert read_mixed(protected_bits) == [
+                (expected_bits(rows[0][2], label_marker),),
+                (None,),
+                (expected_bits(rows[-1][2], rows[0][2]),),
+            ]
             assert read_mixed(protected_aes) == [
                 (rows[0][2], rows[0][2]),
                 (None, None),
@@ -9549,6 +9581,7 @@ def test_clustered_managed_relational_range_reads(
             projected_comparisons,
             conditional_projection,
             derived_bytes,
+            protected_bits,
             protected_aes,
             protected_armor,
             protected_pgp,
@@ -9622,7 +9655,9 @@ def test_clustered_managed_relational_range_reads(
         # the prepared statement across shard changes and role withdrawal.
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             bounded_labels(split_key)
-        for window in (label_interval, native_interval, native_digests):
+        digest_reads = (native_digests, native_alternatives)
+        protected_windows = (label_interval, native_interval, *digest_reads)
+        for window in protected_windows:
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 window(rows[-1][0], rows[0][0])
         change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
@@ -9642,10 +9677,11 @@ def test_clustered_managed_relational_range_reads(
             (9, hashlib.sha256(label_marker).digest()),
             (11, hashlib.sha256(rows[0][2]).digest()),
         ]
-        assert native_digests(rows[-1][0], rows[0][0]) == expected_digests
-        assert native_digests(rows[-1][0], rows[-1][0]) == expected_digests[1:]
-        # The bounding interval spans both rows, but neither key is listed.
-        assert native_digests("!", "zz") == []
+        for lookup in digest_reads:
+            assert lookup(rows[-1][0], rows[0][0]) == expected_digests
+            assert lookup(rows[-1][0], rows[-1][0]) == expected_digests[1:]
+            # The bounding interval spans both rows, but neither key is listed.
+            assert lookup("!", "zz") == []
         assert joined_private(both=True) == [
             (*expected_private[0], label_marker),
             (*expected_private[1], rows[0][2]),
@@ -9706,7 +9742,7 @@ def test_clustered_managed_relational_range_reads(
         change_grant(f"REVOKE {role_names[4]} FROM {reader[0]}")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             bounded_labels(rows[0][0])
-        for window in (label_interval, native_interval, native_digests):
+        for window in protected_windows:
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 window(rows[0][0], rows[-1][0])
         for analyze in (False, True):
@@ -9742,6 +9778,7 @@ def test_clustered_managed_relational_range_reads(
             projected_comparisons,
             conditional_projection,
             derived_bytes,
+            protected_bits,
             protected_aes,
             protected_armor,
             protected_pgp,
@@ -10610,6 +10647,7 @@ def test_clustered_managed_relational_range_reads(
             encrypt_packet,
             conditional_projection,
             derived_bytes,
+            protected_bits,
             protected_aes,
             protected_armor,
             protected_pgp,

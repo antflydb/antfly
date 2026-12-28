@@ -295,22 +295,63 @@ const Preparation = struct {
             std.mem.indexOfScalar(u8, text, 0) == null and std.unicode.utf8ValidateSlice(text);
     }
 
-    // A positive IN on a direct public column rejects NULL, including
+    const max_join_alternatives = 256;
+
+    // An OR can use the IN span only if *every* branch is an equality
+    // on the same bound ordinal. Equal names on two aliases do not count.
+    fn joinDisjunction(self: *@This(), root: u32) !void {
+        const terms = self.state.control.join_terms orelse return;
+        if (terms.items.len > 254) return;
+        const instructions = self.program.instructions;
+        var pending: [max_join_alternatives]u32 = undefined;
+        var values: [max_join_alternatives]u32 = undefined;
+        var operand: ?u32 = null;
+        var count: usize = 0;
+        var remaining: usize = 1;
+        pending[0] = root;
+        while (remaining != 0) {
+            try State.poll(&self.state);
+            remaining -= 1;
+            const current = pending[remaining];
+            const operation = instructions[current].operation;
+            if (operation != .binary) return;
+            const part = operation.binary;
+            if (part.left >= current or part.right >= current) return error.InvalidSqlProgram;
+            if (part.op == .@"or") {
+                // Every pending subtree contributes at least one alternative.
+                if (count + remaining + 2 > values.len) return;
+                pending[remaining] = part.right;
+                pending[remaining + 1] = part.left;
+                remaining += 2;
+                continue;
+            }
+            if (part.op != .eq) return;
+            const key_root = if (instructions[part.left].operation == .column) part.left else part.right;
+            if (instructions[key_root].operation != .column) return;
+            if (operand) |first| {
+                if (instructions[first].operation.column != instructions[key_root].operation.column) return;
+            } else operand = key_root;
+            values[count] = if (key_root == part.left) part.right else part.left;
+            count += 1;
+        }
+        try self.joinSpan(root, operand orelse return, values[0..count]);
+    }
+
+    // Positive IN and equality alternatives reject NULL, including
     // outer-join padding. A single unsupported expression invalidates the
     // whole hint. Keep gaps and the SQL three-valued result in the residual.
-    fn joinList(self: *@This(), root: u32) !void {
+    fn joinSpan(self: *@This(), root: u32, operand: u32, values: []const u32) !void {
         const terms = self.state.control.join_terms orelse return;
-        const list = self.program.instructions[root].operation.in_list;
-        if (list.negated or list.values.len == 0 or list.values.len > 256 or terms.items.len > 254) return;
-        if (list.operand >= root) return error.InvalidSqlProgram;
-        const column = self.directColumn(list.operand) orelse return;
+        if (values.len == 0 or values.len > max_join_alternatives or terms.items.len > 254) return;
+        if (operand >= root) return error.InvalidSqlProgram;
+        const column = self.directColumn(operand) orelse return;
         if (column.type != .string or column.domain_view != null or column.enum_view != null) return;
 
         var budget: Budget = .{ .backing = self.backing, .limit = temporaryLimit(self.backing) };
         var scratch = std.heap.ArenaAllocator.init(budget.allocator());
         defer scratch.deinit();
         var span: ?struct { low: []const u8, high: []const u8 } = null;
-        for (list.values) |item| {
+        for (values) |item| {
             try State.poll(&self.state);
             if (item >= root) return error.InvalidSqlProgram;
             if (!self.explicitOperand(item)) return;
@@ -362,9 +403,14 @@ const Preparation = struct {
             }
             return;
         }
-        if (instruction.operation == .in_list) return self.joinList(root);
+        if (instruction.operation == .in_list) {
+            const list = instruction.operation.in_list;
+            if (!list.negated) try self.joinSpan(root, list.operand, list.values);
+            return;
+        }
         if (instruction.operation != .binary) return;
         const binary = instruction.operation.binary;
+        if (binary.op == .@"or") return self.joinDisjunction(root);
         if (binary.op == .@"and") {
             try self.walk(binary.left, depth + 1);
             return self.walk(binary.right, depth + 1);
@@ -503,4 +549,62 @@ test "SQL expression access prepares immutable equalities without evaluating unr
     };
     try std.testing.expectError(error.SqlQueryCanceled, prepareEqualities(owned, a, table, &program, &columns, &.{}, .{ .checkpoint = Faults.cancel }));
     try std.testing.checkAllAllocationFailures(a, Faults.run, .{ table, &program, @as([]const scalar.Column, &columns) });
+}
+
+test "SQL relation access bounds equality alternatives and cancels before publishing a partial span" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const columns = [_]scalar.Column{
+        .{ .name = "item", .type = .string, .element_type = .text },
+        .{ .name = "other", .type = .string, .element_type = .text },
+    };
+    const table: catalog.Table = .{ .id = 1, .physical_name = "items", .schema_version = 1, .columns = &.{
+        .{ .name = "item", .path = "item", .type = .string, .element_type = .text },
+        .{ .name = "other", .path = "other", .type = .string, .element_type = .text },
+    } };
+    // Only bytewise text predicates reach this planner. A future predicate
+    // collation must be checked explicitly before admitting a bytewise span.
+    const compiler = @import("compiler.zig");
+    try std.testing.expectError(error.InvalidSqlSyntax, compiler.compileScalar(a, "item='Z' OR item='a' COLLATE \"de_DE\"", .{}));
+    var balanced: []const u8 = "item='a'";
+    for (0..8) |_| balanced = try std.fmt.allocPrint(owned, "({s} OR {s})", .{ balanced, balanced });
+    const oversized = try std.fmt.allocPrint(owned, "{s} OR item='z'", .{balanced});
+    for ([_][]const u8{ balanced, oversized, "item='a' OR other='z'", "item='a' OR item=other" }, 0..) |source, i| {
+        var parsed = try compiler.compileScalar(a, source, .{});
+        defer parsed.deinit();
+        var program = try scalar.bindExpected(a, parsed.expression, &columns, &.{}, .boolean, .{});
+        defer program.deinit();
+        var terms: std.ArrayList(JoinTerm) = .empty;
+        const control: Control = .{ .include_conditions = true, .join_terms = &terms };
+        const prepared = try prepareAccess(owned, a, table, &program, &columns, &.{}, control);
+        try std.testing.expect(prepared.primary_key == null and prepared.conditions.len == 0);
+        if (i != 0) {
+            try std.testing.expectEqual(0, terms.items.len);
+            continue;
+        }
+        try std.testing.expectEqual(1, terms.items.len);
+        try std.testing.expect(terms.items[0].op == .eq);
+        try std.testing.expectEqualStrings("a", terms.items[0].key);
+        terms.clearRetainingCapacity();
+        var tiny: Budget = .{ .backing = a, .limit = 256 };
+        var no_output = std.heap.FixedBufferAllocator.init(&.{});
+        _ = try prepareAccess(no_output.allocator(), tiny.allocator(), table, &program, &columns, &.{}, control);
+        try std.testing.expect(!tiny.isExhausted() and tiny.live == 0 and terms.items.len == 0);
+        const Cancel = struct {
+            polls: usize = 0,
+            fn check(raw: ?*anyopaque) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                self.polls += 1;
+                if (self.polls == 64) return error.SqlQueryCanceled;
+            }
+        };
+        var cancel: Cancel = .{};
+        var canceled = control;
+        canceled.ptr = &cancel;
+        canceled.checkpoint = Cancel.check;
+        try std.testing.expectError(error.SqlQueryCanceled, prepareAccess(owned, a, table, &program, &columns, &.{}, canceled));
+        try std.testing.expectEqual(0, terms.items.len);
+    }
 }
