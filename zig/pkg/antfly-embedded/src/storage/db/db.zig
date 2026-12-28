@@ -173964,6 +173964,56 @@ test "statement repair split leaves an empty encoded parent at the committed tip
     }
 }
 
+fn expectStatementRepairText(db: *DB, alloc: Allocator, split: bool) !void {
+    for ([_][]const u8{ "alpha", "beta" }, [_][]const u8{ "doc:a", "doc:b" }) |term, id| {
+        const body = (try db.get(alloc, id)) orelse return error.TestUnexpectedResult;
+        defer alloc.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, term) != null);
+        var result = try db.search(alloc, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "title", .text = term } } });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 1), result.total_hits);
+        try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+        try std.testing.expectEqualStrings(id, result.hits[0].id);
+    }
+    if (split) {
+        var moved = try db.search(alloc, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "title", .text = "zeta" } } });
+        defer moved.deinit();
+        try std.testing.expectEqual(@as(u32, 0), moved.total_hits);
+        try std.testing.expectEqual(@as(usize, 0), moved.hits.len);
+    }
+}
+
+test "statement repair no worker full index cannot jump over a pending text insertion" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("synchronous-text-prefix");
+    defer directory.cleanup();
+    const opts: OpenOptions = .{
+        .primary_backend = .{ .lsm = .{ .flush_threshold = 1 } },
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    {
+        var db = try DB.open(a, directory.path(), opts);
+        defer db.close();
+        try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"title\"}" });
+        // Prime initial activation independently of the later visibility gap.
+        try db.batch(.{ .writes = &.{.{ .key = "doc:seed", .value = "{\"title\":\"primer\"}" }}, .sync_level = .full_index });
+        try std.testing.expect(!db.executor.hasWorkers());
+        try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"alpha\"}" }}, .sync_level = .write });
+        const gap = db.core.nextDerivedSequence();
+        const durable = try db.core.loadAppliedSequence(a, "text");
+        try std.testing.expect(durable < gap);
+        try std.testing.expectEqual(gap, try db.managedIndexReplayTargetSequence(a, "text", .full_text, durable));
+        try db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }}, .sync_level = .full_index });
+        try std.testing.expect(try db.core.loadAppliedSequence(a, "text") > gap);
+        try expectStatementRepairText(&db, a, false);
+    }
+    var reopened = try DB.open(a, directory.path(), opts);
+    defer reopened.close();
+    try expectStatementRepairText(&reopened, a, false);
+}
+
 test "statement repair split preserves the complete replay suffix at parent manifest publication" {
     const a = std.testing.allocator;
     const moved = try internal_keys.documentKeyAlloc(a, "doc:m");
@@ -174017,55 +174067,60 @@ test "statement repair split preserves the complete replay suffix at parent mani
             try std.testing.expectEqualSlices(u8, payload, try cut.get(&internal_keys.replayEntryKey(internal_keys.replay_all_kind, tip)));
             try std.testing.expectEqualSlices(u8, try old.get(&internal_keys.identity_next_ordinal_key), try cut.get(&internal_keys.identity_next_ordinal_key));
         }
-        var db = try DB.open(a, parent.path(), opts);
-        defer db.close();
-        const intent = db.core.splitState() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqualStrings("doc:m", intent.split_key);
-        try std.testing.expectEqual(shard_mod.SplitPhase.finalizing, intent.phase);
-        try std.testing.expectEqualStrings("doc:m", db.getRange().end);
-        try std.testing.expectError(error.SplitInProgress, db.clearSplitState());
-        try std.testing.expectError(error.SplitInProgress, db.split(.{ .start = "", .end = "" }, "doc:m", "", child.path(), false));
-        // The sealed bounds survive a stale routing update, an unrelated
-        // replicated split and a bootstrap intended for another generation.
-        const unbounded: types.ByteRange = .{ .start = "", .end = "" };
-        try std.testing.expectError(error.SplitInProgress, db.updateRange(unbounded));
-        try std.testing.expectError(error.SplitInProgress, db.updateRange(.{ .start = "doc:b", .end = "doc:m" }));
-        try std.testing.expectError(error.SplitInProgress, db.applyRangeFinalization(.{
-            .kind = .finalize,
-            .transition_id = 5,
-            .attempt_epoch = 1,
-            .destination_group_id = 7,
-            .split_key = "doc:d",
-        }, null, null, null));
-        try std.testing.expectError(error.SplitInProgress, db.replacePrimaryDocumentsAndRange(a, unbounded, &.{}));
-        try std.testing.expectError(error.KeyOutOfRange, db.batch(.{ .writes = &.{.{ .key = "doc:m", .value = "{}" }} }));
-        try std.testing.expectEqualStrings("", db.getRange().start);
-        try std.testing.expectEqualStrings("doc:m", db.getRange().end);
-        const bounds = try db.core.store.get(a, range_state_mod.range_key);
-        defer a.free(bounds);
-        const expected = try range_state_mod.encodeRangeAlloc(a, db.getRange());
-        defer a.free(expected);
-        try std.testing.expectEqualSlices(u8, expected, bounds);
         {
-            var right = try DB.open(a, child.path(), opts);
-            defer right.close();
-            const doc = (try right.get(a, "doc:m")) orelse return error.TestUnexpectedResult;
-            defer a.free(doc);
-            try std.testing.expectEqualStrings("{\"title\":\"zeta\"}", doc);
+            var db = try DB.open(a, parent.path(), opts);
+            defer db.close();
+            const intent = db.core.splitState() orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings("doc:m", intent.split_key);
+            try std.testing.expectEqual(shard_mod.SplitPhase.finalizing, intent.phase);
+            try std.testing.expectEqualStrings("doc:m", db.getRange().end);
+            try std.testing.expectError(error.SplitInProgress, db.clearSplitState());
+            try std.testing.expectError(error.SplitInProgress, db.split(.{ .start = "", .end = "" }, "doc:m", "", child.path(), false));
+            // The sealed bounds survive a stale routing update, an unrelated
+            // replicated split and a bootstrap intended for another generation.
+            const unbounded: types.ByteRange = .{ .start = "", .end = "" };
+            try std.testing.expectError(error.SplitInProgress, db.updateRange(unbounded));
+            try std.testing.expectError(error.SplitInProgress, db.updateRange(.{ .start = "doc:b", .end = "doc:m" }));
+            try std.testing.expectError(error.SplitInProgress, db.applyRangeFinalization(.{
+                .kind = .finalize,
+                .transition_id = 5,
+                .attempt_epoch = 1,
+                .destination_group_id = 7,
+                .split_key = "doc:d",
+            }, null, null, null));
+            try std.testing.expectError(error.SplitInProgress, db.replacePrimaryDocumentsAndRange(a, unbounded, &.{}));
+            try std.testing.expectError(error.KeyOutOfRange, db.batch(.{ .writes = &.{.{ .key = "doc:m", .value = "{}" }} }));
+            try std.testing.expectEqualStrings("", db.getRange().start);
+            try std.testing.expectEqualStrings("doc:m", db.getRange().end);
+            const bounds = try db.core.store.get(a, range_state_mod.range_key);
+            defer a.free(bounds);
+            const expected = try range_state_mod.encodeRangeAlloc(a, db.getRange());
+            defer a.free(expected);
+            try std.testing.expectEqualSlices(u8, expected, bounds);
+            {
+                var right = try DB.open(a, child.path(), opts);
+                defer right.close();
+                const doc = (try right.get(a, "doc:m")) orelse return error.TestUnexpectedResult;
+                defer a.free(doc);
+                try std.testing.expectEqualStrings("{\"title\":\"zeta\"}", doc);
+            }
+            try std.testing.expectEqual(tip, db.core.nextDerivedSequence());
+            try std.testing.expectEqual(tip + 1, db.core.nextDerivedAppendSequence());
+            try db.finalizeSplit(.{ .start = "", .end = "doc:m" });
+            // The manifest check above intentionally leaves the consumer
+            // behind. With workers disabled, require the next write to drive
+            // replay across the retained suffix before asserting visibility.
+            try db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }}, .sync_level = .full_index });
+            try std.testing.expect(db.core.nextDerivedSequence() > tip);
+            if (indexed) {
+                try std.testing.expect(try db.core.loadAppliedSequence(a, "text") > tip);
+                try expectStatementRepairText(&db, a, true);
+            }
         }
-        try std.testing.expectEqual(tip, db.core.nextDerivedSequence());
-        try std.testing.expectEqual(tip + 1, db.core.nextDerivedAppendSequence());
-        try db.finalizeSplit(.{ .start = "", .end = "doc:m" });
-        // The manifest check above intentionally leaves the consumer
-        // behind. With workers disabled, require the next write to drive
-        // replay across the retained suffix before asserting visibility.
-        try db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }}, .sync_level = .full_index });
-        try std.testing.expect(db.core.nextDerivedSequence() > tip);
         if (indexed) {
-            try std.testing.expect(try db.core.loadAppliedSequence(a, "text") > tip);
-            var result = try db.search(a, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "title", .text = "beta" } } });
-            defer result.deinit();
-            try std.testing.expectEqual(@as(u32, 1), result.total_hits);
+            var reopened = try DB.open(a, parent.path(), opts);
+            defer reopened.close();
+            try expectStatementRepairText(&reopened, a, true);
         }
     }
 }
