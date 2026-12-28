@@ -68,14 +68,36 @@ def _check_generated_coverage(session, api, table, skipped, produced):
     def healthy():
         try:
             response = session.get(f"{api}/tables/{table}/indexes/generated", timeout=5)
-        except (requests.Timeout, requests.ConnectionError):
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            observed.append(type(exc).__name__)
             return False
         if response.status_code in (404, 409, 503):
+            observed.append(response.status_code)
             return False
-        coverage = backups._check_response(response)["status"].get("coverage") or {}
+        status = backups._check_response(response)["status"]
+        coverage = status.get("coverage") or {}
         fields = ("source_total", "covered", "skipped", "produced")
         counts = tuple(coverage.get(field) for field in fields)
-        observed.append(counts)
+        # A node can have all terminal counts at a stale or incomplete cut.
+        # Record the health decision without retaining source documents.
+        observed.append(
+            {
+                "counts": counts,
+                "healthy": coverage.get("healthy"),
+                "summary": coverage.get("summary_ready"),
+                "complete": coverage.get("observation_complete"),
+                "reasons": coverage.get("observation_incomplete_reasons"),
+                "mismatched": coverage.get("config_mismatch_group_count"),
+                "failed": coverage.get("terminal_failed"),
+                "applied": status.get("dense_replay_applied_sequence"),
+                "target": status.get("dense_replay_target_sequence"),
+                "publish_pending": status.get("dense_publish_pending"),
+                "projection_pending": status.get("dense_vector_projection_pending"),
+                "ready": status.get("serving_snapshot_ready"),
+                "published": status.get("published_doc_count"),
+                "visible": status.get("query_visible_doc_count"),
+            }
+        )
         return (
             counts == (total, total, skipped, produced)
             and coverage.get("healthy") is True
