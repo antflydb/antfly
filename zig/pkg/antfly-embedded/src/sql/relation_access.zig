@@ -196,8 +196,12 @@ fn transparent(query: anytype) bool {
         (query.binding.scalars.predicate == null or !hasVolatile(@as([]const scalar.Program, &.{query.binding.scalars.predicate.?})));
 }
 
+fn eligibleScan(scan: catalog.StatementScan) bool {
+    return access.supportsConditions(scan.table) and scan.request.search == null and scan.request.graph == null;
+}
+
 pub fn eligible(scans: []const catalog.StatementScan) bool {
-    for (scans) |scan| if (scan.table.storage_mode == .relational and scan.table.external_base_source == null and scan.request.search == null and scan.request.graph == null) return true;
+    for (scans) |scan| if (eligibleScan(scan)) return true;
     return false;
 }
 
@@ -324,7 +328,7 @@ const State = struct {
             targets |= @as(u64, 1) << @intCast(found.scan);
         }
         for (self.relation.scans, 0..) |scan, index| {
-            if (targets & (@as(u64, 1) << @intCast(index)) == 0 or scan.table.storage_mode != .relational or scan.table.external_base_source != null or scan.request.search != null or scan.request.graph != null) continue;
+            if (targets & (@as(u64, 1) << @intCast(index)) == 0 or !eligibleScan(scan)) continue;
             const canonical = try self.a.dupe(scalar.Column, columns);
             const nullable = try self.a.alloc(bool, columns.len);
             for (canonical, lineage, nullable) |*column, item, *flag| {
@@ -493,4 +497,100 @@ test "SQL relation access binds canonical predicates before capture with outer j
     try std.testing.expect(declined.ptr == bound.relation.?.scans.ptr);
     try std.testing.expect(!tiny.isExhausted());
     try std.testing.expectEqual(@as(usize, 0), tiny.live);
+}
+
+test "SQL relation access filters managed joins before decryption and preserves per-alias grants" {
+    const Fixture = struct {
+        fn resolve(_: *anyopaque, _: A, name: @import("ast.zig").Name, _: catalog.Action) !catalog.Table {
+            if (std.mem.eql(u8, name.table, "scores")) return .{
+                .id = 2,
+                .physical_name = name.table,
+                .schema_version = 1,
+                .columns = &.{.{ .name = "item", .path = "item", .type = .string }},
+            };
+            return .{
+                .id = 1,
+                .physical_name = name.table,
+                .schema_version = 1,
+                .storage_mode = .document,
+                .managed_relational = .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 },
+                // Simulate a typed private field. Planning must honor policy
+                // independently of the SQL type and projected name list.
+                .managed_private_columns = &.{ "notes", "balance" },
+                .managed_private_projections = &.{"notes"},
+                .columns = &.{
+                    .{ .name = "visits", .path = "visits", .type = .integer, .nullable = false },
+                    .{ .name = "balance", .path = "balance", .type = .integer, .nullable = false },
+                    .{ .name = "notes", .path = "notes", .type = .bytea, .nullable = false },
+                },
+            };
+        }
+        fn scan(_: *anyopaque, _: A, _: catalog.Table, _: catalog.Scan) !catalog.Page {
+            return error.UnexpectedScan;
+        }
+        fn mutate(_: *anyopaque, _: A, _: A, _: catalog.Table, _: []const catalog.Mutation) !catalog.MutationOutcome {
+            return error.UnexpectedMutation;
+        }
+        fn checkpoint(_: *anyopaque) !void {}
+    };
+    var fixture: u8 = 0;
+    const backend: catalog.Backend = .{ .ptr = &fixture, .supports_expression_access_hints = true, .vtable = &.{ .resolve = Fixture.resolve, .scan = Fixture.scan, .mutate = Fixture.mutate, .checkpoint = Fixture.checkpoint } };
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    var compiled = try @import("compiler.zig").compile(a,
+        \\SELECT s.item, m.notes FROM scores s LEFT JOIN records m
+        \\ON s.item=m._id AND m._id=$1 AND m.visits >= $2 AND m.balance = 42 AND m.notes IS NOT NULL
+    , .{});
+    defer compiled.deinit();
+    const long_key: [1025]u8 = @splat('x');
+    for ([_][]const u8{ "first", "last", "", "\x00invalid", &long_key }, [_]i64{ 3, 8, 3, 3, 3 }) |key, minimum| {
+        // Each execution of the same compiled statement owns its typed
+        // parameter frame, just as it does in the runtime.
+        const bound = try @import("describe.zig").bind(owned, backend, &compiled, &.{ .string, .integer });
+        try std.testing.expect(bound.relation.?.root.operation.join.condition != null);
+        const invocation = bound.parameter_invocation.?;
+        const values = &[_]std.json.Value{ .{ .string = key }, .{ .integer = minimum } };
+        if (std.mem.indexOfScalar(u8, key, 0) != null) {
+            try std.testing.expectError(error.SqlUntranslatableCharacter, invocation.prepareJson(a, values, .{}));
+            continue;
+        }
+        try invocation.prepareJson(a, values, .{});
+        defer invocation.deinitFrame();
+        const scans = try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
+        try std.testing.expect(bound.relation.?.scans[1].request.primary_key == null);
+        try std.testing.expectEqual(0, bound.relation.?.scans[1].request.conditions.len);
+        // Out-of-domain operands stay in SQL to avoid a point-read error.
+        if (key.len == 0 or key.len > 1024) {
+            try std.testing.expect(scans[1].request.primary_key == null);
+        } else {
+            try std.testing.expectEqualStrings(key, scans[1].request.primary_key orelse return error.MissingManagedPrimaryKey);
+        }
+        try std.testing.expect(scans[0].request.primary_key == null and scans[0].request.conditions.len == 0);
+        const conditions = scans[1].request.conditions;
+        try std.testing.expectEqual(1, conditions.len);
+        try std.testing.expectEqualStrings("visits", conditions[0].column);
+        try std.testing.expectEqual(catalog.Condition.Op.gte, conditions[0].op);
+        try std.testing.expectEqual(minimum, conditions[0].value.integer);
+        try std.testing.expectEqualStrings("notes", scans[1].table.managed_private_projections[0]);
+    }
+
+    // The ON clause cannot filter the preserved alias. A post-join IS NULL
+    // cannot filter the nullable side, and no computed operand is exported.
+    var aliases = try @import("compiler.zig").compile(a,
+        \\SELECT l.notes FROM records l LEFT JOIN records r
+        \\ON l._id=r._id AND l.visits=5 AND r.visits=7
+        \\WHERE r.visits IS NULL AND l._id=lower('FIRST') AND l._version>0
+    , .{});
+    defer aliases.deinit();
+    const self_join = try @import("describe.zig").bind(owned, backend, &aliases, &.{});
+    const prepared = try prepareScans(owned, a, backend, &self_join, &.{});
+    try std.testing.expect(prepared[0].request.primary_key == null and prepared[0].request.conditions.len == 0);
+    try std.testing.expectEqual(1, prepared[1].request.conditions.len);
+    try std.testing.expectEqual(@as(i64, 7), prepared[1].request.conditions[0].value.integer);
+    for (prepared) |scan| {
+        try std.testing.expectEqual(0, scan.request.expression_equalities.len);
+        try std.testing.expectEqualStrings("notes", scan.table.managed_private_projections[0]);
+    }
 }

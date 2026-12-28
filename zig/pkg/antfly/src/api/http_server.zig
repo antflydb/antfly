@@ -45360,6 +45360,8 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             for ([_]struct { sql: []const u8, inputs: RangeStatement = .protected_join, returns_notes: bool = false }{
                 .{ .sql = "SELECT l._id, r.visits FROM research.records l JOIN research.records r ON l.visits = r.visits AND r.notes = l.notes" },
                 .{ .sql = "SELECT l._id, r.visits FROM research.records l JOIN research.records r USING (visits, notes)" },
+                .{ .sql = "SELECT l._id, r.visits FROM research.records l JOIN research.records r ON sha256(l.notes) = digest(r.notes, 'sha256')" },
+                .{ .sql = "SELECT l._id, r.visits FROM research.records l LEFT JOIN research.records r ON sha384(r.notes) = sha384(CASE WHEN l.visits = 5 THEN l.notes END)" },
                 .{ .sql = "SELECT notes, r.visits FROM research.records l JOIN research.records r USING (notes) ORDER BY r.visits DESC", .returns_notes = true },
                 .{ .sql = "SELECT DISTINCT l.notes, r.visits FROM research.records l JOIN research.records r ON l._id = r._id ORDER BY r.visits DESC", .inputs = .protected_left, .returns_notes = true },
                 .{ .sql = "SELECT count(*) FROM research.records l JOIN research.records r ON l._id = r._id GROUP BY l.notes", .inputs = .protected_left },
@@ -45419,6 +45421,9 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 var result = try backend.vtable.execute(backend.context, alloc, login, request);
                 defer result.deinit();
                 try self.requireConfirmed();
+                // Both left rows survive. The public ON equality filtered
+                // the right side before its private projection was read.
+                try std.testing.expectEqual(@as(u4, 0b1011), self.captured_matches);
                 try std.testing.expectEqual(@as(usize, 1), result.rowCount());
                 try std.testing.expectEqual(@as(i64, 1), (try result.cell(alloc, 0, 0)).value.integer);
                 try std.testing.expectEqual(@as(i64, 1), (try result.cell(alloc, 0, 1)).value.integer);
@@ -45717,6 +45722,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                             try std.testing.expectEqualStrings("visits", condition.column);
                             try std.testing.expectEqual(.integer, std.meta.activeTag(condition.value));
                             matches = matches and switch (condition.op) {
+                                .eq => visits == condition.value.integer,
                                 .gt => visits > condition.value.integer,
                                 .gte => visits >= condition.value.integer,
                                 .ne => visits != condition.value.integer,
@@ -46112,32 +46118,23 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         const calls_before = fixture.delivered;
         req.statement = "SELECT reverse(notes) FROM research.records WHERE _id = 'row'";
         try std.testing.expectError(error.SqlTypeMismatch, pg_backend.vtable.execute(pg_backend.context, ra, login, req));
+        req.statement = "SELECT missing_column FROM research.records WHERE _id = 'row'";
+        try std.testing.expectError(error.UndefinedColumn, pg_backend.vtable.execute(pg_backend.context, ra, login, req));
         try std.testing.expectEqual(calls_before, fixture.delivered);
         try std.testing.expectEqual(before, fixture.decrypted);
     }
-    for ([_]struct { sql: []const u8, predicate: bool = false }{
-        .{ .sql = "SELECT missing_column FROM research.records WHERE _id = 'row'" },
-        .{ .sql = "SELECT length(notes) FROM research.records WHERE _id = 'row'", .predicate = true },
-        .{ .sql = "SELECT digest(notes, 'sha256') FROM research.records WHERE _id = 'row'", .predicate = true },
-        .{ .sql = "SELECT hmac('public', notes, 'sha256') FROM research.records WHERE _id = 'row'", .predicate = true },
-        .{ .sql = "SELECT visits FROM research.records WHERE _id = 'row' AND notes IS NOT NULL", .predicate = true },
+    fixture.route.sql_authority.?.roles = &.{reader};
+    for ([_][]const u8{
+        "SELECT length(notes) FROM research.records WHERE _id = 'row'",
+        "SELECT digest(notes, 'sha256') FROM research.records WHERE _id = 'row'",
+        "SELECT hmac('public', notes, 'sha256') FROM research.records WHERE _id = 'row'",
+        "SELECT visits FROM research.records WHERE _id = 'row' AND notes IS NOT NULL",
     }) |statement| {
         const calls_before = fixture.delivered;
-        if (statement.predicate) fixture.route.sql_authority.?.roles = &.{reader};
-        req.statement = statement.sql;
-        if (pg_backend.vtable.execute(pg_backend.context, ra, login, req)) |unexpected| {
-            var result = unexpected;
-            result.deinit();
-            std.debug.print("unexpected managed SQL result: {s}\n", .{statement.sql});
-            return error.TestUnexpectedResult;
-        } else |err| {
-            // reverse() takes text. The binder rejects this bytea argument
-            // before the protected column can reach a data voter.
-            const expected = if (statement.predicate) err == error.Forbidden else err == error.SqlTypeMismatch;
-            if (!expected) std.debug.print("unexpected managed SQL error {s} for {s}\n", .{ @errorName(err), statement.sql });
-            try std.testing.expect(expected);
-        }
+        req.statement = statement;
+        try std.testing.expectError(error.Forbidden, pg_backend.vtable.execute(pg_backend.context, ra, login, req));
         try std.testing.expectEqual(calls_before, fixture.delivered);
+        try std.testing.expectEqual(before, fixture.decrypted);
     }
     fixture.route.sql_authority.?.roles = &.{ reader, decryptor };
     req.statement = "SELECT notes AS payload, visits, length(notes), octet_length(notes), bit_length(notes), digest(notes, 'sha256'), hmac('public', notes, 'sha256') FROM research.records WHERE _id = 'row' ORDER BY notes";

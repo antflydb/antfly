@@ -132,7 +132,7 @@ const Preparation = struct {
     backing: Allocator,
     table: catalog.Table,
     columns: []const scalar.Column,
-    schema: @import("../storage/schema.zig").TableSchema,
+    schema: ?@import("../storage/schema.zig").TableSchema,
     program: *const scalar.Program,
     parameters: []const std.json.Value,
     constants: []const bool,
@@ -161,6 +161,10 @@ const Preparation = struct {
         const name = self.columns[instruction.operation.column].name;
         if (name.len == 0) return null;
         const column = self.table.column(name) catch return null;
+        // A managed read uses document-shaped rows. Only _id and the owner's
+        // public, stored scalar columns can participate in range admission.
+        if (self.table.isManagedPrivateColumn(column)) return null;
+        if (self.table.managed_relational != null and (std.mem.eql(u8, column.name, "_version") or column.type == .number)) return null;
         if (column.type != instruction.type.kind or canonicalElement(column.type, column.element_type) != canonicalElement(column.type, instruction.type.element_type) or !scalar.NumericModifier.eql(column.numeric_modifier, instruction.type.numeric_modifier)) return null;
         return switch (column.type) {
             .integer, .number, .boolean => column,
@@ -174,7 +178,13 @@ const Preparation = struct {
         if (self.constants[key_root] or !self.constants[value_root]) return;
         const direct = if (self.state.control.include_conditions and self.conditions.items.len < 256) self.directColumn(key_root) else null;
         if (direct) |column| if (std.mem.eql(u8, column.name, "_id") and (op != .eq or self.primary_key != null)) return;
-        if (direct == null and (op != .eq or self.hints.items.len == 256)) return;
+        if (direct == null and (self.schema == null or op != .eq or self.hints.items.len == 256)) return;
+        // Never export a computed result (e.g. a decryption function) as
+        // an operand to a managed owner. The coordinator keeps the residual.
+        if (self.table.managed_relational != null) switch (self.program.instructions[value_root].operation) {
+            .literal, .parameter => {},
+            else => return,
+        };
         try State.poll(&self.state);
         var budget: Budget = .{ .backing = self.backing, .limit = temporaryLimit(self.backing) };
         var scratch = std.heap.ArenaAllocator.init(budget.allocator());
@@ -182,7 +192,7 @@ const Preparation = struct {
         const a = scratch.allocator();
         var identity: ?native.ExpressionKeyIdentity = null;
         if (direct == null) {
-            identity = @import("schema_expression.zig").indexInstructionIdentity(a, self.program, key_root, self.columns, self.schema, .{ .bytes = budget.limit, .steps = 65_536, .checkpoint = State.poll, .checkpoint_context = &self.state }) catch |err| {
+            identity = @import("schema_expression.zig").indexInstructionIdentity(a, self.program, key_root, self.columns, self.schema.?, .{ .bytes = budget.limit, .steps = 65_536, .checkpoint = State.poll, .checkpoint_context = &self.state }) catch |err| {
                 try self.state.optional(err, &budget);
                 return;
             };
@@ -223,6 +233,12 @@ const Preparation = struct {
             } };
         } else if (converted.enumeration()) |atom| std.json.Value{ .string = atom.text } else converted.value;
         if (wire == .string and wire.string.len > self.limits().output_bytes) return;
+        if (self.table.managed_relational != null and wire == .string) {
+            // Use the primary key limit for text hints too. Even 256 fully
+            // escaped operands then fit the managed range request budget.
+            if (wire.string.len > 1024 or !std.unicode.utf8ValidateSlice(wire.string)) return;
+            if (wire.string.len != 0 and wire.string[0] == 0) return;
+        }
         if (wire == .float and !std.math.isFinite(wire.float)) return;
         if (converted.temporal() != null or converted.range() != null or converted.array != null or converted.patterns() != null) return;
         try State.poll(&self.state);
@@ -286,10 +302,15 @@ const Preparation = struct {
     }
 };
 
+pub fn supportsConditions(table: catalog.Table) bool {
+    return table.external_base_source == null and (table.storage_mode == .relational or table.managed_relational != null);
+}
+
 /// Caller supplies an authorized canonical ordinal layout and keeps the entire
 /// SQL residual. This prepares access facts, never readiness or range proofs.
 pub fn prepareAccess(output: Allocator, temporary: Allocator, table: catalog.Table, program: *const scalar.Program, columns: []const scalar.Column, parameters: []const std.json.Value, control: Control) !Prepared {
-    if (table.storage_mode != .relational or table.external_base_source != null) return .{};
+    if (!supportsConditions(table)) return .{};
+    if (table.managed_relational != null and !control.include_conditions) return .{};
     if (control.null_extended_columns.len != 0 and control.null_extended_columns.len != columns.len) return error.InvalidSqlProgram;
     var has_expression = false;
     for (table.index_definitions) |definition| for (definition.keys) |key_| {
@@ -301,7 +322,9 @@ pub fn prepareAccess(output: Allocator, temporary: Allocator, table: catalog.Tab
     var memory: Budget = .{ .backing = temporary, .limit = temporaryLimit(temporary) };
     var scratch = std.heap.ArenaAllocator.init(memory.allocator());
     defer scratch.deinit();
-    const schema = table.expressionSchemaLeaky(scratch.allocator()) catch |err| {
+    // The managed owner accepts primary keys and direct public conditions,
+    // never an expression-index schema or native expression equality hints.
+    const schema = if (table.managed_relational != null) null else table.expressionSchemaLeaky(scratch.allocator()) catch |err| {
         try state.optional(err, &memory);
         return .{};
     };

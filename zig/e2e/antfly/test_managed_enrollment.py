@@ -7143,6 +7143,7 @@ def test_clustered_relational_column_replacement(
                 "AND (b.notes = a.notes AND a.visits = b.visits)",
                 "JOIN column_records b USING (attachment, notes, visits)",
                 "NATURAL JOIN column_records b",
+                "NATURAL JOIN public.column_records b",
             )
 
             def composite_rows(condition):
@@ -8053,6 +8054,16 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchone()
 
+        def mixed_point(key, minimum):
+            return reads.execute(
+                "SELECT n.score, r.notes FROM range_native n LEFT JOIN range_records r "
+                "ON n.id = r._id AND r._id = %s AND r.visits >= %s "
+                "AND r.notes IS NOT NULL ORDER BY n.score",
+                (key, minimum),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def check_bare_denied():
             # An empty filtered point must still check the decrypt grant.
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -8060,6 +8071,7 @@ def test_clustered_managed_relational_range_reads(
             for query in (
                 lambda: private_in(rows[0][0], rows[-1][0]),
                 lambda: private_or("0-absent", "z-absent"),
+                lambda: mixed_point(split_key, 6),
                 lambda: private_guarded_or("0-absent", "z-absent"),
                 bare_projection,
                 lambda: bare_residual(rows[0][2]),
@@ -8148,6 +8160,11 @@ def test_clustered_managed_relational_range_reads(
 
         expected_mixed = [(9, rows[0][2]), (11, rows[-1][2])]
         assert mixed_rows() == expected_mixed
+        # Rebind the managed range on each shard without filtering away
+        # the preserved native rows when no private cell qualifies.
+        assert mixed_point(rows[0][0], 3) == [(9, rows[0][2]), (11, None)]
+        assert mixed_point(rows[-1][0], 5) == [(9, None), (11, rows[-1][2])]
+        assert mixed_point(rows[-1][0], 6) == [(9, None), (11, None)]
         assert joined_private() == expected_private
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_private(both=True)
@@ -9275,6 +9292,44 @@ def test_clustered_managed_relational_range_reads(
         def matched_ids():
             return sorted(reads.execute(hidden_keys, prepare=True).fetchall())
 
+        def computed_matches():
+            return sorted(
+                reads.execute(
+                    "SELECT r._id, l._id FROM range_records r JOIN range_labels l "
+                    "ON sha256(r.notes) = digest(l.notes, 'sha256')",
+                    prepare=True,
+                ).fetchall()
+            )
+
+        def computed_outer_pairs():
+            # Both NULL keys stay unmatched. The duplicate label still
+            # contributes all four pairs across the two shards.
+            return sorted(
+                reads.execute(
+                    "SELECT a._id, b._id FROM range_labels a LEFT JOIN range_labels b "
+                    "ON sha384(CASE WHEN a._id <> 'label-only' THEN a.notes END) = "
+                    "sha384(CASE WHEN b._id <> 'label-only' THEN b.notes END)",
+                    prepare=True,
+                ).fetchall()
+            )
+
+        def computed_mixed_outer():
+            return sorted(
+                reads.execute(
+                    "SELECT n.score, l._id FROM range_native n LEFT JOIN range_labels l "
+                    "ON pg_catalog.sha512(l.notes) = sha512(n.notes)",
+                    prepare=True,
+                ).fetchall()
+            )
+
+        def check_computed_keys(read_mixed=read_once):
+            assert computed_matches() == expected_matches
+            assert computed_outer_pairs() == [
+                (left, None if left == "label-only" else right)
+                for left, right in expected_pairs
+            ]
+            assert read_mixed(computed_mixed_outer) == [(9, "label-only"), (11, None)]
+
         expected_matches = [("0-lower", "z-upper")]
 
         def using_rows():
@@ -9401,6 +9456,9 @@ def test_clustered_managed_relational_range_reads(
         assert public_star() == [(13,), (15,)]
         for query in (
             matched_ids,
+            computed_matches,
+            computed_outer_pairs,
+            computed_mixed_outer,
             label_pairs,
             using_rows,
             natural_star,
@@ -9499,6 +9557,16 @@ def test_clustered_managed_relational_range_reads(
             expected_private if label_marker > rows[0][2] else expected_private[::-1]
         )
         assert matched_ids() == expected_matches
+        # A column grant cannot replace the source table's reader role.
+        # Keep the prepared statement open across both catalog changes.
+        assert computed_mixed_outer() == [(9, "label-only"), (11, None)]
+        change_grant(f"REVOKE {role_names[3]} FROM {reader[0]}")
+        try:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                computed_mixed_outer()
+        finally:
+            change_grant(f"GRANT {role_names[3]} TO {reader[0]}")
+        check_computed_keys()
         assert label_pairs() == expected_pairs
         check_distinct()
         assert using_rows() == [(rows[0][2], "0-lower", "z-upper")]
@@ -9549,6 +9617,9 @@ def test_clustered_managed_relational_range_reads(
         assert public_star() == [(13,), (15,)]
         for query in (
             matched_ids,
+            computed_matches,
+            computed_outer_pairs,
+            computed_mixed_outer,
             label_pairs,
             using_rows,
             natural_star,
@@ -10393,6 +10464,7 @@ def test_clustered_managed_relational_range_reads(
         check_private_keys()
         change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
         assert matched_ids() == expected_matches
+        check_computed_keys(read_mixed=read_after_election)
         assert label_pairs() == expected_pairs
         check_distinct(read_mixed=read_after_election)
         check_mixed_outer(
@@ -10415,6 +10487,8 @@ def test_clustered_managed_relational_range_reads(
             ambiguous_private()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             matched_ids()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            computed_matches()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             both_residual()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):

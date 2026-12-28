@@ -537,12 +537,24 @@ pub const Table = struct {
         name: []const u8,
         revision: u64,
 
-        pub fn matchesQualifier(self: Scope, qualifier: []const u8) bool {
+        /// SQL identifiers are separated by NUL. A dot inside a quoted
+        /// identifier is part of its name.
+        pub fn parseQualifier(qualifier: []const u8) ?ast.Name {
             var parts = std.mem.splitScalar(u8, qualifier, 0);
             const first = parts.next().?;
-            const second = parts.next() orelse return std.mem.eql(u8, first, self.name);
-            const third = parts.next() orelse return std.mem.eql(u8, first, self.namespace) and std.mem.eql(u8, second, self.name);
-            return parts.next() == null and std.mem.eql(u8, first, self.database) and std.mem.eql(u8, second, self.namespace) and std.mem.eql(u8, third, self.name);
+            if (first.len == 0) return null;
+            const second = parts.next() orelse return .{ .table = first };
+            if (second.len == 0) return null;
+            const third = parts.next() orelse return .{ .namespace = first, .table = second };
+            if (third.len == 0 or parts.next() != null) return null;
+            return .{ .database = first, .namespace = second, .table = third };
+        }
+
+        pub fn matchesQualifier(self: Scope, qualifier: []const u8) bool {
+            const requested = parseQualifier(qualifier) orelse return false;
+            if (requested.database) |db| if (!std.mem.eql(u8, db, self.database)) return false;
+            if (requested.namespace) |ns| if (!std.mem.eql(u8, ns, self.namespace)) return false;
+            return std.mem.eql(u8, requested.table, self.name);
         }
     };
     /// SQL identity is independent of the opaque physical generation id.
@@ -716,6 +728,21 @@ pub const Table = struct {
             if (root.object.get(field.path)) |value| if (value == .null) try names.append(alloc, field.path);
         };
         return names.toOwnedSlice(alloc);
+    }
+
+    /// Managed filters sent to storage run on the public row. Check both
+    /// the physical field and SQL name before exporting a predicate. The
+    /// full policy can outlive an alias's narrowed projection.
+    pub fn isManagedPrivateColumn(self: Table, field: Column) bool {
+        if (self.managed_relational == null) return false;
+        // Managed blobs are protected even on an owner without a name list.
+        if (field.type == .bytea) return true;
+        for ([_][]const []const u8{ self.managed_private_columns, self.managed_private_projections }) |names| {
+            for (names) |name| {
+                if (std.mem.eql(u8, field.path, name) or std.mem.eql(u8, field.name, name)) return true;
+            }
+        }
+        return false;
     }
 
     pub fn column(self: Table, name: []const u8) !Column {

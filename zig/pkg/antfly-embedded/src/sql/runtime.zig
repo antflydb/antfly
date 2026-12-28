@@ -1490,9 +1490,9 @@ pub const Context = struct {
         switch (node.*) {
             .comparison => |comparison| {
                 const column = try table_def.column(comparison.field);
-                // Managed bytea operands stay inside the coordinator. The
+                // Managed private operands stay at the coordinator. The
                 // typed residual runs after decryption and before pagination.
-                if (table_def.managed_relational != null and column.type == .bytea) {
+                if (table_def.isManagedPrivateColumn(column)) {
                     output.complete = false;
                     return;
                 }
@@ -1581,9 +1581,9 @@ pub const Context = struct {
             },
             .is_null => |test_null| {
                 const column = try table_def.column(test_null.field);
-                // Managed bytea operands stay inside the coordinator. The
+                // Managed private operands stay at the coordinator. The
                 // typed residual runs after decryption and before pagination.
-                if (table_def.managed_relational != null and column.type == .bytea) {
+                if (table_def.isManagedPrivateColumn(column)) {
                     output.complete = false;
                     return;
                 }
