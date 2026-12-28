@@ -44,7 +44,11 @@ pub const AdmissionCancellation = struct {
     pub fn token(self: *const @This()) Token {
         if (self.admission.ptr == null or std.meta.eql(self.request, self.admission)) return self.request;
         if (self.request.ptr == null) return self.admission;
-        return .{ .ptr = self, .check_fn = check, .is_cancelled_fn = cancelled };
+        return .{
+            .ptr = self,
+            .check_fn = check,
+            .is_cancelled_fn = if (self.request.is_cancelled_fn != null or self.admission.is_cancelled_fn != null) cancelled else null,
+        };
     }
 
     fn check(ptr: *const anyopaque) !void {
@@ -55,7 +59,10 @@ pub const AdmissionCancellation = struct {
 
     fn cancelled(ptr: *const anyopaque) bool {
         const pair: *const @This() = @ptrCast(@alignCast(ptr));
-        return pair.request.isCancelled() or pair.admission.isCancelled();
+        // Another task may poll this while a renewable admission lease is
+        // in use. Only check() can perform the fallible lease checkpoint.
+        return (pair.request.is_cancelled_fn != null and pair.request.isCancelled()) or
+            (pair.admission.is_cancelled_fn != null and pair.admission.isCancelled());
     }
 };
 
@@ -76,9 +83,17 @@ test "retained read client search cohort keeps request and admission cancellatio
 
     var stop = std.atomic.Value(bool).init(false);
     const both = AdmissionCancellation{ .request = .fromAtomic(&stop), .admission = lease };
+    const swapped = AdmissionCancellation{ .request = lease, .admission = .fromAtomic(&stop) };
+    try std.testing.expect(!both.token().isCancelled());
+    try std.testing.expect(!swapped.token().isCancelled());
+    var another = Check{};
+    const two_leases = AdmissionCancellation{ .request = lease, .admission = .{ .ptr = &another, .check_fn = Check.renew } };
+    try std.testing.expect(two_leases.token().is_cancelled_fn == null);
+    try std.testing.expectEqual(1, state.count);
     try std.testing.expectError(error.LeaseExpired, both.token().check());
     stop.store(true, .release);
     try std.testing.expect(both.token().isCancelled());
+    try std.testing.expect(swapped.token().isCancelled());
     try std.testing.expectError(error.Canceled, both.token().check());
     try std.testing.expectEqual(2, state.count);
 }

@@ -32370,11 +32370,15 @@ pub const DataServer = struct {
             .mounted => |mounted| {
                 var desc = try owner.loadDescriptorWithContext(alloc, group_id, table_name, controls);
                 defer desc.deinit(alloc);
+                // The mounted wait checks both the fence and the request.
+                // The merged token already carries the admission lease.
+                var mounted_fence = fence;
+                mounted_fence.admission_cancellation = .none;
                 const cut = try mounted.observeStatement(.{
                     .owner = owner,
                     .table = table_name,
                     .descriptor = desc,
-                    .fence = fence,
+                    .fence = mounted_fence,
                     .participant = txn_id,
                     .evidence = evidence,
                     .cancellation = cancellation,
