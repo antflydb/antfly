@@ -117,6 +117,13 @@ fn addPathAndResolve(b: *std.Build, hash: *Hash, source: std.Build.LazyPath) err
     // Bound the walk by the graph size so a copy cycle is left to Zig to diagnose.
     next_path: for (0..b.graph.generated_files.items.len + 1) |_| {
         hash.add(std.meta.activeTag(path));
+        // Zig 0.17 represents SDK, toolchain and cache-relative inputs
+        // symbolically. Preserve both the base and the path inside it.
+        if (path == .relative) {
+            hash.add(path.relative.base);
+            hash.addBytes(path.relative.sub_path);
+            return path;
+        }
         if (paths.authored(b, path)) |authored| {
             hash.addBytes(authored);
             return path;
