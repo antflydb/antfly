@@ -395,6 +395,7 @@ for required in \
     "retained read client preserves canonical admission, normalization and graph failures without replay" \
     "frozen proof never waits for apply owner" \
     "statement protocol preflight binds recovery to the participant's exact owner" \
+    "statement protocol preflight rejects a borrowed participant route split during vote collection" \
     "statement protocol preflight shares one authoritative route per roster" \
     "recovery rejects busy driver before catalog discovery" \
     "ordered worker drains overlapping readers without blocking driver" \

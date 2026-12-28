@@ -76664,6 +76664,135 @@ fn consumerTests() type {
             try std.testing.expectEqual(state.captures, state.releases);
         }
 
+        test "statement protocol preflight rejects a borrowed participant route split during vote collection" {
+            const routes = antfly.public_api.table_catalog;
+            const Probe = DataServer.DecisionReader.Probe;
+            const Catalog = struct {
+                const realm: [32]u8 = @splat('a');
+                const Range = antfly.metadata.table_manager.RangeRecord;
+                const before = [_]Range{
+                    .{ .table_id = 7, .group_id = 11, .range_id = 1, .start_key = "", .end_key = "m" },
+                    .{ .table_id = 7, .group_id = 22, .range_id = 2, .start_key = "m", .end_key = null },
+                };
+                const after = [_]Range{
+                    before[0],
+                    .{ .table_id = 7, .group_id = 22, .range_id = 2, .start_key = "m", .end_key = "s" },
+                    .{ .table_id = 7, .group_id = 33, .range_id = 3, .start_key = "s", .end_key = null },
+                };
+
+                tables: [1]antfly.metadata.table_manager.TableRecord = .{.{ .table_id = 7, .name = "docs", .requires_statement_timeline = true }},
+                split: bool = false,
+                captures: usize = 0,
+                releases: usize = 0,
+
+                fn diagnostic(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+                    return error.StaleDiagnosticCacheUsed;
+                }
+                fn release(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {
+                    unreachable;
+                }
+                fn read(ptr: *anyopaque, _: ?u64) !antfly.metadata_api.CatalogRoutingSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.captures += 1;
+                    const active: []const Range = if (self.split) &after else &before;
+                    return .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = if (self.split) 18 else 17, .tables = &self.tables, .ranges = @constCast(active) };
+                }
+                fn point(ptr: *anyopaque, _: []const u8, budget: routes.RoutingBudget, _: bool) !antfly.metadata_api.CatalogRoutingSnapshot {
+                    try budget.checkpoint();
+                    return read(ptr, budget.deadline_ns);
+                }
+                fn free(ptr: *anyopaque, _: *antfly.metadata_api.CatalogRoutingSnapshot) void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.releases += 1;
+                }
+            };
+            const Reader = struct {
+                peers: *DataServer.StatementPeers,
+                live: *Catalog,
+                roster: Probe,
+                attempts: usize = 0,
+
+                pub fn read(self: *@This(), group: u64, _: [16]u8) !Probe {
+                    const captures = self.live.captures;
+                    var budget = DataServer.ObservationBudget{ .deadline = self.peers.deadline };
+                    const peer = try self.peers.select(group, &budget);
+                    try std.testing.expectEqual(captures, self.live.captures);
+                    return self.peers.readWithBudget(&budget, Probe, observe, .{ self, peer });
+                }
+
+                fn observe(self: *@This(), peer: antfly.metadata_api.CatalogRouteFence) !Probe {
+                    self.attempts += 1;
+                    const p = self.peers;
+                    const catalog = p.server.write_source.catalog;
+                    const until = catalog.deadlineFrom(.{ .deadline_ns = p.deadline });
+                    // Model the receiver's two fence checks around a prepared
+                    // vote. The old group still exists and the coordinator
+                    // still owns the same range, but "t" now belongs to 33.
+                    try routes.validateCatalogRouteFenceUntil(p.alloc, catalog, p.table, peer, until);
+                    var vote = self.roster;
+                    vote.ordinal = 1;
+                    std.mem.writeInt(u128, &vote.logical, 37, .big);
+                    self.live.split = true;
+                    try routes.validateCatalogRouteFenceUntil(p.alloc, catalog, p.table, peer, until);
+                    return vote;
+                }
+            };
+
+            const a = std.testing.allocator;
+            const server = try a.create(DataServer);
+            defer a.destroy(server);
+            var state = Catalog{};
+            state.tables[0].statement_timeline = try antfly.metadata.table_manager.TableRecord.StatementTimeline.derive(Catalog.realm, 7, 1);
+            server.write_source.catalog = .{ .ptr = &state, .vtable = &.{
+                .admin_snapshot = Catalog.diagnostic,
+                .free_admin_snapshot = Catalog.release,
+                .routing_snapshot = Catalog.read,
+                .linearizable_routing_snapshot = Catalog.read,
+                .table_routing_snapshot_with_budget = Catalog.point,
+                .free_routing_snapshot = Catalog.free,
+            } };
+            server.background_jobs_shutdown = .init(false);
+            const deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
+            for ([_]u64{ 22, 33 }) |group| {
+                try std.testing.expectEqual(state.captures, state.releases);
+                const fence = try server.statementGroupFence(a, "docs", 11, deadline);
+                var peers = DataServer.StatementPeers{ .server = server, .table = "docs", .alloc = a, .deadline = deadline, .fence = fence };
+                defer peers.deinit();
+                var descriptor = try routes.decisionProjection(a, server.write_source.catalog, peers.table, &peers.fence, .{
+                    .admitted_revision = fence.catalog_revision,
+                    .peer_routes = &peers.routing,
+                }, .{});
+                descriptor.deinit(a);
+                try std.testing.expect(peers.routing != null);
+                const selected = peers.routing.?.resolveRouteForKey("t") orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(group, selected.group_id);
+
+                // A new transaction must explicitly reroute and prepare a
+                // fresh roster. Never retarget the old vote to the child.
+                var here = Probe{ .phase = .prepared, .count = 2 };
+                here.groups[0] = 11;
+                here.groups[1] = selected.group_id;
+                std.mem.writeInt(u128, &here.logical, 25, .big);
+                var reader = Reader{ .peers = &peers, .live = &state, .roster = here };
+                const id: [16]u8 = @splat(@intCast(group));
+                const plan = @import("statement_entry.zig").DecisionPlan.collect(id, true, 41, here, &reader);
+                if (group == 22) {
+                    try std.testing.expectError(error.TopologyChanged, plan);
+                    try std.testing.expect(state.split);
+                    try std.testing.expectError(error.TopologyChanged, peers.routeFor(33));
+                } else {
+                    const accepted = try plan;
+                    try std.testing.expectEqual(group, accepted.groups[1]);
+                    const logical = accepted.logical orelse return error.TestUnexpectedResult;
+                    try std.testing.expectEqual(@as(u128, 37), std.mem.readInt(u128, &logical, .big));
+                }
+                try std.testing.expectEqual(1, reader.attempts);
+                try std.testing.expect(peers.selected_route);
+                try std.testing.expectEqual(state.captures - 1, state.releases);
+            }
+            try std.testing.expectEqual(state.captures, state.releases);
+        }
+
         test "transaction route protocol preflight never falls back to a cached diagnostic epoch" {
             const tables = antfly.public_api.table_catalog;
             const Fixture = struct {
