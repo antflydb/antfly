@@ -381,6 +381,129 @@ class LoggedExecution:
         )
 
 
+class LoggedQueries:
+    """Pair only unambiguous server spans from the measured log window.
+
+    Keep compact clocks until the window ends. Even a late duplicate must
+    invalidate the pair. Never evict a partial attempt and accept its retry.
+    """
+
+    def __init__(self, capacity=32768):
+        self.capacity = capacity
+        self.spans = {}
+        self.skipped = Counter()
+
+    def observe(self, line):
+        if not any(
+            tag in line
+            for tag in ('"query"', '"ranked_execution"', '"statement_admission"')
+        ):
+            return
+        pos = line.find('{"event":')
+        if pos < 0 or len(line) - pos > 8192:
+            return
+        try:
+            event = json.loads(line[pos:])
+        except (ValueError, RecursionError):
+            return
+        if event.get("event") not in ("slow_operation", "operation_error"):
+            return
+        op = event.get("operation")
+        if op not in ("query", "ranked_execution", "statement_admission"):
+            return
+        key = event.get("statement_id")
+        if type(key) is not int or not 2**127 <= key < 2**128:
+            self.skipped["invalid_id_events"] += 1
+            return
+        if key not in self.spans:
+            if len(self.spans) >= self.capacity:
+                self.skipped["over_capacity_events"] += 1
+                return
+            self.spans[key] = {}
+        spans = self.spans[key]
+        if isinstance(spans, str):
+            return
+        if op in spans:
+            self.spans[key] = "ambiguous"
+        elif event.get("detail_truncated"):
+            self.spans[key] = "truncated"
+        elif event["event"] == "operation_error" or event.get("cause") is not None:
+            self.spans[key] = "failed"
+        else:
+            try:
+                spans[op] = self.clocks(event)
+            except (AssertionError, KeyError, TypeError, AttributeError):
+                self.spans[key] = "invalid_clocks"
+
+    @staticmethod
+    def clocks(event):
+        start, wall = event["start_ns"], event["wall_ns"]
+        inclusive = event["inclusive_wall_ns"]
+        assert all(type(n) is int and 0 <= n < 2**64 for n in (start, wall, inclusive))
+        assert start + wall < 2**64
+        if event["operation"] == "ranked_execution":
+            stats = event["execution"]
+            assert type(stats["statement_id"]) is int
+            assert stats["statement_id"] == event["statement_id"]
+            phases = check_execution_clocks(event)
+            route = stats.get("aggregation_route")
+            if route not in ("materialized_temporal", "scan"):
+                route = "other"
+            # Binding and physical authorization are nested in dispatch.
+            # Preparation.elapsed includes dispatch, but the query span
+            # starts just after it. Count only the part inside query.
+            selected = stats["before_execution_ns"] - phases["before_dispatch_ns"]
+            return start, start + wall, selected, phases["admission_ns"], route
+        assert inclusive == wall
+        if event["operation"] == "statement_admission":
+            elapsed = event["admission"]["elapsed_ns"]
+            assert type(elapsed) is int and 0 <= elapsed <= wall
+            return start, start + wall, elapsed
+        return start, start + wall
+
+    def report(self):
+        counts = self.skipped.copy()
+        bins = defaultdict(lambda: defaultdict(Counter))
+        for spans in self.spans.values():
+            if isinstance(spans, str):
+                counts[spans] += 1
+                continue
+            if "query" not in spans or "ranked_execution" not in spans:
+                counts["incomplete"] += 1
+                continue
+            start, end = spans["query"]
+            ranked, finished, selected, elapsed, route = spans["ranked_execution"]
+            # Admission may fall below the independent logging threshold.
+            # When present it must match the selected ranked attempt.
+            if "statement_admission" in spans:
+                begin, pinned, observed = spans["statement_admission"]
+                if not start <= begin <= pinned <= ranked or observed != elapsed:
+                    counts["invalid_clocks"] += 1
+                    continue
+            before, after = ranked - start - selected, end - finished
+            if before < 0 or after < 0:
+                counts["invalid_clocks"] += 1
+                continue
+            counts["paired"] += 1
+            # before + after = query.wall + dispatch - ranked.inclusive.
+            # The total and its components are reduced on the same request.
+            for name, ns in (
+                ("query_wall", end - start),
+                ("ranked_in_query", finished - ranked + selected),
+                ("query_outside_ranked", before + after),
+                ("other_before_ranked", before),
+                ("after_ranked", after),
+            ):
+                bins[route][name][duration_bin_us(ns)] += 1
+        self.spans.clear()
+        return dict(
+            counts=dict(counts),
+            milliseconds={
+                route: phase_quantiles(parts) for route, parts in bins.items()
+            },
+        )
+
+
 def phase_quantiles(bins_by_phase):
     return {
         key.removesuffix("_ns"): {
@@ -400,12 +523,16 @@ def workload_slow_operations(
     worker_io=None,
     projection_samples=None,
     execution_observer=None,
+    query_observer=None,
 ):
     def records():
         for line in measured_log_records(path, start, end):
             if worker_io is not None:
                 observe_worker_io(line, worker_io)
-            yield line.decode(errors="replace")
+            text = line.decode(errors="replace")
+            if query_observer is not None:
+                query_observer(text)
+            yield text
 
     if pair_commit:
         return paired_write_summary(records())
@@ -470,6 +597,157 @@ def test_logged_execution_separates_delivery_and_reports_missing_clocks(tmp_path
         assert times[key]["handoff_policy"]["p99_ms"] == 5
         assert times[key]["ingress_policy"]["samples"] == 1
     assert "handoff_policy" not in times["other"]
+
+
+def logged_query_spans(index, start=100):
+    ms = 1_000_000
+    key = 2**127 + index
+
+    def span(op, begin, wall, **detail):
+        return dict(
+            event="slow_operation",
+            operation=op,
+            statement_id=key,
+            request="private",
+            start_ns=begin * ms,
+            wall_ns=wall * ms,
+            inclusive_wall_ns=wall * ms,
+            **detail,
+        )
+
+    admission = dict(elapsed_ns=8 * ms, attempts=2)
+    stats = dict(
+        statement_id=key,
+        aggregation_route="materialized_temporal",
+        preparation=dict(
+            before_dispatch_ns=7 * ms,
+            public_binding_ns=4 * ms,
+            catalog_resolve_ns=3 * ms,
+            authorization_ns=2 * ms,
+            ingress_policy_ns=2 * ms,
+            routing_session_ns=ms,
+            routed_span_ns=ms,
+            preflight_ns=ms,
+            identity_ns=ms,
+        ),
+        admission=admission,
+        before_execution_ns=21 * ms,
+        execution_ns=10 * ms,
+        merge_ns=ms,
+        wave_wall_ns=8 * ms,
+        handoff=dict(readers_ns=ms, release_ns=ms, policy_ns=5 * ms),
+    )
+    ranked = span("ranked_execution", 117, 20, execution=stats)
+    ranked["inclusive_wall_ns"] += stats["before_execution_ns"]
+    return (
+        span("statement_admission", 105, 8, admission=admission),
+        ranked,
+        span("query", start, 45),
+    )
+
+
+def test_logged_query_separates_selected_attempt_from_server_dispatch(tmp_path):
+    admission, ranked, query = logged_query_spans(1)
+    _, sibling, outer = logged_query_spans(2, start=95)
+    path = tmp_path / "timings"
+    # The sibling's admission did not meet the logging threshold.
+    lines = [admission, sibling, ranked, query, outer]
+    path.write_text("".join(json.dumps(row) + "\n" for row in lines))
+    pairs = LoggedQueries()
+    workload_slow_operations(path, 0, path.stat().st_size, query_observer=pairs.observe)
+    report = pairs.report()
+    assert report["counts"] == {"paired": 2}
+    assert "private" not in json.dumps(report)
+    assert str(query["statement_id"]) not in json.dumps(report)
+    assert not pairs.spans
+    times = report["milliseconds"]["materialized_temporal"]
+    # Ranked inclusive is 41 ms, of which 7 preceded the outer query.
+    assert times["query_wall"]["p99_ms"] == 45
+    assert times["ranked_in_query"]["p99_ms"] == 34
+    # The two requests have (3, 8) and (8, 3) ms outside the selected work.
+    assert times["other_before_ranked"]["p99_ms"] == 8
+    assert times["after_ranked"]["p99_ms"] == 8
+    assert times["query_outside_ranked"]["p99_ms"] == 11
+
+
+def test_logged_query_rejects_late_duplicates_errors_and_incomplete_pairs():
+    admission, ranked, query = logged_query_spans(1)
+    for rows, reason in (
+        ([query], "incomplete"),
+        ([ranked], "incomplete"),
+        ([ranked, query, ranked], "ambiguous"),
+        ([admission, ranked, query, admission], "ambiguous"),
+        ([ranked, query, query], "ambiguous"),
+        ([dict(admission, event="operation_error"), ranked, query], "failed"),
+        ([ranked, dict(query, cause="Timeout")], "failed"),
+        ([dict(ranked, detail_truncated=True), query], "truncated"),
+        ([ranked, dict(query, detail_truncated=True)], "truncated"),
+        (
+            [
+                dict(ranked, execution=dict(ranked["execution"], statement_id=2**127)),
+                query,
+            ],
+            "invalid_clocks",
+        ),
+        (
+            [dict(ranked, execution=dict(ranked["execution"], preparation={})), query],
+            "invalid_clocks",
+        ),
+        ([ranked, dict(query, start_ns=104_000_000)], "invalid_clocks"),
+        ([ranked, dict(query, start_ns=91_000_000)], "invalid_clocks"),
+        ([dict(admission, start_ns=112_000_000), ranked, query], "invalid_clocks"),
+    ):
+        pairs = LoggedQueries()
+        for row in rows:
+            pairs.observe(json.dumps(row))
+        assert pairs.report() == dict(counts={reason: 1}, milliseconds={})
+
+
+def test_logged_query_capacity_never_resurrects_an_ambiguous_attempt():
+    pairs = LoggedQueries(capacity=1)
+    _, ranked, query = logged_query_spans(1)
+    for row in (
+        dict(query, statement_id=True),
+        ranked,
+        *logged_query_spans(2),
+        query,
+        query,
+    ):
+        pairs.observe(json.dumps(row))
+    assert len(pairs.spans) == 1
+    assert pairs.report() == dict(
+        counts=dict(invalid_id_events=1, over_capacity_events=3, ambiguous=1),
+        milliseconds={},
+    )
+
+
+def test_logged_query_needs_observed_dispatch_even_when_uncovered_time_is_zero():
+    _, ranked, query = logged_query_spans(1, start=103)
+    query["inclusive_wall_ns"] = query["wall_ns"] = 34_000_000
+    pairs = LoggedQueries()
+    for row in (ranked, query):
+        pairs.observe(json.dumps(row))
+    times = pairs.report()["milliseconds"]["materialized_temporal"]
+    assert times["query_outside_ranked"] == dict(
+        samples=1, p50_ms=0, p95_ms=0, p99_ms=0
+    )
+    # An older ranked event still has measurable phases of its own, but
+    # cannot establish how much of its preparation preceded query start.
+    prep = ranked["execution"]["preparation"]
+    for field in (
+        "before_dispatch_ns",
+        "public_binding_ns",
+        "authorization_ns",
+        "catalog_resolve_ns",
+    ):
+        del prep[field]
+    legacy = LoggedExecution()
+    legacy.observe(ranked)
+    assert legacy.report()["counts"]["complete"] == 1
+    pairs = LoggedQueries()
+    for row in (ranked, query):
+        pairs.observe(json.dumps(row))
+    assert pairs.report() == dict(counts={"invalid_clocks": 1}, milliseconds={})
 
 
 def test_scan_projection_counts_cover_logged_interval_not_just_slowest(tmp_path):
@@ -5764,6 +6042,7 @@ def test_hourly_comparison(stateful_api):
     worker_io = Counter()
     projection_samples = Counter()
     logged_execution = LoggedExecution()
+    logged_queries = LoggedQueries()
     report = dict(
         active_batches_s=batches.total()
         * 1e9
@@ -5881,8 +6160,10 @@ def test_hourly_comparison(stateful_api):
             worker_io=worker_io,
             projection_samples=projection_samples,
             execution_observer=logged_execution.observe,
+            query_observer=logged_queries.observe,
         ),
         logged_execution=logged_execution.report(),
+        logged_queries=logged_queries.report(),
         logged_worker_io=worker_io,
         logged_scan_projections=projection_samples,
         outcomes=outcomes,
