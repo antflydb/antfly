@@ -5756,6 +5756,11 @@ pub const WhisperNativeDecoder = struct {
             }
             frame = opened;
         }
+        // The frame's single rows reduce in parallel, as a plan's own frame
+        // and the eager step's do.
+        const parallel_rows = frame != null and whisper_arch.whisperMetalParallelRowKernels();
+        if (parallel_rows) self.cb.backend.decoderRuntimeSetParallelRowKernels(true);
+        defer if (parallel_rows) self.cb.backend.decoderRuntimeSetParallelRowKernels(false);
         var step_output = output;
         switch (step_output) {
             .pipelined => |*request| request.planned = true,

@@ -840,7 +840,7 @@ fn whisperMetalEncoderStreamLayers() usize {
 
 /// `ANTFLY_WHISPER_METAL_DISABLE_PARALLEL_ROW_KERNELS=1` keeps the ordered
 /// one-row kernels in decoder frames.
-fn whisperMetalParallelRowKernels() bool {
+pub fn whisperMetalParallelRowKernels() bool {
     return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_PARALLEL_ROW_KERNELS");
 }
 
@@ -2783,10 +2783,9 @@ fn decoderBlockCached(
             .v_bias = w.v.b,
             .keys = row.keys,
             .values = row.values,
-            .position = row.position,
             .in_dim = d_model,
             .out_dim = d_model,
-        })) |q| {
+        }, row.position)) |q| {
             proj = .{ .q = q, .k = row.keys, .v = row.values, .wrote_cache_banks = true };
             in_place = true;
             profile.fused_qkv += 1;

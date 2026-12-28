@@ -1727,7 +1727,7 @@ pub const DecoderRuntimeEnsureLinearSlotRequest = backend_contracts.DecoderRunti
 
 /// `ComputeBackend.qkvIntoCache`: `input` is `[1, in_dim]`; each weight is
 /// `[out_dim, in_dim]`, a null bias zero; `keys` and `values` are
-/// `[capacity, out_dim]` caches whose row `position` the call writes.
+/// `[capacity, out_dim]` caches whose row at the call's position it writes.
 pub const QkvIntoCacheRequest = struct {
     input: CT,
     q_weight: CT,
@@ -1738,7 +1738,6 @@ pub const QkvIntoCacheRequest = struct {
     v_bias: ?CT,
     keys: CT,
     values: CT,
-    position: usize,
     in_dim: usize,
     out_dim: usize,
 };
@@ -5039,9 +5038,10 @@ pub const ComputeBackend = struct {
         encodeLogitsChoice: ?*const fn (ctx: *anyopaque, logits: CT, params: *const WhisperLogitsParams, suppress_ids: []const i32) anyerror!bool = null,
         /// Self-attention Q, K and V of one decoder row in one dispatch, K
         /// and V written into row `position` of the preallocated `keys` and
-        /// `values` caches (`QkvIntoCacheRequest`); returns Q. Null declines
+        /// `values` caches (`QkvIntoCacheRequest`; the position apart, so a
+        /// plan sees it as the step's scalar); returns Q. Null declines
         /// before writing, and the caller projects and writes them apart.
-        qkvIntoCache: ?*const fn (ctx: *anyopaque, request: *const QkvIntoCacheRequest) anyerror!?CT = null,
+        qkvIntoCache: ?*const fn (ctx: *anyopaque, request: *const QkvIntoCacheRequest, position: usize) anyerror!?CT = null,
 
         /// Sample a token id from the last row of a [rows, dim] tensor.
         /// Backends may return null to fall back to host materialization.
@@ -8101,9 +8101,9 @@ pub const ComputeBackend = struct {
         return op(self.ptr, request);
     }
 
-    pub fn qkvIntoCache(self: *const ComputeBackend, request: *const QkvIntoCacheRequest) !?CT {
+    pub fn qkvIntoCache(self: *const ComputeBackend, request: *const QkvIntoCacheRequest, position: usize) !?CT {
         const op = self.vtable.qkvIntoCache orelse return null;
-        return op(self.ptr, request);
+        return op(self.ptr, request, position);
     }
 
     pub fn rowSelectionStats(self: *const ComputeBackend, logits: CT, words: CT, params: *const WhisperLogitsParams) !?CT {

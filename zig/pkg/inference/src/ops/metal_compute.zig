@@ -42778,7 +42778,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// `ComputeBackend.qkvIntoCache`: the three projections through the
     /// slots the eager decoder takes (the model's published float16 group
     /// where there is one), K and V stored straight into their cache rows.
-    fn qkvIntoCacheOp(ctx: *anyopaque, request: *const ops.QkvIntoCacheRequest) anyerror!?CT {
+    fn qkvIntoCacheOp(ctx: *anyopaque, request: *const ops.QkvIntoCacheRequest, position: usize) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (!self.provider_impl.hasDecoderRuntime()) return null;
         var slots: [3]usize = undefined;
@@ -42787,9 +42787,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             slots[index] = (try decoderRuntimeEnsureLinearSlotOp(ctx, &.{ .weight = projection[0], .bias = projection[1], .in_dim = request.in_dim, .out_dim = request.out_dim, .model_slot = .reuse })) orelse return null;
             if (std.mem.indexOfScalar(usize, slots[0..index], slots[index]) != null) return null;
         }
-        const k_row = try sliceRows2DOp(ctx, request.keys, request.position, 1, request.out_dim);
+        const k_row = try sliceRows2DOp(ctx, request.keys, position, 1, request.out_dim);
         defer freeOp(ctx, k_row);
-        const v_row = try sliceRows2DOp(ctx, request.values, request.position, 1, request.out_dim);
+        const v_row = try sliceRows2DOp(ctx, request.values, position, 1, request.out_dim);
         defer freeOp(ctx, v_row);
         return decoderRuntimeApplyLinearQkvIntoOp(ctx, &.{
             .q_slot = slots[0],
