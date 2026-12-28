@@ -9,6 +9,24 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+### Main runs 2127k and 2127k1
+
+Both include upstream `febf5f8972`. The first build caught a shadowed
+timer and an invalid digest finalization call. The second uses
+`95f1c0849a` with those fixes. Run the Debug server and component checks
+with the flags from 2122. Keep the normal process stack limit. Require
+the mounted split and restore controls on real voters as well as the
+decoder enrollment and quorum recovery cases. See the
+[mounted split rules](statement-visibility.md#quepaxa-split-authority).
+
+Measure the shared close wait separately from query execution. Each
+eligible owner in a wave can try once more when its own applied prefix
+has been published. The owners share up to 5 ms of waiting after the
+first pass. Revalidate the placement and prefix on every turn. A
+replacement owner or an unrelated wake must not authorize a proposal.
+Use the full skewed and balanced fixtures before attributing a latency
+change to this scheduling policy.
+
 ### Main run 2127j
 
 At `295fd7689b`, with upstream `febf5f8972`, use the Debug flags of

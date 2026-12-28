@@ -69,7 +69,9 @@ The following checks must pass together on one candidate.
   Verify that implicit text indexes never divert these primary reads.
 - [ ] Repeat the fresh-owner Raft and QuePaxa checks from 2122 on the
   release candidate. Require recovery after lost replies, root enrollment,
-  successor splits and leadership changes. Replay a three-range changefeed
+  successor splits and leadership changes. Require mounted split decoder
+  enrollment, quorum recovery, exact successor cuts and fenced rollback
+  on QuePaxa. Replay a three-range changefeed
   across a cold restart on both protocols. Verify another group can commit
   and serve a read while ordered row, transaction, control or projection
   apply is blocked.

@@ -1648,6 +1648,43 @@ Reconcile ownership before clearing that intent or starting a streamed
 handoff. Streamed splits keep their existing bootstrap and journal
 protocol. Unsplit stores retain their original format.
 
+### QuePaxa split authority
+
+A mounted placement uses the same statement interval and successor
+rules as a Raft placement. The proof of the installed prefix comes
+from the consensus engine that owns the range. A reader can inspect a
+mounted prefix without starting a campaign. Advancing the prefix,
+installing a successor and undoing a freeze require ordered commands.
+
+The catalog distinguishes decoding a parent prefix (topology 392) from
+completing a cutover (393). The latter requires the named mounted split
+decoder, voter identities and incarnations. Enroll the full roster before
+reserving new work. An existing reservation can recover with a quorum
+of the enrolled configuration. A version number alone cannot enroll
+a voter, and changing the default engine cannot discard an accepted
+placement.
+
+1. Reserve the split against the current table epoch and bind the
+   actual parent roster. A replacement owner must identify the same
+   range, placement and configuration. Evidence for a frozen prefix
+   remains bound to its signer.
+2. Drain outstanding decisions and order the freeze. The SSF2 record
+   binds the parent cuts and the daughter copy to this attempt. Finish
+   any earlier copy steps before admitting the final image. A racing
+   write that changes the copy invalidates the handoff.
+3. Recover the SSD2 decision from the catalog before delivering any
+   successors. Collect matching receipts for each physical successor
+   and verify their installed cuts against the logical cover. SSP2
+   publishes both quorums and the statement cover atomically. Until
+   then the private daughter cannot serve public reads.
+4. Recover a rollback using the matching ordered release and SSR2
+   receipt. Late receipts from another attempt cannot publish a child
+   or undo a newer freeze.
+
+These records certify a topology transition. Ordinary searches only
+pin the resulting storage readers. A new coordinator needs no history
+of queries against the parent.
+
 ### Replacing an activated range
 
 The catalog topology epoch covers the entire partition map. A split or
