@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -146,7 +147,235 @@ class CacheTest(unittest.TestCase):
         for key in links:
             self.assertTrue((self.h / key).exists())
 
+    def test_separate_colliding_cache_paths(self):
+        with (
+            mock.patch.object(Path, "cwd", return_value=self.root),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "ZIG_LOCAL_CACHE_DIR": str(self.cache),
+                    "ZIG_GLOBAL_CACHE_DIR": str(self.cache),
+                },
+            ),
+        ):
+            for flags in (
+                [],
+                ["--global-cache-dir", ".zig-cache"],
+                ["--global-cache-dir=.zig-cache"],
+            ):
+                args = ["build", *flags, "--", "--global-cache-dir", "untouched"]
+                command = ["zig", *args]
+                with gc.build_cache(command) as selected:
+                    self.assertEqual(selected, self.cache)
+                    self.assertEqual(command, ["zig", "build", *args[-3:]])
+                    self.assertEqual(
+                        os.environ["ZIG_GLOBAL_CACHE_DIR"], str(self.cache / "global")
+                    )
+                self.assertEqual(os.environ["ZIG_GLOBAL_CACHE_DIR"], str(self.cache))
+            (self.cache / "global").symlink_to(self.root)
+            with gc.build_cache(command) as selected:
+                self.assertIsNone(selected)
+
+    def historical(self, key):
+        path = self.cache / "o" / key
+        path.mkdir()
+        (path / "probe_zcu.o").write_bytes(b"x" * 4096)
+        return path
+
+    def test_budget_only_evicts_cold_unreferenced_compiler_outputs(self):
+        import io
+        import contextlib
+
+        victim = self.historical("1" * 32)
+        dep = self.historical("2" * 32)
+        orphan = self.historical("3" * 32)
+        unrelated = self.historical("4" * 32)
+        (unrelated / "probe_zcu.o").rename(unrelated / "script")
+        (unrelated / "script").chmod(0o755)
+        self.mapping[OTHER] = victim.name
+        manifest = self.h / OTHER
+        manifest.write_text("o/" + dep.name + "/probe_zcu.o")
+        (self.new / "test_zcu.o").write_bytes(b"x")
+        with (
+            mock.patch.object(gc, "idle", return_value=True),
+            mock.patch.dict(os.environ, {gc.UNMANAGED_LIMIT: "0"}),
+        ):
+            gc.collect("zig", self.cache, self.current)
+            self.assertTrue(victim.exists())
+            with mock.patch.object(
+                gc.time, "time_ns", return_value=time.time_ns() + 2 * gc.GRACE_NS
+            ):
+                output = io.StringIO()
+                with contextlib.redirect_stderr(output):
+                    gc.collect("zig", self.cache, self.current, preview=True)
+                self.assertIn("unmanaged=", output.getvalue())
+                self.assertTrue(manifest.exists())
+                with mock.patch.object(gc, "idle", return_value=False):
+                    gc.collect("zig", self.cache, self.current)
+                self.assertTrue(victim.exists())
+                gc.collect("zig", self.cache, self.current)
+                self.assertFalse(victim.exists())
+                self.assertFalse(manifest.exists())
+                self.assertFalse(orphan.exists())
+                self.assertTrue(dep.exists())
+                self.assertTrue(unrelated.exists())
+                self.assertTrue(self.new.exists())
+
+    def test_interrupted_budget_eviction_retries_under_pressure(self):
+        victim = self.historical("1" * 32)
+        dep = self.historical("2" * 32)
+        self.mapping[OTHER] = victim.name
+        manifest = self.h / OTHER
+        manifest.write_text(f"o/{dep.name}/probe_zcu.o")
+        with (
+            mock.patch.object(gc, "idle", return_value=True),
+            mock.patch.dict(os.environ, {gc.UNMANAGED_LIMIT: "0"}),
+            mock.patch.object(
+                gc.time, "time_ns", return_value=time.time_ns() + 2 * gc.GRACE_NS
+            ),
+        ):
+            with mock.patch.object(Path, "unlink", side_effect=OSError("busy")):
+                with self.assertRaisesRegex(OSError, "busy"):
+                    gc.collect("zig", self.cache, self.current)
+            self.assertTrue(manifest.exists())
+            # Simulate a checkpoint from the original v9 budget collector.
+            import json
+
+            index = self.cache / gc.INDEX
+            data = json.loads(index.read_text())
+            self.assertEqual(data.pop("budget_retries"), [victim.name])
+            index.write_text(json.dumps(data))
+            with mock.patch.object(Path, "rename", side_effect=OSError("interrupted")):
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    gc.collect("zig", self.cache, self.current)
+            self.assertFalse(manifest.exists())
+            with mock.patch.dict(os.environ, {gc.UNMANAGED_LIMIT: "1"}):
+                gc.collect("zig", self.cache, self.current)
+            self.assertTrue(victim.exists())
+            gc.collect("zig", self.cache, self.current)
+            self.assertFalse(victim.exists())
+            self.assertTrue(dep.exists())
+            gc.collect("zig", self.cache, self.current)
+            self.assertFalse(dep.exists())
+
+    def test_partial_budget_removal_finishes_without_marker(self):
+        victim = self.historical("1" * 32)
+        dep = self.historical("2" * 32)
+        self.mapping[OTHER] = victim.name
+        (self.h / OTHER).write_text(f"o/{dep.name}/probe_zcu.o")
+        (victim / "probe").write_bytes(b"executable")
+        remove = shutil.rmtree
+        interrupted = []
+
+        def partial(path, *args, **kwargs):
+            marker = Path(path) / "probe_zcu.o"
+            if marker.exists():
+                marker.unlink()
+                interrupted.append(Path(path))
+                raise OSError("partial")
+            return remove(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(gc, "idle", return_value=True),
+            mock.patch.dict(os.environ, {gc.UNMANAGED_LIMIT: "0"}),
+            mock.patch.object(
+                gc.time, "time_ns", return_value=time.time_ns() + 2 * gc.GRACE_NS
+            ),
+        ):
+            with mock.patch.object(shutil, "rmtree", side_effect=partial):
+                with self.assertRaisesRegex(OSError, "partial"):
+                    gc.collect("zig", self.cache, self.current)
+            self.assertTrue((interrupted[0] / "probe").exists())
+            gc.collect("zig", self.cache, self.current, preview=True)
+            self.assertTrue(interrupted[0].exists())
+            with mock.patch.object(gc, "idle", return_value=False):
+                gc.collect("zig", self.cache, self.current)
+            self.assertTrue(interrupted[0].exists())
+            gc.collect("zig", self.cache, self.current)
+            self.assertFalse(interrupted[0].exists())
+            gc.collect("zig", self.cache, self.current)
+            self.assertFalse(dep.exists())
+
+    def test_busy_budget_compacts_journals_and_defers_deletion(self):
+        victim = self.historical("1" * 32)
+
+        def build():
+            record = Path(os.environ[gc.JOURNAL]) / "0"
+            record.write_bytes(KEY.encode() + b"\0" + os.fsencode(self.new) + b"\0\0")
+            return 0
+
+        with (
+            mock.patch.dict(os.environ, {gc.UNMANAGED_LIMIT: "0"}),
+            mock.patch.object(
+                gc.time, "time_ns", return_value=time.time_ns() + 2 * gc.GRACE_NS
+            ),
+        ):
+            with mock.patch.object(gc, "idle", return_value=False):
+                for _ in range(4):
+                    self.assertEqual(gc.run("zig", build, cache=self.cache), 0)
+                    self.assertFalse(gc.observations(self.cache))
+                    state = gc.read_index(self.cache / gc.INDEX)
+                    self.assertEqual(state.targets, self.current)
+                    self.assertIn(OLD, state.pending)
+                    self.assertEqual(len(state.applied), 1)
+                    self.assertTrue(self.old.exists() and victim.exists())
+            with mock.patch.object(gc, "idle", return_value=True):
+                self.assertEqual(gc.run("zig", build, cache=self.cache), 0)
+            self.assertFalse(self.old.exists() or victim.exists())
+
+    def test_budget_preserves_shared_inputs_and_ambiguous_owners(self):
+        dep = self.historical("1" * 32)
+        ambiguous = self.historical("2" * 32)
+        bootstrap = self.historical("5" * 32)
+        (bootstrap / "configurer").touch()
+        shared = self.historical("3" * 32)
+        os.link(shared / "probe_zcu.o", self.root / "installed")
+        for key in [OTHER, "4" * 32]:
+            self.mapping[key] = ambiguous.name
+            (self.h / key).write_text("ambiguous")
+        with (
+            mock.patch.dict(os.environ, {gc.UNMANAGED_LIMIT: "0"}),
+            mock.patch.object(
+                gc.time, "time_ns", return_value=time.time_ns() + 2 * gc.GRACE_NS
+            ),
+            mock.patch.object(gc, "idle", return_value=True),
+        ):
+            gc.collect("zig", self.cache, {KEY: {NEW: [dep.name]}})
+            self.assertTrue(dep.exists() and ambiguous.exists() and shared.exists())
+            gc.collect("zig", self.cache, self.current)
+            self.assertFalse(dep.exists())
+            self.assertTrue(
+                ambiguous.exists() and shared.exists() and bootstrap.exists()
+            )
+
+    def test_budget_rechecks_changed_outputs_and_limits_work(self):
+        first = self.historical("1" * 32)
+        second = self.historical("2" * 32)
+        with (
+            mock.patch.object(
+                gc.time, "time_ns", return_value=time.time_ns() + 2 * gc.GRACE_NS
+            ),
+            mock.patch.dict(os.environ, {gc.UNMANAGED_LIMIT: "0"}),
+            mock.patch.object(gc, "MAX_EVICTIONS", 1),
+        ):
+
+            def change(_):
+                (first / "changed").write_text("in use")
+                (second / "changed").write_text("in use")
+                return True
+
+            with mock.patch.object(gc, "idle", side_effect=change):
+                gc.collect("zig", self.cache, self.current)
+            self.assertTrue(first.exists() and second.exists())
+            with mock.patch.object(gc, "idle", return_value=True):
+                gc.collect("zig", self.cache, self.current)
+            self.assertEqual(sum(p.exists() for p in (first, second)), 1)
+
     def test_worktree_cache_boundaries(self):
+        def cache_for(args):
+            with gc.build_cache(["zig", *args]) as cache:
+                return cache
+
         (self.root / ".git").touch()
         (self.root / "redirect").symlink_to(self.cache)
         (self.root / "nested").mkdir()
@@ -158,19 +387,18 @@ class CacheTest(unittest.TestCase):
                 {"ZIG_LOCAL_CACHE_DIR": "chosen", "ZIG_GLOBAL_CACHE_DIR": "shared"},
             ),
         ):
-            self.assertEqual(gc.cache_for(["build"]), self.root / "chosen")
+            self.assertEqual(cache_for(["build"]), self.root / "chosen")
             self.assertEqual(
-                gc.cache_for(["build", "--", "--cache-dir", "ignored"]),
+                cache_for(["build", "--", "--cache-dir", "ignored"]),
                 self.root / "chosen",
             )
             self.assertEqual(
-                gc.cache_for(["build", "--cache-dir", str(self.cache)]), self.cache
+                cache_for(["build", "--cache-dir", str(self.cache)]), self.cache
             )
             for path in (
                 ".",
                 "redirect",
                 "nested/cache",
-                "shared",
                 "shared/cache",
                 ".git",
                 ".worktrees/other/cache",
@@ -178,7 +406,7 @@ class CacheTest(unittest.TestCase):
                 str(self.root.parent),
             ):
                 with self.subTest(path=path):
-                    self.assertIsNone(gc.cache_for(["build", "--cache-dir=" + path]))
+                    self.assertIsNone(cache_for(["build", "--cache-dir=" + path]))
 
     def test_graph_consumer_keeps_input_until_it_rebuilds(self):
         with mock.patch.object(gc, "idle", return_value=True):
@@ -229,9 +457,9 @@ class CacheTest(unittest.TestCase):
             gc.collect("zig", self.cache, {OTHER: {NEW: []}})
             self.assertTrue(self.old.exists())
             gc.collect("zig", self.cache, {OTHER: {consumer.name: [NEW]}})
-            _, targets, pending, _ = gc.read_index(self.cache / gc.INDEX)
-            self.assertNotIn(consumer.name, pending)
-            self.assertEqual(targets[OTHER][consumer.name], [NEW])
+            state = gc.read_index(self.cache / gc.INDEX)
+            self.assertNotIn(consumer.name, state.pending)
+            self.assertEqual(state.targets[OTHER][consumer.name], [NEW])
             self.assertFalse(self.old.exists())
             self.assertTrue(consumer.exists())
             self.assertTrue(self.new.exists())
@@ -372,7 +600,7 @@ class CacheTest(unittest.TestCase):
                 self.assertEqual(gc.run("zig", failed, cache=self.cache), 1)
             gc.collect("zig", self.cache, self.current)
             self.assertTrue(self.old.exists())
-            _, targets, _, _ = gc.read_index(self.cache / gc.INDEX)
+            targets = gc.read_index(self.cache / gc.INDEX).targets
             self.assertEqual(set(targets[OTHER][consumer.name]), {OLD, NEW, dep.name})
             gc.collect("zig", self.cache, {OTHER: {consumer.name: [NEW]}})
             self.assertFalse(self.old.exists())
@@ -393,9 +621,9 @@ class CacheTest(unittest.TestCase):
             gc.collect("zig", self.cache, self.current)
             self.assertFalse(self.old.exists())
             self.assertTrue(self.new.exists())
-            _, targets, pending, _ = gc.read_index(index)
-            self.assertNotIn(OTHER, targets)
-            self.assertNotIn(OLD, pending)
+            state = gc.read_index(index)
+            self.assertNotIn(OTHER, state.targets)
+            self.assertNotIn(OLD, state.pending)
 
     def test_missing_manifest_keeps_present_or_uncertain_consumer(self):
         with mock.patch.object(gc, "idle", return_value=True):
@@ -608,6 +836,13 @@ class LauncherTest(unittest.TestCase):
             ):
                 self.assertEqual(launcher.main(), 0)
             run.assert_not_called()
+            with (
+                mock.patch.object(Path, "cwd", return_value=ROOT / "pkg/inference"),
+                mock.patch.object(sys, "argv", ["launcher", "--", "build", "check"]),
+            ):
+                launcher.main()
+                run.assert_called_once()
+                run.reset_mock()
             for args in (["--cache-dir", "custom"], ["--global-cache-dir=elsewhere"]):
                 with mock.patch.object(sys, "argv", ["launcher", "--", "build", *args]):
                     self.assertEqual(launcher.main(), 0)
@@ -695,6 +930,8 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{.name = "probe", .root_module = b.createModule(.{
         .root_source_file = b.path("main.zig"), .target = b.graph.host,
     })});
+    // A symbolic SDK path used to make the entire compiler profile unknown.
+    exe.root_module.addIncludePath(std.Build.LazyPath.zig_lib.path(b, "include"));
     exe.root_module.omit_frame_pointer = b.option(bool, "omit", "omit frame pointer") orelse false;
     exe.link_function_sections = b.option(bool, "sections", "function sections") orelse false;
     b.installArtifact(exe);
@@ -751,6 +988,38 @@ pub fn build(b: *std.Build) void {
                     self.assertEqual(len(outputs), count)
                     self.assertLessEqual(cached.items(), outputs.items())
                     cached = outputs
+
+                # A direct build leaves an older variant outside the journal.
+                # Evict it under pressure and prove Zig can rebuild it.
+                flags = ["-Domit", "-Dsections"]
+                self.assertEqual(build(), 0)
+                cache = root / ".zig-cache"
+                (orphan,) = set(cache.glob("o/*/probe")) - cached.keys()
+                info = gc.artifact(orphan.parent)
+                if info is not None and info.marker:
+                    with (
+                        mock.patch.dict(os.environ, {gc.UNMANAGED_LIMIT: "0"}),
+                        mock.patch.object(
+                            gc.time,
+                            "time_ns",
+                            return_value=time.time_ns() + 2 * gc.GRACE_NS,
+                        ),
+                    ):
+                        flags = []
+                        self.assertEqual(gc.run(zig, build, cache=cache), 0)
+                        self.assertFalse(orphan.exists())
+                        self.assertTrue(all(p.exists() for p in cached))
+                    flags = ["-Domit", "-Dsections"]
+                    self.assertEqual(gc.run(zig, build, cache=cache), 0)
+                    # A fresh compiler invocation can choose a new digest.
+                    (rebuilt,) = set(cache.glob("o/*/probe")) - cached.keys()
+                    self.assertEqual(
+                        subprocess.check_output([rebuilt], stderr=subprocess.STDOUT),
+                        b"ok",
+                    )
+                    stamp = rebuilt.stat().st_mtime_ns
+                    self.assertEqual(gc.run(zig, build, cache=cache), 0)
+                    self.assertEqual(rebuilt.stat().st_mtime_ns, stamp)
 
     @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX locking")
     def test_native_paths_and_c_flags_survive_switching(self):
