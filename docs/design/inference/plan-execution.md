@@ -2496,6 +2496,37 @@ Not done:
   (`block decoder ops match host references on Metal` / `on CUDA`) and the
   ops-path checks above ran only through `inkling2-ops`.
 
+#### CUDA row-invariant projection, greedy attribution and relaunch, 2026-12-27
+
+`bf16_rows_projection` (lib/tile, m16n8k16 tensor cores) gives each of 1 to 8 rows the bits of its one-row projection, so every CUDA op is now row-invariant. `--check-ops 8`: every op 0/8 mismatched, including the NVFP4 and MXFP8 MoE layers. `--check-rows`: 0/45 on the short prompt, 0/211 at 4 rows and 0/226 at 8 rows on the story prompt.
+
+Standalone GB10 bench, quiet GPU, µs at 1 row / 8 rows:
+
+| Shape (k x n) | bf16_rows_projection | cuBLAS |
+|---|---|---|
+| 2304 x 200064 (head) | 3918 / 4086 | 5398 / 4029 |
+| 9216 x 2304 | 151 / 152 | 164 / 148 |
+| 2304 x 9216 | 150 / 152 | 198 / 154 |
+| 2304 x 8064 | 130 / 131 | 169 / 139 |
+
+The 8-row head and the 9216-wide shape sit at the DRAM roofline. cuBLAS's lead there comes from L2 reuse between back-to-back repeats, which in-model calls don't get. In situ the kernel and cuBLASLt both stream the 3.5 GB of BF16 weights per step at about 215 GB/s (1626 vs 1653 ms of bf16Linear over 92 synced forwards), so greedy speed is unchanged.
+
+Planned DSpark runs on CUDA (`weightedRowsRms` takes four plane fields). Code prompt, K=4, 64 tokens, second round: 43.8 tok/s against 28.1 greedy, matching greedy, acceptance 0.72. Eager runs at 128 tokens, second round: code K3 39.1, K4 39.9, K7 35.2 against greedy 27.2, all exact. Four eager arms did not match greedy in round 0: story K3, long K4, code adaptive and story adaptive. This is open.
+
+Greedy decode per op (`ANTFLY_INFERENCE_PLAN_PROFILE_SYNC=1`, graphs off), against vLLM 0.35 nsys kernels (36.0 tok/s, 27.1 ms GPU and about 940 kernels a token). Our times include about 3 ms of sync inflation, mostly in the small ops:
+
+| Work | vLLM ms/token | Ours ms/token (synced) |
+|---|---|---|
+| BF16 GEMMs (`_ll_gemm_kernel`, `_qkv_bmm_kernel`) | 15.3 | 16.6 (bf16Linear) |
+| MoE (`_expert_gemm` NVFP4, `_mxfp8_gemm`) | 9.5 | 10.8 (moeRoutedExperts) |
+| Everything else | 2.3 | 8.7 (gatedResidual 3.75, residualDepthMix 2.4, attention 1.45, rest about 1.1) |
+
+We launch about 1650 kernels a token. The biggest remaining lever is fusing gatedResidual (5 kernels, 3 small matmuls, 96 calls a token) and residualDepthMix.
+
+Relaunch: CUDA step_ops now include `pagedRelativeAttention` and `logScaledHeadNorm`. In a one-row step, the attention appends and attends at the step bank's position and plans from the end of the page table. The head norm runs `pair_at_position` at grid height 1, the same arithmetic as `run`. The page tables keep one capacity-long tensor per group, rewritten in place, and their page fields are step values. The first build recorded and exec-updated 117 frames but relaunched none: 8 logs broke with "arena place missed". The fixes cherry-picked from the Whisper CUDA and A4B branches, and the page-field change, are committed but not yet built.
+
+Metal: Inkling needs a 19 GB footprint and the laptop has 36 GB. Under other sessions' compiles the planned DSpark run printed nothing in 1.5 h, so it can't yet be told apart from thrash. Metal runs now wait for free plus inactive memory of at least 25 GB held for 2 minutes.
+
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
 `diffusion_gemma_ops.zig` runs a text refinement pass with existing
