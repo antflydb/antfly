@@ -173,6 +173,10 @@ const Cached = struct {
 
 pub const State = struct {
     active: bool = false,
+    /// Whether segments of this backend's plans are captured as graphs; a
+    /// model whose forwards come in many shapes may turn it off (see
+    /// `native_parakeet.zig` `openCuda`).
+    graphs: bool = true,
     execs: [max_execs]Cached = @splat(.{}),
     clock: u64 = 0,
     stats: Stats = .{},
@@ -217,7 +221,7 @@ fn compute(ctx: *anyopaque) *CudaCompute {
 
 pub fn beginFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentFrame) anyerror!bool {
     const self = compute(ctx);
-    if (!enabled() or self.plan_frame.active or self.debug_cuda_graph_capture_active) return false;
+    if (!enabled() or !self.plan_frame.graphs or self.plan_frame.active or self.debug_cuda_graph_capture_active) return false;
     if (try self.ctx.streamCaptureActive()) return false;
     const relaunchable = frame.relaunchable;
     const step = if (relaunchable) frame.step else null;
@@ -514,7 +518,7 @@ fn evictOne(self: *CudaCompute) void {
 pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentFrame, outputs: []CT) anyerror!bool {
     const self = compute(ctx);
     const state = &self.plan_frame;
-    if (!enabled() or state.active or self.debug_cuda_graph_capture_active) return false;
+    if (!enabled() or !state.graphs or state.active or self.debug_cuda_graph_capture_active) return false;
     const entry = state.relaunchable.getPtr(frame.key) orelse return false;
     if (entry.exec == null) return false;
     const log = &entry.log;

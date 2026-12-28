@@ -544,10 +544,26 @@ fn pointwiseRelu(cb: *const ComputeBackend, input: CT, weight: CT, bias: CT, cha
 }
 
 fn encodeLayersClocked(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input: CT, t: usize, clock: *Clock, unprofiled: bool, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, control: ?ExecutionControl) !CT {
+    return encodeSequencesClocked(cb, allocator, config, input, &.{t}, clock, unprofiled, position_cache, convolution_cache, control);
+}
+
+/// The conformer layers over sequences of `lengths` frames, stacked as
+/// `[sum(lengths), hidden]` rows: the projections, norms and feed-forward
+/// networks take every sequence's rows at once (the weights read once for
+/// all), the attention core and the depthwise convolution run per sequence
+/// over its own rows, so no sequence is padded or masked. More than one
+/// sequence needs `position_cache`.
+fn encodeSequencesClocked(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input: CT, lengths: []const usize, clock: *Clock, unprofiled: bool, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, control: ?ExecutionControl) !CT {
     const d: usize = config.hidden_size;
     var w = Weights{ .cb = cb, .clock = clock };
     var x = input;
     errdefer cb.free(x);
+    var t: usize = 0;
+    var rows: usize = 0;
+    for (lengths) |length| {
+        t = @max(t, length);
+        rows += length;
+    }
 
     // 2. Relative positions, shared by every layer, projected per layer
     // unless the cache already holds that layer's projection.
@@ -555,6 +571,7 @@ fn encodeLayersClocked(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     if (cache) |value| if (!try value.reserve(cb, t, config.num_hidden_layers, d)) {
         cache = null;
     };
+    if (cache == null and lengths.len > 1) return error.UnsupportedOperation;
     errdefer if (cache) |value| value.rollback(cb);
     var positions = Positions{ .cache = cache, .t = t, .dim = d };
     defer positions.deinit(cb);
@@ -564,7 +581,7 @@ fn encodeLayersClocked(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     // the full encoder; on WebGPU each frame's end submits its layers. The
     // first run fills the immutable convolution cache outside a frame because
     // folding needs host readback.
-    const layers_per_frame = metalLayersPerFrame(t, config.num_hidden_layers);
+    const layers_per_frame = metalLayersPerFrame(rows, config.num_hidden_layers);
     const batch_commands = cb.traits().command_frames and unprofiled and
         if (convolution_cache) |value| value.ready(config.num_hidden_layers) else false;
     if (batch_commands and (cache == null or std.mem.indexOfScalar(?CT, cache.?.layers, null) != null)) {
@@ -579,7 +596,7 @@ fn encodeLayersClocked(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
             frame = try cb.decoderRuntimeBeginFrame();
             if (frame) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
         }
-        const next = try conformerBlock(cb, allocator, config, &w, layer, x, &positions, convolution_cache, t, clock);
+        const next = try conformerBlock(cb, allocator, config, &w, layer, x, &positions, convolution_cache, lengths, rows, clock);
         cb.free(x);
         x = next;
         if (frame and ((layer + 1) % layers_per_frame == 0 or layer + 1 == config.num_hidden_layers)) {
@@ -614,13 +631,20 @@ const Positions = struct {
     }
 
     fn projected(self: *Positions, cb: *const ComputeBackend, allocator: std.mem.Allocator, w: *Weights, layer: usize) !PositionProjection {
-        if (self.cache) |cache| if (try cache.rows(cb, layer, self.t, self.dim)) |cached| return cached;
+        return self.projectedFor(cb, allocator, w, layer, self.t);
+    }
+
+    /// The projection for a sequence of `t` frames, at most `self.t` (a
+    /// shorter one needs the cache: the center of its table).
+    fn projectedFor(self: *Positions, cb: *const ComputeBackend, allocator: std.mem.Allocator, w: *Weights, layer: usize, t: usize) !PositionProjection {
+        if (t != self.t and self.cache == null) return error.UnsupportedOperation;
+        if (self.cache) |cache| if (try cache.rows(cb, layer, t, self.dim)) |cached| return cached;
         try self.ensureTable(cb, allocator);
         const frames = if (self.cache) |cache| cache.frames else self.t;
         const r = try w.linear(self.table.?, 2 * frames - 1, self.dim, self.dim, false, "encoder.layers.{d}.self_attn.relative_k_proj", .{layer});
         if (self.cache) |cache| {
             cache.store(layer, r);
-            return (try cache.rows(cb, layer, self.t, self.dim)).?;
+            return (try cache.rows(cb, layer, t, self.dim)).?;
         }
         return .{ .tensor = r, .owned = true };
     }
@@ -631,7 +655,7 @@ fn convOut(length: usize, kernel: usize, stride: usize, padding: usize) usize {
     return (length + 2 * padding - kernel) / stride + 1;
 }
 
-fn conformerBlock(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, input: CT, positions: *Positions, convolution_cache: ?*ConvolutionCache, t: usize, clock: *Clock) !CT {
+fn conformerBlock(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, input: CT, positions: *Positions, convolution_cache: ?*ConvolutionCache, lengths: []const usize, t: usize, clock: *Clock) !CT {
     const d: usize = config.hidden_size;
 
     const ff1_in = try w.layerNorm(input, d, "encoder.layers.{d}.norm_feed_forward1", .{layer});
@@ -643,14 +667,14 @@ fn conformerBlock(cb: *const ComputeBackend, allocator: std.mem.Allocator, confi
     defer cb.free(x1.normed);
     try clock.lap("feed_forward_ns");
 
-    const attn = try selfAttention(cb, allocator, config, w, layer, x1.normed, positions, t);
+    const attn = try selfAttention(cb, allocator, config, w, layer, x1.normed, positions, lengths, t);
     defer cb.free(attn);
     const x2 = try w.addLayerNorm(x1.sum, attn, d, "encoder.layers.{d}.norm_conv", .{layer});
     defer cb.free(x2.sum);
     defer cb.free(x2.normed);
     try clock.lap("attention_ns");
 
-    const conv = try convolutionModule(cb, allocator, config, w, layer, x2.normed, t, convolution_cache);
+    const conv = try convolutionModule(cb, allocator, config, w, layer, x2.normed, lengths, t, convolution_cache);
     defer cb.free(conv);
     const x3 = try w.addLayerNorm(x2.sum, conv, d, "encoder.layers.{d}.norm_feed_forward2", .{layer});
     defer cb.free(x3.sum);
@@ -692,10 +716,9 @@ fn feedForward(cb: *const ComputeBackend, config: Config, w: *Weights, layer: us
     return scale(cb, down, 0.5, t * d);
 }
 
-fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, input: CT, positions: *Positions, t: usize) !CT {
+/// `t` is the rows of every sequence (`lengths`) together.
+fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, input: CT, positions: *Positions, lengths: []const usize, t: usize) !CT {
     const d: usize = config.hidden_size;
-    const heads: usize = config.num_attention_heads;
-    const head_dim: usize = config.headDim();
     const bias = config.attention_bias;
 
     const q = try w.linear(input, t, d, d, bias, "encoder.layers.{d}.self_attn.q_proj", .{layer});
@@ -704,9 +727,6 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     defer cb.free(k);
     const v = try w.linear(input, t, d, d, bias, "encoder.layers.{d}.self_attn.v_proj", .{layer});
     defer cb.free(v);
-    const projection = try positions.projected(cb, allocator, w, layer);
-    defer projection.deinit(cb);
-    const r = projection.tensor;
 
     // Metal's lazy weight handles pin checkpoint storage and cannot be
     // reshaped into independent aliases. Materialize them before flattening.
@@ -723,14 +743,43 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     const q_v = try addRowVector(cb, q, bias_v_flat, t, d);
     defer cb.free(q_v);
 
-    // softmax(((q + u) k^T + shift((q + v) r^T)) / sqrt(dh)) v: the content
-    // term runs inside dense attention, the position term is its additive bias.
+    const context = if (lengths.len == 1) try attentionCore(cb, allocator, config, w, layer, positions, q_u, q_v, k, v, t) else stacked: {
+        const out = (try cb.allocUninitF32Shape(&shapeI32(.{ t, d }))) orelse return error.UnsupportedOperation;
+        errdefer cb.free(out);
+        var offset: usize = 0;
+        for (lengths) |length| {
+            var views: [4]CT = undefined;
+            var made: usize = 0;
+            defer for (views[0..made]) |view| cb.free(view);
+            for ([_]CT{ q_u, q_v, k, v }) |whole| {
+                views[made] = try cb.sliceRows2D(allocator, whole, offset, length, d);
+                made += 1;
+            }
+            const one = try attentionCore(cb, allocator, config, w, layer, positions, views[0], views[1], views[2], views[3], length);
+            defer cb.free(one);
+            try cb.cacheWrite(out, one, offset, length, d);
+            offset += length;
+        }
+        break :stacked out;
+    };
+    defer cb.free(context);
+    return w.linear(context, t, d, d, bias, "encoder.layers.{d}.self_attn.o_proj", .{layer});
+}
+
+/// softmax(((q + u) k^T + shift((q + v) r^T)) / sqrt(dh)) v for one
+/// sequence of `t` frames: the content term runs inside dense attention,
+/// the position term is its additive bias. The caller owns the context.
+fn attentionCore(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, positions: *Positions, q_u: CT, q_v: CT, k: CT, v: CT, t: usize) !CT {
+    const heads: usize = config.num_attention_heads;
+    const head_dim: usize = config.headDim();
+    const projection = try positions.projectedFor(cb, allocator, w, layer, t);
+    defer projection.deinit(cb);
+    const r = projection.tensor;
     var span = if (w.clock) |clock| try clock.start() else null;
     const factor = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
     if (try cb.relativeShiftAttention(q_u, q_v, k, v, r, t, heads, head_dim, factor)) |fused| {
-        defer cb.free(fused);
         if (span) |*value| try value.charge("attention_core_ns");
-        return w.linear(fused, t, d, d, bias, "encoder.layers.{d}.self_attn.o_proj", .{layer});
+        return fused;
     }
     const context = switch (cb.traits().batched_relative_attention) {
         true => try relativeAttentionBatched(cb, allocator, q_u, q_v, k, v, r, t, heads, head_dim, if (span) |*value| value else null, positions.command_frame),
@@ -741,9 +790,8 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
             break :blk try cb.scaledDotProductAttention(q_u, k, v, &.{}, position, 1, t, heads, head_dim);
         },
     };
-    defer cb.free(context);
     if (span) |*value| try value.charge("attention_core_ns");
-    return w.linear(context, t, d, d, bias, "encoder.layers.{d}.self_attn.o_proj", .{layer});
+    return context;
 }
 
 fn headMajor(cb: *const ComputeBackend, tensor: CT, rows: usize, heads: usize, head_dim: usize) !CT {
@@ -1045,24 +1093,43 @@ fn positionBias(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_v: CT
     return cb.fromFloat32Shape(out, &shapeI32(.{ heads, t, t }));
 }
 
-fn convolutionModule(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, input: CT, t: usize, cache: ?*ConvolutionCache) !CT {
+/// `t` is the rows of every sequence (`lengths`) together.
+fn convolutionModule(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, input: CT, lengths: []const usize, t: usize, cache: ?*ConvolutionCache) !CT {
     const d: usize = config.hidden_size;
     const bias = config.convolution_bias;
 
     // Pointwise conv to 2D channels, then GLU over the channel halves.
     const expanded = try w.linear(input, t, d, 2 * d, bias, "encoder.layers.{d}.conv.pointwise_conv1", .{layer});
     defer cb.free(expanded);
+    const activated = if (lengths.len == 1) try depthwiseCore(cb, allocator, config, w, layer, expanded, t, cache) else stacked: {
+        const out = (try cb.allocUninitF32Shape(&shapeI32(.{ t, d }))) orelse return error.UnsupportedOperation;
+        errdefer cb.free(out);
+        var offset: usize = 0;
+        for (lengths) |length| {
+            const view = try cb.sliceRows2D(allocator, expanded, offset, length, 2 * d);
+            defer cb.free(view);
+            const one = try depthwiseCore(cb, allocator, config, w, layer, view, length, cache);
+            defer cb.free(one);
+            try cb.cacheWrite(out, one, offset, length, d);
+            offset += length;
+        }
+        break :stacked out;
+    };
+    defer cb.free(activated);
+    return w.linear(activated, t, d, d, bias, "encoder.layers.{d}.conv.pointwise_conv2", .{layer});
+}
 
-    // Depthwise conv over time with batch norm folded into its weights, then
-    // SiLU.
+/// GLU, the depthwise conv over time with batch norm folded into its
+/// weights, and SiLU, for one sequence of `t` frames `[t, 2 * hidden]`.
+fn depthwiseCore(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, expanded: CT, t: usize, cache: ?*ConvolutionCache) !CT {
+    const d: usize = config.hidden_size;
     var span = if (w.clock) |clock| try clock.start() else null;
     const folded = if (cache) |owner| try owner.get(cb, allocator, config, w, layer) else try prepareDepthwise(cb, allocator, config, w, layer);
     defer if (cache == null) folded.deinit(cb);
     // GLU, depthwise conv, batch norm and SiLU in one backend operation.
     if (try cb.gatedDepthwiseSilu(expanded, folded.channel_major, folded.bias, t, d, folded.kernel)) |activated| {
-        defer cb.free(activated);
         if (span) |*value| try value.charge("depthwise_ns");
-        return w.linear(activated, t, d, d, bias, "encoder.layers.{d}.conv.pointwise_conv2", .{layer});
+        return activated;
     }
     const glu = (try cb.gluRows(expanded, t, d)) orelse try gluSlices(cb, expanded, t, d);
     defer cb.free(glu);
@@ -1072,9 +1139,8 @@ fn convolutionModule(cb: *const ComputeBackend, allocator: std.mem.Allocator, co
         try depthwisePadding(cb, allocator, folded.kernel, d);
     defer if (cache == null) if (padding) |value| cb.free(value);
     const activated = (try depthwiseTimeMajor(cb, allocator, folded, glu, padding, t, d)) orelse try depthwiseChannelMajor(cb, folded, glu, t, d);
-    defer cb.free(activated);
     if (span) |*value| try value.charge("depthwise_ns");
-    return w.linear(activated, t, d, d, bias, "encoder.layers.{d}.conv.pointwise_conv2", .{layer});
+    return activated;
 }
 
 /// The symmetric depthwise conv on time-major `[t, d]` rows through the
@@ -1706,18 +1772,30 @@ const transducer_step = @import("antfly_tile").transducer_step;
 /// Windows one `DeviceDecoder` batch holds at most.
 pub const max_tdt_batch = transducer_step.max_batch;
 
-/// A weight as an F32 tensor of `cb` that its programs read in place.
-fn deviceCopy(cb: *const ComputeBackend, allocator: std.mem.Allocator, w: *Weights, comptime fmt: []const u8, args: anytype, dims: []const usize) !CT {
+/// A weight as an F32 tensor of `cb` that its programs read in place, or
+/// with `half` an F16 one.
+fn deviceCopy(cb: *const ComputeBackend, allocator: std.mem.Allocator, w: *Weights, comptime fmt: []const u8, args: anytype, dims: []const usize, half: bool) !CT {
     const values = try w.host(allocator, fmt, args);
     defer allocator.free(values);
     var count: usize = 1;
-    var shape: [2]i32 = undefined;
-    for (dims, 0..) |dim, i| {
-        count *= dim;
-        shape[i] = @intCast(dim);
-    }
+    for (dims) |dim| count *= dim;
     if (values.len != count) return error.InvalidWeightShape;
-    return cb.fromFloat32Shape(values, shape[0..dims.len]);
+    return deviceValues(cb, allocator, values, dims, half);
+}
+
+/// Host values as an F32 device tensor, or with `half` rounded to F16.
+fn deviceValues(cb: *const ComputeBackend, allocator: std.mem.Allocator, values: []const f32, dims: []const usize, half: bool) !CT {
+    var shape: [2]i32 = undefined;
+    var wide: [2]i64 = undefined;
+    for (dims, 0..) |dim, i| {
+        shape[i] = @intCast(dim);
+        wide[i] = @intCast(dim);
+    }
+    if (!half) return cb.fromFloat32Shape(values, shape[0..dims.len]);
+    const halves = try allocator.alloc(f16, values.len);
+    defer allocator.free(halves);
+    for (halves, values) |*out, value| out.* = @floatCast(value);
+    return (try cb.fromConstantBytes(std.mem.sliceAsBytes(halves), .f16, wide[0..dims.len])) orelse error.UnsupportedOperation;
 }
 
 /// Greedy TDT decoding as device iterations under a plan, with no host
@@ -1766,8 +1844,16 @@ pub const DeviceDecoder = struct {
     /// `ANTFLY_PARAKEET_TDT_INPUT_TABLE=0` keeps the embedding.
     input_table: bool = false,
     zeros: []f32,
+    /// The decoder weights (LSTM, output projection, joint head) and the
+    /// label table are F16 copies, read by the F16 programs, with F32 sums
+    /// and activations: half the weight traffic of each loop iteration. On
+    /// every recording measured the tokens equal the F32 weights' (see
+    /// plan-execution.md, "Parakeet's TDT decode in F16").
+    /// `ANTFLY_PARAKEET_TDT_F16=0` keeps F32 weights.
+    half: bool = false,
     /// Device copies of each layer's input and state weights, `[4h, in]`
-    /// and `[4h, h]`, read in place by `lstmStepMasked`.
+    /// and `[4h, h]`, read in place by `lstmStepMasked`. With `input_table`
+    /// the first layer's input weight is a placeholder (never read).
     input_weights: []CT,
     state_weights: []CT,
     biases: []CT,
@@ -1802,6 +1888,9 @@ pub const DeviceDecoder = struct {
         return cb.vtable.transducerJointInput != null and cb.vtable.transducerGreedyAdvance != null and cb.vtable.lstmStepMasked != null;
     }
 
+    /// Labels whose first-layer input products one load-time product makes.
+    const table_block = 1024;
+
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config) !DeviceDecoder {
         if (!supported(cb)) return error.UnsupportedOperation;
         if (config.duration_count > transducer_step.max_durations) return error.InvalidWeightShape;
@@ -1810,21 +1899,40 @@ pub const DeviceDecoder = struct {
         const layers: usize = config.num_decoder_layers;
         const capacity = std.math.clamp(env.getenvUsize("ANTFLY_PARAKEET_TDT_BATCH") orelse transducer_step.max_batch, 1, transducer_step.max_batch);
         var w = Weights{ .cb = cb };
-        var table_host = try w.host(allocator, "decoder.embedding.weight", .{});
-        defer allocator.free(table_host);
+        // Load-time temporaries (the label table on the host, F32 and F16
+        // copies of each weight) come from pages returned at once: from the
+        // general allocator, freed large blocks stayed in the process
+        // footprint (about 160 MB, measured).
+        const scratch = std.heap.page_allocator;
+        var table_host = try w.host(scratch, "decoder.embedding.weight", .{});
+        defer scratch.free(table_host);
         if (table_host.len < (@as(usize, config.blank_token_id) + 1) * h) return error.InvalidWeightShape;
         const labels = table_host.len / h;
         const input_table = layers != 0 and env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_INPUT_TABLE", true);
+        const window = @max(tdtWindow(), 1);
+        const half = env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_F16", true) and cb.vtable.transducerJointHead != null and
+            transducer_step.halfShapes(h, h, capacity * window);
         if (input_table) {
-            // Each label's first-layer input products, `[labels, 4h]`.
+            // Each label's first-layer input products, `[labels, 4h]`, a
+            // block of labels per product so the backend's temporaries stay
+            // small.
             const weight = try w.get("decoder.lstm.weight_ih_l0", .{});
             defer cb.free(weight);
-            const embeddings = try cb.fromFloat32Shape(table_host, &shapeI32(.{ labels, h }));
-            defer cb.free(embeddings);
-            const projected = try cb.linearNoBias(embeddings, weight, labels, h, 4 * h);
-            defer cb.free(projected);
-            const values = try cb.toFloat32(projected, allocator);
-            allocator.free(table_host);
+            const values = try scratch.alloc(f32, labels * 4 * h);
+            errdefer scratch.free(values);
+            var start: usize = 0;
+            while (start < labels) : (start += table_block) {
+                const count: usize = @min(table_block, labels - start);
+                const embeddings = try cb.fromFloat32Shape(table_host[start * h ..][0 .. count * h], &shapeI32(.{ count, h }));
+                defer cb.free(embeddings);
+                const projected = try cb.linearNoBias(embeddings, weight, count, h, 4 * h);
+                defer cb.free(projected);
+                const block = try cb.toFloat32(projected, scratch);
+                defer scratch.free(block);
+                if (block.len != count * 4 * h) return error.InvalidWeightShape;
+                @memcpy(values[start * 4 * h ..][0 .. count * 4 * h], block);
+            }
+            scratch.free(table_host);
             table_host = values;
         }
         const width = table_host.len / labels;
@@ -1837,19 +1945,20 @@ pub const DeviceDecoder = struct {
             .cb = cb.*,
             .allocator = allocator,
             .config = config,
-            .window = tdtWindow(),
+            .window = window,
             .capacity = capacity,
-            .table = try cb.fromFloat32Shape(table_host, &shapeI32(.{ labels, width })),
+            .table = try deviceValues(cb, scratch, table_host, &.{ labels, width }, half),
             .blank_row = blank_row,
             .input_table = input_table,
+            .half = half,
             .zeros = zeros,
             .input_weights = try allocator.alloc(CT, layers),
             .state_weights = try allocator.alloc(CT, layers),
             .biases = try allocator.alloc(CT, layers),
-            .projector_w = try deviceCopy(cb, allocator, &w, "decoder.decoder_projector.weight", .{}, &.{ h, h }),
-            .projector_b = try deviceCopy(cb, allocator, &w, "decoder.decoder_projector.bias", .{}, &.{h}),
-            .head_w = try w.get("joint.head.weight", .{}),
-            .head_b = try w.get("joint.head.bias", .{}),
+            .projector_w = try deviceCopy(cb, scratch, &w, "decoder.decoder_projector.weight", .{}, &.{ h, h }, half),
+            .projector_b = try deviceCopy(cb, scratch, &w, "decoder.decoder_projector.bias", .{}, &.{h}, false),
+            .head_w = if (half) try deviceCopy(cb, scratch, &w, "joint.head.weight", .{}, &.{ config.jointOutputs(), h }, true) else try w.get("joint.head.weight", .{}),
+            .head_b = if (half) try deviceCopy(cb, scratch, &w, "joint.head.bias", .{}, &.{config.jointOutputs()}, false) else try w.get("joint.head.bias", .{}),
             .encoder_w = try w.get("encoder_projector.weight", .{}),
             .encoder_b = try w.get("encoder_projector.bias", .{}),
             .state = try cb.fromFloat32Shape(zeros[0 .. capacity * transducer_step.State.len], &shapeI32(.{ capacity, transducer_step.State.len })),
@@ -1857,14 +1966,16 @@ pub const DeviceDecoder = struct {
             .hidden = try allocator.alloc(CT, 2 * layers),
             .cell = try allocator.alloc(CT, layers),
         };
-        if (self.window == 0) self.window = 1;
         for (0..layers) |layer| {
-            self.input_weights[layer] = try deviceCopy(cb, allocator, &w, "decoder.lstm.weight_ih_l{d}", .{layer}, &.{ 4 * h, h });
-            self.state_weights[layer] = try deviceCopy(cb, allocator, &w, "decoder.lstm.weight_hh_l{d}", .{layer}, &.{ 4 * h, h });
-            const b_ih = try w.host(allocator, "decoder.lstm.bias_ih_l{d}", .{layer});
-            defer allocator.free(b_ih);
-            const b_hh = try w.host(allocator, "decoder.lstm.bias_hh_l{d}", .{layer});
-            defer allocator.free(b_hh);
+            self.input_weights[layer] = if (layer == 0 and input_table)
+                try cb.fromFloat32Shape(zeros[0..1], &shapeI32(.{1}))
+            else
+                try deviceCopy(cb, scratch, &w, "decoder.lstm.weight_ih_l{d}", .{layer}, &.{ 4 * h, h }, half);
+            self.state_weights[layer] = try deviceCopy(cb, scratch, &w, "decoder.lstm.weight_hh_l{d}", .{layer}, &.{ 4 * h, h }, half);
+            const b_ih = try w.host(scratch, "decoder.lstm.bias_ih_l{d}", .{layer});
+            defer scratch.free(b_ih);
+            const b_hh = try w.host(scratch, "decoder.lstm.bias_hh_l{d}", .{layer});
+            defer scratch.free(b_hh);
             if (b_ih.len != 4 * h or b_hh.len != 4 * h) return error.InvalidWeightShape;
             for (b_ih, b_hh) |*x, y| x.* += y;
             self.biases[layer] = try cb.fromFloat32Shape(b_ih, &shapeI32(.{4 * h}));
@@ -1910,8 +2021,8 @@ pub const DeviceDecoder = struct {
         // the log and runs again.
         const log_capacity = @max(@max(2 * capacity, self.log_capacity), std.mem.alignForward(usize, labels + labels / 2, 128));
         const rows = self.capacity * @max(capacity * h, log_capacity * transducer_step.log_stride);
-        const values = try self.allocator.alloc(f32, rows);
-        defer self.allocator.free(values);
+        const values = try std.heap.page_allocator.alloc(f32, rows);
+        defer std.heap.page_allocator.free(values);
         @memset(values, 0);
         const projected = try self.cb.fromFloat32Shape(values[0 .. self.capacity * capacity * h], &shapeI32(.{ self.capacity * capacity, h }));
         errdefer self.cb.free(projected);
@@ -2009,7 +2120,10 @@ pub const DeviceDecoder = struct {
                 .frame_stride = self.max_frames,
             })) orelse return error.UnsupportedOperation;
             defer cb.free(joint);
-            const logits = try cb.linear(joint, self.head_w, self.head_b, batch * self.window, h, outputs);
+            const logits = if (self.half)
+                (try cb.transducerJointHead(&.{ .joint = joint, .weight = self.head_w, .bias = self.head_b, .rows = batch * self.window, .width = h, .outputs = outputs })) orelse return error.UnsupportedOperation
+            else
+                try cb.linear(joint, self.head_w, self.head_b, batch * self.window, h, outputs);
             defer cb.free(logits);
             if (!try cb.transducerGreedyAdvance(&.{
                 .logits = logits,
@@ -2199,6 +2313,49 @@ pub fn encodeHidden(cb: *const ComputeBackend, allocator: std.mem.Allocator, con
 
 /// Fill the caches an encoder forward over `frames` feature frames reads,
 /// so the first forward makes the same backend calls as every later one.
+/// Encoder hidden states of several inputs in one forward: each input's
+/// subsampling on its own, then the conformer layers over every input's
+/// rows stacked (`encodeSequencesClocked`), `[sum(frames), hidden]` rows on
+/// the host, input after input. `frames[i]` is input `i`'s feature frames;
+/// `out_frames[i]` gets its encoder frames.
+pub fn encodeHiddenBatch(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, inputs: []const FeatureSource, frames: []const usize, out_frames: []usize, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, control: ?ExecutionControl) ![]f32 {
+    if (inputs.len == 0 or inputs.len != frames.len or out_frames.len != inputs.len) return error.InvalidInputShape;
+    var clock = Clock.init(cb, null);
+    const d: usize = config.hidden_size;
+    var subs: [max_encoder_batch]CT = undefined;
+    var made: usize = 0;
+    defer for (subs[0..made]) |value| cb.free(value);
+    if (inputs.len > max_encoder_batch) return error.InvalidInputShape;
+    var rows: usize = 0;
+    for (inputs, frames, out_frames) |input, count, *out| {
+        const sub = try subsampleClocked(cb, config, input, count, &clock);
+        subs[made] = sub.hidden;
+        made += 1;
+        out.* = sub.frames;
+        rows += sub.frames;
+    }
+    const stacked = if (inputs.len == 1) subs[0] else blk: {
+        const value = (try cb.allocUninitF32Shape(&shapeI32(.{ rows, d }))) orelse return error.UnsupportedOperation;
+        var offset: usize = 0;
+        for (subs[0..made], out_frames) |sub, count| {
+            cb.cacheWrite(value, sub, offset, count, d) catch |err| {
+                cb.free(value);
+                return err;
+            };
+            offset += count;
+        }
+        break :blk value;
+    };
+    // The layers consume (free) their input.
+    if (inputs.len == 1) made = 0;
+    const encoded = try encodeSequencesClocked(cb, allocator, config, stacked, out_frames, &clock, true, position_cache, convolution_cache, control);
+    defer cb.free(encoded);
+    return cb.toFloat32(encoded, allocator);
+}
+
+/// Inputs one batched encoder forward takes at most.
+pub const max_encoder_batch = 8;
+
 pub fn warmCaches(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, frames: usize, position_cache: *PositionCache, convolution_cache: *ConvolutionCache) !void {
     const d: usize = config.hidden_size;
     const t = config.encoderFrames(frames);

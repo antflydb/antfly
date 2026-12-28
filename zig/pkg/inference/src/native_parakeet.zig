@@ -264,6 +264,11 @@ pub const Model = struct {
     frame_scratch: if (build_options.enable_metal) ?@import("ops/metal_compute.zig").MetalCompute.FrameScratchScope else void = if (build_options.enable_metal) null else {},
     scratch_users: usize = 0,
     scratch_lock: std.atomic.Mutex = .unlocked,
+    /// Encoder forwards waiting for the device, under `encode_queue_lock`:
+    /// the caller that takes the device gate runs its own pieces and the
+    /// waiting ones in one batched forward (`encodeManyGated`).
+    encode_queue: [parakeet_arch.max_encoder_batch]?*PendingEncode = @splat(null),
+    encode_queue_lock: std.atomic.Mutex = .unlocked,
 
     /// `io` lets the native kernels split work across threads; without it
     /// every operation runs on the calling thread.
@@ -306,7 +311,14 @@ pub const Model = struct {
             }
         };
         try parakeet_arch.validateWeights(config, names, WeightNames.contains);
-        const device_lane = backend == .metal and config.head == .tdt;
+        // The decode runs on the encoder's backend under the device gate, a
+        // long transcription's windows encoding in batched forwards and
+        // decoding in one batch. `ANTFLY_PARAKEET_TDT_LANE=1` (Metal) puts
+        // the decoder on a lane of its own beside the next window's encoder
+        // instead: with the F16 decode that measured slower from 60 s up
+        // (180 s 478 against 423 ms, 600 s 1,674 against 1,617; see
+        // plan-execution.md, "Parakeet's TDT decode in F16").
+        const device_lane = backend == .metal and config.head == .tdt and platform.env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_LANE", false);
         // Host tensors of a planned forward live in one planned arena.
         const planned = planEnabled() and !profile_sections;
         const arena: ?*plan_mod.Arena = if (backend == .native and planned) try plan_mod.Arena.create(allocator) else null;
@@ -494,6 +506,14 @@ pub const Model = struct {
             compute.runtime_policy.workspace_bytes = 32 << 20;
         }
         try compute.enableGraphBlas(false);
+        // Plan segments run uncaptured. Every recognition window has its own
+        // length, so its encoder forward its own shapes, and with segments
+        // captured as graphs a 60 min request's encoder took 11.1, 54 and
+        // 107 s on successive requests as device memory grew by 12 to 25 GB
+        // (graphs off: 10.2 and 10.0 s, memory flat; plan-execution.md,
+        // "Parakeet's TDT decode in F16"). `ANTFLY_PARAKEET_CUDA_GRAPHS=1`
+        // captures them (1 to 6% faster up to 10 min).
+        compute.plan_frame.graphs = platform.env.getenvBoolDefault("ANTFLY_PARAKEET_CUDA_GRAPHS", false);
         var weight_bytes: usize = 0;
         for (names) |name| {
             var ref = try tensor_store.describeTensor(allocator, name);
@@ -844,12 +864,256 @@ pub const Model = struct {
         while (!gate.tryLock()) platform.time.yieldNow();
     }
 
-    /// One encoder forward, taking the device in turn.
+    /// One encoder forward, taking the device in turn (and sharing it with
+    /// waiting callers' pieces, `encodeManyGated`).
     fn encodePcmGated(self: *Model, allocator: std.mem.Allocator, piece: []const f32, control: ?parakeet_arch.ExecutionControl) !Encoded {
-        try lockGate(&self.device_gate, control);
-        defer self.device_gate.unlock();
-        return self.encodePcm(allocator, piece, control);
+        var out: [1]Encoded = undefined;
+        try self.encodeManyGated(allocator, &.{piece}, &out, control);
+        return out[0];
     }
+
+    /// Pieces one batched encoder forward takes at most: the conformer runs
+    /// over every piece's rows at once (`parakeet.encodeHiddenBatch`), so
+    /// its weights are read once for the batch. `ANTFLY_PARAKEET_ENCODER_BATCH`
+    /// sets it. Default 8 on CUDA, 4 on Metal (as fast as 8 there, with
+    /// about 220 MB less footprint), and 1 with a decoder lane, whose decode
+    /// overlaps the next single window's forward instead.
+    fn encoderBatchLimit(self: *const Model) usize {
+        if (self.frontend == null or self.session.active() == null) return 1;
+        const default: usize = if (self.decoder_lane != null) 1 else if (self.compute.kind() == .metal) 4 else parakeet_arch.max_encoder_batch;
+        return std.math.clamp(platform.env.getenvUsize("ANTFLY_PARAKEET_ENCODER_BATCH") orelse default, 1, parakeet_arch.max_encoder_batch);
+    }
+
+    /// A caller's pieces waiting in `encode_queue`, and once a forward ran
+    /// them, where their rows are in its shared output: each caller copies
+    /// its own rows out with its own allocator (`claim`).
+    const PendingEncode = struct {
+        pieces: []const []const f32,
+        out: []Encoded,
+        allocator: std.mem.Allocator,
+        taken: bool = false,
+        done: bool = false,
+        failure: ?anyerror = null,
+        shared: ?*SharedHidden = null,
+        /// First row of this caller's pieces in `shared`.
+        row_offset: usize = 0,
+        frames: [parakeet_arch.max_encoder_batch]usize = undefined,
+        encoder_ns: u64 = 0,
+
+        /// Copy this caller's rows into `out` and drop its share.
+        fn claim(self: *PendingEncode, width: usize) !void {
+            const shared = self.shared orelse return;
+            defer shared.release();
+            self.shared = null;
+            var offset = self.row_offset;
+            for (self.out, self.frames[0..self.out.len], 0..) |*slot, frames, i| {
+                errdefer for (self.out[0..i]) |done| self.allocator.free(done.hidden);
+                slot.* = .{ .hidden = try self.allocator.dupe(f32, shared.hidden[offset * width ..][0 .. frames * width]), .frames = frames, .encoder_ns = self.encoder_ns };
+                offset += frames;
+            }
+        }
+    };
+
+    /// One batched forward's host rows, freed by the last caller to copy
+    /// its own out.
+    const SharedHidden = struct {
+        hidden: []f32,
+        users: std.atomic.Value(usize),
+
+        fn release(self: *SharedHidden) void {
+            if (self.users.fetchSub(1, .acq_rel) != 1) return;
+            std.heap.smp_allocator.free(self.hidden);
+            std.heap.smp_allocator.destroy(self);
+        }
+    };
+
+    fn lockEncodeQueue(self: *Model) void {
+        while (!self.encode_queue_lock.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    /// Encoder forwards of `pieces` (any lengths), `out[i]` for piece `i`,
+    /// taking the device in turn. Callers waiting meanwhile share forwards:
+    /// the caller that takes the device runs its own pieces and the waiting
+    /// callers' (up to `encoderBatchLimit` pieces in all) as one forward. A
+    /// caller alone runs its pieces in forwards of up to the limit.
+    fn encodeManyGated(self: *Model, allocator: std.mem.Allocator, pieces: []const []const f32, out: []Encoded, control: ?parakeet_arch.ExecutionControl) !void {
+        const limit = self.encoderBatchLimit();
+        if (limit <= 1) {
+            for (pieces, out, 0..) |piece, *slot, i| {
+                errdefer for (out[0..i]) |done| allocator.free(done.hidden);
+                try lockGate(&self.device_gate, control);
+                defer self.device_gate.unlock();
+                slot.* = try self.encodePcm(allocator, piece, control);
+            }
+            return;
+        }
+        var made: usize = 0;
+        errdefer for (out[0..made]) |done| allocator.free(done.hidden);
+        while (made < pieces.len) {
+            const count = @min(limit, pieces.len - made);
+            try self.encodeShared(allocator, pieces[made..][0..count], out[made..][0..count], limit, control);
+            made += count;
+        }
+    }
+
+    /// Up to `limit` pieces through the shared queue (`encodeManyGated`).
+    fn encodeShared(self: *Model, allocator: std.mem.Allocator, pieces: []const []const f32, out: []Encoded, limit: usize, control: ?parakeet_arch.ExecutionControl) !void {
+        var pending = PendingEncode{ .pieces = pieces, .out = out, .allocator = allocator };
+        self.lockEncodeQueue();
+        const slot = for (self.encode_queue, 0..) |entry, index| {
+            if (entry == null) break index;
+        } else null;
+        if (slot) |index| self.encode_queue[index] = &pending;
+        self.encode_queue_lock.unlock();
+        if (slot == null) {
+            // A full queue: this caller's pieces alone.
+            try lockGate(&self.device_gate, control);
+            defer self.device_gate.unlock();
+            var members = [_]*PendingEncode{&pending};
+            self.runEncodeBatch(&members, control);
+            if (pending.failure) |err| return err;
+            return pending.claim(self.config.hidden_size);
+        }
+        defer {
+            self.lockEncodeQueue();
+            self.encode_queue[slot.?] = null;
+            self.encode_queue_lock.unlock();
+        }
+        var spins: u32 = 0;
+        while (true) {
+            self.lockEncodeQueue();
+            if (pending.done) {
+                self.encode_queue_lock.unlock();
+                break;
+            }
+            if (!pending.taken and self.device_gate.tryLock()) {
+                var members: [parakeet_arch.max_encoder_batch]*PendingEncode = undefined;
+                members[0] = &pending;
+                pending.taken = true;
+                var count: usize = 1;
+                var total = pieces.len;
+                for (self.encode_queue) |entry| if (entry) |other| {
+                    if (other.taken or total + other.pieces.len > limit) continue;
+                    other.taken = true;
+                    members[count] = other;
+                    count += 1;
+                    total += other.pieces.len;
+                };
+                self.encode_queue_lock.unlock();
+                self.runEncodeBatch(members[0..count], control);
+                self.device_gate.unlock();
+                self.lockEncodeQueue();
+                for (members[0..count]) |member| member.done = true;
+                self.encode_queue_lock.unlock();
+                continue;
+            }
+            if (!pending.taken) if (control) |active| active.check() catch |err| {
+                self.encode_queue_lock.unlock();
+                return err;
+            };
+            self.encode_queue_lock.unlock();
+            spins +|= 1;
+            if (spins < 64) platform.time.yieldNow() else platform.time.sleepNs(20 * std.time.ns_per_us);
+        }
+        if (pending.failure) |err| return err;
+        return pending.claim(self.config.hidden_size);
+    }
+
+    /// Run `members`' pieces as one forward (the device gate held) and give
+    /// each member its encodings or the failure. One piece runs its own
+    /// forward (`encodePcm`). Another caller's cancellation does not stop
+    /// the forward: it holds other callers' pieces.
+    fn runEncodeBatch(self: *Model, members: []const *PendingEncode, control: ?parakeet_arch.ExecutionControl) void {
+        var pieces: [parakeet_arch.max_encoder_batch][]const f32 = undefined;
+        var count: usize = 0;
+        for (members) |member| for (member.pieces) |piece| {
+            pieces[count] = piece;
+            count += 1;
+        };
+        if (count == 1) {
+            // One piece: its own forward, straight into the caller's slot.
+            const member = members[0];
+            if (self.encodePcm(member.allocator, pieces[0], control)) |encoded| member.out[0] = encoded else |err| member.failure = err;
+            return;
+        }
+        var frames: [parakeet_arch.max_encoder_batch]usize = undefined;
+        const shared = std.heap.smp_allocator.create(SharedHidden) catch |err| {
+            for (members) |member| member.failure = err;
+            return;
+        };
+        const encoded = self.encodePcmBatch(std.heap.smp_allocator, pieces[0..count], &frames, if (members.len == 1) control else null) catch |err| {
+            std.heap.smp_allocator.destroy(shared);
+            for (members) |member| member.failure = err;
+            return;
+        };
+        shared.* = .{ .hidden = encoded.hidden, .users = .init(members.len) };
+        var offset: usize = 0;
+        var index: usize = 0;
+        for (members) |member| {
+            member.shared = shared;
+            member.row_offset = offset;
+            member.encoder_ns = encoded.encoder_ns;
+            for (member.frames[0..member.pieces.len]) |*slot| {
+                slot.* = frames[index];
+                offset += frames[index];
+                index += 1;
+            }
+        }
+    }
+
+    /// Encoder hidden states of `pieces` (any lengths) as one planned
+    /// forward through the device front end: `[sum(frames), hidden]`, piece
+    /// after piece; `frames[i]` gets piece `i`'s encoder frames.
+    fn encodePcmBatch(self: *Model, allocator: std.mem.Allocator, pieces: []const []const f32, frames: []usize, control: ?parakeet_arch.ExecutionControl) !Encoded {
+        const frontend = if (self.frontend) |*value| value else return error.UnsupportedOperation;
+        var feature_frames: [parakeet_arch.max_encoder_batch]usize = undefined;
+        var lengths: [parakeet_arch.max_encoder_batch + 1]usize = undefined;
+        lengths[0] = pieces.len;
+        var longest: usize = 0;
+        for (pieces, 0..) |piece, i| {
+            feature_frames[i] = frontend.frames(piece.len);
+            longest = @max(longest, feature_frames[i]);
+            lengths[i + 1] = piece.len;
+        }
+        try self.warm(allocator, longest);
+        const start = platform.time.monotonicNs();
+        const hidden = try self.session.run(plan_mod.key("parakeet-pcm-batch", lengths[0 .. pieces.len + 1]), EncodeBatch, EncodeBatch{ .model = self, .allocator = allocator, .pieces = pieces, .frames = feature_frames[0..pieces.len], .out_frames = frames, .control = control });
+        var total: usize = 0;
+        for (frames[0..pieces.len]) |count| total += count;
+        return .{ .hidden = hidden, .frames = total, .encoder_ns = platform.time.monotonicNs() -| start };
+    }
+
+    const EncodeBatch = struct {
+        model: *Model,
+        allocator: std.mem.Allocator,
+        pieces: []const []const f32,
+        frames: []const usize,
+        out_frames: []usize,
+        control: ?parakeet_arch.ExecutionControl,
+
+        pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
+            const model = f.model;
+            const planned = model.session.planned(cb);
+            const positions = if (planned) &model.planned_positions else &model.positions;
+            const convolutions = if (planned) &model.planned_convolutions else &model.convolutions;
+            var local = model.frontend.?;
+            if (planned) local = try local.viewed(&model.session, plan_mod.Session.view);
+            var features: [parakeet_arch.max_encoder_batch]ops.CT = undefined;
+            var made: usize = 0;
+            defer for (features[0..made]) |value| cb.free(value);
+            var sources: [parakeet_arch.max_encoder_batch]parakeet_arch.FeatureSource = undefined;
+            for (f.pieces, 0..) |piece, index| {
+                features[index] = try local.features(cb, f.allocator, piece);
+                made += 1;
+                sources[index] = .{ .tensor = features[index] };
+            }
+            return parakeet_arch.encodeHiddenBatch(cb, f.allocator, model.config, sources[0..f.pieces.len], f.frames, f.out_frames[0..f.pieces.len], positions, convolutions, f.control);
+        }
+
+        pub fn discard(f: @This(), result: []f32) void {
+            f.allocator.free(result);
+        }
+    };
 
     /// Whether a chunk's decode overlaps the next chunk's encoder forward:
     /// when the decode has its own lane (`decoder_lane`).
@@ -1086,6 +1350,25 @@ pub const Model = struct {
             starts.deinit(allocator);
         }
         const capacity = self.device_decoder.?.capacity;
+        // Without a decoder lane the decode cannot overlap an encoder
+        // forward, so the next windows encode now and decode in one batch,
+        // reading the weights once for all of them. With a lane, the next
+        // window instead encodes while this call's decode runs beside it:
+        // measured on Metal, a call that encoded a 180 s request's six
+        // windows and decoded them together took 522 ms against 490 for one
+        // window at a time beside the next one's forward.
+        const next_windows: []const []const f32 = if (self.decoder_lane != null) &.{} else options.next_windows;
+        const next_one: ?[]const f32 = if (self.decoder_lane != null and options.next_windows.len != 0) options.next_windows[0] else options.next;
+        const batch_ahead = self.session.active() != null and (options.encode_ahead orelse platform.env.getenvBoolDefault("ANTFLY_PARAKEET_ENCODE_AHEAD", true));
+        // While an earlier call's prepared run lasts, nothing is prepared:
+        // the next batch starts when this caller holds none of its windows.
+        const prepared_run = next_windows.len != 0 and self.holdsPrepared(options.ahead_owner, next_windows[0]);
+        // Without a lane, this call's windows and the next windows it
+        // prepares encode in batched forwards (`encodeManyGated`), made when
+        // the first of them is needed.
+        var batched: Prefetched = .{};
+        defer batched.deinit(self.allocator);
+        const prefetch = self.decoder_lane == null and self.encoderBatchLimit() > 1;
         _ = self.encoders_busy.fetchAdd(1, .acq_rel);
         var encoding = true;
         defer if (encoding) {
@@ -1116,7 +1399,28 @@ pub const Model = struct {
                 try starts.append(allocator, start);
                 continue;
             };
-            const encoded = if (taken) |ahead| ahead.encoded else try self.encodePcmGated(self.allocator, piece, options.control);
+            if (prefetch and taken == null and !batched.filled) {
+                var pieces: [parakeet_arch.max_encoder_batch][]const f32 = undefined;
+                var count: usize = 0;
+                var at = start;
+                while (at < samples.len and count < pieces.len) : (at += chunk_len) {
+                    const own_piece = samples[at..@min(samples.len, at + chunk_len)];
+                    if (own_piece.len < min_piece) continue;
+                    pieces[count] = own_piece;
+                    count += 1;
+                }
+                // The call's windows in all, as the ahead loop below counts.
+                const own_total = jobs.items.len + count;
+                var ahead: usize = 0;
+                if (batch_ahead and !prepared_run and at >= samples.len) for (next_windows) |window| {
+                    if (count >= pieces.len or window.len < min_piece or window.len > max_piece or !self.aheadFree(options.ahead_owner) or own_total + ahead >= capacity) break;
+                    pieces[count] = window;
+                    count += 1;
+                    ahead += 1;
+                };
+                try batched.fill(self, pieces[0..count], options.control);
+            }
+            const encoded = if (taken) |ahead| ahead.encoded else batched.take(piece) orelse try self.encodePcmGated(self.allocator, piece, options.control);
             const job = try self.queueWindow(allocator, encoded, options, &encodings, &jobs, transcript);
             try starts.append(allocator, start);
             job.submitted = true;
@@ -1136,22 +1440,9 @@ pub const Model = struct {
         const own = jobs.items.len;
         var ahead_windows: [parakeet_arch.max_tdt_batch][]const f32 = undefined;
         var ahead_count: usize = 0;
-        // Without a decoder lane the decode cannot overlap an encoder
-        // forward, so the next windows encode now and decode in one batch,
-        // reading the weights once for all of them. With a lane, the next
-        // window instead encodes while this call's decode runs beside it:
-        // measured on Metal, a call that encoded a 180 s request's six
-        // windows and decoded them together took 522 ms against 490 for one
-        // window at a time beside the next one's forward.
-        const next_windows: []const []const f32 = if (self.decoder_lane != null) &.{} else options.next_windows;
-        const next_one: ?[]const f32 = if (self.decoder_lane != null and options.next_windows.len != 0) options.next_windows[0] else options.next;
-        const batch_ahead = self.session.active() != null and (options.encode_ahead orelse platform.env.getenvBoolDefault("ANTFLY_PARAKEET_ENCODE_AHEAD", true));
-        // While an earlier call's prepared run lasts, nothing is prepared:
-        // the next batch starts when this caller holds none of its windows.
-        const prepared_run = next_windows.len != 0 and self.holdsPrepared(options.ahead_owner, next_windows[0]);
         if (batch_ahead and !prepared_run) for (next_windows) |window| {
             if (window.len < min_piece or window.len > max_piece or !self.aheadFree(options.ahead_owner) or own + ahead_count >= capacity) break;
-            const encoded = self.encodePcmGated(self.allocator, window, options.control) catch break;
+            const encoded = batched.take(window) orelse self.encodePcmGated(self.allocator, window, options.control) catch break;
             const job = self.queueWindow(allocator, encoded, options, &encodings, &jobs, transcript) catch break;
             job.submitted = true;
             self.submitDecode(job, options.control) catch {
@@ -1207,6 +1498,41 @@ pub const Model = struct {
         }
         if (options.max_tokens) |limit| if (transcript.token_count > limit) return error.InferenceOutputTokensExceeded;
     }
+
+    /// A call's windows encoded ahead in batched forwards, each taken once
+    /// by the piece it was made from (`transcribeBatched`).
+    const Prefetched = struct {
+        filled: bool = false,
+        pieces: [parakeet_arch.max_encoder_batch][]const f32 = undefined,
+        encoded: [parakeet_arch.max_encoder_batch]?Encoded = @splat(null),
+        count: usize = 0,
+
+        fn fill(self: *Prefetched, model: *Model, pieces: []const []const f32, control: ?parakeet_arch.ExecutionControl) !void {
+            self.filled = true;
+            if (pieces.len < 2) return;
+            var out: [parakeet_arch.max_encoder_batch]Encoded = undefined;
+            try model.encodeManyGated(model.allocator, pieces, out[0..pieces.len], control);
+            for (pieces, out[0..pieces.len], 0..) |piece, encoded, i| {
+                self.pieces[i] = piece;
+                self.encoded[i] = encoded;
+            }
+            self.count = pieces.len;
+        }
+
+        fn take(self: *Prefetched, piece: []const f32) ?Encoded {
+            for (self.pieces[0..self.count], self.encoded[0..self.count]) |held, *slot| {
+                if (slot.* == null or held.ptr != piece.ptr or held.len != piece.len) continue;
+                const value = slot.*.?;
+                slot.* = null;
+                return value;
+            }
+            return null;
+        }
+
+        fn deinit(self: *Prefetched, allocator: std.mem.Allocator) void {
+            for (self.encoded[0..self.count]) |slot| if (slot) |value| allocator.free(value.hidden);
+        }
+    };
 
     /// Text and word timings of a call's windows, in order.
     const Assembled = struct {
@@ -2057,4 +2383,59 @@ test "parakeet plan encoder matches eager transcription" {
     std.debug.print("parakeet plan (raw audio): hidden max |diff| {d}; text \"{s}\"\n", .{ worst, from_pcm.text });
     try std.testing.expectEqualStrings(eager.text, from_pcm.text);
     try std.testing.expect(model.session.active() != null);
+}
+
+test "parakeet batched encoder forward gives each piece of any length its own forward's transcript" {
+    const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.heap.smp_allocator;
+    const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
+    defer a.free(weights);
+    var checked: usize = 0;
+    inline for (.{ Backend.metal, Backend.cuda }) |backend| {
+        if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
+            var model = loaded;
+            defer model.deinit();
+            if (model.frontend != null and model.session.active() != null and model.device_decoder != null) {
+                const bytes = try c_file.readFile(a, "src/testdata/video/codecs/aac-lc-speech-en.m4a.reference.wav");
+                defer a.free(bytes);
+                var decoded = try audio.decode(a, bytes, .{});
+                defer decoded.deinit();
+                const samples = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
+                defer a.free(samples);
+                // Three pieces of different lengths.
+                const pieces = [_][]const f32{ samples[0 .. samples.len / 2], samples[samples.len / 3 ..], samples[samples.len / 5 ..][0 .. samples.len / 3 + 777] };
+                var alone: [pieces.len]Model.Encoded = undefined;
+                for (pieces, &alone) |piece, *out| out.* = try model.encodePcm(a, piece, null);
+                defer for (alone) |value| a.free(value.hidden);
+                var frames: [pieces.len]usize = undefined;
+                const batched = try model.encodePcmBatch(a, &pieces, &frames, null);
+                defer a.free(batched.hidden);
+                const width = model.config.hidden_size;
+                var offset: usize = 0;
+                var max_diff: f32 = 0;
+                const decoder = &model.device_decoder.?;
+                for (alone, frames) |value, count| {
+                    try std.testing.expectEqual(value.frames, count);
+                    const rows = batched.hidden[offset * width ..][0 .. count * width];
+                    for (value.hidden, rows) |want, got| max_diff = @max(max_diff, @abs(want - got));
+                    var timing: parakeet_arch.Timing = .{};
+                    const want_tokens = try decoder.decode(a, value.hidden, value.frames, &timing, .{});
+                    defer a.free(want_tokens);
+                    const got_tokens = try decoder.decode(a, rows, count, &timing, .{});
+                    defer a.free(got_tokens);
+                    try std.testing.expectEqualSlices(parakeet_arch.Token, want_tokens, got_tokens);
+                    offset += count;
+                }
+                std.debug.print("parakeet {s} batched encoder: max |diff| {e} over {d} pieces\n", .{ @tagName(backend), max_diff, pieces.len });
+                try std.testing.expect(max_diff < 1e-3);
+                // The shared queue: three callers at once get their own rows.
+                var out: [pieces.len]Model.Encoded = undefined;
+                try model.encodeManyGated(a, &pieces, &out, null);
+                defer for (out) |value| a.free(value.hidden);
+                for (out, frames) |value, count| try std.testing.expectEqual(count, value.frames);
+                checked += 1;
+            }
+        } else |err| if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
+    }
+    if (checked == 0) return error.SkipZigTest;
 }
