@@ -74,6 +74,7 @@ func (fragment *reviewFragment) UnmarshalJSON(raw []byte) error {
 }
 
 type reviewCommand struct {
+	AdvisorPage          string            `json:"advisor_page_sha256,omitempty"`
 	Disposition          string            `json:"disposition,omitempty"`
 	AcknowledgeDisplaced bool              `json:"acknowledge_displaced,omitempty"`
 	Transcript           string            `json:"transcript,omitempty"`
@@ -364,6 +365,9 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 				}
 				if advisor, ok := configuredAdvisor(); ok && artifact == correctedUnits && !pending && !head.matches(candidate) {
 					response["advisor_model"] = advisor.model
+					if raw, err := (advisorPage{binding: candidate}).load(); err == nil {
+						response["advisor_page_sha256"] = reviewHash(raw)
+					}
 				}
 				response["verified"] = head.matches(candidate) && !pending && !comparison.MissingFragment
 				if artifact == correctedUnits {
@@ -387,7 +391,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			http.Error(w, "Invalid review or source version", 400)
 			return
 		}
-		if cmd.Action != "correct" && cmd.Disposition != "" || cmd.Action != "advise" && cmd.Advisor != "" {
+		if cmd.Action != "correct" && cmd.Disposition != "" || cmd.Action != "advise" && (cmd.Advisor != "" || cmd.AdvisorPage != "") {
 			http.Error(w, "Invalid review or source version", 400)
 			return
 		}
@@ -401,12 +405,12 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 				conflict()
 				return
 			}
-			note, err := advisor.compare(readCtx, client, transcript, comparison)
+			note, err := advisor.checklist(readCtx, client, transcript, comparison, advisorPage{binding: candidate, digest: cmd.AdvisorPage})
 			if err != nil {
 				http.Error(w, "Review comparison unavailable", 502)
 				return
 			}
-			json.NewEncoder(w).Encode(map[string]any{"model": advisor.model, "advice": note, "verification": candidate})
+			json.NewEncoder(w).Encode(map[string]any{"model": advisor.model, "advisor_page_sha256": cmd.AdvisorPage, "advice": note, "verification": candidate})
 			return
 		}
 		if comparison.Repair != nil && (cmd.Action != "correct" || !reflect.DeepEqual(cmd.Verification, candidate)) {
