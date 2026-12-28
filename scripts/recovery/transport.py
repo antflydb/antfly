@@ -208,6 +208,16 @@ def identity_bindings(verified):
         ):
             if field in row:
                 bindings[(*session, field)] = row[field]
+        # One collector can observe a signature while another records
+        # the rejection control for this connection. A false control
+        # makes no claim about which signature the server used.
+        family = (*session, "nonclassical_signature")
+        if row.get("classical_signature_rejected"):
+            bindings[family] = True
+        if "server_signature" in row:
+            mldsa = row["server_signature"] in _MLDSA_SIGNATURES
+            if bindings.setdefault(family, mldsa) != mldsa:
+                raise ValueError(f"unverified non-classical signature for {row['id']}")
         if "mutual_tls" in row:
             bindings[(*session, "client_spki")] = row["mutual_tls"][
                 "client_spki_sha256"
@@ -576,14 +586,6 @@ def verify(plan, evidence, now=None):
             if not _text(row["server_signature"]):
                 raise ValueError(f"invalid server_signature observation for {name}")
             controls["server_signature"] = row["server_signature"]
-        # The normalized collector can also report a signature when only
-        # key exchange is pinned. Do not accept contradictory controls.
-        if (
-            row.get("classical_signature_rejected")
-            and "server_signature" in row
-            and row["server_signature"] not in _MLDSA_SIGNATURES
-        ):
-            raise ValueError(f"unverified non-classical signature for {name}")
         group = row.get("key_exchange")
         if group == "X25519MLKEM768" and row.get("mlkem768_rejected"):
             raise ValueError(f"negotiated and rejected ML-KEM-768 for {name}")

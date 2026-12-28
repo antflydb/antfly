@@ -1116,6 +1116,10 @@ def shared_proxy_routes(gcs, s3):
         ("split_issuer", True),
         ("split_instance", True),
         ("split_compatible", False),
+        ("split_control_classical", True),
+        ("split_control_permitted", False),
+        ("split_control_mldsa", False),
+        ("split_control_other_session", False),
         ("split_different_session", False),
         ("later_split_leaf", False),
     ],
@@ -1234,7 +1238,10 @@ def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
                 hop["chain_mldsa87"] = claim != "no_chain_claim"
         else:
             hop["server_spki_sha256"] = (
-                "7" * 64 if claim in ("different_key", "shared_proxy") else key
+                "7" * 64
+                if claim in ("different_key", "shared_proxy")
+                or claim.startswith("split_control_")
+                else key
             )
             if index:
                 hop["server_signature"] = "ML-DSA-87"
@@ -1258,6 +1265,17 @@ def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
                 overlap["hops"].append(shared)
 
         split((plan, events), google_route)
+        if claim.startswith("split_control_"):
+            # Only the S3 observer ran the rejection control. The
+            # overlapping GCS observation records the actual signature.
+            events["hops"][0]["classical_signature_rejected"] = (
+                claim != "split_control_permitted"
+            )
+            overlap = google_route[1]["hops"][-1]
+            if claim != "split_control_mldsa":
+                overlap["server_signature"] = "Ed25519"
+            if claim == "split_control_other_session":
+                overlap["connection_id"] = "independent"
         if claim == "split_both":
             split(google_route, (plan, events))
     if claim == "shared_proxy":
