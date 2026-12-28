@@ -239,7 +239,7 @@ kernel and its model-named symbol are deleted, and the symbol is listed in
 | 1 window rows | `antfly_attention_window_rows_f32` | `antfly_gliner_encoder_attention_f32`, `antfly_laya_attention_warp_f32`, the hand-written `antfly_small_warp_attention_impl` | identical at every case (79edf25 baseline) |
 | 2 window tiles | `antfly_attention_window_tiles_f16_d64`, `_m64_d64` (WMMA fragments) | `antfly_gliner_encoder_attention_tc_f16`, `_tc_f16_m64` | identical (a3a8580 baseline) |
 | 3 register tiles | `antfly_attention_register_tiles_f16_d64` (any head count) | `antfly_gemma4_vision_attention_registers` | identical |
-| 4 dense rows / threads | `antfly_attention_dense_rows_f32_{token,head}_major`, `antfly_attention_dense_threads_f32_{token,head}_major` | `antfly_attention_f32_block`, `antfly_laya_local_attention_f32`, `antfly_attention_f32` (and `block_local_attention.cuh`) | identical without a bias; with a bias the first rendering blocked the original FFMA contraction (fixed, retest pending) |
+| 4 dense rows / threads | `antfly_attention_dense_rows_f32_{token,head}_major`, `antfly_attention_dense_threads_f32_{token,head}_major` | `antfly_attention_f32_block`, `antfly_laya_local_attention_f32`, `antfly_attention_f32` (and `block_local_attention.cuh`) | identical with and without a bias (the first rendering blocked the original FFMA contraction; fixed) |
 | 5 exact encoder rows | `antfly_attention_exact_rows_f32_d64`, `_query_tile8_`, `_query_tile16_` | `antfly_attention_f32_bert_prefill_s256_hd64`, `_q8`, `_q16`, the hand-written `antfly_bert_prefill_hd64_impl`; the opt-in `_mma` and its `tensor_core` mode are dropped | identical |
 | 6 region rows | `antfly_attention_region_rows_f32_head_major{,_key_columns}` | `antfly_head_major_attention_f32` | identical |
 | 7 score softmax | `antfly_attention_score_softmax_f32_t32`, `_t1024` | `antfly_embedding_gemma2_training_softmax_f32` on the inference route (`row_softmax_f32_warp32`); EmbeddingGemma2 training keeps its own symbol | identical |
@@ -392,8 +392,12 @@ Each step regenerates PTX and images and re-binds the Q4 receipts.
 
 ## Not done
 
-- Paired timing of every migrated family against its frozen original
-  (`attention timing: migrated families ...`) after the final regeneration.
+- Paired timing against the frozen originals is in `plan-execution.md`
+  ("Generated kernels against their frozen originals"). The 32-thread score
+  softmax is 10.6% behind and window rows 4% behind at 374 rows. Region
+  rows (+1.3%) and flash rows w8 (+3.5%) stay hand-written in the route
+  (`head_major_attention.cu`, `flash_attention_hd64_w8.cu`); their
+  descriptions stay compiled and tested.
 - The WGSL renderer: regenerating the WebGPU attention kernels from these
   descriptions and moving the hand-written web attention shaders onto them.
 - The Metal encoder attention families (`ANTFLY_MSL_*` in

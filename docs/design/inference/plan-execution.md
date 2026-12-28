@@ -15167,7 +15167,7 @@ candidate against the F64 `reference`.
 | window rows | `antfly_gliner_encoder_attention_f32`, `antfly_laya_attention_warp_f32` | identical at all 10 cases (1 to 7,999 rows, widths 64 and 128) |
 | window tiles M32 / M64 | `antfly_gliner_encoder_attention_tc_f16`, `_tc_f16_m64` | identical at all 7 cases (1 to 7,999 rows) |
 | register tiles | `antfly_gemma4_vision_attention_registers` | identical at all 3 cases (512 to 3,136 rows, batch 1 to 4) |
-| dense rows / threads | `antfly_attention_f32_block`, `antfly_laya_local_attention_f32`, `antfly_attention_f32` | identical without a bias (8 cases). The 4 cases with a bias differed by FMA contraction (see below); fixed, rerun pending |
+| dense rows / threads | `antfly_attention_f32_block`, `antfly_laya_local_attention_f32`, `antfly_attention_f32` | identical at all 12 cases, with and without a bias (after the contraction fix below) |
 | exact rows, query tiles 8/16 | `antfly_attention_f32_bert_prefill_s256_hd64`, `_q8`, `_q16` | identical (batch 1 and 5, 12 and 16 heads) |
 | region rows | `antfly_head_major_attention_f32` | identical at all 4 cases (lane tails, transposed keys, optional bias, 1,024 keys) |
 | score softmax | `antfly_embedding_gemma2_training_softmax_f32` (inference row softmax) | identical at all 4 cases, widths 1,025 to 4,096, 32 and 1,024 threads |
@@ -15288,12 +15288,77 @@ flash attention). Values are ms per request.
 - The text is the same for tiles, F32 and llama.cpp over the compared
   prefix.
 
+### Generated kernels against their frozen originals
+
+The final images (80e184c99d) on the GB10 (glowworm), Debug test binary
+`attention timing: migrated families against their frozen originals`.
+Each round waits for a quiet GPU (three nvidia-smi samples at or below
+5%) under `gpu-timing.lock`. The frozen and generated launches alternate,
+and each value is the median of 21 launches after two warm-ups. Values
+are µs for round 1 / round 2; the change is the generated kernel against
+the frozen one.
+
+| Family (shape) | Frozen | Generated | Change | In the route |
+|---|---|---|---|---|
+| window tiles M32 (1 × 1,101, 16 heads) | 549 / 555 | 543 / 549 | −1.1% | generated |
+| window tiles M64 (1 × 4,096, 16 heads) | 4,960 / 4,963 | 4,566 / 4,607 | −7.6% | generated |
+| register tiles (4 × 3,136, 12 heads) | 5,631 / 5,725 | 4,751 / 4,798 | −16% | generated |
+| dense rows (8 × 510, 12 heads) | 48,347 / 48,356 | 47,953 / 47,959 | −0.8% | generated |
+| dense threads (1 × 1,100, 12 heads) | 142,113 / 145,055 | 141,631 / 144,751 | −0.3% | generated |
+| exact query tile 16 (16 × 256) | 2,296 / 2,308 | 2,293 / 2,306 | −0.1% | generated |
+| exact query tile 8 (16 × 256) | 2,404 / 2,419 | 2,399 / 2,414 | −0.2% | generated |
+| flash rows w4 (1,500 × 20 heads) | 264 / 265 | 264 / 266 | +0.2% | generated |
+| region rows (24 × 300 × 300) | 619 / 631 | 629 / 637 | +1.3% | frozen kernel |
+| flash rows w8 (1,500 × 20 heads) | 229 / 231 | 237 / 239 | +3.5% | frozen kernel |
+| score softmax, 32 threads (1,024 × 4,096) | 285 / 268 | 312 / 298 | +10.6% | generated (behind, see Not done) |
+| score softmax, 1,024 threads (1,024 × 2,520) | 60 / 67 | 57 / 64 | −4.7% | generated |
+| window rows (1 × 374 / 1 × 1,101 / 28 × 7,999) | 268 / 2,356 / 3,430,268 | 279 / 2,353 / 1,458,608 | +4.1% / −0.1% / −57% | generated |
+
+The fast tiles against the F32 kernels they replace, same rounds:
+
+| Shape | F32 kernel | Tiles |
+|---|---|---|
+| 8 × 510, 12 heads, width 32, masked | 46,033 µs | 172 µs |
+| 8 × 510, 12 heads, width 64, masked | 47,468 µs | 390 µs |
+| 1 × 2,520, 16 heads, width 72 | 1,249,129 µs | 1,127 µs |
+
+The generated arithmetic equalled the originals from the first rendering.
+The first renderings were up to 61% slower all the same, because of how
+the code was written. The sections that cost the time were found by
+transplanting one generated section at a time into the frozen source. The
+renderer now writes the originals' shapes:
+
+- K/V staging computes its offsets before the `ok ? k[at] : 0` selects.
+  NVCC then predicates the loads and overlaps the tile's keys instead of
+  branching around each key; this was the window tiles' whole 57%.
+- Block-strided staging loops in matrix tiles run fixed trips, and
+  loops between two literals are unrolled.
+- CUDA matrix tiles of at most 48 KiB declare static shared memory
+  (`attention.cudaLaunch`); this was window tiles M32's last 4%.
+- Region rows use a strided lane dot over 64-bit row bases
+  (`Dot.lanes = .strided`), so the loads fold into immediate offsets.
+- The exact query tiles fix their key count (`QueryTile.fixed_keys`),
+  so their key loops have constant trip counts.
+- Flash rows load K/V as `float4` and Q and output pairs as `float2`
+  (`MatrixTile.vector = 4`). The launcher checks 16-byte alignment.
+
+Flash rows w8 and region rows stay hand-written in the route
+(`flash_attention_hd64_w8.cu`, `head_major_attention.cu`). Their
+generated descriptions remain compiled and in the bit-identity and timing
+tests, and land once they reach parity.
+
+The gate tests (Debug, GB10) pass: every bit-identity family, the F16
+tiles against F64, and the BF16 width-72 tiles against F64 (2.6e-4
+token-major, 5.9e-4 head-major). The images also carry bf16_rows,
+cluster-screened argmax, Whisper's split cross attention and A4B's
+live-length split. The Q4 receipts are re-bound strictly.
+
 ### Not done (this section)
 
-- The dense family with a bias is re-tested after the contraction fix in
-  the next run.
-- Paired timing of every migrated family against its frozen original is
-  queued.
+- The 32-thread score softmax is 10.6% behind its frozen original, and
+  window rows 4% behind at 374 rows.
+- Region rows (+1.3%) and flash rows w8 (+3.5%) keep their hand-written
+  kernels.
 - The WGSL renderer and the WebGPU attention moves come next (user scope,
   2026-12-26).
 - The F32 projections behind BERT's remaining gap to PyTorch bf16.
