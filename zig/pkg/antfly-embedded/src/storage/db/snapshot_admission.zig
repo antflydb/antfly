@@ -25,7 +25,8 @@ const apply_rw_lock_mod = @import("apply_rw_lock.zig");
 
 pub const SnapshotAdmission = struct {
     // Native read transactions retain files through their storage owner.
-    // Only file images need to stop compaction in addition to logical writes.
+    // File images also stop compaction and atomic projections.
+    // A logical reader pins their storage versions instead.
     // Blocking acquisition order is physical, then logical.
     physical_lock: apply_rw_lock_mod.ApplyRwLock = .{},
     lock: apply_rw_lock_mod.ApplyRwLock = .{},
@@ -59,9 +60,10 @@ pub const SnapshotAdmission = struct {
         _ = self.mutation_revision.fetchAdd(1, .release);
     }
 
-    /// When sampled under capture, revisions bracket an interval free of
-    /// mutation leases if both samples match. Retains share the original
-    /// interval and need no additional increment.
+    /// Matching samples under full capture bracket a mutation-free
+    /// interval. Logical capture permits versioned projections, so an
+    /// optimistic reader without a native pin must use quietRevision.
+    /// Retains share the original interval and need no extra increment.
     pub fn mutationRevision(self: *const @This()) u64 {
         return self.mutation_revision.load(.monotonic);
     }
@@ -82,16 +84,21 @@ pub const SnapshotAdmission = struct {
         // the capture releases. Ordinary shared retains have independent life.
         capture: ?*const CaptureLease = null,
         active: bool = true,
+        versioned: bool = false,
+
+        fn protection(self: *const @This()) *apply_rw_lock_mod.ApplyRwLock {
+            return if (self.versioned) &self.admission.physical_lock else &self.admission.lock;
+        }
 
         pub fn retain(self: *const @This()) @This() {
             std.debug.assert(self.active);
             if (self.capture) |capture| {
                 std.debug.assert(capture.active);
             } else {
-                self.admission.lock.retainShared();
+                self.protection().retainShared();
             }
             _ = self.admission.active_mutations.fetchAdd(1, .acq_rel);
-            return .{ .admission = self.admission, .capture = self.capture };
+            return .{ .admission = self.admission, .capture = self.capture, .versioned = self.versioned };
         }
 
         // Move this owned admission without retaining another shared reader.
@@ -108,7 +115,7 @@ pub const SnapshotAdmission = struct {
             if (self.capture) |capture| {
                 std.debug.assert(capture.active);
             } else {
-                self.admission.lock.unlockShared();
+                self.protection().unlockShared();
             }
             self.active = false;
         }
@@ -241,6 +248,20 @@ pub const SnapshotAdmission = struct {
         return .{ .admission = self };
     }
 
+    /// Only for replay whose entire visible effect and coverage marker
+    /// commit in one native storage transaction. Statement readers see the
+    /// old or the new version. File images still exclude this work, and
+    /// unpinned optimistic readers still observe an active mutation.
+    pub fn acquireVersionedProjection(self: *@This(), io: ?std.Io, cancellation: anytype) !MutationLease {
+        if (io) |runtime| {
+            try self.physical_lock.lockSharedIo(runtime, cancellation);
+        } else {
+            self.physical_lock.lockShared();
+        }
+        self.markMutation();
+        return .{ .admission = self, .versioned = true };
+    }
+
     pub fn acquireMutation(self: *@This()) MutationLease {
         self.lock.lockShared();
         self.markMutation();
@@ -291,6 +312,31 @@ pub const SnapshotAdmission = struct {
         return .{ .admission = self };
     }
 };
+
+test "storage.db snapshot admission versioned replay preserves image and optimistic exclusion until final release" {
+    var gate = SnapshotAdmission{};
+    const revision = gate.quietRevision().?;
+    var replay = try gate.acquireVersionedProjection(null, null);
+    defer replay.release();
+    var retained = replay.retain();
+    var moved = retained.take();
+    defer moved.release();
+    replay.release();
+    retained.release();
+    try std.testing.expect(gate.quietRevision() == null);
+    try std.testing.expect(gate.tryAcquireCapture() == null);
+    var logical = gate.tryAcquireLogicalCapture().?;
+    defer logical.release();
+    try std.testing.expect(gate.tryAcquireMutation() == null);
+    try std.testing.expect(!gate.lock.sharedHoldersPresent());
+    try std.testing.expect(gate.physical_lock.sharedHoldersPresent());
+    logical.release();
+    try std.testing.expect(gate.quietRevision() == null);
+    moved.release();
+    try std.testing.expectEqual(@as(?u64, revision + 1), gate.quietRevision());
+    var image = gate.tryAcquireCapture().?;
+    image.release();
+}
 
 test "storage.db snapshot admission logical capture overlaps physical work but excludes promotion" {
     var admission: SnapshotAdmission = .{};

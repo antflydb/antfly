@@ -2110,6 +2110,11 @@ pub const DocStore = struct {
     }
 
     /// See `backend_types.Capabilities.shared_replay_lane`.
+    pub fn supportsVersionedProjection(self: *DocStore) bool {
+        const caps = self.backendCapabilities();
+        return caps.read_snapshots == .snapshot and caps.write_batches == .atomic;
+    }
+
     pub fn sharedReplayLane(self: *DocStore) bool {
         return self.backendCapabilities().shared_replay_lane;
     }

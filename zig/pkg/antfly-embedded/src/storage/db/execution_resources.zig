@@ -228,6 +228,8 @@ pub const AsyncContext = struct {
     primary_replication_outbox_pending: std.atomic.Value(bool) = .init(false),
     primary_replication_append_pending: std.atomic.Value(bool) = .init(false),
     snapshot_replay_admission: ?*snapshot_admission_mod.SnapshotAdmission = null,
+    // Only the concurrent executor publishes independently sampled progress.
+    versioned_projection_replay: bool = false,
     repair_replay_mutex: ?*std.Io.Mutex = null,
     repair_sequence: u64 = 0,
     repair_issue_counter: ?*AtomicU64 = null,

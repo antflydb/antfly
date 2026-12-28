@@ -301,6 +301,7 @@ for required in \
     "catalog backed router routes metadata-owned writes to placement leader api url" \
     "time series pinned pending delta reuses document descriptors over a full window of replacements" \
     "time series pinned pending delta accepts legacy rows and rejects corrupt skipped artifacts" \
+    "storage.db snapshot admission versioned replay preserves image and optimistic exclusion until final release" \
     "storage.db snapshot admission VOPR ranked captures yield to queued primary and replay writers" \
     "time series pinned pending ordered row recovers its assignment after a lost apply acknowledgment" \
     "time series pinned pending ordered rows preserve replay until the full index barrier" \

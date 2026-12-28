@@ -6469,6 +6469,8 @@ pub const DB = struct {
             .index_manager = async_resources.index_manager,
             .apply_mutex = async_resources.apply_mutex,
             .snapshot_replay_admission = async_resources.snapshot_replay_admission,
+            .versioned_projection_replay = executor_config.backend == .io_threaded and
+                async_resources.store.supportsVersionedProjection(),
             .repair_replay_mutex = async_resources.repair_replay_mutex,
             .io = self.backend_runtime.io(),
             // Externally managed Lite runtimes publish projection files in
@@ -86643,15 +86645,27 @@ pub fn applyDerivedBatchToIndexAsync(ctx_ptr: *anyopaque, batch: derived_types.D
     else
         null;
     defer if (admitted_replay) |*lease| lease.release();
-    const admission = if (admitted_replay) |*lease| lease else null;
-
     if (!try batchAffectsManagedIndexForReplay(ctx.index_manager, batch, index_ref)) {
-        try local_mutation.applyAssetPublicationMetadataContext(ctx, batch, index_ref.name, admission);
+        try local_mutation.applyAssetPublicationMetadataContext(ctx, batch, index_ref.name, if (admitted_replay) |*lease| lease else null);
         return false;
     }
     if (index_ref.kind == .dense_vector and ctx.dense_admission.external_sessions.load(.acquire) != 0) {
         return error.ReplayDocumentNotVisible;
     }
+
+    // Algebraic document replay commits facts, cells and the applied
+    // generation atomically. A native statement validates coverage on its
+    // pinned root even if the worker checkpoint lags. Keep shadow builds,
+    // repair metadata and unversioned projections under logical exclusion.
+    if (index_ref.kind == .algebraic and ctx.versioned_projection_replay and
+        !ctx.projection_only and !ctx.relational_base_rows and
+        batch.sequence != 0 and batch.changed_artifact_keys.len == 0)
+    {
+        if (ctx.snapshot_replay_admission) |gate| {
+            admitted_replay = try gate.acquireVersionedProjection(ctx.io, @as(?types.CancellationToken, null));
+        }
+    }
+    const admission = if (admitted_replay) |*lease| lease else null;
 
     // The executor opened the source capture in
     // beginDerivedCatchUpSessionAsync; this callback alone owns the right to
@@ -148858,7 +148872,55 @@ test "statement repair reads uncheckpointed algebraic windows on the same primar
     // Apply the second window too, as if cancelled before persisting the
     // cursor. The deletion's before-image is now gone, so the conservative
     // correction must decline rather than subtracting the key twice.
-    try applyDerivedBatchToIndex(&db, .{ .sequence = target, .deleted_keys = &.{"drop"} }, ref);
+    // Run exactly one real replay callback on the caller, with the
+    // background workers stopped. The hook executes after replay and
+    // per-index admission but before the storage commit. Keep the primary
+    // and histogram pin until both publication and checkpoint have moved.
+    const Interleave = struct {
+        database: *DB,
+        pinned: ?DB.RankedStatement = null,
+        failure: ?anyerror = null,
+
+        fn unused(_: *anyopaque) void {}
+
+        fn observe(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.pin() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn pin(self: *@This()) !void {
+            const owner = self.database;
+            try std.testing.expect(self.pinned == null);
+            try std.testing.expect(owner.core.snapshot_replay_admission.quietRevision() == null);
+            if (try owner.tryEmbeddedBackupReadFence()) |held| {
+                var backup = held;
+                backup.release();
+                return error.BackupOverlappedProjection;
+            }
+            var ordinary = (try owner.tryStatementReadFence()) orelse return error.StatementWaitedForProjection;
+            ordinary.release();
+            var first_reader = (try owner.tryRankedStatementReadFence()) orelse return error.RankedWaitedForProjection;
+            defer first_reader.release();
+            var second = (try owner.tryRankedStatementReadFence()) orelse return error.MissingSharedAdmission;
+            defer second.release();
+            self.pinned = try owner.captureRankedStatementAtFence(T.a, T.request, &second);
+        }
+    };
+    var observer = Interleave{ .database = &db };
+    defer if (observer.pinned) |*pin| pin.deinit();
+    {
+        try std.testing.expect(db.async_context.versioned_projection_replay);
+        const entry = db.core.index_manager.algebraicIndex(T.cfg.name).?;
+        entry.index.test_hll_hooks = .{ .context = &observer, .maintenance_locked = Interleave.unused, .foreground_lock = Interleave.observe };
+        defer entry.index.test_hll_hooks = null;
+        try std.testing.expect(try applyDerivedBatchToIndexAsync(db.async_context, .{ .sequence = target, .deleted_keys = &.{"drop"} }, ref, .{}));
+    }
+    if (observer.failure) |err| return err;
+    try std.testing.expect(observer.pinned != null);
+    var image = (try db.tryEmbeddedBackupReadFence()) orelse return error.LeakedProjectionLease;
+    image.release();
     var after = try T.capture(&db, T.request);
     defer after.deinit();
     try std.testing.expectEqual(checkpoint, try db.core.loadAppliedSequence(T.a, T.cfg.name));
@@ -148868,6 +148930,8 @@ test "statement repair reads uncheckpointed algebraic windows on the same primar
     // Recovery may replay either window. Neither pin may reopen the store.
     try db.runDerivedUntilTargets(target, &.{T.cfg.name});
     try std.testing.expectEqual(target, try db.core.loadAppliedSequence(T.a, T.cfg.name));
+    try T.expectMaterialized(&observer.pinned.?);
+    try T.expectExact(&observer.pinned.?);
     try T.expectMaterialized(&between);
     try T.expectExact(&between);
     const reply = try after.temporalReduce(T.a, null);

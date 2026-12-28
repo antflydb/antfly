@@ -108,7 +108,9 @@ pub const CaptureConflict = enum {
 
     pub fn sample(comptime gate: enum { primary, replay }, admission: anytype) CaptureConflict {
         const prefix = @tagName(gate);
-        if (admission.active_mutations.load(.acquire) != 0) return @field(CaptureConflict, prefix ++ "_mutation");
+        // Atomic projections count as mutations for optimistic readers
+        // but cannot block logical capture. Sample the conflicting lock.
+        if (admission.lock.sharedHoldersPresent()) return @field(CaptureConflict, prefix ++ "_mutation");
         if (admission.lock.exclusiveAdmissionClosed() or
             (gate == .primary and admission.physical_lock.exclusiveAdmissionClosed()))
             return @field(CaptureConflict, prefix ++ "_capture");
