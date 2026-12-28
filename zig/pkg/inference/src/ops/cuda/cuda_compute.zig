@@ -4890,6 +4890,9 @@ pub const CudaCompute = struct {
     /// capture only; a recorded graph may still name an outgrown buffer, so
     /// those stay allocated until teardown.
     shared_decode_scratch: buffer_mod.DeviceBuffer = .{},
+    /// The suppressed ids of `argmaxTokenTensor`, uploaded once per list, so
+    /// a recorded decode step's token choice reads a fixed device buffer.
+    greedy_suppress: struct { buffer: buffer_mod.DeviceBuffer = .{}, hash: u64 = 0, count: usize = 0 } = .{},
     shared_decode_outgrown: std.ArrayListUnmanaged(buffer_mod.DeviceBuffer) = .empty,
     debug_cuda_decode_scalars_host: [5]u32 = .{ 0, 0, 0, 0, 0 },
     debug_cuda_decode_scalars_host_valid: bool = false,
@@ -7322,6 +7325,7 @@ pub const CudaCompute = struct {
         }
         self.debug_cuda_decode_scalars.free(&self.ctx);
         self.shared_decode_scratch.free(&self.ctx);
+        self.greedy_suppress.buffer.free(&self.ctx);
         for (self.shared_decode_outgrown.items) |*outgrown| outgrown.free(&self.ctx);
         self.shared_decode_outgrown.deinit(self.allocator);
         self.pinned_scalar_upload_ring.host.free(&self.ctx);
@@ -26376,6 +26380,48 @@ fn argmaxLastRowSuppressTensor(ctx: *anyopaque, tensor: CT, rows: usize, dim: us
     return createTensorWithDType(self, token_device, shape, 1, .i32);
 }
 
+/// `ComputeBackend.argmaxTokenTensor`: the greedy id of one F32 logits row,
+/// suppressed ids excluded, left in a device I32 tensor. No host copy or
+/// allocation outside the plan's arena runs once the suppressed list is on
+/// the device, so a planned decode step records its token choice and
+/// relaunches with it; the caller reads the id after the frame.
+fn argmaxTokenTensorOp(ctx: *anyopaque, logits: CT, dim: usize, suppress_token_ids: []const i32) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const input = tensorFromCt(logits);
+    if (input.dtype != .f32 or input.quant_type != null or dim == 0 or input.elem_count != dim) return null;
+    if (suppress_token_ids.len == 0 and self.kernels.argmax_last_row_f32 == null) return null;
+    const capturing = self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active;
+    var suppress: buffer_mod.DeviceBuffer = .{};
+    if (suppress_token_ids.len != 0) {
+        if (self.kernels.argmax_last_row_suppress_f32 == null) return null;
+        const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(suppress_token_ids));
+        const cached = &self.greedy_suppress;
+        if (cached.buffer.ptr == 0 or cached.hash != hash or cached.count != suppress_token_ids.len) {
+            // The first call of a plan runs unframed; a capture cannot upload.
+            if (capturing) return null;
+            const bytes = try checkedMul(suppress_token_ids.len, @sizeOf(i32));
+            var grown = try buffer_mod.DeviceBuffer.alloc(&self.ctx, bytes);
+            errdefer grown.free(&self.ctx);
+            try copyFromHostTracked(self, grown, std.mem.sliceAsBytes(suppress_token_ids));
+            try self.ctx.synchronize();
+            cached.buffer.free(&self.ctx);
+            cached.* = .{ .buffer = grown, .hash = hash, .count = suppress_token_ids.len };
+        }
+        suppress = cached.buffer;
+    }
+    var token_device = try allocDeviceBuffer(self, @sizeOf(i32));
+    errdefer releaseDeviceBuffer(self, &token_device);
+    if (suppress_token_ids.len != 0)
+        try self.kernels.launchArgmaxLastRowSuppressF32(&self.ctx, token_device, input.buffer, suppress, 1, dim, suppress_token_ids.len)
+    else
+        try self.kernels.launchArgmaxLastRowF32(&self.ctx, token_device, input.buffer, 1, dim);
+    self.stats.launch_argmax += 1;
+    const shape = try self.allocator.alloc(i64, 1);
+    errdefer self.allocator.free(shape);
+    shape[0] = 1;
+    return createTensorWithDType(self, token_device, shape, 1, .i32);
+}
+
 fn linearNoBiasArgmaxLastRow(ctx: *anyopaque, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?u32 {
     const logits = try linearNoBias(ctx, input, weight, rows, in_dim, out_dim);
     defer freeTensor(ctx, logits);
@@ -36853,6 +36899,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .argmaxRows = &argmaxRows,
     .argmaxRowsSuppress = &argmaxRowsSuppress,
     .argmaxLastRowSuppressTensor = &argmaxLastRowSuppressTensor,
+    .argmaxTokenTensor = &argmaxTokenTensorOp,
     .rowSelectionStats = &rowSelectionStatsOp,
     .linearNoBiasArgmaxLastRow = &linearNoBiasArgmaxLastRow,
     .linearNoBiasArgmaxLastRowTensor = &linearNoBiasArgmaxLastRowTensor,
@@ -64891,4 +64938,38 @@ test "CUDA split cross attention over device key words on a fixed grid matches t
         try expectSplitCrossOracle(false, q, k[0 .. keys * width], v[0 .. keys * width], ones[0..keys], &tiled, 1, 1, keys, heads);
     }
     try std.testing.expectError(error.InvalidCudaState, compute.kernels.launchCrossSplitHd64Words(&compute.ctx, .f32, words_out, qb, kb, vb, .{}, partial, 1, 1, 4, heads, words, 0));
+}
+
+test "CUDA argmaxTokenTensor chooses the greedy id on the device, suppressed ids excluded" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    if (compute.kernels.argmax_last_row_f32 == null or compute.kernels.argmax_last_row_suppress_f32 == null) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    const vocab = 5000;
+    const values = try a.alloc(f32, vocab);
+    defer a.free(values);
+    for (values, 0..) |*value, i| value.* = @as(f32, @floatFromInt((i * 37) % 4093)) / 97;
+    values[4321] = 99;
+    values[17] = 98;
+    const logits = try cb.fromFloat32Shape(values, &.{ 1, vocab });
+    defer cb.free(logits);
+    for ([_]struct { suppress: []const i32, want: i32 }{
+        .{ .suppress = &.{}, .want = 4321 },
+        .{ .suppress = &.{ 3, 4321 }, .want = 17 },
+        .{ .suppress = &.{ 3, 4321 }, .want = 17 },
+    }) |case| {
+        const token = (try cb.argmaxTokenTensor(logits, vocab, case.suppress)).?;
+        defer cb.free(token);
+        const exported = (try cb.exportTensorData(token, a)).?;
+        const bytes = exported.payload.bytes;
+        defer a.free(bytes);
+        try std.testing.expectEqual(tensor_mod.DType.i32, exported.dtype);
+        try std.testing.expectEqual(case.want, std.mem.readInt(i32, bytes[0..4], .little));
+    }
+    try std.testing.expectEqual(@as(usize, 2), compute.greedy_suppress.count);
 }

@@ -7439,10 +7439,11 @@ pub const NativeGenerationPipeline = struct {
 
     fn plainKvForward(self: *NativeGenerationPipeline, forward: *const ComputeBackend, allocator: std.mem.Allocator, ids: []const i64, ctx: *const gpt_arch.DecodeContext, greedy: bool) !PlainKvOutput {
         if (!greedy) return .{ .logits = try gpt_arch.forward(forward, allocator, self.gpt_config, ids, 1, 1, ctx) };
-        // The head and argmax as the fused entry the eager decode takes,
-        // then one id read back.
-        if (ids.len == 1 and self.plannedStepFusedHead()) if (plan_mod.PlanCompute.fromBackend(forward)) |plan| {
-            if (try gpt_arch.forwardGreedyTokenTensor(forward, allocator, self.gpt_config, .{ .id = ids[0] }, 1, ctx, true)) |chosen| {
+        // The head and argmax as the fused entry the eager decode takes, or
+        // the device token choice, then one id read back after the frame:
+        // the step's choice records with it and relaunches.
+        if (ids.len == 1 and (self.plannedStepFusedHead() or self.plannedStepDeviceToken())) if (plan_mod.PlanCompute.fromBackend(forward)) |plan| {
+            if (try gpt_arch.forwardGreedyTokenTensor(forward, allocator, self.gpt_config, .{ .id = ids[0] }, 1, ctx, self.plannedStepFusedHead())) |chosen| {
                 const token = plan.detach(chosen) catch |err| {
                     forward.free(chosen);
                     return err;
@@ -9239,6 +9240,13 @@ pub const NativeGenerationPipeline = struct {
     /// decode's. Gemma 4 A4B on CUDA (its fused Q6_K head).
     fn plannedStepFusedHead(self: *const NativeGenerationPipeline) bool {
         return self.cb.kind() == .cuda and gemma4_runtime.isQualifiedA4bArchitecture(self.gpt_config);
+    }
+
+    /// A CUDA Qwen 3.5 step (LightOnOCR-3) chooses its greedy token on the
+    /// device inside the step's frame (`argmaxTokenTensor`), so the step is
+    /// one submission rather than a frame and an eager argmax.
+    fn plannedStepDeviceToken(self: *const NativeGenerationPipeline) bool {
+        return self.cb.kind() == .cuda and self.gpt_config.family == .qwen3_5;
     }
 
     /// Whether this model decodes through planned steps by default. Gemma 4's
