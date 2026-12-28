@@ -108,6 +108,50 @@ suite membership.
 
 ## Follow-up evidence
 
+### Three-shard volume recovery and migration receipts
+
+The [volume drill](../../scripts/kind_encrypted_volumes.py) ran on a
+disposable three-node kind cluster with Linux arm64 Debug CLI
+`496dc7ee0c6c` and the controller changes in `f789b4161b`. An earlier run
+stopped on HTTP 409 during the second data voter outage. It did not repeat
+the uncertain write. A new fixture rotated all six voters, reopened the
+three data voters, replaced all six PVCs from offline archives and checked
+54 envelopes. Three new rows were visible locally after restore, one per
+shard. The run took 814 seconds. The separately pinned report
+`a4ee1aea3123` replayed consistently.
+
+The [Lite drill](../../scripts/kind_encrypted_recovery.py) completed in
+52 seconds on the same cluster. All seven rejection controls passed,
+including stale restore and rekey pins, mixed keys and a torn successor.
+Report `9cb949121e6d` replayed consistently. The cluster was deleted.
+These local tests use synthetic keys and Kubernetes storage. They cannot
+attest to IAM permissions or cloud provider recovery.
+
+The kind worker reloads its inventory after each interruption and checks
+the observed ConfigMap, PVC binding and pod identity before proceeding.
+It must observe the final pod created by the prior worker. Recreating a
+missing pod at this stage would hide a lost create. All 491 local kind
+runner, volume and receipt tests passed. The broader rotation, local
+transport and architecture suites passed 2,146 tests and 1,031 subtests.
+
+At `1ab719c895`, an import has to retain both the table ID and the
+staging reservation ID throughout publication. See
+[offline fleet recovery](../operations/managed-retirement.md) for the
+retry rules. With macOS arm64 CLI `50a1b7ccd337` and library
+`56a54f87d386`, all 3,396 lifecycle, generation, rolling and retirement
+cases passed in 422 seconds. This includes native publication after a
+lost reply and checks against replacing a stage with identical bytes.
+
+### Strict SQL calls and armor headers
+
+At `51252069c8`, 74 native pgcrypto cases passed, including constant
+NULL folding, evaluation of a later argument when a parameter is NULL
+and undefined overloads of `pgp_armor_headers`. All 16
+[PostgreSQL comparisons](../../zig/e2e/antfly/test_pgcrypto.py) passed
+in 122 seconds with CLI `6c5706a6b678` and PostgreSQL 18 on macOS arm64.
+The OpenPGP cases cover value interoperability. They do not select
+the encryption or signing algorithms for database files or backups.
+
 ### Statement membership across encrypted replicas
 
 At `e41d9e9eca`, the listener receiving an artifact read consults the
