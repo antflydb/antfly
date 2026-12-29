@@ -994,6 +994,28 @@ An embedded reopen preserves the process allocator and the OS file cache.
 
 * Use `--cache-mib` to vary the LSM cache ceiling on both opens. The
   default is 16. Verify observed occupancy before attributing an effect.
+* `--ingest-guard` enables `ANTFLY_EXPERIMENT_INGEST_CACHE_GUARD`. After
+  the cache reaches half its effective capacity, a first data-block miss
+  from an ingestion, replay or checkpoint worker gets a transient handle.
+  A second visit can admit the block. This policy leaves metadata and
+  ordinary query admission alone. The driver requires a first-use bypass
+  by the indexed pass. Compare under identical cache limits.
+* `--drain-scratch` enables `ANTFLY_EXPERIMENT_DRAIN_IDLE_SCRATCH` and
+  re-arms the post-ingest pass when dense replay catches up. The idle
+  reclaimer targets 2 MiB of retained search scratch across the manager
+  or a lower soft limit. It cannot withdraw an active lease. Check
+  `idle_workspace` before claiming an effect on a small fixture.
+* `--allocator storage` enables `ANTFLY_EXPERIMENT_STORAGE_SLABS` on
+  64-bit Linux. It extends the construction policy to LSM reads and
+  source-vector allocations. Each owner reserves 2 GiB of address space.
+  Empty slabs beyond the per-class spare release physical pages. Ordinary
+  query scratch, large objects and pool overflow use the original allocator.
+  Compare pool peaks and capacity misses with `--allocator construction`.
+  The experiments leave shipping settings unchanged.
+* `--owners` records requested bytes by allocation origin and size class
+  in `sizes_by_owner`. Each row sums to the corresponding origin total
+  and each column to the size-class total. Measure timings separately
+  because this census adds synchronization and its own memory overhead.
 * `--release` asks the nonblocking production reclaimer to drop unpinned
   LSM entries once, after consolidation and before the quiet interval.
   Its duration and actual release are reported separately. The immediate
@@ -2380,7 +2402,9 @@ tenant lifecycle test for policy changes and concurrent shutdown.
 To isolate the cost of allocating query objects from slabs, repeat the
 same sequence with `--construction-slabs` in place of `--owner-slabs`.
 This enables `ANTFLY_EXPERIMENT_CONSTRUCTION_SLABS` on Linux with the
-built-in allocator. The two slab switches are mutually exclusive. The
+built-in allocator. Alternatively, `--storage-slabs` tests the storage
+policy in either the paper I/O or the tenant lifecycle fixture. Use one
+slab policy per process. The
 runner checks the construction pool trace for each owner, requires usage
 during ingestion and verifies that no slab remains committed on close.
 A recovery-only process may never need to allocate a construction slab.

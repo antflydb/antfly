@@ -186,9 +186,16 @@ def owner_progress(log):
 
 
 def checked_stop(
-    docker, container, phase, *, profile=False, owner_slabs=None, construction=False
+    docker,
+    container,
+    phase,
+    *,
+    profile=False,
+    owner_slabs=None,
+    construction=False,
+    storage=False,
 ):
-    if construction and not owner_slabs:
+    if (construction or storage) and not owner_slabs:
         raise ValueError("construction check requires owner slab tracing")
     if owner_slabs is not None and not profile:
         raise ValueError("owner check requires close tracing")
@@ -239,14 +246,15 @@ def checked_stop(
             r"antfly_owner_construction peak_bytes=(\d+) pool_misses=(\d+) sequence=(\d+)",
             logs,
         )
-        if construction:
+        if construction or storage:
             sequences = re.findall(
                 r"antfly_owner_close stage=begin sequence=(\d+)", logs
             )
             if sorted(s[2] for s in samples) != sorted(sequences):
                 raise RuntimeError("missing or mismatched construction pool trace")
             peaks = [int(s[0]) for s in samples]
-            if any(n > 512 * 1024**2 or n % 32768 for n in peaks):
+            capacity = (2048 if storage else 512) * 1024**2
+            if any(n > capacity or n % 32768 for n in peaks):
                 raise RuntimeError("invalid construction pool peak")
             peak = max(peaks)
             if phase == "ingestion" and not peak:
@@ -272,6 +280,10 @@ def run(args, dense):
     check_scope = dense and (args.verify_ordinal_scope or lifecycle)
     transition = dense and (args.serving_transition or args.paper_io or lifecycle)
     extra = []
+    if args.storage_slabs:
+        extra.extend(("-e", "ANTFLY_EXPERIMENT_STORAGE_SLABS=1"))
+        if lifecycle:
+            extra.extend(("-e", "ANTFLY_BENCH_OWNER_CLOSE=1"))
     if args.paper_io:
         if args.construction_slabs:
             extra.extend(("-e", "ANTFLY_EXPERIMENT_CONSTRUCTION_SLABS=1"))
@@ -580,7 +592,12 @@ def run(args, dense):
                 trial.receipt[f"drain_{cycle}"] = stop_under_load(
                     lambda group, **kwargs: trial.query(group, probes[0], **kwargs),
                     lambda: checked_stop(
-                        docker, container, f"cycle {cycle}", profile=True
+                        docker,
+                        container,
+                        f"cycle {cycle}",
+                        profile=True,
+                        owner_slabs=True if args.storage_slabs else None,
+                        storage=args.storage_slabs,
                     ),
                     args.timeout,
                     write=(lambda: insert(serving, {"0": sentinel(cycle)}))
@@ -648,7 +665,7 @@ def run(args, dense):
             if check_scope:
                 docker("exec", container, "touch", "/tmp/control")
             check_owner = (
-                (args.owner_slabs or args.construction_slabs)
+                (args.owner_slabs or args.construction_slabs or args.storage_slabs)
                 if args.paper_io and not args.legacy_close_trace
                 else None
             )
@@ -659,6 +676,7 @@ def run(args, dense):
                 profile=transition,
                 owner_slabs=check_owner,
                 construction=args.construction_slabs,
+                storage=args.storage_slabs,
             )
             if usage is not None:
                 timeline["construction_pool"] = usage
@@ -681,6 +699,7 @@ def run(args, dense):
                     profile=transition,
                     owner_slabs=check_owner,
                     construction=args.construction_slabs,
+                    storage=args.storage_slabs,
                 )
         else:
             checked_stop(docker, container, "ingestion")
@@ -699,6 +718,7 @@ def main():
     slabs = p.add_mutually_exclusive_group()
     slabs.add_argument("--owner-slabs", action="store_true")
     slabs.add_argument("--construction-slabs", action="store_true")
+    slabs.add_argument("--storage-slabs", action="store_true")
     p.add_argument(
         "--legacy-close-trace",
         action="store_true",
@@ -754,6 +774,12 @@ def main():
     )
     p.add_argument("--require-attribution", action="store_true")
     args = p.parse_args()
+    if args.storage_slabs and (
+        not (args.paper_io or args.tenant_lifecycle) or args.legacy_close_trace
+    ):
+        p.error(
+            "--storage-slabs requires --paper-io or --tenant-lifecycle and current close tracing"
+        )
     if args.construction_slabs and (not args.paper_io or args.legacy_close_trace):
         p.error("--construction-slabs requires --paper-io and current close tracing")
     if args.legacy_close_trace and not args.paper_io:
@@ -820,6 +846,7 @@ def main():
                     "rows": args.rows,
                     "owner_slabs": args.owner_slabs,
                     "construction_slabs": args.construction_slabs,
+                    "storage_slabs": args.storage_slabs,
                     "serving_transition": args.serving_transition and dense,
                     **(
                         {
