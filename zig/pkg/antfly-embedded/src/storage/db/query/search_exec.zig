@@ -1408,10 +1408,17 @@ pub fn searchComposed(
     }
     var base = if (named_sets.items.len == 0)
         try emptySearchResult(alloc)
-    else if (named_sets.items.len == 1)
-        try executor.clone_named_set(executor.ctx, alloc, named_sets.items[0], shared_req.include_stored)
-    else
-        try executor.fuse_named_sets(executor.ctx, alloc, fusion_req, named_sets.items);
+    else if (named_sets.items.len == 1) single: {
+        // An exact sort admits one text component. Its native window carries
+        // the exhaustion proof even when every hit precedes the cursor.
+        const source = &owned_results.items[0];
+        if (requestHasSortPageOptions(shared_req) and shared_req.graph_queries.len == 0)
+            break :single takeOrderedTextWindow(source, shared_req.include_stored);
+        // Graph consumers may still need the component's original bodies.
+        var cloned = try executor.clone_named_set(executor.ctx, alloc, named_sets.items[0], shared_req.include_stored);
+        cloned.ordered_window_complete = source.ordered_window_complete;
+        break :single cloned;
+    } else try executor.fuse_named_sets(executor.ctx, alloc, fusion_req, named_sets.items);
     if (bench_query_profile) fuse_ns = platform_time.monotonicNs() - fuse_start_ns;
     errdefer base.deinit();
     try appendEmbeddingsResultAlias(alloc, shared_req, executor, &named_sets, &owned_results, &owned_resolved_sets);
@@ -1495,11 +1502,34 @@ pub fn pageCapturedWindow(result: *types.SearchResult, start: usize, end: usize)
     result.hits = kept;
 }
 
+/// Move the page without cloning IDs, sort tuples, or member payloads. The
+/// component keeps its profile storage until the composed result owns a copy.
+fn takeOrderedTextWindow(source: *types.SearchResult, include_stored: bool) types.SearchResult {
+    const hits = source.hits;
+    source.hits = &.{};
+    if (!include_stored) {
+        const bodies = source.stored_data_allocator orelse source.alloc;
+        for (hits) |*hit| {
+            if (hit.stored_data) |bytes| bodies.free(bytes);
+            hit.stored_data = null;
+            hit.finalized_source = null;
+        }
+    }
+    return .{
+        .alloc = source.alloc,
+        .stored_data_allocator = source.stored_data_allocator,
+        .hits = hits,
+        .total_hits = source.total_hits,
+        .total_hits_relation = source.total_hits_relation,
+        .ordered_window_complete = source.ordered_window_complete,
+    };
+}
+
 fn validateComposedExactSortComponent(req: types.SearchRequest, result: types.SearchResult) !void {
     const field_count = effectiveSortFieldCountForRequest(req);
     const plan = SortExecutionPlan{ .kind = .native_doc_values_top_n };
     for (result.hits, 0..) |hit, i| {
-        if (hit.sort_values.len != field_count) {
+        if (!types.SortTuple.validHit(&req, &hit, field_count)) {
             recordComposedSortTupleRejection("*", "incomplete_sort_tuple");
             return error.InvalidQueryRequest;
         }
@@ -4542,6 +4572,7 @@ test "sort execution plan dimension names are stable for profiles" {
 }
 
 const SortExecutionPlan = struct {
+    native_member_ids: bool = false,
     /// Sparse physical values are allowed only after coverage/witness validation.
     kind: SortExecutionPlanKind,
     require_native: bool = false,
@@ -6700,7 +6731,7 @@ fn compareDecoratedSortHits(req: types.SearchRequest, a: DecoratedSortHit, b: De
             return order;
         }
     }
-    return .eq;
+    return types.SortTuple.compareNamespace(a.hit.sort_values, b.hit.sort_values, req.order_by.len);
 }
 
 fn decoratedLessThan(req: types.SearchRequest, a: DecoratedSortHit, b: DecoratedSortHit) bool {
@@ -6716,7 +6747,7 @@ fn sortValueFromSortJson(plan: SortExecutionPlan, field: types.SortField, value:
 
 fn compareSearchHitSortValues(req: types.SearchRequest, plan: SortExecutionPlan, a: types.SearchHit, b: types.SearchHit) !std.math.Order {
     const field_count = effectiveSortFieldCountForRequest(req);
-    if (a.sort_values.len != field_count or b.sort_values.len != field_count) return error.InvalidQueryRequest;
+    if (!types.SortTuple.validHit(&req, &a, field_count) or !types.SortTuple.validHit(&req, &b, field_count)) return error.InvalidQueryRequest;
     for (0..field_count) |i| {
         const field = effectiveSortFieldAtForRequest(req, i);
         const a_value = try sortValueFromSortJson(plan, field, a.sort_values[i]);
@@ -6733,12 +6764,12 @@ fn compareSearchHitSortValues(req: types.SearchRequest, plan: SortExecutionPlan,
             return order;
         }
     }
-    return .eq;
+    return types.SortTuple.compareNamespace(a.sort_values, b.sort_values, field_count);
 }
 
 fn searchHitAllowedByCursor(req: types.SearchRequest, plan: SortExecutionPlan, hit: types.SearchHit) !bool {
     const field_count = effectiveSortFieldCountForRequest(req);
-    if (hit.sort_values.len != field_count) return error.InvalidQueryRequest;
+    if (!types.SortTuple.validHit(&req, &hit, field_count)) return error.InvalidQueryRequest;
     const cursor = activeSortCursor(req);
     if (cursor.len == 0) return true;
     for (0..field_count) |i| {
@@ -6757,7 +6788,8 @@ fn searchHitAllowedByCursor(req: types.SearchRequest, plan: SortExecutionPlan, h
             return true;
         }
     }
-    return false;
+    const tie = types.SortTuple.compareNamespace(hit.sort_values, cursor, field_count);
+    return if (req.search_after.len > 0) tie == .gt else tie == .lt;
 }
 
 /// Shared typed ordering for bounded coordinators. Validate once at admission;
@@ -7107,7 +7139,7 @@ fn validateDistributedSortedHitTuple(
     field_count: usize,
     field_classes: []?SortTupleScalarClass,
 ) !void {
-    if (hit.sort_values.len != field_count) {
+    if (!types.SortTuple.validHit(&req, &hit, field_count)) {
         recordDistributedSortTupleRejection("*", "incomplete_sort_tuple");
         return error.InvalidQueryRequest;
     }
@@ -7800,7 +7832,7 @@ fn compareDecoratedHitToCursor(req: types.SearchRequest, plan: SortExecutionPlan
             return order;
         }
     }
-    return .eq;
+    return types.SortTuple.compareNamespace(hit.hit.sort_values, cursor, req.order_by.len);
 }
 
 fn sortCursorValueIsReplayable(value: std.json.Value) bool {
@@ -7818,9 +7850,8 @@ fn sortCursorContractRejectionReason(req: types.SearchRequest) !?NativeSortPlanR
     const field_count = effectiveSortFieldCountForRequest(req);
     if (req.search_after.len > 0 and req.search_before.len > 0) return .invalid_cursor_arity;
     if ((req.search_after.len > 0 or req.search_before.len > 0) and req.offset != 0) return .invalid_cursor_arity;
-    if (req.search_after.len > 0 and req.search_after.len != field_count) return .invalid_cursor_arity;
-    if (req.search_before.len > 0 and req.search_before.len != field_count) return .invalid_cursor_arity;
     const cursor = activeSortCursor(req);
+    if (cursor.len > 0 and !types.SortTuple.validCursor(&req, cursor, field_count)) return .invalid_cursor_arity;
     for (0..field_count) |i| {
         const field = effectiveSortFieldAtForRequest(req, i);
         if (cursor.len > 0 and !sortCursorValueIsReplayable(cursor[i])) {
@@ -7859,6 +7890,60 @@ fn validateSortCursorContract(req: types.SearchRequest) !void {
         );
         return error.InvalidQueryRequest;
     }
+}
+
+test "member sort cursor preserves identical IDs in separate shard windows" {
+    const a = std.testing.allocator;
+    const id = "af1:chunk:ZG9j:Ym9keV9jaHVua3M:0";
+    var literal = [_]std.json.Value{ .{ .integer = 3 }, .{ .string = id }, .{ .bool = true } };
+    var member = [_]std.json.Value{ .{ .integer = 3 }, .{ .string = id } };
+    var docs = [_]types.SearchHit{.{ .id = @constCast(id), .sort_values = &literal }};
+    var chunks = [_]types.SearchHit{.{
+        .id = @constCast(id),
+        .sort_values = &member,
+        .artifact_ref = .{ .kind = .chunk, .document_id = @constCast("doc"), .name = @constCast("body_chunks"), .chunk_id = 0 },
+    }};
+    var req: types.SearchRequest = .{
+        .full_text = .{ .match = .{ .field = "body", .text = "alpha" } },
+        .order_by = &.{.{ .field = "_score", .desc = true }},
+        .return_mode = .member,
+        .limit = 2,
+    };
+    docs[0].score = 3;
+    chunks[0].score = 3;
+    const shards = [_]types.SearchResult{
+        .{ .alloc = a, .hits = &chunks, .total_hits = 1 },
+        .{ .alloc = a, .hits = &docs, .total_hits = 1 },
+    };
+    const both = try mergeDistributedSortedSearchResultHitsAlloc(a, req, &shards);
+    defer {
+        for (both) |*hit| hit.deinit(a);
+        a.free(both);
+    }
+    try std.testing.expectEqual(2, both.len);
+    try std.testing.expect(both[0].artifact_ref == null);
+    try std.testing.expect(both[1].artifact_ref != null);
+    const plan = SortExecutionPlan{ .kind = .distributed_k_way_merge };
+    req.search_after = &literal;
+    try validateSortCursorContract(req);
+    try std.testing.expect(try searchHitAllowedByCursor(req, plan, chunks[0]));
+    try std.testing.expect(!try searchHitAllowedByCursor(req, plan, docs[0]));
+    req.search_after = &.{};
+    req.search_before = &member;
+    try std.testing.expect(try searchHitAllowedByCursor(req, plan, docs[0]));
+    try std.testing.expect(!try searchHitAllowedByCursor(req, plan, chunks[0]));
+
+    req.search_before = &literal;
+    req.return_mode = .parent;
+    try std.testing.expectError(error.InvalidQueryRequest, validateSortCursorContract(req));
+    req.return_mode = .member;
+    chunks[0].sort_values = &literal;
+    try std.testing.expectError(error.InvalidQueryRequest, compareSearchHitSortValues(req, plan, chunks[0], docs[0]));
+    literal[2] = .{ .bool = false };
+    try std.testing.expectError(error.InvalidQueryRequest, validateSortCursorContract(req));
+    literal[2] = .{ .bool = true };
+    literal[1] = .{ .string = "ordinary" };
+    try std.testing.expectError(error.InvalidQueryRequest, validateSortCursorContract(req));
 }
 
 test "sort cursor contract classifies arity separately from type" {
@@ -8498,6 +8583,8 @@ fn decorateSortHitAlloc(
         keys_initialized += 1;
         try appendSortValueJson(alloc, &values, plan, field.field, sort_value);
     }
+    if (plan.native_member_ids and types.SortTuple.literalDocument(&owned_hit))
+        try values.append(alloc, .{ .bool = true });
     const sort_values = try values.toOwnedSlice(alloc);
     types.freeJsonValues(alloc, owned_hit.sort_values);
     owned_hit.sort_values = sort_values;
@@ -17971,7 +18058,12 @@ fn searchTextQueryScoped(
     // source bodies merely to project a result page.
     const load_stored_in_search_engine = false;
     var field_sort_plan = SortExecutionPlan{ .kind = .none };
-    if (requires_field_sort) field_sort_plan = try planTextNativeSortFields(effective_req, snapshot, text_source.runtime_schema);
+    if (requires_field_sort) {
+        field_sort_plan = try planTextNativeSortFields(effective_req, snapshot, text_source.runtime_schema);
+        field_sort_plan.native_member_ids = executor.native_artifact_ids and chunk_backed and !group_chunk_parents;
+        if (!field_sort_plan.native_member_ids and activeSortCursor(effective_req).len > effective_req.order_by.len)
+            return error.InvalidQueryRequest;
+    }
     if (doc_predicate == null and requires_field_sort and executor.project_key != null and field_sort_plan.sorted_segment_executor_available) {
         field_sort_plan = docValuesCollectorPlanForSelectiveFilter(field_sort_plan);
         // Public-ID projection requires the exact tie-aware collector. Its
@@ -24944,6 +25036,8 @@ pub fn searchMatchAll(
         EffectiveSortRequest{ .req = req };
     defer effective_sort_request.deinit(alloc);
     const exec_req = effective_sort_request.req;
+    // Primary-key scans do not carry a member namespace.
+    if (activeSortCursor(exec_req).len > exec_req.order_by.len) return error.InvalidQueryRequest;
 
     var planned_sort = if (requestHasSortPageOptions(exec_req))
         try planMatchAllSortBeforeCandidatesAlloc(alloc, exec_req, executor)
@@ -41637,8 +41731,9 @@ test "native sort composed text exact sort preserves owned native component prof
     const alloc = std.testing.allocator;
 
     const Harness = struct {
+        received: ?[*]types.SearchHit = null,
         fn searchTextQuery(
-            _: ?*anyopaque,
+            raw: ?*anyopaque,
             alloc_inner: Allocator,
             req: types.SearchRequest,
             _: types.TextQuery,
@@ -41648,7 +41743,10 @@ test "native sort composed text exact sort preserves owned native component prof
             try std.testing.expectEqualStrings("chosen-index", req.index_name.?);
             try std.testing.expect(searchRequestHasScoreBearingTextSource(req));
             const hits = try alloc_inner.alloc(types.SearchHit, 1);
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.received = hits.ptr;
             hits[0] = .{
+                .stored_data = try alloc_inner.dupe(u8, "private"),
                 .id = try alloc_inner.dupe(u8, "doc:a"),
                 .sort_values = try types.cloneJsonValues(alloc_inner, &.{
                     .{ .string = "2026-01-01T00:00:00Z" },
@@ -41658,7 +41756,8 @@ test "native sort composed text exact sort preserves owned native component prof
             var owned: types.SearchResult = .{
                 .alloc = alloc_inner,
                 .hits = hits,
-                .total_hits = 1,
+                .total_hits = 3,
+                .ordered_window_complete = true,
                 .sort_profile = .{
                     .plan = "native_doc_values_top_n",
                     .exactness = "exact",
@@ -41733,13 +41832,16 @@ test "native sort composed text exact sort preserves owned native component prof
     };
 
     const order_by = [_]types.SortField{.{ .field = "created_at", .desc = true }};
+    var harness = Harness{};
     var result = try searchComposed(alloc, .{
         .full_text_queries = &.{.{ .name = "chosen", .index_name = "chosen-index", .query = .{ .match = .{ .field = "body", .text = "alpha" } } }},
         .order_by = &order_by,
+        .search_after = &.{ .{ .string = "2026-01-02T00:00:00Z" }, .{ .string = "previous" } },
+        .limit = 2,
         .include_stored = false,
         .profile = true,
     }, .{
-        .ctx = null,
+        .ctx = &harness,
         .search_text_query = Harness.searchTextQuery,
         .search_text = Harness.searchText,
         .search_dense = Harness.searchDense,
@@ -41750,6 +41852,12 @@ test "native sort composed text exact sort preserves owned native component prof
     });
     defer result.deinit();
 
+    // Corpus totals cannot establish whether a short cursor page is complete.
+    try std.testing.expect(result.ordered_window_complete);
+    try std.testing.expectEqual(3, result.total_hits);
+    try std.testing.expectEqual(1, result.hits.len);
+    try std.testing.expectEqual(harness.received.?, result.hits.ptr);
+    try std.testing.expect(result.hits[0].stored_data == null);
     try std.testing.expect(result.sort_profile_storage != null);
     const profile = result.sort_profile orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("native_doc_values_top_n", profile.plan);

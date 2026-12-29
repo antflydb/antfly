@@ -2721,12 +2721,6 @@ fn applyCommonSearchRequestOptions(
     if (req.search_after.len > 0 and req.search_before.len > 0) {
         return unsupportedExactSort("*", "invalid_cursor_arity", "invalid_cursor_arity");
     }
-    if (req.search_after.len > 0 and req.search_after.len != req.order_by.len) {
-        return unsupportedExactSort("*", "invalid_cursor_arity", "invalid_cursor_arity");
-    }
-    if (req.search_before.len > 0 and req.search_before.len != req.order_by.len) {
-        return unsupportedExactSort("*", "invalid_cursor_arity", "invalid_cursor_arity");
-    }
     try validatePublicSortCursorTuple(req.*);
     if (request.embedding_template != null and request.semantic_search == null) return error.UnsupportedQueryRequest;
     if (request.embedding_template != null and request.embeddings != null) return error.UnsupportedQueryRequest;
@@ -2753,8 +2747,10 @@ fn prepareSourceOnlyProjection(alloc: std.mem.Allocator, req: *db_mod.types.Sear
 fn validatePublicSortCursorTuple(req: db_mod.types.SearchRequest) !void {
     const cursor = if (req.search_after.len > 0) req.search_after else req.search_before;
     if (cursor.len == 0) return;
-    for (cursor, 0..) |value, i| {
-        const field = req.order_by[i].field;
+    if (!db_mod.types.SortTuple.validWidth(cursor, req.order_by.len))
+        return unsupportedExactSort("*", "invalid_cursor_arity", "invalid_cursor_arity");
+    for (req.order_by, cursor[0..req.order_by.len]) |order, value| {
+        const field = order.field;
         if (!openApiSortValueIsCursorReplayable(value)) return invalidExactSortCursor(field, "invalid_cursor_type", "invalid_cursor_type");
         if (std.mem.eql(u8, field, "_score") and !openApiSortValueIsNumeric(value)) return invalidExactSortCursor(field, "invalid_cursor_type", "invalid_cursor_type");
         if (std.mem.eql(u8, field, "_id") and value != .string) return invalidExactSortCursor(field, "invalid_cursor_type", "invalid_cursor_type");
@@ -5287,7 +5283,7 @@ fn parseSearchHitHierarchyOpenApiValue(
 fn validateOpenApiHitSortTuple(req: db_mod.types.SearchRequest, hit: db_mod.types.SearchHit) !void {
     if (!sortProfileRequestHasOrderedPage(req)) return;
     const expected_len = sortProfileEffectiveOrderLen(req);
-    if (hit.sort_values.len != expected_len) {
+    if (!db_mod.types.SortTuple.validHit(&req, &hit, expected_len)) {
         return invalidOutboundSortTuple("*", "sort_tuple_arity");
     }
     for (0..expected_len) |i| {

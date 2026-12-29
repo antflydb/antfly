@@ -3674,6 +3674,42 @@ pub const SortField = struct {
     desc: bool = false,
 };
 
+/// A literal document and a generated member can have identical public IDs.
+/// Keep the normal tuple (including the exact public ID) for artifacts. On a
+/// mixed text index only, tag literal documents in the artifact namespace.
+/// This must be decided per hit, even when the other hit is on another shard.
+pub const SortTuple = struct {
+    pub fn literalDocument(hit: *const SearchHit) bool {
+        return hit.artifact_ref == null and @import("artifact_ids.zig").isPublicArtifactId(hit.id);
+    }
+
+    /// The HTTP decoder checks the shape before it binds hierarchy controls.
+    pub fn validWidth(values: []const std.json.Value, fields: usize) bool {
+        if (values.len == fields) return true;
+        if (fields == 0 or values.len != fields + 1) return false;
+        return values[fields] == .bool and values[fields].bool and
+            values[fields - 1] == .string and @import("artifact_ids.zig").isPublicArtifactId(values[fields - 1].string);
+    }
+
+    pub fn validCursor(req: *const SearchRequest, values: []const std.json.Value, fields: usize) bool {
+        return values.len == fields or (req.hierarchy_children == null and
+            (req.return_mode == .member or req.return_mode == .chunk) and validWidth(values, fields));
+    }
+
+    pub fn validHit(req: *const SearchRequest, hit: *const SearchHit, fields: usize) bool {
+        return hit.sort_values.len == fields or (literalDocument(hit) and validCursor(req, hit.sort_values, fields));
+    }
+
+    /// Compare only after an equal public ID. A tagged literal sorts first.
+    /// Partial native keys may omit JSON values. Check for the tag explicitly.
+    pub fn compareNamespace(left: []const std.json.Value, right: []const std.json.Value, fields: usize) std.math.Order {
+        if (left.len == right.len) return .eq;
+        const lhs = left.len > fields and validWidth(left, fields);
+        const rhs = right.len > fields and validWidth(right, fields);
+        return std.math.order(@intFromBool(rhs), @intFromBool(lhs));
+    }
+};
+
 pub const ResolvedDocFilterWireContext = struct {
     namespace: doc_identity_mod.Namespace,
     identity_read_generation: u64,
